@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -34,6 +35,7 @@
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
 #include "server_bench_watch_clock.hpp"
+#include "server_bench_watch_delivery.hpp"
 #include "slot_watch.hpp"
 
 #ifdef _WIN32
@@ -1620,6 +1622,8 @@ void TestEnabledBenchmarkOptions() {
     assert(ordinary.find("ownership_cycles") == std::string::npos);
     for (const auto& flags : {std::vector<std::string>{"bench", "--with", "wrong"},
                             {"bench", "--watch-mode", "wrong"}, {"bench", "--watch-mode", "chunks"},
+                            {"bench", "--track-write-delivery", "--pipeline", "2"},
+                            {"bench", "--track-write-delivery", "--watch", "default:2", "--watch-delivery", "measure"},
                             {"bench", "--tests", "takeover"}}) {
         bool failed = false;
         try { (void)chunkdb::server_bench::ParseArgs(flags); }
@@ -1939,6 +1943,71 @@ void TestWatchCompletedWriteCut() {
     assert(quiet.results.front().completed_requests == 1U && quiet.results.front().watch_changes == 0U);
 }
 
+void TestWatchWriteAuditDetectsMissingBatch() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::detail::DeliveryClock;
+    using chunkdb::server_bench::detail::WatchWriteAudit;
+    WatchWriteAudit audit(67U);
+    const DeliveryClock::time_point sent{};
+    audit.Write(0U, 7U, sent); // No-op returning a version from the fill.
+    for (std::size_t i = 1U; i <= 65U; ++i) audit.Write(i, 8U + i, sent);
+    audit.Write(66U, 73U, sent + 30ms); // A no-op returns the final mutation's version.
+    audit.Receive(65U, 73U, sent + 31ms); // The watch missed 64 revisions but reached the frontier.
+    const auto report = audit.Summarize(7U);
+    assert(report.expected_changes == 65U && report.matched_changes == 1U);
+    assert(report.send_lag_samples == 1U && std::abs(report.send_lag_p50_ms - 31.0) < 0.001);
+}
+
+void TestWatchCatchUpLatchesFirstArrival() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::detail::DeliveryClock;
+    using chunkdb::server_bench::detail::WatchFrontierLag;
+    WatchFrontierLag lag;
+    const DeliveryClock::time_point writes_end{};
+    lag.Sample(3U, 7U, writes_end);
+    lag.Advance(5U, writes_end + 100ms);
+    lag.Advance(8U, writes_end + 200ms); // Progress or an unrelated revision may cross the target.
+    lag.Advance(9U, writes_end + 1200ms);
+    assert(lag.revisions() == 4U && std::abs(lag.catch_up_s() - 0.2) < 0.0001);
+}
+
+void TestWatchCommitLagHistogram() {
+    chunkdb::server_bench::detail::CommitLagHistogram lag;
+    assert(lag.samples() == 0U && lag.Percentile(99.0) == 0.0);
+    for (std::size_t i = 0U; i < 1000000U; ++i) lag.Add(1.01);
+    for (std::size_t i = 0U; i < 20000U; ++i) lag.Add(200.0);
+    lag.Add(1500.0);
+    assert(lag.samples() == 1020001U);
+    assert(std::abs(lag.Percentile(50.0) - 1.1) < 0.0001 && lag.Percentile(99.0) == 1500.0);
+}
+
+void TestTrackedWatchDelivery() {
+    using namespace chunkdb::server_bench;
+    auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--clients", "2", "--requests", "2",
+        "--tests", "set", "--keyspace", "1", "--watch", "default", "--watch-delivery", "measure", "--track-write-delivery"});
+    args.log_level = chunkdb::LogLevel::kWarn;
+    const auto check_delivery = [](const BenchmarkReport& report) {
+        const auto& watch = report.results.front().watchers.at(0);
+        assert(report.track_write_delivery && watch.resyncs == 0U && watch.changes > 0U && watch.write_delivery);
+        const auto& delivery = *watch.write_delivery;
+        assert(delivery.expected_changes == watch.changes && delivery.matched_changes == watch.changes);
+        assert(delivery.send_lag_samples == watch.changes);
+    };
+    const auto set = Run(args);
+    check_delivery(set);
+    // Both clients send the same block value. Only one creates a revision.
+    assert(set.results.front().completed_requests == 2U && set.results.front().watchers.front().changes == 1U);
+    assert(RenderJsonReport(set).find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
+
+    args.tests = {Scenario::kWorld};
+    args.keyspace = 32U;
+    args.requests = 120U;
+    const auto world = Run(args);
+    check_delivery(world); // Exercises TAG after the SET CHUNK payload parameter.
+    const auto& mix = world.results.front().request_mix;
+    assert(std::any_of(mix.begin(), mix.end(), [](const auto& entry) { return entry.first == "set_chunk" && entry.second > 0U; }));
+}
+
 void TestCompatibleWatchReplies() {
     const std::string epoch(32, 'a');
     const std::string map = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
@@ -2248,6 +2317,10 @@ int main(int argc, char** argv) {
     TestRetargetedTableDoesNotLoseItsSlot();
     TestWorkerLaunchFailureCleansSlots();
     TestWatchCompletedWriteCut();
+    TestWatchWriteAuditDetectsMissingBatch();
+    TestWatchCatchUpLatchesFirstArrival();
+    TestWatchCommitLagHistogram();
+    TestTrackedWatchDelivery();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();
     TestWatchDeliveryMeasure();

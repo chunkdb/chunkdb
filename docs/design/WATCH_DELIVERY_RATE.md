@@ -35,8 +35,8 @@ for side in "$BEFORE_BUILD_DIR" "$AFTER_BUILD_DIR"; do
   "$side/chunkdb_server_bench" "${args[@]}" > "$side/control.json"
   "$side/chunkdb_server_bench" "${args[@]}" --watch default:1 --watch-delivery measure > "$side/watch.json"
 done
-bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" relaxed watch-relaxed
-bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" fsync-wal watch-fsync-wal
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" relaxed 105000 watch-relaxed
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" fsync-wal 7000 watch-fsync-wal
 ```
 
 To isolate the reader, use the same server binary with each benchmark binary, restarting with a fresh directory and repeating the table setup between trials. To isolate the server, keep the new benchmark binary and repeat with each server build. Start the server in a separate terminal.
@@ -55,4 +55,15 @@ BENCH_BUILD_DIR/chunkdb_server_bench --server-mode external --host 127.0.0.1 --p
   --watch default:1 --watch-delivery measure --report-cpu --output json
 ```
 
-Compare watch CPU seconds per change, request rate, end lag, catch-up and resyncs. The new benchmark's lag percentiles use the server's commit timestamp and the client wall clock on the same host. The original slot measurement includes the time from sending the write to the commit stamp. Closing that target also requires a slot latency measurement and a change to the durable frontier cadence if it still accounts for the observed delay.
+For paired send-to-receipt measurements, use the same new benchmark driver against both server builds. Enable `feature_activation` and `write_tags` in each fresh measurement directory. Keep the table and server settings identical, and keep other writers off the table. Set `SIDE` to the server build label for each pair.
+
+```bash
+chunk-cli --uri chunk://127.0.0.1:4242/ "ENABLE FEATURE 'feature_activation'"
+chunk-cli --uri chunk://127.0.0.1:4242/ "ENABLE FEATURE 'write_tags'"
+tagged=(--server-mode external --host 127.0.0.1 --port 4242 --tests world --keyspace 2048 \
+        --clients 16 --pipeline 1 --requests 200000 --track-write-delivery --report-cpu --output json)
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" > "$SIDE.tagged-control.json"
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch default:1 --watch-delivery measure > "$SIDE.tagged-watch.json"
+```
+
+Retain both reports and the calibrated minimum rate across the comparison. Compare watch CPU seconds per change, request rate, first catch-up to the write frontier, delivery counts, resyncs and send-to-receipt p50 and p99. The commit-to-receipt histogram is a separate diagnostic for a wall-clock build on the same host. Tagging adds request and feed metadata, so the tagged measurements use tagged controls. The original slot target still needs its own measurement and any change to the durable frontier cadence needed to meet it.

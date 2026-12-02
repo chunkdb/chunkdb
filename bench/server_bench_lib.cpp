@@ -7,6 +7,7 @@
 #include "server_bench_geometry.hpp"
 #include "server_bench_cpu.hpp"
 #include "server_bench_watch_clock.hpp"
+#include "server_bench_watch_delivery.hpp"
 
 #include <algorithm>
 #include <array>
@@ -914,9 +915,10 @@ void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) 
 // runs dry; sends share one lock with UNWATCH.
 class WatchingClient {
   public:
-    WatchingClient(const Args& args, std::size_t index, OwnedWatchSlot* slot, const detail::WatchClock& watch_now)
+    WatchingClient(const Args& args, std::size_t index, OwnedWatchSlot* slot, const detail::WatchClock& watch_now,
+        detail::WatchWriteAudit* audit)
         : client_(args.host, args.port, args.io_timeout_ms), timeout_(args.io_timeout_ms), args_(args),
-          slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure") {
+          slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure"), audit_(audit) {
         Hello(client_, args);
         std::string filters;
         if (args.watch_mode == "progress") filters = " AREA -1 -1 TO -1 -1";
@@ -952,6 +954,7 @@ class WatchingClient {
         } else command += filters;
         client_.SendLine(command);
         position_ = WatchStart(client_);
+        start_revision_ = position_.revision;
         if (slot && position_.epoch != slot->epoch)
             throw std::runtime_error("WATCH started on a different epoch than the created slot");
         acknowledged_ = position_.revision;
@@ -999,9 +1002,9 @@ class WatchingClient {
     ~WatchingClient() { client_.Shutdown(); if (reader_.joinable()) reader_.join(); }
     // Records how far the watch trails completed writes at worker join.
     void SampleLag(std::optional<std::uint64_t> write_frontier, Clock::time_point writes_end) {
+        if (args_.watch_table != "default" || !write_frontier) return;
         std::lock_guard lock(event_mutex_);
-        writes_end_ = writes_end;
-        if (write_frontier && *write_frontier > position_.revision) lag_ = *write_frontier - position_.revision;
+        lag_.Sample(position_.revision, *write_frontier, writes_end);
     }
     // Waits until the watch has read what the scenario wrote.
     void Drain(std::optional<std::uint64_t> write_frontier) {
@@ -1043,13 +1046,12 @@ class WatchingClient {
         watcher.resyncs = resyncs_;
         watcher.events = changes_ + chunks_ + progress_ + other_ + resyncs_;
         watcher.bytes = client_.consumed_bytes() - initial_bytes_;
-        watcher.lag_revisions_at_end = lag_;
-        if (lag_ != 0U && writes_end_ && advanced_ > *writes_end_)
-            watcher.catch_up_s = std::chrono::duration<double>(advanced_ - *writes_end_).count();
-        std::sort(commit_lag_ms_.begin(), commit_lag_ms_.end());
-        watcher.commit_lag_samples = commit_lag_ms_.size();
-        watcher.commit_lag_p50_ms = bench::PercentileFromSorted(commit_lag_ms_, 50.0);
-        watcher.commit_lag_p99_ms = bench::PercentileFromSorted(commit_lag_ms_, 99.0);
+        watcher.lag_revisions_at_end = lag_.revisions();
+        watcher.catch_up_s = lag_.catch_up_s();
+        watcher.commit_lag_samples = commit_lag_.samples();
+        watcher.commit_lag_p50_ms = commit_lag_.Percentile(50.0);
+        watcher.commit_lag_p99_ms = commit_lag_.Percentile(99.0);
+        if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_);
         watcher.slot_create_ms = slot_create_ms_;
         result->watchers.push_back(watcher);
     }
@@ -1092,8 +1094,8 @@ class WatchingClient {
                 throw std::runtime_error("invalid watch resync");
             const auto revision = Revision(value.children[2]);
             if (revision < position_.revision) throw std::runtime_error("watch resync went backwards");
-            if (revision > position_.revision) advanced_ = last_push_;
             position_.revision = revision;
+            lag_.Advance(revision, last_push_);
             ++resyncs_;
             return;
         }
@@ -1115,8 +1117,8 @@ class WatchingClient {
         const auto revision = Revision(value.children[2]);
         if (revision < position_.revision || (kind != "progress" && revision == position_.revision))
             throw std::runtime_error("watch revision went backwards");
-        if (revision > position_.revision) advanced_ = last_push_;
         position_.revision = revision;
+        lag_.Advance(revision, last_push_);
         ackable_ = revision;
         if (kind == "progress") { ++progress_; return; }
         if (value.children[6].type != '*') throw std::runtime_error("invalid watch entries");
@@ -1136,12 +1138,17 @@ class WatchingClient {
         }
         if (kind == "change") {
             ++changes_;
+            if (audit_) {
+                if (count < 10U || value.children[7].type != '$')
+                    throw std::runtime_error("tracked watch change has no benchmark write tag");
+                audit_->Receive(Unsigned(value.children[7].text), revision, last_push_);
+            }
             if (measure_ && slot_.empty() && args_.watch_mode == "ordinary" && count >= 10U) {
                 const auto committed = Revision(value.children[3]);
                 const auto now = std::chrono::system_clock::now().time_since_epoch();
                 const auto observed = std::chrono::duration<double, std::milli>(now).count();
                 if (committed != 0U && observed >= static_cast<double>(committed))
-                    commit_lag_ms_.push_back(observed - static_cast<double>(committed));
+                    commit_lag_.Add(observed - static_cast<double>(committed));
             }
         } else ++chunks_;
     }
@@ -1152,21 +1159,21 @@ class WatchingClient {
     std::mutex event_mutex_;
     std::condition_variable event_cv_;
     WatchPosition position_;
+    std::uint64_t start_revision_ = 0U;
     Clock::time_point start_;
     Clock::time_point end_{};  // Set by the reader before WaitForUnwatch joins it.
     std::atomic<Clock::duration::rep> stop_deadline_{0};
     std::size_t index_;
     bool measure_;
+    detail::WatchWriteAudit* audit_ = nullptr;
     std::size_t changes_ = 0, progress_ = 0, chunks_ = 0, other_ = 0, resyncs_ = 0;
     bool described_ = false;
     // The last change, chunks or progress revision: what a slot watch may ACK.
     std::uint64_t ackable_ = 0;
-    // Lag sample and the last time the position advanced (guarded by event_mutex_).
-    std::uint64_t lag_ = 0;
-    std::optional<Clock::time_point> writes_end_;
-    Clock::time_point advanced_{};
+    // Sampled and advanced under event_mutex_.
+    detail::WatchFrontierLag lag_;
     Clock::time_point last_push_{};
-    std::vector<double> commit_lag_ms_;
+    detail::CommitLagHistogram commit_lag_;
     double slot_create_ms_ = 0.0;
     double cpu_s_ = 0.0;
     // Only the reader writes the acknowledged revision; send_mutex_ orders ACK with UNWATCH.
@@ -1257,6 +1264,21 @@ struct RequestPlan {
     ExpectedResponse expected;
     RequestKind kind = RequestKind::kPing;
 };
+
+bool IsWriteRequest(RequestKind kind) {
+    return kind == RequestKind::kSetBlock || kind == RequestKind::kSetChunk;
+}
+
+void TagWrite(RequestPlan& plan, std::size_t request) {
+    // Each write plan has zero or one existing bulk parameter.
+    if (plan.payload.empty()) plan.command += " TAG $1";
+    else {
+        plan.command += " TAG $2";
+        plan.payload += "\r\n";
+    }
+    const auto tag = std::to_string(request);
+    plan.payload += "$" + std::to_string(tag.size()) + "\r\n" + tag;
+}
 
 // Where a client of the world scenario stands, in chunk coordinates.
 struct ClientState {
@@ -1839,6 +1861,7 @@ void WriteRequestStages(std::ostream& out, const std::vector<RequestStageResult>
 struct ThreadWork {
     std::size_t client_id = 0;
     std::size_t request_count = 0;
+    std::size_t first_request = 0U;
 };
 
 [[nodiscard]] std::vector<ThreadWork> BuildWorkSplit(
@@ -1852,6 +1875,7 @@ struct ThreadWork {
         split.push_back(ThreadWork{
             .client_id = i,
             .request_count = base + (i < extra ? 1U : 0U),
+            .first_request = i * base + std::min(i, extra),
         });
     }
     return split;
@@ -1883,15 +1907,20 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     const std::shared_ptr<ServerRequestTiming>& timing) {
     const auto payload = ScenarioPayloadInfo(scenario, geometry);
     const auto work_split = BuildWorkSplit(args.requests, args.clients);
+    auto measured_geometry = geometry;
+    if (args.track_write_delivery) measured_geometry.block_write_line_limit -= std::string_view(" TAG $1").size();
     if (IsGridScenario(scenario)) {
         FillRegion(args, geometry);
     }
 
+    std::optional<detail::WatchWriteAudit> audit;
+    if (args.track_write_delivery && !args.watch_table.empty()) audit.emplace(args.requests);
     std::vector<std::unique_ptr<WatchingClient>> watches;
     if (!args.watch_table.empty()) {
         watches.reserve(args.watch_count);
         for (std::size_t i = 0; i < args.watch_count; ++i) {
-            watches.push_back(std::make_unique<WatchingClient>(args, i, slots.empty() ? nullptr : &slots[i], watch_now));
+            watches.push_back(std::make_unique<WatchingClient>(args, i, slots.empty() ? nullptr : &slots[i], watch_now,
+                audit ? &*audit : nullptr));
         }
     }
     // Logged in before the timed window and silent through it; closed after it.
@@ -1987,12 +2016,14 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 std::optional<std::uint64_t> local_write_frontier;
                 std::array<std::size_t, kRequestNames.size()> local_mix{};
 
-                const auto consume = [&](Clock::time_point sent_at, const ExpectedResponse& expected, RequestKind kind) {
+                const auto consume = [&](Clock::time_point sent_at, const ExpectedResponse& expected, RequestKind kind,
+                    std::size_t request = 0U, std::optional<Clock::time_point> write_started = std::nullopt) {
                     const auto before_bytes = client.consumed_bytes();
                     std::uint64_t write_version = 0;
                     const auto area_chunks = ValidateResponse(client, expected, ScenarioName(scenario), &write_version);
-                    if (kind == RequestKind::kSetBlock || kind == RequestKind::kSetChunk)
+                    if (IsWriteRequest(kind))
                         local_write_frontier = std::max(local_write_frontier.value_or(0U), write_version);
+                    if (write_started) audit->Write(request, write_version, *write_started);
                     local_response_bytes += client.consumed_bytes() - before_bytes;
                     if (expected.with_version || expected.with_schema) ++local_metadata_envelopes;
                     ++local_mix[static_cast<std::size_t>(kind)];
@@ -2033,7 +2064,11 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     };
                     for (std::size_t i = 0; i < work.request_count; ++i) {
                         if (stop.stop_requested()) return false;
-                        const auto plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, geometry);
+                        auto plan = BuildRequestPlan(scenario, i, work.client_id, rng, state, args, measured_geometry);
+                        const auto request = work.first_request + i;
+                        const bool tagged = args.track_write_delivery && IsWriteRequest(plan.kind);
+                        if (tagged) TagWrite(plan, request);
+                        const bool track = tagged && audit.has_value();
                         if constexpr (Measure) {
                             auto& trace = client_timings[work.client_id];
                             if (trace.server->Samples(i)) {
@@ -2041,17 +2076,20 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                                 send_request.template operator()<true>(plan, &sample.sent);
                                 sample.send_return = Clock::now();
                                 read_first(*sample.send_return, sample.first_byte);
-                                sample.validated = consume(*sample.send_return, plan.expected, plan.kind);
+                                sample.validated = consume(*sample.send_return, plan.expected, plan.kind,
+                                    request, track ? sample.sent : std::nullopt);
                                 continue;
                             }
                         }
-                        send_request.template operator()<false>(plan);
+                        std::optional<Clock::time_point> write_started;
+                        if (track) send_request.template operator()<true>(plan, &write_started);
+                        else send_request.template operator()<false>(plan);
                         const auto sent_at = Clock::now();
                         if constexpr (Spin) {
                             std::optional<Clock::time_point> first_byte;
                             read_first(sent_at, first_byte);
                         }
-                        consume(sent_at, plan.expected, plan.kind);
+                        consume(sent_at, plan.expected, plan.kind, request, write_started);
                     }
                     local_max_in_flight = 1U;
                     return true;
@@ -2484,6 +2522,14 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         throw std::invalid_argument("invalid --watch-delivery value");
     if (args.watch_delivery == "measure" && args.watch_table.empty())
         throw std::invalid_argument("--watch-delivery measure requires --watch");
+    if (args.track_write_delivery) {
+        if (args.pipeline != 1U || args.pipeline_burst ||
+            std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end())
+            throw std::invalid_argument("--track-write-delivery requires pipeline depth 1, no --pipeline-burst and no takeover");
+        if (!args.watch_table.empty() && (args.watch_table != "default" || args.watch_count != 1U || args.watch_slots ||
+            args.watch_mode != "ordinary" || args.watch_delivery != "measure"))
+            throw std::invalid_argument("--track-write-delivery requires one ordinary --watch default in measure mode or no watch");
+    }
     if (std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end() &&
         (args.clients != 1U || args.pipeline != 1U || !args.watch_table.empty() || args.with_metadata != "none"))
         throw std::invalid_argument("takeover requires clients=1, pipeline=1, no --watch or --with");
@@ -2619,6 +2665,7 @@ std::string UsageText() {
         << "  --watch-delivery <strict|measure> strict (default): a resync or a drain longer than\n"
         << "                                   --io-timeout-ms fails; measure: counts resyncs, waits\n"
         << "                                   while pushes arrive, reports each watch\n"
+        << "  --track-write-delivery          tag timed writes and verify exact sends to one ordinary default watch\n"
         << "  --slot-create-timeout-ms <N>     measure: CREATE SLOT reply wait (default: 600000)\n"
         << "  --with <none|version|schema|both> report-only metadata on applicable block/area reads\n"
         << "  --tests takeover                report-only idle ownership cycles; clients/pipeline must be 1\n"
@@ -2775,6 +2822,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.watch_delivery = require_value("--watch-delivery");
             if (args.watch_delivery != "strict" && args.watch_delivery != "measure")
                 throw std::invalid_argument("invalid --watch-delivery value");
+            continue;
+        }
+        if (arg == "--track-write-delivery") {
+            args.track_write_delivery = true;
             continue;
         }
         if (arg == "--slot-create-timeout-ms") {
@@ -2938,6 +2989,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.with_metadata = args.with_metadata;
     report.watch_mode = args.watch_mode;
     report.watch_delivery = args.watch_delivery;
+    report.track_write_delivery = args.track_write_delivery;
     report.watch_table = args.watch_table;
     report.failed_login_clients = args.failed_logins;
     report.report_cpu = args.report_cpu;
@@ -3165,10 +3217,11 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
         out << "watch=" << report.watch << "\n";
     }
     out << "tests=" << JoinResultNames(report.results) << "\n";
-    const bool descriptive = report.with_metadata != "none" || !report.watch_table.empty();
+    const bool descriptive = report.with_metadata != "none" || !report.watch_table.empty() || report.track_write_delivery;
     if (descriptive) out << "report_only with=" << report.with_metadata << " watch=" << report.watch
                          << " watch_mode=" << report.watch_mode
-                         << (report.watch_delivery == "measure" ? " watch_delivery=measure" : "") << "\n";
+                         << (report.watch_delivery == "measure" ? " watch_delivery=measure" : "")
+                         << (report.track_write_delivery ? " track_write_delivery=true" : "") << "\n";
     if (report.failed_login_clients != 0U) out << "report_only failed_login_clients=" << report.failed_login_clients << "\n";
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
@@ -3196,13 +3249,19 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                 << " progress=" << result.watch_progress << " chunks=" << result.watch_chunks << " other=" << result.watch_other
                 << " watch_duration_s=" << result.watch_duration_s << "\n";
             if (report.watch_delivery == "measure")
-                for (const auto& w : result.watchers)
+                for (const auto& w : result.watchers) {
                     out << "Watcher " << w.index << (w.slot ? " slot" : "") << ": events=" << w.events
                         << " change=" << w.changes << " chunks=" << w.chunks << " progress=" << w.progress
                         << " other=" << w.other << " resyncs=" << w.resyncs << " bytes=" << w.bytes
                         << " lag_revisions_at_end=" << w.lag_revisions_at_end << " catch_up_s=" << w.catch_up_s
                         << " slot_create_ms=" << w.slot_create_ms << " commit_lag_samples=" << w.commit_lag_samples
-                        << " commit_lag_p50_ms=" << w.commit_lag_p50_ms << " commit_lag_p99_ms=" << w.commit_lag_p99_ms << "\n";
+                        << " commit_lag_p50_ms=" << w.commit_lag_p50_ms << " commit_lag_p99_ms=" << w.commit_lag_p99_ms;
+                    if (const auto& d = w.write_delivery)
+                        out << " expected_changes=" << d->expected_changes << " matched_changes=" << d->matched_changes
+                            << " send_lag_samples=" << d->send_lag_samples << " send_lag_p50_ms=" << d->send_lag_p50_ms
+                            << " send_lag_p99_ms=" << d->send_lag_p99_ms;
+                    out << '\n';
+                }
             if (result.ownership_cycles != 0U)
                 out << "Ownership cycles: " << result.ownership_cycles << " cycles/s="
                     << result.ownership_cycles / result.duration_s << " latency_unit=ownership_cycle ACKs=0\n";
@@ -3275,11 +3334,12 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"chunk_height_blocks\":" << report.chunk_height_blocks << ",";
     if (!report.archive_dir.empty())
         out << "\"archive_enabled\":true,\"archive_interval_ms\":" << report.archive_interval_ms << ",";
-    const bool descriptive = report.with_metadata != "none" || !report.watch_table.empty();
+    const bool descriptive = report.with_metadata != "none" || !report.watch_table.empty() || report.track_write_delivery;
     if (descriptive) out << "\"enabled_config\":{\"report_only\":true,\"with\":\"" << JsonEscape(report.with_metadata)
         << "\",\"watch\":\"" << JsonEscape(report.watch) << "\",\"watch_mode\":\""
         << JsonEscape(report.watch_mode) << "\""
-        << (report.watch_delivery == "measure" ? ",\"watch_delivery\":\"measure\"" : "") << "},";
+        << (report.watch_delivery == "measure" ? ",\"watch_delivery\":\"measure\"" : "")
+        << (report.track_write_delivery ? ",\"track_write_delivery\":true" : "") << "},";
     if (report.failed_login_clients != 0U) out << "\"failed_login_clients\":" << report.failed_login_clients << ",";
     if (report.server_close_s) out << "\"server_close_s\":" << std::fixed << std::setprecision(6) << *report.server_close_s << ",";
     if (report.idle_connections != 0U) out << "\"idle_connections\":" << report.idle_connections << ",";
@@ -3325,7 +3385,12 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                         << ",\"catch_up_s\":" << watcher.catch_up_s << ",\"slot_create_ms\":" << watcher.slot_create_ms
                         << ",\"commit_lag_samples\":" << watcher.commit_lag_samples
                         << ",\"commit_lag_p50_ms\":" << watcher.commit_lag_p50_ms
-                        << ",\"commit_lag_p99_ms\":" << watcher.commit_lag_p99_ms << "}";
+                        << ",\"commit_lag_p99_ms\":" << watcher.commit_lag_p99_ms;
+                    if (const auto& d = watcher.write_delivery)
+                        out << ",\"write_delivery\":{\"expected_changes\":" << d->expected_changes
+                            << ",\"matched_changes\":" << d->matched_changes << ",\"send_lag_samples\":" << d->send_lag_samples
+                            << ",\"send_lag_p50_ms\":" << d->send_lag_p50_ms << ",\"send_lag_p99_ms\":" << d->send_lag_p99_ms << "}";
+                    out << "}";
                 }
                 out << "],";
             }

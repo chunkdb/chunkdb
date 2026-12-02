@@ -82,6 +82,8 @@ struct Args {
     // measure: resyncs are counted, drains wait while pushes arrive, and the
     // report lists each watch.
     std::string watch_delivery = "strict";
+    // Tag timed writes for exact delivery and send-to-receipt measurements.
+    bool track_write_delivery = false;
     // measure: the longest wait for a CREATE SLOT reply.
     std::size_t slot_create_timeout_ms = 600000;
     // Clients that log in as `user` with a wrong password, one login after
@@ -97,6 +99,14 @@ struct Args {
     // ends: the open connections the server carries beside the measured ones.
     std::size_t idle_connections = 0;
     bool show_help = false;
+};
+
+struct WatchWriteDelivery {
+    std::size_t expected_changes = 0U;
+    std::size_t matched_changes = 0U;
+    std::size_t send_lag_samples = 0U;
+    double send_lag_p50_ms = 0.0;
+    double send_lag_p99_ms = 0.0;
 };
 
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,
@@ -119,6 +129,7 @@ struct WatcherResult {
     std::size_t commit_lag_samples = 0U;
     double commit_lag_p50_ms = 0.0;
     double commit_lag_p99_ms = 0.0;
+    std::optional<WatchWriteDelivery> write_delivery{};
     // CREATE SLOT reply time; 0 without a slot.
     double slot_create_ms = 0.0;
 };
@@ -226,6 +237,7 @@ struct BenchmarkReport {
     std::string watch_mode = "ordinary";
     std::string watch_table;
     std::string watch_delivery = "strict";
+    bool track_write_delivery = false;
     std::size_t chunk_width_blocks = 0;
     std::size_t chunk_height_blocks = 0;
     // The --watch value; empty without watches.

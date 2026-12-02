@@ -227,14 +227,14 @@ Watches beyond 64 raise the spawned server's watch limit; an external server nee
 
 ### Single-subscriber lag
 
-Run `world` with 16 clients and workers, pipeline depth 1, and one ordinary watch. The lag check saves the watched and unwatched JSON reports and requires at least 85% of the matched unwatched request rate, zero resyncs, complete change-latency samples and less than one second of catch-up. In relaxed mode the commit-to-receipt budget is 5 ms p50 and 20 ms p99. For fsync-wal the p50 budget is under 10 ms. The reports also record end lag in revisions and watch CPU time.
+Run `world` with 16 clients and workers, pipeline depth 1, and one ordinary watch. The lag check saves the tagged watched and unwatched JSON reports. It requires both an absolute requests/s floor and at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. From request send to push receipt the relaxed budget is 5 ms p50 and 20 ms p99. For fsync-wal the p50 budget is under 10 ms. The reports include end lag in revisions, watch CPU time and commit-to-receipt diagnostics.
 
 ```bash
-bash scripts/bench/check_watch_lag.sh AFTER_BUILD_DIR/chunkdb_server_bench relaxed watch-relaxed
-bash scripts/bench/check_watch_lag.sh AFTER_BUILD_DIR/chunkdb_server_bench fsync-wal watch-fsync-wal
+bash scripts/bench/check_watch_lag.sh AFTER_BUILD_DIR/chunkdb_server_bench relaxed 105000 watch-relaxed
+bash scripts/bench/check_watch_lag.sh AFTER_BUILD_DIR/chunkdb_server_bench fsync-wal 7000 watch-fsync-wal
 ```
 
-Use Release builds with wall-clock commit timestamps and `jq` available. Repeat the paired trials in one measurement window. The [watch delivery investigation](docs/design/WATCH_DELIVERY_RATE.md) gives the baseline commands and the reader/server comparison.
+Use Release builds and `jq`. Set the requests/s floor from repeated baseline runs on the measurement host before comparing the builds. The examples use the rates from the investigation as a reference. Use the same floor across the comparison window. The [watch delivery investigation](docs/design/WATCH_DELIVERY_RATE.md) gives the baseline commands and the reader/server comparison.
 
 ## Issue triage
 

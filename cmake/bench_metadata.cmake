@@ -22,7 +22,8 @@ set(fingerprints "")
 foreach(source CMakeLists.txt
         bench/server_bench_lib.cpp bench/server_bench_system.cpp bench/server_bench_system.hpp
         bench/chunkdb_server_bench.cpp include/chunkdb/server_bench.hpp cmake/bench_metadata.cmake
-        bench/server_bench_cpu.hpp bench/server_bench_watch_clock.hpp bench/bench_args.hpp bench/bench_workers.hpp
+        bench/server_bench_cpu.hpp bench/server_bench_watch_clock.hpp bench/server_bench_watch_delivery.hpp
+        bench/bench_args.hpp bench/bench_workers.hpp
         bench/bench_data_dir.cpp bench/bench_data_dir.hpp bench/bench_statistics.hpp src/secret_file.hpp
         src/server_request_timing.hpp src/server_receive_spin.hpp)
     file(SHA256 "${CHUNKDB_SOURCE_DIR}/${source}" hash)

@@ -1,1 +1,1 @@
-- Batch ordinary watch reads from the live feed and report benchmark commit-to-watch lag percentiles (#431)
+- Batch ordinary watch reads from the live feed and verify exact write delivery and send-to-receipt lag in the benchmark (#431)
