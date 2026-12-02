@@ -3,7 +3,7 @@
 A connection sends one CQL statement per line. Ordinary replies arrive in request order even when [requests are pipelined](protocol/reply-encoding.md#pipelined-replies).
 One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
 WATCH changes the connection into a push stream, where a successful ACK has no reply.
-BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
+BACKUP STREAM is a single reply with a sequence of bounded bulk frames. Send the next request after receiving the final empty bulk.
 [CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
 
 ## Contents

@@ -4036,11 +4036,10 @@ std::string CommandEngine::ExecuteStatement(
                     try {
                         if (!backup.path) {
                             if (!backup_stream) throw std::invalid_argument("BACKUP STREAM requires a streaming connection");
-                            backup_stream->Run([&](const BackupStreamWrite& write) {
-                                catalog_->BackupStream({
+                            backup_stream->Prepare([&] {
+                                return catalog_->BackupStream({
                                     .cancelled = options.cancelled,
-                                    .write = write,
-                                    .progress = [&](std::uint64_t files, std::uint64_t bytes, std::uint64_t total_files,
+                                    .progress = [this](std::uint64_t files, std::uint64_t bytes, std::uint64_t total_files,
                                                     std::uint64_t total_bytes) {
                                         ReportStatementProgress({.files_done = files, .files_total = total_files,
                                             .bytes_done = bytes, .bytes_total = total_bytes});
@@ -4117,12 +4116,7 @@ std::string CommandEngine::ExecuteStatement(
                         (void)catalog_->BackupTo(target, options);
                         return reply;
                     } catch (const std::exception& error) {
-                        if (const auto* io = dynamic_cast<const std::system_error*>(&error);
-                            io != nullptr && io->code() == std::errc::no_space_on_device)
-                            LogMessage(LogLevel::kError, LogComponent::kStore, "backup ran out of space",
-                                {{"error", io->what()}});
-                        if (auto* hook = hook_.load(std::memory_order_acquire))
-                            hook->Run(CommandEngineTestHook::Point::kAfterBackupAborted, {});
+                        ReportBackupFailure(error);
                         CheckStatementCancellation();
                         throw;
                     }

@@ -1,0 +1,1 @@
+- Release the statement worker after BACKUP STREAM prepares its copy, so slow backup downloads leave workers available for other requests (#138)

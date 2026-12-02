@@ -38,7 +38,7 @@ The listener thread waits on the nonblocking listening socket and a shutdown wak
 | Follow-on request | One plain POSIX `recv` with a 2 ms socket timeout, then a per-worker `poll` or `WSAPoll` on the one client and a wake descriptor. TLS and Windows went straight to that readiness wait. The worker could be held to the idle deadline and yield on queued work, KILL or shutdown. See `src/server_connection.cpp:250,310,357,409` and `src/server_idle.cpp:347,368` at that revision. | The default on eligible plaintext POSIX connections is one receive with a 2 ms socket timeout. The opt-in spin can detect a ready follow-on request before that receive and use a nonblocking read. An empty receive hands the connection to `IdleIo`. A TLS or Windows worker with no buffered input hands off immediately. Buffered requests or one read of already-buffered TLS data can stay on the worker. All general readiness waits go to `IdleIo` ([worker path](../../src/server_connection.cpp#L270), [receive bound](../../src/server_connection.cpp#L366)). |
 | Ordinary and large replies | The worker encoded up to 65536 bytes of a continuation and tried one bounded-buffer write. A kept plain POSIX socket used `SO_SNDTIMEO=2 ms`. TLS and Windows writes already used nonblocking sockets. The I/O owner handled the rest. See `src/server_connection.cpp:247,332` and `src/server_idle.cpp:745,763,927` at that revision. | The worker still makes its first bounded write attempt. Plain POSIX sends use `MSG_DONTWAIT`, while TLS keeps its offset and requested write length on `WANT_READ` or `WANT_WRITE`. A short write or any remaining continuation hands off to `IdleIo`, which owns subsequent writes ([writer](../../src/server_idle.cpp#L773), [continuations](../../src/server_idle.cpp#L964)). |
 | Deferred gathered replies | The shared I/O owner could drain the prefix while its worker ran the successor. The worker could wait for removal of that prefix's poller registration. | The registration acknowledgement still uses a per-prefix condition wait, including for TLS. The I/O owner processes the release request even if the socket remains blocked ([reclamation](../../src/server_idle.cpp#L745)). |
-| Backup streams | The statement worker waited for unfinished write producers at the consistency cut before output. It then produced and wrote each file fragment, waited on its own poller under backpressure, and could wait for `IdleIo` to unregister the peer-input guard before the terminal frame or teardown. | These waits remain. The cut wait observes cancellation, and output progress renews the write deadline while the worker stays assigned to the backup ([cut](../../src/backup_create.cpp#L238), [stream](../../src/server_idle.cpp#L848), [catalog producer](../../src/backup_create.cpp#L508)). |
+| Backup streams | The statement worker waited for unfinished write producers at the consistency cut, then produced and wrote file fragments. It waited on a private poller for the socket and on `IdleIo` to unregister the peer-input guard before the terminal frame. | The worker prepares the cut and validated private copy, then releases its worker slot. A separate producer reads one fragment per job and `IdleIo` writes it with the shared poller. The input registration follows the handoff into `IdleIo`, which admits the terminal frame before its first write. |
 
 Each ordinary request read still takes at most 4096 bytes. Line credit covers the negotiated line bound plus one read. A read can buffer several requests, which are framed and executed in connection order.
 
@@ -76,7 +76,9 @@ The first gathering change (`9e841de7`) let a worker stage a small reply when it
 
 ## What remains
 
-`BACKUP STREAM` is the remaining worker-held network transfer. The synchronous producer owns the private staging copy and the catalog's single-backup guard through the stream. At the consistency cut, the worker can wait for write producers with cancellation and the configured statement timeout, if enabled. During transfer it holds a 65536-byte output reservation and polls that client's socket. Each ready buffer gets `--client-io-timeout-ms` without progress; a reader that keeps making progress can occupy the worker for the full transfer. Before admitting the terminal frame the worker waits for the input guard to leave the shared poller, using an owner acknowledgement like the deferred reply's. A readiness-driven continuation must keep file reads off `IdleIo`, preserve the one-backup guard and staging lifetime, enforce the peer-input guard and output reservation, and enter the decision before the terminal bytes can be written. [Backup preparation and guard](../../src/backup_create.cpp), [transport and decision](../../src/server_idle.cpp#L848)
+At the consistency cut a BACKUP STREAM worker can still wait for write producers with cancellation and the configured statement timeout. Preparation errors can wait for `IdleIo` to acknowledge removal of the peer-input guard before the worker can return an error or close the socket. A successful preparation transfers the active guard and the 65536-byte output reservation to `IdleIo`. The catalog's single-backup lease keeps the validated private copy until the stream finishes or aborts. Each ready buffer gets `--client-io-timeout-ms` without progress. The backup producer does staged file I/O and cleanup off the readiness loop during normal service. A fragment adds a producer queue notification and a readiness wake. Ordinary requests use their existing synchronization and clock reads. [Backup preparation and guard](../../src/backup_create.cpp), [transport and decision](../../src/server_idle.cpp)
+
+The only blocking socket call on a statement worker is the bounded plain POSIX receive. The optional receive spin makes nonblocking readiness probes before that receive. The listener, feeds and metrics HTTP each wait on their own readiness loops. The exporter uses its own outbound socket waits and has no application connection to hand off to `IdleIo`.
 
 Portable poll backends still scan their arrays, and publication wakes and slot sweeps still visit subscriptions. Broader gathering across authenticated admission, configured statement deadlines and parameter frames is a separate optimization. Decision-entered, streaming and transaction boundaries constrain those extensions.
 
@@ -108,6 +110,82 @@ The third run needs a descriptor limit above 10100 for the bench process (`ulimi
 Depth 1 is the sequential regression control. Compare depth 16 `ping` and `get` across revisions for gathering. Record absolute requests/s, blocks/s and p50/p99, including the `world`, `canvas` and `simulation` rows. The idle-connection run measures readiness costs and the `set` and `world` rows can also measure larger reads.
 
 For the handoff comparison, use `0036448d` as the baseline and the candidate server revision as the second build. Add a depth-one plain TCP run with a fixed 10 ms gap after each complete reply to exercise quiet handoffs. Also pair depth-one TLS runs with the same certificate, TLS version, client driver, and operation sequence on both servers. The checked-in benchmark uses plain TCP and its idle-connection option leaves those clients silent, so run the paced and TLS cases with a driver that can send the same workload with those settings. Report throughput over wall time and per-request latency from send to complete reply, excluding the deliberate gap from the latency sample. Confirm the handoffs in a separate socket trace so tracing stays out of the timed runs.
+
+### Depth-one handoff controls
+
+Run the first benchmark command above with a Release binary from each revision. For a focused handoff control, also run the commands below on each revision. Use a fresh data directory for each server invocation and reuse the same certificate and key. Run one server at a time and start the client after the server reports that it is listening.
+
+```sh
+"$BUILD/chunkdb_server" --data-dir "$PLAIN_DIR" --auth none --workers 1 \
+  --listen-uri chunk://127.0.0.1:4242/
+"$BUILD/chunkdb_server" --data-dir "$TLS_DIR" --auth none --workers 1 \
+  --listen-uri chunks://127.0.0.1:4243/ --tls-min-version 1.3 \
+  --tls-cert "$CERT" --tls-key "$KEY"
+```
+
+`CA` is the PEM file the client uses to verify `CERT`. The certificate needs an IP subject alternative name for `127.0.0.1`. This control uses one outstanding PING per connection and prints wall-clock requests/s and p50/p99 latency in microseconds.
+
+```sh
+depth_one_ping() {
+  python3 - "$@" <<'PY'
+import socket
+import ssl
+import sys
+import time
+
+port, gap_ms, count = map(int, sys.argv[1:4])
+ca = sys.argv[4]
+sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+if ca != "-":
+    context = ssl.create_default_context(cafile=ca)
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    sock = context.wrap_socket(sock, server_hostname="127.0.0.1")
+with sock, sock.makefile("rb") as replies:
+    def take():
+        line = replies.readline()
+        if not line.endswith(b"\r\n") or line.startswith(b"-"):
+            raise RuntimeError(f"unexpected reply {line!r}")
+        marker, data = line[:1], line[1:-2]
+        if marker == b"$" and int(data) >= 0:
+            size = int(data)
+            frame = replies.read(size + 2)
+            if len(frame) != size + 2 or not frame.endswith(b"\r\n"):
+                raise RuntimeError("incomplete bulk")
+        elif marker in (b"%", b"*"):
+            for _ in range(int(data) * (2 if marker == b"%" else 1)):
+                take()
+        return line
+
+    sock.sendall(b"HELLO 3\r\n")
+    if not take().startswith(b"%"):
+        raise RuntimeError("HELLO did not return a map")
+    samples = []
+    wall = time.perf_counter_ns()
+    for i in range(count):
+        if gap_ms and i:
+            time.sleep(gap_ms / 1000)
+        start = time.perf_counter_ns()
+        sock.sendall(b"PING\r\n")
+        if take() != b"+PONG\r\n":
+            raise RuntimeError("expected PONG")
+        samples.append(time.perf_counter_ns() - start)
+    elapsed = (time.perf_counter_ns() - wall) / 1e9
+samples.sort()
+print(f"requests/s={count / elapsed:.3f} "
+      f"p50_us={samples[(count * 50 - 1) // 100] / 1e3:.3f} "
+      f"p99_us={samples[(count * 99 - 1) // 100] / 1e3:.3f}")
+PY
+}
+
+depth_one_ping 4242 0 20000 -
+depth_one_ping 4242 10 2000 -
+depth_one_ping 4243 0 20000 "$CA"
+```
+
+Use the PING pairs to isolate the transport handoffs. Use the workload-capable driver described above for the paced and TLS world, canvas and simulation pairs.
+
+### Socket traces and feed delivery
 
 Confirm gathering separately from the timing runs. For example, on Linux run:
 

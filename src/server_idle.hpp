@@ -2,6 +2,7 @@
 
 #include "backup.hpp"
 #include "chunkdb/byte_budget.hpp"
+#include "chunkdb/engine.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
@@ -24,6 +25,36 @@ namespace chunkdb {
 class ChunkServer;
 struct FeedDeliveryTestHook;
 struct ServerConnection;
+
+struct BackupInput {
+    enum State { kWatching, kPeerInput, kReleased };
+    BackupInput(server_detail::SocketHandle socket, std::shared_ptr<StatementControl> control)
+        : socket(socket), control(std::move(control)) {}
+    const server_detail::SocketHandle socket;
+    const std::shared_ptr<StatementControl> control;
+    std::atomic<State> state{kWatching};
+    std::mutex mutex;
+    std::condition_variable unregistered;
+    std::uint64_t token = 0U;
+};
+
+// IdleIo owns the socket and submits one read or cleanup at a time. Posting
+// the job publishes its inputs. 'done' publishes its results back to IdleIo.
+struct BackupOutput {
+    enum class Job { kNone, kRead, kFinish };
+    std::shared_ptr<BackupInput> input{};
+    std::unique_ptr<BackupStreamSource> source{};
+    std::stop_token stop{};
+    std::chrono::steady_clock::time_point admitted{};
+    StatementLogInfo log{};
+    Job job = Job::kNone;
+    std::atomic<bool> done{false};
+    BackupStreamFragment fragment{};
+    std::exception_ptr failure{}, job_error{};
+    std::string result{};
+    short ready = 0;
+    bool started = false, terminal = false, peer_input = false;
+};
 
 // A bounded output prefix. The worker collects it, and IdleIo can flush it
 // while a point statement runs. The mutex arbitrates access to the socket for
@@ -63,7 +94,6 @@ struct PipelineReply {
 inline constexpr std::size_t kWorkerReceiveWaitMs = 2U;
 
 struct WorkerState {
-    server_detail::SocketPoller backup_poller{1U};
     // Guarded by pending_clients_mutex_. A worker holding a connection
     // does not count toward free_workers_.
     bool holding = false;
@@ -113,9 +143,15 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     // Reclaim socket ownership. Only removal of the readiness registration can wait.
     void ReleasePipelineReply(const std::shared_ptr<PipelineReply>& reply);
     void ResetRequest(ServerConnection& connection, bool keep);
-    void StreamBackup(ServerConnection& connection, server_detail::SocketPoller& poller,
+    void PrepareBackup(ServerConnection& connection,
         const std::shared_ptr<StatementControl>& control,
-        const std::function<void(const BackupStreamWrite&)>& produce, bool& close_on_error);
+        const std::function<std::unique_ptr<BackupStreamSource>()>& prepare, bool& close_on_error);
+    bool ReleaseBackupInput(BackupInput& input);
+    void CancelPreparedBackup(ServerConnection& connection);
+    template <bool Measure> bool AdvanceBackup(ServerConnection& connection);
+    void QueueBackup(ServerConnection& connection, BackupOutput::Job job);
+    void RunBackupProducer();
+    void JoinBackupProducer();
     // Returns what Write kept once no reply or line is in progress.
     void ReleaseKept(ServerConnection& connection);
     // listing: a SHOW CONNECTIONS reply, charged to the listing reserve.
@@ -177,21 +213,14 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     // This thread only: connections that PumpCredits granted credit, and
     // those CheckStatements answered without returning them, to be served.
     std::vector<std::shared_ptr<ServerConnection>> granted_, touched_;
-    // A worker owns all reads/writes and the statement. The I/O owner only
-    // reports socket activity while that worker can be blocked on the cut.
-    struct BackupInput {
-        enum State { kWatching, kPeerInput, kReleased };
-        BackupInput(server_detail::SocketHandle socket, std::shared_ptr<StatementControl> control)
-            : socket(socket), control(std::move(control)) {}
-        const server_detail::SocketHandle socket;
-        const std::shared_ptr<StatementControl> control;
-        std::atomic<State> state{kWatching};
-        // The worker may release an unregistered input immediately. Once
-        // registered, the poller must remove it before the worker can leave.
-        std::mutex mutex;
-        std::condition_variable unregistered;
-        bool registered = false;
-    };
+    // During the cut a worker owns the connection, and IdleIo only checks for
+    // peer input. On success the same poller registration goes to the stream.
     std::vector<std::shared_ptr<BackupInput>> incoming_backup_inputs_;
+    std::mutex backup_mutex_;
+    std::condition_variable backup_ready_;
+    // The catalog's single-backup lease allows only one job at a time.
+    std::shared_ptr<ServerConnection> backup_job_{};
+    bool backup_stopping_ = false;
+    std::thread backup_producer_;
 };
 }  // namespace chunkdb
