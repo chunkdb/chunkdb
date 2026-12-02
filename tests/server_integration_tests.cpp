@@ -188,12 +188,11 @@ void CloseSocket(SocketHandle s) {
 #endif
 }
 
-bool IsWouldBlockError() {
+bool IsWouldBlockError(int code = chunkdb::server_detail::CurrentSocketErrorCode()) {
 #ifdef _WIN32
-    const int code = WSAGetLastError();
     return code == WSAEWOULDBLOCK || code == WSAETIMEDOUT;
 #else
-    return errno == EAGAIN || errno == EWOULDBLOCK;
+    return code == EAGAIN || code == EWOULDBLOCK;
 #endif
 }
 
@@ -405,6 +404,27 @@ std::string FailedLoginReply(Client& client, const std::string& user, const std:
     // The timed socket fixture needs an invalid proof without key derivation.
     client.SendBytes(chunkdb::test::WrongAuthBytes(first));
     return client.ReadLine();
+}
+
+template <typename Receive>
+bool WaitForPeerClose(std::chrono::milliseconds timeout, std::string& pending, Receive receive) {
+    const auto deadline = Clock::now() + timeout;
+    while (Clock::now() < deadline) {
+        std::array<char, 256> buffer;
+        const auto [received, error] = receive(buffer);
+        if (received == 0) return true;
+        if (received > 0) {
+            pending.append(buffer.data(), static_cast<std::size_t>(received));
+            continue;
+        }
+        if (chunkdb::server_detail::IsSocketInterruptedError(error)) continue;
+        if (IsWouldBlockError(error)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        return chunkdb::server_detail::IsSocketPeerCloseError(error);
+    }
+    return false;
 }
 
 class RawClient {
@@ -770,30 +790,10 @@ class RawClient {
     [[nodiscard]] const std::string& Received() const noexcept { return pending_; }
 
     bool WaitForClose(std::chrono::milliseconds timeout) {
-        const auto deadline = Clock::now() + timeout;
-
-        while (Clock::now() < deadline) {
-            char buffer[256];
-#ifdef _WIN32
-            const int read = recv(socket_, buffer, static_cast<int>(sizeof(buffer)), 0);
-#else
-            const ssize_t read = recv(socket_, buffer, sizeof(buffer), 0);
-#endif
-            if (read == 0) {
-                return true;
-            }
-            if (read > 0) {
-                pending_.append(buffer, static_cast<std::size_t>(read));
-                continue;
-            }
-            if (IsWouldBlockError()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                continue;
-            }
-            return true;
-        }
-
-        return false;
+        return WaitForPeerClose(timeout, pending_, [&](auto& buffer) {
+            const auto received = recv(socket_, buffer.data(), static_cast<int>(buffer.size()), 0);
+            return std::pair{received, received < 0 ? chunkdb::server_detail::CurrentSocketErrorCode() : 0};
+        });
     }
 
   private:
@@ -2647,6 +2647,31 @@ void TestStopPublicationGapClosesQueuedOwner() {
 
 void TestStopPeerClosePrecedesQueuedOwnerRelease() {
     CheckStopPublicationGap(true);
+}
+
+void TestRawClientCloseChecksReceiveErrors() {
+#ifdef _WIN32
+    constexpr int interrupted = WSAEINTR;
+    constexpr int reset = WSAECONNRESET;
+    constexpr int unexpected = WSAENOTSOCK;
+#else
+    constexpr int interrupted = EINTR;
+    constexpr int reset = ECONNRESET;
+    constexpr int unexpected = EBADF;
+#endif
+    std::string pending;
+    const auto wait = [&](const auto& errors) {
+        std::size_t attempts = 0U;
+        const bool closed = WaitForPeerClose(std::chrono::seconds(10), pending, [&](auto&) {
+            const int error = errors.at(attempts++);
+            return std::pair{error == 0 ? 0 : -1, error};
+        });
+        assert(attempts == errors.size());
+        return closed;
+    };
+    assert(wait(std::array{interrupted, 0}));
+    assert(wait(std::array{reset}));
+    assert(!wait(std::array{unexpected}));
 }
 
 void TestQueuedCancellationConsumesUserRate() {
@@ -11126,6 +11151,7 @@ int main(int argc, char** argv) {
         run("TestMonitorListsConnectionsWithoutControl", TestMonitorListsConnectionsWithoutControl);
         run("TestStopPublicationGapClosesQueuedOwner", TestStopPublicationGapClosesQueuedOwner);
         run("TestStopPeerClosePrecedesQueuedOwnerRelease", TestStopPeerClosePrecedesQueuedOwnerRelease);
+        run("TestRawClientCloseChecksReceiveErrors", TestRawClientCloseChecksReceiveErrors);
         run("TestOrdinaryWatchRateRepliesAreBounded", TestOrdinaryWatchRateRepliesAreBounded);
         run("TestExpiredQueueRetainsTransportOwner", TestExpiredQueueRetainsTransportOwner);
         run("TestStopDoesNotCloseQueuedReplyOwner", TestStopDoesNotCloseQueuedReplyOwner);

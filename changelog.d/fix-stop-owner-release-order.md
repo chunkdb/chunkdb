@@ -1,1 +1,1 @@
-- Stabilize the server shutdown test for a connection queued for a worker (#130)
+- Stabilize the queued-connection shutdown tests and make raw-client close checks reject unexpected socket errors (#130)
