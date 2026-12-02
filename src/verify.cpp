@@ -34,6 +34,7 @@
 #include "feed_prefix.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
+#include "replication_group.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -154,11 +155,12 @@ constexpr const char* kGroupOwnerName = "chunkdb.groups.owner";
 constexpr const char* kGroupObjectsName = "chunkdb.groups.objects";
 
 // Commit group owner state. A data directory and a standalone store with the
-// commit_groups feature claim only their canonical INACTIVE root here; object
-// and journal directories, and any of these names elsewhere, are not admitted
+// commit_groups feature claim only their canonical INACTIVE root here; object,
+// journal and counter artifacts, and any of these names elsewhere, are not admitted
 // by this build, which never publishes an ACTIVE owner.
 [[nodiscard]] bool IsGroupOwnerName(const std::string& name) {
-    return name == kGroupOwnerName || name == kGroupObjectsName || name == chunkdb::kCommitJournalDirectoryName;
+    return name == kGroupOwnerName || name == kGroupObjectsName || name == chunkdb::kCommitJournalDirectoryName ||
+        name == chunkdb::kCommitCounterName;
 }
 void ReportUnclaimedGroupOwner(VerifyCounters* counters, const std::filesystem::path& path) {
     Report(counters, false, "group_owner_unclaimed", path, "commit group owner state is not admitted by this build");
@@ -1190,6 +1192,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     bool check_tables = false;
     bool standalone = false;
     std::optional<chunkdb::CommitOwnerScope> owner_scope;
+    std::optional<chunkdb::DataDirManifest> manifest;
     try {
         const auto pending = chunkdb::CommitOwnerBootstrap::ReadPending(data_dir);
         const bool standalone_decision = pending && pending->kind == chunkdb::CommitOwnerBootstrapKind::kStandalone;
@@ -1220,7 +1223,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     }
     ++counters->checked;
     try {
-        const auto manifest = chunkdb::ReadDataDirManifest(data_dir);
+        manifest = chunkdb::ReadDataDirManifest(data_dir);
         if (!manifest.has_value()) {
             Report(
                 counters, true, "data_dir_manifest_missing", manifest_path,
@@ -1320,6 +1323,19 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
             name == chunkdb::kTableSwapPendingFileName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
+            continue;
+        }
+        if (name == chunkdb::kReplicationGenesisFileName) {
+            ++counters->checked;
+            try {
+                if (!manifest) throw std::runtime_error("bootstrap decision has no valid data-directory manifest");
+                if (!chunkdb::ReadReplicationDecision(data_dir, *manifest))
+                    throw std::runtime_error("bootstrap decision disappeared during verification");
+                Report(counters, false, "replication_recovery_pending", entry.path(),
+                    "genesis decision requires a managed server start to finish bootstrap");
+            } catch (const std::exception& error) {
+                Report(counters, true, "replication_pending_invalid", entry.path(), error.what());
+            }
             continue;
         }
         if (name == chunkdb::kCatalogRevisionFileName) {

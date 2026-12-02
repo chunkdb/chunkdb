@@ -80,6 +80,8 @@ struct TlsPair {
         SSL_set_bio(server.get(), server_bio, server_bio);
         SSL_set_bio(client.get(), client_bio, client_bio);
         connection.tls = server.get();
+        // This fixture enters the TLS phase directly, bypassing IdleIo::Initialize.
+        connection.handshake_deadline = Clock::now() + std::chrono::milliseconds(transport.config.client_io_timeout_ms);
         connection.phase = Phase::kTls;
     }
 

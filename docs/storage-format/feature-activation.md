@@ -20,7 +20,7 @@ The reader also accepts tag 1 for known features other than `commit_groups`. Tag
 Malformed bounds, reserved fields, ownership, identities, inventory, or checksums prevent publication.
 
 Recovery validates every target before changing a manifest, then unions the recorded bit into its registered owners.
-Directory-only migrations do not copy their bit into table manifests.
+Directory-only features such as migrations and `quorum_failover` do not copy their bit into table manifests.
 It preserves current schema, options, lineage, and other feature masks.
 Every replacement and affected directory is synced before the journal is removed and its parent directory is synced.
 

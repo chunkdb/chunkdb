@@ -13,6 +13,7 @@ namespace chunkdb {
 // Checked facts only; none of these values owns native recovery or publication.
 inline constexpr std::size_t kCommitOwnerEdgeKeyBytes = 49U;
 inline constexpr std::size_t kCommitCounterBytes = 96U;
+inline constexpr const char* kCommitCounterName = "chunkdb.groups.counter";
 
 struct CommitOwnerIdentity {
     std::uint64_t revision = 0U, commit_time_ms = 0U, schema_version = 0U;

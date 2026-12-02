@@ -309,7 +309,7 @@ void Unclaimed() {
     assert(counters.errors == 0U && counters.warnings == 3U && Count(table.str(), "group_owner_unclaimed") == 3U);
 }
 // A directory created by this build claims commit_groups and its INACTIVE root;
-// object and journal directories stay unclaimed, and a lost root is damage.
+// Objects, journals and counters stay unclaimed, and a lost root is damage.
 void ClaimedOwner() {
     test::ScopedTempDir directory("chunkdb-group-verify-claimed");
     const Path root = directory.path();
@@ -333,7 +333,11 @@ void ClaimedOwner() {
     Expect(check(), 0U, 0U);
     std::filesystem::create_directories(root / kObjects);
     std::filesystem::create_directories(root / "tables" / "t" / kJournals);
-    Expect(check(), 0U, 2U, "VERIFY warning group_owner_unclaimed");
+    Save(root / kCommitCounterName, Bytes{'c'});
+    const auto unclaimed = check();
+    Expect(unclaimed, 0U, 3U, "VERIFY warning group_owner_unclaimed");
+    assert(unclaimed.text.find(Quoted(root / kCommitCounterName)) != std::string::npos);
+    std::filesystem::remove(root / kCommitCounterName);
     std::filesystem::remove_all(root / kObjects);
     std::filesystem::remove_all(root / "tables" / "t" / kJournals);
     const auto owner = LoadFile(root / kRoot);

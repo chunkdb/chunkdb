@@ -29,7 +29,10 @@ struct WorkerState;
 class StatementControl;
 class ServerRequestTiming;
 struct FeedDeliveryTestHook;
-namespace server_detail { class ReceiveSpinCounter; }
+namespace server_detail {
+class ReceiveSpinCounter;
+class SocketPoller;
+}
 
 // The lowest TLS version a chunks:// listener accepts.
 enum class TlsMinVersion { k1_2, k1_3 };
@@ -74,10 +77,13 @@ struct ServerConfig {
 
 class ChunkServer {
   public:
-    ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine);
+    ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine,
+        std::shared_ptr<ssl_ctx_st> prepared_tls = {});
     ~ChunkServer();
 
     void Run();
+    // Requests shutdown and returns; the listening socket stays bound until Run()
+    // returns, so join the thread running Run() before binding the port again.
     void Stop();
 
     // Loads the TLS certificate chain and key again from their paths into a
@@ -104,6 +110,7 @@ class ChunkServer {
     friend class FeedIo;
     friend class IdleIo;
     friend struct FeedDeliveryTestAccess;
+    struct Listener;
     struct PendingClient {
         std::shared_ptr<ServerConnection> resumed{};
         std::shared_ptr<StatementControl> statement{};
@@ -123,16 +130,10 @@ class ChunkServer {
     std::atomic<FeedDeliveryTestHook*> delivery_test_hook_{nullptr};
     std::stop_source backup_stop_;
 
-#ifdef _WIN32
-    std::uintptr_t listen_socket_;
-#else
-    int listen_socket_;
-#endif
-
     // Null unless the server was built with TLS support and TLS is enabled.
     // Replaced by ReloadTls under tls_context_mutex_; a session takes its
     // own reference when it is created.
-    ssl_ctx_st* tls_context_ = nullptr;
+    std::shared_ptr<ssl_ctx_st> tls_context_{};
     std::mutex tls_context_mutex_;
 
 #ifdef _WIN32
@@ -143,13 +144,16 @@ class ChunkServer {
     std::vector<int> active_clients_;
 #endif
     std::mutex lifecycle_mutex_;
+    // Published under lifecycle_mutex_ while Run owns the listener. Stop can
+    // wake it, and Run unpublishes it before closing the sockets.
+    server_detail::SocketPoller* listener_poller_ = nullptr;
     // Under lifecycle_mutex_: the last Run failed; cleared when Run starts.
     bool run_failed_ = false;
     // Under lifecycle_mutex_: Stop was called. Run, before or while it binds
     // its listener, then returns without serving.
     bool stop_requested_ = false;
     // Signalled when Run publishes the listener, fails or sees a prior Stop,
-    // and when Stop interrupts an accept backoff.
+    // and when Stop is requested.
     std::condition_variable listening_cv_;
     std::mutex pending_clients_mutex_;
     std::mutex active_clients_mutex_;
