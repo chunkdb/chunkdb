@@ -903,7 +903,7 @@ ChunkState EmptyWalBase(const Geometry& geometry, const ChunkIndexRecord& record
 
 CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const std::filesystem::path& label,
     const StoreManifest& manifest, const Geometry& geometry, const CommitGroupMember& member,
-    const CommitGroupWalFrameVisitor& require_group = {}) {
+    const CommitGroupWalFrameVisitor& require_group = {}, const CommitGroupWalBoundaryVisitor& visit_boundary = {}) {
     const auto image_path = ChunkDataPath(label, geometry, member.coord);
     const auto large_path = image_path.parent_path();
     const auto large_name = large_path.filename().string();
@@ -960,7 +960,7 @@ CommitGroupRecoveryNativeProofs CheckRollbackProofs(const Native& table, const s
         std::istream input(&buffer);
         input.exceptions(std::ios_base::badbit);
         const auto replay = ReplayWalPrefixForEvidence(input, checked_wal_bytes, geometry, member.coord, member.table_epoch,
-            manifest.features, std::move(state), base.schema_version, require_group, certificate);
+            manifest.features, std::move(state), base.schema_version, require_group, certificate, visit_boundary);
         if (CommitOwnerIdentity{replay.revision, replay.commit_time_ms, replay.schema_version} !=
             CommitOwnerIdentity{member.revision, member.commit_time_ms, member.schema_version})
             Damage("replayed recovery member producing identity differs");
@@ -2104,24 +2104,14 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     return proofs;
 }
 
-void CommitOwnerArtifactIo::VerifyRecoveryMemberReplay(std::string_view table, const CommitGroupRecoveryMember& evidence,
-    std::uint64_t member_count, const CommitGroupWalFrameVisitor& require_earlier) const {
-    const auto& member = evidence.expected;
-    bool seen = false;
+void CommitOwnerArtifactIo::VerifyRecoveryCoordinateReplay(std::string_view table, const CommitGroupMember& member,
+    const CommitGroupWalFrameVisitor& require_group, const CommitGroupWalBoundaryVisitor& visit_boundary) const {
+    if (!require_group || !visit_boundary)
+        throw std::invalid_argument("recovery coordinate replay requires frame and boundary visitors");
     impl_->WithRecoveryProofTable(table, {member.table_epoch, member.dims, member.coord},
         [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
             RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
-            (void)CheckRollbackProofs(native_table, label, manifest, geometry, member, [&](const CommitGroupWalFrame& frame) {
-                if (frame.group.id != evidence.group) {
-                    require_earlier(frame);
-                    return;
-                }
-                if (frame.group.member_ordinal != evidence.ordinal || frame.group.member_count != member_count)
-                    Damage("recovery member frame count or ordinal differs from decision");
-                ValidateCommitGroupWalMember(member, frame);
-                seen = true;
-            });
-            if (!seen) Damage("missing exact recovery member from replay");
+            (void)CheckRollbackProofs(native_table, label, manifest, geometry, member, require_group, visit_boundary);
             RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
         });
 }
@@ -2235,12 +2225,12 @@ void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source
 }
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-    const CommitGroupLiveWalVisitor& visit_wal) const {
+    const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table) const {
     const auto& scope = impl_->scope;
     NativeArtifactBindings bindings;
     bindings.Directory("", impl_->root);
     std::set<StoreId> epochs;
-    const auto scan = [&](const Native& table, const std::filesystem::path& label) {
+    const auto scan = [&](const Native& table, const std::filesystem::path& label, std::string_view name) {
         RequireNoPendingMetadataAt(table, label);
         const auto bytes = ReadManifestAt(table, label, false);
         if (!bytes) Damage("missing table manifest during live WAL discovery");
@@ -2250,13 +2240,14 @@ crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGrou
         if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
         if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during live WAL discovery");
         bindings.Manifest(*bytes);
+        if (visit_table) visit_table(manifest.store_id, name);
         ScanTableWals(table, label, manifest, bindings, visit_frame, visit_wal);
         if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during live WAL discovery");
         RequireNoPendingMetadataAt(table, label);
     };
 
     if (scope.role == CommitOwnerRole::kStandalone) {
-        scan(impl_->root, impl_->directory);
+        scan(impl_->root, impl_->directory, {});
         return bindings.Finish();
     }
 
@@ -2281,7 +2272,7 @@ crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGrou
         for (const auto& name : ManagedTableNames(tables, true)) {
             const auto table = OpenChild(tables, name, true, false, false, false, label / name);
             bindings.Directory(name, table);
-            scan(table, label / name);
+            scan(table, label / name, name);
             RequireChildBinding(tables, table, name, true, label / name);
         }
         RequireChildBinding(impl_->root, tables, "tables", true, label);

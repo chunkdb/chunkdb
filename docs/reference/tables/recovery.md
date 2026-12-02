@@ -12,6 +12,7 @@ It removes interrupted creates, restores and drops for that name only with the e
 A catalog opened with the multiple-process option can share the writer lock with other shared-mode catalogs. An exclusive catalog open is refused while any shared writer holds the lock, and shared-mode opens are refused while an exclusive writer holds it. This exclusion requires each shared writer to run a version that takes the shared lock.
 Watches of a table that leaves service end with INTERNAL; watch it again after RECOVER TABLE to resume.
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
+Serving recovery refuses GROUP frames. This build creates INACTIVE commit-group owners. See [Commit group owner](../../storage-format/commit-group-owner.md).
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
 
 [Table reference index](../TABLES.md)

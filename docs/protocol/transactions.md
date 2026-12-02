@@ -1,7 +1,8 @@
 # Transaction protocol
 
 The `read_only_transactions` feature permits BEGIN READ ONLY and SCAN CHUNKS inside it.
-The on-disk `commit_groups` bit records a storage owner in the INACTIVE state. The existing [transaction commands](../reference/transactions/transaction-statements.md) can read several tables and write one table per transaction.
+The on-disk `commit_groups` bit records an INACTIVE storage owner in this build. See [Commit group owner](../storage-format/commit-group-owner.md).
+The [transaction commands](../reference/transactions/transaction-statements.md) can read several tables and write one table per transaction.
 Transaction changes use the existing [change pushes](watch-and-durable-slots.md#watch-and-durable-slots).
 
 `limits.txn_max_written_chunks` and `limits.txn_max_read_chunks` are the configured transaction chunk-count bounds.

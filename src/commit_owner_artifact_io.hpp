@@ -23,7 +23,6 @@ class CommitOwnerDirectoryContext;
 class CommitOwnerBootstrap;
 class CommitOwnerStoreAdmission;
 struct CommitOwnerBootstrapDecision;
-struct CommitGroupRecoveryMember;
 struct CommitGroupRecoveryNativeProofs;
 
 struct CommitOwnerRootArtifact {
@@ -140,13 +139,14 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] static CommitGroupScratchIo NewRecoveryScratch();
     [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal) const;
+        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
-    // Replay a changed member in private scratch. The caller binds the exact
-    // journal decision and requires every member's proof before its own replay.
-    void VerifyRecoveryMemberReplay(std::string_view table, const CommitGroupRecoveryMember& member,
-        std::uint64_t member_count, const CommitGroupWalFrameVisitor& require_earlier) const;
+    // Replay one coordinate through its last required changed member in
+    // private scratch. The caller matches every GROUP frame, rollback base
+    // and certified boundary against the entire scheduled dependency closure.
+    void VerifyRecoveryCoordinateReplay(std::string_view table, const CommitGroupMember& last,
+        const CommitGroupWalFrameVisitor& require_group, const CommitGroupWalBoundaryVisitor& visit_boundary) const;
     void ScanObservationWalGroups(std::string_view table, const CommitOwnerObservation& capsule,
         const CommitGroupWalFrameVisitor& visit) const;
     void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
