@@ -10,7 +10,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)
 - [HELLO capabilities](protocol/hello-features.md)
-- [ENABLE FEATURE replies](reference/tables/feature-activation.md)
+- [ENABLE FEATURE replies and error precedence](reference/tables/feature-activation.md)
 - [Statement and reply deadlines](protocol/deadlines.md)
 - [Transaction protocol](protocol/transactions.md)
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)

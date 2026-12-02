@@ -6,9 +6,13 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <istream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/wal_append_stream.hpp"
@@ -22,6 +26,30 @@ inline constexpr std::string_view kSharedDurabilitySegment = "segment-0000000000
 // exclusive table ownership. May resume a matching empty segment left by
 // interrupted preparation. A marked table requires its segment at open.
 void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+
+struct SharedDurabilityWal {
+    std::unique_ptr<std::istream> input{};
+    std::uint64_t bytes = 0U;
+    bool needs_repair = false;
+};
+
+// An offline observation. The table must stay exclusively owned or
+// quiescent, and a WAL view must be consumed before the plan is destroyed.
+class SharedDurabilityRecovery {
+  public:
+    SharedDurabilityRecovery(const std::filesystem::path& table, const Geometry& geometry,
+        const StoreId& epoch, FeatureFlags features);
+    ~SharedDurabilityRecovery();
+    [[nodiscard]] std::vector<ChunkCoord> RedoCoordinates() const;
+    [[nodiscard]] SharedDurabilityWal OpenWal(const ChunkCoord& coord,
+        std::optional<std::uint64_t> rollback_cut = std::nullopt) const;
+    [[nodiscard]] bool has_torn_group() const noexcept;
+    [[nodiscard]] std::uint64_t Recover(const std::function<void(const std::filesystem::path&)>& note_unsynced);
+
+  private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 class SharedDurabilityLog {
   public:
@@ -73,6 +101,7 @@ struct SharedDurabilityLogTestHook {
     // Queued runs with the queue lock held. It must not wait for a writer.
     virtual void Queued() noexcept = 0;
     virtual void BeforeSync() noexcept = 0;
+    virtual void BeforeWalReplace(const std::filesystem::path&) {}
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;
 #endif

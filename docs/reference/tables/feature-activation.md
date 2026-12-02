@@ -14,7 +14,7 @@ COMMIT makes its writes [durable in every table mode](../../durability/write-ack
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 `secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
-The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. Server activation is unavailable.
+The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. A writable single-process catalog returns `feature_unavailable` for this name before checking the directory's activation prerequisite or any table fence.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.

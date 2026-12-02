@@ -12,7 +12,7 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
 | PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
 
-Writers on different chunks of a marked table can share one log sync. A failed log sync fences the table. A successful FLUSH WAL still syncs the tracked native WALs and directory entries. The feature is unavailable through server activation. See [Shared durability log](../storage-format/shared-durability-log.md).
+Writers on different chunks of a marked table can share one log sync. An acknowledgement requires a synced complete group. On restart, an incomplete final group and unmatched tentative native frames are discarded. A failed log sync fences the table. A successful FLUSH WAL still syncs the tracked native WALs and directory entries. The feature is unavailable through server activation. See [Shared durability log](../storage-format/shared-durability-log.md).
 
 A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
 

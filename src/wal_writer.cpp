@@ -551,8 +551,18 @@ void ChunkStore::FlushWalBatch(
     // ordinary mutation cannot leave its records durable.
     const std::uint64_t pre_flush_size = CurrentWalFileSize(chunk);
     const bool share_sync = mode == WalFlushMode::kOrdinary && force_sync && shared_durability_log_ != nullptr;
-    if (share_sync && chunk->pending_wal_flush_updates != 1U)
-        throw std::logic_error("shared durability requires one ordinary mutation per chunk append");
+    if (share_sync) {
+        if (chunk->pending_wal_flush_updates != 1U)
+            throw std::logic_error("shared durability requires one ordinary mutation per chunk append");
+        auto& frame = chunk->wal_batch;
+        frame[20U] |= static_cast<std::uint8_t>(kWalFrameSharedDurability);
+        const auto crc_at = kWalFrameFixedHeaderSize + ReadLe16(frame, 22U);
+        auto crc = Crc32(frame.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize);
+        for (std::size_t byte = 0U; byte < kWalFrameHeaderCrcSize; ++byte) {
+            frame[crc_at + byte] = static_cast<std::uint8_t>(crc);
+            crc >>= 8U;
+        }
+    }
 
     std::optional<FeedWalPrefixIndex::Prepared> prefix;
     if (feed_slots_ && feed_slots_->ArchiveRequired())

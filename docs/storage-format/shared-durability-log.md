@@ -1,13 +1,13 @@
 # Shared durability log
 
-The table manifest incompat bit `0x10000` claims this log for its table epoch. This implementation admits an explicitly prepared writer in `fsync-wal` or `fsync-checkpoint` with an inactive standalone commit owner and exclusive process ownership. New tables omit the bit. Catalogs, read-only opens and offline verification refuse a marked table. The initial segment is published and synced with its directory before publishing the manifest bit. A missing claimed directory or segment, a linked segment or an unexpected directory entry is damage.
+The table manifest incompat bit `0x10000` claims this log for its table epoch. This implementation admits an explicitly prepared writer in `fsync-wal` or `fsync-checkpoint` with an inactive standalone commit owner and exclusive process ownership. New tables omit the bit. Catalog and online read-only admission are unavailable for marked tables. Offline `chunkdb_verify` checks a quiescent marked standalone table.
 
-The log is `.chunkdb.durability/segment-0000000000000001` relative to the table directory. This implementation retains this one segment from byte zero and limits its length to the maximum signed stream offset. All integers are little-endian.
+The log is `.chunkdb.durability/segment-0000000000000001` relative to the table directory. The initial segment and its directory are synced before publishing the manifest bit. A missing claimed directory or segment, a linked segment or an unexpected directory entry is damage. This implementation retains this one segment from byte zero and limits its length to the maximum signed stream offset. All integers are little-endian.
 
 | Segment offset | Encoding | Value |
 |---|---|---|
 | 0 | 4 bytes | ASCII `CKDL` |
-| 4 | u16 | Version 1 |
+| 4 | u16 | Version 2 |
 | 6 | u8 | Table dimensions |
 | 7 | u8 | Zero |
 | 8 | 16 bytes | Table epoch |
@@ -15,20 +15,41 @@ The log is `.chunkdb.durability/segment-0000000000000001` relative to the table 
 | 32 | u32 | Zero |
 | 36 | u32 | CRC32 over bytes 0 through 35 |
 
-Records are consecutive, starting at byte 40.
+One or more consecutive groups may follow the 40-byte segment header. The 24-byte group header contains the fields below.
+
+| Group header offset | Encoding | Value |
+|---|---|---|
+| 0 | 4 bytes | ASCII `CKDG` |
+| 4 | u64 | Group header offset from the beginning of the segment |
+| 12 | u64 | Number of record bytes in the group |
+| 20 | u32 | CRC32 over bytes 0 through 19 of the group header |
+
+The record bytes contain one or more consecutive records.
 
 | Record offset | Encoding | Value |
 |---|---|---|
 | 0 | 4 bytes | ASCII `CKDR` |
 | 4 | i64, i64, i64 | Regular chunk x, y and z. In 2D, z is zero. |
-| 28 | u64 | Byte boundary from the beginning of the native WAL. Zero denotes its first frame and implies the native header. |
+| 28 | u64 | Byte boundary from the beginning of the native WAL. Zero means the first frame starts immediately after the native header. |
 | 36 | u32 | Payload size, at most 256 MiB |
 | 40 | u32 | CRC32 over bytes 0 through 39 of the record |
-| 44 | payload size bytes | One complete ordinary [WAL frame](wal-frames.md), when the size is positive |
-| 44 + payload size | u32 | CRC32 of the frame bytes, present only when the size is positive |
+| 44 | payload size bytes | One complete ordinary [WAL frame](wal-frames.md) with flag `0x2`, when the size is positive |
 
-A record with zero payload size and zero boundary covers every preceding record for its coordinate. There is no payload or trailer. A checkpoint first syncs the native WAL and its required directories, then syncs the coverage record before replacing the replay base or removing the WAL. The next WAL for the same chunk may reuse the same byte offsets.
+The 20-byte group footer begins immediately after the record bytes.
 
-Startup checks the segment and finds the latest coverage record per chunk. A short final record header or body, or a failed frame-payload checksum at the segment end, is cut at the start of that record and the cut is synced. A complete record header with invalid framing, a body checksum failure before the end of the segment, or a checksum-valid invalid WAL frame refuses recovery.
+| Group footer offset | Encoding | Value |
+|---|---|---|
+| 0 | 4 bytes | ASCII `CKDE` |
+| 4 | u64 | Group header offset from the beginning of the segment |
+| 12 | u32 | CRC32 over the complete group header and all its record bytes |
+| 16 | u32 | CRC32 over bytes 0 through 15 of the group footer |
 
-In record order the writer checks each uncovered frame against the native WAL at its logged boundary. A byte-identical frame is skipped and its native artifact is tracked for a later barrier. A repair requires a checked prefix ending at the logged boundary, or interrupted creation or absence for the first frame. It refuses a different intact native frame at that offset. It restores the logged bytes, rebuilding the native header if necessary and preserving any bytes beyond the repaired range. It syncs the repaired native file and its directory entries before native WAL replay. Frames in an interrupted log record contribute no redo.
+A record with zero payload size and zero boundary covers every preceding record for its coordinate through the latest preceding shared revision. A checkpoint first syncs the native WAL and its required directories, then syncs the coverage record before replacing the replay base or removing the WAL. The next WAL for the same chunk may reuse the same byte offsets.
+
+Startup checks complete groups in order. It discards an incomplete or checksum-invalid final group as a unit even if later bytes of that group survive. A damaged group followed by another checked group boundary, or an invalid record inside a checksum-valid group, refuses recovery. Writer recovery syncs the accepted segment prefix before allowing further appends.
+
+For each native WAL, recovery merges uncovered redo at the logged offsets and validates the resulting frame boundaries. A byte-identical native frame needs no repair. A different intact frame at that offset is damage. A missing or interrupted header can be reconstructed when the first redo has no preceding data frame. Retained native-only frames are synced before further appends or use a previously synced rollback boundary. A complete native frame with flag `0x2` outside checkpoint coverage requires checked redo. An unmatched marked tail is discarded. Pending conditional and transaction rollback intents bound the native prefix and retain responsibility for their rejected suffixes.
+
+Recovery writes the repaired ranges in place for a single-link WAL. A WAL with multiple links is repaired by one synced, bounded streaming replacement that preserves the pinned inode. Recovery syncs repaired files and their required directories before native replay. The verifier checks the same merged state and reports pending repair without writing either file.
+
+Version 1 of the segment was a development format. This implementation refuses it.

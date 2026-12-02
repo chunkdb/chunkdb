@@ -4,12 +4,17 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
+#include <streambuf>
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "chunk_check.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "shared_file_input.hpp"
@@ -20,9 +25,13 @@ namespace chunkdb {
 namespace {
 
 constexpr std::size_t kSegmentHeaderBytes = 40U;
+constexpr std::size_t kGroupHeaderBytes = 24U;
+constexpr std::size_t kGroupFooterBytes = 20U;
 constexpr std::size_t kRecordHeaderBytes = 44U;
 constexpr std::size_t kChecksumBytes = 4U;
 constexpr std::array<std::uint8_t, 4> kSegmentMagic{'C', 'K', 'D', 'L'};
+constexpr std::array<std::uint8_t, 4> kGroupMagic{'C', 'K', 'D', 'G'};
+constexpr std::array<std::uint8_t, 4> kGroupEndMagic{'C', 'K', 'D', 'E'};
 constexpr std::array<std::uint8_t, 4> kRecordMagic{'C', 'K', 'D', 'R'};
 constexpr auto kMaxSegmentBytes = static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
 
@@ -43,7 +52,7 @@ void PutLe(std::span<std::uint8_t> bytes, std::uint64_t value) {
 
 std::vector<std::uint8_t> SegmentHeader(const StoreId& epoch, std::uint8_t dims) {
     std::vector<std::uint8_t> bytes(kSegmentMagic.begin(), kSegmentMagic.end());
-    WriteLe16(bytes, 1U);
+    WriteLe16(bytes, 2U);
     bytes.push_back(dims);
     bytes.push_back(0U);
     bytes.insert(bytes.end(), epoch.begin(), epoch.end());
@@ -81,35 +90,121 @@ void RequireRecordExtent(const std::filesystem::path& path, std::uint8_t dims, c
         BadLog(path, "invalid record extent or coordinate");
 }
 
-template <typename Visit>
-std::uint64_t ScanRecords(SharedFileHandle& input, std::uint64_t size, const std::filesystem::path& path,
-    std::uint8_t dims, const Visit& visit) {
-    std::vector<std::uint8_t> header(kRecordHeaderBytes), frame, trailer(kChecksumBytes);
+struct GroupExtent {
+    std::uint64_t records_end = 0U;
+    std::uint64_t end = 0U;
+    std::uint32_t checksum = 0U;
+};
+
+std::optional<GroupExtent> ReadGroupExtent(SharedFileHandle& input, const std::filesystem::path& path,
+    std::uint64_t start, std::uint64_t size) {
+    constexpr auto envelope_bytes = kGroupHeaderBytes + kGroupFooterBytes;
+    if (size - start < envelope_bytes + kRecordHeaderBytes) return {};
+    std::vector<std::uint8_t> head(kGroupHeaderBytes), tail(kGroupFooterBytes);
+    ReadExact(input, start, head, path);
+    if (!std::equal(kGroupMagic.begin(), kGroupMagic.end(), head.begin()) ||
+        ReadLe64(head, 4U) != start || ReadLe32(head, 20U) != Crc32(head.data(), 20U)) return {};
+    const auto body_bytes = ReadLe64(head, 12U);
+    if (body_bytes < kRecordHeaderBytes || body_bytes > size - start - envelope_bytes) return {};
+    const auto records_end = start + kGroupHeaderBytes + body_bytes;
+    ReadExact(input, records_end, tail, path);
+    if (!std::equal(kGroupEndMagic.begin(), kGroupEndMagic.end(), tail.begin()) ||
+        ReadLe64(tail, 4U) != start || ReadLe32(tail, 16U) != Crc32(tail.data(), 16U)) return {};
+    return GroupExtent{records_end, records_end + kGroupFooterBytes, ReadLe32(tail, 12U)};
+}
+
+std::uint32_t GroupChecksum(SharedFileHandle& input, const std::filesystem::path& path,
+    std::uint64_t start, std::uint64_t end) {
+    std::array<std::uint8_t, 64U * 1024U> buffer;
+    std::uint32_t crc = 0U;
+    while (start < end) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(end - start, buffer.size()));
+        ReadExact(input, start, std::span(buffer).first(count), path);
+        crc = Crc32Extend(crc, buffer.data(), count);
+        start += count;
+    }
+    return crc;
+}
+
+bool HasLaterGroup(SharedFileHandle& input, const std::filesystem::path& path, std::uint64_t at, std::uint64_t size) {
+    constexpr std::size_t kBlock = 64U * 1024U;
+    std::array<std::uint8_t, kBlock + kGroupHeaderBytes - 1U> buffer;
+    auto budget = size - at;
+    while (at < size) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(size - at, buffer.size()));
+        ReadExact(input, at, std::span(buffer).first(count), path);
+        const auto step = std::min(count, kBlock);
+        for (std::size_t i = 0U; i < step && i + kGroupHeaderBytes <= count; ++i) {
+            const auto* candidate = buffer.data() + i;
+            if (!std::equal(kGroupMagic.begin(), kGroupMagic.end(), candidate)) continue;
+            std::array<std::uint8_t, 8> position;
+            PutLe(position, at + i);
+            if (!std::equal(position.begin(), position.end(), candidate + kGroupMagic.size())) continue;
+            if (budget < kGroupHeaderBytes + kGroupFooterBytes)
+                BadLog(path, "later group candidate checks exceed the remaining byte budget");
+            budget -= kGroupHeaderBytes + kGroupFooterBytes;
+            if (ReadGroupExtent(input, path, at + i, size)) return true;
+        }
+        at += step;
+    }
+    return false;
+}
+
+struct RedoFrame {
+    std::uint64_t wal_at = 0U;
+    std::uint64_t log_at = 0U;
+    std::uint64_t end = 0U;
+    std::uint64_t revision = 0U;
+};
+
+struct ChunkRedo {
+    std::uint64_t last_revision = 0U;
+    std::uint64_t covered_revision = 0U;
+    std::vector<RedoFrame> frames;
+};
+
+std::uint64_t ScanGroups(SharedFileHandle& input, const std::filesystem::path& path, std::uint64_t size,
+    const Geometry& geometry, FeatureFlags features, std::map<ChunkCoord, ChunkRedo>& redo) {
+    std::vector<std::uint8_t> header(kRecordHeaderBytes), frame;
     auto at = static_cast<std::uint64_t>(kSegmentHeaderBytes);
     while (at < size) {
-        const auto left = size - at;
-        if (left < header.size()) return at;
-        ReadExact(input, at, header, path);
-        if (!std::equal(kRecordMagic.begin(), kRecordMagic.end(), header.begin()) ||
-            ReadLe32(header, 40U) != Crc32(header.data(), 40U)) BadLog(path, "invalid record header");
-        const ChunkCoord coord{std::bit_cast<std::int64_t>(ReadLe64(header, 4U)),
-            std::bit_cast<std::int64_t>(ReadLe64(header, 12U)), std::bit_cast<std::int64_t>(ReadLe64(header, 20U))};
-        const auto boundary = ReadLe64(header, 28U);
-        const auto length = ReadLe32(header, 36U);
-        RequireRecordExtent(path, dims, coord, boundary, length);
-        const auto extent = kRecordHeaderBytes + (length == 0U ? 0U : length + kChecksumBytes);
-        if (extent > left) return at;
-        frame.resize(length);
-        if (length != 0U) {
-            ReadExact(input, at + kRecordHeaderBytes, frame, path);
-            ReadExact(input, at + kRecordHeaderBytes + length, trailer, path);
-            if (ReadLe32(trailer, 0U) != Crc32(frame.data(), frame.size())) {
-                if (extent == left) return at;
-                BadLog(path, "invalid record checksum before end of segment");
-            }
+        const auto group = ReadGroupExtent(input, path, at, size);
+        if (!group || GroupChecksum(input, path, at, group->records_end) != group->checksum) {
+            if (HasLaterGroup(input, path, group ? group->end : at + 1U, size))
+                BadLog(path, "damaged group precedes a later checked group boundary");
+            return at;
         }
-        visit(at, coord, boundary, frame);
-        at += extent;
+        auto record = at + kGroupHeaderBytes;
+        while (record < group->records_end) {
+            if (group->records_end - record < header.size()) BadLog(path, "short record header in checked group");
+            ReadExact(input, record, header, path);
+            if (!std::equal(kRecordMagic.begin(), kRecordMagic.end(), header.begin()) ||
+                ReadLe32(header, 40U) != Crc32(header.data(), 40U)) BadLog(path, "invalid record header in checked group");
+            const ChunkCoord coord{std::bit_cast<std::int64_t>(ReadLe64(header, 4U)),
+                std::bit_cast<std::int64_t>(ReadLe64(header, 12U)), std::bit_cast<std::int64_t>(ReadLe64(header, 20U))};
+            const auto boundary = ReadLe64(header, 28U);
+            const auto length = ReadLe32(header, 36U);
+            RequireRecordExtent(path, geometry.dims(), coord, boundary, length);
+            record += header.size();
+            if (length > group->records_end - record) BadLog(path, "record extends past its checked group");
+            auto& chunk = redo[coord];
+            if (length == 0U) {
+                chunk.covered_revision = chunk.last_revision;
+                std::vector<RedoFrame>{}.swap(chunk.frames);
+                continue;
+            }
+            frame.resize(length);
+            ReadExact(input, record, frame, path);
+            const auto info = InspectFeedFrame(frame, geometry, features);
+            if (ReadLe16(frame, 20U) != kWalFrameSharedDurability || info.revision <= chunk.last_revision)
+                BadLog(path, "invalid shared WAL frame flag or revision");
+            const auto wal_at = std::max<std::uint64_t>(boundary, ChunkWalHeaderBytes(geometry.dims()));
+            if (!chunk.frames.empty() && wal_at < chunk.frames.back().end) BadLog(path, "overlapping redo ranges");
+            chunk.frames.push_back({wal_at, record, wal_at + length, info.revision});
+            chunk.last_revision = info.revision;
+            record += length;
+        }
+        at = group->end;
     }
     return at;
 }
@@ -168,115 +263,329 @@ bool HasIntactFrame(SharedFileHandle& input, std::uint64_t at, std::uint64_t siz
     return ReadLe32(trailer, 0U) == checksum;
 }
 
-void CopyRange(SharedFileHandle& input, std::uint64_t at, std::uint64_t end,
-    const std::filesystem::path& path, const AtomicFileSink& sink) {
-    std::array<std::uint8_t, 64U * 1024U> buffer;
-    while (at < end) {
-        const auto bytes = std::span(buffer).first(static_cast<std::size_t>(std::min<std::uint64_t>(end - at, buffer.size())));
-        ReadExact(input, at, bytes, path);
-        sink(bytes);
-        at += bytes.size();
-    }
-}
+// A checked view of one WAL, backed by its native bytes and the log. Only
+// ranges that require repair are patched. The same view is used by verify.
+class RecoveryWal final : public std::istream {
+  public:
+    struct Patch {
+        std::uint64_t at = 0U;
+        std::uint64_t end = 0U;
+        std::uint64_t log_at = 0U;
+    };
 
-// Returns true for a repair and false for a byte-identical native frame.
-bool RestoreFrame(const std::filesystem::path& table, const std::filesystem::path& path, const Geometry& geometry,
-    const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord, std::uint64_t boundary,
-    const std::vector<std::uint8_t>& frame) {
-    RequireNoPathLinks(table, path.lexically_relative(table));
-    const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
-    const auto offset = std::max<std::uint64_t>(boundary, header_bytes);
-    const auto frame_end = offset + frame.size();
-    const bool present = std::filesystem::exists(path);
-    auto keep = std::uint64_t{0};
-    if (present) {
-        SharedFileHandle input(path);
-        const auto size = input.Size();
-        if (size >= frame_end) {
-            std::vector<std::uint8_t> header(header_bytes);
-            ReadExact(input, 0U, header, path);
-            if (ReadLe32(header, header_bytes - kChecksumBytes) == Crc32(header.data(), header_bytes - kChecksumBytes)) {
-                ValidateWalHeader(header, coord, epoch, features, geometry.dims());
-                if (FrameMatches(input, offset, frame, path)) return false;
+    class Buffer final : public std::streambuf {
+      public:
+        Buffer(const std::filesystem::path& path, SharedFileHandle& segment)
+            : path(path), segment(segment) {
+            if (std::filesystem::exists(path)) {
+                native.emplace(path);
+                native_bytes = native->Size();
+                extent = native_bytes;
             }
         }
-        {
-            SharedFileInput wal(path);
-            const auto scan = ScanCommitGroupWal(wal, std::min(size, offset), geometry, coord, epoch, features,
-                [](const CommitGroupWalFrame&) { throw std::runtime_error("shared durability log requires an inactive group owner"); });
-            keep = scan.complete_bytes;
-            if (keep != offset && !(boundary == 0U && scan.end == CommitGroupWalEnd::kInterruptedCreation))
-                BadLog(path, "no checked native WAL prefix at the required redo boundary");
+
+        void Read(std::uint64_t at, std::span<std::uint8_t> output) {
+            auto patch = std::upper_bound(patches.begin(), patches.end(), at,
+                [](auto offset, const Patch& range) { return offset < range.end; });
+            while (!output.empty()) {
+                const auto range_end = at + static_cast<std::uint64_t>(output.size());
+                if (patch != patches.end() && patch->at <= at) {
+                    const auto count = static_cast<std::size_t>(std::min(range_end, patch->end) - at);
+                    if (patch->at == 0U)
+                        std::copy_n(header.data() + static_cast<std::size_t>(at), count, output.data());
+                    else
+                        ReadExact(segment, patch->log_at + at - patch->at, output.first(count), path);
+                    if (count == patch->end - at) ++patch;
+                    at += count;
+                    output = output.subspan(count);
+                    continue;
+                }
+                const auto end = patch == patches.end() ? range_end : std::min(range_end, patch->at);
+                if (!native || end > native_bytes) BadLog(path, "missing native WAL prefix for redo");
+                const auto count = static_cast<std::size_t>(end - at);
+                ReadExact(*native, at, output.first(count), path);
+                at = end;
+                output = output.subspan(count);
+            }
         }
-        if (size > offset && HasIntactFrame(input, offset, size, path) &&
-            (size < frame_end || !FrameMatches(input, offset, frame, path)))
-            BadLog(path, "different intact native WAL frame at the required redo boundary");
-        if (size > frame_end) {
-            // Unsynced native pages can survive out of order. Preserve later
-            // bytes at their offsets while repairing precisely the logged range.
-            (void)CleanupAtomicTmpArtifacts(path);
-            AtomicWriteStream(path, [&](const AtomicFileSink& sink) {
-                if (keep == 0U) sink(BuildWalHeader(coord, epoch, features, geometry.dims()));
-                else CopyRange(input, 0U, keep, path, sink);
-                sink(frame);
-                CopyRange(input, frame_end, size, path, sink);
-            }, true, true, nullptr, nullptr, false);
-            SyncDirectoryPath(table);
-            return true;
+
+        const std::filesystem::path path;
+        SharedFileHandle& segment;
+        std::optional<SharedFileHandle> native;
+        std::vector<std::uint8_t> header;
+        std::vector<Patch> patches;
+        std::uint64_t native_bytes = 0U;
+        std::uint64_t extent = 0U;
+
+      protected:
+        std::streamsize xsgetn(char* data, std::streamsize requested) override {
+            if (requested <= 0) return 0;
+            const auto count = std::min<std::uint64_t>(static_cast<std::uint64_t>(requested), extent - position_);
+            Read(position_, {reinterpret_cast<std::uint8_t*>(data), static_cast<std::size_t>(count)});
+            position_ += count;
+            return static_cast<std::streamsize>(count);
         }
-    } else if (boundary != 0U) {
-        BadLog(path, "missing native WAL prefix for redo");
+
+        pos_type seekoff(off_type offset, std::ios::seekdir dir, std::ios::openmode mode) override {
+            if ((mode & std::ios::in) == 0) return pos_type(off_type(-1));
+            const auto base = dir == std::ios::beg ? 0U : (dir == std::ios::cur ? position_ : extent);
+            if (offset < -static_cast<off_type>(base) || offset > static_cast<off_type>(extent - base))
+                return pos_type(off_type(-1));
+            position_ = static_cast<std::uint64_t>(static_cast<off_type>(base) + offset);
+            return pos_type(static_cast<off_type>(position_));
+        }
+
+        pos_type seekpos(pos_type position, std::ios::openmode mode) override {
+            return seekoff(static_cast<off_type>(position), std::ios::beg, mode);
+        }
+
+      private:
+        std::uint64_t position_ = 0U;
+    };
+
+    RecoveryWal(const std::filesystem::path& path, SharedFileHandle& segment)
+        : std::istream(nullptr), buffer(path, segment) {
+        rdbuf(&buffer);
+        exceptions(std::ios::badbit);
     }
 
-    const auto parent = path.parent_path();
-    EnsureDirectoryPathExists(parent, true);
-    if (present) (void)ResizeWalPreservingLinks(path, keep, true);
-    WalAppendStream output(path, std::ios::binary | std::ios::app);
-    if (!output.is_open()) throw BuildWalOpenError(path, output.error());
-    if (keep == 0U) AppendBytes(output, path, BuildWalHeader(coord, epoch, features, geometry.dims()));
-    AppendBytes(output, path, frame);
-    FlushBytes(output, path);
-    output.close();
-    if (!output.good()) throw BuildErrnoError("close recovered WAL", path, output.error());
-    SyncFilePath(path);
-    SyncDirectoryPath(parent);
-    SyncDirectoryPath(table);
-    return true;
+    Buffer buffer;
+    bool sync_native_prefix = false;
+    bool pending_rollback = false;
+
+    [[nodiscard]] bool needs_repair() const {
+        return !buffer.patches.empty() || (!pending_rollback && buffer.extent != buffer.native_bytes);
+    }
+};
+
+std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table, SharedFileHandle& segment,
+    const Geometry& geometry, const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord,
+    const ChunkRedo& redo, std::optional<std::uint64_t> rollback_cut) {
+    const auto path = ChunkWalPath(table, geometry, coord);
+    RequireNoPathLinks(table, path.lexically_relative(table));
+    auto wal = std::make_unique<RecoveryWal>(path, segment);
+    auto& bytes = wal->buffer;
+    const auto header_size = ChunkWalHeaderBytes(geometry.dims());
+    if (bytes.native_bytes > kMaxSegmentBytes) BadLog(path, "native WAL size exceeds stream limit");
+    if (!bytes.native && redo.frames.empty()) return nullptr;
+
+    if (rollback_cut) {
+        if (!redo.frames.empty() && redo.frames.back().end > *rollback_cut)
+            BadLog(path, "rollback boundary would discard a complete shared redo group member");
+        wal->pending_rollback = true;
+        bytes.extent = std::min(bytes.extent, *rollback_cut);
+        if (*rollback_cut == 0U) return wal;
+    }
+
+    if (!redo.frames.empty() && redo.frames.front().wal_at == header_size) {
+        const auto native_header = bytes.native
+            ? bytes.native->ReadAt(0U, static_cast<std::size_t>(std::min<std::uint64_t>(header_size, bytes.native_bytes)))
+            : std::vector<std::uint8_t>{};
+        if (native_header.size() == header_size &&
+            ReadLe32(native_header, header_size - kChecksumBytes) == Crc32(native_header.data(), header_size - kChecksumBytes)) {
+            ValidateWalHeader(native_header, coord, epoch, features, geometry.dims());
+        } else {
+            if (!IsInterruptedWalCreation(native_header, coord, epoch, geometry.dims()))
+                BadLog(path, "damaged native WAL header");
+            bytes.header = BuildWalHeader(coord, epoch, features, geometry.dims());
+            bytes.patches.push_back({0U, header_size, 0U});
+            bytes.extent = std::max<std::uint64_t>(bytes.extent, header_size);
+        }
+    }
+
+    std::vector<std::uint8_t> frame;
+    for (const auto& entry : redo.frames) {
+        if (entry.wal_at > bytes.extent) BadLog(path, "missing native WAL prefix for redo");
+        frame.resize(static_cast<std::size_t>(entry.end - entry.wal_at));
+        ReadExact(segment, entry.log_at, frame, path);
+        if (bytes.native && entry.end <= bytes.native_bytes && FrameMatches(*bytes.native, entry.wal_at, frame, path))
+            continue;
+        if (bytes.native && entry.wal_at < bytes.native_bytes &&
+            HasIntactFrame(*bytes.native, entry.wal_at, bytes.native_bytes, path))
+            BadLog(path, "different intact native WAL frame at the required redo boundary");
+        bytes.patches.push_back({entry.wal_at, entry.end, entry.log_at});
+        bytes.extent = std::max(bytes.extent, entry.end);
+    }
+
+    std::optional<std::uint64_t> tentative_tail;
+    std::size_t matched_redo = 0U;
+    CommitGroupWalSchema schema(geometry);
+    const auto scan = ScanCommitGroupWal(*wal, bytes.extent, schema, coord, epoch, features,
+        [&](const CommitGroupWalFrame&) { BadLog(path, "shared durability requires an inactive group owner"); },
+        [&](auto at, auto revision, auto flags) {
+            if (tentative_tail) BadLog(path, "unlogged shared frame precedes a later native frame");
+            if (matched_redo < redo.frames.size() && at == redo.frames[matched_redo].wal_at) {
+                if (flags != kWalFrameSharedDurability || revision != redo.frames[matched_redo].revision)
+                    BadLog(path, "checked WAL frame differs from its redo identity");
+                ++matched_redo;
+            } else if (flags == kWalFrameSharedDurability && revision > redo.covered_revision) {
+                tentative_tail = at;
+            } else if (flags != kWalFrameSharedDurability) {
+                wal->sync_native_prefix = true;
+            }
+        });
+    if (matched_redo != redo.frames.size()) BadLog(path, "redo does not start on checked native WAL boundaries");
+    bytes.extent = tentative_tail.value_or(scan.complete_bytes);
+    if (rollback_cut && bytes.extent != *rollback_cut)
+        BadLog(path, "pending rollback cut is not a checked native WAL boundary");
+    wal->clear();
+    wal->seekg(0);
+    return wal;
 }
 
-std::uint64_t RecoverLog(const std::filesystem::path& path, const std::filesystem::path& table,
-    const Geometry& geometry, const StoreId& epoch, FeatureFlags features,
-    const std::function<void(const std::filesystem::path&)>& note_unsynced) {
-    SharedFileHandle input(path);
-    const auto size = input.Size();
-    if (size < kSegmentHeaderBytes || size > kMaxSegmentBytes ||
-        input.ReadAt(0U, kSegmentHeaderBytes) != SegmentHeader(epoch, geometry.dims()))
-        BadLog(path, "invalid segment header or size");
-
-    std::map<ChunkCoord, std::uint64_t> covered;
-    const auto end = ScanRecords(input, size, path, geometry.dims(),
-        [&](auto at, const auto& coord, auto, const auto& frame) {
-            if (frame.empty()) covered[coord] = at;
-            else if (InspectFeedFrame(frame, geometry, features).gc) BadLog(path, "unexpected collection frame");
-        });
-    const auto checked = ScanRecords(input, end, path, geometry.dims(),
-        [&](auto at, const auto& coord, auto boundary, const auto& frame) {
-            const auto coverage = covered.find(coord);
-            if (frame.empty() || (coverage != covered.end() && at < coverage->second)) return;
-            const auto wal = ChunkWalPath(table, geometry, coord);
-            if (!RestoreFrame(table, wal, geometry, epoch, features, coord, boundary, frame))
-                note_unsynced(wal);
-        });
-    if (checked != end) BadLog(path, "segment changed during recovery");
-    input.Close();
-    if (end != size) {
-        std::filesystem::resize_file(path, end);
-        SyncFilePath(path);
+void WriteRanges(RecoveryWal::Buffer& bytes, std::uint64_t at, std::uint64_t end, const AtomicFileSink& sink) {
+    std::array<std::uint8_t, 64U * 1024U> buffer;
+    while (at < end) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(end - at, buffer.size()));
+        const auto range = std::span(buffer).first(count);
+        bytes.Read(at, range);
+        sink(range);
+        at += count;
     }
-    return end;
+}
+
+void RepairWal(const std::filesystem::path& table, RecoveryWal& wal) {
+    auto& bytes = wal.buffer;
+    const auto& path = bytes.path;
+    const auto parent = path.parent_path();
+    EnsureDirectoryPathExists(parent, true);
+    if (!bytes.native || std::filesystem::hard_link_count(path) > 1U) {
+        (void)CleanupAtomicTmpArtifacts(path);
+        AtomicWriteStream(path, [&](const AtomicFileSink& sink) {
+            const auto extent = wal.pending_rollback ? std::max(bytes.extent, bytes.native_bytes) : bytes.extent;
+            WriteRanges(bytes, 0U, extent, sink);
+            bytes.native.reset();
+#ifdef CHUNKDB_FAILPOINTS
+            if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeWalReplace(path);
+#endif
+        }, true, true, nullptr, nullptr, false);
+    } else {
+        bytes.native.reset();
+        std::fstream output(path, std::ios::in | std::ios::out | std::ios::binary);
+        if (!output) BadLog(path, "cannot open native WAL for range repair");
+        for (const auto& patch : bytes.patches) {
+            output.seekp(static_cast<std::streamoff>(patch.at));
+            WriteRanges(bytes, patch.at, patch.end, [&](auto range) {
+                output.write(reinterpret_cast<const char*>(range.data()), static_cast<std::streamsize>(range.size()));
+                if (!output) BadLog(path, "cannot write native WAL repair range");
+            });
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SHARED_REDO_RANGE_ONCE")) {
+                output.flush();
+                ExitAbruptly(86);
+            }
+        }
+        output.close();
+        if (!output) BadLog(path, "cannot close repaired native WAL");
+        // Extending writes already grew the file; a tail trim changes its extent.
+        if (!wal.pending_rollback && bytes.extent < bytes.native_bytes)
+            std::filesystem::resize_file(path, bytes.extent);
+        SyncFilePath(path);
+        SyncDirectoryPath(parent);
+    }
+    SyncDirectoryPath(table);
+}
+
+std::filesystem::path AdmitSegmentPath(const std::filesystem::path& table) {
+    const auto directory = table / kSharedDurabilityDirectory;
+    const auto path = directory / kSharedDurabilitySegment;
+    RequirePlainPath(directory, true);
+    RequirePlainPath(path);
+    if (std::filesystem::hard_link_count(path) != 1U) BadLog(path, "segment has another link");
+    for (const auto& entry : std::filesystem::directory_iterator(directory))
+        if (entry.path().filename() != path.filename()) BadLog(entry.path(), "unexpected segment entry");
+    return path;
 }
 
 }  // namespace
+
+struct SharedDurabilityRecovery::State {
+    State(const std::filesystem::path& root, const Geometry& configured_geometry, const StoreId& table_epoch,
+        FeatureFlags admitted_features)
+        : table(root), geometry(configured_geometry), epoch(table_epoch), features(admitted_features),
+          path(AdmitSegmentPath(table)), segment(std::in_place, path), size(segment->Size()) {
+        if (size < kSegmentHeaderBytes || size > kMaxSegmentBytes ||
+            segment->ReadAt(0U, kSegmentHeaderBytes) != SegmentHeader(epoch, geometry.dims()))
+            BadLog(path, "invalid segment header or size");
+        end = ScanGroups(*segment, path, size, geometry, features, redo);
+    }
+
+    std::unique_ptr<RecoveryWal> Plan(const ChunkCoord& coord, std::optional<std::uint64_t> rollback_cut) {
+        const auto it = redo.find(coord);
+        const ChunkRedo no_redo;
+        return PlanWal(table, *segment, geometry, epoch, features, coord, it == redo.end() ? no_redo : it->second,
+            rollback_cut);
+    }
+
+    const std::filesystem::path table;
+    const Geometry& geometry;
+    const StoreId epoch;
+    const FeatureFlags features;
+    const std::filesystem::path path;
+    std::optional<SharedFileHandle> segment;
+    std::uint64_t size;
+    std::uint64_t end = 0U;
+    std::map<ChunkCoord, ChunkRedo> redo;
+};
+
+SharedDurabilityRecovery::SharedDurabilityRecovery(const std::filesystem::path& table, const Geometry& geometry,
+    const StoreId& epoch, FeatureFlags features) : state_(std::make_unique<State>(table, geometry, epoch, features)) {}
+
+SharedDurabilityRecovery::~SharedDurabilityRecovery() = default;
+
+std::vector<ChunkCoord> SharedDurabilityRecovery::RedoCoordinates() const {
+    std::vector<ChunkCoord> coords;
+    for (const auto& [coord, chunk] : state_->redo)
+        if (!chunk.frames.empty()) coords.push_back(coord);
+    return coords;
+}
+
+SharedDurabilityWal SharedDurabilityRecovery::OpenWal(const ChunkCoord& coord, std::optional<std::uint64_t> rollback_cut) const {
+    auto view = state_->Plan(coord, rollback_cut);
+    if (!view) return {};
+    const auto bytes = view->buffer.extent;
+    const auto pending = view->needs_repair();
+    return {.input = std::move(view), .bytes = bytes, .needs_repair = pending};
+}
+
+bool SharedDurabilityRecovery::has_torn_group() const noexcept {
+    return state_->end != state_->size;
+}
+
+std::uint64_t SharedDurabilityRecovery::Recover(const std::function<void(const std::filesystem::path&)>& note_unsynced) {
+    auto& state = *state_;
+    const auto cuts = ReadWalRollbackCuts(state.table, state.geometry, state.epoch);
+    if (has_torn_group()) {
+        state.segment.reset();
+        std::filesystem::resize_file(state.path, state.end);
+        state.segment.emplace(state.path);
+    }
+    // A complete group can survive a process crash solely in the kernel
+    // cache. Establish its durability before accepting dependent appends.
+    SyncFilePath(state.path);
+    state.size = state.end;
+
+    const auto redo = RedoCoordinates();
+    const auto native = ChunkFileCoordinates(state.table, state.geometry, [] {});
+    std::vector<ChunkCoord> coords;
+    std::set_union(redo.begin(), redo.end(), native.begin(), native.end(), std::back_inserter(coords));
+    for (const auto& coord : coords) {
+        const auto it = state.redo.find(coord);
+        const auto cut = cuts.find(coord);
+        auto wal = state.Plan(coord, cut == cuts.end() ? std::nullopt : std::optional{cut->second});
+        if (!wal) continue;
+        if (wal->needs_repair()) {
+            RepairWal(state.table, *wal);
+        } else if (wal->sync_native_prefix && !wal->pending_rollback) {
+            const auto& path = wal->buffer.path;
+            SyncFilePath(path);
+            SyncDirectoryPath(path.parent_path());
+            SyncDirectoryPath(state.table);
+        } else if (it != state.redo.end() && !it->second.frames.empty()) {
+            note_unsynced(wal->buffer.path);
+        }
+    }
+    return state.end;
+}
 
 void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims) {
     const auto directory = table / kSharedDurabilityDirectory;
@@ -303,13 +612,7 @@ SharedDurabilityLog::SharedDurabilityLog(const std::filesystem::path& table, con
     const std::function<void(const std::filesystem::path&)>& note_unsynced)
     : path_(table / kSharedDurabilityDirectory / kSharedDurabilitySegment), dims_(geometry.dims()),
       fenced_(fenced), syncs_(syncs), synced_writes_(synced_writes) {
-    const auto directory = path_.parent_path();
-    RequirePlainPath(directory, true);
-    RequirePlainPath(path_);
-    if (std::filesystem::hard_link_count(path_) != 1U) BadLog(path_, "segment has another link");
-    for (const auto& entry : std::filesystem::directory_iterator(directory))
-        if (entry.path().filename() != path_.filename()) BadLog(entry.path(), "unexpected segment entry");
-    end_ = RecoverLog(path_, table, geometry, epoch, features, note_unsynced);
+    end_ = SharedDurabilityRecovery(table, geometry, epoch, features).Recover(note_unsynced);
     stream_.open(path_, std::ios::binary | std::ios::app, true);
     if (!stream_.is_open()) throw BuildWalOpenError(path_, stream_.error());
     if (stream_.size() != end_) BadLog(path_, "segment length changed during open");
@@ -330,28 +633,45 @@ void SharedDurabilityLog::Cover(const ChunkCoord& coord) {
 }
 
 void SharedDurabilityLog::WriteGroup(const Request* first) {
-    auto next_end = end_;
-    std::uint64_t writes = 0U;
+    if (kGroupHeaderBytes + kGroupFooterBytes > kMaxSegmentBytes - end_)
+        BadLog(path_, "segment size limit exceeded");
+    const auto remaining = kMaxSegmentBytes - end_ - kGroupHeaderBytes - kGroupFooterBytes;
+    std::uint64_t body_bytes = 0U, writes = 0U;
+    for (auto* request = first; request != nullptr; request = request->next) {
+        const auto extent = kRecordHeaderBytes + request->frame.size();
+        if (extent > remaining - body_bytes) BadLog(path_, "segment size limit exceeded");
+        body_bytes += extent;
+        if (!request->frame.empty()) ++writes;
+    }
+    std::array<std::uint8_t, kGroupHeaderBytes> header;
+    std::copy(kGroupMagic.begin(), kGroupMagic.end(), header.begin());
+    PutLe(std::span(header).subspan(4U, 8U), end_);
+    PutLe(std::span(header).subspan(12U, 8U), body_bytes);
+    PutLe(std::span(header).last(kChecksumBytes), Crc32(header.data(), 20U));
+
+    auto checksum = std::uint32_t{0};
+    const auto append = [&](std::span<const std::uint8_t> bytes) {
+        AppendBytes(stream_, path_, bytes);
+        checksum = Crc32Extend(checksum, bytes.data(), bytes.size());
+    };
+    append(header);
     for (auto* request = first; request != nullptr; request = request->next) {
         const auto frame = request->frame;
-        const auto header = RecordHeader(request->coord, request->boundary, frame.size());
-        const auto extent = header.size() + (frame.empty() ? 0U : frame.size() + kChecksumBytes);
-        if (extent > kMaxSegmentBytes - next_end) BadLog(path_, "segment size limit exceeded");
-        AppendBytes(stream_, path_, header);
-        if (!frame.empty()) {
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_TORN_RECORD_ONCE")) {
-                AppendBytes(stream_, path_, frame.first(frame.size() / 2U));
-                FlushBytes(stream_, path_);
-                ExitAbruptly(86);
-            }
-            AppendBytes(stream_, path_, frame);
-            std::array<std::uint8_t, kChecksumBytes> trailer;
-            PutLe(trailer, Crc32(frame.data(), frame.size()));
-            AppendBytes(stream_, path_, trailer);
-            ++writes;
+        append(RecordHeader(request->coord, request->boundary, frame.size()));
+        if (frame.empty()) continue;
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_TORN_RECORD_ONCE")) {
+            append(frame.first(frame.size() / 2U));
+            FlushBytes(stream_, path_);
+            ExitAbruptly(86);
         }
-        next_end += extent;
+        append(frame);
     }
+    std::array<std::uint8_t, kGroupFooterBytes> footer;
+    std::copy(kGroupEndMagic.begin(), kGroupEndMagic.end(), footer.begin());
+    PutLe(std::span(footer).subspan(4U, 8U), end_);
+    PutLe(std::span(footer).subspan(12U, 4U), checksum);
+    PutLe(std::span(footer).last(kChecksumBytes), Crc32(footer.data(), 16U));
+    AppendBytes(stream_, path_, footer);
     FlushBytes(stream_, path_);
 #ifdef CHUNKDB_FAILPOINTS
     if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeSync();
@@ -360,7 +680,7 @@ void SharedDurabilityLog::WriteGroup(const Request* first) {
     SyncFilePath(path_);
 #endif
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_AFTER_SYNC_ONCE");
-    end_ = next_end;
+    end_ += kGroupHeaderBytes + body_bytes + kGroupFooterBytes;
     if (writes != 0U) {
         synced_writes_.fetch_add(writes, std::memory_order_relaxed);
         syncs_.fetch_add(1U, std::memory_order_relaxed);

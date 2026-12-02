@@ -158,10 +158,12 @@ std::optional<StoreManifest> ReadManifestOrRequireNewStore(
 }
 
 FeatureFlags StoreOpenFeatures(const StoreConfig& config, const StoreManifest& manifest) {
-    if (config.access_mode == AccessMode::kReadWrite && config.acquire_process_lock &&
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U &&
+        config.access_mode == AccessMode::kReadWrite && config.acquire_process_lock &&
         !config.allow_multiple_processes && !config.commit_owner_context && !config.wal_archive &&
         config.durability_mode != DurabilityMode::kRelaxed && !manifest.follower &&
-        manifest.commit_owner && manifest.commit_owner->role == CommitOwnerRole::kStandalone)
+        manifest.commit_owner && manifest.commit_owner->role == CommitOwnerRole::kStandalone &&
+        DecodeTableOptions(manifest.options).durability_mode != DurabilityMode::kRelaxed)
         return kKnownFeatures;
     return kCommonOpenFeatures;
 }

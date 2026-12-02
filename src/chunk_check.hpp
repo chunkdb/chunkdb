@@ -14,6 +14,8 @@
 
 namespace chunkdb {
 
+class SharedDurabilityRecovery;
+
 class CheckTableShutdownError : public std::runtime_error {
   public:
     CheckTableShutdownError() : std::runtime_error("CHECK TABLE stopped: the server is shutting down") {}
@@ -68,7 +70,7 @@ using ChunkPresenceVisitor = std::function<void(const std::filesystem::path&, st
     const std::optional<ChunkIndexRecord>& retained, std::optional<std::uint64_t> wal_cut = std::nullopt,
     bool check_wal = true, std::optional<std::uint64_t> wal_bytes = std::nullopt,
     const std::function<void()>& read_checkpoint = {}, const ChunkPresenceVisitor& visit_presence = {},
-    ChunkState* state = nullptr);
+    ChunkState* state = nullptr, const SharedDurabilityRecovery* shared_redo = nullptr);
 
 // The coordinates of the chunks with an image or a WAL in the table
 // directory `table_dir`, in ascending order. Listing takes no lock.

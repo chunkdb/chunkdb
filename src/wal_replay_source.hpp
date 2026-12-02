@@ -50,6 +50,6 @@ void ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const Geometry& g
 
 CommitGroupWalScan ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void(const CommitGroupWalFrame&)>& visit);
+    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked);
 
 }  // namespace chunkdb::wal_detail
