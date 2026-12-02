@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -53,6 +54,15 @@ class WakeChannel {
     std::atomic<bool> signaled_{false};
     // Owner-only: whether the wake channel may hold unread bytes.
     bool wake_readable_ = true;
+};
+
+class SocketPollError : public std::runtime_error {
+  public:
+    explicit SocketPollError(int code);
+    [[nodiscard]] int code() const noexcept { return code_; }
+
+  private:
+    int code_;
 };
 
 // A wait over a list of sockets given anew to each call.
