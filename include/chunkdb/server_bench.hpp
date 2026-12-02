@@ -97,6 +97,7 @@ struct Args {
     // ends: the open connections the server carries beside the measured ones.
     std::size_t idle_connections = 0;
     bool show_help = false;
+    bool background_maintenance = false;
 };
 
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,
@@ -125,6 +126,14 @@ struct RequestStageResult {
     double p50_us = 0.0;
     double p99_us = 0.0;
     double max_us = 0.0;
+};
+
+struct SlowRequestStorage {
+    std::size_t client = 0U;
+    std::size_t request = 0U;
+    double latency_us = 0.0;
+    double execution_us = 0.0;
+    std::vector<std::pair<std::string, double>> phases{};
 };
 
 struct ReceiveSpinReport {
@@ -177,6 +186,7 @@ struct ScenarioResult {
     double latency_max_ms = 0.0;
     std::vector<std::pair<double, double>> percentiles_ms;
     std::vector<RequestStageResult> request_stages{};
+    std::vector<SlowRequestStorage> slow_request_storage{};
     std::optional<ReceiveSpinReport> client_recv_spin{};
     std::size_t payload_bytes = 0;
     std::string payload_label;
@@ -232,6 +242,7 @@ struct BenchmarkReport {
     // --system-stats in spawn mode: seconds from Stop until the store closed.
     std::optional<double> server_close_s;
     bool report_cpu = false;
+    bool background_maintenance = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
     std::vector<ScenarioResult> results;

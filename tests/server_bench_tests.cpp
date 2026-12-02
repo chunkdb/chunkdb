@@ -34,6 +34,7 @@
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
 #include "server_bench_watch_clock.hpp"
+#include "request_storage_timing.hpp"
 #include "slot_watch.hpp"
 
 #ifdef _WIN32
@@ -305,6 +306,18 @@ void TestPipelineBurst() {
     }
 }
 
+void TestNestedStorageTiming() {
+    using chunkdb::RequestStoragePhase;
+    chunkdb::RequestStorageTiming timing;
+    const chunkdb::RequestStorageTiming::Clock::time_point start{};
+    const auto saved = timing.Enter(RequestStoragePhase::kCheckpointPublish, start);
+    const auto publish = timing.Enter(RequestStoragePhase::kSync, start + std::chrono::milliseconds(2));
+    timing.Enter(publish, start + std::chrono::milliseconds(9));
+    timing.Enter(saved, start + std::chrono::milliseconds(10));
+    assert(timing.elapsed[static_cast<std::size_t>(RequestStoragePhase::kCheckpointPublish)] == std::chrono::milliseconds(3));
+    assert(timing.elapsed[static_cast<std::size_t>(RequestStoragePhase::kSync)] == std::chrono::milliseconds(7));
+}
+
 void TestRequestTiming() {
     using namespace chunkdb::server_bench;
     assert(ParseArgs({"bench"}).request_timing_every == 0U);
@@ -340,6 +353,7 @@ void TestRequestTiming() {
     }
     assert(RenderJsonReport(report).find("\"client_send_to_first_byte\":{\"samples\":5,\"p50_us\":") != std::string::npos);
     assert(RenderJsonReport(report).find("\"max_us\":") != std::string::npos);
+    assert(RenderJsonReport(report).find("\"slow_request_storage\":[") != std::string::npos);
     assert(RenderHumanReport(report).find("server_execution samples=5 p50_us=") != std::string::npos);
 
     auto single = args;
@@ -2193,6 +2207,7 @@ int main(int argc, char** argv) {
     TestSpawnGeometryFlagValidation();
     TestSpawnGeometryWithWideBlockWrites();
     TestPipelineBurst();
+    TestNestedStorageTiming();
     TestRequestTiming();
     TestReceiveSpinOptions();
     TestRequestTimingOnTimeout();

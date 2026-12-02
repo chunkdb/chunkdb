@@ -28,7 +28,6 @@ Clients classify errors by code and structured keys and preserve unknown keys.
 CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found false; nothing changes.
 
 `BUSY reason=large_chunk_cache_full` means a new large-chunk cache container could not fit in the shared pool; the request applied no mutation.
-`BUSY reason=checkpoint_backlog` means a relaxed ordinary write found its chunk at the checkpoint backlog bound while waiting for a checkpoint to start. The request applied no mutation.
 
 VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH include `current`, the chunk or schema version; schema rejection also includes `actual` and `table`.
 RATE_LIMITED authentication bans include remaining `retry_after_ms`.

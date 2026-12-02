@@ -1533,7 +1533,7 @@ void DeferredCheckpointResumesAfterBackup() {
     ScopedTempDir temp("chunkdb-backup-resume-checkpoint");
     const auto root = std::filesystem::canonical(temp.path());
     auto config = Config(root / "source");
-    config.relaxed_write_maintenance = true;
+    config.background_maintenance = true;
     config.default_options.checkpoint_update_interval = 2U;
     TableCatalog catalog(config);
     (void)feed_test::CreateDefault(catalog);
@@ -1550,6 +1550,8 @@ void DeferredCheckpointResumesAfterBackup() {
     store.ArmCheckpointBeforeWalRemovalPauseForTests();
     WriteCounter(store, {0, 0}, 9U);
     BackupTestAccess::WaitForDeferredCheckpoint(store);
+    for (std::uint64_t value = 10U; value <= 17U; ++value) WriteCounter(store, {0, 0}, value);
+    BackupTestAccess::CheckEvictionRunsWhileCheckpointDeferred(store);
     assert(!std::filesystem::exists(image));
     pause.Release();
     (void)backup.get();
@@ -1560,7 +1562,7 @@ void DeferredCheckpointResumesAfterBackup() {
     store.WalBarrier();
     assert(std::filesystem::exists(image));
     assert(store.RuntimeStats().background_checkpoints == 1U);
-    assert(ReadCounter(store, {0, 0}) == 9U);
+    assert(ReadCounter(store, {0, 0}) == 17U);
 }
 
 int main(int argc, char** argv) {

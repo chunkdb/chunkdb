@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -326,11 +327,6 @@ class ChunkCacheFullError : public std::runtime_error {
     ChunkCacheFullError() : std::runtime_error("large-chunk cache capacity reached") {}
 };
 
-class CheckpointBacklogError : public std::runtime_error {
-  public:
-    CheckpointBacklogError() : std::runtime_error("chunk checkpoint backlog limit reached") {}
-};
-
 // A write refused before it changed anything because the disk is nearly full
 // (--min-free-disk-bytes) or the table reached its max_disk_bytes option.
 class DiskFullError : public std::runtime_error {
@@ -455,8 +451,8 @@ struct StoreConfig {
     // holder has published, and refuses while its creation is unfinished, so a
     // caller that holds its own lock passes it here.
     const ProcessLock* bootstrap_process_lock = nullptr;
-    // The server reserves revisions at open and queues due ordinary relaxed checkpoints.
-    bool relaxed_write_maintenance = false;
+    // Move the first relaxed revision reservation to table open.
+    bool prime_relaxed_clock = false;
     // Diagnostic wall time for checkpoint and batch I/O phases.
     bool measure_io_phases = false;
 };
@@ -1576,7 +1572,8 @@ class ChunkStore {
         // Commit time (Unix ms) of the mutation that produced `version`; zero
         // when unknown.
         std::uint64_t commit_time_ms = 0;
-        bool background_checkpoint_failed = false;
+        std::exception_ptr checkpoint_error{};
+        bool ordinary_checkpoint_queued = false;
         // A background checkpoint is replacing this chunk's image and WAL
         // without holding `mutex` (CheckpointChunk). Until it ends, ordinary
         // writes change only memory and the batch, and every other change
@@ -2305,6 +2302,10 @@ class ChunkStore {
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
     [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool retain_if_full = false);
+    [[nodiscard]] bool BackgroundRelaxedCheckpoints() const noexcept {
+        return background_maintenance_ && durability_mode_ == DurabilityMode::kRelaxed;
+    }
+    void QueueRelaxedCheckpointLocked(const ChunkCoord& coord, RegularChunk& chunk);
     void ForgetQueuedCheckpoint(const ChunkCoord& chunk_coord);
     void WakeBackgroundCheckpoints();
     void DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept;
@@ -2319,9 +2320,10 @@ class ChunkStore {
     void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
     // Waits at the hard bound while a checkpoint owns the chunk's files.
-    // The relaxed server refuses writes at the bound when work is queued.
+    // At the bound after a relaxed checkpoint failure, retries or queues
+    // the checkpoint and can report its error before a new mutation.
     void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
-        const RegularChunk& chunk);
+        const std::shared_ptr<RegularChunk>& owner);
     template <typename Ready>
     void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
@@ -2655,7 +2657,7 @@ class ChunkStore {
     std::atomic<bool> feed_watchers_active_{false};
     std::shared_ptr<class FeedSlots> feed_slots_;
 
-    const bool relaxed_write_maintenance_ = false;
+    const bool prime_relaxed_clock_ = false;
     const bool measure_io_phases_ = false;
     std::atomic<std::uint64_t> stats_inline_checkpoint_us_{0};
     std::atomic<std::uint64_t> stats_background_checkpoint_us_{0};

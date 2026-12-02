@@ -17,6 +17,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
+#include "request_storage_timing.hpp"
 #include "durability_io.hpp"
 #include "shared_file_input.hpp"
 #include "change_feed.hpp"
@@ -456,6 +457,7 @@ void ChunkStore::AdvanceVersionClockCeilingLocked(std::unique_lock<std::mutex>& 
 }
 
 void ChunkStore::StartVersionClockExtension(std::uint64_t ceiling) {
+    const RequestStorageTimer timing(RequestStoragePhase::kClockWait);
     std::lock_guard lock(version_clock_mutex_);
     StartVersionClockExtensionLocked(ceiling);
 }
@@ -599,6 +601,7 @@ std::uint64_t ChunkStore::NextChunkVersion() {
     while (true) {
         const std::uint64_t ceiling = version_clock_ceiling_.load(std::memory_order_acquire);
         if (candidate >= ceiling) {
+            const RequestStorageTimer wait(RequestStoragePhase::kClockWait);
             // Reserved range exhausted: wait for a higher durable ceiling
             // before issuing any token at or above it. Throws, leaving the
             // clock unchanged, when the write fails or no higher ceiling
@@ -664,6 +667,7 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
         return;
     }
     if (durability_poisoned_.load(std::memory_order_acquire)) return;
+    const RequestStorageTimer timing(RequestStoragePhase::kClockWait);
     std::unique_lock lock(version_clock_mutex_);
     const std::uint64_t next = revision + 1;
     while (version_clock_.load(std::memory_order_relaxed) <= revision &&

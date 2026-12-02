@@ -62,18 +62,19 @@ See [artifact formats](artifacts/README.md) for stored results.
 
 ### Relaxed world latency budget
 
-Run the pair on the same idle machine. Set `TMPDIR` to an existing private directory on the filesystem being measured. The driver alternates build order and saves JSON and stderr for every run in a new output directory. It exits nonzero if a benchmark fails or any candidate run records a request at or above 100 ms. Use the paired benchmark runner for this wall-clock budget.
+Run on the paired benchmark machine with `TMPDIR` on the filesystem being measured. Start with an identical-binary noise floor, then compare the two builds with the same window and profile settings. The comparator saves the raw reports and fails if any candidate run exceeds 100 ms. The noise floor applies that limit to both sides and is retained even if it exceeds the limit.
 
 ```bash
-TMPDIR=/path/on/benchmark-volume python3 scripts/bench/check_relaxed_world_latency.py \
-  before/build/chunkdb_server_bench after/build/chunkdb_server_bench relaxed-world --runs 12
-TMPDIR=/path/on/benchmark-volume python3 scripts/bench/check_relaxed_world_latency.py \
-  before/build/chunkdb_server_bench after/build/chunkdb_server_bench relaxed-world-sustained --profile sustained --runs 12
+export TMPDIR=/path/on/benchmark-volume
+build/chunkdb_budget_compare before/build before/build --noise-floor --window-id WINDOW \
+  --profiles relaxed-world-tail,relaxed-world-sustained --runs 12 --json noise.json
+build/chunkdb_budget_compare before/build after/build --noise-reference noise.json --window-id WINDOW \
+  --profiles relaxed-world-tail,relaxed-world-sustained --runs 12 --json latency.json --markdown latency.md
 ```
 
-The default profile reproduces the 200,000-request run. The sustained profile runs 1,600,000 requests to cross the original relaxed revision ceiling after warm-up. It also fails if either side reports zero completed revision extensions inside any measured window.
+`relaxed-world-tail` reproduces the 200,000-request workload. `relaxed-world-sustained` runs 1,600,000 requests to cross the candidate's first reserved ceiling after warm-up. Both use 16 clients and workers, and the sustained profile requires a completed revision extension inside each measured window.
 
-For diagnosis, repeat with a new output directory and `--request-timing 1` to collect maximum latency in each sampled stage. The sampling changes the workload cost. Compare the system counters and request timings separately from the throughput budget. The underlying command reproduces #437 with a fresh spawned server.
+For diagnosis, append `--request-timing 1 --output json` to the command below. `slow_request_storage` reports sampled requests of at least 100 ms with separate wall times for file writes, syncs, checkpoint publication, clock waits, storage lock waits, other WAL drain work, and unmeasured execution. The counters charge nested phases only once. To isolate checkpoint scheduling, repeat with `--background-maintenance` on the same build and retain both reports. Keep full sampling out of the uninstrumented throughput comparison.
 
 ```bash
 build/chunkdb_server_bench --server-mode spawn --port 0 --tests world --keyspace 2048 \

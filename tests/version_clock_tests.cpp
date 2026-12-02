@@ -160,7 +160,7 @@ void TestWritersBelowTheCeilingDoNotWait() {
 void TestRelaxedServerReservesTheFirstRangeBeforeWriting() {
     chunkdb::test::ScopedTempDir dir("chunkdb-version-clock-prime");
     auto config = Config(dir.path());
-    config.relaxed_write_maintenance = true;
+    config.prime_relaxed_clock = true;
     std::uint64_t first_ceiling = 0U;
     {
         chunkdb::ChunkStore store(config);
@@ -263,7 +263,7 @@ void SetFailpoint(const char* key) {
 void TestFailedStartupReservationLeavesCleanTableReadable() {
     chunkdb::test::ScopedTempDir dir("chunkdb-version-clock-failed-open");
     auto config = Config(dir.path());
-    config.relaxed_write_maintenance = true;
+    config.prime_relaxed_clock = true;
     {
         chunkdb::ChunkStore store(config);
         store.SetBlockBits(0, 0, "10101");

@@ -1748,7 +1748,8 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
 // A failure snapshot includes every available interval and each incomplete
 // sampled request. Successful runs wait for the last send return publication.
 std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientRequestTiming>& clients,
-    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr) {
+    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr,
+    std::vector<SlowRequestStorage>* slow_storage = nullptr) {
     constexpr std::array names{
         "server_poll_ready_to_parsed", "server_recv_return_to_parsed", "server_parsed_to_execution",
         "server_execution", "server_reply_built_to_write_return", "client_send_to_first_byte",
@@ -1782,6 +1783,24 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
             add(12, c.send_return, c.validated);
             add(13, s.built, s.send_started);
             add(14, s.write_attempt, s.written);
+            if (slow_storage && c.send_return && c.validated && s.executing && s.built &&
+                *c.validated - *c.send_return >= std::chrono::milliseconds(100)) {
+                constexpr std::array<std::string_view, RequestStorageTiming::kPhases> phase_names{
+                    "file_write_us", "sync_us", "checkpoint_publish_us", "clock_wait_us", "chunk_lock_wait_us",
+                    "checkpoint_ownership_wait_us", "checkpoint_publish_wait_us", "wal_stream_wait_us", "wal_drain_other_us",
+                };
+                SlowRequestStorage row{.client = id, .request = c.request,
+                    .latency_us = TimingUs(*c.send_return, *c.validated),
+                    .execution_us = TimingUs(*s.executing, *s.built)};
+                double measured = 0.0;
+                for (std::size_t phase = 0; phase < phase_names.size(); ++phase) {
+                    const double elapsed = std::chrono::duration<double, std::micro>(s.storage.elapsed[phase]).count();
+                    row.phases.emplace_back(phase_names[phase], elapsed);
+                    measured += elapsed;
+                }
+                row.phases.emplace_back("unmeasured_execution_us", std::max(0.0, row.execution_us - measured));
+                slow_storage->push_back(std::move(row));
+            }
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }
@@ -2237,7 +2256,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.max_in_flight = max_in_flight.load(std::memory_order_relaxed);
     result.request_bursts = request_bursts;
     if (args.client_recv_spin_us) result.client_recv_spin = SpinReport(client_spin);
-    if (timing) result.request_stages = SummarizeRequestTiming(client_timings, std::chrono::milliseconds(args.io_timeout_ms));
+    if (timing) result.request_stages = SummarizeRequestTiming(client_timings,
+        std::chrono::milliseconds(args.io_timeout_ms), nullptr, &result.slow_request_storage);
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     for (const auto& watch : watches) watch->Unwatch();
@@ -2443,6 +2463,8 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (!args.archive_dir.empty() && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--archive-dir requires --server-mode spawn");
+    if (args.background_maintenance && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--background-maintenance requires --server-mode spawn");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
         args.with_metadata != "schema" && args.with_metadata != "both") throw std::invalid_argument("invalid --with value");
     if (args.watch_mode != "ordinary" && args.watch_mode != "progress" &&
@@ -2600,6 +2622,7 @@ std::string UsageText() {
         << "  --failed-logins <N>              report-only: N clients log in with a wrong password\n"
         << "                                   beside the measured clients; requires --user\n"
         << "  --system-stats                   report-only: process and machine counters of each window\n"
+        << "  --background-maintenance        enable background maintenance on the spawned server\n"
         << "                                   except takeover, plus engine counters and close time in spawn mode\n"
         << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
@@ -2786,6 +2809,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.system_stats = true;
             continue;
         }
+        if (arg == "--background-maintenance") {
+            args.background_maintenance = true;
+            continue;
+        }
         if (arg == "--idle-connections") {
             args.idle_connections = ParseSize(require_value("--idle-connections"), "--idle-connections");
             continue;
@@ -2898,6 +2925,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.pipeline = args.pipeline;
     report.pipeline_burst = args.pipeline_burst;
     report.request_timing_every = args.request_timing_every;
+    report.background_maintenance = args.background_maintenance;
     report.server_recv_spin_us = args.server_recv_spin_us;
     report.client_recv_spin_us = args.client_recv_spin_us;
     report.io_timeout_ms = args.io_timeout_ms;
@@ -2971,8 +2999,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             .allow_multiple_processes = false,
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
-        catalog_config.relaxed_write_maintenance = true;
+        catalog_config.prime_relaxed_clock = true;
         catalog_config.measure_io_phases = args.system_stats;
+        catalog_config.background_maintenance = args.background_maintenance;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);
@@ -3144,6 +3173,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
     if (report.request_timing_every) out << "request_timing_every=" << report.request_timing_every << "\n";
+    if (report.background_maintenance) out << "background_maintenance=on\n";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
     if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
@@ -3199,6 +3229,12 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             << "\n";
         if (result.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *result.client_recv_spin, false);
         WriteRequestStages(out, result.request_stages);
+        for (const auto& slow : result.slow_request_storage) {
+            out << "Slow request client=" << slow.client << " request=" << slow.request
+                << " latency_us=" << slow.latency_us << " execution_us=" << slow.execution_us;
+            for (const auto& [phase, time] : slow.phases) out << ' ' << phase << '=' << time;
+            out << '\n';
+        }
         out << "Percentile Distribution (ms):\n";
         for (const auto& [p, value] : result.percentiles_ms) {
             out << "  p" << std::fixed << std::setprecision((p < 100.0 && std::fmod(p, 1.0) != 0.0) ? 1 : 0)
@@ -3224,6 +3260,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"pipeline\":" << report.pipeline << ",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
+    if (report.background_maintenance) out << "\"background_maintenance\":true,";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
             << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";
@@ -3323,6 +3360,16 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                 out << "}";
             }
             out << "},";
+            out << "\"slow_request_storage\":[";
+            for (std::size_t j = 0; j < r.slow_request_storage.size(); ++j) {
+                const auto& slow = r.slow_request_storage[j];
+                if (j) out << ',';
+                out << "{\"client\":" << slow.client << ",\"request\":" << slow.request
+                    << ",\"latency_us\":" << slow.latency_us << ",\"execution_us\":" << slow.execution_us;
+                for (const auto& [phase, time] : slow.phases) out << ",\"" << phase << "\":" << time;
+                out << '}';
+            }
+            out << "],";
         }
         out << "\"latency_ms\":{";
         out << "\"avg\":" << std::fixed << std::setprecision(6) << r.latency_avg_ms << ",";

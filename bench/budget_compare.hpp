@@ -193,13 +193,13 @@ class PythonRandom {
 inline constexpr std::int64_t kIoTimeoutMs = 5000;
 [[nodiscard]] Value BootstrapMethod();
 void ValidateRun(const Value& report, const Value& mode, const Value& requests, const Value& clients,
-                 const Value& keyspace, const Value& seed);
+                 const Value& keyspace, const Value& seed, std::string_view profile = {});
 [[nodiscard]] Value Summary(const std::vector<Value>& values);
 [[nodiscard]] Value PairedStatistics(const Value& samples, std::string_view scenario, const Value& budget);
 [[nodiscard]] Value SummarizeProfile(const Value& name, const Value& mode, const Value& requests, const Value& clients,
                                      const Value& keyspace, const Value& gates, const Value& samples,
                                      const Value& budget, const Value& watch, bool watch_both = false,
-                                     bool commit_time_experiment = false);
+                                     bool commit_time_experiment = false, bool noise_floor = false);
 [[nodiscard]] Value ProfileSettings(const Value& profile);
 // started_micros: UTC microseconds since the epoch.
 [[nodiscard]] Value ReadNoiseReference(const std::string& filename, const std::string& window_id,
@@ -225,6 +225,7 @@ struct RunRequest {
     // status and UTC times to <record_prefix>.status.json, all written before
     // the output is parsed.
     std::string record_prefix;
+    std::string_view profile{};
 };
 
 struct ExitStatus {

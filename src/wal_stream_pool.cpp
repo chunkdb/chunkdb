@@ -1,4 +1,5 @@
 #include "wal_stream_pool.hpp"
+#include "request_storage_timing.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -128,6 +129,7 @@ void WalAppendStream::close() noexcept {
 }
 
 WalAppendStream& WalAppendStream::write(const char* bytes, std::streamsize size) {
+    const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
     if (!is_open() || error_ != 0 || size < 0) {
         if (error_ == 0) error_ = EIO;
         errno = error_;
@@ -235,6 +237,7 @@ void WalAppendStream::close() noexcept {
 }
 
 WalAppendStream& WalAppendStream::write(const char* bytes, std::streamsize size) {
+    const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
     if (!is_open() || error_ != 0 || size < 0) {
         if (error_ == 0) error_ = EIO;
         errno = error_;
@@ -251,6 +254,7 @@ WalAppendStream& WalAppendStream::write(const char* bytes, std::streamsize size)
 }
 
 WalAppendStream& WalAppendStream::flush() noexcept {
+    const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
     if (!is_open()) {
         if (error_ == 0) error_ = EIO;
     } else if (::fflush(static_cast<FILE*>(handle_)) != 0) {
@@ -305,6 +309,7 @@ void ChunkStore::EnsureWalParentDirectoryCached(
         // A directory another thread is preparing may exist before its entry
         // is durable: wait for that thread rather than take it as prepared.
         if (wal_parent_dir_preparing_.contains(key)) {
+            const RequestStorageTimer wait(RequestStoragePhase::kWalStreamWait);
             ++wal_parent_dir_waiters_;
             wal_parent_cache_cv_.wait(lock, [&] { return !wal_parent_dir_preparing_.contains(key); });
             --wal_parent_dir_waiters_;
@@ -608,7 +613,11 @@ void ChunkStore::ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& openi
         ++pool.wal_stream_opening_;
     };
 
-    std::unique_lock lock(pool.wal_stream_mutex_);
+    std::unique_lock lock(pool.wal_stream_mutex_, std::defer_lock);
+    {
+        const RequestStorageTimer wait(RequestStoragePhase::kWalStreamWait);
+        lock.lock();
+    }
     // A chunk that still has an entry already holds its place.
     if (open_wal_streams.contains(opening_chunk.get())) {
         reserve_locked();
@@ -670,7 +679,10 @@ void ChunkStore::ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& openi
             wait = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(kWalStreamCapacityRetryInterval));
         }
         ++pool.wal_stream_waiters_;
-        pool.wal_stream_cv_.wait_for(lock, wait);
+        {
+            const RequestStorageTimer capacity(RequestStoragePhase::kWalStreamWait);
+            pool.wal_stream_cv_.wait_for(lock, wait);
+        }
         --pool.wal_stream_waiters_;
     }
 
@@ -692,7 +704,11 @@ void ChunkStore::TouchWalStreamState(const std::shared_ptr<RegularChunk>& chunk)
     if (chunk == nullptr) {
         return;
     }
-    std::lock_guard lock(resources_->wal_stream_mutex_);
+    std::unique_lock lock(resources_->wal_stream_mutex_, std::defer_lock);
+    {
+        const RequestStorageTimer wait(RequestStoragePhase::kWalStreamWait);
+        lock.lock();
+    }
     auto it = resources_->open_wal_streams_.find(chunk.get());
     if (it == resources_->open_wal_streams_.end()) {
         return;

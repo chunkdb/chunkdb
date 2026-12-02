@@ -245,7 +245,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             LogMessage(
                 LogLevel::kWarn,
                 LogComponent::kStore,
-                relaxed_write_maintenance_
+                BackgroundRelaxedCheckpoints()
                     ? "ordinary mutation committed but checkpoint scheduling failed; retaining WAL for retry"
                     : "ordinary mutation committed in WAL but inline checkpoint failed; retaining WAL for retry",
                 {
@@ -291,7 +291,7 @@ void ChunkStore::SetBlockBitsAtAddress(const ChunkCoord& chunk_coord, std::size_
     WithSecondaryIndexMutation([&]<bool Indexed>() {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
+        AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
         WriteBlockBitsLocked<Indexed>(chunk_coord, regular_chunk, block_index, bits, true);
     });
 }
@@ -503,7 +503,7 @@ ChunkMutationResult ChunkStore::UnsetBlockAtAddress(const ChunkCoord& chunk_coor
             auto& write = PrepareUnsetBlockWrite(block_index);
             const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
             auto lock = LockStatementChunk(regular_chunk->mutex);
-            AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
+            AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
             if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
                 return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
             }
@@ -515,7 +515,7 @@ ChunkMutationResult ChunkStore::UnsetBlockAtAddress(const ChunkCoord& chunk_coor
 
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
+        AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
         if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
         }
@@ -584,7 +584,7 @@ ChunkMutationResult ChunkStore::SetBlockAtAddress(const ChunkCoord& chunk_coord,
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
+        AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
         if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
         }
@@ -1679,7 +1679,7 @@ std::uint64_t ChunkStore::ApplyChunkState(
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> std::uint64_t {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
+        AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
         RequirePendingNotNullKept(regular_chunk->vars, presence_bitmap);
         // Values of blocks the state makes absent go.
         auto var_update = VarUpdateForState(regular_chunk->vars, presence_bitmap);
@@ -2018,7 +2018,7 @@ ChunkMutationResult ChunkStore::WriteBlockDecided(std::int64_t x, std::int64_t y
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
+        AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
         // The block as it is now, read under the lock the write keeps.
         const bool present = BlockPresent(regular_chunk->presence_bitmap, block_index);
         std::optional<std::vector<ColumnValue>> values;

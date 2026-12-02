@@ -1,4 +1,5 @@
 #include "statement_control.hpp"
+#include "request_storage_timing.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/statement_mutex.hpp"
@@ -274,13 +275,19 @@ bool RegularChunkMutex::WaitForLock(bool shared, std::optional<std::chrono::stea
 }
 
 std::unique_lock<RegularChunkMutex> LockStatementChunk(RegularChunkMutex& mutex) {
-    if (!mutex.try_lock() && !mutex.lock(StatementStopToken())) CheckStatementCancellation();
+    if (!mutex.try_lock()) {
+        const RequestStorageTimer wait(RequestStoragePhase::kChunkLockWait);
+        if (!mutex.lock(StatementStopToken())) CheckStatementCancellation();
+    }
     std::unique_lock lock(mutex, std::adopt_lock);
     CheckStatementCancellation();
     return lock;
 }
 std::shared_lock<RegularChunkMutex> LockStatementChunkShared(RegularChunkMutex& mutex) {
-    if (!mutex.try_lock_shared() && !mutex.lock_shared(StatementStopToken())) CheckStatementCancellation();
+    if (!mutex.try_lock_shared()) {
+        const RequestStorageTimer wait(RequestStoragePhase::kChunkLockWait);
+        if (!mutex.lock_shared(StatementStopToken())) CheckStatementCancellation();
+    }
     std::shared_lock lock(mutex, std::adopt_lock);
     CheckStatementCancellation();
     return lock;

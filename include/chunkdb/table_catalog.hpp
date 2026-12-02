@@ -150,7 +150,7 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
-    bool relaxed_write_maintenance = false;
+    bool prime_relaxed_clock = false;
     bool measure_io_phases = false;
 };
 

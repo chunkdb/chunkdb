@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -40,10 +41,24 @@ struct Profile {
     bool gates;
 };
 
-constexpr std::array<Profile, 2> kProfiles = {{
+constexpr std::array<Profile, 4> kProfiles = {{
     {"relaxed", "relaxed", 200000, 4, 2048, true},
     {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
+    {"relaxed-world-tail", "relaxed", 200000, 16, 2048, false},
+    {"relaxed-world-sustained", "relaxed", 1600000, 16, 2048, false},
 }};
+
+constexpr std::string_view kSustainedProfile = "relaxed-world-sustained";
+constexpr std::int64_t kWorldMaxLatencyMs = 100;
+
+bool IsWorldTailProfile(std::string_view profile) {
+    return profile == "relaxed-world-tail" || profile == kSustainedProfile;
+}
+
+std::span<const std::string_view> Scenarios(std::string_view profile) {
+    const std::span<const std::string_view> all = kScenarioNames;
+    return IsWorldTailProfile(profile) ? all.first(1U) : all;
+}
 
 std::string_view Description(std::string_view scenario) {
     if (scenario == "world") {
@@ -438,8 +453,25 @@ double Type7(const std::vector<double>& sorted, double probability) {
     return low_value + step;
 }
 
+namespace {
+Value WorldTailMaximum(const Value& row, std::string_view profile) {
+    const auto& maximum = GetItem(GetItem(row, "latency_ms"), "max");
+    PositiveNumber(maximum, "maximum latency", true);
+    if (Less(maximum, GetItem(GetItem(row, "latency_ms"), "p99"))) {
+        Fail(ErrorKind::kValue, "Maximum latency is below p99");
+    }
+    if (profile == kSustainedProfile) {
+        const auto& extensions = GetItem(GetItem(row, "system"), "engine_version_clock_extensions");
+        if (!extensions.IsInt() || Less(extensions, I(1))) {
+            Fail(ErrorKind::kValue, "Sustained world run completed no revision extension in the measured window");
+        }
+    }
+    return maximum;
+}
+}  // namespace
+
 void ValidateRun(const Value& report, const Value& mode, const Value& requests, const Value& clients,
-                 const Value& keyspace, const Value& seed) {
+                 const Value& keyspace, const Value& seed, std::string_view profile) {
     const std::array<std::pair<std::string_view, Value>, 8> expected = {{
         {"server_mode", S("spawn")},
         {"requests", requests},
@@ -486,7 +518,8 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
         Fail(ErrorKind::kValue, "Invalid benchmark chunk geometry");
     }
     const Value rows = GetOr(report, "results", Value::Array());
-    bool complete = Len(rows) == kScenarioNames.size();
+    const auto scenarios = Scenarios(profile);
+    bool complete = Len(rows) == scenarios.size();
     if (complete) {
         std::vector<std::string> names;
         bool all_strings = true;
@@ -500,11 +533,11 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
             }
         }
         complete = all_strings;
-        for (const std::string_view scenario : kScenarioNames) {
+        for (const std::string_view scenario : scenarios) {
             complete = complete && std::find(names.begin(), names.end(), scenario) != names.end();
         }
         for (const std::string& name : names) {
-            complete = complete && std::find(kScenarioNames.begin(), kScenarioNames.end(), name) != kScenarioNames.end();
+            complete = complete && std::find(scenarios.begin(), scenarios.end(), name) != scenarios.end();
         }
     }
     if (!complete) {
@@ -558,6 +591,7 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
             const Value latency = GetOr(row, "latency_ms", Value::Object());
             PositiveNumber(GetOr(latency, name), std::string(name), true);
         }
+        if (IsWorldTailProfile(profile)) (void)WorldTailMaximum(row, profile);
         const Value per_request = Abs(Sub(GetItem(row, "blocks_per_request"), Div(blocks, requests)));
         if (Greater(per_request, Value::Float(0.0000005001))) {
             Fail(ErrorKind::kValue, "Benchmark blocks/request denominator mismatch");
@@ -809,7 +843,7 @@ std::string CanonicalWatch(std::string watch) {
 
 Value SummarizeProfile(const Value& name, const Value& mode, const Value& requests, const Value& clients,
                        const Value& keyspace, const Value& gates, const Value& samples, const Value& budget,
-                       const Value& watch, bool watch_both, bool commit_time_experiment) {
+                       const Value& watch, bool watch_both, bool commit_time_experiment, bool noise_floor) {
     if (!samples.IsObject()) {
         Fail(ErrorKind::kAttribute, "'" + TypeName(samples) + "' object has no attribute 'items'");
     }
@@ -879,10 +913,26 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     } else if (!PyEqual(before_time, after_time)) {
         Fail(ErrorKind::kValue, "Compared builds must use the same commit_time_mode");
     }
+    Value tail;
+    bool tail_passed = true;
+    if (IsWorldTailProfile(name.AsString())) {
+        tail = Value::Object();
+        tail.Set("maximum_budget_ms", I(kWorldMaxLatencyMs));
+        for (const std::string_view side : {"before", "after"}) {
+            std::vector<Value> maxima;
+            for (const auto& sample : GetItem(samples, side).Items()) {
+                const auto& row = GetIndex(GetItem(GetItem(sample, "report"), "results"), 0);
+                maxima.push_back(WorldTailMaximum(row, name.AsString()));
+            }
+            const auto worst = Extreme(maxima, true);
+            if (side == "after" || noise_floor) tail_passed = tail_passed && !Greater(worst, I(kWorldMaxLatencyMs));
+            tail.Set(std::string(side) + "_worst_ms", worst);
+        }
+    }
     Value results = Value::Array();
     bool any_unknown = false;
     bool any_regression = false;
-    for (const std::string_view scenario : kScenarioNames) {
+    for (const std::string_view scenario : Scenarios(name.AsString())) {
         Value before = SummarizeSide(GetItem(samples, "before"), scenario);
         Value after = SummarizeSide(GetItem(samples, "after"), scenario);
         const Value change = Mul(I(100), Sub(Div(GetItem(GetItem(after, "throughput_req_s"), "median"),
@@ -891,7 +941,8 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
         FiniteNumber(change, "ratio-of-medians change");
         Value paired = PairedStatistics(samples, scenario, budget);
         const Value& regression = GetItem(paired, "regression");
-        const std::string verdict = regression.IsNull() ? "insufficient inference"
+        const std::string verdict = !tail.IsNull() ? (tail_passed ? "PASS" : "OVER BUDGET")
+                                    : regression.IsNull() ? "insufficient inference"
                                     : !Truthy(gates)    ? "reported only"
                                     : Truthy(regression) ? "OVER BUDGET"
                                                          : PyStr(GetItem(paired, "decision"));
@@ -940,6 +991,10 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     profile.Set("results", std::move(results));
     profile.Set("samples", samples);
     profile.Set("passed", any_unknown ? Value() : Value::Bool(!Truthy(gates) || !any_regression));
+    if (!tail.IsNull()) {
+        profile.Set("tail_latency", std::move(tail));
+        profile.Set("passed", Value::Bool(tail_passed));
+    }
     return profile;
 }
 
@@ -1073,7 +1128,8 @@ Value ReadNoiseReference(const std::string& filename, const std::string& window_
                 }
                 ValidateRun(GetItem(sample, "report"), GetItem(profile, "durability_mode"),
                             GetItem(profile, "requests_per_run"), GetItem(profile, "clients"),
-                            GetItem(profile, "keyspace_blocks_per_axis"), Value::Int(BigInt(1336) + pair.AsInt()));
+                            GetItem(profile, "keyspace_blocks_per_axis"), Value::Int(BigInt(1336) + pair.AsInt()),
+                            GetItem(profile, "name").AsString());
                 if (!IsHexDigest(GetItem(sample, "binary_sha256"))) {
                     Fail(ErrorKind::kValue, "Invalid noise binary SHA256");
                 }
@@ -1095,7 +1151,7 @@ Value ReadNoiseReference(const std::string& filename, const std::string& window_
             GetItem(profile, "name"), GetItem(profile, "durability_mode"), GetItem(profile, "requests_per_run"),
             GetItem(profile, "clients"), GetItem(profile, "keyspace_blocks_per_axis"), GetItem(profile, "gates"),
             GetItem(profile, "samples"), GetItem(profile, "budget_percent"), GetItem(profile, "watch_after"),
-            !GetItem(profile, "watch_before").IsNull());
+            !GetItem(profile, "watch_before").IsNull(), false, /*noise_floor=*/true);
         if (!SameProfile(recomputed, profile)) {
             Fail(ErrorKind::kValue, "Noise reference summaries/provenance do not match raw samples");
         }
@@ -1192,10 +1248,17 @@ std::string RenderMarkdown(const Value& report) {
                         PyStr(GetItem(profile, "keyspace_blocks_per_axis")) + " blocks/axis; " +
                         PyStr(GetItem(profile, "runs_per_build")) +
                         " alternating runs/build; load average ranges (1/5/15 min) " + load + ".");
-        lines.push_back(Truthy(GetItem(profile, "gates"))
-                            ? "Gate: paired upper95% ratio CI below1\xE2\x88\x92" +
-                                  PyStr(GetItem(profile, "budget_percent")) + "/100"
-                            : std::string("Gate: reported only (does not affect exit status)."));
+        if (const auto* tail = profile.Find("tail_latency")) {
+            lines.push_back("Maximum request latency budget " + PyStr(GetItem(*tail, "maximum_budget_ms")) +
+                " ms. Worst before " + FormatNumber(GetItem(*tail, "before_worst_ms"), ".3f") +
+                " ms, worst after " + FormatNumber(GetItem(*tail, "after_worst_ms"), ".3f") + " ms. " +
+                (Truthy(GetItem(profile, "passed")) ? "PASS." : "OVER BUDGET."));
+        } else {
+            lines.push_back(Truthy(GetItem(profile, "gates"))
+                                ? "Gate: paired upper95% ratio CI below1\xE2\x88\x92" +
+                                      PyStr(GetItem(profile, "budget_percent")) + "/100"
+                                : std::string("Gate: reported only (does not affect exit status)."));
+        }
         lines.push_back("WATCH before: " + OrUnavailable(GetItem(profile, "watch_before"), "none") +
                         "; after: " + OrUnavailable(GetItem(profile, "watch_after"), "none") + ".");
         const Value& builds = GetItem(profile, "builds");
@@ -1721,7 +1784,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
                                         "--port",
                                         std::to_string(environment.free_port()),
                                         "--tests",
-                                        std::string(kScenarios),
+                                        std::string(IsWorldTailProfile(request.profile) ? "world" : kScenarios),
                                         "--requests",
                                         std::to_string(request.requests),
                                         "--clients",
@@ -1740,6 +1803,10 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
                                         "error",
                                         "--output",
                                         "json"};
+    if (IsWorldTailProfile(request.profile)) {
+        command.push_back("--system-stats");
+        command.push_back("--report-cpu");
+    }
     if (request.watch && !request.watch->empty()) {
         command.push_back("--watch");
         command.push_back(*request.watch);
@@ -1781,7 +1848,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
     }
     Value parsed = ParseJson(std::string_view(out).substr(brace));
     ValidateRun(parsed, S(request.mode), I(request.requests), I(request.clients), I(request.keyspace),
-                I(request.seed));
+                I(request.seed), request.profile);
     Value sample = Value::Object();
     sample.Set("command", std::move(command_value));
     sample.Set("binary_sha256", Value::Str(binary_hash));
@@ -1832,7 +1899,7 @@ constexpr std::string_view kHelp =
     "  -h, --help            show this help message and exit\n"
     "  --runs RUNS           alternating runs per build (default 15)\n"
     "  --budget BUDGET       paired CI regression threshold (default 5%)\n"
-    "  --profiles PROFILES\n"
+    "  --profiles PROFILES   relaxed, fsync-wal, relaxed-world-tail or relaxed-world-sustained\n"
     "  --watch WATCH         attach a WATCH only to the after build (table name)\n"
     "  --watch-both WATCH    attach TABLE[:N][:slots] watches to both builds\n"
     "  --json [FILE]         write full artifact JSON; omit FILE for stdout\n"
@@ -2417,6 +2484,7 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
                     request.clients = profile.clients;
                     request.keyspace = profile.keyspace;
                     request.seed = 1337 + run;
+                    request.profile = profile.name;
                     if (side == "after" || watch_both) {
                         request.watch = options.watch;
                     }
@@ -2432,7 +2500,7 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
                                                              I(profile.clients), I(profile.keyspace),
                                                              Value::Bool(profile.gates), samples,
                                                              Value::Float(options.budget), watch, watch_both,
-                                                             options.commit_time_experiment));
+                                                             options.commit_time_experiment, options.noise_floor));
         }
         if (options.noise_floor) {
             std::vector<std::string_view> fields(kBuildFields.begin(), kBuildFields.end());
@@ -2448,13 +2516,13 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
         }
         report.Set("finished_utc", Value::Str(IsoUtc(hooks.now_micros())));
         bool unknown = false;
-        bool all_passed = true;
+        bool any_failed = false;
         for (const Value& profile : report.Find("profiles")->Items()) {
             const Value& passed = GetItem(profile, "passed");
             unknown = unknown || passed.IsNull();
-            all_passed = all_passed && Truthy(passed);
+            any_failed = any_failed || (passed.IsBool() && !passed.AsBool());
         }
-        report.Set("passed", unknown ? Value() : Value::Bool(all_passed));
+        report.Set("passed", any_failed ? Value::Bool(false) : unknown ? Value() : Value::Bool(true));
         std::vector<std::pair<std::string, std::string>> outputs;
         if (options.json) {
             outputs.emplace_back(*options.json, DumpJson(report) + "\n");

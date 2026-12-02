@@ -349,9 +349,9 @@ bool ChunkStore::TryEvictCandidate(
         eviction_removals_.fetch_add(1, std::memory_order_release);
     }
 
-    // A relaxed server retains at most one queued entry per resident
+    // Relaxed maintenance retains at most one queued entry per resident
     // chunk. The flushed WAL carries the state of an evicted one.
-    if (relaxed_write_maintenance_) ForgetQueuedCheckpoint(candidate.chunk_coord);
+    if (BackgroundRelaxedCheckpoints()) ForgetQueuedCheckpoint(candidate.chunk_coord);
     regular_chunk.reset();
     large_chunk->chunks.erase_at(it);
     if (removed != nullptr) {

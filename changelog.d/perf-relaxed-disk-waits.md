@@ -1,2 +1,2 @@
-- Schedule ordinary relaxed server checkpoints on maintenance workers and increase the revision reserve ahead of a clock sync. (#437)
-- Keep ordinary relaxed checkpoints queued through saturation and backup admission. Refuse writes at the queued chunk's backlog bound before applying them. (#437)
+- Reserve relaxed server revisions before opening the recovery session and leave more headroom for a slow revision-clock sync. (#437)
+- With background maintenance enabled, keep relaxed checkpoints queued through saturation and backup admission while writes continue through the WAL. Report persistent checkpoint failures before applying a new write at the backlog limit. (#437)

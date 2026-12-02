@@ -440,7 +440,7 @@ ChunkStore::ChunkStore(StoreConfig config)
       initial_version_floor_(config.initial_version_floor),
       background_maintenance_(config.background_maintenance),
       background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit),
-      relaxed_write_maintenance_(config.relaxed_write_maintenance &&
+      prime_relaxed_clock_(config.prime_relaxed_clock &&
           config.durability_mode == DurabilityMode::kRelaxed),
       measure_io_phases_(config.measure_io_phases) {
     RequireValidQueryLimits(query_limits_);
@@ -461,7 +461,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     if (wal_group_commit_updates_ == 0) {
         throw std::invalid_argument("wal_group_commit_updates must be > 0");
     }
-    if ((background_maintenance_ || relaxed_write_maintenance_) && background_checkpoint_queue_limit_ == 0) {
+    if (background_maintenance_ && background_checkpoint_queue_limit_ == 0) {
         throw std::invalid_argument("background_checkpoint_queue_limit must be > 0");
     }
     RequireValidVarLimit(var_max_chunk_bytes_);
@@ -568,7 +568,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         RecoverTransactionIntents(true);
         RecoverConditionalRollbackIntents(true);
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
-        if (relaxed_write_maintenance_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
+        if (prime_relaxed_clock_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
             // Reserving tokens changes no chunk artifacts. Do it before an
             // I/O failure could strand a clean table in an odd session.
             PrimeVersionClock();

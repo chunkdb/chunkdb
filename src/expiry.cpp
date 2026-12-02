@@ -95,7 +95,7 @@ std::size_t ChunkStore::ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLa
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> std::size_t {
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);
-        AwaitChunkBacklogLocked(lock, coord, *chunk);
+        AwaitChunkBacklogLocked(lock, coord, chunk);
         // Decided again under the lock: a write since the read may have moved
         // the time or deleted the block.
         const auto expired = ExpiredBlocks(column, chunk->payload, chunk->presence_bitmap, blocks, now_ms);

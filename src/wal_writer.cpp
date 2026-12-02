@@ -1,4 +1,5 @@
 #include "wal_writer.hpp"
+#include "request_storage_timing.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -530,6 +531,7 @@ void ChunkStore::FlushWalBatch(
     if (chunk->wal_batch.empty()) {
         return;
     }
+    const RequestStorageTimer wal_timing(RequestStoragePhase::kWalDrain);
     const ScopedIoPhaseTimer timing(measure_io_phases_ ? &stats_wal_batch_flush_us_ : nullptr);
     if (mode == WalFlushMode::kLive || mode == WalFlushMode::kConditional) ThrowIfDurabilityPoisoned();
     if (mode == WalFlushMode::kEviction &&

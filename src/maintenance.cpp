@@ -31,7 +31,7 @@ void LogBestEffort(LogAction&& action) noexcept {
 
 bool ChunkStore::NeedsMaintenanceTask() const noexcept {
     return access_mode_ != AccessMode::kReadOnly &&
-        (background_maintenance_ || relaxed_write_maintenance_ || resources_->max_cache_bytes() != 0U);
+        (background_maintenance_ || resources_->max_cache_bytes() != 0U);
 }
 
 void ChunkStore::StartMaintenanceThread() {
@@ -97,40 +97,44 @@ bool ChunkStore::EnqueueBackgroundEviction(bool defer_while_stopped) {
 
 bool ChunkStore::MaintenanceStep() {
     bool have_checkpoint = false;
-    bool run_eviction = false;
     {
         std::lock_guard lock(maintenance_mutex_);
-        if (!maintenance_checkpoint_queue_.empty()) {
-            have_checkpoint = true;
-        } else if (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed)) {
-            maintenance_eviction_requested_ = false;
-            run_eviction = true;
-        } else {
-            return false;
-        }
+        have_checkpoint = !maintenance_checkpoint_queue_.empty();
     }
 
+    bool checkpoint_blocked = false;
     if (have_checkpoint) {
         // Leave the job queued until admission opens. The gate schedules
         // another turn when the backup releases it, without tying up a
         // pool worker or acquiring a chunk lock while blocked. The gate's
         // callback takes maintenance_mutex_, so enter it without that lock.
-        if (!backup_maintenance_mutex_.TryLockSharedOrNotify([](void* store) {
+        checkpoint_blocked = !backup_maintenance_mutex_.TryLockSharedOrNotify([](void* store) {
                 static_cast<ChunkStore*>(store)->WakeBackgroundCheckpoints();
-            }, this)) return false;
-        const std::shared_lock admission(backup_maintenance_mutex_, std::adopt_lock);
-        std::optional<ChunkCoord> chunk_coord;
-        {
-            std::lock_guard lock(maintenance_mutex_);
-            // Eviction can remove the previously selected entry.
-            if (!maintenance_checkpoint_queue_.empty()) {
-                chunk_coord = maintenance_checkpoint_queue_.front();
-                maintenance_checkpoint_queue_.pop_front();
-                maintenance_checkpoint_queued_keys_.erase(*chunk_coord);
+            }, this);
+        if (!checkpoint_blocked) {
+            const std::shared_lock admission(backup_maintenance_mutex_, std::adopt_lock);
+            std::optional<ChunkCoord> chunk_coord;
+            {
+                std::lock_guard lock(maintenance_mutex_);
+                // Eviction can remove the previously selected entry.
+                if (!maintenance_checkpoint_queue_.empty()) {
+                    chunk_coord = maintenance_checkpoint_queue_.front();
+                    maintenance_checkpoint_queue_.pop_front();
+                    maintenance_checkpoint_queued_keys_.erase(*chunk_coord);
+                }
             }
+            if (chunk_coord) RunBackgroundCheckpoint(*chunk_coord);
         }
-        if (chunk_coord) RunBackgroundCheckpoint(*chunk_coord);
-    } else if (run_eviction) {
+    }
+    bool run_eviction = false;
+    if (!have_checkpoint || checkpoint_blocked) {
+        std::lock_guard lock(maintenance_mutex_);
+        if (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed)) {
+            maintenance_eviction_requested_ = false;
+            run_eviction = true;
+        }
+    }
+    if (run_eviction) {
         // MaybeEvictChunks flushes/checkpoints dirty chunks and can throw
         // on a transient I/O error or when the store is already fail-closed
         // (odd snapshot generation). An exception escaping a pool turn would
@@ -164,7 +168,7 @@ bool ChunkStore::MaintenanceStep() {
         }
     }
     std::lock_guard lock(maintenance_mutex_);
-    return !maintenance_checkpoint_queue_.empty() ||
+    return (!checkpoint_blocked && !maintenance_checkpoint_queue_.empty()) ||
         (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed));
 }
 
@@ -195,6 +199,11 @@ bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool
         }
     }
     return true;
+}
+
+void ChunkStore::QueueRelaxedCheckpointLocked(const ChunkCoord& coord, RegularChunk& chunk) {
+    if (!chunk.ordinary_checkpoint_queued)
+        chunk.ordinary_checkpoint_queued = EnqueueBackgroundCheckpoint(coord, /*retain_if_full=*/true);
 }
 
 void ChunkStore::ForgetQueuedCheckpoint(const ChunkCoord& chunk_coord) {
@@ -273,6 +282,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
     }
 
     std::unique_lock lock(chunk->mutex);
+    chunk->ordinary_checkpoint_queued = false;
     AwaitChunkFilesLocked(lock, *chunk);
     const bool eligible = chunk->pending_updates >= checkpoint_update_interval_ ||
                           chunk->wal_bytes >= checkpoint_wal_bytes_ ||
@@ -285,7 +295,6 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
         // Writes go on while the files are replaced, so the writer that
         // revisits this chunk does not wait out the checkpoint's syncs.
         if (!CheckpointChunk(chunk_coord, chunk, nullptr, &lock)) return;
-        chunk->background_checkpoint_failed = false;
         stats_background_checkpoints_.fetch_add(1, std::memory_order_relaxed);
         // Those writes held back their group-commit flush and their
         // checkpoint check (MaybeCheckpointChunk); both happen here. A failed
@@ -307,13 +316,15 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
                 });
             }
         }
-        if (IsCheckpointDue(chunk))
-            (void)EnqueueBackgroundCheckpoint(chunk_coord, /*retain_if_full=*/relaxed_write_maintenance_);
+        if (IsCheckpointDue(chunk)) {
+            if (BackgroundRelaxedCheckpoints()) QueueRelaxedCheckpointLocked(chunk_coord, *chunk);
+            else (void)EnqueueBackgroundCheckpoint(chunk_coord);
+        }
     } catch (const std::exception& e) {
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
         // The next eligible write resubmits a relaxed server checkpoint.
         // Inline-capable paths can also try again in the caller.
-        chunk->background_checkpoint_failed = true;
+        chunk->checkpoint_error = std::current_exception();
         LogBestEffort([&]() {
             LogMessage(
                 LogLevel::kError,
@@ -327,7 +338,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
         });
     } catch (...) {
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
-        chunk->background_checkpoint_failed = true;
+        chunk->checkpoint_error = std::current_exception();
         LogBestEffort([&]() {
             LogMessage(
                 LogLevel::kError,
