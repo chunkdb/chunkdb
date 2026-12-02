@@ -1,12 +1,12 @@
 # Incompatibility bits and rollback backups
 
-<!-- Next free incompatibility bit is 0x8000. -->
+<!-- Next free incompatibility bit is 0x10000. -->
 
 | Bit mask | Feature | Scope and owned metadata | Rollback backup |
 |---|---|---|---|
 | `0x1` | `feed_slots` | Tables: slots, feed archive, writer identity and collection records. | Before the feature was enabled. |
 | `0x2` | `migrations` | Directory: migration ledger and redo decisions. | Before the feature was enabled. |
-| `0x4` | `table_lineage` | Tables: parent epoch and fork revision. | Before the feature was enabled. |
+| `0x4` | `table_lineage` | Tables: parent epoch, fork revision and the partial-restore marker. | Before the feature was enabled for a binary without lineage support. A binary that lacks the partial-restore marker needs a backup from before the marked area restore. |
 | `0x8` | `slot_filters` | Tables: stable projection IDs and persisted filters. | Before the feature was enabled for a binary without `slot_filters`, or before slots using multi-area or channel filters were created for a binary that lacks support for those filters. |
 | `0x10` | `feature_activation` | Directory: checked activation decisions. | Before the feature was enabled. |
 | `0x20` | `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | A reader must support bit `0x20` to open the current layout. |
@@ -19,3 +19,4 @@
 | `0x1000` | `secondary_indexes` | Directory: index activation. Tables: index definitions and derived runs. | Before the feature was enabled. |
 | `0x2000` | `catalog_apply` | Directory: `chunkdb.follow`, the upstream catalog position of APPLY CATALOG. | Before the feature was enabled. |
 | `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |
+| `0x8000` | `quorum_failover` | Directory: sealed genesis decision and persisted replication membership. | Before publication of the checked feature activation decision. An older binary refuses a surviving decision or manifest bit. |

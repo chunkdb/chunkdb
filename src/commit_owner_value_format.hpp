@@ -13,6 +13,7 @@ namespace chunkdb {
 // Checked facts only; none of these values owns native recovery or publication.
 inline constexpr std::size_t kCommitOwnerEdgeKeyBytes = 49U;
 inline constexpr std::size_t kCommitCounterBytes = 96U;
+inline constexpr const char* kCommitCounterName = "chunkdb.groups.counter";
 
 struct CommitOwnerIdentity {
     std::uint64_t revision = 0U, commit_time_ms = 0U, schema_version = 0U;
@@ -239,8 +240,12 @@ struct CommitOwnerDecisionFacts {
 };
 void ValidateCommitOwnerGroupBinding(const CommitOwnerGroupValue& value, const CommitOwnerDecisionFacts& decision);
 void ValidateCommitOwnerObservationBinding(const CommitOwnerObservation& observation, const CommitOwnerMemberValue& member);
+// The current inventory must have passed complete native admission.
+void ValidateCommitOwnerFloorBinding(const CommitOwnerCoverageValue& coverage, std::uint64_t generation,
+    std::uint64_t floor, std::uint64_t bytes, const crypto::Sha256Digest& sha256);
 void ValidateCommitOwnerEdgeBinding(const CommitOwnerEdge& edge, const CommitOwnerGroupValue& target);
 void ValidateCommitOwnerProducerSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage);
+void ValidateCommitOwnerCoveredMember(const CommitOwnerCoverageValue& coverage, const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage,
     const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,

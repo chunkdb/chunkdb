@@ -64,7 +64,7 @@ A follower reports the primary's producing revision.
 SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 Compare revisions only within the same table epoch, obtained from DESCRIBE.
 IF VERSION still compares for equality; another chunk's write does not change this chunk's version.
-GET BLOCK WITH VERSION returns null when no chunk version is retained. Use `IF NOT EXISTS` to test block absence.
+In a GET BLOCK WITH VERSION reply, the version element is null when no chunk version is retained. Use `IF NOT EXISTS` to test block absence.
 
 A condition and computed values read the block with the write, so no other write comes between; see [Expressions in writes](../expressions/expressions.md#in-writes).
 RETURNING reads the block the same way, so it needs WRITE, which includes READ.

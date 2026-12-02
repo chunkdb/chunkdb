@@ -342,6 +342,13 @@ void TestLookupSeedSweep() {
     assert(Rejected({"--lookup-seed", "1", "--lookup-breakdown"}));
 }
 
+void TestMixed3DIsOptIn() {
+    assert(!Parse({}).mixed_3d);
+    assert(Parse({"--mixed-3d"}).mixed_3d);
+    assert(Rejected({"--mixed-3d", "--lookup-breakdown"}));
+    assert(Rejected({"--lookup-seed", "0", "--mixed-3d"}));
+}
+
 }  // namespace
 
 int main() {
@@ -364,5 +371,6 @@ int main() {
     TestQueryGapSavingsArePaired();
     TestReplicaHashSeedRequiresBreakdown();
     TestLookupSeedSweep();
+    TestMixed3DIsOptIn();
     return 0;
 }

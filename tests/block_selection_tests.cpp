@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <latch>
 #include <map>
 #include <memory>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -671,7 +673,7 @@ void TestLookupScanAdmission() {
         std::vector<LookupRow>{{64, 0, 0, 6}}));
 }
 
-void TestLookupTransactionScan() {
+void TestLookupTransactionIndexAndScan() {
     Fixture f;
     f.Ok("ENABLE FEATURE 'secondary_indexes'");
     f.Ok("CREATE TABLE t (v u16, marker u16) CHUNK 4 x 4");
@@ -688,19 +690,84 @@ void TestLookupTransactionScan() {
     f.Ok("SET CHUNK 1 0 IN t BLOCKS (SET 4 0 v = 2), (SET 6 0 v = 1, marker = 40)");
     assert(f.engine->Execute(other, "DELETE BLOCK 5 0 FROM t\r\n").starts_with(":"));
     assert(f.engine->Execute(other, "SET BLOCK 50 0 IN t v = 1, marker = 99\r\n").starts_with(":"));
-    Error(f.Run(lookup), "INVALID_ARGUMENT", "reason=index_unavailable");
-    Error(f.Run("GET BLOCKS -20 0 TO 64 0 FROM t WHERE v = 1"), "INVALID_ARGUMENT", "reason=index_unavailable");
-    assert((AllLookupRows(f, lookup + " ALLOW SCAN") ==
-        std::vector<LookupRow>{{-20, 0, 0, 5}, {5, 0, 0, 30}, {6, 0, 0, 40}}));
+    const std::string scan = "GET BLOCKS FROM t COLUMNS marker LIMIT 1 WHERE NOT (NOT (v = 1)) ALLOW SCAN";
+    const std::string rectangle = "GET BLOCKS -20 0 TO 64 0 FROM t WHERE ";
+    const std::vector<LookupRow> own{{-20, 0, 0, 5}, {5, 0, 0, 30}, {6, 0, 0, 40}};
+    assert(AllLookupRows(f, lookup) == own && AllLookupRows(f, scan) == own);
+    assert(f.Run(rectangle + "v = 1") == f.Run(rectangle + "NOT (NOT (v = 1)) ALLOW SCAN"));
     f.Ok("ROLLBACK");
     assert((AllLookupRows(f, lookup) ==
         std::vector<LookupRow>{{0, 0, 0, 10}, {4, 0, 0, 20}, {50, 0, 0, 99}}));
     f.Ok("BEGIN READ ONLY");
     f.Ok("DESCRIBE t");
     assert(f.engine->Execute(other, "SET BLOCK 0 0 IN t v = 2\r\n").starts_with(":"));
-    assert((AllLookupRows(f, lookup + " ALLOW SCAN") ==
-        std::vector<LookupRow>{{0, 0, 0, 10}, {4, 0, 0, 20}, {50, 0, 0, 99}}));
+    const std::vector<LookupRow> snapshot{{0, 0, 0, 10}, {4, 0, 0, 20}, {50, 0, 0, 99}};
+    assert(AllLookupRows(f, lookup) == snapshot && AllLookupRows(f, scan) == snapshot);
     f.Ok("COMMIT");
+}
+
+void TestIndexedLookupWithSeededConcurrentWriters() {
+    for (const bool read_only : {false, true}) {
+        Fixture f;
+        f.Ok("ENABLE FEATURE 'secondary_indexes'");
+        f.Ok("CREATE TABLE t (n u8, code text(16)) CHUNK 4 x 4");
+        for (int x = 0; x < 48; x += 4)
+            f.Ok("SET BLOCK " + std::to_string(x) + " 0 IN t n = " + std::to_string(x) +
+                (x % 8 == 0 ? ", code = 'abc'" : ", code = 'abd'"));
+        f.Ok("CREATE INDEX by_code ON t (code PREFIX 2)");
+        SessionState writer;
+        assert(f.engine->Execute(writer, "HELLO 3\r\n").starts_with("%"));
+        f.Ok(read_only ? "BEGIN READ ONLY" : "BEGIN");
+        f.Ok("PING");
+        const std::string prefix = "GET BLOCKS FROM t COLUMNS n LIMIT 2 WHERE ";
+        const std::string condition = "code IN ('abc', 'abf') AND n >= 8";
+        Error(f.Run(prefix + "NOT (NOT (" + condition + "))"), "INVALID_ARGUMENT", "reason=no_index");
+        const std::string scan_condition = "NOT (NOT (" + condition + ")) ALLOW SCAN";
+        const auto before = AllLookupRows(f, prefix + scan_condition);
+        assert(before.size() == 5U);
+        struct Recheck final : CommandEngineTestHook {
+            std::latch ready{1};
+            std::latch done{1};
+            bool reached = false;
+            void Run(Point point, std::string_view) override {
+                if (point != Point::kBeforeIndexedBlockRecheck || reached) return;
+                reached = true;
+                ready.count_down();
+                done.wait();
+            }
+        } recheck;
+        f.engine->SetHookForTests(&recheck);
+        std::thread concurrent([&] {
+            recheck.ready.wait();
+            const auto run = [&](const std::string& statement) { return f.engine->Execute(writer, statement + "\r\n"); };
+            assert(run("DELETE BLOCK 8 0 FROM t").starts_with(":"));
+            assert(run("SET BLOCK 12 0 IN t n = 12, code = 'abc'").starts_with(":"));
+            assert(run("SET BLOCK 48 0 IN t n = 48, code = 'abc'").starts_with(":"));
+            std::mt19937 random(147U);
+            for (std::size_t i = 0; i < 12U; ++i) {
+                const auto x = std::to_string(16U + 4U * (random() % 8U));
+                const std::string code = random() % 2U == 0U ? "abc" : "abz";
+                assert(run("SET BLOCK " + x + " 0 IN t n = " + x + ", code = '" + code + "'").starts_with(":"));
+            }
+            recheck.done.count_down();
+        });
+        const auto first = f.Run(prefix + condition);
+        if (!recheck.reached) recheck.ready.count_down();
+        concurrent.join();
+        f.engine->SetHookForTests(nullptr);
+        assert(recheck.reached);
+        const auto first_page = Lookup(first);
+        assert(first_page.rows == std::vector<LookupRow>(before.begin(), before.begin() + 2) && first_page.after);
+        const auto continued = Lookup(f.Run(prefix + condition + " AFTER '" + *first_page.after + "'"));
+        assert(continued.rows == std::vector<LookupRow>(before.begin() + 2, before.begin() + 4));
+        assert(AllLookupRows(f, prefix + condition) == before);
+        assert(AllLookupRows(f, prefix + scan_condition) == before);
+        const std::string rectangle = "GET BLOCKS 0 0 TO 80 0 FROM t WHERE ";
+        assert(f.Run(rectangle + condition) == f.Run(rectangle + scan_condition));
+        f.Ok("ROLLBACK");
+        Error(f.Run(prefix + condition + " AFTER '" + *first_page.after + "'"), "INVALID_ARGUMENT", "reason=index_unavailable");
+        assert(AllLookupRows(f, prefix + condition) != before);
+    }
 }
 
 void TestLookupResponseBound() {
@@ -842,7 +909,8 @@ int main() {
     TestPrefixLookupsAgainstScan();
     TestMaxPrefixCursor();
     TestLookupScanAdmission();
-    TestLookupTransactionScan();
+    TestLookupTransactionIndexAndScan();
+    TestIndexedLookupWithSeededConcurrentWriters();
     TestLookupTypedKeys();
     TestLookupResponseBound();
     TestLookupCaptureBudget();

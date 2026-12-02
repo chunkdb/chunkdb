@@ -58,6 +58,8 @@ constexpr std::size_t kDataDirOptionsOffset = 40U;
 
 void RequireOwnerScope(const FeatureFlags& features, const std::optional<CommitOwnerScope>& scope,
     const StoreId& identity, bool directory) {
+    if (!directory && (features.incompat & kFeatureQuorumFailover) != 0U)
+        throw std::invalid_argument("quorum_failover belongs only to the data directory");
     if (((features.incompat & kFeatureCommitGroups) != 0U) != scope.has_value())
         throw std::invalid_argument("commit_groups feature and owner scope must both be present or absent");
     if (!scope) return;
@@ -120,6 +122,7 @@ void RequireValidLineage(const StoreManifest& manifest) {
 void DecodeLineage(StoreManifest* manifest) {
     std::optional<StoreId> parent;
     std::optional<std::uint64_t> fork;
+    bool partial_restore = false;
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto length = ReadLe16(manifest->options, at + 2U);
@@ -132,7 +135,10 @@ void DecodeLineage(StoreManifest* manifest) {
                 parent->size(), parent->begin());
         } else if (type == kOptionForkRevision) {
             if (fork) throw std::runtime_error("lineage fork revision appears twice");
-            if (length != 8U) throw std::runtime_error("lineage fork revision has invalid length");
+            partial_restore = length == 9U;
+            if (length != 8U && !partial_restore) throw std::runtime_error("lineage fork revision has invalid length");
+            if (partial_restore && manifest->options[next - 1U] != 1U)
+                throw std::runtime_error("lineage partial restore marker is invalid");
             fork = ReadLe64(manifest->options, at + 4U);
         }
         at = next;
@@ -140,11 +146,11 @@ void DecodeLineage(StoreManifest* manifest) {
     if (parent.has_value() != fork.has_value())
         throw std::runtime_error("lineage parent epoch and fork revision must both be present");
     if (!parent) return;
-    manifest->lineage = TableLineage{*parent, *fork};
+    manifest->lineage = TableLineage{*parent, *fork, partial_restore};
     try { RequireValidLineage(*manifest); }
     catch (const std::invalid_argument& e) { throw std::runtime_error(e.what()); }
     std::vector<std::uint8_t> options;
-    options.reserve(manifest->options.size() - 32U);
+    options.reserve(manifest->options.size() - (partial_restore ? 33U : 32U));
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto next = at + kOptionEntryHeaderSize + ReadLe16(manifest->options, at + 2U);
@@ -431,7 +437,8 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     const bool with_prefix = std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
         [](const auto& index) { return index.prefix != 0U; });
     const auto indexes = EncodeIndexDefinitions(manifest, with_prefix);
-    const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U)
+    const auto owned_bytes = (manifest.lineage ? (manifest.lineage->partial_restore ? 33U : 32U) : 0U)
+        + (manifest.commit_owner ? 44U : 0U)
         + (manifest.follower ? 12U : 0U) + (manifest.name_floor != 0U ? 12U : 0U)
         + (indexes.empty() ? 0U : kOptionEntryHeaderSize + indexes.size());
     if (manifest.options.size() > kStoreManifestMaxSize - owned_bytes)
@@ -466,7 +473,15 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
         WriteLe16(bytes, kOptionParentEpoch);
         WriteLe16(bytes, static_cast<std::uint16_t>(manifest.lineage->parent_epoch.size()));
         bytes.insert(bytes.end(), manifest.lineage->parent_epoch.begin(), manifest.lineage->parent_epoch.end());
-        AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
+        if (manifest.lineage->partial_restore) {
+            // Older readers reject this length before they can resume at the fork.
+            WriteLe16(bytes, kOptionForkRevision);
+            WriteLe16(bytes, 9U);
+            WriteLe64(bytes, manifest.lineage->fork_revision);
+            bytes.push_back(1U);
+        } else {
+            AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
+        }
     }
     AppendOwnerScope(bytes, kOptionCommitOwnerScope, manifest.commit_owner);
     if (manifest.follower) AppendOption(bytes, kOptionFollower, *manifest.follower);
@@ -748,9 +763,19 @@ std::filesystem::path DataDirManifestPath(const std::filesystem::path& data_dir)
 std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manifest) {
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
     RequireNoRawOption(manifest.options, kDataDirOptionCommitOwnerScope);
+    std::vector<std::uint8_t> membership;
+    if ((manifest.features.incompat & kFeatureQuorumFailover) != 0U || manifest.replication_membership) {
+        RequireNoRawOption(manifest.options, kDataDirOptionReplicationMembership);
+        if (manifest.replication_membership) {
+            if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U)
+                throw std::invalid_argument("replication membership requires quorum_failover");
+            membership = EncodeReplicationMembership(*manifest.replication_membership);
+        }
+    }
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
         throw std::invalid_argument("data directory manifest lacks chunk_model feature");
-    const auto owned_bytes = manifest.commit_owner ? 44U : 0U;
+    const auto owned_bytes = (manifest.commit_owner ? 44U : 0U) +
+        (membership.empty() ? 0U : kOptionEntryHeaderSize + membership.size());
     if (manifest.options.size() > kDataDirManifestMaxSize - kDataDirManifestMinSize - owned_bytes) {
         throw std::invalid_argument("data directory manifest options are too large");
     }
@@ -768,6 +793,11 @@ std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manife
     WriteLe32(bytes, static_cast<std::uint32_t>(options_size));
     bytes.insert(bytes.end(), manifest.options.begin(), manifest.options.end());
     AppendOwnerScope(bytes, kDataDirOptionCommitOwnerScope, manifest.commit_owner);
+    if (!membership.empty()) {
+        WriteLe16(bytes, kDataDirOptionReplicationMembership);
+        WriteLe16(bytes, static_cast<std::uint16_t>(membership.size()));
+        bytes.insert(bytes.end(), membership.begin(), membership.end());
+    }
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
     return bytes;
 }
@@ -826,9 +856,25 @@ DataDirManifest ParseDataDirManifest(const std::vector<std::uint8_t>& bytes) {
         bytes.begin() + static_cast<std::ptrdiff_t>(kDataDirOptionsOffset),
         bytes.begin() + static_cast<std::ptrdiff_t>(crc_offset));
     ValidateOptions(manifest.options, manifest.features, [](std::uint16_t type) {
-        return type == kDataDirOptionVersionFloor || type == kDataDirOptionCommitOwnerScope;
+        return type == kDataDirOptionVersionFloor || type == kDataDirOptionCommitOwnerScope ||
+            type == kDataDirOptionReplicationMembership;
     });
     manifest.commit_owner = ExtractOwnerScope(manifest.options, kDataDirOptionCommitOwnerScope);
+    for (std::size_t at = 0; at < manifest.options.size();) {
+        const auto type = ReadLe16(manifest.options, at);
+        const auto length = ReadLe16(manifest.options, at + 2U);
+        const auto next = at + kOptionEntryHeaderSize + length;
+        if (type != kDataDirOptionReplicationMembership) {
+            at = next;
+            continue;
+        }
+        if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U || manifest.replication_membership)
+            throw std::runtime_error("unowned or repeated replication membership");
+        manifest.replication_membership = DecodeReplicationMembership(
+            std::span(manifest.options).subspan(at + kOptionEntryHeaderSize, length));
+        manifest.options.erase(manifest.options.begin() + static_cast<std::ptrdiff_t>(at),
+            manifest.options.begin() + static_cast<std::ptrdiff_t>(next));
+    }
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
     (void)DataDirVersionFloor(manifest);  // checks its length and that it appears once
     return manifest;

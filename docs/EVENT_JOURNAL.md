@@ -1,7 +1,7 @@
 # Event journal
 
 chunkdb keeps the current state and a bounded change feed; a durable slot lets your application copy every committed change into a journal in its own store.
-The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/examples/journal/main.go) is a runnable collector that follows this guide.
+The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/examples/journal/main.go) is a runnable implementation of the collection and resume steps.
 
 ## Collect changes
 
@@ -43,13 +43,16 @@ A slot with AREA also needs progress acknowledged; store the progress position b
 ## Take a base snapshot
 
 Changes before CREATE SLOT are only in the table state, so a journal starts with a base snapshot taken after CREATE SLOT.
-Read the table with GET AREA, or with SCAN CHUNKS followed by GET CHUNK for a larger table:
+On one connection to the writer, start `BEGIN READ ONLY` and run DESCRIBE to capture the table's `epoch`, schema `version` and snapshot `revision`. Read the table in that transaction with GET AREA, or with SCAN CHUNKS followed by GET CHUNK for a larger table. The following example shows the data read and transaction boundaries.
 
 ```cql docs-check session=main
+BEGIN READ ONLY
 --blocks GET AREA 0 0 TO 0 0 FROM journal_demo
+COMMIT
 ```
 
 ```output
+OK
 chunk 0 0
   version = 2
   schema_version = 1
@@ -59,17 +62,17 @@ chunk 0 0
     kind = 1
   block 1 0
     kind = 2
+(nothing written)
 ```
 
-A chunk version is the revision of the last change to that chunk, so this chunk already contains revision 2.
-Read `version` and `revision` from DESCRIBE before the first read and after the last one, and take the snapshot again when `version` differs.
-Store each chunk with its version, and the snapshot with the epoch, the schema version, the first `revision` as its start, and the larger of the second `revision` and the highest chunk version as its position.
-Plain reads do not share one snapshot; the chunk versions make reading while writes continue safe, and reads inside `BEGIN READ ONLY` share one within `--txn-max-duration-ms`.
+Publish the baseline only after COMMIT succeeds. Discard the reads and start a new transaction on a snapshot conflict, including `CONFLICT reason=table_changed` if the table was swapped during the read. Snapshot reads are subject to the transaction's [duration and history limits](TRANSACTIONS.md#limits).
+Keep the epoch, schema version and snapshot revision with the stored baseline. Use the snapshot revision as its journal position. A returned chunk version can include a name floor.
+Before publishing, confirm that the slot still belongs to the snapshot epoch. If the source uses relaxed durability, also require a successful [FLUSH WAL](durability/flush-wal.md) on the same writer before that check.
 
 ## Rebuild a point in time and render a timelapse
 
 1. Load a snapshot of the same epoch whose position is at or before your target revision.
-2. Replay the journal entries after the snapshot's start in revision order up to the target revision, applying an entry to a chunk only when its revision exceeds that chunk's snapshot version, and every entry to a chunk missing from the snapshot, which was empty when read.
+2. Replay the journal entries of that epoch after the snapshot's revision in order up to the target revision. Treat chunks absent from the snapshot as empty at that revision.
 
 Each entry holds the values of its blocks after the change, where an absent value deletes the block, and each changed chunk metadata row after the change.
 A slot with CHUNKS delivers each changed chunk's whole form instead; applying it replaces the chunk, and a null form deletes it.

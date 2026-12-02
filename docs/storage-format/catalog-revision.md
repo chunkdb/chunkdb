@@ -1,6 +1,6 @@
 # Catalog revision
 
-`data_dir/chunkdb.catalog` is 56 bytes (docs/design/CATALOG_REVISION.md):
+`data_dir/chunkdb.catalog` is a 56-byte record. See the [catalog revision design](../design/CATALOG_REVISION.md) for the publication rules.
 
 | Order | Field |
 |---|---|

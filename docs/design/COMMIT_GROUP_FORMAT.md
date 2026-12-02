@@ -120,6 +120,9 @@ Bytes beyond the cut confer no durability and do not alter its digest.
 Journal-byte certification and a particular group's member-durability receipt remain distinct.
 The pure API accepts already measured prefix facts so a filesystem caller need not materialize the complete journal.
 The journal scanner streams one journal generation through a reader, applies the [tail rule](COMMIT_GROUPS.md#recovery-and-checkpoints) above the cut and proves each requested cursor at a complete record boundary within the cut.
+Its recovery visitor receives decoded decisions and matching receipts from both sides of the cut, with exact record extents, raw digests and journal-byte certification. The caller keeps these facts private until the scan and its enclosing observation succeed.
+When the declared decision's final checksum fails or its extent runs past EOF, the scanner can infer an extent from the payload counts and lengths. It restores the extent fields and header checksum for the final checksum comparison. A corrected length requires a complete matching checksum. A trailer cut short at EOF requires the inferred payload end to agree with the checked outer header and all one to three surviving checksum bytes to match.
+Without a corroborated boundary, the scanner searches the disputed payload for complete records with both checksums. Unchecked principal, tag, member and result lengths cannot move the start of that search or exclude a candidate. Candidate verification can reread at most the number of bytes in the searched suffix. Discovery refuses the observation if the budget runs out.
 
 ## Retained-ID inventory
 

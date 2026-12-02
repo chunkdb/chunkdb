@@ -1017,11 +1017,14 @@ void TestLineageManifestCodec() {
     const auto original_options = manifest.options;
     for (const auto revision : {std::uint64_t{0}, UINT64_MAX}) {
         manifest.lineage->fork_revision = revision;
-        const auto bytes = chunkdb::SerializeStoreManifest(manifest);
-        const auto decoded = chunkdb::ParseStoreManifest(bytes);
-        assert(decoded.lineage == manifest.lineage);
-        assert(decoded.options == original_options);
-        assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+        for (const bool partial : {false, true}) {
+            manifest.lineage->partial_restore = partial;
+            const auto bytes = chunkdb::SerializeStoreManifest(manifest);
+            const auto decoded = chunkdb::ParseStoreManifest(bytes);
+            assert(decoded.lineage == manifest.lineage);
+            assert(decoded.options == original_options);
+            assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+        }
     }
     auto decoded = chunkdb::ParseStoreManifest(chunkdb::SerializeStoreManifest(manifest));
     decoded.features.compat = 1U << 9U;
@@ -1066,6 +1069,10 @@ void TestLineageManifestCodec() {
     refuse(bad, "parent epoch has invalid length");
     bad = raw_pair; bad[22] = 7; bad.pop_back();
     refuse(bad, "fork revision has invalid length");
+    bad = raw_pair; bad[22] = 9; bad.push_back(0U);
+    refuse(bad, "partial restore marker is invalid");
+    bad.back() = 2U;
+    refuse(bad, "partial restore marker is invalid");
     bad = raw_pair; std::fill(bad.begin() + 4, bad.begin() + 20, 0U);
     refuse(bad, "parent epoch is zero");
     bad = raw_pair; std::copy(epoch.begin(), epoch.end(), bad.begin() + 4);
@@ -1169,7 +1176,8 @@ void TestSecondaryIndexesRequireTheirFeature() {
 }
 
 void TestNamedFeatureRegistry() {
-    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes |
+        chunkdb::kFeatureWalArchiveTime | chunkdb::kFeatureQuorumFailover;
     const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
     assert(catalog_apply == 0x2000U);
     const auto without_catalog_apply = chunkdb::RegisteredFeatures([](const auto& feature) {
@@ -1201,6 +1209,9 @@ void TestNamedFeatureRegistry() {
     assert(indexes && indexes->incompat == chunkdb::kFeatureSecondaryIndexes);
     const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
     assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
+    const auto* quorum_failover = chunkdb::FindFeature("quorum_failover");
+    assert(quorum_failover && quorum_failover->incompat == 0x8000U &&
+        !quorum_failover->table_scoped && !quorum_failover->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
     assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};

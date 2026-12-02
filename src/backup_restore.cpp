@@ -246,7 +246,7 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled, bool enable_write_tags) {
+    const BackupCancel& cancelled, bool enable_write_tags, bool discarded_chunks) {
     const auto check_cancelled = [&] { if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled"); };
     const auto copied_manifest = ReadStoreManifest(directory);
     if (!copied_manifest) throw std::runtime_error("restore copy is missing its table manifest: " + directory.string());
@@ -326,7 +326,8 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     if (owner) manifest.features.incompat |= kFeatureCommitGroups;
     else manifest.features.incompat &= ~kFeatureCommitGroups;
     if (enable_write_tags) manifest.features.incompat |= kFeatureWriteTags;
-    manifest.lineage = TableLineage{old_epoch, cut.revision};
+    // A parent position cannot describe a table that dropped chunks at the cut.
+    manifest.lineage = TableLineage{old_epoch, cut.revision, discarded_chunks};
     // A new epoch is no copy of a primary: the restored table takes writes.
     manifest.follower.reset();
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);
@@ -386,8 +387,7 @@ RestoredArea SelectRestoredArea(const std::filesystem::path& directory, const Ba
     for (const auto& relative : files)
         if (std::distance(relative.begin(), relative.end()) == 2 && (relative.extension() == ".chk" || relative.extension() == ".wal"))
             chunks.insert(Coordinate(relative, geometry));
-    // Only a transaction commits several chunks at one revision; every
-    // other write, and MIGRATE, gives each chunk a revision of its own.
+    // Transactions and follower APPLY can put one revision in several chunks.
     std::set<std::uint64_t> inside, outside;
     RestoredArea result;
     const auto inventory_path = directory / kChunkIndexFileName;
@@ -437,6 +437,7 @@ RestoredArea SelectRestoredArea(const std::filesystem::path& directory, const Ba
             (relative.extension() == ".chk" || relative.extension() == ".wal");
         if (chunk_file && !selected.Contains(Coordinate(relative, geometry))) {
             std::filesystem::remove(directory / relative);
+            result.discarded_chunks = true;
             continue;
         }
         result.files.push_back(relative);
@@ -464,6 +465,7 @@ RestoredArea SelectRestoredArea(const std::filesystem::path& directory, const Ba
                 kept.insert(kept.end(), record.begin(), record.end());
         }
         if (kept.size() == entry.committed_bytes) continue;
+        result.discarded_chunks = true;
         AtomicWrite(path, kept, true, true);
         entry.committed_bytes = kept.size();
     }
@@ -1652,6 +1654,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         if (!copied_manifest) throw std::runtime_error("restore copy is missing its data-directory manifest");
         auto directory_manifest = *copied_manifest;
         RequireOpenableFeatures(directory_manifest.features, AccessMode::kReadWrite);
+        if ((directory_manifest.features.incompat & kFeatureQuorumFailover) != 0U)
+            throw std::invalid_argument("ordinary restore cannot install managed replication membership");
         const auto old_directory_id = directory_manifest.data_dir_id;
         std::uint32_t archived_directory_features = 0U;
         if (archive_plan) {

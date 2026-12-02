@@ -1,8 +1,10 @@
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -64,6 +66,16 @@ void RefreshFrameBodyCrc(Bytes& frame) {
     const auto at = FrameBodyOffset(frame);
     frame.resize(frame.size() - kWalFrameTrailerSize);
     WriteLe32(frame, Crc32(frame.data() + at, frame.size() - at));
+}
+
+void PutFrameU32(Bytes& frame, std::size_t at, std::uint32_t value) {
+    for (unsigned i = 0U; i < 4U; ++i) frame[at + i] = static_cast<std::uint8_t>(value >> (i * 8U));
+}
+
+void SetFrameBodyBytes(Bytes& frame, std::uint32_t size) {
+    PutFrameU32(frame, 28U, size);
+    const auto crc_at = FrameBodyOffset(frame) - kWalFrameHeaderCrcSize;
+    PutFrameU32(frame, crc_at, Crc32(frame.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize));
 }
 
 template <typename F>
@@ -201,7 +213,43 @@ void CutsAndDamage() {
     const auto unverified_tail = Scan(wal, geometry);
     assert(unverified_tail.scan.end == CommitGroupWalEnd::kCrashTail &&
         unverified_tail.scan.complete_bytes == prefix.size());
-    Append(wal, Frame(4U, WalGroupRef{{5U}, 1U, 0U}));
+    const auto following_group = Frame(4U, WalGroupRef{{5U}, 1U, 0U});
+    Append(wal, following_group);
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
+    wal[prefix.size() + oversized_tlv.size() - 1U] ^= 1U;
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
+
+    // The checked body length points into the following GROUP header or past
+    // EOF. Neither declaration can hide the complete following frame.
+    const auto reject_overlap = [&](std::uint32_t extension, std::string_view reason) {
+        auto overlap = Frame(3U);
+        SetFrameBodyBytes(overlap, ReadLe32(overlap, 28U) + extension);
+        wal = prefix;
+        Append(wal, overlap);
+        Append(wal, following_group);
+        RejectWith(reason, [&] { (void)Scan(wal, geometry); });
+        wal[prefix.size() + overlap.size() - 1U] ^= 1U;
+        RejectWith(reason, [&] { (void)Scan(wal, geometry); });
+    };
+    reject_overlap(12U, "frame_crc_mismatch");
+    reject_overlap(static_cast<std::uint32_t>(following_group.size()) + 1U, "partial_frame_body");
+
+    auto swallowed = Frame(3U);
+    const auto body = FrameBodyOffset(swallowed);
+    const auto available = static_cast<std::uint32_t>(swallowed.size() + following_group.size() - body);
+    SetFrameBodyBytes(swallowed, available + 1U);
+    PutFrameU32(swallowed, body + 1U, available - static_cast<std::uint32_t>(kWalRecordHeaderSize));
+    wal = prefix;
+    Append(wal, swallowed);
+    Append(wal, following_group);
+    RejectWith("partial_frame_body", [&] { (void)Scan(wal, geometry); });
+
+    // Neither length can establish the earlier extent. The complete later
+    // GROUP frame still makes the suffix ambiguous and prevents a crash cut.
+    wal = prefix;
+    for (std::size_t i = 28U; i < 32U; ++i) oversized_tlv[i] = 0xffU;
+    Append(wal, oversized_tlv);
+    Append(wal, following_group);
     RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry); });
 
     wal = prefix;
@@ -243,6 +291,150 @@ void CutsAndDamage() {
     });
 }
 
+void DamagedBodyContainingFrame() {
+    const auto base = MakeGeometry();
+    const auto blocks = AddColumn(base.layout().schema(), {.id = 0U, .name = "data",
+        .type = {ColumnKind::kBytes, 1024U}, .nullable = true, .default_value = {}});
+    auto config = base.config();
+    config.block_bits = FixedBitsPerBlock(blocks);
+    const Geometry geometry(config, blocks);
+    const auto following = Frame(3U, WalGroupRef{kGroup, 1U, 0U}, 7U, 2U);
+
+    const auto var_frame = [](const Bytes& value) {
+        Bytes frame;
+        WalFrameBuilder writer(&frame, 2U);
+        writer.AppendVarPut({2U, 0U}, value);
+        (void)writer.Finish(2U, 20U);
+        return frame;
+    };
+    auto value = following;
+    value.push_back(0xA5U);
+    const auto outer = var_frame(value);
+    const auto header = BuildWalHeader(kCoord, kTable, kGrouped);
+    const auto cut = header.size();
+    auto wal = header;
+    Append(wal, outer);
+    const auto next = wal.size();
+    assert(Scan(wal, geometry).scan.complete_bytes == next);
+    wal.pop_back();
+    const auto checked = Scan(wal, geometry);
+    assert(checked.frames.empty() && checked.scan.end == CommitGroupWalEnd::kCrashTail && checked.scan.complete_bytes == cut);
+    wal = header;
+    Append(wal, outer);
+    wal.back() ^= 1U;
+    RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
+    wal.resize(next - kWalFrameTrailerSize - 1U);  // Cut inside VAR_PUT after the embedded frame.
+    RejectWith("partial_frame_body", [&] { (void)Scan(wal, geometry); });
+
+    // A separate append can be swallowed by two agreeing, unchecked value
+    // lengths. The checked frame header ends the header, not the VAR_PUT.
+    auto swallowed = var_frame({0xA5U});
+    const auto body = FrameBodyOffset(swallowed);
+    const auto body_bytes = static_cast<std::uint32_t>(swallowed.size() - body + following.size());
+    const auto record_bytes = body_bytes - static_cast<std::uint32_t>(kWalRecordHeaderSize);
+    PutFrameU32(swallowed, body + 1U, record_bytes);
+    PutFrameU32(swallowed, body + kWalRecordHeaderSize + 8U,
+        record_bytes - static_cast<std::uint32_t>(kVarEntryHeaderBytes));
+    SetFrameBodyBytes(swallowed, body_bytes);
+    wal = header;
+    Append(wal, swallowed);
+    Append(wal, following);
+    WriteLe32(wal, Crc32(wal.data() + cut + body, body_bytes) ^ 1U);
+    RejectWith("frame_crc_mismatch", [&] { (void)Scan(wal, geometry); });
+}
+
+void TornSpanTrailer() {
+    auto config = MakeGeometry().config();
+    config.chunk_width_blocks = 256U;
+    const Geometry geometry(config);
+    const auto later = Frame(3U, WalGroupRef{kGroup, 1U, 0U});
+    Bytes payload(geometry.ChunkPayloadBytes());
+    assert(later.size() <= payload.size());
+    std::copy(later.begin(), later.end(), payload.begin());
+    Bytes outer;
+    WalFrameBuilder frame(&outer, 1U);
+    frame.AppendSpan(0U, payload.data(), payload.size());
+    (void)frame.Finish(2U, 20U);
+    auto prefix = BuildWalHeader(kCoord, kTable, kGrouped);
+    Append(prefix, Frame(1U));
+    const auto with_frame = [&](const Bytes& bytes) {
+        auto wal = prefix;
+        Append(wal, bytes);
+        return wal;
+    };
+    for (const auto missing : {1U, 2U, 3U}) {
+        auto wal = with_frame(outer);
+        wal.resize(wal.size() - missing);
+        const auto found = Scan(wal, geometry);
+        assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail);
+        assert(found.scan.complete_bytes == prefix.size());
+        wal.back() ^= 1U;
+        RejectWith("partial_frame_body", [&] { (void)Scan(wal, geometry); });
+    }
+
+    auto invalid_span = outer;
+    PutFrameU32(invalid_span, FrameBodyOffset(invalid_span) + kWalRecordHeaderSize,
+        static_cast<std::uint32_t>(geometry.ChunkPayloadBytes()));
+    RefreshFrameBodyCrc(invalid_span);
+    invalid_span.pop_back();
+    RejectWith("record_out_of_range", [&] { (void)Scan(with_frame(invalid_span), geometry); });
+
+    auto damaged = outer;
+    const auto span_data = FrameBodyOffset(damaged) + kWalRecordHeaderSize + kWalSpanOffsetSize;
+    std::fill_n(damaged.data() + span_data, later.size(), 0U);
+    RefreshFrameBodyCrc(damaged);
+    damaged.back() ^= 1U;
+    auto separate = with_frame(damaged);
+    assert(Scan(separate, geometry).scan.end == CommitGroupWalEnd::kCrashTail);
+    Append(separate, later);
+    RejectWith("frame_crc_mismatch", [&] { (void)Scan(separate, geometry); });
+}
+
+class CountingWalBuffer final : public std::stringbuf {
+  public:
+    explicit CountingWalBuffer(const Bytes& bytes) : std::stringbuf(std::string(bytes.begin(), bytes.end()), std::ios::in) {}
+
+    std::size_t bytes_read = 0U;
+
+  protected:
+    std::streamsize xsgetn(char* target, std::streamsize count) override {
+        const auto read = std::stringbuf::xsgetn(target, count);
+        bytes_read += static_cast<std::size_t>(read);
+        return read;
+    }
+};
+
+void DamagedTailReadBudget() {
+    constexpr std::size_t candidate_count = 8U;
+    constexpr std::uint32_t body_bytes = 16U * 1024U;
+    auto damaged = Frame(1U);
+    damaged.back() ^= 1U;
+    auto wal = BuildWalHeader(kCoord, kTable, kGrouped);
+    const auto cut = wal.size();
+    Append(wal, damaged);
+
+    const auto first = wal.size();
+    auto header = Frame(2U);
+    header.resize(FrameBodyOffset(header));
+    SetFrameBodyBytes(header, body_bytes);
+    for (std::size_t i = 0U; i < candidate_count; ++i) Append(wal, header);
+    wal.resize(first + candidate_count * header.size() + body_bytes + kWalFrameTrailerSize);
+    for (std::size_t i = 0U; i < candidate_count; ++i) {
+        const auto body = first + (i + 1U) * header.size();
+        const auto checksum = Crc32(wal.data() + body, body_bytes);
+        PutFrameU32(wal, body + body_bytes, checksum ^ 1U);
+    }
+    SetFrameBodyBytes(damaged, static_cast<std::uint32_t>(wal.size() - cut - FrameBodyOffset(damaged) + 1U));
+    std::copy(damaged.begin(), damaged.end(), wal.begin() + static_cast<std::ptrdiff_t>(cut));
+
+    CountingWalBuffer buffer(wal);
+    std::istream input(&buffer);
+    RejectWith("candidate checks exceed byte budget", [&] {
+        (void)ScanCommitGroupWal(input, wal.size(), MakeGeometry(), kCoord, kTable, kGrouped, [](const auto&) {});
+    });
+    assert(buffer.bytes_read >= 2U * body_bytes && buffer.bytes_read <= 3U * wal.size());
+}
+
 void SchemaOrder() {
     const auto base = MakeGeometry();
     const auto blocks = AddColumn(base.layout().schema(), {.id = 0U, .name = "extra",
@@ -274,21 +466,55 @@ void TornPublishContainingFrame() {
     const auto geometry = MakeGeometry();
     constexpr FeatureFlags features{.incompat = kGrouped.incompat | kFeatureMessages};
     const auto embedded = Frame(3U, WalGroupRef{kGroup, 1U, 0U});
-    const FeedMessage message{.channel = "updates", .payload = std::string(embedded.begin(), embedded.end())};
-    Bytes outer;
-    WalFrameBuilder writer(&outer, 1U, {}, {}, false, &message);
-    const std::uint8_t value = 8U;
-    writer.AppendSpan(0U, &value, 1U);
-    (void)writer.Finish(2U, 20U);
-    // Keep the whole MESSAGE and discard the outer header CRC and body.
-    outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize);
-    auto wal = BuildWalHeader(kCoord, kTable, features);
-    Append(wal, Frame(1U));
-    const auto cut = wal.size();
-    Append(wal, outer);
+    auto prefix = BuildWalHeader(kCoord, kTable, features);
+    Append(prefix, Frame(1U));
+    const auto cut = prefix.size();
+    const auto message_frame = [&](std::span<const std::uint8_t> payload) {
+        const FeedMessage message{.channel = "updates", .payload = std::string(payload.begin(), payload.end())};
+        Bytes outer;
+        WalFrameBuilder writer(&outer, 1U, {}, {}, false, &message);
+        const std::uint8_t value = 8U;
+        writer.AppendSpan(0U, &value, 1U);
+        (void)writer.Finish(2U, 20U);
+        return outer;
+    };
+    const auto interrupted = [&](std::span<const std::uint8_t> payload, std::size_t crc_bytes = 0U) {
+        auto outer = message_frame(payload);
+        outer.resize(FrameBodyOffset(outer) - kWalFrameHeaderCrcSize + crc_bytes);
+        auto wal = prefix;
+        Append(wal, outer);
+        return wal;
+    };
 
-    const auto found = Scan(wal, geometry, features);
-    assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail && found.scan.complete_bytes == cut);
+    const auto accepts_tail = [&](std::span<const std::uint8_t> payload) {
+        const auto found = Scan(interrupted(payload), geometry, features);
+        assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail && found.scan.complete_bytes == cut);
+    };
+    accepts_tail(std::span(embedded).first(FrameBodyOffset(embedded)));
+    auto damaged = embedded;
+    damaged.back() ^= 1U;
+    accepts_tail(damaged);
+    const auto wal = interrupted(embedded);
+    RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry, features); });
+    const auto checked = Scan(interrupted(embedded, 1U), geometry, features);
+    assert(checked.frames.empty() && checked.scan.end == CommitGroupWalEnd::kCrashTail && checked.scan.complete_bytes == cut);
+    auto separate = wal;
+    Append(separate, embedded);
+    RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(separate, geometry, features); });
+
+    // The two lengths claim an adjacent intact GROUP as part of MESSAGE.
+    auto swallowed = message_frame(std::array<std::uint8_t, 1U>{0xA5U});
+    Append(swallowed, embedded);
+    const auto tlv_size = static_cast<std::uint16_t>(swallowed.size() - kWalFrameFixedHeaderSize);
+    const auto value_size = static_cast<std::uint16_t>(tlv_size - kWalTlvHeaderSize);
+    swallowed[22U] = static_cast<std::uint8_t>(tlv_size);
+    swallowed[23U] = static_cast<std::uint8_t>(tlv_size >> 8U);
+    swallowed[kWalFrameFixedHeaderSize + 2U] = static_cast<std::uint8_t>(value_size);
+    swallowed[kWalFrameFixedHeaderSize + 3U] = static_cast<std::uint8_t>(value_size >> 8U);
+    WriteLe32(swallowed, Crc32(swallowed.data() + kWalFrameMagicSize, swallowed.size() - kWalFrameMagicSize) ^ 1U);
+    auto claimed = prefix;
+    Append(claimed, swallowed);
+    RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(claimed, geometry, features); });
     for (const bool stream : {false, true}) {
         ChunkState state;
         state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);
@@ -453,6 +679,26 @@ void DiscoveryAcceptsTaggedUngroupedFrames() {
     assert(found.scan.end == CommitGroupWalEnd::kComplete && found.scan.complete_bytes == wal.size());
     assert(found.frames.size() == 1U && found.frames.front().offset == group_offset);
     RejectWith("tlv_write_tag_without_feature", [&] { (void)Scan(wal, geometry); });
+
+    const auto embedded = Frame(2U, WalGroupRef{kGroup, 1U, 0U});
+    const std::string binary_tag(embedded.begin(), embedded.end());
+    Bytes outer;
+    WalFrameBuilder tagged_writer(&outer, 1U, {}, {}, false, nullptr, &binary_tag);
+    tagged_writer.AppendSpan(0U, &value, 1U);
+    (void)tagged_writer.Finish(1U, 10U);
+    const auto header = BuildWalHeader(kCoord, kTable, kGrouped);
+    const auto crc_at = FrameBodyOffset(outer) - kWalFrameHeaderCrcSize;
+    for (const auto surviving : {1U, 2U, 3U}) {
+        auto torn = header;
+        torn.insert(torn.end(), outer.begin(), outer.begin() + static_cast<std::ptrdiff_t>(crc_at + surviving));
+        const auto tail = Scan(torn, geometry, features);
+        assert(tail.frames.empty() && tail.scan.end == CommitGroupWalEnd::kCrashTail && tail.scan.complete_bytes == header.size());
+        torn.back() ^= 1U;
+        RejectWith("partial_frame_header", [&] { (void)Scan(torn, geometry, features); });
+    }
+    auto unchecked = header;
+    unchecked.insert(unchecked.end(), outer.begin(), outer.begin() + static_cast<std::ptrdiff_t>(crc_at));
+    RejectWith("partial_frame_header", [&] { (void)Scan(unchecked, geometry, features); });
 }
 }  // namespace
 
@@ -460,6 +706,9 @@ int main() {
     owner_artifact_allocation::CalibrateAligned();
     ExactMemberBinding();
     CutsAndDamage();
+    DamagedBodyContainingFrame();
+    TornSpanTrailer();
+    DamagedTailReadBudget();
     SchemaOrder();
     TornPublishContainingFrame();
     LongSchemaHistoryUsesCompactShapes();

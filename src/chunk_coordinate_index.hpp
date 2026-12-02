@@ -152,6 +152,7 @@ class ChunkCoordinateIndex {
     [[nodiscard]] CoordinatePage CurrentPage(bool has_cursor, const ChunkCoord& cursor, std::size_t limit) const;
     [[nodiscard]] std::vector<RecoveredCoordinateIdentity> CurrentIdentities(
         bool has_cursor, const ChunkCoord& cursor) const;
+    [[nodiscard]] std::uint64_t CurrentRevision(const ChunkCoord& coord) const;
     [[nodiscard]] std::optional<ChunkCoord> LastIdentity() const;
     // Includes unwritten reservations so the cursor advances over at most
     // one page of map nodes even when none of them has a revision.

@@ -37,7 +37,7 @@ Options use the same TLV layout as the [root manifest](data-directory-manifest.m
 | 8 | live feed/watch byte limit `u64`, positive | current catalog/server default (67108864 unless configured) |
 | 9 | retained byte limit per durable slot `u64`, positive | current catalog/server default (1073741824 unless configured) |
 | 10 | immediate restore parent epoch, 16 nonzero bytes | absent |
-| 11 | completed fork revision `u64`, including zero | absent |
+| 11 | completed fork revision `u64`, including zero, followed by `u8` value 1 only for an area restore that discards chunk state | absent |
 | 12 | table file byte limit `u64`, positive | absent (no limit) |
 | 13 | `expire_column`: block column ID `u32`, nonzero, of an unsigned 64-bit column | absent: no expiry |
 | 14 | follower base revision `u64`, including zero | absent |
@@ -66,6 +66,7 @@ The parent epoch differs from the table's current epoch; the fork revision prese
 New tables omit both fields.
 Schema and option replacements preserve lineage, the follower marker, the name floor, secondary index definitions and unknown compatible option entries.
 Restore writes its checked fork-successor clock before publishing the new epoch and immediate-parent fields, and the restored table opens at least at the directory version floor and above its name floor.
+An area restore that removes chunk files or coordinate-index records writes type 11 with length 9 and a final byte of 1. That byte makes the parent position ineligible for WATCH resume. Other restores write length 8. A build that accepts only length 8 refuses to open the marked manifest.
 Committed image and WAL revisions retain their numeric values; reserved tokens belonging to the parent epoch do not set the restored frontier.
 
 Type 14 marks a follower table, which changes only through APPLY; its store id is the primary's epoch.

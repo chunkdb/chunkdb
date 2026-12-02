@@ -34,6 +34,7 @@
 #include "table_options_text.hpp"
 #include "table_indexes.hpp"
 #include "returning.hpp"
+#include "replication_group.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1175,6 +1176,7 @@ std::string CommandEngine::HandleAuth(
     auto reply = HelloReply(session, *server_final);
     RecordAuthSuccess(session, authenticated_user);
     session.user = std::move(authenticated_user);
+    session.channel_bound_login = pending->bound;
     session.user_ticket = std::move(admission.ticket);
     session.user_incarnation = session.user_ticket->incarnation();
     session.greeted = true;
@@ -1196,6 +1198,7 @@ std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& sessi
 
 std::string CommandEngine::HelloReply(SessionState& session, std::string_view server_signature) const {
     std::string reply;
+    const auto* group = catalog_->replication_group();
     const bool defer_tag = session.hello_options.default_tag && !catalog_->WriteTagsEnabled();
     const auto& limits = catalog_->query_limits();
     const auto entry = [&reply](std::string_view key, std::uint64_t value) {
@@ -1277,8 +1280,9 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         const auto features = in_wire_order(std::to_array<Feature>({{"zulu"}, {"middle", 0}, {"alpha"}}));
         return features[0].name == "middle" && features[1].name == "alpha" && features[2].name == "zulu";
     }(), "unnumbered HELLO features must follow the frozen prefix in name order");
-    Protocol::AppendArrayHeader(reply, kFeatures.size());
+    Protocol::AppendArrayHeader(reply, kFeatures.size() + (group ? 1U : 0U));
     for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
+    if (group) Protocol::AppendBulk(reply, "quorum_failover");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
         (session.hello_options.default_tag && !defer_tag ? 1U : 0U) +
@@ -1321,11 +1325,15 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     entry("max_expression_nodes", 256U);
     entry("max_message_bytes", kMaxFeedMessageBytes);
     Protocol::AppendBulk(reply, "replication");
-    Protocol::AppendMapHeader(reply, 2U);
+    Protocol::AppendMapHeader(reply, group ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");
     Protocol::AppendBulk(reply, catalog_->ReplicationRole());
     Protocol::AppendBulk(reply, "read_only");
     Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
+    if (group) {
+        Protocol::AppendBulk(reply, "group");
+        AppendReplicationGroup(reply, group, false);
+    }
     return reply;
 }
 

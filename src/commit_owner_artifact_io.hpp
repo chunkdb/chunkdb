@@ -1,15 +1,19 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "commit_group_journal.hpp"
 #include "commit_group_owner_format.hpp"
 #include "commit_group_wal.hpp"
+#include "commit_owner_value_format.hpp"
 
 namespace chunkdb {
 
@@ -19,6 +23,7 @@ class CommitOwnerDirectoryContext;
 class CommitOwnerBootstrap;
 class CommitOwnerStoreAdmission;
 struct CommitOwnerBootstrapDecision;
+struct CommitGroupRecoveryNativeProofs;
 
 struct CommitOwnerRootArtifact {
     CommitOwnerObjectRef reference;
@@ -27,6 +32,20 @@ struct CommitOwnerRootArtifact {
 struct CommitOwnerPageArtifact {
     CommitOwnerObjectRef reference;
     CommitOwnerPage value;
+};
+struct CommitOwnerSelectedObservation {
+    CommitOwnerGroupValue group{};
+    CommitOwnerMemberValue member{};
+    std::optional<CommitOwnerObservation> capsule{};
+};
+using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&,
+    const std::function<void(const CommitGroupDecision&)>&)>;
+// A zero ceiling denotes an owner without a selected counter. Otherwise the
+// witness binds the native file generation, extent and complete record bytes.
+struct CommitOwnerCounterProof {
+    std::uint64_t exclusive_ceiling = 0U;
+    crypto::Sha256Digest binding{};
+    friend bool operator==(const CommitOwnerCounterProof&, const CommitOwnerCounterProof&) = default;
 };
 struct CommitJournalInventoryArtifact {
     CommitOwnerObjectRef reference;
@@ -67,6 +86,11 @@ class CommitGroupJournalFile {
 
   private:
     friend class CommitOwnerArtifactIo;
+    friend class CommitGroupCoordinator;
+    [[nodiscard]] crypto::Sha256Digest ReadBinding(const CommitJournalScan* scan = nullptr) const;
+    [[nodiscard]] CommitJournalScan ScanForRecovery(const CommitJournalInventory& certified,
+        std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit, bool use_scratch) const;
+    [[nodiscard]] CommitGroupDecision ReadRecoveryDecision(const CommitJournalRecord& admitted) const;
     struct Impl;
     explicit CommitGroupJournalFile(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;
@@ -121,8 +145,37 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::shared_ptr<CommitOwnerArtifactIo> PinDirectories(std::span<const std::string> names) const;
     [[nodiscard]] bool MatchesDirectory(const std::filesystem::path& directory) const;
     [[nodiscard]] std::vector<std::string> CatalogTableNames() const;
+    [[nodiscard]] static CommitGroupScratchIo NewRecoveryScratch();
+    [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
+    [[nodiscard]] CommitOwnerCounterProof ReadCounter(const CommitOwnerRoot& root) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal) const;
+        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
+    [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
+        std::string_view table, const CommitGroupMember& member) const;
+    // Replay one coordinate through its last required changed member in
+    // private scratch. The caller matches every GROUP frame, rollback base
+    // and certified boundary against the entire scheduled dependency closure.
+    void VerifyRecoveryCoordinateReplay(std::string_view table, const CommitGroupMember& last,
+        const CommitGroupWalFrameVisitor& require_group, const CommitGroupWalBoundaryVisitor& visit_boundary) const;
+    void ScanObservationWalGroups(std::string_view table, const CommitOwnerObservation& capsule,
+        const CommitGroupWalFrameVisitor& visit) const;
+    void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
+        const CommitGroupWalFrameVisitor& require_group) const;
+    [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
+        const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
+    // Check a required certified decision against any explicit selection.
+    // An absent selection leaves the checked journal as the dependency source.
+    void VerifySelectedRecoveryDependency(const CommitOwnerRoot& root, const CommitGroupJournalFile& journal,
+        const CommitJournalRecord& decision, const std::optional<CommitOwnerJournalRecord>& certified_receipt) const;
+    [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifySelectedCoverage(
+        const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
+        const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const;
+    void VerifyCoverageOwnership(const CommitOwnerRoot& root) const;
+    void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision) const;
+    // Keep the selected native generation pinned through the proof and check
+    // both its name and exact bytes again before returning.
+    void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,
+        const std::function<void(const CommitGroupSeal&)>& verify) const;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadManifestBytes(bool directory) const;
     [[nodiscard]] static std::shared_ptr<CommitOwnerArtifactIo> OpenBootstrapDirectory(const std::filesystem::path& directory);
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBootstrapBytes() const;

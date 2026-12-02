@@ -15,6 +15,7 @@
 #include "chunkdb/schema.hpp"
 #include "feature_flags.hpp"
 #include "commit_group_owner_format.hpp"
+#include "replication_group.hpp"
 
 namespace chunkdb {
 
@@ -59,7 +60,7 @@ inline constexpr std::uint16_t kOptionVarMaxChunkBytes = 6;        // u64, Requi
 inline constexpr std::uint16_t kOptionFeedBufferBytes = 8;         // u64, > 0
 inline constexpr std::uint16_t kOptionSlotMaxBytes = 9;            // u64, > 0
 inline constexpr std::uint16_t kOptionParentEpoch = 10;            // 16-byte store id
-inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, including zero
+inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, then u8 1 for partial restore only
 inline constexpr std::uint16_t kOptionCommitOwnerScope = 16;        // checked 40-byte immutable scope
 inline constexpr std::uint16_t kOptionFollower = 14;               // u64 base revision, including zero
 inline constexpr std::uint16_t kOptionExpireColumn = 13;           // u32 block column id, > 0
@@ -160,6 +161,8 @@ void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 //   [36, 40)  u32 options_size
 //   [40, 40 + options_size)  options: TLV entries (u16 type, u16 length):
 //                            1 version_floor (u64, see below)
+//                            2 commit owner scope
+//                            3 replication membership
 //   then      u32 CRC32 over every preceding byte
 inline constexpr std::string_view kDataDirManifestFileName = "chunkdb.manifest";
 inline constexpr std::uint16_t kDataDirManifestVersion = 2;
@@ -171,6 +174,7 @@ struct DataDirManifest {
     StoreId data_dir_id{};
     std::vector<std::uint8_t> options;
     std::optional<CommitOwnerScope> commit_owner{};
+    std::optional<ReplicationMembership> replication_membership{};
 };
 
 // Every version token a table that gave up its name issued is below the
@@ -180,6 +184,7 @@ struct DataDirManifest {
 // held it. 0 when the option is absent.
 inline constexpr std::uint16_t kDataDirOptionVersionFloor = 1;
 inline constexpr std::uint16_t kDataDirOptionCommitOwnerScope = 2;
+inline constexpr std::uint16_t kDataDirOptionReplicationMembership = 3;
 [[nodiscard]] std::uint64_t DataDirVersionFloor(const DataDirManifest& manifest);
 void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor);
 

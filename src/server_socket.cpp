@@ -402,7 +402,7 @@ bool AcceptBackoff::OnError(int code, std::string_view message) {
     if (until_ == Clock::time_point::min()) {
         LogMessage(LogLevel::kWarn, LogComponent::kServer, message, {{"error", FormatSocketError(code)}});
     }
-    until_ = Clock::now() + std::chrono::milliseconds(250);
+    until_ = Clock::now() + kDelay;
     return true;
 }
 
