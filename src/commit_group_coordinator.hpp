@@ -119,8 +119,8 @@ class CommitGroupCoordinator {
 
     // Check all selected native checkpoint artifacts and their group links
     // and the selected retained-ID ownership under one ACTIVE root and
-    // exclusive quiescence. A complete-coverage claim requires a checkpoint
-    // proof for every nonzero member.
+    // exclusive quiescence. Complete-coverage claims and retired groups
+    // require a checkpoint proof for every nonzero member.
     void VerifyRecoveryCheckpointCoverage() const;
 
     // With exclusive quiescence, bind the selected capsule to its decision in

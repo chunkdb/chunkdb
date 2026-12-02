@@ -25,6 +25,10 @@ class CommitOwnerStoreAdmission;
 struct CommitOwnerBootstrapDecision;
 struct CommitGroupRecoveryNativeProofs;
 
+#ifdef CHUNKDB_FAILPOINTS
+void SetRecoveryIdInventoryRecheckObserverForTests(std::function<void()> observer);
+#endif
+
 struct CommitOwnerRootArtifact {
     CommitOwnerObjectRef reference;
     CommitOwnerRoot value;
@@ -38,8 +42,11 @@ struct CommitOwnerSelectedObservation {
     CommitOwnerMemberValue member{};
     std::optional<CommitOwnerObservation> capsule{};
 };
-using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&,
-    const std::function<void(const CommitGroupDecision&)>&)>;
+// A retired decision comes from a seal without a certified journal decision.
+using CommitOwnerDecisionVisitor = std::function<void(const CommitGroupDecision&, bool retired)>;
+// The optional entry requests the additional retained-ID decision proof.
+using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&, const CommitIdEntry*,
+    const CommitOwnerDecisionVisitor&)>;
 // A zero ceiling denotes an owner without a selected counter. Otherwise the
 // witness binds the native file generation, extent and complete record bytes.
 struct CommitOwnerCounterProof {

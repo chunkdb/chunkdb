@@ -1551,6 +1551,98 @@ void RecoveryDirectoryCoverageOwnership() {
     f.Sentinel();
 }
 
+std::map<Path, std::optional<Bytes>> RecoveryArtifactSnapshot(const Path& root) {
+    std::map<Path, std::optional<Bytes>> contents;
+    const auto lock = root / kProcessLockDirName;
+    for (auto it = std::filesystem::recursive_directory_iterator(root);
+        it != std::filesystem::recursive_directory_iterator{}; ++it) {
+        if (it->path() == lock) {
+            // The independent writer heartbeat can create or replace entries here.
+            it.disable_recursion_pending();
+            continue;
+        }
+        std::optional<Bytes> bytes;
+        if (it->is_regular_file()) bytes = LoadFile(it->path());
+        contents.emplace(it->path(), std::move(bytes));
+    }
+    return contents;
+}
+
+CommitOwnerIdEdge SelectRecoveryId(CommitOwnerArtifactIo& io, CommitOwnerRoot& root, const CommitIdEntry& entry,
+    const CommitJournalCut& cut) {
+    const CommitIdInventory inventory{root.reference_context, 2U, cut, {entry}};
+    const auto bytes = SerializeCommitIdInventory(inventory);
+    root.id_inventory = io.StageIdInventory(inventory).reference;
+    const auto entry_bytes = std::span(bytes).subspan(kCommitIdInventoryHeaderBytes,
+        bytes.size() - kCommitIdInventoryHeaderBytes - 4U);
+    return {root.id_inventory, inventory.generation, kCommitIdInventoryHeaderBytes,
+        entry_bytes.size(), crypto::Sha256Of(entry_bytes), CommitOwnerIdKey(entry.user, entry.id)};
+}
+
+void RecoveryRetainedIdReplayCut() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    auto root = files.selected;
+    auto group = files.group;
+    const auto& context = root.reference_context;
+    const auto path = Leaf(f.root, context);
+
+    CommitGroupDecision first;
+    first.directory_id = kScope.directory_id;
+    first.id = kRecoveryGroup;
+    first.durability = CommitGroupDurability::kSynced;
+    first.txn = 1U;
+    first.created_ms = 10U;
+    first.request = CommitRequestBinding{"user", {0U, 0xffU}, {8U}};
+    first.versions.push_back({kRecoveryEpoch, 12U, "alpha"});
+    auto next = first;
+    next.id = {7U};
+    ++next.txn;
+    ++next.created_ms;
+    next.request->fingerprint = {9U};
+    const auto first_bytes = SerializeCommitGroupDecision(first);
+    const auto next_bytes = SerializeCommitGroupDecision(next);
+    Save(path, SerializeCommitJournalHeader(context));
+    Append(path, first_bytes);
+    const CommitJournalCut first_cut{kCommitJournalHeaderBytes + first_bytes.size(), first.id,
+        CommitRecordKind::kDecision, crypto::Sha256Of(LoadFile(path))};
+    Append(path, next_bytes);
+    const CommitJournalCut next_cut{first_cut.bytes + next_bytes.size(), next.id,
+        CommitRecordKind::kDecision, crypto::Sha256Of(LoadFile(path))};
+    root.reference_replay = next_cut;
+    root.journal_inventory = io.StageJournalInventory({context, 2U, next_cut}).reference;
+    const CommitCounterRecord counter{kScope, {11U}, 2U, next.txn + 1U};
+    root.counter_owner = counter.counter_owner;
+    root.counter_ceiling = counter.exclusive_ceiling;
+    Save(f.root / kCommitCounterName, SerializeCommitCounter(counter));
+
+    group.decision_sha256 = crypto::Sha256Of(first_bytes);
+    group.source = CommitOwnerJournalRecord{context, CommitRecordKind::kDecision, kCommitJournalHeaderBytes,
+        first_bytes.size(), group.decision_sha256};
+    group.durability = CommitOwnerDurabilityProof::kSyncedDecision;
+    group.members = files.Set(io, CommitOwnerTreeKind::kMembers, {});
+    group.observations = files.Set(io, CommitOwnerTreeKind::kObservations, {});
+    const CommitIdEntry entry{first.request->user, first.request->id, first.id, group.decision_sha256,
+        first.request->fingerprint, first.created_ms};
+    const auto publish = [&](const CommitJournalCut& id_cut) {
+        const CommitOwnerEdge edge{kScope, group.generation, group.group_id, group.decision_sha256,
+            SelectRecoveryId(io, root, entry, id_cut)};
+        const auto ref = files.SaveObject(CommitOwnerObjectKind::kOwnerEdge, SerializeCommitOwnerEdge(edge));
+        group.owners = files.SetOne(io, files.LeafPage(CommitOwnerTreeKind::kOwnerEdges, EncodeCommitOwnerEdgeKey(edge.source), ref));
+        root.group_tree = files.GroupPage(io, group);
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    };
+    publish(first_cut);
+    owner.VerifyRecoveryCheckpointCoverage();  // The certified later result is still above the ID cut.
+    publish(next_cut);
+    const auto before = RecoveryArtifactSnapshot(f.root);
+    RejectWith("retained ID decision is superseded within the ID replay cut", [&] { owner.VerifyRecoveryCheckpointCoverage(); });
+    assert(RecoveryArtifactSnapshot(f.root) == before);
+    f.Sentinel();
+}
+
 void RecoveryRetainedIdOwnership() {
     Fixture f;
     CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
@@ -1654,41 +1746,41 @@ void RecoveryRetainedIdOwnership() {
     const CommitIdEntry entry{decision.request->user, decision.request->id, decision.id, group.decision_sha256,
         decision.request->fingerprint, decision.created_ms};
     const auto select_entry = [&](const CommitIdEntry& value, const CommitJournalCut& cut) {
-        const CommitIdInventory inventory{root.reference_context, 2U, cut, {value}};
-        const auto bytes = SerializeCommitIdInventory(inventory);
-        root.id_inventory = io.StageIdInventory(inventory).reference;
-        const auto entry_bytes = std::span(bytes).subspan(kCommitIdInventoryHeaderBytes,
-            bytes.size() - kCommitIdInventoryHeaderBytes - 4U);
-        return CommitOwnerIdEdge{root.id_inventory, inventory.generation, kCommitIdInventoryHeaderBytes,
-            entry_bytes.size(), crypto::Sha256Of(entry_bytes), CommitOwnerIdKey(value)};
+        return SelectRecoveryId(io, root, value, cut);
     };
     const auto publish = [&] {
         root.group_tree = files.GroupPage(io, group);
         Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
     };
-    const auto snapshot = [&] {
-        std::map<Path, std::optional<Bytes>> contents;
-        const auto locked = f.root / kProcessLockDirName / "writer.lock";
-        for (const auto& item : std::filesystem::recursive_directory_iterator(f.root)) {
-            // The process owns this file exclusively on Windows.
-            std::optional<Bytes> bytes;
-            if (item.path() != locked && item.is_regular_file()) bytes = LoadFile(item.path());
-            contents.emplace(item.path(), std::move(bytes));
-        }
-        return contents;
-    };
+    const auto snapshot = [&] { return RecoveryArtifactSnapshot(f.root); };
     const auto reject = [&](std::string_view reason) {
         const auto before = snapshot();
         RejectWith(reason, [&] { owner.VerifyRecoveryCheckpointCoverage(); });
         assert(snapshot() == before);
+    };
+    const auto during_recheck = [](std::function<void()> mutate, const auto& check) {
+        struct ResetObserver {
+            ~ResetObserver() { SetRecoveryIdInventoryRecheckObserverForTests({}); }
+        } reset;
+        SetRecoveryIdInventoryRecheckObserverForTests(std::move(mutate));
+        check();
     };
 
     const auto source = select_entry(entry, root.reference_replay);
     with_id_edge(source);
     publish();
     const auto before = snapshot();
-    owner.VerifyRecoveryCheckpointCoverage();
+    const auto heartbeat_temp = f.root / kProcessLockDirName / "test-heartbeat-temporary";
+    during_recheck([&] { Save(heartbeat_temp, Bytes{'h'}); }, [&] { owner.VerifyRecoveryCheckpointCoverage(); });
+    assert(LoadFile(heartbeat_temp) == Bytes{'h'});
     assert(snapshot() == before);
+    std::filesystem::remove(heartbeat_temp);
+    RejectWith("retained ID entries are not admitted by this build", [&] {
+        (void)owner.VerifyRecoveryCoverage("alpha", {kRecoveryEpoch, 2U, kRecoveryCoords[0]});
+    });
+    RejectWith("retained ID entries are not admitted by this build", [&] {
+        (void)owner.FindRecoveryObservation({group.group_id, 0U});
+    });
 
     root.group_tree = files.empty.group_tree;
     Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
@@ -1759,6 +1851,26 @@ void RecoveryRetainedIdOwnership() {
     reject("object raw digest mismatch");
     Save(inventory_path, old_inventory);
 
+    auto expected_after_mutation = snapshot();
+    expected_after_mutation.at(inventory_path) = replacement;
+    during_recheck([&] { RewritePreservingWriteTime(inventory_path, replacement); }, [&] {
+        RejectWith("native proof bytes changed during admission", [&] { owner.VerifyRecoveryCheckpointCoverage(); });
+    });
+    assert(snapshot() == expected_after_mutation);
+    Save(inventory_path, old_inventory);
+
+    const auto displaced = f.root / "displaced-id-inventory";
+    expected_after_mutation = snapshot();
+    expected_after_mutation.emplace(displaced, old_inventory);
+    during_recheck([&] {
+        std::filesystem::rename(inventory_path, displaced);
+        Save(inventory_path, old_inventory);
+    }, [&] {
+        RejectWith("path generation changed during recovery admission", [&] { owner.VerifyRecoveryCheckpointCoverage(); });
+    });
+    assert(snapshot() == expected_after_mutation);
+    owner.VerifyRecoveryCheckpointCoverage();
+
     const auto seal = SerializeCommitGroupSeal({decision, group.decision_sha256});
     const CommitOwnerSealSource sealed{seal.size(), crypto::Sha256Of(seal)};
     Save(files.ObjectPath(sealed.sha256), seal);
@@ -1769,10 +1881,28 @@ void RecoveryRetainedIdOwnership() {
     root.reference_replay = {header.size(), {}, CommitRecordKind::kNone, crypto::Sha256Of(header)};
     root.journal_inventory = io.StageJournalInventory({root.reference_context, 3U, root.reference_replay}).reference;
     std::filesystem::remove(journal_path);
-    with_id_edge(select_entry(entry, root.reference_replay));
+    const auto sealed_id = select_entry(entry, root.reference_replay);
+    with_id_edge(sealed_id);
     publish();
     std::filesystem::rename(f.root / "tables" / "beta", f.root / "tables" / "renamed_beta");
     owner.VerifyRecoveryCheckpointCoverage();
+
+    const auto full_coverage = root.coverage_tree;
+    const auto id_page = edge_page(sealed_id);
+    root.coverage_tree = files.empty.coverage_tree;
+    group.durability = CommitOwnerDurabilityProof::kUnsettled;
+    group.owners = files.SetOne(io, id_page);
+    publish();
+    reject("complete checkpoint coverage is missing a member proof");
+
+    // The observed member's capsule alone cannot replace its checkpoint link.
+    group.durability = CommitOwnerDurabilityProof::kCompleteCoverage;
+    root.coverage_tree = io.StagePage(coverage_pages[1]).reference;
+    group.owners = files.SetTwo(io, coverage_edges[1], id_page);
+    publish();
+    reject("complete checkpoint coverage is missing a member proof");
+
+    root.coverage_tree = full_coverage;
     with_id_edge(select_entry(different, root.reference_replay));
     publish();
     reject("retained ID decision binding");
@@ -3206,6 +3336,7 @@ int main(int argc, char** argv) {
         Case{"recovery-checkpoint-coverage", RecoveryCheckpointCoverage},
         Case{"recovery-checkpoint-owners", RecoveryCheckpointOwners},
         Case{"recovery-directory-coverage-ownership", RecoveryDirectoryCoverageOwnership},
+        Case{"recovery-retained-id-replay-cut", RecoveryRetainedIdReplayCut},
         Case{"recovery-retained-id-ownership", RecoveryRetainedIdOwnership},
         Case{"recovery-sealed-observation", RecoverySealedObservation},
         Case{"recovery-observation-native-sources", RecoveryObservationNativeSources},

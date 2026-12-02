@@ -1,1 +1,1 @@
-- Verify selected retained-ID inventory entries and their matching owner edges during commit-group checkpoint preflight. (#136)
+- Verify retained-ID ownership during commit-group checkpoint preflight, including journal supersession and checkpoint coverage for retired groups. (#136)

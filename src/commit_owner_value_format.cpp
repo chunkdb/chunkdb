@@ -700,9 +700,10 @@ void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitO
     ValidateCommitOwnerCoveredMember(coverage, member);
     // Membership in coverage.covered still requires the complete native path.
 }
-crypto::Sha256Digest CommitOwnerIdKey(const CommitIdEntry& entry) {
-    CommitOwnerIdKeyHasher key(entry.user.size(), entry.id.size());
-    key.Principal({reinterpret_cast<const std::uint8_t*>(entry.user.data()), entry.user.size()}); key.Id(entry.id);
+crypto::Sha256Digest CommitOwnerIdKey(std::string_view principal, std::span<const std::uint8_t> id) {
+    CommitOwnerIdKeyHasher key(principal.size(), id.size());
+    key.Principal({reinterpret_cast<const std::uint8_t*>(principal.data()), principal.size()});
+    key.Id(id);
     return key.Finish();
 }
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,
@@ -710,7 +711,7 @@ void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntr
     const crypto::Sha256Digest& measured_entry_sha256) {
     Edge(edge); const auto* source = std::get_if<CommitOwnerIdEdge>(&edge.source);
     if (!source || source->inventory != selected_inventory || source->generation != inventory_generation ||
-        source->entry_sha256 != measured_entry_sha256 || source->key_sha256 != CommitOwnerIdKey(entry) ||
+        source->entry_sha256 != measured_entry_sha256 || source->key_sha256 != CommitOwnerIdKey(entry.user, entry.id) ||
         entry.group_id != edge.group_id || entry.decision_sha256 != edge.decision_sha256 || source->entry_bytes != 112U + entry.user.size() + entry.id.size())
         Bad("ID source incarnation or key collision");
 }
