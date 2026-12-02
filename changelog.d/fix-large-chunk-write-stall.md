@@ -1,1 +1,1 @@
-- Report parameter framing progress and input-credit bytes on timeouts, and capture live framing and repeated upload stalls in the largest conditional chunk write test. (#130)
+- Timeout log lines now report parameter framing progress and the requested input-credit bytes. (#130)

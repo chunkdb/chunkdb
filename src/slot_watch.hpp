@@ -57,7 +57,7 @@ struct FeedDeliveryTestHook {
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
-    // The snapshot is valid for this call. Null marks the end of framing.
+    // The snapshot is valid for this call. Null marks a normal end of framing; a frame that times out or fails to parse sends no null.
     virtual void ClientFrameProgress(std::uint64_t, const server_detail::ParameterFrameProgress*) {}
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
     // Leave this reply pending without socket readiness so the deadline drives its next step.
