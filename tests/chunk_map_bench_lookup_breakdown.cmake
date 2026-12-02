@@ -42,7 +42,8 @@ foreach(hash IN ITEMS seeded legacy)
 endforeach()
 require_line("summary metric=coord_control side=one runs=${query_runs} ${timing}")
 foreach(stage IN ITEMS point_address_split point_address_combined flat_lookup_pinned flat_lookup_handoff
-        shared_payload_lock packed_bit_read)
+        statement_lock_no_statement point_read_lock_no_statement
+        statement_lock_active_statement point_read_lock_active_statement packed_bit_read)
     require_line("summary metric=${stage} side=one runs=${query_runs} ${timing}")
 endforeach()
 
@@ -122,7 +123,7 @@ endif()
 if(output MATCHES "metric=(read|write)|hash_seeds ")
     message(FATAL_ERROR "Lookup seed sweep opened the ordinary benchmark path\n${output}")
 endif()
-require_line("lookup_seed_sweep seeds=2 chunks=256 ops=2048 segment_ops=1024 runs_per_seed=2 profile_seed=135")
+require_line("lookup_seed_sweep seeds=2 chunks=256 ops=2048 segment_ops=1024 runs_per_seed=2 profile_seed=135 lookup_owners=pinned")
 foreach(variant IN ITEMS current previous-load previous-mixer flat)
     set(load "1\\.0")
     set(depth "[0-9]+")

@@ -1,14 +1,17 @@
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <utility>
 
 #include "chunkdb/chunk_store.hpp"
@@ -51,6 +54,21 @@ struct LargeChunkCacheTestAccess {
         const std::unique_lock container(large->second->mutex, std::try_to_lock);
         assert(!container.owns_lock());
     }
+
+    static auto PinContainer(const ChunkStore& store, const LargeChunkCoord& key) {
+        std::lock_guard lock(store.large_chunks_mutex_);
+        const auto found = store.large_chunks_.find(key);
+        assert(found != store.large_chunks_.end());
+        return found->second;
+    }
+
+    static auto HoldWakeMutex(ChunkStore& store) { return std::unique_lock(store.cache_lock_wait_.mutex); }
+
+    static void SetWaitHooks(ChunkStore& store, const std::function<void()>* before_wait,
+        const std::function<void()>* before_wake) {
+        store.cache_lock_wait_.before_wait_for_tests.store(before_wait, std::memory_order_release);
+        store.cache_lock_wait_.before_wake_for_tests.store(before_wake, std::memory_order_release);
+    }
 };
 }  // namespace chunkdb
 
@@ -89,6 +107,62 @@ StoreConfig Config(const std::filesystem::path& root, const std::shared_ptr<Stor
     config.background_maintenance = false;
     config.durability_mode = DurabilityMode::kRelaxed;
     return config;
+}
+
+void PointReadNotificationLeavesRegistryAvailable() {
+    using namespace std::chrono_literals;
+    test::ScopedTempDir temporary("point-read-cache-notification");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 2U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10000000");
+    store.SetBlockBits(1, 0, "01000000");
+    const auto container = LargeChunkCacheTestAccess::PinContainer(store, {0, 0});
+
+    std::promise<void> owner_locked, release_owner, waiter_registered, owner_waking, reader_waking;
+    const auto await = [](std::promise<void>& signal) {
+        assert(signal.get_future().wait_for(5s) == std::future_status::ready);
+    };
+    std::atomic<unsigned> wake_calls{0U};
+    const std::function<void()> before_wait = [&] { waiter_registered.set_value(); };
+    const std::function<void()> before_wake = [&] {
+        const auto call = wake_calls.fetch_add(1U);
+        if (call == 0U) owner_waking.set_value();
+        if (call == 1U) reader_waking.set_value();
+    };
+    LargeChunkCacheTestAccess::SetWaitHooks(store, &before_wait, &before_wake);
+    auto registration = LargeChunkCacheTestAccess::HoldWakeMutex(store);
+
+    auto owner = std::async(std::launch::async, [&] {
+        std::lock_guard lock(container->mutex);
+        owner_locked.set_value();
+        release_owner.get_future().wait();
+    });
+    await(owner_locked);
+    auto waiter = std::async(std::launch::async, [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const bool acquired = container->mutex.lock_wait(deadline, std::stop_token{});
+        if (acquired) container->mutex.unlock();
+        return acquired;
+    });
+    await(waiter_registered);
+    release_owner.set_value();
+    await(owner_waking);
+
+    // A's native mutex is free, while the registered timed waiter cannot
+    // recheck it. Keep the wake mutex held until B has had a chance to read.
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    await(reader_waking);
+    auto neighbor = std::async(std::launch::async, [&] { return store.GetBlockBits(1, 0); });
+    const bool neighbor_ready = neighbor.wait_for(5s) == std::future_status::ready;
+    registration.unlock();
+
+    owner.get();
+    assert(waiter.get());
+    assert(reader.get() == "10000000");
+    assert(neighbor.get() == "01000000");
+    LargeChunkCacheTestAccess::SetWaitHooks(store, nullptr, nullptr);
+    assert(neighbor_ready);
 }
 
 void RegistriesGrowUnderCacheLocks() {
@@ -449,6 +523,7 @@ void DropReleasesOwnership() {
 }
 
 int main() {
+    PointReadNotificationLeavesRegistryAvailable();
     RegistriesGrowUnderCacheLocks();
     SharedConstructionAndReply();
     RetiredOwnerKeepsCredit();

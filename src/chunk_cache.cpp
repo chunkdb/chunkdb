@@ -71,6 +71,9 @@ class ScopeExit {
 }
 
 void ChunkStore::CacheLockWait::Wake() noexcept {
+#ifdef CHUNKDB_FAILPOINTS
+    if (const auto* hook = before_wake_for_tests.load(std::memory_order_acquire)) (*hook)();
+#endif
     std::lock_guard lock(mutex);
     changed.notify_all();
 }
@@ -237,21 +240,26 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
 
 std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetPointReadChunk(const ChunkCoord& chunk_coord) {
     std::shared_ptr<RegularChunk> chunk;
+    bool wake_container_waiters = false;
     if (access_mode_ == AccessMode::kReadWrite) {
         const auto large_coord = geometry_.ChunkToLarge(chunk_coord);
         const std::lock_guard registry(large_chunks_mutex_);
         const auto found = large_chunks_.find(large_coord);
         if (found != large_chunks_.end()) {
             auto& large = *found->second;
-            // The registry owns this container until both locks are released.
-            // Never wait for its mutex while holding the registry on this path.
-            const std::unique_lock container(large.mutex, std::try_to_lock);
+            // The registry pins the container through the native unlock and
+            // waiter check. Neither operation takes the wake mutex.
+            std::unique_lock container(large.mutex, std::try_to_lock);
             if (container.owns_lock()) {
                 const auto resident = large.chunks.find(chunk_coord);
                 if (resident != large.chunks.end()) chunk = resident->second;
+                wake_container_waiters = container.release()->UnlockAndCheckWaiters();
             }
         }
     }
+    // Notification uses the store's wait channel and can wait for a
+    // registering transaction. It no longer needs the container.
+    if (wake_container_waiters) cache_lock_wait_.Wake();
     if (!chunk) return GetOrLoadRegularChunk(chunk_coord);
     TouchChunk(chunk);
     return chunk;

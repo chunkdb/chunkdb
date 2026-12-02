@@ -2,7 +2,7 @@
 
 #include "block_checks.hpp"
 #include "checkpoint.hpp"
-#include "statement_control.hpp"
+#include "statement_chunk_read.hpp"
 #include "table_indexes.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
@@ -61,13 +61,6 @@ namespace chunkdb {
 namespace {
 void RequireTwoDimensionalChunks(const Geometry& geometry) {
     if (geometry.dims() != 2U) throw std::invalid_argument("chunk coordinates require 3 axes");
-}
-
-std::shared_lock<RegularChunkMutex> LockPointReadChunk(RegularChunkMutex& mutex) {
-    if (!mutex.try_lock_shared()) return WaitStatementChunkShared(mutex);
-    std::shared_lock lock(mutex, std::adopt_lock);
-    if (auto* const statement = detail::current_statement) statement->Check();
-    return lock;
 }
 }  // namespace
 

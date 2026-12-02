@@ -1455,6 +1455,7 @@ class ChunkStore {
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;
+    friend struct ChunkMapBenchAccess;
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
@@ -1639,6 +1640,7 @@ class ChunkStore {
         void Wake() noexcept;
 #ifdef CHUNKDB_FAILPOINTS
         std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
+        std::atomic<const std::function<void()>*> before_wake_for_tests{nullptr};
 #endif
     };
     class CacheMutex {
@@ -1647,8 +1649,13 @@ class ChunkStore {
         void lock() { mutex_.lock(); }
         bool try_lock() { return mutex_.try_lock(); }
         void unlock() noexcept {
+            if (UnlockAndCheckWaiters()) wait_.Wake();
+        }
+        // The caller must keep this mutex alive through the waiter check and
+        // wake the store's wait channel if this returns true.
+        [[nodiscard]] bool UnlockAndCheckWaiters() noexcept {
             mutex_.unlock();
-            if (waiters_.load() != 0U) wait_.Wake();
+            return waiters_.load() != 0U;
         }
         [[nodiscard]] bool lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
 
