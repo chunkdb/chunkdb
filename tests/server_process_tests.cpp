@@ -851,9 +851,10 @@ void TestReplicationTransport(const std::string& binary) {
         TableCatalog managed(config);
     }
 #endif
-    assert(ReadDataDirManifest(data)->replication_membership->local_member == "a");
+    const auto published = ReadDataDirManifest(data).value().replication_membership.value();
+    assert(published.local_member == "a");
     refuse_plaintext();
-    assert(ReadDataDirManifest(data)->replication_membership->local_member == "a");
+    assert(ReadDataDirManifest(data).value().replication_membership == published);
 }
 
 void TestPersistedUsersIgnoreBootstrap(const std::string& binary) {

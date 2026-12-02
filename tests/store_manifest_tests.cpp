@@ -1169,7 +1169,8 @@ void TestSecondaryIndexesRequireTheirFeature() {
 }
 
 void TestNamedFeatureRegistry() {
-    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes |
+        chunkdb::kFeatureWalArchiveTime | chunkdb::kFeatureQuorumFailover;
     const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
     assert(catalog_apply == 0x2000U);
     const auto without_catalog_apply = chunkdb::RegisteredFeatures([](const auto& feature) {
@@ -1201,6 +1202,9 @@ void TestNamedFeatureRegistry() {
     assert(indexes && indexes->incompat == chunkdb::kFeatureSecondaryIndexes);
     const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
     assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
+    const auto* quorum_failover = chunkdb::FindFeature("quorum_failover");
+    assert(quorum_failover && quorum_failover->incompat == 0x8000U &&
+        !quorum_failover->table_scoped && !quorum_failover->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
     assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};

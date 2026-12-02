@@ -384,7 +384,7 @@ void LegacyOpen(const Fixture& fixture, bool allowed) {
 
 void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manifest) {
     const auto path = fixture.root / kReplicationGenesisFileName;
-    const auto decision = *ReadOptionalRegularFile(path, 65536U, "test replication decision");
+    const auto decision = ReadOptionalRegularFile(path, 65536U, "test replication decision").value();
     const auto verify = [&](std::string_view finding, std::string_view detail, bool error) {
         std::ostringstream output;
         const auto counters = VerifyDataDirectory(fixture.root, output);
@@ -411,8 +411,15 @@ void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manife
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(unowned), true, true);
     verify("replication_pending_invalid", "requires quorum_failover", true);
 
-    auto mismatch = manifest;
-    mismatch.replication_membership->local_member = "b";
+    auto membership = manifest.replication_membership.value();
+    membership.local_member = "b";
+    const DataDirManifest mismatch{
+        .features = manifest.features,
+        .data_dir_id = manifest.data_dir_id,
+        .options = manifest.options,
+        .commit_owner = manifest.commit_owner,
+        .replication_membership = std::move(membership),
+    };
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(mismatch), true, true);
     verify("replication_pending_invalid", "differs from published membership", true);
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
