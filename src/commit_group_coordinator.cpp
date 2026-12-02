@@ -139,12 +139,12 @@ CommitGroupSelection CommitGroupCoordinator::AdmitJournalSelection(const CommitO
 }
 
 CommitGroupLiveWalInventory CommitGroupCoordinator::DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
-    const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table) const {
+    const CommitGroupLiveWalVisitor& visit_wal) const {
     if (!writable_) Fail("live WAL discovery requires the exclusive writer");
     if (!visit_frame || !visit_wal) throw std::invalid_argument("live WAL discovery requires both visitors");
     const auto owner = ReadOwner();
     if (!owner || owner->value.state != CommitOwnerState::kActive) Fail("live WAL discovery requires an ACTIVE owner");
-    const CommitGroupLiveWalInventory inventory{owner->reference, io_.ReadLiveWalBindings(visit_frame, visit_wal, visit_table)};
+    const CommitGroupLiveWalInventory inventory{owner->reference, io_.ReadLiveWalBindings(visit_frame, visit_wal)};
     ValidateLiveWalInventory(inventory);
     return inventory;
 }

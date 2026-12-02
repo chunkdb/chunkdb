@@ -139,7 +139,7 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] static CommitGroupScratchIo NewRecoveryScratch();
     [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
+        const CommitGroupLiveWalVisitor& visit_wal) const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
     // Replay one coordinate through its last required changed member in
@@ -153,6 +153,10 @@ class CommitOwnerArtifactIo {
         const CommitGroupWalFrameVisitor& require_group) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
+    // Check a required certified decision against any explicit selection.
+    // An absent selection leaves the checked journal as the dependency source.
+    void VerifySelectedRecoveryDependency(const CommitOwnerRoot& root, const CommitGroupJournalFile& journal,
+        const CommitJournalRecord& decision, const std::optional<CommitOwnerJournalRecord>& certified_receipt) const;
     [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifySelectedCoverage(
         const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
         const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const;

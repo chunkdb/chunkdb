@@ -1,1 +1,1 @@
-- Verify journal-backed commit-group observation dependencies across managed tables with one forward replay per required coordinate. (#136)
+- Verify same-table commit-group observation dependencies against certified journal decisions and the selected owner tree with one forward dependency replay per required coordinate. (#136)

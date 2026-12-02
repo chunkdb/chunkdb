@@ -71,12 +71,10 @@ class CommitGroupCoordinator {
     // recovery complete and table opens and mutations excluded. Visitors
     // collect private facts only and discard all of them on refusal. Each
     // WAL's frame visits and its pathname and extent checks precede its WAL
-    // visit. The optional table visitor receives the checked epoch and managed
-    // name (empty for a standalone store). Byte binding and inventory
-    // revalidation follow. Journal, history-only epochs and rollback evidence
-    // need separate admission before repair.
+    // visit. Byte binding and inventory revalidation follow. Journal,
+    // history-only epochs and rollback evidence need separate admission before repair.
     CommitGroupLiveWalInventory DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
+        const CommitGroupLiveWalVisitor& visit_wal) const;
     // Recheck the complete live namespace immediately before admitting a plan.
     // The same exclusive writer and quiescence must extend through its use.
     void ValidateLiveWalInventory(const CommitGroupLiveWalInventory& inventory) const;
@@ -122,8 +120,8 @@ class CommitGroupCoordinator {
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
 
     // Also checks the selected native source. WAL dependency replay requires
-    // earlier certified decisions with only changed members, all live in
-    // managed tables. A catalog caller supplies the name for the observed epoch.
+    // earlier certified decisions without a transaction ID, with only changed
+    // members, all live in the observed table. A catalog caller supplies its name.
     [[nodiscard]] std::optional<CommitOwnerObservation> VerifyRecoveryObservation(
         std::string_view table, const CommitOwnerMemberKey& key) const;
 

@@ -1340,6 +1340,26 @@ class RecoveryOwnerTrees {
         return CommitOwnerSelectedObservation{std::move(group), std::move(member), std::move(capsule)};
     }
 
+    std::optional<CommitOwnerGroupValue> SelectGroup(const CommitOwnerRoot& root, const CommitGroupId& key) const {
+        auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
+        ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
+        const auto ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key));
+        if (!ref) return {};
+        return ParseCommitOwnerGroup(Read(*ref, CommitOwnerObjectKind::kGroupValue, root.generation),
+            scope_, root.generation, key);
+    }
+
+    void VerifyDependencyMembers(const CommitOwnerGroupValue& group, const CommitGroupDecision& decision,
+        const crypto::Sha256Digest& digest) const {
+        ValidateCommitOwnerGroupBinding(group, {decision.directory_id, decision.id, digest,
+            decision.durability, decision.members.size(), 0U});
+        VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
+            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
+                const auto member = ReadMember(ref, group.generation);
+                ValidateCommitOwnerMemberBinding(member, DecodeCommitOwnerMemberKey(encoded), member.coverage, decision, digest);
+            });
+    }
+
   private:
     template <typename Visit>
     void VisitCoveredMembers(const CommitOwnerCoverageValue& coverage, const Visit& visit) const {
@@ -1374,15 +1394,6 @@ class RecoveryOwnerTrees {
                 else if (const auto* covered = std::get_if<CommitOwnerCoveredEdge>(&edge.source))
                     links.MatchEdge(edge, *covered, CommitOwnerEdgeClass::kCovered);
             });
-    }
-
-    std::optional<CommitOwnerGroupValue> SelectGroup(const CommitOwnerRoot& root, const CommitGroupId& key) const {
-        auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
-        ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
-        const auto ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key));
-        if (!ref) return {};
-        return ParseCommitOwnerGroup(Read(*ref, CommitOwnerObjectKind::kGroupValue, root.generation),
-            scope_, root.generation, key);
     }
 
     CommitOwnerMemberValue ReadMember(const CommitOwnerObjectRef& ref, std::uint64_t generation) const {
@@ -2162,6 +2173,33 @@ std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelecte
     return selected;
 }
 
+void CommitOwnerArtifactIo::VerifySelectedRecoveryDependency(const CommitOwnerRoot& root, const CommitGroupJournalFile& journal,
+    const CommitJournalRecord& decision, const std::optional<CommitOwnerJournalRecord>& certified_receipt) const {
+    RequireNoPendingMetadata();
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    const RecoveryOwnerTrees trees(objects, label, impl_->scope);
+    if (const auto selected = trees.SelectGroup(root, decision.group)) {
+        if (selected->decision_sha256 != decision.sha256)
+            Damage("selected dependency conflicts with the certified journal decision");
+        const auto* source = std::get_if<CommitOwnerJournalRecord>(&selected->source);
+        if (!source || source->kind != CommitRecordKind::kDecision)
+            Damage("selected dependency source needs journal decision admission");
+        const CommitOwnerJournalRecord expected{journal.context(), decision.kind, decision.offset, decision.bytes, decision.sha256};
+        if (*source != expected) Damage("selected dependency source differs from the certified journal decision");
+        const auto cut = root.reference_replay.bytes;
+        if (source->offset > cut || source->bytes > cut - source->offset)
+            Damage("selected dependency source is past the reference replay cut");
+        if (selected->durability == CommitOwnerDurabilityProof::kCompleteCoverage)
+            Damage("selected dependency needs checkpoint durability admission");
+        if (selected->receipt && selected->receipt != certified_receipt)
+            Damage("selected dependency receipt differs from the certified journal");
+        trees.VerifyDependencyMembers(*selected, journal.ReadRecoveryDecision(decision), decision.sha256);
+    }
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
+}
+
 std::optional<CommitOwnerCoverageValue> CommitOwnerArtifactIo::VerifySelectedCoverage(
     const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
     const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const {
@@ -2225,12 +2263,12 @@ void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source
 }
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-    const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table) const {
+    const CommitGroupLiveWalVisitor& visit_wal) const {
     const auto& scope = impl_->scope;
     NativeArtifactBindings bindings;
     bindings.Directory("", impl_->root);
     std::set<StoreId> epochs;
-    const auto scan = [&](const Native& table, const std::filesystem::path& label, std::string_view name) {
+    const auto scan = [&](const Native& table, const std::filesystem::path& label) {
         RequireNoPendingMetadataAt(table, label);
         const auto bytes = ReadManifestAt(table, label, false);
         if (!bytes) Damage("missing table manifest during live WAL discovery");
@@ -2240,14 +2278,13 @@ crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGrou
         if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
         if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during live WAL discovery");
         bindings.Manifest(*bytes);
-        if (visit_table) visit_table(manifest.store_id, name);
         ScanTableWals(table, label, manifest, bindings, visit_frame, visit_wal);
         if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during live WAL discovery");
         RequireNoPendingMetadataAt(table, label);
     };
 
     if (scope.role == CommitOwnerRole::kStandalone) {
-        scan(impl_->root, impl_->directory, {});
+        scan(impl_->root, impl_->directory);
         return bindings.Finish();
     }
 
@@ -2272,7 +2309,7 @@ crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGrou
         for (const auto& name : ManagedTableNames(tables, true)) {
             const auto table = OpenChild(tables, name, true, false, false, false, label / name);
             bindings.Directory(name, table);
-            scan(table, label / name, name);
+            scan(table, label / name);
             RequireChildBinding(tables, table, name, true, label / name);
         }
         RequireChildBinding(impl_->root, tables, "tables", true, label);
