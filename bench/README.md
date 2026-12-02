@@ -82,9 +82,9 @@ Compare it with the same command without `--archive-dir`, with matching `--durab
 
 Measure variable buffer growth with a plain `SET BLOCK` after a transaction has installed a variable section.
 
-Use the same relaxed-mode settings and sample coordinates on both builds. In an untimed pass, create a table with `CHUNK 1 x 1` and columns `n u8, note text(4096) NULL`, seed each sampled chunk with `note = 'x'`, then change each sampled note to `'y'` in transactions within the written-chunk limit. Keep the sampled cohort resident and finish setup before timing. Use fresh chunks in each trial so the setup leaves a small variable buffer.
+Use relaxed durability. Before timing each trial, create a table with `CHUNK 1 x 1` and columns `n u8, note text(4096) NULL`. Seed fresh chunks with `note = 'x'`, then change each sampled note to `'y'` in transactions within the written-chunk limit. Keep the sampled chunks resident.
 
-Time one ordinary `SET BLOCK` per sampled chunk that replaces the note with a 4096-byte value, and validate every reply. Each sampled write grows the encoded variable buffer. Run the same paired repetitions and report requests/s and p50/p99 alongside the fixed-column cases.
+Time one ordinary `SET BLOCK` per sampled chunk that replaces the note with a 4096-byte value, and validate every reply. Each sampled write grows the encoded variable buffer. Repeat with the same coordinates and settings. Report requests/s, p50 and p99 latency, and the repeat count.
 
 After a rebase, that growth updates the buffer policy's byte bookkeeping and takes atomic references when allocating and when freeing a policy-backed buffer. The transaction account has already been released.
 

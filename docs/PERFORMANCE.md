@@ -2,9 +2,7 @@
 
 Measure throughput, latency, and memory with a workload that matches your chunkdb 2.0 deployment.
 
-## Recorded results
-
-**2.0 results to be re-measured on the release candidate.**
+## Measurement method
 
 | Workload | Measurement |
 | --- | --- |
@@ -15,6 +13,8 @@ Measure throughput, latency, and memory with a workload that matches your chunkd
 | Chunk scans | Page latency and elapsed time for warm and cold scans. |
 
 Record the build, hardware, filesystem, workload settings, durability mode, and repeat count. Report direct storage and protocol results separately. Keep concurrency, geometry, data, and cache settings fixed across repeats. For steady-state sparse writes, fill the cache before the timed window and report the actual eviction count with throughput. See [Benchmark commands and counters](../bench/README.md).
+
+Past runs are documented with their builds, settings, and results in the [performance measurement archive](releases/PERFORMANCE_HISTORY.md).
 
 ## Your workload
 

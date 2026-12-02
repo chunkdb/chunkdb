@@ -1,6 +1,6 @@
 # Performance measurement archive
 
-These figures describe the recorded builds and configurations. The current method and release measurement status are on the [2.0 performance page](../PERFORMANCE.md).
+These figures describe the recorded builds and configurations. See the [2.0 performance page](../PERFORMANCE.md#measurement-method) for the measurement method.
 
 ## Benchmark Scope
 
