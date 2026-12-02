@@ -871,6 +871,18 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
         }
         world.replica.Insert(geometry, coord, index);
     }
+    if constexpr (Mixed3D) {
+        const auto state = world.store->ReadChunkState(kMixed3DOrigin);
+        if (!state.written || state.presence_bitmap.size() != kBlocksPerChunk / 8U ||
+            !std::all_of(state.presence_bitmap.begin(), state.presence_bitmap.end(),
+                [](std::uint8_t byte) { return byte == 0xff; })) {
+            throw std::runtime_error("mixed 3D point writes did not populate the expected chunk");
+        }
+        if (run == 0U) {
+            std::cout << "mixed_3d_engine_chunk=" << kMixed3DOrigin.x << ',' << kMixed3DOrigin.y << ','
+                      << kMixed3DOrigin.z << '\n';
+        }
+    }
 
     // Untimed passes of every window; the barrier empties the WAL batches
     // and keeps their capacity.

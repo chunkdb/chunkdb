@@ -51,6 +51,7 @@ struct CoordinateHashSalts {
     std::uint64_t x = 0;
     std::uint64_t y = 0;
     std::uint64_t z = 0;
+    std::uint64_t zero_z = std::rotl(MixCoordinateWord(z), 42);
 };
 
 [[nodiscard]] const CoordinateHashSalts& DefaultCoordinateHashSalts();
@@ -67,8 +68,8 @@ struct CoordinateHashSalts {
     // and rotations keep equal or swapped axes from cancelling by symmetry.
     const auto hx = MixCoordinateWord(static_cast<std::uint64_t>(x) + salts.x);
     const auto hy = MixCoordinateWord(static_cast<std::uint64_t>(y) + salts.y);
-    const auto hz = MixCoordinateWord(static_cast<std::uint64_t>(z) + salts.z);
-    const auto mixed = hx ^ std::rotl(hy, 21) ^ std::rotl(hz, 42);
+    const auto hz = z == 0 ? salts.zero_z : std::rotl(MixCoordinateWord(static_cast<std::uint64_t>(z) + salts.z), 42);
+    const auto mixed = hx ^ std::rotl(hy, 21) ^ hz;
     if constexpr (sizeof(std::size_t) < sizeof(mixed)) return static_cast<std::size_t>(mixed ^ (mixed >> 32U));
     return static_cast<std::size_t>(mixed);
 }

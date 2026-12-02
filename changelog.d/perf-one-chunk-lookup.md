@@ -1,2 +1,4 @@
 - Use atomic state for uncontended chunk payload locks while preserving cancellable waits and writer priority. (#324)
+- Reject already stopped or expired chunk lock requests before registering or attempting ownership. (#324)
+- Reuse the seeded zero-depth contribution in both chunk coordinate hashers. (#324)
 - Add a mixed 3D geometry profile to the warm chunk-map benchmark. (#324)

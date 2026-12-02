@@ -243,12 +243,18 @@ void RegularChunkMutex::WakeWaiters() {
 
 bool RegularChunkMutex::WaitForLock(bool shared, std::optional<std::chrono::steady_clock::time_point> deadline,
     const std::stop_token& cancelled) {
+    const auto stopped = [&] {
+        return cancelled.stop_requested() || (deadline && std::chrono::steady_clock::now() >= *deadline);
+    };
+    if (stopped()) return false;
     std::unique_lock lock(mutex_);
+    if (stopped()) return false;
     std::optional<WriterWaiter> writer;
     if (!shared) writer.emplace(*this);
 
-    const auto acquire = [&] { return shared ? try_lock_shared() : try_lock(); };
+    const auto acquire = [&] { return !stopped() && (shared ? try_lock_shared() : try_lock()); };
     if (!acquire()) {
+        if (stopped()) return false;
         // The predicate rechecks ownership after registration. A release either
         // precedes registration in state_'s modification order or sees the
         // waiter bit and takes mutex_ before notifying.
@@ -257,7 +263,7 @@ bool RegularChunkMutex::WaitForLock(bool shared, std::optional<std::chrono::stea
                                        : changed_.wait(lock, cancelled, acquire);
         if (!acquired) return false;
     }
-    if (cancelled.stop_requested() || (deadline && std::chrono::steady_clock::now() >= *deadline)) {
+    if (stopped()) {
         // The predicate may have acquired the lock while the stop or deadline
         // won the race. Release it with the notification mutex already held.
         state_.fetch_sub(shared ? kReader : kExclusive, std::memory_order_release);

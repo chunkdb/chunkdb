@@ -427,15 +427,22 @@ void UncontendedChunkLockSkipsWaitMutex() {
     assert(bypassed && locks.get());
 }
 
-void FailedChunkLockLeavesOwnershipAvailable() {
+void AlreadyStoppedChunkLockSkipsWaitMutex() {
     RegularChunkMutex mutex;
     std::stop_source cancelled;
     cancelled.request_stop();
     const auto expired = std::chrono::steady_clock::time_point::min();
-    assert(!mutex.lock(cancelled.get_token()));
-    assert(!mutex.lock_shared(cancelled.get_token()));
-    assert(!mutex.lock_until(expired, {}));
-    assert(!mutex.lock_shared_until(expired, {}));
+    auto wait_lock = StatementChunkLockTestAccess::HoldWaitMutex(mutex);
+    std::promise<void> entering;
+    auto rejected = std::async(std::launch::async, [&] {
+        entering.set_value();
+        return !mutex.lock(cancelled.get_token()) && !mutex.lock_shared(cancelled.get_token()) &&
+            !mutex.lock_until(expired, {}) && !mutex.lock_shared_until(expired, {});
+    });
+    entering.get_future().get();
+    const bool bypassed = rejected.wait_for(5s) == std::future_status::ready;
+    wait_lock.unlock();
+    assert(bypassed && rejected.get());
     assert(mutex.try_lock());
     mutex.unlock();
 }
@@ -1017,7 +1024,7 @@ void TombstoneCompactionEntersItsDecision() {
 }
 int main(int argc, char** argv) {
     UncontendedChunkLockSkipsWaitMutex();
-    FailedChunkLockLeavesOwnershipAvailable();
+    AlreadyStoppedChunkLockSkipsWaitMutex();
     CancelledWriterReopensReadAdmission();
     ReleaseAdmitsBlockedLockers();
     if (argc == 2 && std::string_view(argv[1]) == "--chunk-mutex-only") return 0;
