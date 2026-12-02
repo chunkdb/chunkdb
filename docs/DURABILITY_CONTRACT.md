@@ -21,3 +21,4 @@ In chunkdb 2.0, a durable acknowledgement means the change survives a process cr
 - <a name="disk-full"></a>[Disk full](durability/disk-full.md)
 - <a name="replication-watch"></a>[Replication watch](durability/replication-watch.md)
 - <a name="platform-requirements"></a>[Platform requirements](durability/platform-requirements.md)
+- [Periodic slot ACKs and retention after a deferred write](durability/slot-handoffs.md#periodic-acks)
