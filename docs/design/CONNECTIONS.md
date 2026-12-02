@@ -28,6 +28,7 @@ Descriptors stay registered until the closing owner has finished every outstandi
 Queued work is discarded before execution on close; running pre-decision work accepts cancellation, while decision-entered work completes before teardown.
 The final owner releases transaction snapshots, private writes, history registrations, slot claims and authentication tickets exactly once after that completion.
 Shutdown requests closure and wakes owners before joining them.
+The peer can observe a socket shutdown before the closing owner tears down the session and removes it from the connection registry.
 
 HELLO, AUTH and session-control requests have reserved admission independent of occupied statement workers.
 Partial TLS records preserve the required read/write readiness and their absolute transport deadline. The I/O owner checks the PROXY and TLS phase deadlines before servicing readable handshake bytes.
