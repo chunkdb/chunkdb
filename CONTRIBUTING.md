@@ -225,6 +225,16 @@ The noise reference must match those settings; an unwatched control is refused.
 The watches run in the benchmark process, so their reading of every push shares the machine with the clients.
 Watches beyond 64 raise the spawned server's watch limit; an external server needs `--max-watches`.
 
+### Single-subscriber lag
+
+Run `world` with 16 clients and workers, pipeline depth 1, and one ordinary watch. The lag check saves the watched and unwatched JSON reports and requires at least 85% of the matched unwatched request rate, zero resyncs, complete change-latency samples and less than one second of catch-up. In relaxed mode the commit-to-receipt budget is 5 ms p50 and 20 ms p99. For fsync-wal the p50 budget is under 10 ms. The reports also record end lag in revisions and watch CPU time.
+
+```bash
+bash scripts/bench/check_watch_lag.sh AFTER_BUILD_DIR/chunkdb_server_bench relaxed watch-relaxed
+bash scripts/bench/check_watch_lag.sh AFTER_BUILD_DIR/chunkdb_server_bench fsync-wal watch-fsync-wal
+```
+
+Use Release builds with wall-clock commit timestamps and `jq` available. Repeat the paired trials in one measurement window. The [watch delivery investigation](docs/design/WATCH_DELIVERY_RATE.md) gives the baseline commands and the reader/server comparison.
 
 ## Issue triage
 

@@ -1467,6 +1467,7 @@ void TestWatchDeliveryMeasure() {
         assert(json.find("\"watch_delivery\":\"measure\"") != std::string::npos);
         assert(json.find("\"watchers\":[{\"index\":0,\"slot\":" + std::string(slots ? "true" : "false")) != std::string::npos);
         assert(json.find("\"lag_revisions_at_end\":") != std::string::npos);
+        assert(json.find("\"commit_lag_p99_ms\":") != std::string::npos);
         for (const auto& result : report.results) {
             assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s >= 0.0);
 #ifdef __linux__
@@ -1969,6 +1970,7 @@ void TestCompatibleWatchReplies() {
     const auto& watchers = measured->results.front().watchers;
     assert(watchers.size() == 1U && !watchers.front().slot && watchers.front().resyncs == 1U);
     assert(watchers.front().changes == 1U && watchers.front().other == 1U && watchers.front().events == 3U);
+    assert(watchers.front().commit_lag_samples == 1U && watchers.front().commit_lag_p50_ms > 0.0);
     assert(chunkdb::server_bench::RenderJsonReport(*measured).find("\"resyncs\":1,") != std::string::npos);
     TestScriptedWatch(map + later_change + resync, false, true, false, "", "", "resync went backwards", "", "measure");
     TestScriptedWatch(map + ">5\r\n$6\r\nresync\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n_\r\n_\r\n",
@@ -1994,6 +1996,14 @@ void TestCompatibleWatchReplies() {
     TestScriptedWatch(map + ">4\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:0\r\n(184467440737095516160000\r\n", false, false);
     TestScriptedWatch(map + ">2\r\n$7\r\nunknown\r\n%1\r\n$6\r\nfuture\r\n*2\r\n"
         "(184467440737095516160000\r\n*-1\r\n", false, false);
+    // A bulk spans receive buffers and is followed by another complete push.
+    // Place newlines and NULs in the bulk to exercise byte-counted parsing.
+    auto payload = std::string(20000U, '\0');
+    payload.replace(16380U, 2U, "\r\n");
+    const auto batched = TestScriptedWatch(map + ">2\r\n$7\r\nunknown\r\n$20000\r\n" + payload +
+        "\r\n" + later_change, false, false, false, "", "", "", "", "measure");
+    assert(batched && batched->results.front().watchers.front().changes == 1U);
+    assert(batched->results.front().watchers.front().other == 1U);
     TestScriptedWatch("%3\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551615\r\n"
         "$7\r\nunknown\r\n*2\r\n*-1\r\n$-1\r\n", false, false);
     TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n",

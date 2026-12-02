@@ -45,6 +45,7 @@ struct FeedDeliveryTestHook {
         kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication,
+        kAfterOrdinaryFeedBatch, // Passes the number of queued frames.
         kBeforeIoPoll, // Passes the number of watch sockets polled.
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,

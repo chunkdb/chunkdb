@@ -32,7 +32,9 @@ Metadata or watches also add `enabled_config` with `report_only`, `with`, `watch
 In `measure` mode, `enabled_config` adds `watch_delivery`, and each result adds `watchers`, one entry per watch with `index`, `slot`, `events`, `changes`, `chunks`, `progress`, `other`, `resyncs`, `bytes`, `lag_revisions_at_end`, `catch_up_s` and `slot_create_ms`.
 An ordinary watch that falls behind its share of the feed buffer gets a resync and skips the changes before it; `resyncs` counts those, so `changes` can be lower than the writes.
 A drain in `measure` mode waits while pushes arrive and fails after `--io-timeout-ms` without one; a slot watch receives changes only up to the durable frontier, which the server advances every `--slot-sync-ms`, so its catch-up includes that wait.
-`lag_revisions_at_end` is the write frontier minus the watch position when the last write replied, and `catch_up_s` is the time from then until the watch reached the frontier; revisions can have gaps, so lag counts revisions, not changes.
+`lag_revisions_at_end` is the write frontier minus the watch position sampled when the request workers finish. `catch_up_s` measures how long it then takes the watch to reach the frontier. Lag counts revision numbers, including gaps.
+For ordinary, unfiltered watches without a slot, `commit_lag_samples`, `commit_lag_p50_ms` and `commit_lag_p99_ms` report how long it took to validate a change after its server commit timestamp. Use a wall-clock build and run client and server on the same host. Legacy pushes and missing, zero or future timestamps do not count as samples.
+The [single-subscriber lag budget](../CONTRIBUTING.md#single-subscriber-lag) checks these measurements at full write rate.
 Takeover adds `report_only`, `ownership_cycles`, `ownership_cycles_s`, `latency_unit="ownership_cycle"` and `acks_sent=0`; `throughput_req_s` counts HELLO/WATCH requests plus AUTH when logging in, and `throughput_blocks_s` is zero.
 Compare matching workload settings and retain absolute requests/s, blocks/s and p50/p99 with the run count and configuration.
 

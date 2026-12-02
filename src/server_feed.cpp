@@ -530,6 +530,38 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         watch.read_again = true;
         if (overflow) { resync(); return; }
     }
+    constexpr std::size_t kBatchSize = 64U;
+    const auto& subscription = watch.connection->session.watch;
+    const auto defer_progress = [&] {
+        watch.next_progress = Clock::now() + std::chrono::milliseconds(server_.config_.feed_progress_ms);
+    };
+    const auto progress_if_due = [&] {
+        // The subscription has passed the merged pushes; no progress before their frame.
+        if (!watch.merge.empty()) return;
+        const auto now = Clock::now();
+        if (now < watch.next_progress) return;
+        watch.next_progress = now + std::chrono::milliseconds(server_.config_.feed_progress_ms);
+        const auto position = subscription->Progress();
+        if (!position) return;
+        FeedEntry progress; progress.kind = FeedEntry::Kind::kProgress; progress.position = *position;
+        auto frame = std::make_shared<const std::string>(EncodeFeedEntry(progress));
+        // A full queue waits for its socket; a timer never discards data.
+        if (frame->size() <= share && watch.bytes <= share - frame->size()) Queue(watch, std::move(frame));
+    };
+    if (!watch.held && watch.merge.empty()) {
+        std::array<std::shared_ptr<const std::string>, kBatchSize> frames;
+        if (const auto batch = subscription->TakeFrames(frames, share - std::min(share, watch.bytes))) {
+            if (batch->changed) defer_progress();
+            if (batch->overflow) { resync(); return; }
+            for (std::size_t i = 0U; i < batch->count; ++i) Queue(watch, std::move(frames[i]));
+            if (batch->count != 0U)
+                if (auto* hook = hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kAfterOrdinaryFeedBatch, batch->count);
+            if (batch->count == kBatchSize) watch.pull_again = true;
+            else if (!batch->changed) progress_if_due();
+            return;
+        }
+    }
     // A CHUNKS watch lags while its socket has not taken earlier output. Its
     // pushes then merge, and their frame is queued once that output is sent.
     bool lagging = !watch.output.empty();
@@ -539,29 +571,18 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         Queue(watch, std::move(bytes));
         lagging = true;
     }
-    constexpr std::size_t kBatchSize = 64U;
     std::size_t scan_budget = kBatchSize;
     for (std::size_t i = 0; i < kBatchSize && scan_budget != 0U; ++i) {
-        auto entry = watch.held ? std::exchange(watch.held, nullptr) : watch.connection->session.watch->NextAvailable(scan_budget);
+        auto entry = watch.held ? std::exchange(watch.held, nullptr) : subscription->NextAvailable(scan_budget);
         if (!entry) {
             if (scan_budget == 0U) watch.pull_again = true; // More ring entries may already be ready.
-            // The subscription has passed the merged pushes; no progress before their frame.
-            if (!watch.merge.empty()) return;
-            const auto now = std::chrono::steady_clock::now();
-            if (now < watch.next_progress) return;
-            watch.next_progress = now + std::chrono::milliseconds(server_.config_.feed_progress_ms);
-            const auto position = watch.connection->session.watch->Progress();
-            if (!position) return;
-            FeedEntry progress; progress.kind = FeedEntry::Kind::kProgress; progress.position = *position;
-            auto frame = std::make_shared<const std::string>(EncodeFeedEntry(progress));
-            // A full queue waits for its socket; a timer never discards data.
-            if (frame->size() <= share && watch.bytes <= share - frame->size()) Queue(watch, std::move(frame));
+            progress_if_due();
             return;
         }
         if (entry->kind == FeedEntry::Kind::kChange || entry->kind == FeedEntry::Kind::kChunks ||
             entry->kind == FeedEntry::Kind::kReplication || entry->kind == FeedEntry::Kind::kCollect ||
             entry->kind == FeedEntry::Kind::kCompact)
-            watch.next_progress = std::chrono::steady_clock::now() + std::chrono::milliseconds(server_.config_.feed_progress_ms);
+            defer_progress();
         if (entry->kind == FeedEntry::Kind::kResync) watch.merge.Clear(); // It replaces the merged pushes.
         else if (entry->kind == FeedEntry::Kind::kChunks) {
             const auto size = entry->protocol_frame ? entry->protocol_frame->size() : FeedChunksEncodedBytes(*entry);

@@ -16,6 +16,7 @@
 #include <charconv>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -356,7 +358,7 @@ class Client {
     void SetStopDeadline(const std::atomic<Clock::duration::rep>* deadline) noexcept { stop_deadline_ = deadline; }
     [[nodiscard]] std::size_t consumed_bytes() const noexcept { return consumed_bytes_; }
     // Whether received input is waiting to be parsed.
-    [[nodiscard]] bool Buffered() const noexcept { return !pending_.empty(); }
+    [[nodiscard]] bool Buffered() const noexcept { return cursor_ != pending_.size(); }
     void CheckReadDeadline() const {
         if (stop_deadline_) {
             const auto deadline = stop_deadline_->load(std::memory_order_acquire);
@@ -367,7 +369,14 @@ class Client {
     // Readiness waits allow a quiet feed without turning silence into an I/O
     // error. A partially received frame retains the normal receive timeout.
     [[nodiscard]] bool WaitReply(std::chrono::milliseconds wait) const {
-        return !pending_.empty() || WaitSocket(wait);
+        return Buffered() || WaitSocket(wait);
+    }
+    [[nodiscard]] bool ReceiveWatchReply(std::chrono::milliseconds wait) {
+        if (!Buffered()) {
+            if (!WaitSocket(wait)) return false;
+            ReceiveLineBytes<false>(nullptr, true);
+        }
+        return true;
     }
     [[nodiscard]] bool WaitSocket(std::chrono::milliseconds wait) const {
         CheckReadDeadline();
@@ -412,7 +421,7 @@ class Client {
     }
 
     void ReadFirstReplyBytes(std::optional<Clock::time_point>& first_byte) {
-        if (!pending_.empty()) throw std::runtime_error("unexpected buffered data before timed reply");
+        if (Buffered()) throw std::runtime_error("unexpected buffered data before timed reply");
         ReceiveLineBytes<true>(&first_byte);
     }
 
@@ -432,12 +441,8 @@ class Client {
         if (header.empty() || header[0] != '$') {
             throw std::runtime_error("unexpected bulk header");
         }
-        const std::size_t len = ParseBulkLength(header);
-        std::string payload = ReadExact(len);
-        const std::string term = ReadExact(2);
-        if (term != "\r\n") {
-            throw std::runtime_error("invalid bulk terminator");
-        }
+        std::string payload;
+        ReadBulkBody(ParseBulkLength(header), payload);
         return payload;
     }
 
@@ -451,15 +456,46 @@ class Client {
         return ReadBulkText();
     }
 
-    // Puts `text` back in front of what the next read returns.
+    // Rewinds the header just read, for callers that inspected it first.
     void Unread(const std::string& text) {
-        pending_ = text + pending_;
+        if (text.size() > cursor_ || std::string_view(pending_).substr(cursor_ - text.size(), text.size()) != text)
+            throw std::logic_error("can only unread buffered reply bytes");
+        cursor_ -= text.size();
         consumed_bytes_ -= text.size();
     }
 
     // One reply line of any type: headers and scalars.
     [[nodiscard]] std::string ReadReplyLine() {
         return ReadLine();
+    }
+
+    // Valid until the next read. Consume each line in place.
+    [[nodiscard]] std::string_view ReadLineView() {
+        for (;;) {
+            CheckReadDeadline();
+            const auto nl = pending_.find('\n', cursor_);
+            if ((nl == std::string::npos ? pending_.size() : nl) - cursor_ > 65536U)
+                throw std::runtime_error("reply line exceeds limit");
+            if (nl != std::string::npos) return Consume(nl + 1U - cursor_);
+            ReceiveLineBytes();
+        }
+    }
+
+    template <class String>
+    void ReadBulkBody(std::size_t size, String& payload) {
+        CheckReadDeadline();
+        payload.clear();
+        payload.reserve(size);
+        while (payload.size() < size) {
+            if (!Buffered()) ReceiveLineBytes<false, true>();
+            payload.append(Consume(std::min(size - payload.size(), pending_.size() - cursor_)));
+        }
+        char term[2];
+        for (auto& c : term) {
+            if (!Buffered()) ReceiveLineBytes<false, true>();
+            c = Consume(1U).front();
+        }
+        if (std::string_view(term, sizeof(term)) != "\r\n") throw std::runtime_error("invalid bulk terminator");
     }
 
     [[nodiscard]] std::vector<std::uint8_t> ReadBulkBytes() {
@@ -502,10 +538,11 @@ class Client {
     const std::atomic<Clock::duration::rep>* stop_deadline_ = nullptr;
     SocketHandle socket_ = kInvalidSocket;
     std::string pending_;
+    std::size_t cursor_ = 0;
     std::size_t consumed_bytes_ = 0;
 
-    [[nodiscard]] std::ptrdiff_t ReadIncoming(char* buffer, std::size_t capacity) {
-        if (stop_deadline_) {
+    [[nodiscard]] std::ptrdiff_t ReadIncoming(char* buffer, std::size_t capacity, bool ready) {
+        if (stop_deadline_ && !ready) {
             const auto read_deadline = Clock::now() + std::chrono::milliseconds(io_timeout_ms_);
             for (;;) {
                 const auto stop = stop_deadline_->load(std::memory_order_acquire);
@@ -598,53 +635,28 @@ class Client {
         }
     }
 
-    template <bool Measure = false>
-    void ReceiveLineBytes([[maybe_unused]] std::optional<Clock::time_point>* first_byte = nullptr) {
-        char buffer[4096];
-        const auto read = ReadIncoming(buffer, sizeof(buffer));
-        if (read == 0 && pending_.empty()) throw PeerClosed();
-        if (read <= 0) throw IoFailure("recv while reading line", read < 0);
+    template <bool Measure = false, bool Bulk = false>
+    void ReceiveLineBytes([[maybe_unused]] std::optional<Clock::time_point>* first_byte = nullptr, bool ready = false) {
+        char buffer[16384];
+        const auto read = ReadIncoming(buffer, stop_deadline_ ? sizeof(buffer) : 4096U, ready);
+        if constexpr (!Bulk) if (read == 0 && !Buffered()) throw PeerClosed();
+        if (read <= 0) throw IoFailure(Bulk ? "recv while reading exact bytes" : "recv while reading line", read < 0);
         if constexpr (Measure) *first_byte = Clock::now();
+        if (cursor_ != 0U) {
+            pending_.erase(0, cursor_);
+            cursor_ = 0U;
+        }
         pending_.append(buffer, static_cast<std::size_t>(read));
     }
 
-    [[nodiscard]] std::string ReadLine() {
-        while (true) {
-            CheckReadDeadline();
-            const auto nl = pending_.find('\n');
-            if ((nl == std::string::npos ? pending_.size() : nl) > 65536U)
-                throw std::runtime_error("reply line exceeds limit");
-            if (nl != std::string::npos) {
-                std::string line = pending_.substr(0, nl + 1);
-                pending_.erase(0, nl + 1);
-                consumed_bytes_ += line.size();
-                return line;
-            }
-            ReceiveLineBytes();
-        }
+    [[nodiscard]] std::string_view Consume(std::size_t size) noexcept {
+        const auto result = std::string_view(pending_.data() + cursor_, size);
+        cursor_ += size;
+        consumed_bytes_ += size;
+        return result;
     }
 
-    [[nodiscard]] std::string ReadExact(std::size_t size) {
-        std::string out;
-        out.reserve(size);
-        while (out.size() < size) {
-            CheckReadDeadline();
-            if (!pending_.empty()) {
-                const std::size_t take = std::min(size - out.size(), pending_.size());
-                out.append(pending_.data(), take);
-                consumed_bytes_ += take;
-                pending_.erase(0, take);
-                continue;
-            }
-            char buffer[4096];
-            const auto read = ReadIncoming(buffer, sizeof(buffer));
-            if (read <= 0) {
-                throw IoFailure("recv while reading exact bytes", read < 0);
-            }
-            pending_.append(buffer, static_cast<std::size_t>(read));
-        }
-        return out;
-    }
+    [[nodiscard]] std::string ReadLine() { return std::string(ReadLineView()); }
 
     static std::size_t ParseBulkLength(const std::string& header) {
         const std::string text = TrimCrLf(header);
@@ -703,9 +715,10 @@ void Hello(Client& client, const Args& args, std::uint64_t* connection_id = null
 // A typed, bounded RESP value. Unknown map fields are fully consumed without
 // confusing null arrays/bulks with unsigned lengths or flattening identities.
 struct ReplyValue {
+    explicit ReplyValue(std::pmr::memory_resource* storage) : text(storage), children(storage) {}
     char type = '_';
-    std::string text;
-    std::vector<ReplyValue> children;
+    std::pmr::string text;
+    std::pmr::vector<ReplyValue> children;
 };
 std::uint64_t Unsigned(std::string_view digits) {
     std::uint64_t value = 0;
@@ -734,11 +747,10 @@ struct FrameBudget {
         nodes_left -= count;
     }
 };
-ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth) {
-    client.CheckReadDeadline();
+ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth, std::pmr::memory_resource* storage) {
     if (depth > 64U) throw std::runtime_error("reply nesting exceeds limit");
     const auto raw = [&] {
-        try { return client.ReadReplyLine(); }
+        try { return client.ReadLineView(); }
         catch (const PeerClosed&) {
             if (depth != 0U) throw std::runtime_error("peer truncated a reply aggregate");
             throw;
@@ -749,8 +761,8 @@ ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth
     if (line.empty()) throw std::runtime_error("empty reply");
     budget.Wire(client);
     budget.Allocation(raw.size());
-    ReplyValue value; value.type = line.front(); value.text = line.substr(1);
-    if (value.type == '-') throw WireServerError(line);
+    ReplyValue value(storage); value.type = line.front(); value.text = line.substr(1);
+    if (value.type == '-') throw WireServerError(std::string(line));
     if (value.type == '*' || value.type == '%' || value.type == '>') {
         if (value.text == "-1" && value.type == '*') { value.type = '_'; value.text.clear(); return value; }
         auto count = Unsigned(value.text);
@@ -758,15 +770,15 @@ ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth
         if (value.type == '%') count *= 2U;
         budget.Children(static_cast<std::size_t>(count));
         value.children.reserve(static_cast<std::size_t>(count));
-        for (std::uint64_t i = 0; i < count; ++i) value.children.push_back(ReadFrameValue(client, budget, depth + 1U));
+        for (std::uint64_t i = 0; i < count; ++i) value.children.push_back(ReadFrameValue(client, budget, depth + 1U, storage));
     } else if (value.type == '$') {
         if (value.text == "-1") { value.type = '_'; value.text.clear(); return value; }
         const auto bytes = Unsigned(value.text);
         if (bytes > FrameBudget::kWireBytes) throw std::runtime_error("reply bulk exceeds limit");
         budget.Wire(client, static_cast<std::size_t>(bytes) + 2U);
-        // Covers both retained payload and a possible ReadBulkText return copy.
+        // Keep the existing frame allocation limit, including bulk headroom.
         budget.Allocation(static_cast<std::size_t>(bytes) * 2U);
-        client.Unread(line + "\r\n"); value.text = client.ReadBulkText();
+        client.ReadBulkBody(static_cast<std::size_t>(bytes), value.text);
     } else if (value.type == ':' || value.type == '(') {
         auto digits = std::string_view(value.text);
         if (!digits.empty() && digits.front() == '-') digits.remove_prefix(1U);
@@ -780,9 +792,9 @@ ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth
     budget.Wire(client);
     return value;
 }
-ReplyValue ReadValue(Client& client) {
+ReplyValue ReadValue(Client& client, std::pmr::memory_resource* storage = std::pmr::new_delete_resource()) {
     FrameBudget budget; budget.start = client.consumed_bytes();
-    return ReadFrameValue(client, budget, 0U);
+    return ReadFrameValue(client, budget, 0U, storage);
 }
 const ReplyValue& Field(const ReplyValue& map, std::string_view key) {
     if (map.type != '%') throw std::runtime_error("expected reply map");
@@ -803,7 +815,7 @@ void ValidateHelloReply(Client& client, const std::string& expected_signature, s
     if (protocol.type != ':' || protocol.text != "3") throw std::runtime_error("unexpected HELLO protocol");
     if (Field(hello, "server_version").type != '$') throw std::runtime_error("invalid HELLO server version");
     const auto& signature = Field(hello, "server_signature");
-    if ((signature.type != '$' && signature.type != '_') || signature.text != expected_signature)
+    if ((signature.type != '$' && signature.type != '_') || std::string_view(signature.text) != expected_signature)
         throw std::runtime_error("the server did not prove it knows the user's password");
     if (connection_id) {
         const auto& id = Field(hello, "connection_id");
@@ -814,7 +826,7 @@ void ValidateHelloReply(Client& client, const std::string& expected_signature, s
 void Flatten(const ReplyValue& value, std::vector<std::string>* out) {
     if (value.type == '*' || value.type == '%' || value.type == '>') {
         for (const auto& child : value.children) Flatten(child, out);
-    } else out->push_back(value.text);
+    } else out->emplace_back(value.text);
 }
 void ReadReplyScalars(Client& client, std::vector<std::string>* out) { Flatten(ReadValue(client), out); }
 struct WatchPosition { std::string epoch; std::uint64_t revision = 0; };
@@ -835,7 +847,7 @@ WatchPosition WatchStart(Client& client) {
         position.epoch = epoch.text;
         position.revision = Revision(Field(value, "revision"));
     } else if (value.type == '+') {
-        std::istringstream input(value.text);
+        std::istringstream input{std::string(value.text)};
         std::string ok, revision, extra;
         if (!(input >> ok >> position.epoch >> revision) || ok != "OK" || (input >> extra))
             throw std::runtime_error("invalid legacy WATCH start");
@@ -859,7 +871,7 @@ std::string DescribeEpoch(Client& client, const std::string& table) {
     const auto& epoch = Field(reply, "epoch");
     if (epoch.type != '$') throw std::runtime_error("invalid table epoch type");
     ValidateEpoch(epoch.text);
-    return epoch.text;
+    return std::string(epoch.text);
 }
 
 void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) {
@@ -886,7 +898,7 @@ void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) 
             admin->SendLine("DROP SLOT IF EXISTS '" + slot.name + "' ON " + args.watch_table +
                 " IF EPOCH '" + slot.epoch + "'");
             const auto reply = ReadValue(*admin);
-            if (reply.type != '+' || reply.text != "OK") throw std::runtime_error("unexpected reply: " + reply.text);
+            if (reply.type != '+' || reply.text != "OK") throw std::runtime_error("unexpected reply: " + std::string(reply.text));
         } catch (const std::exception& error) {
             unverified(slot, error.what());
             admin.reset();
@@ -929,7 +941,7 @@ class WatchingClient {
             }
             try {
                 const auto created = ReadValue(client_);
-                if (created.type != '+' || created.text != "OK") throw std::runtime_error("CREATE SLOT failed: " + created.text);
+                if (created.type != '+' || created.text != "OK") throw std::runtime_error("CREATE SLOT failed: " + std::string(created.text));
                 slot->creation = SlotCreation::kConfirmed;
             } catch (const WireServerError& error) {
                 if (error.RejectsSlotCreation()) slot->creation = SlotCreation::kRejected;
@@ -949,12 +961,14 @@ class WatchingClient {
         client_.SetStopDeadline(&stop_deadline_);
         reader_ = std::thread([this, &watch_now] {
             try {
+                // Reuse storage for point writes and the benchmark's default
+                // 16x16 single-column chunk writes. Larger trees use the heap
+                // within the same frame limits.
+                alignas(std::max_align_t) std::array<std::byte, 192U * 1024U> scratch;
                 for (;;) {
-                    const auto deadline = stop_deadline_.load(std::memory_order_acquire);
-                    if (deadline != 0 && Clock::now().time_since_epoch().count() >= deadline)
-                        throw std::runtime_error("watch waited for UNWATCH completion past its I/O deadline");
-                    if (!client_.WaitReply(std::chrono::milliseconds(100))) continue;
-                    const auto value = ReadValue(client_);
+                    if (!client_.ReceiveWatchReply(std::chrono::milliseconds(100))) continue;
+                    std::pmr::monotonic_buffer_resource storage(scratch.data(), scratch.size());
+                    const auto value = ReadValue(client_, &storage);
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
                             throw std::runtime_error("unsolicited UNWATCH completion");
@@ -963,7 +977,12 @@ class WatchingClient {
                         return;
                     }
                     std::uint64_t read;
-                    { std::lock_guard lock(event_mutex_); last_push_ = Clock::now(); ValidatePush(value); read = ackable_; }
+                    {
+                        std::lock_guard lock(event_mutex_);
+                        last_push_ = Clock::now();
+                        ValidatePush(value);
+                        read = ackable_;
+                    }
                     event_cv_.notify_all();
                     if (!slot_.empty() && !client_.Buffered() && read > acknowledged_) {
                         std::lock_guard lock(send_mutex_);
@@ -978,8 +997,7 @@ class WatchingClient {
         });
     }
     ~WatchingClient() { client_.Shutdown(); if (reader_.joinable()) reader_.join(); }
-    // Records how far the watch trails the completed writes when the last
-    // write replied.
+    // Records how far the watch trails completed writes at worker join.
     void SampleLag(std::optional<std::uint64_t> write_frontier, Clock::time_point writes_end) {
         std::lock_guard lock(event_mutex_);
         writes_end_ = writes_end;
@@ -992,7 +1010,7 @@ class WatchingClient {
             Hello(metadata, args_);
             metadata.SendLine("DESCRIBE " + args_.watch_table);
             const auto describe = ReadValue(metadata);
-            if (Field(describe, "epoch").text != position_.epoch)
+            if (std::string_view(Field(describe, "epoch").text) != position_.epoch)
                 throw std::runtime_error("progress target changed epoch");
             const auto target = Revision(Field(describe, "revision"));
             WaitEvents([&] { return progress_ != 0U && position_.revision >= target; },
@@ -1028,6 +1046,10 @@ class WatchingClient {
         watcher.lag_revisions_at_end = lag_;
         if (lag_ != 0U && writes_end_ && advanced_ > *writes_end_)
             watcher.catch_up_s = std::chrono::duration<double>(advanced_ - *writes_end_).count();
+        std::sort(commit_lag_ms_.begin(), commit_lag_ms_.end());
+        watcher.commit_lag_samples = commit_lag_ms_.size();
+        watcher.commit_lag_p50_ms = bench::PercentileFromSorted(commit_lag_ms_, 50.0);
+        watcher.commit_lag_p99_ms = bench::PercentileFromSorted(commit_lag_ms_, 99.0);
         watcher.slot_create_ms = slot_create_ms_;
         result->watchers.push_back(watcher);
     }
@@ -1058,7 +1080,7 @@ class WatchingClient {
         const auto count = value.children.size();
         // A slot watch describes the schema once, before its first mutation.
         if (kind == "schema" && !slot_.empty() && !described_ && changes_ == 0U && chunks_ == 0U) {
-            if (count != 2U || value.children[1].type != '%' || Field(value.children[1], "epoch").text != position_.epoch)
+            if (count != 2U || value.children[1].type != '%' || std::string_view(Field(value.children[1], "epoch").text) != position_.epoch)
                 throw std::runtime_error("invalid slot watch schema");
             described_ = true; ++other_; return;
         }
@@ -1066,34 +1088,34 @@ class WatchingClient {
             // An ordinary watch that falls behind its share resumes after the
             // resync position on the same connection; the skipped changes are
             // not delivered. Measurement counts it and keeps reading.
-            if (count != 5U || value.children[1].type != '$' || value.children[1].text != position_.epoch)
+            if (count != 5U || value.children[1].type != '$' || std::string_view(value.children[1].text) != position_.epoch)
                 throw std::runtime_error("invalid watch resync");
             const auto revision = Revision(value.children[2]);
             if (revision < position_.revision) throw std::runtime_error("watch resync went backwards");
-            if (revision > position_.revision) advanced_ = Clock::now();
+            if (revision > position_.revision) advanced_ = last_push_;
             position_.revision = revision;
             ++resyncs_;
             return;
         }
         if (measure_ && kind == "schema") {
             // The schema is fixed during a run; a resumed watch can describe it again.
-            if (count != 2U || value.children[1].type != '%' || Field(value.children[1], "epoch").text != position_.epoch)
+            if (count != 2U || value.children[1].type != '%' || std::string_view(Field(value.children[1], "epoch").text) != position_.epoch)
                 throw std::runtime_error("invalid watch schema");
             ++other_; return;
         }
         if (kind == "resync" || kind == "schema" || kind == "end")
-            throw std::runtime_error("watch invalidated the fixed schema or delivery prefix: " + kind);
+            throw std::runtime_error("watch invalidated the fixed schema or delivery prefix: " + std::string(kind));
         if (kind != "change" && kind != "chunks" && kind != "progress") { ++other_; return; }
         if ((kind == "change" && count != 7U && count < 10U) ||
             (kind == "chunks" && count < 9U) || (kind == "progress" && count < 3U) ||
             (kind != "change" && kind != "chunks" && kind != "progress"))
-            throw std::runtime_error("unexpected watch event " + kind);
-        if (value.children[1].type != '$' || value.children[1].text != position_.epoch)
+            throw std::runtime_error("unexpected watch event " + std::string(kind));
+        if (value.children[1].type != '$' || std::string_view(value.children[1].text) != position_.epoch)
             throw std::runtime_error("watch epoch changed");
         const auto revision = Revision(value.children[2]);
         if (revision < position_.revision || (kind != "progress" && revision == position_.revision))
             throw std::runtime_error("watch revision went backwards");
-        if (revision > position_.revision) advanced_ = Clock::now();
+        if (revision > position_.revision) advanced_ = last_push_;
         position_.revision = revision;
         ackable_ = revision;
         if (kind == "progress") { ++progress_; return; }
@@ -1112,7 +1134,16 @@ class WatchingClient {
                         throw std::runtime_error("invalid change row");
             }
         }
-        if (kind == "change") ++changes_; else ++chunks_;
+        if (kind == "change") {
+            ++changes_;
+            if (measure_ && slot_.empty() && args_.watch_mode == "ordinary" && count >= 10U) {
+                const auto committed = Revision(value.children[3]);
+                const auto now = std::chrono::system_clock::now().time_since_epoch();
+                const auto observed = std::chrono::duration<double, std::milli>(now).count();
+                if (committed != 0U && observed >= static_cast<double>(committed))
+                    commit_lag_ms_.push_back(observed - static_cast<double>(committed));
+            }
+        } else ++chunks_;
     }
     Client client_;
     std::size_t timeout_, initial_bytes_ = 0;
@@ -1135,6 +1166,7 @@ class WatchingClient {
     std::optional<Clock::time_point> writes_end_;
     Clock::time_point advanced_{};
     Clock::time_point last_push_{};
+    std::vector<double> commit_lag_ms_;
     double slot_create_ms_ = 0.0;
     double cpu_s_ = 0.0;
     // Only the reader writes the acknowledged revision; send_mutex_ orders ACK with UNWATCH.
@@ -2151,6 +2183,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
     workers.Wait();
     const auto end = Clock::now();
+    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     const auto usage_end = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
     {
         std::lock_guard lock(login_mutex);
@@ -2158,7 +2191,6 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
     login_changed.notify_all();
     auto system_stats = system_window ? system_window->Finish() : std::vector<std::pair<std::string, std::string>>{};
-    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     failing.Wait();
     if (args.failed_logins != 0U && !failed.load(std::memory_order_acquire)) AwaitLoginAfterBan(args);
 
@@ -2328,8 +2360,8 @@ bool TakeoverTerminal(std::string_view line) {
     if (slots.type != '*') throw std::runtime_error("invalid SHOW SLOTS reply");
     bool found = false;
     for (const auto& record : slots.children) {
-        if (Field(record, "name").text != slot) continue;
-        if (found || Field(record, "epoch").text != baseline.epoch ||
+        if (std::string_view(Field(record, "name").text) != slot) continue;
+        if (found || std::string_view(Field(record, "epoch").text) != baseline.epoch ||
             Revision(Field(record, "acked")) != baseline.revision)
             throw std::runtime_error("takeover baseline disagrees with persisted slot frontier");
         found = true;
@@ -2371,7 +2403,7 @@ bool TakeoverTerminal(std::string_view line) {
                 const auto push = ReadValue(*owner);
                 if (killed || push.type != '>' || push.children.size() < 3U ||
                     push.children[0].type != '$' || push.children[0].text != "progress" ||
-                    push.children[1].type != '$' || push.children[1].text != baseline.epoch ||
+                    push.children[1].type != '$' || std::string_view(push.children[1].text) != baseline.epoch ||
                     Revision(push.children[2]) != baseline.revision)
                     throw std::runtime_error("unexpected idle takeover terminal event");
             } catch (const PeerClosed&) { break; }
@@ -2395,7 +2427,7 @@ bool TakeoverTerminal(std::string_view line) {
         const auto reply = ReadValue(*owner);
         if (reply.type == '+' && reply.text == "OK") break;
         if (reply.type != '>' || reply.children.size() < 3U || reply.children[0].type != '$' || reply.children[0].text != "progress" ||
-            reply.children[1].type != '$' || reply.children[1].text != baseline.epoch || Revision(reply.children[2]) != baseline.revision)
+            reply.children[1].type != '$' || std::string_view(reply.children[1].text) != baseline.epoch || Revision(reply.children[2]) != baseline.revision)
             throw std::runtime_error("takeover cleanup received an unexpected event");
     }
     owner.reset();
@@ -3169,7 +3201,8 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                         << " change=" << w.changes << " chunks=" << w.chunks << " progress=" << w.progress
                         << " other=" << w.other << " resyncs=" << w.resyncs << " bytes=" << w.bytes
                         << " lag_revisions_at_end=" << w.lag_revisions_at_end << " catch_up_s=" << w.catch_up_s
-                        << " slot_create_ms=" << w.slot_create_ms << "\n";
+                        << " slot_create_ms=" << w.slot_create_ms << " commit_lag_samples=" << w.commit_lag_samples
+                        << " commit_lag_p50_ms=" << w.commit_lag_p50_ms << " commit_lag_p99_ms=" << w.commit_lag_p99_ms << "\n";
             if (result.ownership_cycles != 0U)
                 out << "Ownership cycles: " << result.ownership_cycles << " cycles/s="
                     << result.ownership_cycles / result.duration_s << " latency_unit=ownership_cycle ACKs=0\n";
@@ -3289,7 +3322,10 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                         << ",\"events\":" << watcher.events << ",\"changes\":" << watcher.changes << ",\"chunks\":" << watcher.chunks
                         << ",\"progress\":" << watcher.progress << ",\"other\":" << watcher.other << ",\"resyncs\":" << watcher.resyncs
                         << ",\"bytes\":" << watcher.bytes << ",\"lag_revisions_at_end\":" << watcher.lag_revisions_at_end
-                        << ",\"catch_up_s\":" << watcher.catch_up_s << ",\"slot_create_ms\":" << watcher.slot_create_ms << "}";
+                        << ",\"catch_up_s\":" << watcher.catch_up_s << ",\"slot_create_ms\":" << watcher.slot_create_ms
+                        << ",\"commit_lag_samples\":" << watcher.commit_lag_samples
+                        << ",\"commit_lag_p50_ms\":" << watcher.commit_lag_p50_ms
+                        << ",\"commit_lag_p99_ms\":" << watcher.commit_lag_p99_ms << "}";
                 }
                 out << "],";
             }

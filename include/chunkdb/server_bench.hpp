@@ -111,10 +111,14 @@ struct WatcherResult {
     std::size_t other = 0;
     std::size_t resyncs = 0;
     std::size_t bytes = 0;
-    // Write frontier minus the watch position when the last write replied.
+    // Write frontier minus the watch position when the request workers finish.
     std::uint64_t lag_revisions_at_end = 0;
-    // Time after the last write reply until the watch reached the frontier.
+    // Time after the request workers finish until the watch reaches the frontier.
     double catch_up_s = 0.0;
+    // Local wall clock minus the modern ordinary change's commit timestamp.
+    std::size_t commit_lag_samples = 0U;
+    double commit_lag_p50_ms = 0.0;
+    double commit_lag_p99_ms = 0.0;
     // CREATE SLOT reply time; 0 without a slot.
     double slot_create_ms = 0.0;
 };

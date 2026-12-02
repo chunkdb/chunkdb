@@ -1129,6 +1129,34 @@ std::shared_ptr<const FeedEntry> FeedSubscription::Next(std::chrono::millisecond
 std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& scan_budget) {
     return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
 }
+std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
+    std::span<std::shared_ptr<const std::string>> frames, std::size_t available_bytes) {
+    if (group_ || slot_ || replication_) return std::nullopt;
+    std::lock_guard lock(feed_->mutex_);
+    const auto& history = feed_->ordinary_;
+    if (ended_ || feed_->error_ || feed_->closed_ || invalid_ || reset_ != history.reset ||
+        position_.revision < history.floor) return std::nullopt;
+    FrameBatch batch;
+    if (history.entries.empty() || history.entries.back().entry->position.revision <= position_.revision ||
+        feed_->lost_until_.load(std::memory_order_seq_cst) != 0U) return batch;
+    // Snapshot the ordered prefix with one search and one lock. Only pin wire
+    // bytes that fit in the output share. Queueing and socket I/O run unlocked.
+    auto next = std::upper_bound(history.entries.begin(), history.entries.end(), position_.revision,
+        [](std::uint64_t revision, const ChangeFeed::Retained& retained) {
+            return revision < retained.entry->position.revision;
+        });
+    for (; next != history.entries.end() && batch.count < frames.size(); ++next) {
+        const auto& entry = *next->entry;
+        // Ordinary history contains pre-encoded change and schema frames.
+        const auto size = entry.protocol_frame->size();
+        batch.changed |= entry.kind == FeedEntry::Kind::kChange;
+        if (size > available_bytes) { batch.overflow = true; break; }
+        available_bytes -= size;
+        frames[batch.count++] = entry.protocol_frame;
+        position_ = entry.position;
+    }
+    return batch;
+}
 std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
     std::vector<std::string> channels, bool slot) {
     auto result = std::unique_ptr<FeedSubscription>(new FeedSubscription(shared_from_this(), options, std::move(channels)));
