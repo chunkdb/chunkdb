@@ -2157,7 +2157,12 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
         measured_done = true;
     }
     login_changed.notify_all();
-    auto system_stats = system_window ? system_window->Finish() : std::vector<std::pair<std::string, std::string>>{};
+    std::vector<std::pair<std::string, std::string>> system_stats;
+    if (system_window) {
+        const auto writes = request_mix[static_cast<std::size_t>(RequestKind::kSetBlock)] +
+                            request_mix[static_cast<std::size_t>(RequestKind::kSetChunk)];
+        system_stats = system_window->Finish(latencies_ms.size() == args.requests ? std::optional{writes} : std::nullopt);
+    }
     for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     failing.Wait();
     if (args.failed_logins != 0U && !failed.load(std::memory_order_acquire)) AwaitLoginAfterBan(args);
@@ -2599,7 +2604,8 @@ std::string UsageText() {
         << "  --failed-logins <N>              report-only: N clients log in with a wrong password\n"
         << "                                   beside the measured clients; requires --user\n"
         << "  --system-stats                   report-only: process and machine counters of each window\n"
-        << "                                   except takeover, plus engine counters and close time in spawn mode\n"
+        << "                                   except takeover, plus engine counters, writes per WAL batch flush\n"
+        << "                                   when available, and close time in spawn mode\n"
         << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
         << "                                   idle until it ends; an external server's\n"

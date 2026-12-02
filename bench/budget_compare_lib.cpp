@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -20,6 +21,7 @@ namespace {
 
 constexpr std::string_view kScenarios = "world,canvas,simulation";
 constexpr std::array<std::string_view, 3> kScenarioNames = {"world", "canvas", "simulation"};
+constexpr std::string_view kWalWorldProfile = "fsync-wal-world";
 constexpr std::array<std::string_view, 6> kKinds = {"ping", "set_block", "get_block", "set_chunk", "get_chunk", "get_area"};
 constexpr std::array<std::string_view, 9> kBuildFields = {
     "source_commit", "source_state", "build_type", "benchmark_source_sha256",
@@ -40,10 +42,16 @@ struct Profile {
     bool gates;
 };
 
-constexpr std::array<Profile, 2> kProfiles = {{
+constexpr std::array<Profile, 3> kProfiles = {{
     {"relaxed", "relaxed", 200000, 4, 2048, true},
     {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
+    {kWalWorldProfile, "fsync-wal", 5000, 16, 2048, true},
 }};
+
+std::span<const std::string_view> ScenarioNames(std::string_view profile) {
+    const std::span<const std::string_view> names = kScenarioNames;
+    return profile == kWalWorldProfile ? names.first(1U) : names;
+}
 
 std::string_view Description(std::string_view scenario) {
     if (scenario == "world") {
@@ -439,7 +447,7 @@ double Type7(const std::vector<double>& sorted, double probability) {
 }
 
 void ValidateRun(const Value& report, const Value& mode, const Value& requests, const Value& clients,
-                 const Value& keyspace, const Value& seed) {
+                 const Value& keyspace, const Value& seed, std::string_view profile) {
     const std::array<std::pair<std::string_view, Value>, 8> expected = {{
         {"server_mode", S("spawn")},
         {"requests", requests},
@@ -486,7 +494,8 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
         Fail(ErrorKind::kValue, "Invalid benchmark chunk geometry");
     }
     const Value rows = GetOr(report, "results", Value::Array());
-    bool complete = Len(rows) == kScenarioNames.size();
+    const auto scenarios = ScenarioNames(profile);
+    bool complete = Len(rows) == scenarios.size();
     if (complete) {
         std::vector<std::string> names;
         bool all_strings = true;
@@ -500,11 +509,8 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
             }
         }
         complete = all_strings;
-        for (const std::string_view scenario : kScenarioNames) {
+        for (const std::string_view scenario : scenarios) {
             complete = complete && std::find(names.begin(), names.end(), scenario) != names.end();
-        }
-        for (const std::string& name : names) {
-            complete = complete && std::find(kScenarioNames.begin(), kScenarioNames.end(), name) != kScenarioNames.end();
         }
     }
     if (!complete) {
@@ -882,7 +888,7 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     Value results = Value::Array();
     bool any_unknown = false;
     bool any_regression = false;
-    for (const std::string_view scenario : kScenarioNames) {
+    for (const std::string_view scenario : ScenarioNames(name.AsString())) {
         Value before = SummarizeSide(GetItem(samples, "before"), scenario);
         Value after = SummarizeSide(GetItem(samples, "after"), scenario);
         const Value change = Mul(I(100), Sub(Div(GetItem(GetItem(after, "throughput_req_s"), "median"),
@@ -1073,7 +1079,8 @@ Value ReadNoiseReference(const std::string& filename, const std::string& window_
                 }
                 ValidateRun(GetItem(sample, "report"), GetItem(profile, "durability_mode"),
                             GetItem(profile, "requests_per_run"), GetItem(profile, "clients"),
-                            GetItem(profile, "keyspace_blocks_per_axis"), Value::Int(BigInt(1336) + pair.AsInt()));
+                            GetItem(profile, "keyspace_blocks_per_axis"), Value::Int(BigInt(1336) + pair.AsInt()),
+                            GetItem(profile, "name").AsString());
                 if (!IsHexDigest(GetItem(sample, "binary_sha256"))) {
                     Fail(ErrorKind::kValue, "Invalid noise binary SHA256");
                 }
@@ -1715,13 +1722,14 @@ std::optional<std::int64_t> ParseIsoTime(const std::string& text) {
 
 Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
     const std::string bench = AbsolutePath(PathJoin(request.build_dir, BenchBinaryName()));
+    const bool wal_world = request.profile == kWalWorldProfile;
     std::vector<std::string> command = {bench,
                                         "--server-mode",
                                         "spawn",
                                         "--port",
                                         std::to_string(environment.free_port()),
                                         "--tests",
-                                        std::string(kScenarios),
+                                        std::string(wal_world ? kScenarioNames.front() : kScenarios),
                                         "--requests",
                                         std::to_string(request.requests),
                                         "--clients",
@@ -1740,6 +1748,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
                                         "error",
                                         "--output",
                                         "json"};
+    if (wal_world) command.push_back("--system-stats");
     if (request.watch && !request.watch->empty()) {
         command.push_back("--watch");
         command.push_back(*request.watch);
@@ -1781,7 +1790,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
     }
     Value parsed = ParseJson(std::string_view(out).substr(brace));
     ValidateRun(parsed, S(request.mode), I(request.requests), I(request.clients), I(request.keyspace),
-                I(request.seed));
+                I(request.seed), request.profile);
     Value sample = Value::Object();
     sample.Set("command", std::move(command_value));
     sample.Set("binary_sha256", Value::Str(binary_hash));
@@ -1812,12 +1821,13 @@ constexpr std::string_view kHelp =
     "\n"
     "Compare two builds with self-contained hot-path budget tables.\n"
     "\n"
-    "Alternate builds for 15 runs per profile by default. The relaxed profile gates\n"
-    "the upper 95% paired-bootstrap median-ratio bound at a 5% drop; fsync-wal is\n"
-    "reported only. Use --noise-floor with the same binary twice at the start of each\n"
-    "window; source comparisons require that completed --noise-reference and\n"
-    "--window-id. Rebuild both benchmarks with block-count and build-provenance\n"
-    "reporting before comparing them. Each benchmark process's stdout, stderr, exit\n"
+    "Alternate builds for 15 runs per profile by default. The relaxed and optional\n"
+    "fsync-wal-world profiles gate the upper 95% paired-bootstrap median-ratio bound\n"
+    "at a 5% drop. The fsync-wal profile is reported only. Use --noise-floor with\n"
+    "the same binary twice at the start of each window. Source comparisons require\n"
+    "that completed --noise-reference and --window-id. Rebuild both benchmarks\n"
+    "with block-count and build-provenance reporting before comparing them.\n"
+    "Each benchmark process's stdout, stderr, exit\n"
     "status and UTC start/end are saved before parsing, in FILE.runs/ next to the\n"
     "--json FILE or in a new directory under the temporary directory.\n"
     "See CONTRIBUTING.md, \"Hot-path budgets\".\n"
@@ -1832,7 +1842,8 @@ constexpr std::string_view kHelp =
     "  -h, --help            show this help message and exit\n"
     "  --runs RUNS           alternating runs per build (default 15)\n"
     "  --budget BUDGET       paired CI regression threshold (default 5%)\n"
-    "  --profiles PROFILES\n"
+    "  --profiles PROFILES   relaxed,fsync-wal by default. Add fsync-wal-world for\n"
+    "                        16 clients on a 2048x2048 fsync-wal world with system stats\n"
     "  --watch WATCH         attach a WATCH only to the after build (table name)\n"
     "  --watch-both WATCH    attach TABLE[:N][:slots] watches to both builds\n"
     "  --json [FILE]         write full artifact JSON; omit FILE for stdout\n"
@@ -2417,6 +2428,7 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
                     request.clients = profile.clients;
                     request.keyspace = profile.keyspace;
                     request.seed = 1337 + run;
+                    request.profile = profile.name;
                     if (side == "after" || watch_both) {
                         request.watch = options.watch;
                     }

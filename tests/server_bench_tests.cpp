@@ -1288,6 +1288,25 @@ void TestSystemStatsMatchThreadLifetimes() {
     assert(stats == expected);
 }
 
+void TestSystemStatsWalWritesPerFlush() {
+    using chunkdb::server_bench::SystemSample;
+    using chunkdb::server_bench::SystemStatsBetween;
+    SystemSample start;
+    SystemSample end;
+    const auto ratio = [&] {
+        for (const auto& [name, value] : SystemStatsBetween(start, end, 3880U)) {
+            if (name == "engine_wal_writes_per_flush") return value;
+        }
+        return std::string{};
+    };
+    assert(ratio().empty());
+    start.engine.emplace().wal_batch_flushes = 20000U;
+    end.engine.emplace().wal_batch_flushes = 20000U;
+    assert(ratio().empty());
+    end.engine->wal_batch_flushes += 3597U;
+    assert(ratio() == "1.079");
+}
+
 // --system-stats adds window counters and server close time alongside the
 // per-scenario --report-cpu fields when both flags are enabled.
 void TestSystemStats() {
@@ -1308,6 +1327,7 @@ void TestSystemStats() {
     };
     args.system_stats = true;
     args.report_cpu = true;
+    args.durability_mode = "fsync-wal";
     const auto report = chunkdb::server_bench::Run(args);
     assert(report.results.size() == 1U && report.server_close_s && *report.server_close_s >= 0.0);
     const auto& stats = report.results[0].system_stats;
@@ -1318,8 +1338,16 @@ void TestSystemStats() {
     };
     for (const char* name : {"window_s", "engine_checkpoints", "engine_version_clock_extensions",
                              "engine_version_clock_wait_s", "sampler_max_gap_ms", "requests_over_100ms",
-                             "requests_over_100ms_s"})
+                             "requests_over_100ms_s", "engine_wal_batch_flushes", "engine_wal_writes_per_flush"})
         assert(value(name));
+    std::size_t completed_writes = 0U;
+    for (const auto& [request, count] : report.results[0].request_mix) {
+        if (request == "set_block" || request == "set_chunk") completed_writes += count;
+    }
+    const auto flushes = std::stod(*value("engine_wal_batch_flushes"));
+    const auto ratio = *value("engine_wal_writes_per_flush");
+    assert(completed_writes > 0U && flushes > 0.0);
+    assert(std::abs(std::stod(ratio) - static_cast<double>(completed_writes) / flushes) < 0.00051);
 #ifndef _WIN32
     assert(value("process_cpu_user_s") && value("process_voluntary_switches") && value("process_max_rss_kib_end"));
 #endif
@@ -1329,10 +1357,12 @@ void TestSystemStats() {
     for (const auto& [key, number] : stats) assert(!key.empty() && !number.empty() && number.find_first_not_of("-0123456789.") == std::string::npos);
     const auto json = chunkdb::server_bench::RenderJsonReport(report);
     assert(json.find("\"system\":{\"window_s\":") != std::string::npos);
+    assert(json.find("\"engine_wal_writes_per_flush\":" + ratio) != std::string::npos);
     assert(json.find("\"server_close_s\":") != std::string::npos);
     assert(json.find("},\"cpu_s\":") != std::string::npos);
     const auto human = chunkdb::server_bench::RenderHumanReport(report);
     assert(human.find("System: window_s=") != std::string::npos);
+    assert(human.find("engine_wal_writes_per_flush=" + ratio) != std::string::npos);
     assert(human.find("report_only server_close_s=") != std::string::npos);
     assert(human.find("CPU: process_s=") != std::string::npos);
 
@@ -2227,6 +2257,7 @@ int main(int argc, char** argv) {
     TestSpawnModeReportsDurability();
     TestSystemSamplerGaps();
     TestSystemStatsMatchThreadLifetimes();
+    TestSystemStatsWalWritesPerFlush();
     TestSystemStats();
     TestShortGridMixAndClippedAreas();
     TestEveryScenario();

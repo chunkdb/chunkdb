@@ -371,16 +371,17 @@ void SystemWindow::StopSampler() {
     stop_changed_.notify_one();
 }
 
-std::vector<std::pair<std::string, std::string>> SystemWindow::Finish() {
+std::vector<std::pair<std::string, std::string>> SystemWindow::Finish(std::optional<std::size_t> completed_writes) {
     // StopSampler freezes the gap totals before the final snapshot.
     StopSampler();
-    auto out = SystemStatsBetween(start_, Read(engine_));
+    auto out = SystemStatsBetween(start_, Read(engine_), completed_writes);
     out.emplace_back("sampler_max_gap_ms", Format("sampler_max_gap_ms", gaps_.max_gap_ms()));
     out.emplace_back("sampler_gaps_over_100ms", Format("sampler_gaps_over_100ms", static_cast<double>(gaps_.gaps_over_100ms())));
     return out;
 }
 
-std::vector<std::pair<std::string, std::string>> SystemStatsBetween(const SystemSample& start, const SystemSample& end) {
+std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
+    const SystemSample& start, const SystemSample& end, std::optional<std::size_t> completed_writes) {
     const double window_s = std::chrono::duration<double>(end.at - start.at).count();
     std::vector<std::pair<std::string, std::string>> out;
     auto add = [&](const std::string& name, double value) { out.emplace_back(name, Format(name, value)); };
@@ -401,6 +402,14 @@ std::vector<std::pair<std::string, std::string>> SystemStatsBetween(const System
         if (before == nullptr) continue;
         if (name.starts_with("disk_") && !disk_moved(name)) continue;
         add(name, value - *before);
+    }
+    if (completed_writes && start.engine && end.engine &&
+        end.engine->wal_batch_flushes > start.engine->wal_batch_flushes) {
+        const auto flushes = end.engine->wal_batch_flushes - start.engine->wal_batch_flushes;
+        std::ostringstream ratio;
+        ratio << std::fixed << std::setprecision(3)
+              << static_cast<double>(*completed_writes) / static_cast<double>(flushes);
+        out.emplace_back("engine_wal_writes_per_flush", ratio.str());
     }
     for (const auto& [name, value] : end.levels) {
         if (const auto* before = Find(start.levels, name)) add(name + "_start", *before);
