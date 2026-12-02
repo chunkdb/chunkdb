@@ -40,3 +40,5 @@ The grant journal holds both the old and new users files up to the usual 64 MiB 
 If the resulting users file would exceed that limit, the statement is refused before the directory move.
 
 [Table reference index](../TABLES.md)
+
+APPLY CATALOG drops and renames keep receiver grants attached to their existing names.

@@ -4,6 +4,8 @@
 #include "cql_lexer.hpp"
 #include "server_feed.hpp"
 #include "server_idle.hpp"
+#include "server_request_timing.hpp"
+#include "server_receive_spin.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -34,6 +36,7 @@ BufferedRequest LookAhead(const PendingLineBuffer& pending, std::size_t max_line
 }
 }
 
+template <bool Measure, bool Spin>
 bool ChunkServer::HandleClient(
 #ifdef _WIN32
     std::uintptr_t client_socket
@@ -55,6 +58,7 @@ bool ChunkServer::HandleClient(
     // A connection handed back is the I/O thread's to dispatch. Release idle
     // credits and count the worker as free before publishing the handoff.
     const auto park = [&] {
+        if constexpr (Spin) connection->quick_worker_reads = 0U;
         // The I/O thread needs its nonblocking socket back.
         if (connection->worker_blocking) {
             std::string error;
@@ -161,12 +165,18 @@ bool ChunkServer::HandleClient(
                     if (prefix->failed || (prefix->offset != prefix->size &&
                         std::chrono::steady_clock::now() >= prefix->deadline)) return false;
                 }
+                if constexpr (Measure) {
+                    if (const auto& timing = connection->request_timing) timing->ExecutionStarted();
+                }
                 connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
                     engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                     !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
                         std::move(connection->payload_rejection)) :
                     engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
                         &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
+                if constexpr (Measure) {
+                    if (const auto& timing = connection->request_timing) timing->ReplyBuilt();
+                }
                 connection->payload.parsed_block.reset();
                 if (close_on_stream_error) return false;
                 stopped = control->Complete(&connection->irreversible_reply);
@@ -248,23 +258,60 @@ bool ChunkServer::HandleClient(
                 next_request = BufferedRequest::kNone;
                 if (!pack_replies()) return false;
                 if (!keep_connection) return park();
-                if (!io->Write(*connection, true, replied)) return false;
+                if (!io->Write<Measure>(*connection, true, replied)) return false;
                 if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
+                if constexpr (Spin) {
+                    if (!connection->tls && !session.transaction && !connection->pending.empty() &&
+                        workers_short_.load(std::memory_order_acquire)) return park();
+                }
             }
             // Take buffered TLS input or the one bounded plain receive. If
             // neither provides bytes, the shared I/O owner waits for input.
             if (connection->pending.empty()) {
-                const auto next = PrepareWorkerReceive(*connection, replied);
+                int recv_flags = 0;
+                bool readable = false;
+                [[maybe_unused]] std::optional<std::chrono::steady_clock::time_point> spin_deadline;
+#ifndef _WIN32
+                if constexpr (Spin) {
+                    if (!connection->tls && !session.transaction &&
+                        connection->idle_deadline - replied > std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) {
+                        const auto yield = [&] {
+                            return !running_.load() || workers_short_.load(std::memory_order_acquire) ||
+                                connection->record->killed.load();
+                        };
+                        if (!yield()) {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (connection->idle_deadline - now <= std::chrono::milliseconds(2 * kWorkerReceiveWaitMs))
+                                return park();
+                            spin_deadline = now + std::chrono::microseconds(config_.worker_recv_spin_us);
+                            if (connection->quick_worker_reads == kReceiveSpinWarmReads) {
+                                const auto outcome = SpinForSocketRead(connection->socket, *spin_deadline, yield,
+                                    config_.worker_recv_spin_counter.get());
+                                if (outcome == ReceiveSpinOutcome::kYield || yield())
+                                    return !connection->record->killed.load() && park();
+                                readable = outcome == ReceiveSpinOutcome::kReady;
+                                if (readable) recv_flags = MSG_DONTWAIT;
+                            }
+                        }
+                    }
+                }
+#endif
+                const auto next = readable ? NextRequest::kRead : PrepareWorkerReceive(*connection, replied);
                 if (next == NextRequest::kClose) return false;
                 // read_ready can also have marked buffered lines just consumed
                 // by the parser. It cannot authorize a blocking plain receive.
                 const bool read = next == NextRequest::kRead || (connection->tls && connection->read_ready);
                 connection->read_ready = false;
                 if (!read) return park();
-                if (!io->Read(*connection)) return false;
+                if (!io->Read(*connection, recv_flags)) return false;
+                if constexpr (Spin) {
+                    auto& streak = connection->quick_worker_reads;
+                    streak = ReceiveSpinStreak(streak,
+                        spin_deadline && connection->received_at && *connection->received_at <= *spin_deadline);
+                }
                 if (connection->pending.empty()) return !connection->record->killed.load() && park();
             }
-            try { (void)io->Parse(*connection, true, record_lock.owns_lock()); }
+            try { (void)io->Parse<Measure>(*connection, true, record_lock.owns_lock()); }
             catch (const std::runtime_error& error) {
                 if (record_lock.owns_lock()) record_lock.unlock();
                 if (!io->RejectProtocol(*connection, error)) return false;
@@ -293,6 +340,16 @@ bool ChunkServer::HandleClient(
     }
     return false;
 }
+
+template bool ChunkServer::HandleClient<false, false>(SocketHandle,
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+template bool ChunkServer::HandleClient<true, false>(SocketHandle,
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+
+template bool ChunkServer::HandleClient<false, true>(SocketHandle,
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+template bool ChunkServer::HandleClient<true, true>(SocketHandle,
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
 
 bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection) {
     try {

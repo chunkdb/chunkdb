@@ -148,7 +148,7 @@ void WhileFenced(Engine& e, const std::string& state) {
     }
     // SHOW STATUS names it with its reason, while the other table serves.
     const auto status = e.Run("SHOW STATUS");
-    assert(status.rfind("%7\r\n$7\r\nversion\r\n", 0U) == 0U && status.find("$7\r\nenabled\r\n_\r\n") == std::string::npos);
+    assert(status.rfind("%8\r\n$7\r\nversion\r\n", 0U) == 0U && status.find("$7\r\nenabled\r\n_\r\n") == std::string::npos);
     assert(status.find("$4\r\nname\r\n$5\r\nother\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*") != std::string::npos);
     // A table that refuses leases has no features to report: `fenced` lists it.
     const bool open = state == "durability" || state == "snapshot";

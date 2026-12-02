@@ -99,18 +99,22 @@ struct Push {
     bool user_null = true;
     std::string user;
     std::vector<Event> events;
-    bool whole = false;
+    std::optional<bool> whole{};
 };
 
 Push CatalogPush(const std::string& bytes) {
     const auto reply = Parse(bytes);
-    assert(reply.type == '>' && reply.items.size() == 8U && reply.items[0].value == "catalog");
+    assert(reply.type == '>' && reply.items.size() == 9U && reply.items[0].value == "catalog");
     assert(reply.items[1].type == '$' && reply.items[1].value.size() == 32U);
     assert(reply.items[3].type == ':');
     assert(reply.items[6].type == '_');
-    assert(reply.items[7].type == '#' && (reply.items[7].value == "t" || reply.items[7].value == "f"));
-    Push push{reply.items[1].value, std::stoull(reply.items[2].value), reply.items[4].type == '_', reply.items[4].value,
-        {}, reply.items[7].value == "t"};
+    Push push{reply.items[1].value, std::stoull(reply.items[2].value), reply.items[4].type == '_', reply.items[4].value, {}};
+    assert(reply.items[7].type == '#');
+    assert(reply.items[8].type == '$');
+    const auto& marker = reply.items[8].value;
+    assert(reply.items[7].value == (marker == "snapshot" ? "t" : "f"));
+    assert(marker == "snapshot" || marker == "delta" || marker == "incomplete");
+    if (marker != "incomplete") push.whole = marker == "snapshot";
     for (const auto& item : reply.items[5].items) {
         const auto& table = Field(item, "table");
         const auto& data = Field(item, "data");
@@ -247,7 +251,7 @@ void TestWholeCatalogThenChanges() {
     auto watch = feed->Subscribe(true, [&] { ++notified; });
     assert(watch->revision() == 0U);
     const auto whole = CatalogPush(NextBytes(*watch));
-    assert(whole.revision == 0U && whole.user_null);
+    assert(whole.revision == 0U && whole.user_null && whole.whole == true);
     assert(Render(whole.events) == "table create t . one|table create x . x1|user create u . user|slot create s t owner u");
     assert(!watch->Next());
 
@@ -259,7 +263,7 @@ void TestWholeCatalogThenChanges() {
     Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
     assert(notified == 1U);
     const auto change = CatalogPush(NextBytes(*watch));
-    assert(whole.whole && !change.whole);
+    assert(whole.whole == true && change.whole == false);
     assert(change.epoch == whole.epoch && change.revision == 1U && !change.user_null && change.user == "admin");
     assert(Render(change.events) == "user drop u . .|table alter t . two|slot create s2 t owner u");
     assert(!watch->Next());
@@ -351,13 +355,36 @@ void TestInitialCatalogDefersUnreadableSlots() {
     auto feed = MakeFeed(catalog);
     auto watch = feed->Subscribe(true, {});
     const auto initial = CatalogPush(NextBytes(*watch));
-    assert(initial.whole && Render(initial.events) == "table create t . one");
+    assert(initial.whole == true && Render(initial.events) == "table create t . one");
 
     catalog.unreadable_slots.clear();
     // Even a refresh for a different table reads previously deferred records.
     Change(*feed, CatalogScope{.tables = {"other"}, .all_tables = false}, "admin");
     const auto change = CatalogPush(NextBytes(*watch));
-    assert(!change.whole && Render(change.events) == "slot create s t owner u");
+    assert(change.whole == false && Render(change.events) == "slot create s t owner u");
+}
+
+void TestUnsettledCatalogSnapshot() {
+    FakeCatalog catalog;
+    catalog.SetTable("t", "one");
+    catalog.unknown.insert("t");
+    auto feed = MakeFeed(catalog);
+    auto first = feed->Subscribe(true, {});
+    assert(!CatalogPush(NextBytes(*first)).whole.has_value());
+    catalog.unknown.clear();
+    feed->Begin();
+    feed->Refresh(CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
+    auto second = feed->Subscribe(true, {});
+    assert(CatalogPush(NextBytes(*second)).whole == true);
+
+    first.reset();
+    second.reset();
+    feed->Begin();
+    auto during = feed->Subscribe(true, {});
+    assert(!CatalogPush(NextBytes(*during)).whole.has_value());
+    feed->Refresh(CatalogScope{.tables = {"t"}, .all_tables = false}, "admin", false);
+    auto settled = feed->Subscribe(true, {});
+    assert(CatalogPush(NextBytes(*settled)).whole == true);
 }
 
 void TestOverflowSendsResyncAndWholeCatalog() {
@@ -484,12 +511,12 @@ void TestRenameDuringFirstCatalogRead() {
     fixture.engine->SetHookForTests(nullptr);
     assert(!fixture.catalog->Find("default"));
     assert(fixture.catalog->Require("renamed")->store_id() == epoch);
-    assert(frame.items.at(7).value == "t");
+    assert(frame.items.at(7).value == "f" && frame.items.at(8).value == "incomplete");
     const auto& events = frame.items.at(5).items;
     assert(events.size() == 1U && Field(events.front(), "name").value == "default");
     assert(Field(Field(events.front(), "data"), "epoch").value == StoreIdHex(epoch));
     const auto change = CatalogPush(NextBytes(*watcher->catalog_watch));
-    assert(!change.whole && HasEvent(change, "table", "drop", "default"));
+    assert(change.whole == false && HasEvent(change, "table", "drop", "default"));
     assert(HasEvent(change, "table", "create", "renamed"));
 }
 
@@ -501,12 +528,12 @@ void TestUnreadIdentityIsNotWhole() {
     auto feed = MakeFeed(catalog);
     auto first = feed->Subscribe(true, {});
     const auto incomplete = CatalogPush(NextBytes(*first));
-    assert(!incomplete.whole && HasEvent(incomplete, "table", "create", "readable"));
+    assert(!incomplete.whole.has_value() && HasEvent(incomplete, "table", "create", "readable"));
     catalog.unknown.clear();
     Change(*feed, CatalogScope{.tables = {}, .all_tables = false}, "admin");
     auto second = feed->Subscribe(true, {});
     const auto complete = CatalogPush(NextBytes(*second));
-    assert(complete.whole && HasEvent(complete, "table", "create", "unreadable"));
+    assert(complete.whole == true && HasEvent(complete, "table", "create", "unreadable"));
 }
 
 void TestRefusedStatementTakesNoRevision() {
@@ -616,6 +643,10 @@ void TestUncertainIndexDropKeepsCatalogMarked() {
     const auto marked = *ReadCatalogRevision(fixture.dir.path());
     assert(marked.in_progress && marked.revision == before.revision);
     assert(!watcher->catalog_watch->Next());
+    {
+        auto joining = fixture.Watcher();
+        assert(!CatalogPush(NextBytes(*joining->catalog_watch)).whole.has_value());
+    }
 
     assert(fixture.Run(*ddl, "CREATE TABLE other_index_test (n u8)") == "+OK\r\n");
     assert(HasEvent(CatalogPush(NextBytes(*watcher->catalog_watch)), "table", "create", "other_index_test"));
@@ -1052,7 +1083,7 @@ void TestCatalogDefaultsAcrossStarts() {
     (void)watch(position, false);
 }
 
-void TestCatalogSlotRecordUpgrade() {
+void TestCatalogRecordUpgrade(std::string_view old_format) {
     test::ScopedTempDir dir("chunkdb-catalog-slot-upgrade");
     CatalogConfig config;
     config.data_dir = dir.path();
@@ -1066,14 +1097,13 @@ void TestCatalogSlotRecordUpgrade() {
     }
     auto record = ReadCatalogRevision(dir.path()).value();
     assert(!record.in_progress);
-    const std::string_view format = "slot_areaswatch_channel";
+    const std::string_view format = "slot_areaswatch_channelcatalog_complete_snapshot";
     std::vector<std::uint8_t> inputs(format.begin(), format.end());
     WriteLe64(inputs, config.feed_buffer_bytes);
     WriteLe64(inputs, config.slot_max_bytes);
     const auto digest = crypto::Sha256Of(inputs);
     assert(std::equal(record.digest.begin(), record.digest.end(), digest.begin()));
-    // Simulate a complete position from before slot filter maps included channels.
-    const std::string_view old_format = "slot_areas";
+    // Install a saved position from an earlier catalog format.
     std::vector<std::uint8_t> old_inputs(old_format.begin(), old_format.end());
     WriteLe64(old_inputs, config.feed_buffer_bytes);
     WriteLe64(old_inputs, config.slot_max_bytes);
@@ -1092,10 +1122,14 @@ void TestCatalogSlotRecordUpgrade() {
     SessionState session;
     assert(engine.Execute(session, "HELLO 3").starts_with("%"));
     const auto position = StoreIdHex(record.epoch) + " " + std::to_string(record.revision);
-    assert(engine.Execute(session, "WATCH CATALOG AFTER " + position).starts_with("%2\r\n"));
+    const auto start = Parse(engine.Execute(session, "WATCH CATALOG AFTER " + position));
+    assert(Field(start, "epoch").value == StoreIdHex(record.epoch));
+    assert(std::stoull(Field(start, "revision").value) > record.revision);
     assert(IsResync(NextBytes(*session.catalog_watch)));
     const auto whole = Parse(NextBytes(*session.catalog_watch));
     assert(whole.items.at(0).value == "catalog");
+    assert(whole.items.at(7).type == '#' && whole.items.at(7).value == "t");
+    assert(whole.items.at(8).type == '$' && whole.items.at(8).value == "snapshot");
     const auto& events = whole.items.at(5).items;
     const auto slot = std::find_if(events.begin(), events.end(), [](const Resp& event) {
         return Field(event, "kind").value == "slot" && Field(event, "name").value == "old_slot";
@@ -1124,6 +1158,20 @@ void ArmFailpoint(const char* name) {
 #else
     (void)setenv(name, "1", 1);
 #endif
+}
+
+void TestSnapshotCertifiesTableTopologyOnly() {
+    EngineFixture fixture;
+    auto session = fixture.Session();
+    assert(fixture.Run(*session, "CREATE SLOT 'saved' ON default") == "+OK\r\n");
+    ArmFailpoint("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE");
+    assert(fixture.Run(*session, "ALTER TABLE default SET checkpoint_updates = 32").starts_with("-ERR INTERNAL "));
+    const auto fence = fixture.catalog->Fence("default");
+    assert(fence && fence->info);
+    auto watcher = fixture.Watcher();
+    const auto whole = CatalogPush(NextBytes(*watcher->catalog_watch));
+    assert(whole.whole == true && HasEvent(whole, "table", "create", "default"));
+    assert(!HasEvent(whole, "slot", "create", "saved"));
 }
 
 template <typename Fn> bool Throws(Fn&& fn) {
@@ -1267,8 +1315,11 @@ int main() {
     TestCancelKeepsNeededMark();
     TestDurableResume();
     TestCatalogDefaultsAcrossStarts();
-    TestCatalogSlotRecordUpgrade();
+    TestCatalogRecordUpgrade("slot_areas");  // Before slot filter maps included channels.
+    TestCatalogRecordUpgrade("slot_areaswatch_channel");  // Before the explicit snapshot marker.
     TestStatementDuringSubscribeRead();
     TestFailedRecordWrites();
     TestUnreadTableKeepsMark();
+    TestUnsettledCatalogSnapshot();
+    TestSnapshotCertifiesTableTopologyOnly();
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <list>
 
 #include "checkpoint.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -13,12 +14,15 @@
 #include "chunkdb/logging.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "snapshot_generation.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/resource.h>
 #endif
 
 namespace chunkdb {
@@ -49,21 +53,23 @@ std::vector<std::uint8_t> IndexOwner(const StoreId& epoch, std::uint32_t id) {
     return bytes;
 }
 
-bool HasIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) {
-    try {
-        if (!DirectoryPresent(path.parent_path()) || !DirectoryPresent(path)) return false;
-        const auto owner = path / kIndexOwnerFile;
-        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(owner))) return false;
-        SharedFileInput input(owner);
-        const auto expected = IndexOwner(epoch, id);
-        std::array<std::uint8_t, 28> bytes{};
-        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        return input && std::equal(bytes.begin(), bytes.end(), expected.begin(), expected.end()) &&
-            input.peek() == std::char_traits<char>::eof() && !input.bad();
-    } catch (const std::runtime_error&) {
-        // A path that cannot prove its ownership is left alone.
-        return false;
-    }
+bool CheckIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) {
+    if (!DirectoryPresent(path.parent_path()) || !DirectoryPresent(path)) return false;
+    const auto owner = path / kIndexOwnerFile;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(owner))) return false;
+    SharedFileInput input(owner);
+    const auto expected = IndexOwner(epoch, id);
+    std::array<std::uint8_t, 28> bytes{};
+    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return input && std::equal(bytes.begin(), bytes.end(), expected.begin(), expected.end()) &&
+        input.peek() == std::char_traits<char>::eof() && !input.bad();
+}
+
+bool HasIndexOwner(const std::filesystem::path& path, const StoreId& epoch, std::uint32_t id) try {
+    return CheckIndexOwner(path, epoch, id);
+} catch (const std::runtime_error&) {
+    // A path that cannot prove its ownership is left alone.
+    return false;
 }
 
 std::filesystem::path NumericIndexSlot(const std::filesystem::path& root, std::uint32_t id) {
@@ -301,9 +307,11 @@ void InvalidateTableIndexes(const std::filesystem::path& root, const StoreManife
 void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
     if (!manifest.indexes.empty())
         index_definitions_ = std::make_shared<const std::vector<TableIndexDefinition>>(manifest.indexes);
-    // Read-only and shared-access opens use coordinate reads. The layers
-    // below belong to the exclusive writer.
-    if (access_mode_ == AccessMode::kReadOnly || allow_multiple_processes_) return;
+    if (access_mode_ == AccessMode::kReadOnly) {
+        if (!manifest.indexes.empty()) read_only_secondary_indexes_ = std::make_unique<ReadOnlySecondaryIndexes>();
+        return;
+    }
+    if (allow_multiple_processes_) return;
     if (!manifest.indexes.empty()) SyncDirectoryPath(data_dir_);
     RemoveUnlistedIndexes(data_dir_, manifest);
     if (manifest.indexes.empty()) return;
@@ -351,6 +359,259 @@ void ChunkStore::InitializeSecondaryIndexes(const StoreManifest& manifest) try {
 } catch (const std::runtime_error& error) {
     if (manifest.indexes.empty()) throw;
     throw IndexRecoveryError(error.what());
+}
+
+bool IndexFileResourceExhausted(const std::error_code& code) {
+#ifdef _WIN32
+    if (code.category() == std::system_category() &&
+        (code.value() == ERROR_TOO_MANY_OPEN_FILES || code.value() == ERROR_NOT_ENOUGH_MEMORY ||
+            code.value() == ERROR_OUTOFMEMORY || code.value() == ERROR_NO_SYSTEM_RESOURCES))
+        return true;
+#endif
+    return code == std::errc::too_many_files_open || code == std::errc::too_many_files_open_in_system ||
+        code == std::errc::not_enough_memory || code == std::errc::no_buffer_space ||
+        code == std::errc::resource_unavailable_try_again;
+}
+
+std::size_t ReadOnlyIndexHandleLimit() noexcept {
+    constexpr std::size_t max_handles = 16U;
+#ifndef _WIN32
+    struct rlimit limit {};
+    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) {
+        if (limit.rlim_cur < kWalOpenStreamsFdReserve + max_handles) {
+            const auto soft = static_cast<std::size_t>(limit.rlim_cur);
+            return soft - std::min(soft, kWalOpenStreamsFdReserve);
+        }
+    }
+#endif
+    return max_handles;
+}
+
+struct ReadOnlyIndexBudget {
+    ServerByteBudget bytes{64U * 1024U * 1024U};
+    ServerByteBudget handles{ReadOnlyIndexHandleLimit()};
+};
+
+struct ReadOnlyIndexCharge {
+    explicit ReadOnlyIndexCharge(std::shared_ptr<ReadOnlyIndexBudget> shared_budget) : budget(std::move(shared_budget)) {}
+    ReadOnlyIndexCharge(const ReadOnlyIndexCharge&) = delete;
+    ReadOnlyIndexCharge& operator=(const ReadOnlyIndexCharge&) = delete;
+    ~ReadOnlyIndexCharge() {
+        budget->bytes.Release(bytes);
+        budget->handles.Release(handles);
+    }
+    const std::shared_ptr<ReadOnlyIndexBudget> budget{};
+    std::size_t bytes = 0U;
+    std::size_t handles = 0U;
+};
+
+namespace {
+
+// Includes stream buffers and bounded run-validation scratch. Charge map
+// nodes in batches before allocating each batch, including allocator overhead.
+constexpr std::size_t kReadOnlyIndexLoadBytes = 256U * 1024U;
+constexpr std::size_t kReadOnlyIndexCoverBytes = 128U;
+constexpr std::size_t kReadOnlyIndexCoverBatch = 256U;
+
+class ReadOnlyIndexCache {
+  public:
+    [[nodiscard]] static ReadOnlyIndexCache& Get() {
+        static ReadOnlyIndexCache cache;
+        return cache;
+    }
+
+    void Reserve(ReadOnlyIndexCharge& charge, std::size_t bytes, std::size_t handles) {
+        const auto exhausted = [] {
+            return IndexLookupBusyError("read-only index cache resources are exhausted", "index_resource");
+        };
+        if (bytes > budget->bytes.limit() - charge.bytes || handles > budget->handles.limit() - charge.handles)
+            throw exhausted();
+        const std::lock_guard lock(mutex_);
+        const auto reserve = [&] {
+            if (!budget->bytes.TryReserve(bytes)) return false;
+            if (budget->handles.TryReserve(handles)) return true;
+            budget->bytes.Release(bytes);
+            return false;
+        };
+        while (!reserve()) {
+            const auto idle = std::find_if(entries_.begin(), entries_.end(),
+                [](const auto& owner) { return owner.use_count() == 1; });
+            if (idle == entries_.end()) throw exhausted();
+            entries_.erase(idle);
+        }
+        charge.bytes += bytes;
+        charge.handles += handles;
+    }
+
+    void Remember(const std::shared_ptr<TableSecondaryIndexes>& owner) {
+        const std::lock_guard lock(mutex_);
+        const auto at = std::find(entries_.begin(), entries_.end(), owner);
+        if (at == entries_.end()) entries_.push_back(owner);
+        else entries_.splice(entries_.end(), entries_, at);
+    }
+
+    void Retire(ReadOnlySecondaryIndexes::Slot& slot) {
+        if (const auto owner = slot.owner.lock()) {
+            const std::lock_guard lock(mutex_);
+            const auto at = std::find(entries_.begin(), entries_.end(), owner);
+            if (at != entries_.end()) entries_.erase(at);
+        }
+        slot = {};
+    }
+
+    const std::shared_ptr<ReadOnlyIndexBudget> budget = std::make_shared<ReadOnlyIndexBudget>();
+  private:
+    std::mutex mutex_;
+    std::list<std::shared_ptr<TableSecondaryIndexes>> entries_;
+};
+
+}  // namespace
+
+ReadOnlySecondaryIndexes::~ReadOnlySecondaryIndexes() {
+    for (auto& slot : slots)
+        if (!slot.owner.expired()) ReadOnlyIndexCache::Get().Retire(slot);
+}
+
+void ChunkStore::ValidateReadOnlyIndex(const ReadOnlyIndexLookup& lookup) const {
+    const auto generation = StableSnapshotGeneration(snapshot_generation_path_, snapshot_generation_record_seen_);
+    if (!generation || *generation != lookup.generation)
+        throw IndexLookupBusyError("the table changed during the read-only index lookup; retry the page", "index_changed");
+    if (lookup.owner && lookup.owner->read_only_failed.load(std::memory_order_acquire))
+        throw IndexLookupBusyError("the read-only index changed during the lookup; retry the page", "index_changed");
+}
+
+ReadOnlyIndexLookup ChunkStore::OpenReadOnlyIndex(std::uint32_t id) {
+    if (!read_only_secondary_indexes_) return {};
+    const std::lock_guard refresh(read_only_secondary_indexes_->mutex);
+    CheckStatementCancellation();
+    const auto generation = StableSnapshotGeneration(snapshot_generation_path_, snapshot_generation_record_seen_);
+    if (!generation)
+        throw IndexLookupBusyError("the table is publishing changes; retry the page", "index_changed");
+    ReadOnlyIndexLookup lookup{.generation = *generation};
+    auto& cache = ReadOnlyIndexCache::Get();
+    auto& slot = read_only_secondary_indexes_->slots.at(id - 1U);
+    const auto unavailable = [&] {
+        cache.Retire(slot);
+        return ReadOnlyIndexLookup{};
+    };
+    ReadOnlyIndexCharge probe(cache.budget);
+    cache.Reserve(probe, 0U, 1U);
+    const auto table = ReadStoreManifest(data_dir_);
+    if (!table || table->store_id != store_id_ || table->schema.version != geometry_.layout().schema().version) {
+        for (auto& cached_slot : read_only_secondary_indexes_->slots) cache.Retire(cached_slot);
+        return {};
+    }
+    for (const auto& opened : *index_definitions_) {
+        if (std::find(table->indexes.begin(), table->indexes.end(), opened) == table->indexes.end())
+            cache.Retire(read_only_secondary_indexes_->slots.at(opened.id - 1U));
+    }
+    const auto definition = std::ranges::find(table->indexes, id, &TableIndexDefinition::id);
+    if (definition == table->indexes.end() ||
+        std::find(index_definitions_->begin(), index_definitions_->end(), *definition) == index_definitions_->end())
+        return {};
+
+    IndexManifest manifest;
+    bool same = false;
+    try {
+        const auto path = TableIndexDirectory(data_dir_, store_id_, id);
+        if (!CheckIndexOwner(path, store_id_, id)) return unavailable();
+        manifest = ReadIndexManifest(path);
+        auto cached = slot.owner.lock();
+        same = cached && !cached->read_only_failed.load(std::memory_order_acquire) && slot.manifest == manifest &&
+            cached->indexes.front().layers->directory() == path && cached->indexes.front().layers->PersistedRunsStillNamed();
+        if (same) {
+            lookup.owner = std::move(cached);
+        } else {
+            cache.Retire(slot);
+            cached.reset();
+            auto charge = std::make_shared<ReadOnlyIndexCharge>(cache.budget);
+            cache.Reserve(*charge, kReadOnlyIndexLoadBytes, manifest.runs.size());
+            const auto column = RequireIndexColumn(table->schema, *definition);
+            auto layers = std::make_unique<SecondaryIndex>(path, geometry_.layout(), column,
+                TableIndexIdentity(*table, *definition), true);
+            std::size_t reserved = 0U;
+            layers->OpenPersisted(manifest, [&] {
+                if (reserved == 0U) {
+                    cache.Reserve(*charge, kReadOnlyIndexCoverBytes * kReadOnlyIndexCoverBatch, 0U);
+                    reserved = kReadOnlyIndexCoverBatch;
+                }
+                --reserved;
+            });
+            if (!layers->PersistedRunsStillNamed()) return unavailable();
+            lookup.owner = std::make_shared<TableSecondaryIndexes>(secondary_index_recovery_required_);
+            lookup.owner->read_only_charge = std::move(charge);
+            lookup.owner->indexes.push_back({.column = column, .id = id, .prefix = definition->prefix,
+                .layers = std::move(layers)});
+        }
+    } catch (const StatementStoppedError&) {
+        throw;
+    } catch (const IndexLookupBusyError&) {
+        throw;
+    } catch (const std::system_error& error) {
+        if (IndexFileResourceExhausted(error.code()))
+            throw IndexLookupBusyError("index file resources are temporarily exhausted", "index_resource");
+        ValidateReadOnlyIndex(lookup);
+        return unavailable();
+    } catch (const std::runtime_error&) {
+        ValidateReadOnlyIndex(lookup);
+        return unavailable();
+    }
+    if (same && slot.generation == *generation) {
+        ValidateReadOnlyIndex(lookup);
+        cache.Remember(lookup.owner);
+        return lookup;
+    }
+
+    std::shared_ptr<ChunkCoordinateIndex> coordinates;
+    SnapshotCoordinateChanges changes;
+    try {
+        coordinates = CoordinateIndexForScan();
+        changes = ReadSnapshotCoordinateChanges(data_dir_, *generation,
+            same && slot.generation.first == generation->first ? slot.changes_cursor : std::nullopt);
+    } catch (const StatementStoppedError&) {
+        throw;
+    } catch (const std::runtime_error&) {
+        CheckStatementCancellation();
+        ValidateReadOnlyIndex(lookup);
+        throw;
+    }
+    const auto& layers = *lookup.owner->indexes.front().layers;
+    const auto covered = [&](const ChunkCoord& coord, std::uint64_t revision) {
+        std::uint64_t producing = 0U;
+        return revision == 0U || (layers.Covered(coord, &producing) && producing == revision);
+    };
+    bool complete = true;
+    if (same && changes.complete) {
+        for (const auto& coord : changes.coordinates) {
+            CheckStatementCancellation();
+            if (!(complete = covered(coord, coordinates->CurrentRevision(coord)))) break;
+        }
+    } else {
+        bool have_cursor = false;
+        ChunkCoord cursor{};
+        for (;;) {
+            CheckStatementCancellation();
+            const auto page = coordinates->CurrentIdentities(have_cursor, cursor);
+            if (page.empty()) break;
+            complete = std::all_of(page.begin(), page.end(), [&](const auto& chunk) {
+                return covered(chunk.coord, chunk.revision);
+            });
+            if (!complete) break;
+            cursor = page.back().coord;
+            have_cursor = true;
+        }
+    }
+    ValidateReadOnlyIndex(lookup);
+    if (!complete) {
+        if (!same) return unavailable();
+        return {};
+    }
+    cache.Remember(lookup.owner);
+    slot.manifest = std::move(manifest);
+    slot.owner = lookup.owner;
+    slot.generation = lookup.generation;
+    slot.changes_cursor = changes.cursor;
+    return lookup;
 }
 
 TableSecondaryIndexes::Index PrepareTableIndexBuild(
@@ -468,7 +729,7 @@ void TableSecondaryIndexes::NoteFailedLayersLocked() noexcept {
     }
 }
 
-void TableSecondaryIndexes::FlushLocked(bool include_capture) {
+void TableSecondaryIndexes::FlushLocked(ChunkStore& store, bool include_capture) {
     try {
         for (auto& index : indexes) {
             if (index.build_stop) {
@@ -480,7 +741,7 @@ void TableSecondaryIndexes::FlushLocked(bool include_capture) {
                     continue;
                 }
             }
-            index.layers->Flush();
+            index.layers->Flush(kNoOpenSnapshot, index.build_stop ? nullptr : &store);
         }
     } catch (const std::exception&) {
         NoteFailedLayersLocked();
@@ -514,7 +775,7 @@ void ChunkStore::RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::s
         bytes += std::min(budget - bytes, index.layers->delta_bytes());
         flush = flush || bytes >= budget || index.layers->has_pending_run();
     }
-    if (flush) owner.FlushLocked(/*include_capture=*/false);
+    if (flush) owner.FlushLocked(*this, /*include_capture=*/false);
 }
 
 void ChunkStore::FlushSecondaryIndexes(ChunkStore& store) {
@@ -524,7 +785,7 @@ void ChunkStore::FlushSecondaryIndexes(ChunkStore& store) {
 void ChunkStore::FlushKnownSecondaryIndexes(ChunkStore& store) {
     auto& indexes = *store.secondary_indexes_;
     std::lock_guard lock(indexes.mutex);
-    indexes.FlushLocked();
+    indexes.FlushLocked(store);
 }
 
 }  // namespace chunkdb

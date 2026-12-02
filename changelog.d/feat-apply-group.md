@@ -1,0 +1,2 @@
+- Cover two-table catalog and single-table replay from WATCH REPLICATION across a follower restart, and document the commit-group replication dependency. (#146)
+- Validate matching follower descriptors and filesystem destinations before catalog replay, and rebuild catalog positions saved before the explicit snapshot marker. (#146)

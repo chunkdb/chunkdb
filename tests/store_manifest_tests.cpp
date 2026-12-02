@@ -1170,6 +1170,17 @@ void TestSecondaryIndexesRequireTheirFeature() {
 
 void TestNamedFeatureRegistry() {
     constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
+    const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
+    assert(catalog_apply == 0x2000U);
+    const auto without_catalog_apply = chunkdb::RegisteredFeatures([](const auto& feature) {
+        return feature.name != "catalog_apply";
+    });
+    assert(chunkdb::UnknownFeatures(chunkdb::kDefaultFeatures, without_catalog_apply).incompat == catalog_apply);
+    for (const auto mode : {chunkdb::AccessMode::kReadOnly, chunkdb::AccessMode::kReadWrite}) {
+        assert(Contains(ExpectRefused([&] {
+            chunkdb::RequireOpenableFeatures(chunkdb::kDefaultFeatures, mode, without_catalog_apply);
+        }), "unknown incompat=0x2000"));
+    }
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());
@@ -1179,6 +1190,7 @@ void TestNamedFeatureRegistry() {
         bits |= feature.incompat;
         assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
             feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
+            feature.incompat != chunkdb::kFeatureCatalogApply &&
             (feature.incompat & opt_in) == 0U));
         assert(feature.enabled_by_default == ((feature.incompat & opt_in) == 0U));
     }

@@ -32,3 +32,4 @@
 - Channel binding needs TLS to reach the chunkdb server. If a load balancer terminates TLS, the server cannot require channel binding for those clients. A certificate whose signature has no single hash, such as Ed25519, needs TLS 1.3 and `tls-exporter` for channel binding. See [TLS](SERVER_FLAGS.md#tls).
 - The server accepts the binary PROXY protocol v2 header. See [PROXY protocol](SERVER_FLAGS.md#proxy-protocol).
 - Native Windows builds use MSYS2 UCRT64 on Windows 10 or later. See [Windows native](WINDOWS_NATIVE.md).
+- [APPLY CATALOG](reference/feed/apply.md#apply-catalog) reconciles follower table names and epochs. Cross-table group replay remains unavailable.

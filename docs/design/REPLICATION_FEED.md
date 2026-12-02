@@ -39,9 +39,15 @@ Other pushes on the same stream:
 - `[compact, epoch, revision, before]`: COMPACT TOMBSTONES dropped deletion identities older than the effective `before` bound.
 - `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` as for WATCH.
 
+### Group pushes (planned)
+
+A multi-table commit will emit one ten-field `replication` push for each table it wrote. Every member carries the same nonzero u64 source `txn` and the same `txn_tables` array of `[source_table, epoch]` pairs for all written tables. Each epoch is a nonzero 32-hex-digit store ID. Both names and epochs are unique within the array, which is ordered by source table name. Each push carries its own epoch, revision, schema version and chunks. The replication client buffers these pushes and sends them together as the consecutive bulk parameters of `APPLY GROUP $1 $2 ...`.
+
+The receiver requires exact equality between the member frame epochs and the declared epoch set. It resolves each follower by epoch, so the source name is descriptive and a different local name can still mirror that epoch. The single-table sender emits null `txn` and `txn_tables`. Group output depends on live commit groups and replay of their checked WAL members (#136).
+
 ## WATCH CATALOG marker
 
-The eighth element, `whole`, marks a catalog snapshot with complete table membership. The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table's epoch. Changes and snapshots with unread table identities carry false. APPLY CATALOG can use the marker to drop followers whose epoch is absent. The field is appended so older clients can ignore it.
+The eighth element, `whole`, is true for a catalog snapshot with complete table membership. The reader captures the name-to-table mapping under one catalog lock, so a concurrent rename never omits the table’s epoch. The ninth element distinguishes `snapshot`, `delta`, and `incomplete`. Only `snapshot` permits APPLY CATALOG to drop followers whose epochs are absent. Slot records may temporarily be absent. APPLY CATALOG requires the string marker to distinguish incomplete snapshots from deltas.
 
 ## Capture
 
@@ -58,7 +64,7 @@ Deletes by expiry (E8, `expire_column`, #279) use the chunk path, so they arrive
 ## What waits elsewhere
 
 - `tag`, `txn` and `txn_tables` are null in the single-table stream. A future group push uses the nullable u64 `txn` and names its members in `txn_tables` so APPLY GROUP can recognize a complete group.
-- Follower application of schema, collection, compaction and catalog pushes is planned in [replication apply](REPLICATION_APPLY.md).
+- Follower application of schema, collection and compaction pushes is planned in [replication apply](REPLICATION_APPLY.md).
 
 ## Costs
 
@@ -68,4 +74,5 @@ With replication capture, the sender encodes and retains one shared replication 
 ## Tests
 
 Protocol: rights (REPLICATION needed, READ alone refused), refused filters, push shapes for SET BLOCK, DELETE BLOCK, SET CHUNK, a transaction over several chunks, chunk columns, schema steps, collection and COMPACT TOMBSTONES, AFTER and resync.
-The wire round trip decodes actual sender output with the documented APPLY commit parser shape and checks GET CHUNK bytes and versions. The mirror replay through APPLY is box 5.
+The wire round trip decodes actual sender output with the documented APPLY commit parser shape and checks GET CHUNK bytes and versions.
+The two-table APPLY mirror test forwards the original WATCH CATALOG and WATCH REPLICATION frames. It covers `rows` for plain SET and DELETE and `form` for a transaction and expiry. It compares state and emitted replication identities across a follower restart. The full test needs group replication and follower replay of schema and collection pushes.

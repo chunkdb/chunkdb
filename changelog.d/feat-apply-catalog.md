@@ -1,0 +1,4 @@
+- Add APPLY CATALOG to create, move and drop follower tables from WATCH CATALOG and resume from a durable upstream position. (#146)
+- Publish settled catalog topology changes, mark complete and incomplete WATCH CATALOG snapshots, and expose the saved position through SHOW APPLIED CATALOG and SHOW STATUS. (#146)
+- Seed empty followers from full catalog schema histories, accept subnormal defaults, and recover the applied catalog position after a directory sync error. (#146)
+- Keep receiver grants attached to their local names when APPLY CATALOG drops or renames follower tables. (#146)

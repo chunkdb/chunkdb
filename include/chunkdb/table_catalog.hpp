@@ -674,6 +674,8 @@ class TableCatalog {
     // include expiry status for tables out of service that had expiry.
     [[nodiscard]] std::vector<TableFence> Fences(std::optional<std::uint64_t> expiry_now_ms = std::nullopt) const;
     [[nodiscard]] std::optional<TableFence> Fence(std::string_view name) const;
+    // Catalog watches must wait for recovery of any unresolved name change.
+    [[nodiscard]] bool CatalogTopologyUnresolved() const;
     // Runs for one fenced table what opening the catalog runs for each table,
     // while other tables keep serving: waits for the commands running on it
     // and closes its store, removes its interrupted creation and drop
@@ -708,6 +710,8 @@ class TableCatalog {
     void Drop(std::string_view name);
     void Drop(std::string_view name, bool if_exists);
     void Drop(std::string_view name, UserRegistry* users, bool if_exists = false);
+    [[nodiscard]] FeedPosition ApplyCatalog(std::string_view frame);
+    [[nodiscard]] std::optional<FeedPosition> AppliedCatalog();
     // Applies `update` to the table's current options (under the same lock
     // as other table operations, so concurrent changes do not undo each
     // other), persists them and reopens the table; its chunks leave the
@@ -853,6 +857,7 @@ class TableCatalog {
         const BackupStreamRequest* stream);
     friend struct WalArchiveTestAccess;
     friend struct BackupTestAccess;
+    friend struct CatalogApplyTestAccess;
     friend struct FeatureActivationTestAccess;
     [[nodiscard]] std::filesystem::path StagingDir() const;
     [[nodiscard]] std::filesystem::path DroppedDir() const;
@@ -880,6 +885,7 @@ class TableCatalog {
     [[nodiscard]] StoreManifest ReadOpenableManifest(const std::filesystem::path& dir) const;
     // Throws std::invalid_argument when opening would refuse the stored options.
     void RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const;
+    void RequireRecoverableOptions(const std::string& name, const TableOptions& options) const;
     [[nodiscard]] std::shared_ptr<ChunkStore> OpenStore(
         const std::string& name,
         const std::filesystem::path& dir,
@@ -894,6 +900,18 @@ class TableCatalog {
         const std::string& name,
         const TableOptions& stored) const;
     void RequireWritable(const char* operation) const;
+    void LoadAppliedCatalog();  // Under catalog_apply_mutex_.
+    [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockTopologyShared(std::stop_token cancelled);
+    // Inner entry points hold either shared topology admission or APPLY's
+    // exclusive admission, before feature, backup, table and catalog locks.
+    std::shared_ptr<Table> CreateAdmitted(std::string_view name, const std::function<TableDefinition()>& definition,
+        bool if_not_exists);
+    void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch);
+    void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
+        std::optional<StoreId> follower_epoch);
+    void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
+        std::optional<std::pair<StoreId, StoreId>> follower_epochs);
+    void SyncCatalogNamespace() const;
     // Migrate for a request with steps after it: every step of one table is
     // applied under one migration decision, or none is.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
@@ -963,6 +981,7 @@ class TableCatalog {
         std::optional<StoreId> epoch{};
         // A guarded promotion can still publish this successor.
         std::optional<StoreId> pending_epoch{};
+        bool topology_unresolved = false;
     };
     using FenceNode = std::map<std::string, Fenced, std::less<>>::node_type;
     // Made before the step that may fail, so that fencing does not allocate.
@@ -985,6 +1004,12 @@ class TableCatalog {
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
+    // Topology operations otherwise retain their existing admission order.
+    BackupMaintenanceGate topology_gate_;
+    // Only APPLY CATALOG and position queries use the upstream position.
+    Table::DdlMutex catalog_apply_mutex_;
+    bool applied_catalog_loaded_ = false;
+    std::optional<FeedPosition> applied_catalog_{};
     [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
     [[nodiscard]] std::unique_lock<BackupMaintenanceGate> LockFeatureMetadata();
     std::mutex backup_mutex_;

@@ -1884,12 +1884,12 @@ void ArchiveShowStatus() {
     const auto status = catalog->ArchiveStatus();
     assert(status && status->tables.size() == 1U && status->tables.front().time_bound_ms != 0U);
     const auto reply = engine.Execute(session, "SHOW STATUS\r\n");
-    assert(reply.starts_with("%8\r\n"));
+    assert(reply.starts_with("%9\r\n"));
     assert(reply.ends_with("$7\r\narchive\r\n%5\r\n$4\r\nmode\r\n$3\r\ndir\r\n$12\r\nlast_seal_ms\r\n:" +
         std::to_string(status->last_seal_ms) + "\r\n$5\r\nerror\r\n_\r\n$12\r\nstaged_bytes\r\n:0\r\n" +
         "$6\r\ntables\r\n*1\r\n%3\r\n$4\r\nname\r\n$7\r\ndefault\r\n$8\r\nrevision\r\n:" +
         std::to_string(Completed(*table)) + "\r\n$13\r\ntime_bound_ms\r\n:" +
-        std::to_string(status->tables.front().time_bound_ms) + "\r\n"));
+        std::to_string(status->tables.front().time_bound_ms) + "\r\n$15\r\napplied_catalog\r\n_\r\n"));
 }
 
 void ArchiveUsesCatalogFenceEpoch() {

@@ -70,6 +70,7 @@ class CatalogClock {
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
     [[nodiscard]] const StoreId& epoch() const noexcept { return epoch_; }
     [[nodiscard]] std::uint64_t revision() const;
+    [[nodiscard]] bool HasRunning() const;
     // Before a catalog statement runs. Throws when the mark cannot be
     // recorded: the statement must not run then.
     void Begin();

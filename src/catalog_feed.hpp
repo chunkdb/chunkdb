@@ -59,6 +59,8 @@ struct CatalogState {
     std::set<std::string, std::less<>> unknown_tables;
     // Tables whose slots cannot be listed now: their published slots stay.
     std::set<std::string, std::less<>> unknown_slots;
+    // A namespace change needs recovery before table records can be published.
+    bool topology_unresolved = false;
 };
 
 class CatalogSubscription;
@@ -90,10 +92,11 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // nothing until a refresh can read the recovered table. A read or write
     // failure ends watches with INTERNAL.
     void Refresh(const CatalogScope& scope, std::string_view user, bool decided = true, bool uncertain = false) noexcept;
-    // Starts at the current revision; the first push holds the whole catalog.
+    // Starts at the current revision; the first push describes available
+    // records and marks whether table topology is complete.
     // With `after` of this epoch at a revision the history still holds, or at
     // the current one, it starts there instead; with another `after` the first
-    // pushes are resync and the whole catalog.
+    // pushes are resync and a catalog inventory with the same marker.
     // `users`: user records and slot owners are visible. `notify` runs, without
     // the feed's locks, when a push is ready; it must not block or throw.
     [[nodiscard]] std::shared_ptr<CatalogSubscription> Subscribe(bool users, std::function<void()> notify,
@@ -128,6 +131,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     void NotifyFailed() noexcept;
     // Tables `state` could not read, for the next Refresh to read again.
     void RetryLocked(const CatalogState& state);
+    void SetWholeCompleteLocked(bool complete);
 
     const Reader reader_;
     const std::size_t buffer_bytes_;
@@ -135,6 +139,9 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // Serializes Refresh and Subscribe: each reads the state and publishes it
     // as one step, so a later revision never shows an older state.
     std::mutex refresh_mutex_;
+    // A refresh overlapped another catalog decision or an unresolved name.
+    // Read the entire catalog on the next settled refresh.
+    bool pending_all_ = false;
     // Under refresh_mutex_: tables the last read could not read.
     std::set<std::string, std::less<>> retry_;
     // Index decisions with an unresolved durability outcome. This hold
@@ -144,7 +151,6 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     std::set<CatalogSubscription*> subscriptions_;
     // The published records; valid while built_.
     bool built_ = false;
-    bool table_inventory_complete_ = false;
     std::map<CatalogKey, CatalogValue> records_;
     // The revision of the published records.
     std::uint64_t revision_ = 0U;
@@ -156,6 +162,8 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // Every entry up to this revision has left history_; entries can skip revisions.
     std::uint64_t dropped_through_ = 0U;
     std::uint64_t whole_revision_ = 0U;
+    bool whole_complete_ = false;
+    bool whole_tables_read_ = false;
     std::shared_ptr<const std::string> whole_full_, whole_limited_;
 };
 
