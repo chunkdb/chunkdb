@@ -26,7 +26,8 @@ namespace chunkdb {
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
-        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait };
+        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait,
+        kBeforeDecode, kBeforeEncode, kAfterEncode, kAfterRingAppend };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
@@ -233,7 +234,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void ClearRing();
     std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout,
         std::size_t* scan_budget = nullptr);
-    Decoded Decode(const RawWrite& write) const;
+    Decoded Decode(const RawWrite& write, FeedTestHook* hook) const;
     void RunHook(FeedTestHook::Point point, std::uint64_t version) const;
 
     const StoreId epoch_;
@@ -280,6 +281,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     std::exception_ptr error_;
     mutable ChunkState before_scratch_, after_scratch_;
     mutable std::vector<std::uint8_t> value_scratch_;
+    // Sender-only scratch. One head per producer eligible for the sampled cut.
+    std::vector<Producer*> merge_heads_;
     std::vector<std::weak_ptr<const std::function<void()>>> notifications_;
     // Under mutex_; the count bounds each group's share of the budget.
     std::vector<std::weak_ptr<FeedProjectionGroup>> groups_;

@@ -9451,7 +9451,7 @@ void TestFeedPhaseSanitizedVerb() {
 
 class IoDrainStopHook final : public chunkdb::FeedDeliveryTestHook {
   public:
-    void Run(Point point, std::size_t bytes) override {
+    void Run(Point point, std::size_t frame_count) override {
         std::unique_lock lock(mutex_);
         if (point == Point::kBeforeIoDrain && !entered_) {
             entered_ = true; changed_.notify_all();
@@ -9459,7 +9459,7 @@ class IoDrainStopHook final : public chunkdb::FeedDeliveryTestHook {
         } else if (point == Point::kBeforeIoJoin) {
             joining_ = true; changed_.notify_all();
         } else if (point == Point::kAfterOrdinaryFeedBatch) {
-            batches_.push_back(bytes);
+            batches_.push_back(frame_count);
         }
     }
     void WaitDrain() {

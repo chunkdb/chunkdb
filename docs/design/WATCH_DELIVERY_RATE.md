@@ -23,6 +23,39 @@ An unfiltered ordinary subscription copies up to 64 shared wire-frame references
 
 The benchmark consumes line headers and bulk payloads by advancing a receive-buffer cursor, compacts only when it needs more socket bytes and reads the watch in chunks of up to 16 KiB. Readiness for the first receive in a batch is reused. Small push trees use reusable scratch storage. Large pushes use the existing frame limits and heap-backed storage. One frame still undergoes RESP and watch validation before the observed revision advances.
 
+## December 3 measurements
+
+The published #434 samples at `630b39cf` matched every change against its originating write. All three runs ended at zero revision lag and the benchmark reader used 1.18–1.23 CPU seconds, down from 3.18–3.36 seconds in the two full-speed main runs.
+
+| Requests/s | Send-to-receipt p50 | Send-to-receipt p99 | Longest request after socket send |
+| ---: | ---: | ---: | ---: |
+| 105,330 | 188.21 ms | 282.04 ms | 14.90 ms |
+| 98,883 | 114.56 ms | 189.45 ms | 9.33 ms |
+| 33,064 | 137.06 ms | 2,369.74 ms | 2,382.17 ms |
+
+The full-speed runs place the long delay beyond request handling or inside the small socket send preceding the request timer. The slow run also has a storage stall covered by #437. All three commit-lag histograms had about 145,000 samples. Their only bucket above 100 ms returned the maximum for both ranks, so the old p50 and p99 numbers at that lag do not describe the distribution.
+
+The ordinary feed I/O loop wakes on publication and on socket readiness (`src/server_feed.cpp:177` and `FeedIo::Run`). The progress deadline schedules progress notices during silence. Plain writes offer queued frames as soon as the socket is eligible and do not wait for 64. The server enables `TCP_NODELAY` on accepted connections. The sender did hold notifications until 64 retained entries or the end of a drain, so a ready point change could wait behind the next whole-chunk decode. The sender now signals the retained prefix before decoding a whole-chunk or multi-frame write. A heap also replaces the repeated full scan of producer heads. Selection still stays below the sampled completed watermark and publication follows revision order.
+
+The archived runs lack per-stage timestamps and cannot distinguish accumulated sender work from feed I/O scheduling, socket backlog or reader scheduling. With `--track-write-delivery` the spawned benchmark now records the following by verified revision using its steady clock.
+
+| Reported stage | Measured interval |
+| --- | --- |
+| `send_to_write_reply` and `write_reply_to_observed` | From the write's socket send to its validated reply, then from that reply to the observed watch push. |
+| `write_reply_to_decode` | Validated write reply to the sender picking up the raw write. Includes time waiting for the completed watermark and earlier decode work. |
+| `decode` and `encode` | Raw WAL replay and change expansion, then ordinary RESP encoding. |
+| `encode_to_ring` | Encoded frame to ring insertion, including the ring lock and eviction. |
+| `ring_to_queue` and `queue_to_socket` | Ring insertion to feed I/O queue admission, then to the write that accepts the complete frame. |
+| `socket_to_recv` and `recv_to_observed` | Completion of the server write and its byte accounting to the recv supplying the push's final bytes, then to the parsed push. The first interval includes kernel buffering and reader scheduling. |
+
+Overlapping operations can report negative intervals. Compare sample counts and the distributions per stage. Stage percentiles do not add up to the end-to-end percentile. The hooks add timestamps only to tracked spawned runs and leave the writer path unchanged. A stage-instrumented run at the calibrated rate and verification of the 5 ms / 20 ms targets are pending.
+
+Inspect the stage data even when the budget check fails, because the script saves both JSON reports before checking its thresholds.
+
+```bash
+jq '.results[0].watchers[0].write_delivery.stages' watch-relaxed.watch.json
+```
+
 ## Reproduce
 
 Set `BEFORE_BUILD_DIR` and `AFTER_BUILD_DIR` to the respective build directories on the measurement host. Alternate build order between repetitions. The no-watch run controls for the request rate in the same window.
@@ -35,8 +68,8 @@ for side in "$BEFORE_BUILD_DIR" "$AFTER_BUILD_DIR"; do
   "$side/chunkdb_server_bench" "${args[@]}" > "$side/control.json"
   "$side/chunkdb_server_bench" "${args[@]}" --watch default:1 --watch-delivery measure > "$side/watch.json"
 done
-bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" relaxed 105000 watch-relaxed
-bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" fsync-wal 7000 watch-fsync-wal
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" relaxed "$RELAXED_MIN_REQ_S" watch-relaxed
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" fsync-wal "$FSYNC_WAL_MIN_REQ_S" watch-fsync-wal
 ```
 
 To isolate the reader, use the same server binary with each benchmark binary, restarting with a fresh directory and repeating the table setup between trials. To isolate the server, keep the new benchmark binary and repeat with each server build. Start the server in a separate terminal.

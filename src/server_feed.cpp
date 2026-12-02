@@ -549,14 +549,24 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         if (frame->size() <= share && watch.bytes <= share - frame->size()) Queue(watch, std::move(frame));
     };
     if (!watch.held && watch.merge.empty()) {
-        std::array<std::shared_ptr<const std::string>, kBatchSize> frames;
+        std::array<FeedSubscription::WireFrame, kBatchSize> frames;
         if (const auto batch = subscription->TakeFrames(frames, share - std::min(share, watch.bytes))) {
             if (batch->changed) defer_progress();
             if (batch->overflow) { resync(); return; }
-            for (std::size_t i = 0U; i < batch->count; ++i) Queue(watch, std::move(frames[i]));
-            if (batch->count != 0U)
-                if (auto* hook = hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kAfterOrdinaryFeedBatch, batch->count);
+            if (batch->count != 0U) {
+                auto* hook = hook_.load(std::memory_order_acquire);
+                watch.observe_writes = hook && hook->ObserveOrdinaryFrames();
+                for (std::size_t i = 0U; i < batch->count; ++i) {
+                    auto& frame = frames[i];
+                    Queue(watch, std::move(frame.bytes), watch.observe_writes ? std::optional{frame.revision} : std::nullopt);
+                }
+                if (watch.observe_writes) {
+                    const auto queued_at = Clock::now();
+                    for (std::size_t i = 0U; i < batch->count; ++i)
+                        hook->ObserveOrdinaryFrame(FeedDeliveryTestHook::OrdinaryFrameStage::kQueued, frames[i].revision, queued_at);
+                }
+                if (hook) hook->Run(FeedDeliveryTestHook::Point::kAfterOrdinaryFeedBatch, batch->count);
+            }
             if (batch->count == kBatchSize) watch.pull_again = true;
             else if (!batch->changed) progress_if_due();
             return;
@@ -826,6 +836,28 @@ void FeedIo::WritePlain(Watch& watch) {
         return;
     }
 }
+void FeedIo::WriteObserved(Watch& watch) {
+    auto* hook = hook_.load(std::memory_order_acquire);
+    if (!hook) { Write(watch); return; }
+    // Record only complete frames. Write may accept a partial frame, or no
+    // bytes at all, while the socket is blocked. It offers at most 64 frames.
+    struct End { std::optional<std::uint64_t> revision{}; std::size_t bytes = 0U; };
+    std::array<End, 64U> ends;
+    std::size_t count = 0U, end = 0U, offset = watch.offset;
+    for (const auto& frame : watch.output) {
+        end += frame.bytes->size() - offset;
+        ends[count++] = {frame.revision, end};
+        offset = 0U;
+        if (count == ends.size()) break;
+    }
+    const auto before = watch.bytes;
+    Write(watch);
+    const auto written = before - watch.bytes;
+    if (count == 0U || ends[0].bytes > written) return;
+    const auto sent_at = Clock::now();
+    for (std::size_t i = 0U; i < count && ends[i].bytes <= written; ++i)
+        if (ends[i].revision) hook->ObserveOrdinaryFrame(FeedDeliveryTestHook::OrdinaryFrameStage::kSent, *ends[i].revision, sent_at);
+}
 bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
     auto& connection = *watch.connection;
     const auto& slot = connection.session.slot_watch;
@@ -875,8 +907,10 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
         if (!watch.dead && !close_wait && !handoff_wait && !watch.output.empty() &&
             (!connection.tls || watch.read_wait != POLLOUT) &&
             (!watch.write_blocked || (ready & watch.write_wait) || watch.close_immediate || send_rebalance ||
-             (write_deadline && Clock::now() >= *write_deadline)))
-            Write(watch);
+             (write_deadline && Clock::now() >= *write_deadline))) {
+            if (watch.observe_writes) WriteObserved(watch);
+            else Write(watch);
+        }
         // A hangup with neither readable input nor a writable output path
         // cannot make progress. Avoid polling it repeatedly on blocked output.
         if (hangup && watch.write_blocked && !(ready & watch.write_wait) && !can_read()) watch.dead = true;

@@ -53,6 +53,9 @@ struct FeedDeliveryTestHook {
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
+    enum class OrdinaryFrameStage { kQueued, kSent };
+    virtual bool ObserveOrdinaryFrames() const noexcept { return false; }
+    virtual void ObserveOrdinaryFrame(OrdinaryFrameStage, std::uint64_t, std::chrono::steady_clock::time_point) noexcept {}
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
     // Leave this reply pending without socket readiness so the deadline drives its next step.

@@ -101,12 +101,20 @@ struct Args {
     bool show_help = false;
 };
 
+struct RequestStageResult {
+    std::string name;
+    std::size_t samples = 0U;
+    double p50_us = 0.0;
+    double p99_us = 0.0;
+};
+
 struct WatchWriteDelivery {
     std::size_t expected_changes = 0U;
     std::size_t matched_changes = 0U;
     std::size_t send_lag_samples = 0U;
     double send_lag_p50_ms = 0.0;
     double send_lag_p99_ms = 0.0;
+    std::vector<RequestStageResult> stages{};
 };
 
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,
@@ -132,13 +140,6 @@ struct WatcherResult {
     std::optional<WatchWriteDelivery> write_delivery{};
     // CREATE SLOT reply time; 0 without a slot.
     double slot_create_ms = 0.0;
-};
-
-struct RequestStageResult {
-    std::string name;
-    std::size_t samples = 0U;
-    double p50_us = 0.0;
-    double p99_us = 0.0;
 };
 
 struct ReceiveSpinReport {

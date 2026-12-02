@@ -180,10 +180,14 @@ class FeedSubscription {
         bool changed = false;
         bool overflow = false;
     };
+    struct WireFrame {
+        std::shared_ptr<const std::string> bytes{};
+        std::uint64_t revision = 0U;
+    };
     // Takes a bounded prefix of pre-encoded ordinary frames. A missing batch
     // delegates projection, resync and terminal entries to NextAvailable.
     [[nodiscard]] std::optional<FrameBatch> TakeFrames(
-        std::span<std::shared_ptr<const std::string>> frames, std::size_t available_bytes);
+        std::span<WireFrame> frames, std::size_t available_bytes);
     // Records a read through `revision` in the projection group.
     void Track(std::uint64_t revision);
     std::shared_ptr<ChangeFeed> feed_;

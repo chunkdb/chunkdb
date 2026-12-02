@@ -1978,7 +1978,13 @@ void TestWatchCommitLagHistogram() {
     for (std::size_t i = 0U; i < 20000U; ++i) lag.Add(200.0);
     lag.Add(1500.0);
     assert(lag.samples() == 1020001U);
-    assert(std::abs(lag.Percentile(50.0) - 1.1) < 0.0001 && lag.Percentile(99.0) == 1500.0);
+    assert(std::abs(lag.Percentile(50.0) - 1.1) < 0.0001 && lag.Percentile(99.0) == 200.0);
+
+    chunkdb::server_bench::detail::CommitLagHistogram all_slow;
+    for (std::size_t i = 0U; i < 51U; ++i) all_slow.Add(150.0);
+    for (std::size_t i = 0U; i < 48U; ++i) all_slow.Add(275.0);
+    all_slow.Add(2300.0);
+    assert(all_slow.Percentile(50.0) == 150.0 && all_slow.Percentile(99.0) == 275.0);
 }
 
 void TestTrackedWatchDelivery() {
@@ -1992,12 +1998,16 @@ void TestTrackedWatchDelivery() {
         const auto& delivery = *watch.write_delivery;
         assert(delivery.expected_changes == watch.changes && delivery.matched_changes == watch.changes);
         assert(delivery.send_lag_samples == watch.changes);
+        assert(delivery.stages.size() == 10U);
+        for (const auto& stage : delivery.stages) assert(stage.samples == watch.changes);
     };
     const auto set = Run(args);
     check_delivery(set);
     // Both clients send the same block value. Only one creates a revision.
     assert(set.results.front().completed_requests == 2U && set.results.front().watchers.front().changes == 1U);
-    assert(RenderJsonReport(set).find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
+    const auto json = RenderJsonReport(set);
+    assert(json.find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
+    assert(json.find("\"stages\":{\"write_reply_to_decode\":{\"samples\":1") != std::string::npos);
 
     args.tests = {Scenario::kWorld};
     args.keyspace = 32U;

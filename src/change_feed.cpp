@@ -642,7 +642,7 @@ bool ChangeFeed::DrainMaintenance(std::uint64_t through, bool discard) {
     return drained;
 }
 
-ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
+ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook) const {
     auto entry = std::make_shared<FeedEntry>();
     std::optional<std::string> replication;
     entry->position = {epoch_, write.revision};
@@ -859,8 +859,11 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
         *replication += "_\r\n_\r\n_\r\n"; // tag, txn and txn_tables
         replica = ReplicationEntry(*entry, FeedEntry::Kind::kReplication, std::move(*replication));
     }
-    if (ordinary) entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
-    else entry.reset();
+    if (ordinary) {
+        if (hook) hook->Run(FeedTestHook::Point::kBeforeEncode, write.revision);
+        entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
+        if (hook) hook->Run(FeedTestHook::Point::kAfterEncode, write.revision);
+    } else entry.reset();
     return {std::move(entry), std::move(replica)};
 }
 void ChangeFeed::Merge(std::uint64_t watermark) {
@@ -870,31 +873,52 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     }
     RunHook(FeedTestHook::Point::kBeforeMergeDrain, watermark);
     auto* producers = producers_->head_.load(std::memory_order_seq_cst);
-    for (auto* p = producers; p != nullptr; p = p->next) p->Collect();
+    auto& heads = merge_heads_;
+    heads.clear();
+    for (auto* p = producers; p != nullptr; p = p->next) {
+        p->Collect();
+        if (p->pending != nullptr && p->pending->revision <= watermark) heads.push_back(p);
+    }
     auto lost = lost_until_.load(std::memory_order_seq_cst);
     const bool reset = lost != 0U && watermark >= lost;
     if (lost != 0U && !reset) return;
+    auto* hook = hook_.load(std::memory_order_acquire);
     std::size_t queued_since_notify = 0U;
-    for (;;) {
-        Producer* selected = nullptr;
-        for (auto* p = producers; p != nullptr; p = p->next) {
-            if (p->pending != nullptr && p->pending->revision <= watermark &&
-                (selected == nullptr || p->pending->revision < selected->pending->revision)) selected = p;
-        }
-        if (selected == nullptr) break;
+    const auto notify = [&] {
+        std::lock_guard lock(mutex_);
+        cv_.notify_all();
+        Notify();
+        queued_since_notify = 0U;
+    };
+    const auto later = [](const Producer* a, const Producer* b) { return a->pending->revision > b->pending->revision; };
+    std::make_heap(heads.begin(), heads.end(), later);
+    while (!heads.empty()) {
+        std::pop_heap(heads.begin(), heads.end(), later);
+        auto* selected = heads.back();
+        heads.pop_back();
         auto* write = selected->pending;
+        // Let the I/O owner send the ready prefix while the sender decodes
+        // and encodes a potentially large whole-chunk or multi-frame write.
+        if (queued_since_notify != 0U && (write->used != 1U || !write->frames.front().block)) notify();
         selected->pending = write->next;
         if (selected->pending == nullptr) selected->tail = nullptr;
+        else if (selected->pending->revision <= watermark) {
+            heads.push_back(selected);
+            std::push_heap(heads.begin(), heads.end(), later);
+        }
         bool notify_batch = false;
         try {
             if (!reset) {
-                auto decoded = Decode(*write);
+                if (hook) hook->Run(FeedTestHook::Point::kBeforeDecode, write->revision);
+                auto decoded = Decode(*write, hook);
                 const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
                 const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
                 std::lock_guard lock(mutex_);
                 DrainMaintenance(write->revision - 1U);
-                if (decoded.entry) Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
-                else ordinary_.floor = std::max(ordinary_.floor, write->revision);
+                if (decoded.entry) {
+                    Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
+                    if (hook) hook->Run(FeedTestHook::Point::kAfterRingAppend, write->revision);
+                } else ordinary_.floor = std::max(ordinary_.floor, write->revision);
                 if (decoded.replication) Append(replication_, std::move(decoded.replication), replication_bytes, write);
                 else if (capturing_replication()) replication_.floor = std::max(replication_.floor, write->revision);
                 // A reader can start its next write as soon as mutex_ is
@@ -905,20 +929,13 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
                 // every frame makes the I/O thread park between frames.
                 // Bound notifications by the same 64-entry batch as I/O,
                 // and always notify the remainder at the end of this scan.
-                if (++queued_since_notify == 64U) {
-                    notify_batch = true;
-                    queued_since_notify = 0U;
-                }
+                notify_batch = ++queued_since_notify == 64U;
             }
         } catch (const std::bad_alloc&) {
             Lost(write->revision);
         }
         if (write != nullptr) Recycle(*selected, write);
-        if (notify_batch) {
-            std::lock_guard lock(mutex_);
-            cv_.notify_all();
-            Notify();
-        }
+        if (notify_batch) notify();
     }
     std::lock_guard lock(mutex_);
     const bool maintenance = DrainMaintenance(watermark, reset);
@@ -944,6 +961,13 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     Notify();
 }
 void ChangeFeed::Send() {
+    const auto fail = [&] {
+        std::lock_guard lock(mutex_);
+        error_ = std::current_exception();
+        closed_ = true;
+        cv_.notify_all();
+        Notify();
+    };
     try {
         for (;;) {
             // Consume the signal before sampling the clock and queues. Writes
@@ -962,19 +986,9 @@ void ChangeFeed::Send() {
             }
             wake_.wait(false, std::memory_order_acquire);
         }
-    } catch (const std::logic_error&) {
-        std::lock_guard lock(mutex_);
-        error_ = std::current_exception();
-        closed_ = true;
-        cv_.notify_all();
-        Notify();
-    } catch (const std::runtime_error&) {
-        std::lock_guard lock(mutex_);
-        error_ = std::current_exception();
-        closed_ = true;
-        cv_.notify_all();
-        Notify();
-    }
+    } catch (const std::bad_alloc&) { fail(); }
+      catch (const std::logic_error&) { fail(); }
+      catch (const std::runtime_error&) { fail(); }
 }
 
 void ChangeFeed::NotifyDurableWatermark() {
@@ -1130,7 +1144,7 @@ std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& sc
     return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
 }
 std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
-    std::span<std::shared_ptr<const std::string>> frames, std::size_t available_bytes) {
+    std::span<WireFrame> frames, std::size_t available_bytes) {
     if (group_ || slot_ || replication_) return std::nullopt;
     std::lock_guard lock(feed_->mutex_);
     const auto& history = feed_->ordinary_;
@@ -1152,7 +1166,7 @@ std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
         batch.changed |= entry.kind == FeedEntry::Kind::kChange;
         if (size > available_bytes) { batch.overflow = true; break; }
         available_bytes -= size;
-        frames[batch.count++] = entry.protocol_frame;
+        frames[batch.count++] = {entry.protocol_frame, entry.position.revision};
         position_ = entry.position;
     }
     return batch;
