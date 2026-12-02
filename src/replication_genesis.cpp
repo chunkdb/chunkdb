@@ -9,6 +9,7 @@
 #include "checkpoint.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
@@ -28,16 +29,18 @@ constexpr auto kMaxInventoryBytes = std::numeric_limits<std::uint64_t>::max() / 
     throw std::runtime_error("replication genesis inventory: " + std::string(reason) + ": " + path.string());
 }
 
-bool Excluded(const std::filesystem::path& relative) {
+bool Excluded(const std::filesystem::path& relative, bool recovering_metadata) {
     const auto leaf = relative.filename().string();
     if (leaf == ".chunkdb.lock") return true;
     if (!relative.parent_path().empty())
         return leaf == "chunkdb.snapshot.live" || leaf == "chunkdb.snapshot.changes";
-    return leaf == kDataDirManifestFileName || leaf == kReplicationGenesisFileName ||
+    if (recovering_metadata && (leaf.starts_with("chunkdb.users.tmp.") || leaf.starts_with("chunkdb.catalog.tmp.")))
+        return true;
+    return leaf == kDataDirManifestFileName || leaf == kReplicationGenesisFileName || leaf == kReplicationApplyName ||
         leaf == kReplicationDirectoryLogName || leaf == kReplicationInventoryName ||
         leaf.starts_with("chunkdb.replication.log.tmp.") || leaf.starts_with("chunkdb.replication.inventory.tmp.") ||
         leaf.starts_with("chunkdb.manifest.tmp.") || leaf.starts_with("chunkdb.feature.pending.tmp.") ||
-        leaf.starts_with("chunkdb.replication.pending.tmp.");
+        leaf.starts_with("chunkdb.replication.pending.tmp.") || leaf.starts_with("chunkdb.replication.apply.tmp.");
 }
 
 struct CutName {
@@ -47,13 +50,13 @@ struct CutName {
     bool intent = false;
 };
 
-std::vector<CutName> CutNames(const std::filesystem::path& root) {
+std::vector<CutName> CutNames(const std::filesystem::path& root, bool recovering_metadata = false) {
     std::vector<CutName> entries;
     for (auto it = std::filesystem::recursive_directory_iterator(root);
             it != std::filesystem::recursive_directory_iterator(); ++it) {
         const auto relative = it->path().lexically_relative(root);
         const auto type = it->symlink_status().type();
-        if (Excluded(relative)) {
+        if (Excluded(relative, recovering_metadata)) {
             it.disable_recursion_pending();
             continue;
         }
@@ -203,7 +206,8 @@ crypto::Sha256Digest ReplicationGenesis::Seal(const std::filesystem::path& root,
 }
 
 std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::filesystem::path& root,
-    const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all) {
+    const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all,
+    std::span<const ReplicationMetadataCut> metadata, bool recovering_metadata) {
     const auto path = root / kReplicationInventoryName;
     if (std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found)
         BadCut("required file is missing", path);
@@ -229,7 +233,7 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
 
     auto inventory = std::make_shared<ReplicationGenesis>();
     inventory->root_ = root;
-    auto names = CutNames(root);
+    auto names = CutNames(root, recovering_metadata);
     if (!verify_all) {
         std::size_t artifacts = 0U;
         std::size_t name_bytes = 0U;
@@ -248,6 +252,7 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
         inventory->artifact_names_.reserve(name_bytes);
         inventory->artifacts_.reserve(artifacts);
     }
+    std::size_t matched_metadata = 0U;
     for (const auto& entry : names) {
         const auto& name = entry.name;
         const auto file = root / name;
@@ -265,6 +270,18 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
             if (artifact.size != 0U || artifact.digest != crypto::Sha256Digest{}) BadCut("invalid directory record", file);
             continue;
         }
+        if (const auto change = std::ranges::find(metadata, std::string_view(name), &ReplicationMetadataCut::name);
+                change != metadata.end()) {
+            if (artifact.digest != change->genesis) BadCut("metadata history does not start at genesis", file);
+            SharedFileHandle payload(file, true);
+            const auto size = payload.Size();
+            if (size > change->max_bytes) BadCut("managed metadata exceeds file size limit", file);
+            const auto actual = HashFile(payload, file, size);
+            if (actual != change->live && (!change->pending || actual != *change->pending))
+                BadCut("metadata differs from the applied or guarded cut", file);
+            ++matched_metadata;
+            continue;
+        }
         if (std::filesystem::file_size(file) != artifact.size) BadCut("artifact size differs from the sealed genesis", file);
         if (!entry.deferred) {
             SharedFileHandle payload(file, true);
@@ -279,6 +296,7 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
         if (entry.intent && IsTxnIntentFileName(file.filename().string()))
             ++inventory->txn_intent_counts_[file.parent_path()];
     }
+    if (matched_metadata != metadata.size()) BadCut("managed metadata is missing from the sealed cut", root);
     std::array<std::uint8_t, 1U> extra{};
     if (remaining != 0U || input.ReadSome(extra) != 0U) BadCut("sealed artifacts are missing", root);
     if (inventory_hash.Finish() != digest) BadCut("inventory digest differs from the directory log", path);

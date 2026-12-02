@@ -37,11 +37,29 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 | 2 | Receiving data-directory ID (16 bytes) |
 | 3 | SHA-256 of the version 1 encoding of the receiving member's membership (32 bytes) |
 | 4 | SHA-256 of `chunkdb.replication.inventory` (32 bytes) |
-| 5 | Committed index (`u64`), applied index (`u64`, required zero in this version) |
+| 5 | Committed index (`u64`), applied index (`u64`) |
 | 6 | Entry count (`u32`, at most 65,536) |
 | 7 | Entries, each with term (`u64`), index (`u64`), payload length (`u32`), then that many payload bytes |
 | 8 | CRC32 of every preceding byte (`u32`) |
 
-Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed it. Payload bytes are opaque to the storage layer. They have no wire or managed apply encoding in this stage.
+Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The applied index cannot exceed the committed index, which cannot exceed the entry count. The log stores payloads as bytes. Startup recognizes the managed catalog payload below.
 
 Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published version 2 membership requires a valid log, including at genesis. Appends require completed version 2 membership with a version 2 log, no pending bootstrap decision and distinct normalized peer endpoints.
+
+## Managed catalog replay
+
+The `CKMC` payload contains these fields in order. Integer fields are little-endian.
+
+| Order | Field |
+|---|---|
+| 1 | `CKMC` (4 bytes), version `1` (`u16`), reserved zero (`u16`) |
+| 2 | SHA-256 of the preceding `chunkdb.users` bytes (32 bytes) |
+| 3 | Preceding `chunkdb.catalog` record (56 bytes) |
+| 4 | Resulting `chunkdb.catalog` record (56 bytes) |
+| 5 | Resulting `chunkdb.users` record (remaining payload bytes) |
+
+The directory log CRC covers this payload. Both catalog records must be settled and share an epoch. The new revision must be higher. The users record must pass the existing format checks and retain all roster user names and at least one user manager. The preceding images bind the first entry to the sealed inventory and each subsequent entry to the preceding after-images. This payload requires `catalog_revision` and both metadata files at genesis.
+
+`chunkdb.replication.apply` is the checked 76-byte startup apply decision. It contains `CKMA`, version `1` (`u16`), reserved zero (`u16`), receiving directory ID (16 bytes), term and index (`u64` each), SHA-256 of the committed payload (32 bytes), and CRC32 of the preceding bytes (`u32`). It may name the applied entry or the next committed entry. It is synced before either live file is replaced. The selected directory log supplies the complete after-images until the decision is retired.
+
+Genesis excludes the root apply decision and `chunkdb.replication.apply.tmp.*` files. While checking a guarded recovery cut, the inventory verifier also skips `chunkdb.users.tmp.*` and `chunkdb.catalog.tmp.*` in the root. For the two live metadata files it checks the applied after-image digests, or the next entry's before or after digest while that entry's decision survives. All other files retain the genesis inventory checks.

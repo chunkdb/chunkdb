@@ -27,6 +27,7 @@
 #include "feature_activation_records.hpp"
 #include "checkpoint.hpp"
 #include "process_lock.hpp"
+#include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
@@ -647,7 +648,84 @@ void LogPrefixReconciliation() {
         assert(log.Append(log.last(), later, 4U) == later.front().position);
         assert(log.committed() == 4U);
     }
-    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "requires managed apply before startup");
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "unsupported committed directory-log payload");
+}
+
+std::array<ManagedCatalogEntry, 2U> CommitCatalogHistory(const Fixture& fixture, bool discontinuous = false) {
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto manifest = *ReadDataDirManifest(fixture.root);
+    const auto before_users = ReadUsersFileImage(fixture.root).value();
+    auto users = DecodeUsers(before_users);
+    const auto before_catalog = ReadCatalogRevision(fixture.root).value();
+    assert(!before_catalog.in_progress);
+    auto after_catalog = before_catalog;
+    ++after_catalog.revision;
+    ApplyGrant(users.users.at("observer"), "blocks", Right::kRead, 0U, false);
+    ManagedCatalogEntry first{
+        .before_users = crypto::Sha256Of(before_users), .before_catalog = before_catalog,
+        .after_catalog = after_catalog, .after_users = EncodeUsers(users),
+    };
+    ++after_catalog.revision;
+    ApplyGrant(users.users.at("observer"), "blocks", Right::kWrite, 0U, false);
+    ManagedCatalogEntry second{
+        .before_users = crypto::Sha256Of(first.after_users), .before_catalog = first.after_catalog,
+        .after_catalog = after_catalog, .after_users = EncodeUsers(users),
+    };
+    if (discontinuous) second.before_users.front() ^= 1U;
+    const std::array entries{
+        DirectoryLogEntry{{1U, 1U}, EncodeManagedCatalogEntry(first)},
+        DirectoryLogEntry{{1U, 2U}, EncodeManagedCatalogEntry(second)},
+    };
+    const ProcessLock lock(fixture.root);
+    auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+    assert(log.Append({}, entries, 2U) == entries.back().position);
+    return {std::move(first), std::move(second)};
+}
+
+void CheckReplayedCatalog(const Fixture& fixture, const ManagedCatalogEntry& expected) {
+    const auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
+    assert(!std::filesystem::exists(fixture.root / kReplicationApplyName));
+    assert(ReadUsersFileImage(fixture.root) == expected.after_users);
+    assert(ReadCatalogRevision(fixture.root) == expected.after_catalog);
+    const auto manifest = *ReadDataDirManifest(fixture.root);
+    const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+    assert(log.applied() == 2U && log.committed() == 2U);
+    auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
+    CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
+    SessionState observer;
+    (void)Login(engine, observer, "observer", false);
+    assert(Run(engine, observer, "GET BLOCK 0 0 FROM blocks") == "*1\r\n:42\r\n");
+    assert(Run(engine, observer, "SET BLOCK 0 0 IN blocks n = 43").find("replication_fenced") != std::string::npos);
+}
+
+void StartupCatalogReplay() {
+    Fixture fixture;
+    const auto history = CommitCatalogHistory(fixture);
+    std::ostringstream pending;
+    assert(VerifyDataDirectory(fixture.root, pending).errors == 0U);
+    assert(pending.str().find("replication_apply_pending") != std::string::npos);
+    CheckReplayedCatalog(fixture, history.back());
+    const auto log_before = ReadTestFile(fixture.root / kReplicationDirectoryLogName);
+    CheckReplayedCatalog(fixture, history.back());
+    assert(ReadTestFile(fixture.root / kReplicationDirectoryLogName) == log_before);
+    std::ostringstream settled;
+    assert(VerifyDataDirectory(fixture.root, settled).errors == 0U);
+    assert(settled.str().find("replication_apply_pending") == std::string::npos);
+
+    // A stale but valid users record cannot be adopted as the current cut.
+    AtomicWrite(fixture.root / kUsersFileName, history.front().after_users, true, true);
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "metadata differs from the applied or guarded cut");
+}
+
+void StartupRefusesDiscontinuousCatalogReplay() {
+    Fixture fixture;
+    const auto history = CommitCatalogHistory(fixture, /*discontinuous=*/true);
+    const auto log_path = fixture.root / kReplicationDirectoryLogName;
+    const auto before_log = ReadTestFile(log_path);
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "does not extend the preceding cut");
+    assert(crypto::Sha256Of(ReadUsersFileImage(fixture.root).value()) == history.front().before_users);
+    assert(ReadCatalogRevision(fixture.root) == history.front().before_catalog);
+    assert(ReadTestFile(log_path) == before_log && !std::filesystem::exists(fixture.root / kReplicationApplyName));
 }
 
 int Child(const std::string& command) {
@@ -853,7 +931,7 @@ void LogCrashBoundaries(const std::filesystem::path& executable) {
             assert(log.committed() == 2U && log.entries().size() == 2U);
             assert(log.entries().front() == local.front());
             assert((log.entries().back() == DirectoryLogEntry{{2U, 2U}, {21U}}));
-            Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "requires managed apply before startup");
+            Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "unsupported committed directory-log payload");
         } else {
             assert(log.committed() == 0U && std::ranges::equal(log.entries(), local));
             TableCatalog member(fixture.Config(fixture.root));
@@ -862,9 +940,62 @@ void LogCrashBoundaries(const std::filesystem::path& executable) {
     }
 }
 
+void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
+    const char* points[]{
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_GUARD_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_GUARD_RENAME_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_GUARD_SYNC_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_RENAME_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_RENAME_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_SYNC_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_POSITION_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_REMOVE_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_AFTER_UNLINK_ONCE",
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_AFTER_REMOVE_ONCE",
+    };
+    for (const auto* point : points) {
+        Fixture fixture;
+        const auto history = CommitCatalogHistory(fixture);
+        assert(Child(Quoted(executable) + " --apply-child " + Quoted(fixture.root) + ' ' + point) == 86);
+        const auto manifest = *ReadDataDirManifest(fixture.root);
+        const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+        assert(log.applied() <= 1U && log.committed() == 2U);
+        if (std::string_view(point) == "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE") {
+            assert(log.applied() == 0U && std::filesystem::exists(fixture.root / kReplicationApplyName));
+            assert(ReadUsersFileImage(fixture.root) == history.front().after_users);
+            assert(ReadCatalogRevision(fixture.root) == history.front().before_catalog);
+            std::ostringstream pending;
+            assert(VerifyDataDirectory(fixture.root, pending).errors == 0U);
+            assert(pending.str().find("replication_apply_pending") != std::string::npos);
+            const auto path = fixture.root / kReplicationApplyName;
+            const auto guard = ReadTestFile(path);
+            auto wrong = guard;
+            wrong[40U] ^= 1U;
+            wrong.resize(wrong.size() - 4U);
+            WriteLe32(wrong, Crc32(wrong));
+            AtomicWrite(path, wrong, true, true);
+            Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "does not match the committed prefix");
+            assert(ReadUsersFileImage(fixture.root) == history.front().after_users);
+            assert(ReadCatalogRevision(fixture.root) == history.front().before_catalog);
+            AtomicWrite(path, guard, true, true);
+        }
+        CheckReplayedCatalog(fixture, history.back());
+        CheckReplayedCatalog(fixture, history.back());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--apply-child") {
+        txn_test::ScopedEnv failpoint(argv[3], "1");
+        CatalogConfig config;
+        config.data_dir = argv[2];
+        TableCatalog catalog(std::move(config));
+        return 3;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--log-child") {
         const std::filesystem::path root(argv[2]);
         const ProcessLock lock(root);
@@ -888,6 +1019,7 @@ int main(int argc, char** argv) {
         BootstrapRefusesUngrouped();
         CrashBoundaries(argv[0]);
         LogCrashBoundaries(argv[0]);
+        CatalogApplyCrashBoundaries(argv[0]);
         return 0;
     }
     assert(argc == 1);
@@ -903,6 +1035,8 @@ int main(int argc, char** argv) {
     InterruptedUpgradeFencesAppend();
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
+    StartupCatalogReplay();
+    StartupRefusesDiscontinuousCatalogReplay();
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();
 }

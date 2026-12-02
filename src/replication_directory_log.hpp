@@ -40,11 +40,15 @@ class ReplicationDirectoryLog {
 
     [[nodiscard]] DirectoryLogPosition last() const;
     [[nodiscard]] std::uint64_t committed() const;
+    [[nodiscard]] std::uint64_t applied() const;
     [[nodiscard]] std::span<const DirectoryLogEntry> entries() const;
     [[nodiscard]] const crypto::Sha256Digest& inventory_digest() const;
 
     // Startup confirms a replacement that may have survived before directory sync.
     void Confirm();
+    // The caller holds publication admission and has synced and verified the
+    // complete change. Advance exactly one committed entry.
+    void AdvanceApplied(DirectoryLogPosition position);
 
     // An absent match leaves the file untouched. On success the returned
     // position identifies the last entry matched by this append, even if a
@@ -56,7 +60,7 @@ class ReplicationDirectoryLog {
     ReplicationDirectoryLog(std::filesystem::path path, const StoreId& directory,
         const ReplicationMembership& membership);
     void RequireUsable() const;
-    void Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed);
+    void Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed, std::uint64_t applied);
 
     std::filesystem::path path_;
     StoreId directory_{};
@@ -64,6 +68,7 @@ class ReplicationDirectoryLog {
     crypto::Sha256Digest inventory_digest_{};
     std::vector<DirectoryLogEntry> entries_{};
     std::uint64_t committed_ = 0;
+    std::uint64_t applied_ = 0;
     bool confirmed_ = false;
     bool uncertain_ = false;
     bool can_append_ = false;

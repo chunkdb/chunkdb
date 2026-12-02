@@ -1,2 +1,3 @@
 - Persist a checked directory log and sealed artifact inventory at managed replication bootstrap, refuse orphaned records and verify image and WAL bytes on chunk load (#155)
 - Accept blank lines and comments in replication bootstrap files and detect duplicate IPv4 endpoints written as IPv4-mapped IPv6 (#155)
+- Recover committed managed user and grant metadata and its catalog revision before serving a restarted member (#155)

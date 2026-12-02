@@ -34,6 +34,7 @@
 #include "feed_prefix.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
+#include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
@@ -1334,22 +1335,25 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     }
     const auto replication_log_path = data_dir / chunkdb::kReplicationDirectoryLogName;
     const auto replication_inventory_path = data_dir / chunkdb::kReplicationInventoryName;
+    const auto replication_apply_path = data_dir / chunkdb::kReplicationApplyName;
     if ((manifest && manifest->replication_log_required) || Present(replication_log_path) ||
-            Present(replication_inventory_path)) {
+            Present(replication_inventory_path) || Present(replication_apply_path)) {
         ++counters->checked;
         try {
             if (!manifest) throw std::runtime_error("directory log has no valid data-directory manifest");
             const auto log = chunkdb::ReplicationDirectoryLog::Read(data_dir, *manifest, replication_pending);
+            if (!log && Present(replication_apply_path))
+                throw std::runtime_error("apply decision requires a committed directory log");
             if (!log && !manifest->replication_membership && !replication_pending)
                 throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
             if (log)
-                (void)chunkdb::ReplicationGenesis::Read(data_dir, *manifest, log->inventory_digest(), true);
+                chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
             else
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
-            if (log && log->committed() != 0U) {
+            if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
                 Report(counters, false, "replication_apply_pending", replication_log_path,
-                    "committed directory log entries require managed apply");
+                    "managed server startup must finish committed catalog replay");
             }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_log_invalid", replication_log_path, error.what());
@@ -1363,7 +1367,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
             name == chunkdb::kTableSwapPendingFileName || name == chunkdb::kReplicationGenesisFileName ||
             name == chunkdb::kReplicationDirectoryLogName ||
-            name == chunkdb::kReplicationInventoryName ||
+            name == chunkdb::kReplicationInventoryName || name == chunkdb::kReplicationApplyName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
             continue;
         }

@@ -18,6 +18,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - [Replication membership and genesis decision](storage-format/replication-membership.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
 - [Managed directory log](storage-format/replication-membership.md#managed-directory-log)
+- [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)
 - <a name="schema-area-and-history"></a>[Schema area and history](storage-format/schema-history.md)
 - <a name="packed-chunk-state"></a>[Packed chunk state](storage-format/packed-chunk-state.md) · <a name="variable-values-vars"></a>[Variable values (VARS)](storage-format/packed-chunk-state.md#variable-values-vars)
 - <a name="checkpoint-images-chk"></a>[Checkpoint images (`.chk`)](storage-format/checkpoint-images.md) · <a name="zrle"></a>[zrle](storage-format/checkpoint-images.md#zrle)

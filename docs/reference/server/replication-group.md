@@ -40,6 +40,8 @@ After membership is published, restart with the data directory, SCRAM authentica
 
 Keep `chunkdb.replication.log` and `chunkdb.replication.inventory` with the member's data directory. Routine startup checks the sealed file names, lengths and metadata. Reads check the image and WAL contents as they load chunks. A missing or invalid required file prevents startup. Check the directory with `chunkdb_verify` if startup or a read reports damage. An upgraded roster can retain a legacy endpoint alias. Log append stays fenced for such a roster. [Managed directory log durability](../../durability/replication-group.md)
 
+Startup completes any checked catalog replay before serving. A surviving `chunkdb.replication.apply` file binds that recovery to the committed entry. Keep it with the directory if startup is interrupted. [Managed catalog replay](../../storage-format/replication-membership.md#managed-catalog-replay)
+
 ## Inspect membership
 
 Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. [Replication group protocol](../../protocol/replication-group.md)

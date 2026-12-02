@@ -28,6 +28,7 @@
 #include "feature_activation_records.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
+#include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "shared_file_input.hpp"
@@ -160,9 +161,9 @@ void RequireSettledCut(const std::filesystem::path& root) {
 }
 
 void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
-    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName}) {
+    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName}) {
         if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
-            Bad("directory log or inventory has no bootstrap or membership owner");
+            Bad("replication artifact has no bootstrap or membership owner");
     }
 }
 
@@ -355,8 +356,8 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
     if (requested && ((published && published != requested) || (pending && pending != requested)))
         Bad("startup membership differs from the recorded bootstrap");
     auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
-    if (log && log->committed() != 0U)
-        Bad("committed directory log requires managed apply before startup");
+    if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
+        Bad("apply decision requires a committed directory log");
     const auto selected = published ? published : pending ? pending : requested;
     if (!selected) return {};
 
@@ -380,7 +381,7 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
         });
     if (log) log->Confirm();
     else ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
-    auto inventory = ReplicationGenesis::Read(root, manifest, digest);
+    auto inventory = log ? ReplayManagedCatalog(root, manifest, *log) : ReplicationGenesis::Read(root, manifest, digest);
     if (upgrade) {
         auto replacement = manifest;
         replacement.replication_membership = selected;

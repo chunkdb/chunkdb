@@ -13,6 +13,7 @@ data_dir/
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
   chunkdb.replication.log             checked managed directory log, required by membership version 2
   chunkdb.replication.inventory       sealed genesis artifact inventory, bound by directory log version 2
+  chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
   .chunkdb.lock/                      writer-process lock
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present

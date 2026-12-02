@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +18,14 @@ struct DataDirManifest;
 
 inline constexpr std::string_view kReplicationInventoryName = "chunkdb.replication.inventory";
 
+struct ReplicationMetadataCut {
+    std::string_view name{};
+    crypto::Sha256Digest genesis{};
+    crypto::Sha256Digest live{};
+    std::optional<crypto::Sha256Digest> pending{};
+    std::uint64_t max_bytes = 0U;
+};
+
 class ReplicationGenesis {
   public:
     [[nodiscard]] static crypto::Sha256Digest Digest(const std::filesystem::path& root,
@@ -27,7 +36,8 @@ class ReplicationGenesis {
         const DataDirManifest& manifest, bool sync, const crypto::Sha256Digest& expected,
         const std::function<void()>& before_publish);
     [[nodiscard]] static std::shared_ptr<const ReplicationGenesis> Read(const std::filesystem::path& root,
-        const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all = false);
+        const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all = false,
+        std::span<const ReplicationMetadataCut> metadata = {}, bool recovering_metadata = false);
 
     // Check the very bytes the chunk reader will use, including absence.
     void CheckArtifact(const std::filesystem::path& path, bool present, std::span<const std::uint8_t> bytes) const;

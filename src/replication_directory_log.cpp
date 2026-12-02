@@ -47,7 +47,7 @@ void ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, cons
         InvalidLog("initialization would replace a published file");
     ReplicationDirectoryLog log(path, directory, membership);
     log.inventory_digest_ = inventory;
-    log.Publish({}, 0U);
+    log.Publish({}, 0U, 0U);
 }
 
 std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::filesystem::path& root,
@@ -73,9 +73,10 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
         InvalidLog("file belongs to another directory or membership");
     std::ranges::copy(std::span(bytes).subspan(56U, 32U), log.inventory_digest_.begin());
     log.committed_ = ReadLe64(bytes, 88U);
+    log.applied_ = ReadLe64(bytes, 96U);
     const auto count = ReadLe32(bytes, 104U);
     if (count > kMaxEntries || count > (end - kHeaderBytes) / kEntryHeaderBytes ||
-        log.committed_ > count || ReadLe64(bytes, 96U) != 0U)
+        log.committed_ > count || log.applied_ > log.committed_)
         InvalidLog("invalid log boundaries");
     if ((!manifest.replication_log_required || pending) && count != 0U)
         InvalidLog("nonempty log before bootstrap publication completed");
@@ -114,6 +115,11 @@ std::uint64_t ReplicationDirectoryLog::committed() const {
     return committed_;
 }
 
+std::uint64_t ReplicationDirectoryLog::applied() const {
+    RequireUsable();
+    return applied_;
+}
+
 std::span<const DirectoryLogEntry> ReplicationDirectoryLog::entries() const {
     RequireUsable();
     return entries_;
@@ -130,6 +136,15 @@ void ReplicationDirectoryLog::Confirm() {
     SyncFilePath(path_);
     SyncParentDirectory(path_);
     confirmed_ = true;
+}
+
+void ReplicationDirectoryLog::AdvanceApplied(DirectoryLogPosition position) {
+    RequireUsable();
+    if (position.index != applied_ + 1U || position.index > committed_ ||
+        entries_[static_cast<std::size_t>(position.index - 1U)].position != position)
+        InvalidLog("applied position must advance through the committed prefix in order");
+    Publish(entries_, committed_, position.index);
+    applied_ = position.index;
 }
 
 std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLogPosition previous,
@@ -165,7 +180,7 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
 
     const auto commit = std::max(committed_, std::min(leader_commit, matched.index));
     if (changed == entries.size()) {
-        if (commit != committed_) Publish(entries_, commit);
+        if (commit != committed_) Publish(entries_, commit, applied_);
         else Confirm();
     } else {
         const auto keep = static_cast<std::size_t>(previous.index) + changed;
@@ -176,14 +191,15 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
         replacement.reserve(keep + suffix.size());
         replacement.insert(replacement.end(), prefix.begin(), prefix.end());
         replacement.insert(replacement.end(), suffix.begin(), suffix.end());
-        Publish(replacement, commit);
+        Publish(replacement, commit, applied_);
         entries_.swap(replacement);
     }
     committed_ = commit;
     return matched;
 }
 
-void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed) {
+void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed,
+    std::uint64_t applied) {
     std::vector<std::uint8_t> bytes;
     bytes.reserve(CountBytes(entries, kHeaderBytes + kCrcBytes));
     bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
@@ -193,7 +209,7 @@ void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries
     bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
     bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
     WriteLe64(bytes, committed);
-    WriteLe64(bytes, 0U);  // applied index, advanced by managed apply
+    WriteLe64(bytes, applied);
     WriteLe32(bytes, static_cast<std::uint32_t>(entries.size()));
     for (const auto& entry : entries) {
         WriteLe64(bytes, entry.position.term);
