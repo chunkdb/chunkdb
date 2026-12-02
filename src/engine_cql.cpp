@@ -4027,18 +4027,12 @@ std::string CommandEngine::ExecuteStatement(
                         if (const User* user = CurrentUser(session); user == nullptr || !user->manages_users)
                             throw PermissionDeniedError("BACKUP or MANAGES USERS");
                     }
-                    BackupOptions options;
-                    std::stop_source cancelled;
-                    const auto request_stop = [&] { cancelled.request_stop(); };
-                    std::stop_callback shutdown(session.backup_cancelled, request_stop);
-                    std::stop_callback statement(StatementStopToken(), request_stop);
-                    options.cancelled = cancelled.get_token();
                     try {
                         if (!backup.path) {
                             if (!backup_stream) throw std::invalid_argument("BACKUP STREAM requires a streaming connection");
                             backup_stream->Prepare([&] {
                                 return catalog_->BackupStream({
-                                    .cancelled = options.cancelled,
+                                    .cancelled = StatementStopToken(),
                                     .progress = [this](std::uint64_t files, std::uint64_t bytes, std::uint64_t total_files,
                                                     std::uint64_t total_bytes) {
                                         ReportStatementProgress({.files_done = files, .files_total = total_files,
@@ -4046,6 +4040,7 @@ std::string CommandEngine::ExecuteStatement(
                                         if (auto* hook = hook_.load(std::memory_order_acquire))
                                             hook->Run(CommandEngineTestHook::Point::kAfterBackupStreamProgress, {});
                                     },
+                                    .shutdown = session.backup_cancelled,
                                 });
                             });
                             return std::string{};
@@ -4053,6 +4048,12 @@ std::string CommandEngine::ExecuteStatement(
                         if (config_.backup_dir.empty())
                             throw std::invalid_argument("BACKUP is disabled: set --backup-dir <path>");
                         const auto target = ResolveBackupTarget(config_.backup_dir, *backup.path);
+                        BackupOptions options;
+                        std::stop_source cancelled;
+                        const auto request_stop = [&] { cancelled.request_stop(); };
+                        std::stop_callback shutdown(session.backup_cancelled, request_stop);
+                        std::stop_callback statement(StatementStopToken(), request_stop);
+                        options.cancelled = cancelled.get_token();
                         options.backup_directory = config_.backup_dir;
                         options.skip_damaged = backup.skip_damaged;
                         std::string reply;

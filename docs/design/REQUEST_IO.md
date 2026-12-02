@@ -183,7 +183,7 @@ depth_one_ping 4242 10 2000 -
 depth_one_ping 4243 0 20000 "$CA"
 ```
 
-Use the PING pairs to isolate the transport handoffs. Use the workload-capable driver described above for the paced and TLS world, canvas and simulation pairs.
+The PING pairs isolate the transport handoffs and report no blocks/s. The paced plain TCP and TLS depth-one pairs for world, canvas and simulation are outstanding. The #138 benchmark follow-up needs a workload driver for both transports and paired blocks/s and p50/p99 on the baseline and candidate.
 
 ### Socket traces and feed delivery
 

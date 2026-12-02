@@ -36,6 +36,25 @@ bool WouldBlock(int error) {
     return error == EAGAIN || error == EWOULDBLOCK;
 #endif
 }
+
+// A readiness batch can omit bytes that arrive before the backup decision.
+// The backup owner has already put this socket in nonblocking mode.
+bool BackupPeerInputPending(const ServerConnection& connection) {
+#ifdef CHUNKDB_WITH_OPENSSL
+    if (connection.tls && SSL_pending(connection.tls) > 0) return true;
+#endif
+#ifdef _WIN32
+    constexpr int flags = MSG_PEEK;
+#else
+    constexpr int flags = MSG_PEEK | MSG_DONTWAIT;
+#endif
+    char byte{};
+    for (;;) {
+        if (recv(connection.socket, &byte, 1, flags) >= 0) return true;
+        const auto error = CurrentSocketErrorCode();
+        if (!IsSocketInterruptedError(error)) return !WouldBlock(error);
+    }
+}
 // A login failure or ban reply held back by the failed-login delay. Its
 // write deadline, from the end of the delay, replaces the HELLO deadline,
 // which then ends the connection once the reply is written.
@@ -969,12 +988,25 @@ bool IdleIo::AdvanceBackup(ServerConnection& connection) {
     auto& backup = *connection.backup_output;
     const auto& control = backup.input->control;
     const bool done = backup.done.load(std::memory_order_acquire);
+    const auto ready = std::exchange(backup.ready, 0);
+    const auto mark_peer_input = [&] {
+        if (backup.peer_input) return;
+        backup.peer_input = true;
+        (void)control->RequestStop(StatementStopReason::kKilled);
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kAfterBackupPeerInput, connection.session.connection_id);
+    };
+    if (!backup.terminal && (ready & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) mark_peer_input();
     if (backup.job == Job::kFinish) {
         if (!done) return true;
         if (backup.job_error) std::rethrow_exception(backup.job_error);
         if constexpr (Measure) {
             if (const auto& timing = connection.request_timing) timing->ReplyBuilt();
         }
+        // The error may be ready on a producer-only wake. Check the receive
+        // queue before relinquishing the guard and sending a pre-stream error.
+        if (backup.failure && !backup.started && !backup.peer_input && BackupPeerInputPending(connection))
+            mark_peer_input();
         const auto stopped = control->Complete(&connection.irreversible_reply);
         if ((backup.failure && backup.started) || backup.peer_input || !server_.running_.load()) return false;
         auto response = std::move(backup.result);
@@ -998,13 +1030,9 @@ bool IdleIo::AdvanceBackup(ServerConnection& connection) {
         return true;
     }
 
-    const auto ready = std::exchange(backup.ready, 0);
+    bool timed_out = false;
     if (!backup.failure) {
         try {
-            if (!backup.terminal && (backup.peer_input || (ready & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0)) {
-                backup.peer_input = true;
-                (void)control->RequestStop(StatementStopReason::kKilled);
-            }
             const auto check_open = [&] {
                 control->Check();
                 if (!server_.running_.load() || connection.record->killed.load() || backup.peer_input ||
@@ -1033,8 +1061,14 @@ bool IdleIo::AdvanceBackup(ServerConnection& connection) {
                 if (connection.response.size() > connection.reply_credit_bytes)
                     throw std::logic_error("backup stream frame exceeds reserved output credit");
                 if (last) {
-                    // No later read readiness is an input violation. The peer
-                    // can send a new request as soon as it reads the terminator.
+                    if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                        hook->Run(FeedDeliveryTestHook::Point::kBeforeBackupTerminalDecision,
+                            static_cast<std::size_t>(connection.socket));
+                    if (BackupPeerInputPending(connection)) {
+                        mark_peer_input();
+                        check_open();
+                    }
+                    // The peer can send a new request once it reads the terminator.
                     control->EnterDecision();
                     backup.terminal = true;
                 }
@@ -1052,7 +1086,7 @@ bool IdleIo::AdvanceBackup(ServerConnection& connection) {
                 while (connection.response_offset != connection.response.size()) {
                     check_open();
                     if (Clock::now() >= *connection.output_deadline) {
-                        LogConnectionTermination(MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
+                        timed_out = true;
                         throw std::runtime_error("backup stream output deadline exceeded");
                     }
                     if (!can_write) return true;
@@ -1071,9 +1105,13 @@ bool IdleIo::AdvanceBackup(ServerConnection& connection) {
             backup.failure = std::current_exception();
             connection.output_deadline.reset();
             connection.io_wait = 0;
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kAfterBackupFailure, connection.session.connection_id);
         }
     }
     if (backup.job != Job::kRead || done) QueueBackup(connection, Job::kFinish);
+    if (timed_out)
+        DeferWriteDeadlineTermination(connection.response_offset, connection.response.size());
     return true;
 }
 
@@ -1564,7 +1602,7 @@ void IdleIo::Run() {
         if (connection.phase == Phase::kBackup) {
             const auto& backup = *connection.backup_output;
             auto events = connection.io_wait;
-            if (!backup.terminal && !backup.failure) events = static_cast<short>(events | POLLIN);
+            if (!backup.terminal && !backup.peer_input) events = static_cast<short>(events | POLLIN);
             poller_.Set(token, connection.socket, events);
             deadlines.Set(owned.deadline, connection.output_deadline.value_or(Clock::time_point::max()));
             return;
@@ -1642,7 +1680,7 @@ void IdleIo::Run() {
                     poller_.Remove(token);
                     backup_inputs.erase(registered);
                     stop_backup(*input);
-                    LogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
+                    DeferLogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
                         {{"error", error.what()}});
                 }
             }
@@ -1721,7 +1759,7 @@ void IdleIo::Run() {
                             poller_.Remove(token);
                             deadlines.Remove(found->second.deadline);
                             if (backup.job == BackupOutput::Job::kNone) immediate.push_back(token);
-                            LogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
+                            DeferLogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
                                 {{"error", error.what()}});
                             continue;
                         }

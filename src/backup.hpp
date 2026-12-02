@@ -101,6 +101,7 @@ struct BackupTestHook {
         kAfterArchiveTableList };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
+    virtual void StreamStagingCleanupAttempt(const std::filesystem::path&) noexcept {}
 };
 #ifdef CHUNKDB_FAILPOINTS
 void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept;
@@ -121,6 +122,7 @@ struct BackupOptions {
 struct BackupStreamRequest {
     BackupCancel cancelled{};
     BackupCopyProgress progress{};
+    BackupCancel shutdown{};
 };
 class BackupBusyError : public std::runtime_error {
   public:

@@ -1576,14 +1576,14 @@ class BackupStreamEncoder final : public BackupStreamSource {
   public:
     BackupStreamEncoder(std::filesystem::path root, BackupRecord record, BackupCancel cancelled,
         BackupCopyProgress progress)
-        : root_(std::move(root)), record_(std::move(record)), progress_(std::move(progress)) {
+        : root_(std::move(root)), record_(std::move(record)), cancelled_(cancelled), progress_(std::move(progress)) {
         if (record_.tables.size() > std::numeric_limits<std::uint32_t>::max() ||
             record_.files.size() > std::numeric_limits<std::uint32_t>::max())
             throw std::length_error("too many backup stream inventory records");
         std::uint64_t metadata_bytes = 28U;
         for (const auto& table : record_.tables) CountStreamMetadata(metadata_bytes, 28U + table.name.size());
         for (const auto& file : record_.files) {
-            Cancelled(cancelled);
+            Cancelled(cancelled_);
             const auto size = file.relative_path.generic_string().size();
             if (size > kStreamPathBytes) throw std::length_error("backup stream path too long");
             CountStreamMetadata(metadata_bytes, 16U + size);
@@ -1594,7 +1594,7 @@ class BackupStreamEncoder final : public BackupStreamSource {
     }
 
     BackupStreamFragment Next() override {
-        CheckStatementCancellation();
+        CheckCancelled();
         bytes_.clear();
         if (!header_sent_) {
             header_sent_ = true;
@@ -1632,7 +1632,7 @@ class BackupStreamEncoder final : public BackupStreamSource {
             if (const auto count = std::exchange(pending_bytes_, 0U); count != 0U) {
                 bytes_done_ += count;
                 Report();
-                CheckStatementCancellation();
+                CheckCancelled();
             }
             if (remaining_ != 0U) {
                 const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining_, buffer_.size()));
@@ -1649,7 +1649,7 @@ class BackupStreamEncoder final : public BackupStreamSource {
             file_descriptor_sent_ = false;
             ++file_;
             Report();
-            CheckStatementCancellation();
+            CheckCancelled();
         }
         bytes_.assign(kStreamEnd.begin(), kStreamEnd.end());
         WriteLe32(bytes_, digest_);
@@ -1657,8 +1657,12 @@ class BackupStreamEncoder final : public BackupStreamSource {
     }
 
   private:
-    BackupStreamFragment Descriptor() {
+    void CheckCancelled() const {
         CheckStatementCancellation();
+        Cancelled(cancelled_);
+    }
+    BackupStreamFragment Descriptor() {
+        CheckCancelled();
         digest_ = Crc32Extend(digest_, bytes_.data(), bytes_.size());
         return {bytes_, false};
     }
@@ -1668,6 +1672,7 @@ class BackupStreamEncoder final : public BackupStreamSource {
 
     std::filesystem::path root_;
     BackupRecord record_;
+    BackupCancel cancelled_;
     BackupCopyProgress progress_;
     std::vector<std::uint8_t> bytes_;
     std::array<std::uint8_t, kBackupStreamBlockBytes> buffer_{};
