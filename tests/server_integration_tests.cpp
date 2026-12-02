@@ -21,6 +21,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <version>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
@@ -4383,10 +4384,13 @@ class LargestChunkInputObserver final : public WorkerHandoffHook {
     }
 
     void ClientFrameProgress(std::uint64_t connection, const chunkdb::server_detail::ParameterFrameProgress* progress) override {
-        if (connection == id)
-            std::atomic_store_explicit(&frame_,
-                progress ? std::make_shared<const chunkdb::server_detail::ParameterFrameProgress>(*progress) : nullptr,
-                std::memory_order_release);
+        if (connection != id) return;
+        auto frame = progress ? std::make_shared<const chunkdb::server_detail::ParameterFrameProgress>(*progress) : nullptr;
+#if defined(__cpp_lib_atomic_shared_ptr)
+        frame_.store(std::move(frame), std::memory_order_release);
+#else
+        std::atomic_store_explicit(&frame_, std::move(frame), std::memory_order_release);
+#endif
     }
 
     void WaitForReadRegistration(std::size_t sent) {
@@ -4403,8 +4407,12 @@ class LargestChunkInputObserver final : public WorkerHandoffHook {
         constexpr std::array names{"none", "queued", "granted", "refused"};
         std::string description = "server_request_bytes=" + std::to_string(received()) + " payload_credit=" +
             names[static_cast<std::size_t>(credit_.load())];
-        if (const auto frame = std::atomic_load_explicit(&frame_, std::memory_order_acquire))
-            description += " " + frame->Describe();
+#if defined(__cpp_lib_atomic_shared_ptr)
+        const auto frame = frame_.load(std::memory_order_acquire);
+#else
+        const auto frame = std::atomic_load_explicit(&frame_, std::memory_order_acquire);
+#endif
+        if (frame) description += " " + frame->Describe();
         return description;
     }
 
@@ -4415,7 +4423,12 @@ class LargestChunkInputObserver final : public WorkerHandoffHook {
     std::size_t registered_bytes_ = 0U;
     std::atomic<std::size_t> received_{0U};
     std::atomic<Credit> credit_{Credit::kNone};
+#if defined(__cpp_lib_atomic_shared_ptr)
+    std::atomic<std::shared_ptr<const chunkdb::server_detail::ParameterFrameProgress>> frame_{};
+#else
+    // Some libc++ versions provide the free functions only.
     std::shared_ptr<const chunkdb::server_detail::ParameterFrameProgress> frame_{};
+#endif
 };
 
 // The conditional write works for the largest geometry the server accepts:
