@@ -9404,60 +9404,116 @@ void TestUnwatchReleaseBeforeReply(bool tls) {
     reader.SendLine("PING"); assert(reader.ReadLine() == "+PONG\r\n");
 }
 
-// Signals the first read of the I/O thread on the connection UNWATCH returned,
-// the connection that has written `replies` replies.
+// Observes WATCH handoffs and the first idle read after UNWATCH on the
+// connection that has written `replies` replies.
 class ReturnedReadHook : public chunkdb::FeedDeliveryTestHook {
   public:
     explicit ReturnedReadHook(std::size_t replies) : replies_(replies) {}
     void Run(Point point, std::size_t value) override {
         std::lock_guard lock(mutex_);
-        if (point == Point::kBeforeReturnClient) returning_ = true;
-        else if (point == Point::kAfterClientRead && returning_ && value == replies_) read_ = true;
+        if (point == Point::kAfterIoAdd) ++watch_handoffs_;
+        else if (point == Point::kBeforeReturnClient) last_return_ = std::chrono::steady_clock::now();
+        else if (point == Point::kAfterClientRead && last_return_ && value == replies_) read_ = true;
         else return;
         changed_.notify_all();
+    }
+    bool WaitForWatchHandoffs(std::size_t count) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(10), [&] { return watch_handoffs_ >= count; });
     }
     bool WaitRead() {
         std::unique_lock lock(mutex_);
         return changed_.wait_for(lock, std::chrono::seconds(10), [&] { return read_; });
     }
+    std::chrono::steady_clock::time_point LastReturn() {
+        std::lock_guard lock(mutex_);
+        return last_return_.value();
+    }
   private:
     const std::size_t replies_;
     std::mutex mutex_;
     std::condition_variable changed_;
-    bool returning_ = false, read_ = false;
+    std::size_t watch_handoffs_ = 0U;
+    std::optional<std::chrono::steady_clock::time_point> last_return_{};
+    bool read_ = false;
 };
 
 // A watch held past the idle timeout: the idle interval of the connection
 // starts when UNWATCH is answered, and still closes it after that.
 void TestUnwatchRestartsIdleDeadline(bool slot) {
     using Clock = std::chrono::steady_clock;
-    ReturnedReadHook hook(slot ? 4U : 2U); // Outlives the server. Replies: HELLO, CREATE SLOT twice, WATCH.
+    ReturnedReadHook hook(2U); // Outlives the server. Replies: HELLO, WATCH.
     constexpr auto kIdle = std::chrono::milliseconds(1000);
     auto config = BaseServerConfig();
     config.idle_connection_timeout_ms = static_cast<std::size_t>(kIdle.count());
     config.feed_progress_ms = 60000U; // No progress frame precedes the UNWATCH reply.
     ServerHarness harness(slot ? "unwatch-idle-slot" : "unwatch-idle-plain", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
-    RawClient kept("127.0.0.1", harness.port); kept.SetReadDeadline(std::chrono::seconds(15)); kept.Hello();
-    RawClient idle("127.0.0.1", harness.port); idle.SetReadDeadline(std::chrono::seconds(15)); idle.Hello();
     if (slot) {
-        kept.SendLine("CREATE SLOT 'kept' ON default"); assert(kept.ReadLine() == "+OK\r\n");
-        kept.SendLine("CREATE SLOT 'idle' ON default"); assert(kept.ReadLine() == "+OK\r\n");
+        // Slot persistence can take longer than the watchers' HELLO-to-WATCH idle interval.
+        RawClient setup("127.0.0.1", harness.port); setup.SetReadDeadline(std::chrono::seconds(15)); setup.Hello();
+        setup.SendBytes("CREATE SLOT 'kept' ON default\r\nCREATE SLOT 'idle' ON default\r\n");
+        assert(setup.ReadLine() == "+OK\r\n");
+        assert(setup.ReadLine() == "+OK\r\n");
     }
+    RawClient kept("127.0.0.1", harness.port); kept.SetReadDeadline(std::chrono::seconds(15)); kept.Hello();
     chunkdb::FeedDeliveryTestAccess::SetHook(*harness.server, &hook);
     kept.SendLine(slot ? "WATCH default SLOT 'kept'" : "WATCH default"); assert(!FeedStart(ReadFeedReply(kept)).empty());
+    RawClient idle("127.0.0.1", harness.port); idle.SetReadDeadline(std::chrono::seconds(15)); idle.Hello();
     idle.SendLine(slot ? "WATCH default SLOT 'idle'" : "WATCH default"); assert(!FeedStart(ReadFeedReply(idle)).empty());
-    // Each WATCH reply set an idle deadline before it was read; both pass here.
-    std::this_thread::sleep_until(Clock::now() + kIdle + std::chrono::milliseconds(100));
+    assert(hook.WaitForWatchHandoffs(2U));
+    // Both WATCH replies have set their idle deadlines before the feed handoffs.
+    // The witness enters idle later, so its timeout orders us past both deadlines.
+    RawClient witness("127.0.0.1", harness.port); witness.SetReadDeadline(std::chrono::seconds(15));
+    const auto witness_hello = Clock::now();
+    witness.Hello();
+    assert(witness.WaitForClose(std::chrono::seconds(10)) && witness.Received().empty());
+    assert(Clock::now() - witness_hello >= kIdle);
     kept.SendLine("UNWATCH"); assert(kept.ReadLine() == "+OK\r\n");
     // The I/O thread has read the returned connection once and found no request.
     assert(hook.WaitRead());
     kept.SendLine("PING"); assert(kept.ReadLine() == "+PONG\r\n");
     if (slot) { kept.SendLine("DROP SLOT 'kept' ON default"); assert(kept.ReadLine() == "+OK\r\n"); }
-    const auto unwatched = Clock::now();
     idle.SendLine("UNWATCH"); assert(idle.ReadLine() == "+OK\r\n");
     assert(idle.WaitForClose(std::chrono::seconds(10)));
-    assert(Clock::now() - unwatched >= kIdle);
+    // The feed hook runs after OK is written, before the idle interval starts.
+    assert(Clock::now() - hook.LastReturn() >= kIdle);
+}
+
+void TestIdleDeadlineDuringSlotSetup() {
+    using Clock = std::chrono::steady_clock;
+    PipelineIoObserver observer;
+    PipelinePause creation("worker before CREATE SLOT");
+    ScopedLogCapture logs(chunkdb::LogLevel::kWarn);
+    constexpr auto kIdle = std::chrono::milliseconds(1000);
+    auto config = BaseServerConfig();
+    config.idle_connection_timeout_ms = static_cast<std::size_t>(kIdle.count());
+    ServerHarness harness("idle-deadline-during-slot-setup", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { PipelinePause& pause; ~Release() { pause.Release(); } } release{creation};
+    RawClient setup("127.0.0.1", harness.port);
+    const auto setup_id = HelloId(setup);
+    observer.on_event = [&, setup_id](auto point, std::size_t value) {
+        if (point == PipelineIoObserver::Point::kBeforeStatementStart && value == setup_id) creation.Hold();
+    };
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &observer);
+    setup.SendLine("CREATE SLOT 'consumer' ON default");
+    creation.Wait();
+
+    // A client that greets while slots are being prepared can expire before WATCH.
+    RawClient early("127.0.0.1", harness.port); early.SetReadDeadline(std::chrono::seconds(15));
+    const auto early_hello = Clock::now();
+    early.Hello();
+    assert(logs.WaitContains("connection terminated phase=read reason=timeout", std::chrono::seconds(10)));
+    assert(Clock::now() - early_hello >= kIdle);
+    creation.Release();
+    assert(setup.ReadLine() == "+OK\r\n");
+    (void)early.SendBytesUnlessClosed("WATCH default SLOT 'consumer'\r\n");
+    assert(early.WaitForClose(std::chrono::seconds(10)) && early.Received().empty());
+
+    RawClient ready("127.0.0.1", harness.port); ready.SetReadDeadline(std::chrono::seconds(15)); ready.Hello();
+    ready.SendLine("WATCH default SLOT 'consumer'");
+    assert(!FeedStart(ReadFeedReply(ready)).empty());
 }
 
 // A connection that UNWATCH returned is listed as idle, not as watching.
@@ -10241,6 +10297,7 @@ void TestFeedWatch() {
     run("TestUnwatchReleaseBeforeReply<RawClient>(false)", [] { TestUnwatchReleaseBeforeReply<RawClient>(false); });
     run("TestUnwatchRestartsIdleDeadline(false)", [] { TestUnwatchRestartsIdleDeadline(false); });
     run("TestUnwatchRestartsIdleDeadline(true)", [] { TestUnwatchRestartsIdleDeadline(true); });
+    run("TestIdleDeadlineDuringSlotSetup", TestIdleDeadlineDuringSlotSetup);
     run("TestUnwatchListsIdle", TestUnwatchListsIdle);
 #ifdef CHUNKDB_WITH_OPENSSL
     run("TestUnwatchReleaseBeforeReply<TlsClient>(true)", [] { TestUnwatchReleaseBeforeReply<TlsClient>(true); });
@@ -11034,6 +11091,7 @@ int main(int argc, char** argv) {
         run("TestUnwatchReleaseBeforeReply", [] { TestUnwatchReleaseBeforeReply<RawClient>(false); });
         run("TestUnwatchRestartsIdleDeadline", [] { TestUnwatchRestartsIdleDeadline(false); });
         run("TestUnwatchRestartsIdleDeadlineSlot", [] { TestUnwatchRestartsIdleDeadline(true); });
+        run("TestIdleDeadlineDuringSlotSetup", TestIdleDeadlineDuringSlotSetup);
         run("TestUnwatchListsIdle", TestUnwatchListsIdle);
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestUnwatchReleaseBeforeReplyTls", [] { TestUnwatchReleaseBeforeReply<TlsClient>(true); });
