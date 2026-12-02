@@ -1,0 +1,1 @@
+- Use Bash and chunk-cli in the loopback replication capture example. (#151)

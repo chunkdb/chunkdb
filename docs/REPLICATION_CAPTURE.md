@@ -1,88 +1,96 @@
 # Capture and apply one replication push
 
-This example uses Python 3, chunkdb_server and chunk-cli. It starts two disposable, unauthenticated servers on loopback and removes their temporary directories when it finishes. For a running service, use authenticated connections as described in [Operate a follower table](REPLICATION.md).
+Run this block in Bash 5 with `/dev/tcp` support and `chunkdb_server` and `chunk-cli` on your PATH. It starts two disposable, unauthenticated servers on loopback and removes their temporary directories on exit. For a running service, use authenticated connections as described in [Operate a follower table](REPLICATION.md).
 
-The example reads the complete HELLO and WATCH replies before writing on a separate connection. It saves just the first replication push to a temporary `push.resp`, including the original RESP3 headers, binary payloads and line endings.
+The example reads the complete HELLO and WATCH replies before writing on a separate connection. It saves the first replication push to a temporary `push.resp`, preserving its RESP3 headers, binary payloads and CRLF line endings.
 
 ```sh docs-check-shell
-python3 - <<'PY'
-from contextlib import contextmanager
-import os
-from pathlib import Path
-import re
-import socket
-import subprocess
-import tempfile
+(
+set -euo pipefail
+export LC_ALL=C
+unset CHUNKDB_PASSWORD
+root=$(mktemp -d)
+pids=()
+cleanup() {
+    kill "${pids[@]}" 2>/dev/null || :
+    wait "${pids[@]}" 2>/dev/null || :
+    rm -rf -- "$root"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+start_server() {
+    local name=$1 log line startup=
+    exec {log}< <(exec "${EXAMPLE_SERVER:-chunkdb_server}" --host 127.0.0.1 --port 0 \
+        --auth none --data-dir "$root/$name" --workers 2 --feed-progress-ms 60000 2>&1)
+    pids+=("$!")
+    while IFS= read -r -t 5 -u "$log" line; do
+        if [[ $line =~ ' ready to accept connections '.*' port='([0-9]+)' ' ]]; then
+            port=${BASH_REMATCH[1]}
+            return
+        fi
+        startup+="$line"$'\n'
+    done
+    fail "$name did not report a listening port."$'\n'"$startup"
+}
+cql() { local port=$1; shift; chunk-cli --uri "chunk://127.0.0.1:$port/" "$@"; }
+read_resp_line() {
+    IFS= read -r -t 5 -u 3 && [[ $REPLY == *$'\r' ]] || fail 'Incomplete RESP3 line'
+    REPLY=${REPLY%$'\r'}
+}
+copy_value() {
+    local count part i
+    read_resp_line
+    [[ $REPLY == "${1-}"* ]] || fail "Unexpected RESP3 reply: $REPLY"
+    printf '%s\r\n' "$REPLY"
+    case ${REPLY:0:1} in
+        :|'('|_|'#') return 0 ;;
+        '$'|%|'*') count=${REPLY:1} ;;
+        *) fail "Unexpected RESP3 header: $REPLY" ;;
+    esac
+    [[ $count =~ ^(0|[1-9][0-9]*)$ ]] || fail "Invalid RESP3 length: $REPLY"
+    case $REPLY in
+        '$'*)
+            # Read up to the byte count or a NUL. Write any consumed NUL directly.
+            while (( count > 0 )); do
+                IFS= read -r -d '' -n "$count" -t 5 -u 3 part || fail 'Incomplete RESP3 bulk string'
+                printf '%s' "$part"
+                count=$((count - ${#part}))
+                if (( count == 0 )); then break; fi
+                printf '\000'
+                count=$((count - 1))
+            done
+            read_resp_line
+            [[ -z $REPLY ]] || fail 'Missing RESP3 bulk string terminator'
+            printf '\r\n' ;;
+        '%'*) for ((i = 0; i < count; ++i)); do copy_value; copy_value; done ;;
+        '*'*) for ((i = 0; i < count; ++i)); do copy_value; done ;;
+    esac
+}
 
+start_server primary; primary=$port
+start_server follower; follower=$port
+cql "$primary" "CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'" >/dev/null
+description=$(cql "$primary" 'DESCRIBE world')
+[[ $description =~ $'\nepoch = '([0-9a-f]{32})$'\n' ]] || fail 'Missing primary epoch'
+cql "$follower" "CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH follower = '${BASH_REMATCH[1]}'" >/dev/null
 
-@contextmanager
-def local_server(directory):
-    command = [os.environ.get("EXAMPLE_SERVER", "chunkdb_server"),
-               "--host", "127.0.0.1", "--port", "0", "--auth", "none",
-               "--data-dir", directory, "--workers", "2", "--feed-progress-ms", "60000"]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as server:
-        startup = []
-        try:
-            for line in server.stdout:
-                startup.append(line)
-                ready = re.search(r" ready to accept connections .* port=(\d+)\b", line)
-                if ready:
-                    yield int(ready[1])
-                    return
-            raise RuntimeError("server never became ready:\n" + "".join(startup))
-        finally:
-            server.terminate()
-            server.communicate(timeout=5)
-
-
-def cql(port, *args):
-    env = os.environ.copy()
-    env.pop("CHUNKDB_PASSWORD", None)
-    return subprocess.check_output(
-        ["chunk-cli", "--uri", f"chunk://127.0.0.1:{port}/", *args], env=env, text=True, timeout=5)
-
-
-def read_frame(stream):
-    header = stream.readline()
-    if len(header) < 3 or not header.endswith(b"\r\n") or header.startswith(b"-"):
-        raise RuntimeError(f"missing frame or server error: {header!r}")
-    kind = header[:1]
-    if kind == b"$":
-        size = int(header[1:-2])
-        body = stream.read(size + 2)
-        if len(body) != size + 2 or not body.endswith(b"\r\n"):
-            raise RuntimeError("incomplete bulk frame")
-        return header + body
-    if kind in b"*%>":
-        count = int(header[1:-2]) * (2 if kind == b"%" else 1)
-        return header + b"".join(read_frame(stream) for _ in range(count))
-    if kind in b"+:(_#,":
-        return header
-    raise RuntimeError(f"unexpected RESP3 frame type: {kind!r}")
-
-
-with tempfile.TemporaryDirectory() as directory:
-    root = Path(directory)
-    with local_server(str(root / "primary")) as primary, local_server(str(root / "follower")) as follower:
-        cql(primary, "CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'")
-        epoch = re.search(r"^epoch = ([0-9a-f]{32})$", cql(primary, "DESCRIBE world"), re.MULTILINE)[1]
-        cql(follower, f"CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH follower = '{epoch}'")
-        with socket.create_connection(("127.0.0.1", primary), timeout=5) as watch, watch.makefile("rb") as stream:
-            watch.sendall(b"HELLO 3\r\n")
-            if not read_frame(stream).startswith(b"%"):
-                raise RuntimeError("expected HELLO reply")
-            watch.sendall(b"WATCH world REPLICATION\r\n")
-            if not read_frame(stream).startswith(b"%"):
-                raise RuntimeError("expected WATCH start reply")
-            cql(primary, "SET BLOCK 0 0 IN world kind = 1")
-            push = read_frame(stream)
-            if not push.startswith(b">10\r\n$11\r\nreplication\r\n"):
-                raise RuntimeError("expected a replication push")
-        output = root / "push.resp"
-        output.write_bytes(push)
-        print(cql(follower, "--in", str(output), "APPLY $1"), end="")
-        print(cql(follower, "GET BLOCK 0 0 FROM world"), end="")
-PY
+exec 3<>"/dev/tcp/127.0.0.1/$primary"
+printf 'HELLO 3\r\n' >&3; copy_value '%' >/dev/null
+printf 'WATCH world REPLICATION\r\n' >&3; copy_value '%' >/dev/null
+cql "$primary" 'SET BLOCK 0 0 IN world kind = 1' >/dev/null
+{
+    for expected in '>10' '$11' replication; do
+        read_resp_line
+        [[ $REPLY == "$expected" ]] || fail "Expected a replication push, got: $REPLY"
+        printf '%s\r\n' "$REPLY"
+    done
+    for ((i = 1; i < 10; ++i)); do copy_value; done
+} >"$root/push.resp"
+exec 3>&-
+cql "$follower" --in "$root/push.resp" 'APPLY $1'
+cql "$follower" 'GET BLOCK 0 0 FROM world'
+)
 ```
 
 ```output
