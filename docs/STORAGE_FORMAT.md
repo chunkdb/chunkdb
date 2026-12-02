@@ -26,7 +26,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="coordinate-index-and-tombstones"></a>[Coordinate index and tombstones](storage-format/coordinate-index.md)
 - <a name="secondary-indexes"></a>[Secondary index definitions, run encoding and read-only admission](storage-format/secondary-indexes.md)
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
-- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs)
+- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)
 - [Feed archives](storage-format/feed-archives.md)
 - <a name="wal-archive"></a>[WAL archive](storage-format/wal-archive.md)

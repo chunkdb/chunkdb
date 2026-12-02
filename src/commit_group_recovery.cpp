@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -18,7 +19,7 @@ using group_scratch::Store;
 constexpr std::size_t kIdBytes = CommitGroupId{}.size();
 constexpr std::size_t kMemberBytes = kCommitGroupMemberBytes + kIdBytes + 1U;
 constexpr auto kCoverageKeyBytes = decltype(EncodeCommitOwnerCoverageKey(CommitOwnerCoverageKey{})){}.size();
-using GroupIndex = group_scratch::Index<kIdBytes, 125U>;
+using GroupIndex = group_scratch::Index<kIdBytes, 124U>;
 using OrdinalIndex = group_scratch::Index<kIdBytes + 8U, 1U>;
 using CoordinateIndex = group_scratch::Index<2U * kIdBytes + 24U, 1U>;
 using DecisionOrder = group_scratch::Index<8U, kIdBytes>;
@@ -35,7 +36,6 @@ struct Group {
     bool live_mismatch = false;
     std::uint64_t decision_bytes = 0U;
     crypto::Sha256Digest receipt_sha256{};
-    bool needs_counter = false;
 };
 
 GroupIndex::Value EncodeGroup(const Group& group) {
@@ -54,7 +54,6 @@ GroupIndex::Value EncodeGroup(const Group& group) {
     bytes[83] = group.live_mismatch ? 1U : 0U;
     Store(bytes, 84U, group.decision_bytes);
     std::copy(group.receipt_sha256.begin(), group.receipt_sha256.end(), bytes.begin() + 92U);
-    bytes[124] = group.needs_counter ? 1U : 0U;
     return bytes;
 }
 
@@ -75,7 +74,6 @@ Group DecodeGroup(const CommitGroupId& id, const GroupIndex::Value& bytes) {
     group.live_mismatch = bytes[83] != 0U;
     group.decision_bytes = Load<std::uint64_t>(bytes, 84U);
     std::copy_n(bytes.begin() + 92U, group.receipt_sha256.size(), group.receipt_sha256.begin());
-    group.needs_counter = bytes[124] != 0U;
     return group;
 }
 
@@ -131,7 +129,6 @@ class Membership {
             group.evidence.durability = decision->durability;
             group.evidence.member_count = decision->members.size();
             group.decision_bytes = record.bytes;
-            group.needs_counter = decision->txn != 0U;
             // Fixed extents let a WAL ordinal go directly to its member.
             std::uint64_t ordinal = 0U;
             for (const auto& member : decision->members) {
@@ -208,8 +205,6 @@ class Membership {
             std::copy_n(link.begin() + 8U, kIdBytes, id.begin());
             const auto group = FindGroup(id);
             const auto& evidence = group.evidence;
-            // Multi-table and request-bound decisions require a transaction ID.
-            if (group.needs_counter) Bad("WAL dependency needs native transaction counter admission");
             if (evidence.member_count != evidence.changed_count)
                 Bad("observation WAL dependency needs proof for its observed members");
             if (group.live_mismatch) Bad("observation WAL group live member exact frame differs from decision");
@@ -396,7 +391,7 @@ void SetRecoveryCoordinateReplayObserverForTests(std::function<void(const Commit
 
 void CommitGroupCoordinator::VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
     const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
-    const crypto::Sha256Digest& journal_binding) const {
+    const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const {
     std::optional<CommitGroupScratchIo> scratch;
     std::optional<Membership> membership;
     io_.VerifyObservationSource(table, capsule, [&](const CommitGroupWalFrame& frame) {
@@ -409,12 +404,15 @@ void CommitGroupCoordinator::VerifyObservationPrefix(std::string_view table, con
                 membership->Journal(record, certified, value);
             }, &binding);
             if (binding != journal_binding) Bad("selected journal changed during observation group admission");
+            if (selection.counter != counter) Bad("selected counter changed during observation group admission");
 
             CommitGroupId prior{};
+            std::map<StoreId, std::string> tables;
             const auto inventory = DiscoverLiveWals([&](const CommitGroupWalFrame& live) {
                 membership->ObservationWal(live, prior);
                 prior = live.group.id;
-            }, [&](const auto&) { prior = {}; });
+            }, [&](const auto&) { prior = {}; },
+                [&](const StoreId& epoch, std::string_view name) { tables.emplace(epoch, name); });
             if (inventory.owner != owner.reference) Bad("canonical owner changed during observation group admission");
 
             io_.ScanObservationWalGroups(table, capsule, [&](const CommitGroupWalFrame& required) {
@@ -435,10 +433,12 @@ void CommitGroupCoordinator::VerifyObservationPrefix(std::string_view table, con
                 },
                 [&](const CommitGroupMember& last, const CommitGroupWalFrameVisitor& require_group,
                     const CommitGroupWalBoundaryVisitor& visit_boundary) {
+                    const auto source = tables.find(last.table_epoch);
+                    if (source == tables.end()) Bad("WAL dependency epoch has no admitted managed table");
 #ifdef CHUNKDB_FAILPOINTS
                     if (coordinate_replay_observer) coordinate_replay_observer(last);
 #endif
-                    io_.VerifyRecoveryCoordinateReplay(table, last, require_group, visit_boundary);
+                    io_.VerifyRecoveryCoordinateReplay(source->second, last, require_group, visit_boundary);
                 });
             ValidateLiveWalInventory(inventory);
         }

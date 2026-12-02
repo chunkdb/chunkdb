@@ -397,6 +397,22 @@ void RecoveryInputBinding() {
     const auto after_replacement = discover();
     records.SaveWal(1U);
     RejectWith("native bindings or extents changed", [&] { writer.ValidateRecoveryInputs(after_replacement); });
+
+    const CommitCounterRecord counter{kScope, {12U}, 2U, 128U};
+    owner.counter_owner = counter.counter_owner;
+    owner.counter_ceiling = 64U;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(owner));
+    const auto counter_path = f.root / kCommitCounterName;
+    const auto raw = SerializeCommitCounter(counter);
+    Save(counter_path, raw);
+    const auto counted = discover();
+    assert(counted.counter.exclusive_ceiling == counter.exclusive_ceiling);
+    writer.ValidateRecoveryInputs(counted);
+    const auto displaced_counter = f.root / "displaced-counter";
+    std::filesystem::rename(counter_path, displaced_counter);
+    Save(counter_path, raw);
+    RejectWith("selected counter changed", [&] { writer.ValidateRecoveryInputs(counted); });
+    assert(LoadFile(counter_path) == Bytes(raw.begin(), raw.end()) && LoadFile(displaced_counter) == LoadFile(counter_path));
     f.Sentinel();
 }
 
@@ -2108,10 +2124,10 @@ void RecoveryObservationReplayCursors(bool cross_table) {
     constexpr std::size_t peer_count = 2U;
     const std::array<StoreId, peer_count> epochs{kRecoveryEpoch, cross_table ? StoreId{10U} : kRecoveryEpoch};
     const auto tables = f.root / "tables";
-    const std::array table_paths{tables / "alpha", tables / (cross_table ? "beta" : "alpha")};
+    const std::array table_paths{tables / "alpha", tables / (cross_table ? "renamed_beta" : "alpha")};
     auto table = RecoveryTable();
     const Geometry geometry(table.geometry, table.schema);
-    const auto& coords = kRecoveryCoords;
+    const auto coords = cross_table ? std::array{kRecoveryCoords[0], kRecoveryCoords[0]} : kRecoveryCoords;
     std::array<Bytes, peer_count> wals;
     std::array<Path, peer_count> paths;
     for (std::size_t i = 0U; i < epochs.size(); ++i) {
@@ -2168,18 +2184,80 @@ void RecoveryObservationReplayCursors(bool cross_table) {
     const auto capsule = files.SelectFirstSource(io, CommitOwnerObservationWal{CommitOwnerNeverWrittenBase{},
         {CommitOwnerNativeKind::kWalPrefix, wals[0].size(), crypto::Sha256Of(wals[0])}});
     const auto verify = [&] { return owner.VerifyRecoveryObservation("alpha", {kRecoveryGroup, 0U}); };
-    const auto canonical = LoadFile(f.root / kRoot);
     auto root = owner.ReadOwner()->value;
     const auto journal_path = Leaf(f.root, root.reference_context);
     const auto original = LoadFile(journal_path);
     if (cross_table) {
         assert(root.counter_owner == CommitGroupId{} && root.counter_ceiling == 0U);
-        RejectWith("WAL dependency needs native transaction counter admission", [&] { (void)verify(); });
-        assert(LoadFile(journal_path) == original && LoadFile(f.root / kRoot) == canonical);
-        for (std::size_t i = 0U; i < paths.size(); ++i) assert(LoadFile(paths[i]) == wals[i]);
-        f.Sentinel();
-        return;
+        const CommitCounterRecord counter{kScope, {11U}, 2U, decisions.back().txn + 1U};
+        const auto counter_path = f.root / kCommitCounterName;
+        const auto raw = SerializeCommitCounter(counter);
+        const auto reject = [&](std::string_view reason) {
+            const auto canonical = LoadFile(f.root / kRoot);
+            RejectWith(reason, [&] { (void)verify(); });
+            assert(LoadFile(journal_path) == original && LoadFile(f.root / kRoot) == canonical);
+            for (std::size_t i = 0U; i < paths.size(); ++i) assert(LoadFile(paths[i]) == wals[i]);
+        };
+        reject("needs native transaction counter admission");
+        Save(counter_path, raw);
+        reject("needs native transaction counter admission");  // An unselected file grants no reservation.
+        root.counter_owner = counter.counter_owner;
+        root.counter_ceiling = 4U;
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+        assert(verify() == capsule);
+
+        std::filesystem::remove(counter_path);
+        reject("missing selected commit group counter");
+        Save(counter_path, std::span(raw).first(raw.size() - 1U));
+        reject("commit group counter measured extent mismatch");
+        auto bad_bytes = raw;
+        bad_bytes.back() ^= 1U;
+        Save(counter_path, bad_bytes);
+        reject("checksum");
+        auto wrong = counter;
+        wrong.scope.owner_id = {13U};
+        Save(counter_path, SerializeCommitCounter(wrong));
+        reject("counter scope binding");
+        wrong = counter;
+        wrong.counter_owner = {14U};
+        Save(counter_path, SerializeCommitCounter(wrong));
+        reject("native counter ownership");
+        wrong = counter;
+        wrong.exclusive_ceiling = root.counter_ceiling - 1U;
+        Save(counter_path, SerializeCommitCounter(wrong));
+        reject("native counter ownership");
+        wrong.exclusive_ceiling = decisions.back().txn;
+        Save(counter_path, SerializeCommitCounter(wrong));
+        reject("transaction ID is outside the counter reservation");
+
+        // Read-only selection uses the same range check even without a recovery visitor.
+        auto empty_tree_root = root;
+        empty_tree_root.group_tree = files.empty.group_tree;
+        const CommitGroupCoordinator reader(f.root, kScope);
+        RejectWith("transaction ID is outside the counter reservation", [&] { (void)reader.AdmitSelection(empty_tree_root); });
+        Save(counter_path, raw);
+        assert(reader.AdmitSelection(empty_tree_root).counter.exclusive_ceiling == counter.exclusive_ceiling);
+        auto suffix = decisions.back();
+        suffix.id = {15U};
+        suffix.txn = counter.exclusive_ceiling;
+        Append(journal_path, SerializeCommitGroupDecision(suffix));
+        RejectWith("transaction ID is outside the counter reservation", [&] { (void)reader.AdmitSelection(empty_tree_root); });
+        Save(journal_path, original);
+
+        {
+            auto next = counter;
+            ++next.generation;
+            ++next.exclusive_ceiling;
+            const auto replacement = SerializeCommitCounter(next);
+            struct ResetObserver {
+                ~ResetObserver() { SetRecoveryObservationJournalRecheckObserverForTests({}); }
+            } reset;
+            SetRecoveryObservationJournalRecheckObserverForTests([&] { RewritePreservingWriteTime(counter_path, replacement); });
+            reject("selected counter changed");
+            assert(LoadFile(counter_path) == Bytes(replacement.begin(), replacement.end()));
+        }
     }
+    const auto canonical = LoadFile(f.root / kRoot);
 
     {
         struct ResetObserver {
@@ -2187,10 +2265,9 @@ void RecoveryObservationReplayCursors(bool cross_table) {
         } reset;
         std::array<std::size_t, peer_count> replays{};
         SetRecoveryCoordinateReplayObserverForTests([&](const CommitGroupMember& last) {
-            const auto at = std::find(coords.begin(), coords.end(), last.coord);
-            assert(at != coords.end());
-            const auto i = static_cast<std::size_t>(at - coords.begin());
-            assert(last.table_epoch == kRecoveryEpoch && last.revision == 12U);
+            const auto i = cross_table ? static_cast<std::size_t>(last.table_epoch == epochs[1]) :
+                static_cast<std::size_t>(last.coord == coords[1]);
+            assert(last.table_epoch == epochs[i] && last.coord == coords[i] && last.revision == 12U);
             assert(last.frame_offset + last.frame_bytes == wals[i].size());
             ++replays[i];
         });
@@ -2778,7 +2855,7 @@ int main(int argc, char** argv) {
         Case{"recovery-observation-grouped-wal", RecoveryObservationGroupedWal},
         Case{"recovery-observation-dependency-chain", RecoveryObservationDependencyChain},
         Case{"recovery-observation-replay-cursors", [] { RecoveryObservationReplayCursors(false); }},
-        Case{"recovery-observation-unreserved-transaction", [] { RecoveryObservationReplayCursors(true); }},
+        Case{"recovery-observation-counter", [] { RecoveryObservationReplayCursors(true); }},
         Case{"recovery-observation-journal-replacement", RecoveryObservationJournalReplacement},
         Case{"standalone-recovery-native-proofs", StandaloneRecoveryNativeProofs}};
     if (argc == 3 && std::string_view(argv[1]) == "--case") {

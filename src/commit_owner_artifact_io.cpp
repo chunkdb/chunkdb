@@ -1545,14 +1545,15 @@ CommitJournalScan CommitGroupJournalFile::Scan(const CommitJournalInventory& cer
     return scan;
 }
 CommitJournalScan CommitGroupJournalFile::ScanForRecovery(const CommitJournalInventory& certified,
-    std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) const {
+    std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit, bool use_scratch) const {
     if (impl_->writable) Damage("recovery scan requires a read-only journal view");
     if (certified.context != impl_->context) Damage("inventory names another journal generation");
     const auto& file = impl_->file;
     const auto measured = Extent(file);
-    const auto scratch = MakeRecoveryScratch();
+    std::optional<CommitGroupScratchIo> scratch;
+    if (use_scratch) scratch.emplace(MakeRecoveryScratch());
     const auto read = [&](std::uint64_t offset, std::span<std::uint8_t> bytes) { ReadAt(file, offset, bytes); };
-    auto scan = ScanCommitJournal(certified, measured, read, cursors, visit, &scratch);
+    auto scan = ScanCommitJournal(certified, measured, read, cursors, visit, scratch ? &*scratch : nullptr);
     if (Extent(file) != measured) Damage("journal changed during admission");
     return scan;
 }
@@ -2263,12 +2264,12 @@ void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source
 }
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-    const CommitGroupLiveWalVisitor& visit_wal) const {
+    const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table) const {
     const auto& scope = impl_->scope;
     NativeArtifactBindings bindings;
     bindings.Directory("", impl_->root);
     std::set<StoreId> epochs;
-    const auto scan = [&](const Native& table, const std::filesystem::path& label) {
+    const auto scan = [&](const Native& table, const std::filesystem::path& label, std::string_view name) {
         RequireNoPendingMetadataAt(table, label);
         const auto bytes = ReadManifestAt(table, label, false);
         if (!bytes) Damage("missing table manifest during live WAL discovery");
@@ -2278,13 +2279,14 @@ crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGrou
         if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
         if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during live WAL discovery");
         bindings.Manifest(*bytes);
+        if (visit_table) visit_table(manifest.store_id, name);
         ScanTableWals(table, label, manifest, bindings, visit_frame, visit_wal);
         if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during live WAL discovery");
         RequireNoPendingMetadataAt(table, label);
     };
 
     if (scope.role == CommitOwnerRole::kStandalone) {
-        scan(impl_->root, impl_->directory);
+        scan(impl_->root, impl_->directory, {});
         return bindings.Finish();
     }
 
@@ -2309,7 +2311,7 @@ crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGrou
         for (const auto& name : ManagedTableNames(tables, true)) {
             const auto table = OpenChild(tables, name, true, false, false, false, label / name);
             bindings.Directory(name, table);
-            scan(table, label / name);
+            scan(table, label / name, name);
             RequireChildBinding(tables, table, name, true, label / name);
         }
         RequireChildBinding(impl_->root, tables, "tables", true, label);
@@ -2325,6 +2327,27 @@ std::optional<CommitOwnerRootArtifact> CommitOwnerArtifactIo::ReadCanonicalRoot(
     if (!file) return {};
     const auto bytes = ReadChecked(file, impl_->scope, CommitOwnerObjectKind::kRoot);
     return CommitOwnerRootArtifact{Reference(CommitOwnerObjectKind::kRoot, bytes), ParseCommitOwnerRoot(bytes, impl_->scope)};
+}
+CommitOwnerCounterProof CommitOwnerArtifactIo::ReadCounter(const CommitOwnerRoot& root) const {
+    if (root.counter_owner == CommitGroupId{}) {
+        ValidateCommitOwnerCounter(root, {}, 0U);
+        return {};
+    }
+    const auto path = impl_->directory / kCommitCounterName;
+    const auto file = OpenChild(impl_->root, kCommitCounterName, false, false, false, true, path);
+    if (!file) Damage("missing selected commit group counter");
+    NativeArtifactBindings bindings;
+    bindings.Directory("", impl_->root);
+    const auto extent = bindings.File("counter", kCommitCounterName, file);
+    std::array<std::uint8_t, kCommitCounterBytes> bytes{};
+    if (extent != bytes.size()) Damage("commit group counter measured extent mismatch");
+    ReadAt(file, 0U, bytes);
+    const auto counter = ParseCommitCounter(bytes, impl_->scope);
+    ValidateCommitCounterBinding(root, counter);
+    const auto digest = crypto::Sha256Of(bytes);
+    RequireChildBinding(impl_->root, file, kCommitCounterName, false, path);
+    bindings.FileBytes(file, extent, 0U, nullptr, &digest);
+    return {counter.exclusive_ceiling, bindings.Finish()};
 }
 CommitOwnerRootArtifact CommitOwnerArtifactIo::ReadRoot(const CommitOwnerObjectRef& reference,
     std::optional<std::uint64_t> expected_generation) const {

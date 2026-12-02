@@ -38,6 +38,13 @@ struct CommitOwnerSelectedObservation {
     CommitOwnerMemberValue member{};
     std::optional<CommitOwnerObservation> capsule{};
 };
+// A zero ceiling denotes an owner without a selected counter. Otherwise the
+// witness binds the native file generation, extent and complete record bytes.
+struct CommitOwnerCounterProof {
+    std::uint64_t exclusive_ceiling = 0U;
+    crypto::Sha256Digest binding{};
+    friend bool operator==(const CommitOwnerCounterProof&, const CommitOwnerCounterProof&) = default;
+};
 struct CommitJournalInventoryArtifact {
     CommitOwnerObjectRef reference;
     CommitJournalInventory value;
@@ -80,7 +87,7 @@ class CommitGroupJournalFile {
     friend class CommitGroupCoordinator;
     [[nodiscard]] crypto::Sha256Digest ReadBinding(const CommitJournalScan* scan = nullptr) const;
     [[nodiscard]] CommitJournalScan ScanForRecovery(const CommitJournalInventory& certified,
-        std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit) const;
+        std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit, bool use_scratch) const;
     [[nodiscard]] CommitGroupDecision ReadRecoveryDecision(const CommitJournalRecord& admitted) const;
     struct Impl;
     explicit CommitGroupJournalFile(std::unique_ptr<Impl> impl) noexcept;
@@ -138,8 +145,9 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] std::vector<std::string> CatalogTableNames() const;
     [[nodiscard]] static CommitGroupScratchIo NewRecoveryScratch();
     [[nodiscard]] CommitGroupJournalFile OpenJournalReadOnly(const CommitJournalContext& context) const;
+    [[nodiscard]] CommitOwnerCounterProof ReadCounter(const CommitOwnerRoot& root) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal) const;
+        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
     // Replay one coordinate through its last required changed member in

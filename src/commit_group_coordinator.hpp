@@ -29,6 +29,7 @@ struct CommitGroupSelection {
     CommitJournalInventoryArtifact journal;
     CommitIdInventoryArtifact ids;
     CommitJournalScan scan;
+    CommitOwnerCounterProof counter{};
 };
 
 struct CommitGroupLiveWalInventory {
@@ -42,6 +43,7 @@ struct CommitGroupRecoveryInputs {
     CommitJournalCut journal_certified{};
     std::uint64_t journal_complete_bytes = kCommitJournalHeaderBytes;
     std::uint64_t journal_measured_bytes = kCommitJournalHeaderBytes;
+    CommitOwnerCounterProof counter{};
 };
 
 // The lazy owner of one data directory's or standalone store's commit group
@@ -71,10 +73,11 @@ class CommitGroupCoordinator {
     // recovery complete and table opens and mutations excluded. Visitors
     // collect private facts only and discard all of them on refusal. Each
     // WAL's frame visits and its pathname and extent checks precede its WAL
-    // visit. Byte binding and inventory revalidation follow. Journal,
+    // visit. The optional table visitor receives the checked epoch and managed
+    // name (empty for standalone). Byte binding and inventory revalidation follow. Journal,
     // history-only epochs and rollback evidence need separate admission before repair.
     CommitGroupLiveWalInventory DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal) const;
+        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
     // Recheck the complete live namespace immediately before admitting a plan.
     // The same exclusive writer and quiescence must extend through its use.
     void ValidateLiveWalInventory(const CommitGroupLiveWalInventory& inventory) const;
@@ -120,8 +123,9 @@ class CommitGroupCoordinator {
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
 
     // Also checks the selected native source. WAL dependency replay requires
-    // earlier certified decisions without a transaction ID, with only changed
-    // members, all live in the observed table. A catalog caller supplies its name.
+    // earlier certified decisions with only changed members, all live in
+    // managed tables, and transaction IDs within the admitted reservation.
+    // A catalog caller supplies the name of the observed table.
     [[nodiscard]] std::optional<CommitOwnerObservation> VerifyRecoveryObservation(
         std::string_view table, const CommitOwnerMemberKey& key) const;
 
@@ -143,9 +147,10 @@ class CommitGroupCoordinator {
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
         const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
     void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;
+    void RecheckCounter(const CommitOwnerRoot& root, const CommitOwnerCounterProof& expected) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
-        const crypto::Sha256Digest& journal_binding) const;
+        const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;
     [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
