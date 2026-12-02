@@ -22,5 +22,5 @@ Writer serialization orders users by name, then table grants by name, then prefi
 Version 2 files store the same two limit fields. They omit the added verifier count, flag bits 2 through 4 and prefix grants. The reader admits one verifier per user, rejects those bits and prefix grants, and the next users change writes version 3.
 The writer refuses a salt outside that range or a name over 65535 bytes instead of shortening it; decoding also refuses user and table names that CREATE USER and GRANT refuse.
 Password verifiers contain no plaintext password; the secret derives unknown-user salts used by authentication.
-Users files before version 2 are refused with a recreate error before permissions or bookkeeping change; they are not migrated.
+Readers admit version 2 or 3. An unsupported file version leaves permissions and bookkeeping unchanged.
 The file is admitted independently of the catalog manifest, including standalone users stores.

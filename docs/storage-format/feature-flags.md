@@ -26,7 +26,7 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x8000` | `quorum_failover` | Directory owns managed genesis and membership. Bootstrap activates it explicitly and fences mutations. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
-Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
+The reader requires the envelope tags specified for each file type in this reference.
 
 New directories enable every registered baseline feature before serving requests.
 A directory adds bits through explicit `ENABLE FEATURE` or by starting a writer with WAL archiving or replication bootstrap enabled. Slot creation and migrations never enable missing bits.

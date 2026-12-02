@@ -12,4 +12,4 @@ The `replication_watch` feature permits WATCH table REPLICATION and its single-t
 
 [APPLY CATALOG](../reference/feed/apply.md#apply-catalog) requires REPLICATION and the `catalog_revision` and `catalog_apply` directory features. It takes one WATCH CATALOG push as a bulk parameter frame and returns `{epoch, revision}`. SHOW APPLIED CATALOG returns the same position under REPLICATION. Its reply is null before the first successful apply and on read-only and shared servers. SHOW STATUS includes the position as `applied_catalog`.
 
-`APPLY GROUP` requires REPLICATION and is refused with INVALID_ARGUMENT while commit group replication is unavailable. The server discards the parameter frames. When their combined lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), the server sends PROTOCOL and closes the connection.
+`APPLY GROUP` requires REPLICATION and returns INVALID_ARGUMENT in 2.0. The server discards the parameter frames. When their combined lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), the server sends PROTOCOL and closes the connection.

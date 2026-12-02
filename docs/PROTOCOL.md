@@ -1,10 +1,10 @@
 # Protocol in chunkdb
 
-A connection sends one CQL statement per line. Ordinary replies arrive in request order even when [requests are pipelined](protocol/reply-encoding.md#pipelined-replies).
+A chunkdb 2.0 connection starts with HELLO 3 and sends one CQL statement per line. Ordinary replies arrive in request order even when [requests are pipelined](protocol/reply-encoding.md#pipelined-replies).
 One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
 WATCH changes the connection into a push stream, where a successful ACK has no reply.
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
-[CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
+[CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 
 ## Contents
 
