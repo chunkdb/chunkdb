@@ -501,9 +501,15 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     prepared_.reset();
     (void)LeaveExcessQueue();  // The credit wake also serves the next waiter.
     archive_.reset();
-    finished_archive_.reset();
+    archive_continuation_.reset();
     archive_open_.reset();
-    live_.reset();
+    if (live_) {
+        if (const auto notifier = notifier_.lock()) {
+            retirement_.front().table = table_;
+            retirement_.front().subscription = std::move(live_);
+            notifier->RetireSlotFeed(retirement_);
+        } else live_.reset();
+    }
     claim_.reset();
     bool release_member;
     {
@@ -748,10 +754,9 @@ void SlotWatch::ArchiveOpen::Read() {
     const auto opening = std::chrono::steady_clock::now();
     try {
         reader.emplace(table->ReadFeedArchiveForSlot(name, after));
-        if (finished) reader->ContinueFrom(std::move(*finished));
+        reader->ContinueFrom(std::move(continuation), table->slot_continuation_bytes_, budget);
     } catch (const std::exception&) { error = std::current_exception(); }
-    // The finished reader and its retention pin end on this thread.
-    finished.reset();
+    continuation.reset();
     elapsed = std::chrono::steady_clock::now() - opening;
     ready.store(true, std::memory_order_release);
 }
@@ -759,7 +764,8 @@ bool SlotWatch::OpenArchive() {
     if (!archive_open_) {
         // The request has neither a watch nor a claim. A slow open must
         // not keep a disconnected slot attached to its old owner.
-        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_, std::exchange(finished_archive_, std::nullopt));
+        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_, std::move(archive_continuation_),
+            std::min(budget(), live_->buffer_bytes()));
         if (const auto notifier = notifier_.lock()) {
             notifier->QueueSlotArchive(*this, archive_open_);
             return false;
@@ -772,7 +778,10 @@ bool SlotWatch::OpenArchive() {
     if (opened->error) std::rethrow_exception(opened->error);
     archive_ = std::move(opened->reader);
     auto elapsed = opened->elapsed;
-    if (const auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->ArchiveOpenElapsed(elapsed);
+    if (auto* hook = hook_.load(std::memory_order_acquire)) {
+        hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveAdopted, static_cast<std::size_t>(work_token_));
+        elapsed = hook->ArchiveOpenElapsed(elapsed);
+    }
     if (std::exchange(archive_after_live_resync_, false)) {
         LogFeedSlotDiagnostic([&] {
             LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
@@ -894,7 +903,7 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         joined_ = cursor_.revision >= join_;
         // Short of the live join point, the next reader starts here and
         // continues this one: its chunks need not replay their WAL again.
-        if (!joined_) finished_archive_ = std::move(archive_);
+        if (!joined_) archive_continuation_ = archive_->FinishPass();
         archive_.reset();
         return true;
     }

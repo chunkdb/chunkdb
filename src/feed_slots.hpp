@@ -25,6 +25,7 @@ struct FeedSlotTestHook {
     virtual std::chrono::steady_clock::time_point SyncTime(std::chrono::steady_clock::time_point now) const noexcept { return now; }
     virtual std::chrono::steady_clock::duration AckRetentionElapsed(std::chrono::steady_clock::duration elapsed) noexcept { return elapsed; }
     virtual std::chrono::steady_clock::time_point AckWorkerTime(std::chrono::steady_clock::time_point now) const noexcept { return now; }
+    virtual std::chrono::steady_clock::time_point SyncWorkerTime(std::chrono::steady_clock::time_point now) const noexcept { return now; }
 };
 struct FeedSlotTestAccess {
     static void Sync(Table& table);
@@ -33,7 +34,10 @@ struct FeedSlotTestAccess {
     static FeedArchiveReader CompletedPrefix(Table& table, std::string_view name, FeedPosition after);
     static void EnableChunkForms(FeedArchiveReader& reader, std::size_t budget);
     static void SetEntryBudget(FeedArchiveReader& reader, std::size_t budget);
-    static void Continue(FeedArchiveReader& reader, FeedArchiveReader&& finished);
+    using Continuation = std::shared_ptr<FeedArchiveReader::Continuation>;
+    static void Continue(FeedArchiveReader& reader, Continuation saved,
+        const std::shared_ptr<std::atomic<std::size_t>>& bytes, std::size_t limit);
+    static Continuation FinishPass(FeedArchiveReader& reader);
     static std::shared_ptr<const FeedEntry> Next(FeedArchiveReader& reader, std::size_t& frame_budget,
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
     static void Filter(FeedArchiveReader& reader, const FeedSlotFilters& filters);
@@ -52,6 +56,9 @@ struct FeedSlotAckState {
     std::map<std::string, std::uint64_t, std::less<>> pending;
     // Partitioned slots, by name and partition.
     std::map<std::pair<std::string, std::uint16_t>, std::uint64_t> partition_pending;
+    // A definite pre-publication failure protects these slots' saved history
+    // until the worker can persist their pending acknowledgements.
+    std::set<std::string, std::less<>> deferred;
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
     // Only the current worker reads or changes the deadline. Stop joins it
     // before restart or store replacement, which preserves the deadline.
@@ -60,6 +67,7 @@ struct FeedSlotAckState {
     void Erase(std::string_view name) noexcept {
         if (const auto found = pending.find(name); found != pending.end()) pending.erase(found);
         std::erase_if(partition_pending, [&](const auto& item) { return item.first.first == name; });
+        if (const auto found = deferred.find(name); found != deferred.end()) deferred.erase(found);
     }
 };
 
@@ -102,7 +110,8 @@ class FeedSlots {
     // Force a retiring member's accepted position without exposing a newly
     // staged ACK to the background batch before this handoff sees its result.
     bool PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
-    bool FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+    enum class AckFlush { kIdle, kPublished, kDeferred };
+    AckFlush FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
         bool defer_unpublished = false);
     [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {}) const;

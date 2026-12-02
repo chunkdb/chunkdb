@@ -146,7 +146,8 @@ FeedIo::~FeedIo() {
     Stop();
 }
 void FeedIo::Start() {
-    for (auto& worker : archive_threads_) worker = std::thread([this] { OpenSlotArchives(); });
+    for (std::size_t i = 0U; i < archive_threads_.size(); ++i)
+        archive_threads_[i] = std::thread([this, i] { OpenSlotArchives(i); });
     catchup_thread_ = std::thread([this] { CatchUp(); });
     thread_ = std::thread([this] { Run(); });
 }
@@ -211,27 +212,62 @@ void FeedIo::WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) n
 void FeedIo::QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<SlotWatch::ArchiveOpen>& request) {
     {
         std::lock_guard lock(archive_mutex_);
-        archive_jobs_.emplace(slot.work_token_, ArchiveJob{slot.weak_from_this(), request});
+        archive_jobs_.push_back({slot.work_token_, slot.table_.get(), slot.weak_from_this(), request});
     }
     archive_cv_.notify_one();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveQueued, static_cast<std::size_t>(slot.work_token_));
 }
-void FeedIo::OpenSlotArchives() {
+void FeedIo::RetireSlotFeed(std::list<SlotWatch::RetiredFeed>& feed) noexcept {
+    {
+        std::lock_guard lock(archive_mutex_);
+        retired_feeds_.splice(retired_feeds_.end(), feed);
+    }
+    archive_cv_.notify_one();
+}
+void FeedIo::OpenSlotArchives(std::size_t worker) {
+    const auto busy = [&](const Table* table, bool only_retiring) {
+        return std::any_of(active_archives_.begin(), active_archives_.end(), [&](const auto& job) {
+            return job.table == table && (!only_retiring || job.retiring);
+        });
+    };
     for (;;) {
-        std::unique_lock lock(archive_mutex_);
-        archive_cv_.wait(lock, [&] { return archive_stop_ || !archive_jobs_.empty(); });
-        if (archive_stop_) return;
-        auto job = archive_jobs_.extract(archive_jobs_.begin());
-        lock.unlock();
-        const auto request = job.mapped().request.lock();
-        if (!request) continue;
-        if (auto* hook = hook_.load(std::memory_order_acquire))
-            hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveOpen, static_cast<std::size_t>(job.key()));
-        request->Read();
-        if (const auto watch = job.mapped().watch.lock()) WakeSlotWork(*watch, SlotWatch::WorkSignal::kLocal);
-        if (auto* hook = hook_.load(std::memory_order_acquire))
-            hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveReady, static_cast<std::size_t>(job.key()));
+        SlotWatch::RetiredFeed feed;
+        ArchiveJob job;
+        std::shared_ptr<SlotWatch::ArchiveOpen> request;
+        {
+            std::unique_lock lock(archive_mutex_);
+            // ReleaseFeed takes exclusive admission. Let same-table discovery
+            // finish before teardown can block its neighbors' status checks.
+            const auto retired = std::find_if(retired_feeds_.begin(), retired_feeds_.end(),
+                [&](const auto& item) { return !busy(item.table.get(), false); });
+            if (retired != retired_feeds_.end()) {
+                feed = std::move(*retired);
+                retired_feeds_.erase(retired);
+                active_archives_[worker] = {feed.table.get(), true};
+            } else if (!archive_jobs_.empty() && !busy(archive_jobs_.front().table, true)) {
+                job = std::move(archive_jobs_.front());
+                archive_jobs_.pop_front();
+                request = job.request.lock();
+                if (!request) continue;
+                active_archives_[worker] = {job.table, false};
+            } else {
+                if (archive_stop_ && retired_feeds_.empty()) return;
+                archive_cv_.wait(lock);
+                continue;
+            }
+        }
+        if (feed.subscription) feed.subscription.reset();
+        else {
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveOpen, static_cast<std::size_t>(job.token));
+            request->Read();
+            if (const auto watch = job.watch.lock()) WakeSlotWork(*watch, SlotWatch::WorkSignal::kLocal);
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveReady, static_cast<std::size_t>(job.token));
+        }
+        { std::lock_guard lock(archive_mutex_); active_archives_[worker] = {}; }
+        archive_cv_.notify_all();
     }
 }
 bool FeedIo::Add(std::shared_ptr<ServerConnection> connection) {
@@ -379,7 +415,11 @@ void FeedIo::CatchUp() {
             const bool more = state->WorkBatch();
             if (state->Finished()) {
                 deadlines.Remove(*slot->deadline);
-                { std::lock_guard lock(archive_mutex_); archive_jobs_.erase(token); }
+                {
+                    std::lock_guard lock(archive_mutex_);
+                    if (std::erase_if(archive_jobs_, [&](const auto& job) { return job.token == token; }) != 0U)
+                        archive_cv_.notify_all();
+                }
                 std::lock_guard lock(catchup_mutex_);
                 slots_.erase(token);
                 const auto table = slot_tables_.find(state->table_.get());

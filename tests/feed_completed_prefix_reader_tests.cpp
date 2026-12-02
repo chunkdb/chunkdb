@@ -221,6 +221,67 @@ void EarlierFramesYieldAndResume() {
     budget = 1U;
     assert(!FeedSlotTestAccess::Next(reader, budget) && budget == 1U);
 }
+void ContinuationSharesCreditAndReleasesPin() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U)});
+    Save(fixture.Live(), wal);
+    const std::vector<FeedWalPrefix> prefixes{{{}, 2U, 2U, wal.size()}};
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    auto pin = std::make_shared<int>(0);
+    const std::weak_ptr<int> witness = pin;
+    auto first = fixture.Reader(prefixes, 2U, 0U, std::move(pin));
+    FeedSlotTestAccess::Continue(first, {}, credit, 1U << 20U);
+    assert(!witness.expired());
+    assert(first.Next()->position.revision == 2U);
+    assert(witness.expired()); // Still retaining state, with no source files left to read.
+    auto saved = FeedSlotTestAccess::FinishPass(first);
+    const auto one = credit->load();
+    assert(one != 0U);
+    auto another = fixture.Reader(prefixes, 2U);
+    FeedSlotTestAccess::Continue(another, {}, credit, one);
+    assert(another.Next()->position.revision == 2U);
+    const auto denied = FeedSlotTestAccess::FinishPass(another);
+    assert(denied);
+    assert(credit->load() == one);
+    saved.reset();
+    assert(credit->load() == 0U); // Second reader did not keep an uncharged state.
+    auto retry = fixture.Reader(prefixes, 2U);
+    FeedSlotTestAccess::Continue(retry, {}, credit, one);
+    assert(retry.Next()->position.revision == 2U);
+    assert(credit->load() == one);
+}
+
+void ContinuationSurvivesQuietPass() {
+    Fixture fixture;
+    const ChunkCoord other{1, 0};
+    fixture.NeverWritten();
+    fixture.NeverWritten(other, 4U);
+    const auto first = fixture.Frame(2U, 8U), second = fixture.Frame(3U, 9U);
+    const auto a = fixture.Wal({}, {first, second, fixture.Frame(5U, 10U)});
+    const auto b = fixture.Wal(other, {fixture.Frame(4U, 11U)});
+    Save(fixture.Live(), a); Save(fixture.Live(other), b);
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    constexpr std::size_t limit = 1U << 20U;
+    auto read_a = fixture.Reader({{{}, 2U, 3U, kWalHeaderSize + first.size() + second.size()}}, 3U);
+    FeedSlotTestAccess::Continue(read_a, {}, credit, limit);
+    assert(read_a.Next()->position.revision == 2U && read_a.Next()->position.revision == 3U);
+    auto saved = FeedSlotTestAccess::FinishPass(read_a);
+    auto read_b = fixture.Reader({{other, 4U, 4U, b.size()}}, 4U, 3U);
+    FeedSlotTestAccess::Continue(read_b, std::move(saved), credit, limit);
+    assert(read_b.Next()->position.revision == 4U);
+    saved = FeedSlotTestAccess::FinishPass(read_b);
+    auto read_a_again = fixture.Reader({{{}, 2U, 5U, a.size()}}, 5U, 4U);
+    const auto before_open = credit->load();
+    FeedSlotTestAccess::Continue(read_a_again, std::move(saved), credit, limit);
+    assert(credit->load() == before_open); // The ready reader has yet to start replay.
+    std::size_t budget = 1U;
+    const auto next = FeedSlotTestAccess::Next(read_a_again, budget);
+    assert(next && next->position.revision == 5U && next->blocks.size() == 1U && budget == 0U);
+    Value(next->blocks[0].before, 9U);
+    Value(next->blocks[0].after, 10U);
+}
+
 void LivePrefixesReplayWithoutArchiveLookups() {
     struct CountLookups : FeedWalPrefixTestHook {
         std::size_t lookups = 0U;
@@ -841,6 +902,7 @@ int main(int argc, char** argv) {
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
     RolloverBetweenDescriptorCheckAndOpen(); CurrentOriginalBase(); TransactionAcrossPrefixes(); EarlierFramesYieldAndResume();
+    ContinuationSharesCreditAndReleasesPin(); ContinuationSurvivesQuietPass();
     LivePrefixesReplayWithoutArchiveLookups(); CompareVarsOnlyForRetainedRows(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
     ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
@@ -851,5 +913,5 @@ int main(int argc, char** argv) {
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "10 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "12 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }

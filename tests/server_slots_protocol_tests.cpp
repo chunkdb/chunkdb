@@ -2114,20 +2114,26 @@ void SlotArchiveReadDoesNotHoldReadyPush(bool tls) {
     Unwatch(*watch);
 }
 
+struct PauseSlotDiscovery : FeedWalPrefixTestHook {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false, released = false;
+    void Run(Point point, ChunkCoord) override {
+        if (point != Point::kBeforeDirectoryRead) return;
+        std::unique_lock lock(mutex);
+        entered = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    }
+    void Wait() {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, 10s, [&] { return entered; }));
+    }
+    void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+};
+
 void SlotArchiveOpenDoesNotHoldLiveDelivery(bool tls) {
-    struct PauseDiscovery : FeedWalPrefixTestHook {
-        std::mutex mutex;
-        std::condition_variable changed;
-        bool entered = false, released = false;
-        void Run(Point point, ChunkCoord) override {
-            if (point != Point::kBeforeDirectoryRead) return;
-            std::unique_lock lock(mutex);
-            entered = true;
-            changed.notify_all();
-            changed.wait(lock, [&] { return released; });
-        }
-        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
-    } pause;
+    PauseSlotDiscovery pause;
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
     auto writer = harness.Connect(); Create(*writer);
     const auto table = harness.catalog->Find("t");
@@ -2140,10 +2146,7 @@ void SlotArchiveOpenDoesNotHoldLiveDelivery(bool tls) {
     FeedWalPrefixTestAccess::SetHook(&pause);
     Cleanup clear([&] { pause.Release(); FeedWalPrefixTestAccess::SetHook(nullptr); });
     (void)Start(slow->Command("WATCH t SLOT 'consumer'"));
-    {
-        std::unique_lock lock(pause.mutex);
-        assert(pause.changed.wait_for(lock, 10s, [&] { return pause.entered; }));
-    }
+    pause.Wait();
     // The slow open is inside discovery with its captured frontier and
     // retention pin. A later durable change must still reach the live slot.
     const auto second = Set(*writer, 2U);
@@ -2153,6 +2156,118 @@ void SlotArchiveOpenDoesNotHoldLiveDelivery(bool tls) {
     assert(Change(NextChange(*slow)) == first);
     assert(Change(NextChange(*slow)) == second);
     Unwatch(*slow); Unwatch(*live);
+}
+
+void SlotDisconnectDuringDiscoveryDoesNotHoldDelivery(bool tls) {
+    PauseSlotDiscovery pause;
+    struct FinishObserver : FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool finished = false;
+        void Run(Point point, std::size_t) override {
+            if (point != Point::kAfterSlotFinish) return;
+            std::lock_guard lock(mutex);
+            finished = true;
+            changed.notify_all();
+        }
+    } finish;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    (void)Set(*writer, 1U);
+    const auto table = harness.catalog->Find("t");
+    FeedSlotTestAccess::Sync(*table);
+    writer->Ok("CREATE TABLE other (n u8) CHUNK 4 x 4");
+    writer->Ok("CREATE SLOT 'live' ON other");
+    auto live = harness.Connect();
+    (void)Start(live->Command("WATCH other SLOT 'live'"));
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &finish);
+    FeedWalPrefixTestAccess::SetHook(&pause);
+    Cleanup clear([&] {
+        pause.Release();
+        FeedWalPrefixTestAccess::SetHook(nullptr);
+        FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+    });
+    auto slow = harness.Connect();
+    (void)Start(slow->Command("WATCH t SLOT 'consumer'"));
+    pause.Wait();
+    slow->Close();
+    {
+        std::unique_lock lock(finish.mutex);
+        assert(finish.changed.wait_for(lock, 10s, [&] { return finish.finished; }));
+    }
+    assert(!table->ListFeedSlots().front().attached);
+    auto other = harness.catalog->Find("other");
+    const auto revision = Number(writer->Command("SET BLOCK 0 0 IN other n = 2"));
+    FeedSlotTestAccess::Sync(*other);
+    assert(Change(NextChange(*live)) == revision);
+    pause.Release();
+    Unwatch(*live);
+}
+
+void SlotArchiveOpensInRequestOrder(bool tls) {
+    struct OpenOrder : FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::vector<std::size_t> queued, opened;
+        bool release_one = false, release_all = false;
+        void Run(Point point, std::size_t token) override {
+            if (point != Point::kSlotArchiveQueued && point != Point::kBeforeSlotArchiveOpen) return;
+            std::unique_lock lock(mutex);
+            if (point == Point::kSlotArchiveQueued) queued.push_back(token);
+            else {
+                opened.push_back(token);
+                const auto ordinal = opened.size();
+                changed.notify_all();
+                if (ordinal == 2U || ordinal == 3U)
+                    changed.wait(lock, [&] { return release_all || (ordinal == 2U && release_one); });
+            }
+            changed.notify_all();
+        }
+        void Unblock() { std::lock_guard lock(mutex); release_all = true; changed.notify_all(); }
+    } order;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    for (const auto* name : {"block_a", "block_b", "newer"})
+        writer->Ok("CREATE SLOT '" + std::string(name) + "' ON t");
+    const auto table = harness.catalog->Find("t");
+    const auto first = Set(*writer, 1U);
+    FeedSlotTestAccess::Sync(*table);
+    const auto second = Set(*writer, 2U);
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &order);
+    Cleanup clear([&] {
+        order.Unblock();
+        FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+    });
+    auto older = harness.Connect();
+    (void)Start(older->Command("WATCH t SLOT 'consumer'"));
+    assert(Change(NextChange(*older)) == first);
+    auto block_a = harness.Connect();
+    (void)Start(block_a->Command("WATCH t SLOT 'block_a'"));
+    auto block_b = harness.Connect();
+    (void)Start(block_b->Command("WATCH t SLOT 'block_b'"));
+    {
+        std::unique_lock lock(order.mutex);
+        assert(order.changed.wait_for(lock, 10s, [&] { return order.opened.size() == 3U; }));
+    }
+    auto newer = harness.Connect();
+    (void)Start(newer->Command("WATCH t SLOT 'newer'"));
+    {
+        std::unique_lock lock(order.mutex);
+        assert(order.changed.wait_for(lock, 10s, [&] { return order.queued.size() == 4U; }));
+    }
+    FeedSlotTestAccess::Sync(*table);
+    {
+        std::unique_lock lock(order.mutex);
+        assert(order.changed.wait_for(lock, 10s, [&] { return order.queued.size() == 5U; }));
+        assert(order.queued[0] == order.queued[4]);
+        order.release_one = true;
+        order.changed.notify_all();
+        assert(order.changed.wait_for(lock, 10s, [&] { return order.opened.size() >= 4U; }));
+        assert(order.opened[3] == order.queued[3]);
+    }
+    order.Unblock();
+    assert(Change(NextChange(*older)) == second);
+    for (auto* watch : {older.get(), block_a.get(), block_b.get(), newer.get()}) Unwatch(*watch);
 }
 
 void ManySlotsResumeReplayAndPartialWrites(bool tls) {
@@ -2256,12 +2371,20 @@ void ManySlotsResumeReplayAndPartialWrites(bool tls) {
 void SlotArchiveContinuesBelowJoinPoint(bool tls) {
     struct Turns : FeedDeliveryTestHook {
         std::mutex mutex;
+        std::condition_variable changed;
         std::size_t opened = 0U, yields_after_reopen = 0U;
+        std::size_t published = 0U;
+        bool released = false;
         void Run(Point point, std::size_t) override {
-            std::lock_guard lock(mutex);
-            if (point == Point::kSlotArchiveReady) ++opened;
+            std::unique_lock lock(mutex);
+            if (point == Point::kSlotArchiveAdopted) ++opened;
             else if (point == Point::kSlotReplayYield && opened >= 2U) ++yields_after_reopen;
+            else if (point == Point::kSlotArchiveReady && ++published == 2U) {
+                changed.notify_all();
+                changed.wait(lock, [&] { return released; });
+            }
         }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
     } turns;
     // Only explicit syncs advance the durable frontier.
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
@@ -2274,17 +2397,25 @@ void SlotArchiveContinuesBelowJoinPoint(bool tls) {
     FeedSlotTestAccess::Sync(*table);
     for (unsigned value = 161U; value <= 170U; ++value) expected.push_back(Set(*writer, value));
     FeedDeliveryTestAccess::SetObserverHook(harness.server(), &turns);
-    Cleanup clear([&] { FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    Cleanup clear([&] {
+        turns.Release();
+        FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+    });
     auto watch = harness.Connect();
     (void)Start(watch->Command("WATCH t SLOT 's'"));
     assert(Change(NextChange(*watch)) == expected.front());
     for (std::size_t i = 1U; i < 160U; ++i) assert(Change(watch->Read()) == expected[i]);
     FeedSlotTestAccess::Sync(*table);
+    {
+        std::unique_lock lock(turns.mutex);
+        assert(turns.changed.wait_for(lock, 10s, [&] { return turns.published == 2U; }));
+    }
     for (std::size_t i = 160U; i < expected.size(); ++i) assert(Change(watch->Read()) == expected[i]);
     {
         std::lock_guard lock(turns.mutex);
         assert(turns.opened == 2U && turns.yields_after_reopen == 0U);
     }
+    turns.Release();
     watch->Line("ACK " + std::to_string(expected.back()));
     watch->Ok("UNWATCH");
     assert(table->ListFeedSlots().front().position.revision == expected.back());
@@ -5550,6 +5681,8 @@ int main(int argc, char** argv) {
         run("slot-push-batching", SlotPushBatching);
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
         run("slot-archive-open-keeps-live-delivery", SlotArchiveOpenDoesNotHoldLiveDelivery);
+        run("slot-disconnect-during-discovery-keeps-delivery", SlotDisconnectDuringDiscoveryDoesNotHoldDelivery);
+        run("slot-archive-opens-in-request-order", SlotArchiveOpensInRequestOrder);
         run("many-slots-resume-replay-and-partial-writes", ManySlotsResumeReplayAndPartialWrites);
         run("slot-archive-continues-below-join-point", SlotArchiveContinuesBelowJoinPoint);
         run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);

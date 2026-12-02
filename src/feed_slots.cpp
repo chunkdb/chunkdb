@@ -221,7 +221,7 @@ bool FeedSlotTestAccess::StageAndFlushAck(Table& table, std::string_view name, F
     bool flushed;
     try {
         store->feed_slots_->StageAck(name, position, partitions);
-        flushed = store->feed_slots_->FlushAcks(true, std::chrono::steady_clock::now());
+        flushed = store->feed_slots_->FlushAcks(true) == FeedSlots::AckFlush::kPublished;
     } catch (...) {
         table.EndExclusive(std::move(store), table.options_);
         throw;
@@ -232,7 +232,7 @@ bool FeedSlotTestAccess::StageAndFlushAck(Table& table, std::string_view name, F
 bool FeedSlotTestAccess::FlushAcks(Table& table, bool force, std::chrono::steady_clock::time_point now) {
     auto lease = table.Acquire();
     if (!lease) throw TableNotFoundError("table was dropped");
-    return lease->store().feed_slots_->FlushAcks(force, now);
+    return lease->store().feed_slots_->FlushAcks(force, now) == FeedSlots::AckFlush::kPublished;
 }
 void FeedSlotTestAccess::SetHook(Table& table, FeedSlotTestHook* hook) {
     if (hook == nullptr) {
@@ -297,8 +297,12 @@ void FeedSlotTestAccess::EnableChunkForms(FeedArchiveReader& reader, std::size_t
 void FeedSlotTestAccess::SetEntryBudget(FeedArchiveReader& reader, std::size_t budget) {
     reader.SetEntryBudget(budget);
 }
-void FeedSlotTestAccess::Continue(FeedArchiveReader& reader, FeedArchiveReader&& finished) {
-    reader.ContinueFrom(std::move(finished));
+void FeedSlotTestAccess::Continue(FeedArchiveReader& reader, Continuation saved,
+    const std::shared_ptr<std::atomic<std::size_t>>& bytes, std::size_t limit) {
+    reader.ContinueFrom(std::move(saved), bytes, limit);
+}
+FeedSlotTestAccess::Continuation FeedSlotTestAccess::FinishPass(FeedArchiveReader& reader) {
+    return reader.FinishPass();
 }
 std::shared_ptr<const FeedEntry> FeedSlotTestAccess::Next(FeedArchiveReader& reader, std::size_t& frame_budget,
     std::chrono::steady_clock::time_point deadline) {
@@ -412,14 +416,16 @@ void FeedSlots::Run() {
         }
         lock.unlock();
         try {
-            const bool sync_due = active() && std::chrono::steady_clock::now() >= next_sync;
+            auto sync_now = std::chrono::steady_clock::now();
+            if (const auto* hook = hook_.load(std::memory_order_acquire)) sync_now = hook->SyncWorkerTime(sync_now);
+            const bool sync_due = active() && sync_now >= next_sync;
             if (sync_due) {
                 Sync(feed_->CompletedWatermark());
                 next_sync = std::chrono::steady_clock::now() + interval_;
             }
             const auto acks = std::chrono::steady_clock::now();
-            const bool acknowledged = FlushAcks(false, ack_time(acks), true);
-            if (sync_due || acknowledged || !active()) Retain();
+            const auto acknowledgements = FlushAcks(false, ack_time(acks), true);
+            if (sync_due || acknowledgements == AckFlush::kPublished || !active()) Retain();
             // The next pass waits for these steps on this thread.
             auto elapsed = std::chrono::steady_clock::now() - acks;
             if (auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->AckRetentionElapsed(elapsed);
@@ -609,31 +615,39 @@ bool FeedSlots::PersistMemberAck(std::string_view name, FeedPosition position, c
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterAckPersist, records_.durable_watermark);
     return true;
 }
-bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now, bool defer_unpublished) {
+FeedSlots::AckFlush FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now, bool defer_unpublished) {
     store_.ThrowIfDurabilityPoisoned();
     std::lock_guard lock(mutex_);
-    if (acknowledgements_->empty()) return false;
-    if (!force && now - acknowledgements_->flushed < std::chrono::milliseconds(100)) return false;
+    if (acknowledgements_->empty()) return AckFlush::kIdle;
+    if (!force && now - acknowledgements_->flushed < std::chrono::milliseconds(100)) return AckFlush::kIdle;
     auto next = records_;
     bool changed = false;
+    std::set<std::string, std::less<>> affected;
     for (auto& slot : next.slots) {
         if (slot.lost) continue;
+        bool advanced = false;
         // An acknowledgement past the position follows the resync a watch sent first.
         if (slot.partitions.empty()) {
             const auto pending = acknowledgements_->pending.find(slot.name);
-            if (pending == acknowledgements_->pending.end() || pending->second > next.durable_watermark) continue;
-            changed = AdvanceFeedSlotRecord(slot, {}, pending->second) || changed;
-            continue;
+            if (pending != acknowledgements_->pending.end() && pending->second <= next.durable_watermark)
+                advanced = AdvanceFeedSlotRecord(slot, {}, pending->second);
+        } else {
+            for (std::size_t i = 0U; i < slot.partitions.size(); ++i) {
+                const auto partition = static_cast<std::uint16_t>(i);
+                const auto pending = acknowledgements_->partition_pending.find({slot.name, partition});
+                if (pending == acknowledgements_->partition_pending.end() || pending->second > next.durable_watermark) continue;
+                advanced = AdvanceFeedSlotRecord(slot, {partition}, pending->second) || advanced;
+            }
         }
-        for (std::size_t i = 0U; i < slot.partitions.size(); ++i) {
-            const auto partition = static_cast<std::uint16_t>(i);
-            const auto pending = acknowledgements_->partition_pending.find({slot.name, partition});
-            if (pending == acknowledgements_->partition_pending.end() || pending->second > next.durable_watermark) continue;
-            changed = AdvanceFeedSlotRecord(slot, {partition}, pending->second) || changed;
-        }
+        if (!advanced) continue;
+        changed = true;
+        if (defer_unpublished) affected.insert(slot.name);
     }
     if (changed) {
-        if (!Persist(std::move(next), false, defer_unpublished)) return false;
+        if (!Persist(std::move(next), false, defer_unpublished)) {
+            acknowledgements_->deferred.merge(affected);
+            return AckFlush::kDeferred;
+        }
         acknowledgements_->flushed = std::max(now, std::chrono::steady_clock::now());
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterAckPersist, records_.durable_watermark);
     }
@@ -646,7 +660,12 @@ bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now,
         return !slot || slot->lost || pending.first.second >= slot->partitions.size() ||
             pending.second <= slot->partitions[pending.first.second].written;
     });
-    return changed;
+    std::erase_if(acknowledgements_->deferred, [&](const auto& name) {
+        if (acknowledgements_->pending.contains(name)) return false;
+        const auto next_pending = acknowledgements_->partition_pending.lower_bound({name, 0U});
+        return next_pending == acknowledgements_->partition_pending.end() || next_pending->first.first != name;
+    });
+    return changed ? AckFlush::kPublished : AckFlush::kIdle;
 }
 std::vector<std::uint64_t> FeedSlots::RetainedBytes(const std::vector<std::uint64_t>& positions) const {
     constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
@@ -941,7 +960,7 @@ void FeedSlots::Retain() {
     std::vector<std::string> lost;
     std::size_t live = 0U;
     for (auto& slot : next.slots) {
-        if (!slot.lost && retained[live++] > max_bytes_) {
+        if (!slot.lost && retained[live++] > max_bytes_ && !acknowledgements_->deferred.contains(slot.name)) {
             // A lost slot refuses its watches, so it has no resync to give.
             MarkFeedSlotRecordLost(slot);
             lost.push_back(slot.name);

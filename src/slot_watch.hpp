@@ -51,7 +51,7 @@ struct FeedDeliveryTestHook {
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
-        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady };
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -251,19 +251,23 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
+    struct RetiredFeed {
+        std::shared_ptr<Table> table{};
+        std::unique_ptr<FeedSubscription> subscription{};
+    };
     struct ArchiveOpen {
         const std::shared_ptr<Table> table{};
         const std::string name{};
         const FeedPosition after{};
         std::atomic<bool> ready{false};
         std::optional<FeedArchiveReader> reader{};
-        // The reader whose pass ended at `after`; the new reader continues it.
-        std::optional<FeedArchiveReader> finished{};
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation{};
+        std::size_t budget = 0U;
         std::exception_ptr error{};
         std::chrono::steady_clock::duration elapsed{};
         ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after,
-            std::optional<FeedArchiveReader> finished = std::nullopt)
-            : table(std::move(table)), name(std::move(name)), after(after), finished(std::move(finished)) {}
+            std::shared_ptr<FeedArchiveReader::Continuation> continuation, std::size_t budget)
+            : table(std::move(table)), name(std::move(name)), after(after), continuation(std::move(continuation)), budget(budget) {}
         void Read();
     };
     // The server supplies these wakes at registration. Core-only users still
@@ -273,6 +277,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         virtual void WakeSlotSocket(SlotWatch& slot) noexcept = 0;
         virtual void WakeSlotWork(const SlotWatch& slot, WorkSignal signal) noexcept = 0;
         virtual void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<ArchiveOpen>& request) = 0;
+        virtual void RetireSlotFeed(std::list<RetiredFeed>& feed) noexcept = 0;
     };
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
     std::atomic<bool> takeover_ready_{false};
@@ -393,10 +398,10 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     FeedPosition cursor_;
     std::uint64_t join_ = 0, schema_ = 0;
     std::unique_ptr<FeedSubscription> live_;
+    // Reserve the retirement node at attach, before Finish can need it.
+    std::list<RetiredFeed> retirement_{1U};
     std::optional<FeedArchiveReader> archive_;
-    // A pass that ended before the live join point; the next archive open
-    // continues its chunk states instead of replaying them.
-    std::optional<FeedArchiveReader> finished_archive_;
+    std::shared_ptr<FeedArchiveReader::Continuation> archive_continuation_{};
     std::shared_ptr<ArchiveOpen> archive_open_{};
     std::shared_ptr<const FeedEntry> pending_;
     // `pending_` holds the chunks push this watch sends.

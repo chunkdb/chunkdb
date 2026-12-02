@@ -16,6 +16,7 @@
 
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunk_vars_storage.hpp"
 #include "feed_protocol.hpp"
 #include "feed_prefix.hpp"
 #include "feed_slot_partitions.hpp"
@@ -82,6 +83,7 @@ struct Cursor {
     bool movable = false;
     bool completed_prefix = false;
     bool loaded = false;
+    bool resuming = false;
     std::optional<ChunkIndexRecord> retained_empty{};
     std::uint64_t schema_version = 0;
     ChunkState state;
@@ -150,6 +152,54 @@ ChunkStateImage ReadPinnedFeedArchiveBase(const std::filesystem::path& path,
     return image;
 }
 
+struct FeedArchiveReader::Continuation {
+    struct Saved {
+        std::uint64_t first = 0U, offset = 0U, previous = 0U, schema_version = 0U;
+        std::size_t bytes = 0U;
+        ChunkState state{};
+        bool resuming = false;
+    };
+
+    FeedPosition through{};
+    std::shared_ptr<std::atomic<std::size_t>> table_bytes;
+    std::map<ChunkCoord, Saved> states;
+    std::size_t charged = 0U;
+
+    explicit Continuation(const std::shared_ptr<std::atomic<std::size_t>>& bytes) : table_bytes(bytes) {}
+    ~Continuation() {
+        states.clear();
+        table_bytes->fetch_sub(charged, std::memory_order_acq_rel);
+    }
+
+    void Erase(std::map<ChunkCoord, Saved>::iterator found) noexcept {
+        const auto bytes = found->second.bytes;
+        states.erase(found);
+        charged -= bytes;
+        table_bytes->fetch_sub(bytes, std::memory_order_acq_rel);
+    }
+
+    void Save(Cursor& cursor, std::size_t limit) {
+        const auto& state = cursor.state;
+        const auto bytes = sizeof(decltype(states)::value_type) + state.payload.capacity() + state.presence_bitmap.capacity() +
+            detail::ChunkVarsStorageAccess::BufferAllocationBytes(state.vars) +
+            (state.chunk_columns ? state.chunk_columns->bytes.capacity() : 0U);
+        if (bytes > limit) return;
+        auto [at, inserted] = states.try_emplace(cursor.coord);
+        if (!inserted) return;
+        auto used = table_bytes->load(std::memory_order_acquire);
+        do {
+            if (used > limit - bytes) {
+                // Keep previously saved chunks, including quiet ones, and
+                // discard this state once the table has run out of credit.
+                states.erase(at);
+                return;
+            }
+        } while (!table_bytes->compare_exchange_weak(used, used + bytes, std::memory_order_acq_rel));
+        at->second = {cursor.first, cursor.offset, cursor.previous, cursor.schema_version, bytes, std::move(cursor.state), false};
+        charged += bytes;
+    }
+};
+
 struct FeedArchiveReader::Impl {
     struct OpenWal {
         std::unique_ptr<SharedFileHandle> live{};
@@ -185,8 +235,8 @@ struct FeedArchiveReader::Impl {
     // A slot watch refuses a change whose frame would exceed its table
     // budget; other readers keep every change.
     std::size_t entry_budget = std::numeric_limits<std::size_t>::max();
-    // Final chunk states kept for a continuing reader.
-    std::size_t kept_state_bytes = 0U;
+    std::shared_ptr<Continuation> continuation{};
+    std::size_t continuation_limit = 0U;
 
     Impl(const std::filesystem::path& directory, const Geometry& shape, const StoreId& store_id,
          FeedPosition from, std::uint64_t durable, std::shared_ptr<void> retention, FeatureFlags flags,
@@ -311,6 +361,12 @@ struct FeedArchiveReader::Impl {
         for (std::size_t i = 0U; i < cursors.size(); ++i)
             if (!cursors[i].done) initial.emplace_back(cursors[i].next, i);
         ready = decltype(ready)(std::greater<>{}, std::move(initial));
+    }
+
+    void ReleaseFinishedFiles() noexcept {
+        // Close every generation handle before letting retention remove files.
+        archived_wals = {};
+        pin.reset();
     }
 
     void CaptureCompletedPrefixes(const std::vector<FeedWalPrefix>& prefixes) {
@@ -518,6 +574,13 @@ struct FeedArchiveReader::Impl {
 
     void LoadBase(Cursor& cursor, std::uint64_t first_schema, bool still_live) {
         if (cursor.loaded) return;
+        if (cursor.resuming) {
+            const auto found = continuation->states.find(cursor.coord);
+            cursor.state = std::move(found->second.state);
+            continuation->Erase(found);
+            cursor.loaded = true;
+            return;
+        }
         const auto linked = root / kFeedArchiveDirName / (ChunkFileStem(cursor.coord, geometry.dims()) + "." + std::to_string(cursor.first) + ".chk");
         const auto descriptor_path = root / kFeedArchiveDirName / ArchiveBaseFileName(cursor.coord, geometry.dims(), cursor.first);
         const auto current = ChunkDataPath(root, geometry, cursor.coord);
@@ -737,55 +800,43 @@ struct FeedArchiveReader::Impl {
         cursor.offset += cursor.frame_size;
         Peek(cursor, *opened.file);
         if (cursor.done) {
-            if (!KeepFinished(cursor)) cursor.state = {};
+            if (continuation && (cursor.movable || cursor.next != 0U)) continuation->Save(cursor, continuation_limit);
+            cursor.state = {};
             ReleaseArchive(cursor);
         }
         return true;
     }
 
-    // A captured live generation, or one that continues past the durable
-    // frontier, keeps its final state for a reader that continues this one,
-    // within the entry budget across all such states.
-    bool KeepFinished(const Cursor& cursor) {
-        if (!cursor.movable && cursor.next == 0U) return false;
-        const auto& state = cursor.state;
-        const auto bytes = state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() +
-            (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
-        if (bytes > entry_budget - std::min(entry_budget, kept_state_bytes)) return false;
-        kept_state_bytes += bytes;
-        return true;
-    }
-
-    // Resumes each chunk generation that `finished` read through this
-    // reader's start, instead of replaying its frames from the generation's
-    // first one. Applies only when `finished` read every frame through
-    // exactly this start; the other generations replay as usual.
-    void Continue(Impl& finished) {
-        if (finished.epoch != epoch || !finished.usable || !finished.ready.empty() ||
-            finished.through != position.revision)
-            return;
-        std::map<std::pair<ChunkCoord, std::uint64_t>, Cursor*> read;
-        for (auto& cursor : finished.cursors)
-            if (cursor.done && cursor.loaded && !cursor.state.payload.empty())
-                read.emplace(std::make_pair(cursor.coord, cursor.first), &cursor);
+    void Continue() {
         bool resumed = false;
         for (auto& cursor : cursors) {
             if (cursor.initialized) continue;
-            const auto found = read.find({cursor.coord, cursor.first});
-            if (found == read.end()) continue;
-            auto& source = *found->second;
-            // A generation never loses completed frames; anything else replays from its start.
-            if (source.offset > cursor.limit || (cursor.last != 0U && source.previous > cursor.last)) continue;
+            const auto found = continuation->states.find(cursor.coord);
+            if (found == continuation->states.end()) continue;
+            auto& source = found->second;
+            if (source.resuming || source.first > cursor.first) continue;
+            // Once a newer generation is seen, the old state cannot be used
+            // again. Also reject a captured cut shorter than the saved state.
+            if (source.first < cursor.first || source.offset > cursor.limit ||
+                (cursor.last != 0U && source.previous > cursor.last)) {
+                continuation->Erase(found);
+                continue;
+            }
             cursor.initialized = true;
-            cursor.loaded = true;
             cursor.offset = source.offset;
             cursor.previous = source.previous;
             cursor.schema_version = source.schema_version;
-            cursor.state = std::move(source.state);
-            source.state = {};
             const auto opened = Open(cursor);
             Peek(cursor, *opened.file);
-            if (cursor.done) ReleaseArchive(cursor);
+            if (cursor.done) {
+                if (!cursor.movable && cursor.next == 0U) continuation->Erase(found);
+                ReleaseArchive(cursor);
+            } else {
+                // Keep the state charged while the ready reader waits for a
+                // delivery turn or output credit. LoadBase takes it on read.
+                source.resuming = true;
+                cursor.resuming = true;
+            }
             resumed = true;
         }
         if (resumed) QueueCursors();
@@ -872,6 +923,7 @@ std::shared_ptr<const FeedEntry> FeedArchiveReader::ScanNext(std::size_t* frame_
     impl_->usable = false;
     auto entry = impl_->Next(frame_budget, deadline);
     impl_->usable = true;
+    if (impl_->continuation && impl_->ready.empty()) impl_->ReleaseFinishedFiles();
     return entry;
 }
 void FeedArchiveReader::EnableChunkForms(std::size_t budget) {
@@ -889,14 +941,25 @@ void FeedArchiveReader::SetEntryBudget(std::size_t budget) {
     if (!impl_ || budget == 0U) throw std::logic_error("archive entry budget must be positive");
     impl_->entry_budget = budget;
 }
-void FeedArchiveReader::ContinueFrom(FeedArchiveReader&& finished) {
+void FeedArchiveReader::ContinueFrom(std::shared_ptr<Continuation> saved,
+    const std::shared_ptr<std::atomic<std::size_t>>& bytes, std::size_t limit) {
     if (!impl_ || impl_->started) throw std::logic_error("an archive reader continues another only before reading");
-    const auto source = std::move(finished.impl_);
-    if (!source) return;
+    impl_->continuation_limit = limit;
+    const bool resumes = saved && saved->through == impl_->position && saved->table_bytes == bytes;
+    impl_->continuation = resumes ? std::move(saved) : std::make_shared<Continuation>(bytes);
+    if (!resumes) return;
     // A failure can leave some cursors resumed; the reader is then unusable.
     impl_->usable = false;
-    impl_->Continue(*source);
+    impl_->Continue();
     impl_->usable = true;
+}
+std::shared_ptr<FeedArchiveReader::Continuation> FeedArchiveReader::FinishPass() {
+    if (!impl_ || !impl_->usable || !impl_->ready.empty())
+        throw std::logic_error("an archive pass can only finish after reading its captured frontier");
+    impl_->ReleaseFinishedFiles();
+    auto saved = std::move(impl_->continuation);
+    if (saved) saved->through = through();
+    return saved;
 }
 FeedPosition FeedArchiveReader::position() const noexcept { return impl_ ? impl_->position : FeedPosition{}; }
 FeedPosition FeedArchiveReader::through() const noexcept { return impl_ ? FeedPosition{impl_->position.epoch, impl_->through} : FeedPosition{}; }

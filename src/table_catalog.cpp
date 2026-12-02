@@ -1102,7 +1102,7 @@ void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& slots = *lease->store().feed_slots_;
     (void)slots.GetStatus(claim->name);
-    if (slots.FlushAcks(force)) slots.Retain();
+    if (slots.FlushAcks(force) == FeedSlots::AckFlush::kPublished) slots.Retain();
 }
 
 void Table::AdvanceFeedSlot(std::string_view name, FeedPosition position) {

@@ -393,7 +393,7 @@ void AreaReplayBudgetsOnlyDeliveredMessages() {
 }
 
 // A slot whose archive pass ends before its live join point opens the next
-// reader at that pass's end. Continuing the finished reader must give the same
+// reader at that pass's end. Reusing the saved state must give the same
 // changes without replaying each chunk's earlier frames again.
 void ContinuedArchiveReaderResumesChunks() {
     ScopedTempDir dir("chunkdb-feed-reader-continuation");
@@ -409,11 +409,15 @@ void ContinuedArchiveReaderResumesChunks() {
     write({1, 0}, 20U);
     write({2, 0}, 3U);
     FeedSlotTestAccess::Sync(*table);
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    const auto limit = table->FeedBufferBytes();
     auto finished = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
+    FeedSlotTestAccess::Continue(finished, {}, credit, limit);
     std::size_t first_pass = 0U;
     while (finished.Next()) ++first_pass;
     assert(first_pass == 123U);
     const auto through = finished.through();
+    auto saved = FeedSlotTestAccess::FinishPass(finished);
     // (0, 0) continues its WAL generation; (1, 0) is archived and starts a
     // new one; (2, 0) has nothing newer; (3, 0) is first written now.
     write({0, 0}, 5U);
@@ -423,7 +427,7 @@ void ContinuedArchiveReaderResumesChunks() {
     FeedSlotTestAccess::Sync(*table);
     auto fresh = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", through);
     auto continued = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", through);
-    FeedSlotTestAccess::Continue(continued, std::move(finished));
+    FeedSlotTestAccess::Continue(continued, std::move(saved), credit, limit);
     // A fresh reader replays the 100 earlier frames of (0, 0) first. The
     // continued reader returns its first change within a one-frame budget.
     std::size_t budget = 1U;
