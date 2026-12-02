@@ -10,3 +10,4 @@ Within a [MIGRATE unit](reference/migrations/migrate.md), separate its steps wit
 - [Versions and positions](cql/versions-and-positions.md)
 - [Slot member statements](cql/slot-members.md)
 - <a name="conditions"></a>[Conditions](cql/conditions.md)
+- [Apply a source catalog and show its saved position](reference/feed/apply.md#apply-catalog)

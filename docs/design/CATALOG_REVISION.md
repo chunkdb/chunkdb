@@ -17,12 +17,14 @@ The directory feature `catalog_revision` (incompat bit 7) owns the file, so a bu
 
 ## Clock
 
-A catalog statement is one CatalogScopeOf names: table, column, check, slot, user and grant statements, MIGRATE, RESTORE TABLE, SWAP TABLES, RECOVER TABLE and WATCH SLOT; a WATCH SLOT reaches a decision only when it records the slot's first owner or takes the slot over, so a plain attach does not touch the clock.
+A catalog statement is one CatalogScopeOf names, including table, column, check, index, slot, user and grant statements, MIGRATE, RESTORE TABLE, PROMOTE TABLE, SWAP TABLES, RECOVER TABLE and APPLY CATALOG. A WATCH SLOT reaches a decision only when it records the slot's first owner or takes the slot over, so a plain attach does not touch the clock. APPLY CATALOG advances the local catalog revision only when it makes a local catalog change.
 Begin writes the in-progress record when no durable mark covers the statement, before admitting its decision and before any catalog change.
 If that write fails, the statement fails before its change.
 End takes a revision for a statement that entered its decision and records it before publishing changes at that revision.
 A stop accepted before the decision takes no statement revision, and on an exclusive writer End can clear its provisional mark at the current revision once other statements and unread tables no longer need it.
 End runs under the feed's refresh mutex, so revisions are published in the order they are taken.
+When a refresh overlaps another catalog decision, the feed keeps its last published state and reads the whole catalog after the outstanding decisions finish. The resulting delta can contain several changes and has no statement author.
+A namespace failure leaves the table names fenced. The feed holds changes while any such fence remains, and recovery syncs the directories before removing a fence.
 A whole-catalog read takes its revision after the read and uses the current revision when the clock is settled and no statement ran during the read.
 When a statement overlaps the read, the read takes a new revision and keeps the record marked.
 Watches advance across revisions with no visible changes through progress or a later visible change.
@@ -37,7 +39,7 @@ Writer recovery marks the record in progress before resolving a pending DROP TAB
 A complete record with the same startup digest keeps its revision.
 An in-progress record or a changed digest moves the clock past the stored revision.
 The digest covers the user records and the server defaults for feed and slot byte limits, which can change across starts without a catalog statement.
-The digest starts with `slot_areas` followed by `watch_channel`. These prefixes invalidate positions recorded before the slot filter map gained `areas` and `channels`, respectively.
+The digest starts with `slot_areas`, `watch_channel`, and `catalog_complete_snapshot` concatenated in that order. These prefixes invalidate positions recorded before the slot filter map gained `areas` and `channels` or before the wire marker distinguished complete table topology from an incomplete inventory.
 A mark keeps the last recorded digest, and complete writes read the users before taking the clock lock because a user statement can hold the registry lock while it marks.
 Startup leaves the record alone, so the first catalog statement must persist a mark if the record on disk is complete, even when the clock has advanced past it.
 No record, or one that cannot be read: a new random epoch at revision 0. Consumers of the old epoch read the whole catalog again.
@@ -45,7 +47,7 @@ No record, or one that cannot be read: a new random epoch at revision 0. Consume
 ## Consumers
 
 `WATCH CATALOG AFTER epoch revision` continues from that revision when the epoch matches and the revision is the current one or one the history still holds.
-Otherwise the watch sends `resync` and the whole catalog, as without AFTER after a history overflow.
+Otherwise the watch sends `resync` and a catalog inventory, as without AFTER after a history overflow. The inventory marker describes whether table topology was complete. Unread slots may follow in a later delta, and they hold the catalog clock's durable mark until they can be read.
 After a restart the history is empty: only a consumer at the current revision continues.
 
 ## Modes

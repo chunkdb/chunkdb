@@ -34,6 +34,7 @@ A schema defines the names, types, defaults, and nullability of its columns.
 - [ENABLE FEATURE](tables/feature-activation.md)
 - [PROMOTE TABLE](tables/manual-promotion.md)
 - [RECOVER TABLE](tables/recovery.md)
+- [SHOW APPLIED CATALOG](feed/apply.md#apply-catalog)
 - [SHOW STATUS](tables/feature-activation.md)
 - [SHOW TABLES](tables/table-statements.md#returns)
 - [SWAP TABLES](tables/table-names.md)

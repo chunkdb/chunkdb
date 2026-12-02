@@ -4,6 +4,7 @@
 data_dir/
   chunkdb.manifest                    data-directory identity, features, version floor
   chunkdb.catalog                     catalog epoch and revision of WATCH CATALOG, with catalog_revision
+  chunkdb.follow                      upstream epoch and revision of APPLY CATALOG, with catalog_apply
   chunkdb.users                       user verifiers and grants, when authentication is configured
   chunkdb.migrations                  completed named migration records, when present
   chunkdb.migration.pending           decided migration, or DROP TABLE or RENAME TO grant change, awaiting completion, when present

@@ -1,8 +1,10 @@
 #include "server_socket.hpp"
+#include "server_receive_spin.hpp"
 #include "chunkdb/logging.hpp"
 
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -59,6 +61,35 @@ void LiveClientAndPendingData() {
     assert(WaitForSocketReady(connection.accepted, true, false, std::chrono::seconds(5), &code) == SocketWaitResult::kReady);
     assert(!SocketTimeoutFailureIsPeerClose(connection.accepted, InvalidArgument()));
     char byte{}; assert(recv(connection.accepted, &byte, 1, 0) == 1 && byte == 'x');
+}
+
+void BoundedReceiveSpin() {
+    using Clock = std::chrono::steady_clock;
+    assert(ReceiveSpinStreak(0U, true) == 1U);
+    assert(ReceiveSpinStreak(1U, true) == kReceiveSpinWarmReads);
+    assert(ReceiveSpinStreak(kReceiveSpinWarmReads, true) == kReceiveSpinWarmReads);
+    assert(ReceiveSpinStreak(kReceiveSpinWarmReads, false) == 0U);
+
+    Loopback connection;
+    assert(send(connection.client, "x", 1, 0) == 1);
+    assert(WaitForSocketReady(connection.accepted, true, false, std::chrono::seconds(5), nullptr) == SocketWaitResult::kReady);
+    ReceiveSpinCounter counter([]() -> std::optional<double> {
+        static std::uint64_t ticks = 0U;
+        ticks += 125U;
+        return static_cast<double>(ticks) / 1e9;
+    });
+    const auto deadline = [] { return Clock::now() + std::chrono::seconds(5); };
+    assert(SpinForSocketRead(connection.accepted, deadline(), [] { return false; }, &counter) == ReceiveSpinOutcome::kReady);
+    assert(SpinForSocketRead(connection.accepted, deadline(), [] { return true; }, &counter) == ReceiveSpinOutcome::kYield);
+    int checks = 0;
+    assert(SpinForSocketRead(connection.accepted, deadline(), [&] { return ++checks == 2; }, &counter) == ReceiveSpinOutcome::kYield);
+    assert(SpinForSocketRead(connection.accepted, Clock::now(), [] { return false; }, &counter) == ReceiveSpinOutcome::kFallback);
+    const auto stats = counter.Snapshot();
+    assert(stats.attempts == 4U && stats.probes == 2U && stats.ready == 1U && stats.yielded == 2U);
+    assert(stats.cpu_s && std::abs(*stats.cpu_s - 0.000000500) < 1e-14);
+    // The probe leaves bytes for the ordinary receive and framing paths.
+    char byte{};
+    assert(recv(connection.accepted, &byte, 1, 0) == 1 && byte == 'x');
 }
 void ClosedPeer(bool reset) {
     Loopback connection; connection.ClosePeer(reset);
@@ -144,6 +175,7 @@ void InvalidDescriptorRemainsFailure() {
 }
 int main() {
     Keepalive(); LiveClientAndPendingData(); ClosedPeer(false); ClosedPeer(true); InvalidDescriptorRemainsFailure();
+    BoundedReceiveSpin();
     ListenerBindingAndAcceptBackoff();
     std::puts("socket timeout passed: live, pending data, FIN, reset, invalid descriptor");
 }

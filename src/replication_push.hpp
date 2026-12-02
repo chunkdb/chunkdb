@@ -15,7 +15,7 @@ namespace chunkdb {
 // (docs/design/REPLICATION_APPLY.md): its RESP3 bytes, decoded without the
 // table, which the epoch names.
 struct ReplicationPushValue {
-    char type = 0;          // RESP3 prefix: '>', '*', '$', '+', ':', '(' or '_'.
+    char type = 0;          // RESP3 prefix.
     std::string_view text;  // Bulk and simple strings, inside the decoded bytes.
     std::int64_t integer = 0;
     std::uint64_t unsigned_value = 0;

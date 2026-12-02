@@ -164,6 +164,8 @@ void TestChunkModelScan() {
     assert(Get<cql::CompactTombstones>("COMPACT TOMBSTONES t BEFORE 0").before == 0U);
     assert(Get<cql::ShowTableStats>("SHOW TABLE STATS t").table == "t");
     assert(Get<cql::Apply>("APPLY $1", 1U).push.index == 1U);
+    assert(Get<cql::Apply>("APPLY CATALOG $1", 1U).kind == cql::Apply::Kind::kCatalog);
+    assert(Get<cql::Apply>("APPLY GROUP $1 $2", 2U).kind == cql::Apply::Kind::kGroup);
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
@@ -567,6 +569,7 @@ void TestAlterAndOtherStatements() {
     (void)Get<cql::ShowTables>("SHOW TABLES");
     (void)Get<cql::ShowMetrics>("show metrics");
     (void)Get<cql::ShowStatus>("SHOW STATUS");
+    (void)Get<cql::ShowAppliedCatalog>("SHOW APPLIED CATALOG");
     assert(Get<cql::EnableFeature>("ENABLE FEATURE 'feed_slots'").name == "feed_slots");
     assert(Get<cql::Describe>("DESCRIBE world").table == "world");
     assert(Get<cql::RecoverTable>("recover table world").table == "world");
@@ -956,6 +959,11 @@ void TestBlockExpressions() {
     const auto computed = Get<cql::SetBlock>("SET BLOCK 1 2 IN t coins = coins + $1", 1);
     assert(computed.values.empty() && computed.expressions && !computed.expressions->condition);
     assert(computed.expressions->assignments.size() == 1U && computed.expressions->assignments[0].column == "coins");
+    // The literal attempt lexes into the overflow tokens before rewinding.
+    const auto rewound = Get<cql::SetBlock>("SET BLOCK 1 2 IN t a = $1, b = $2, c = 3 + $3", 3);
+    assert(rewound.values.empty() && rewound.expressions && rewound.expressions->assignments.size() == 3U);
+    const auto wide = Get<cql::SetBlock>("SET BLOCK 1 2 IN t a = $1, b = $2, c = 3, d = 4", 2);
+    assert(wide.values.size() == 4U && wide.values.back().column == "d" && !wide.expressions);
     // One computed value makes every value an expression.
     const auto mixed = Get<cql::SetBlock>("SET BLOCK 1 2 IN t a = $1, b = a * 2, c = (3)", 1);
     assert(mixed.values.empty() && mixed.expressions->assignments.size() == 3U);

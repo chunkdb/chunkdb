@@ -26,6 +26,7 @@ SWAP TABLES table, table
 SHOW TABLES
 DESCRIBE table
 SHOW STATUS
+SHOW APPLIED CATALOG
 ENABLE FEATURE (name | 'name')
 PROMOTE TABLE name
 ```
@@ -78,7 +79,10 @@ CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `
   The options map has `durability_mode`, `checkpoint_updates`, `checkpoint_wal_bytes`, `wal_group_commit_updates`, `checkpoint_compression`, `var_max_chunk_bytes`, `feed_buffer_bytes`, and `slot_max_bytes`, followed by any of `follower` (true), `expire_column` and `max_disk_bytes`.
 - SHOW STATUS returns `version` (HELLO's `server_version`), `uptime_ms`, `read_only`, `directory`, `tables`, `fenced`, and `activation_pending`. The `directory` map contains `enabled`, `compat`, `ro_compat`, and `incompat`. Each `tables` entry has `name`, `state`, `reason`, and those same four feature fields, `role` (`primary` or `follower`), and `epoch`. Each `fenced` entry has `name` and `reason`.
   Table states are `ok`, `fenced`, and `frozen`. The last state means a fence stopped the slot frontier. The separate `fenced` array lists tables whose feature metadata is unavailable.
-  With `--archive-dir` or `--archive-command`, SHOW STATUS appends `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name`, seal `revision` and `time_bound_ms`). A positive time bound certifies WAL commit times strictly below it. Zero means the seal certifies only the revision.
+  With `--archive-dir` or `--archive-command`, SHOW STATUS includes `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name`, seal `revision` and `time_bound_ms`). A positive time bound certifies WAL commit times strictly below it. Zero means the seal certifies only the revision.
+
+  The final `applied_catalog` field is the saved [APPLY CATALOG](../feed/apply.md#apply-catalog) position or null.
+- SHOW APPLIED CATALOG requires REPLICATION and returns the saved `{epoch, revision}` on the exclusive writer. It returns null before the first apply and on read-only or shared servers.
 - PROMOTE TABLE returns `table`, the new `epoch`, the previous `parent_epoch`, and the `fork_revision` through which the follower had applied.
 
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.

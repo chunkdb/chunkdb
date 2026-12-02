@@ -78,6 +78,7 @@ std::vector<MigrationRecord> TableCatalog::Migrations(const std::function<bool()
 
 bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users) {
     RequireWritable("MIGRATE");
+    auto topology = LockTopologyShared(request.cancelled);
     if (!request.then.empty()) return MigrateUnit(request, users);
     if (request.kind == MigrationRequest::Kind::kGrant && !request.revoke) RequireValidGrantTable(request.table);
     if (!feature_metadata_gate_.lock_shared(request.cancelled)) throw std::runtime_error("migration cancelled");

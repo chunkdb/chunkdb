@@ -49,6 +49,8 @@ inline constexpr std::uint32_t kFeatureSecondaryIndexes = 0x1000U;
 inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
 // WRITE_TAG WAL metadata. Older readers must refuse the feature at open.
 inline constexpr std::uint32_t kFeatureWriteTags = 1024U;
+// Directory-only. The upstream catalog position in chunkdb.follow.
+inline constexpr std::uint32_t kFeatureCatalogApply = 0x2000U;
 
 struct FeatureDefinition {
     std::string_view name;
@@ -57,7 +59,7 @@ struct FeatureDefinition {
     std::string_view ownership;
     bool enabled_by_default = true;
 };
-// Next free incompatibility bit is 0x2000.
+// Next free incompatibility bit is 0x8000.
 inline constexpr auto kFeatureRegistry = [] {
     auto features = std::to_array<FeatureDefinition>({
         {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
@@ -74,6 +76,7 @@ inline constexpr auto kFeatureRegistry = [] {
         {"secondary_indexes", kFeatureSecondaryIndexes, false, "admission of table index definitions and derived runs", false},
         {"wal_archive_time", kFeatureWalArchiveTime, false, "persisted WAL archive time bounds", false},
         {"write_tags", kFeatureWriteTags, true, "WRITE_TAG WAL metadata of data commits"},
+        {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position in chunkdb.follow"},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
     const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);

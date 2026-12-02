@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -355,6 +356,37 @@ std::string StatementSuggestion(std::string_view word) {
     return "; did you mean " + name + "?";
 }
 
+// Short statements fit on the stack. A tail keeps token references stable
+// across lookahead and during expression or migration parsing.
+class ParserTokens {
+  public:
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    Token& operator[](std::size_t index) noexcept {
+        return index < inline_.size() ? inline_[index] : (*tail_)[index - inline_.size()];
+    }
+    void push_back(Token token) {
+        if (size_ < inline_.size()) inline_[size_] = std::move(token);
+        else {
+            if (!tail_) tail_.emplace();
+            tail_->push_back(std::move(token));
+        }
+        ++size_;
+    }
+    void Truncate(std::size_t size) {
+        if (tail_) {
+            if (size > inline_.size()) tail_->resize(size - inline_.size());
+            else tail_.reset();
+        }
+        for (auto index = std::min(size_, inline_.size()); index > size; --index) inline_[index - 1U] = {};
+        size_ = size;
+    }
+
+  private:
+    std::array<Token, 12U> inline_{};
+    std::optional<std::deque<Token>> tail_{};
+    std::size_t size_ = 0U;
+};
+
 class Parser {
   public:
     explicit Parser(std::string_view line) : line_(line) {}
@@ -409,9 +441,15 @@ class Parser {
         return parsed;
     }
 
+    [[nodiscard]] ColumnType ColumnTypeOnly() {
+        const auto type = Type();
+        if (Peek().kind != TokenKind::kEnd) Fail(Peek().column, "expected the end of the column type");
+        return type;
+    }
+
   private:
     // Tokens are read as the parser reaches them, so the first error in the
-    // line is the one reported. A deque keeps earlier tokens in place.
+    // line is the one reported. Earlier tokens stay in place.
     [[nodiscard]] Token& Peek() {
         if (next_ == tokens_.size()) {
             tokens_.push_back(Next());
@@ -716,7 +754,7 @@ class Parser {
     std::size_t Rewind() {
         if (next_ < tokens_.size()) {
             at_ = tokens_[next_].column - 1U;
-            tokens_.resize(next_);
+            tokens_.Truncate(next_);
         }
         return at_;
     }
@@ -737,7 +775,7 @@ class Parser {
         }
         values->clear();
         next_ = mark;
-        tokens_.resize(mark);
+        tokens_.Truncate(mark);
         at_ = start;
         parameters_ = before;
         *expressions = std::make_shared<expr::WriteExpressions>();
@@ -1695,6 +1733,10 @@ class Parser {
                 return ShowTableStats{.table = Name("a table name")};
             }
             if (Accept("status")) return ShowStatus{};
+            if (Accept("applied")) {
+                Expect("catalog");
+                return ShowAppliedCatalog{};
+            }
             if (Accept("migrations")) return ShowMigrations{};
             if (Accept("slots")) {
                 ShowSlots show;
@@ -1762,10 +1804,20 @@ class Parser {
             return swap;
         }
         if (Accept("apply")) {
+            const auto kind = Accept("catalog") ? Apply::Kind::kCatalog :
+                Accept("group") ? Apply::Kind::kGroup : Apply::Kind::kTable;
             const std::size_t column = Peek().column;
             const Literal push = Value(true);
             if (!std::holds_alternative<Parameter>(push)) Fail(column, "the push is sent as a parameter ($1)");
-            return Apply{.push = std::get<Parameter>(push)};
+            if (kind == Apply::Kind::kGroup) {
+                if (std::get<Parameter>(push).index != 1U) Fail(column, "APPLY GROUP starts with $1");
+                for (std::size_t index = 2U; Peek().kind == TokenKind::kParameter; ++index) {
+                    const auto at = Peek().column;
+                    if (std::get<Parameter>(Value(true)).index != index)
+                        Fail(at, "APPLY GROUP parameters must be in order without gaps or duplicates");
+                }
+            }
+            return Apply{.push = std::get<Parameter>(push), .kind = kind};
         }
         if (Accept("compact")) {
             Expect("tombstones");
@@ -1940,7 +1992,7 @@ class Parser {
 
     std::string_view line_;
     std::size_t at_ = 0;
-    std::deque<Token> tokens_;
+    ParserTokens tokens_;
     std::size_t next_ = 0;
     std::set<std::size_t> parameters_;
     // While MIGRATE reads its steps.
@@ -1975,6 +2027,10 @@ std::size_t CountParameterTokens(std::string_view line) noexcept {
 
 Parsed Parse(std::string_view line) {
     return Parser(line).Statement();
+}
+
+ColumnType ParseColumnType(std::string_view text) {
+    return Parser(text).ColumnTypeOnly();
 }
 
 std::vector<Statement> ParseMigrationSteps(std::string_view text, std::vector<std::string>* step_texts) {

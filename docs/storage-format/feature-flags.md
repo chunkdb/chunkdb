@@ -4,7 +4,7 @@ Manifests, images, and WAL headers carry three `u32` feature sets: `incompat`, `
 Unknown `incompat` bits refuse opening; unknown `ro_compat` bits permit only read-only opening; unknown `compat` bits may be ignored.
 The server opens read-write and therefore refuses either of the first two unknown sets; with `--read-only` it refuses only unknown `incompat` bits.
 
-<!-- Next free incompatibility bit is 0x2000. -->
+<!-- Next free incompatibility bit is 0x8000. -->
 
 | Bit mask | Feature | Scope and owned metadata |
 |---|---|---|
@@ -21,6 +21,7 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x400` | `write_tags` | Directory and tables own WRITE_TAG WAL TLVs. |
 | `0x800` | `wal_archive` | Directory owns continuous WAL archive chains. Archiving must be enabled explicitly. |
 | `0x1000` | `secondary_indexes` | Directory records explicit index activation. Tables with index definitions record option 17 or 18. |
+| `0x2000` | `catalog_apply` | Directory owns `chunkdb.follow`, the durable upstream position for APPLY CATALOG. |
 | `0x4000` | `wal_archive_time` | Directory owns the durable time floor for certified WAL archive bounds. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
