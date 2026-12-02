@@ -8,6 +8,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_set>
 #include <tuple>
@@ -107,6 +108,7 @@ int main() {
                     assert(geometry.LocalBlockIndex(x, y, z) == index++);
         assert(index == geometry.ChunkBlockCount());
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.BlockToChunk(1, 2); });
+        ExpectThrows<std::invalid_argument>([&] { (void)geometry.BlockToChunkAndIndex(1, 2); });
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.BlockToLocal(1, 2); });
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.LocalBlockIndex(1, 2); });
         ExpectThrows<std::out_of_range>([&] { (void)geometry.LocalBlockIndex(3, 0, 0); });
@@ -117,6 +119,8 @@ int main() {
                                  std::int64_t{8}, std::numeric_limits<std::int64_t>::max()}) {
             const auto chunk = geometry.BlockToChunk(value, value, value);
             const auto local = geometry.BlockToLocal(value, value, value);
+            const auto [combined_chunk, combined_index] = geometry.BlockToChunkAndIndex(value, value, value);
+            assert(combined_chunk == chunk && combined_index == geometry.LocalBlockIndex(local[0], local[1], local[2]));
             const std::array<std::int64_t, 3> axes{chunk.x, chunk.y, chunk.z};
             const std::array<std::uint32_t, 3> sides{3, 5, 7};
             for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -157,6 +161,7 @@ int main() {
     {
         const chunkdb::Geometry geometry(chunkdb::GeometryConfig{});
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.BlockToChunk(0, 0, 0); });
+        ExpectThrows<std::invalid_argument>([&] { (void)geometry.BlockToChunkAndIndex(0, 0, 0); });
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.BlockToLocal(0, 0, 0); });
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.LocalBlockIndex(0, 0, 0); });
         ExpectThrows<std::invalid_argument>([&] { (void)geometry.ChunkToLarge({0, 0, 1}); });
@@ -185,6 +190,15 @@ int main() {
         assert((chunkdb::ChunkCoord{1, 2, -1} < chunkdb::ChunkCoord{1, 2, 0}));
         assert((chunkdb::LargeChunkCoord{1, 2, 0} < chunkdb::LargeChunkCoord{1, 2, 1}));
         assert(chunkdb::ChunkCoordHash{}({1, 2}) == chunkdb::ChunkCoordHash{}({1, 2, 0}));
+    }
+    {
+        const chunkdb::Geometry geometry(chunkdb::GeometryConfig{.chunk_width_blocks = 3, .chunk_height_blocks = 5});
+        for (const auto value : {std::numeric_limits<std::int64_t>::min(), std::int64_t{-5}, std::int64_t{-1},
+                 std::int64_t{0}, std::int64_t{5}, std::numeric_limits<std::int64_t>::max()}) {
+            const auto [chunk, index] = geometry.BlockToChunkAndIndex(value, value);
+            const auto [x, y] = geometry.BlockToLocal(value, value);
+            assert(chunk == geometry.BlockToChunk(value, value) && index == geometry.LocalBlockIndex(x, y));
+        }
     }
     {
         chunkdb::test::ScopedTempDir temp("geometry-admission");
@@ -311,6 +325,18 @@ int main() {
         assert(chunkdb::BitCodec::ExtractBits(bytes, 7, 7) == "1110001");
         assert(chunkdb::BitCodec::IsBitString("010101"));
         assert(!chunkdb::BitCodec::IsBitString("10A1"));
+    }
+    {
+        const std::vector<std::uint8_t> bytes{0x96, 0xbf, 0x31};
+        const std::string_view expected = "011010011111110110001100";
+        for (std::size_t offset = 0; offset <= expected.size(); ++offset) {
+            for (std::size_t count = 0; count <= expected.size() - offset; ++count)
+                assert(chunkdb::BitCodec::ExtractBits(bytes, offset, count) == expected.substr(offset, count));
+        }
+        ExpectThrows<std::out_of_range>([&] { (void)chunkdb::BitCodec::ExtractBits(bytes, 23U, 2U); });
+        ExpectThrows<std::out_of_range>([&] {
+            (void)chunkdb::BitCodec::ExtractBits(bytes, 1U, std::numeric_limits<std::size_t>::max());
+        });
     }
 
     {

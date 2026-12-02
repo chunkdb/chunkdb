@@ -61,51 +61,35 @@ std::string ExtractBits(
         return {};
     }
     const std::size_t total_bits = data.size() * 8U;
-    if (bit_offset + bit_count > total_bits) {
+    if (bit_offset > total_bits || bit_count > total_bits - bit_offset) {
         throw std::out_of_range("bit range out of bounds");
     }
 
     std::string result(bit_count, '0');
     const auto& lut = ByteToBitCharsLsb();
 
-    std::size_t absolute_bit = bit_offset;
-    std::size_t out_index = 0;
-    std::size_t remaining = bit_count;
-
-    // Align to byte boundary first.
-    while (remaining > 0 && (absolute_bit % 8U) != 0U) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        const std::size_t bit_index = absolute_bit % 8U;
-        const std::uint8_t mask = static_cast<std::uint8_t>(1U << bit_index);
-        result[out_index++] = (data[byte_index] & mask) != 0U ? '1' : '0';
-        ++absolute_bit;
-        --remaining;
-    }
-
-    while (remaining >= 8U) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        std::uint8_t merged = 0U;
-        const std::size_t bit_index = absolute_bit % 8U;
-        if (bit_index == 0U) {
-            merged = data[byte_index];
-        } else {
-            const std::uint8_t lhs = static_cast<std::uint8_t>(data[byte_index] >> bit_index);
-            const std::uint8_t rhs = static_cast<std::uint8_t>(data[byte_index + 1U] << (8U - bit_index));
-            merged = static_cast<std::uint8_t>(lhs | rhs);
+    const auto* in = data.data() + bit_offset / 8U;
+    auto* out = result.data();
+    const auto shift = bit_offset % 8U;
+    const auto whole = bit_count / 8U;
+    if (shift == 0U) {
+        for (std::size_t i = 0; i < whole; ++i)
+            std::memcpy(out + 8U * i, lut[in[i]].data(), 8U);
+    } else {
+        for (std::size_t i = 0; i < whole; ++i) {
+            const auto window = static_cast<unsigned>(in[i]) | (static_cast<unsigned>(in[i + 1U]) << 8U);
+            const auto byte = static_cast<std::uint8_t>(window >> shift);
+            std::memcpy(out + 8U * i, lut[byte].data(), 8U);
         }
-        std::memcpy(result.data() + out_index, lut[merged].data(), 8U);
-        absolute_bit += 8U;
-        out_index += 8U;
-        remaining -= 8U;
     }
 
-    while (remaining > 0) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        const std::size_t bit_index = absolute_bit % 8U;
-        const std::uint8_t mask = static_cast<std::uint8_t>(1U << bit_index);
-        result[out_index++] = (data[byte_index] & mask) != 0U ? '1' : '0';
-        ++absolute_bit;
-        --remaining;
+    const auto tail = bit_count % 8U;
+    if (tail != 0U) {
+        // At the end of the payload there may be no next byte.
+        auto window = static_cast<unsigned>(in[whole]);
+        if (shift + tail > 8U) window |= static_cast<unsigned>(in[whole + 1U]) << 8U;
+        const auto byte = static_cast<std::uint8_t>(window >> shift);
+        std::memcpy(out + 8U * whole, lut[byte].data(), tail);
     }
     return result;
 }

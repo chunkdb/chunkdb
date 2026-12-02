@@ -235,6 +235,28 @@ std::shared_ptr<const void> ChunkStore::TakeChunkFromCacheForTests(std::int64_t 
     return chunk;
 }
 
+std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetPointReadChunk(const ChunkCoord& chunk_coord) {
+    std::shared_ptr<RegularChunk> chunk;
+    if (access_mode_ == AccessMode::kReadWrite) {
+        const auto large_coord = geometry_.ChunkToLarge(chunk_coord);
+        const std::lock_guard registry(large_chunks_mutex_);
+        const auto found = large_chunks_.find(large_coord);
+        if (found != large_chunks_.end()) {
+            auto& large = *found->second;
+            // The registry owns this container until both locks are released.
+            // Never wait for its mutex while holding the registry on this path.
+            const std::unique_lock container(large.mutex, std::try_to_lock);
+            if (container.owns_lock()) {
+                const auto resident = large.chunks.find(chunk_coord);
+                if (resident != large.chunks.end()) chunk = resident->second;
+            }
+        }
+    }
+    if (!chunk) return GetOrLoadRegularChunk(chunk_coord);
+    TouchChunk(chunk);
+    return chunk;
+}
+
 std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
     const std::function<void()>& read_checkpoint,
     std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop) {

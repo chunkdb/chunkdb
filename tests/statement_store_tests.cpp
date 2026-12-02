@@ -652,6 +652,69 @@ std::atomic<std::int64_t> fake_clock_ms{0};
 StatementControl::Clock::time_point FakeNow() noexcept {
     return StatementControl::Clock::time_point(std::chrono::milliseconds(fake_clock_ms.load()));
 }
+
+void WarmPointReadChecksCancellationAndDeadline() {
+    test::ScopedTempDir dir("chunkdb-stop-warm-point");
+    ChunkStore store(Config(dir.path(), DurabilityMode::kRelaxed));
+    store.SetBlockBits(0, 0, "1000");
+    for (const auto reason : {StatementStopReason::kCancelled, StatementStopReason::kTimeout}) {
+        fake_clock_ms.store(0);
+        StatementControl control(FakeNow(), reason == StatementStopReason::kTimeout ? 1U : 0U, &FakeNow);
+        assert(control.Start());
+        if (reason == StatementStopReason::kCancelled) assert(control.RequestStop(reason));
+        else fake_clock_ms.store(1);
+        bool stopped = false;
+        {
+            ScopedStatementControl context(&control);
+            try { (void)store.GetBlockBits(0, 0); }
+            catch (const StatementStoppedError& error) { stopped = error.reason() == reason; }
+        }
+        assert(stopped);
+        // Unwinding the check must release the shared lock on every platform.
+        const auto chunk = FeatureActivationTestAccess::Resident(store);
+        assert(chunk->mutex.try_lock());
+        chunk->mutex.unlock();
+        assert(store.GetBlockBits(0, 0) == "1000");
+    }
+}
+
+void WarmPointReadQueuesBehindWriter() {
+    test::ScopedTempDir dir("chunkdb-warm-point-writer-priority");
+    ChunkStore store(Config(dir.path(), DurabilityMode::kRelaxed));
+    store.SetBlockBits(0, 0, "1000");
+    const auto chunk = FeatureActivationTestAccess::Resident(store);
+    std::shared_lock initial_reader(chunk->mutex);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto writer = std::async(std::launch::async, [&] {
+        std::unique_lock lock(chunk->mutex);
+        entered.set_value();
+        release.get_future().wait();
+    });
+    StatementChunkLockTestAccess::WaitWriter(chunk->mutex);
+
+    StatementControl cancelled(StatementControl::Clock::now(), 0U);
+    assert(cancelled.Start());
+    auto stopped = std::async(std::launch::async, [&] {
+        ScopedStatementControl context(&cancelled);
+        try { (void)store.GetBlockBits(0, 0); }
+        catch (const StatementStoppedError& error) { return error.reason() == StatementStopReason::kCancelled; }
+        return false;
+    });
+    StatementChunkLockTestAccess::WaitBlocked(chunk->mutex, 2U);
+    assert(cancelled.RequestStop(StatementStopReason::kCancelled));
+    assert(stopped.wait_for(5s) == std::future_status::ready && stopped.get());
+
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    StatementChunkLockTestAccess::WaitBlocked(chunk->mutex, 2U);
+    initial_reader.unlock();
+    assert(entered.get_future().wait_for(5s) == std::future_status::ready);
+    assert(reader.wait_for(0s) != std::future_status::ready);
+    release.set_value();
+    writer.get();
+    assert(reader.get() == "1000");
+}
+
 // Leaves chunk (0, 0) of a relaxed store with background maintenance in a
 // checkpoint that writes and syncs its files without the chunk lock, so
 // its mark stays set until ResumeCheckpointBeforeWalRemovalForTests.
@@ -1041,6 +1104,8 @@ int main(int argc, char** argv) {
     CancellationInterruptsUserReplacementAdmission();
     CancellationInterruptsContendedChunkAdmission();
     CancellationRacesChunkAdmissionRelease();
+    WarmPointReadChecksCancellationAndDeadline();
+    WarmPointReadQueuesBehindWriter();
     CancellationInterruptsBackupAdmission();
     CheckpointFilesWaitStops();
     CheckpointFilesWaitHonorsTxnDuration();

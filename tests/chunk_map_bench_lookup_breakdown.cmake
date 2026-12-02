@@ -41,6 +41,10 @@ foreach(hash IN ITEMS seeded legacy)
     require_line("summary metric=coord_hash side=one runs=${query_runs} ${timing} hash=${hash}")
 endforeach()
 require_line("summary metric=coord_control side=one runs=${query_runs} ${timing}")
+foreach(stage IN ITEMS point_address_split point_address_combined flat_lookup_pinned flat_lookup_handoff
+        shared_payload_lock packed_bit_read)
+    require_line("summary metric=${stage} side=one runs=${query_runs} ${timing}")
+endforeach()
 
 foreach(map IN ITEMS large regular)
     string(REGEX MATCH "bucket map=${map} side=one index=[0-9]+ count=([0-9]+) occupants=1 predecessors=0 hash=seeded layout=head"

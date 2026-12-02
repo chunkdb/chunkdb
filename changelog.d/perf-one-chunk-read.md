@@ -1,0 +1,1 @@
+- Reduce warm point-read overhead in resident chunk lookup, coordinate conversion and packed-bit decoding (#324)

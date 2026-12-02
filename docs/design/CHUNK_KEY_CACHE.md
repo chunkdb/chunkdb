@@ -457,11 +457,11 @@ The second window shows a paired 41.00 ns/op one-chunk read increase and a 1.85 
 | Enter and exit the payload lock | Pre-seeding used a native shared lock on Linux. Main takes and releases an internal `std::mutex` at both entry and exit, updates the reader count, and checks for a waiting writer and for waiters to wake. It also goes through `LockStatementChunkShared` and checks the thread-local statement context. Expect an extra low-tens-of-ns synchronization cost on hot uncontended hits, plus a few cycles of control work. With no active statement, the check reads no clock and takes no control mutex. |
 | Check presence and extract bits | The same presence test and `BitCodec::ExtractBits`, with a 15-character result that fits the measured library's inline string buffer. Feed producer registration and version reservation belong to writes. Image or WAL decoding, version recovery and generation refresh are outside this warm writable hit. |
 
-The current candidate replaces the plain payload-lock fast path with an acquire CAS and a release atomic decrement. Explicit deadline and stop-aware acquisitions enter the wait routine, with sleeping and waking serialized by its wait mutex. The state word includes waiting-writer priority and the existing MinGW single-reader restriction. The seeded registries and cache owner lifetimes remain in use. This change targets the engine `read` window and also changes `write` payload locking. The `lookup` replica has no payload lock. [Payload lock](../../include/chunkdb/chunk_store.hpp#L67), [wait and cancellation](../../src/statement_control.cpp#L218), [read](../../src/block_ops.cpp#L86), [cache locking](../../src/chunk_cache.cpp#L98).
+#426 replaced the plain payload-lock fast path with an acquire CAS and a release atomic decrement. Explicit deadline and stop-aware acquisitions enter the wait routine, with sleeping and waking serialized by its wait mutex. The state word includes waiting-writer priority and the existing MinGW single-reader restriction. The change applies to the engine `read` and `write` windows. The `lookup` replica has no payload lock. [Payload lock](../../include/chunkdb/chunk_store.hpp#L67), [wait and cancellation](../../src/statement_control.cpp#L218).
 
 Both the store and replica use the same inner and outer coordinate hashers. They now compute the rotated contribution for `z = 0` when deriving the salts. Each zero-depth hash loads that value and skips one finalizer and rotation. A two-stage 2D lookup skips four integer multiplies plus their shifts and XORs. The conditional selects the full mix for nonzero `z`. Both routes produce the original seeded hash bits, including the fold on 32-bit builds, so bucket placement and exact key comparisons remain the same. [Coordinate hashers](../../include/chunkdb/types.hpp#L50).
 
-Compare separate Release binaries built with matching options and the same benchmark source. For an isolated comparison, use the engine at the branch's base revision `eef2f42c` as the baseline. For a current-main check, build the engine at the merge target. In either case, copy only the two benchmark files below into the scratch baseline checkout before building `chunkdb_chunk_map_bench`. `MAIN_BIN` and `BRANCH_BIN` are the directories containing the resulting binaries.
+For the #426 comparison, build separate Release binaries with matching options and the same benchmark source. The isolated baseline was `eef2f42c` and the merge target was the current-main baseline. In either case the scratch baseline checkout used the two benchmark files from #426. `MAIN_BIN` and `BRANCH_BIN` are the directories containing the resulting binaries.
 
 ```sh
 cp "$BRANCH_SRC/bench/chunk_map_bench.cpp" "$BRANCH_SRC/bench/chunk_map_bench_args.hpp" "$MAIN_SRC/bench/"
@@ -479,4 +479,30 @@ The opt-in `--mixed-3d` profile uses 8 × 3 × 4 large chunks and 16 × 16 × 1 
 ```sh
 taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --mixed-3d --chunks 256 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
 taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --mixed-3d --chunks 256 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
+```
+
+#### Warm point reads after #426
+
+The 167.0 ns/op read includes #426's atomic payload lock. The earlier mutex-at-entry-and-exit description applies to the engine in wsec67. The 52.3 ns/op lookup is the two-registry replica, and the two medians cover different work. The read path uses `GetBlockBits`, then checks the returned string against the expected value inside the benchmark window. [Read window](../../bench/chunk_map_bench.cpp), [point operations](../../src/block_ops.cpp).
+
+| Step | Source-level cost and change |
+| --- | --- |
+| Validate and resolve the block address | The bit-layout check runs first. #426 obtains the chunk and local address in separate calls, repeating division over the same coordinates, and validates the local address again when computing its linear index. `BlockToChunkAndIndex` obtains the quotient and remainder together per axis and uses the local positions, which are within bounds by construction. |
+| Convert to the large coordinate, probe both registries and pin the result | Two large-coordinate divisions in 2D, two seeded hash and slot probes, and two cache mutex acquisitions and releases. The writable point-read hit now tries the container mutex under the registry mutex and pins only the regular chunk. The container mutex is released first, so the registry protects its object through unlock. Cold and contended reads can repeat the probe in the ordinary loader after the locks are released. Read-only stores use the loader for generation refresh. |
+| Update eviction recency | One relaxed fetch-add on the shared access clock and one relaxed store on the pinned chunk. Eviction checks regular owners before removal and still sees the point read's pin. |
+| Acquire and release shared payload access | One successful acquire CAS and one release fetch-sub on an uncontended read. The read checks the thread-local pointer after acquisition and calls `StatementControl::Check` only when a statement is active. Contention enters the same stop-aware wait routine as before. The lock state and platform reader limit come from the same `RegularChunkMutex`. |
+| Check presence and return 15 bits | A presence-bitmap test, bounds checking and the bit-string result. Bit extraction now looks up one eight-character group and one tail for a 15-bit result, combining adjacent bytes when the start is unaligned. The measured library holds the result inline. |
+
+Run the six-window command with each build's own benchmark source. Run eight fresh pinned pairs, alternating which build runs first. Compare the per-process medians and the paired differences for all six windows. The absolute goals are 51.5 ns/op for lookup one and 136 ns/op for read one. Compare the many-side windows and both write windows with post-#426 main for regressions. The new flat replica follows the point read's one-owner handoff. The `flat_lookup_pinned` control retains the previous two-owner path.
+
+```sh
+taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
+taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
+```
+
+Run the breakdown separately with a common recorded replica seed. Compare `point_address_split` with `point_address_combined` and `flat_lookup_pinned` with `flat_lookup_handoff` within the branch. It alternates the controls' order. `shared_payload_lock` times the uncontended lock pair on a standalone lock. `packed_bit_read` times extraction from the populated chunk's copied payload. These stage windows measure individual work in their own loops. Use the engine's `read` row for end-to-end acceptance. The breakdown seed selects replica placement and the engine continues to choose its seed from the OS.
+
+```sh
+taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
+taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
 ```
