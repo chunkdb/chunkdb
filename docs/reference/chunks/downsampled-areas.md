@@ -2,7 +2,7 @@
 
 `SCALE k USING reduction` returns each populated chunk as a downsampled form: every group of k blocks on each active axis becomes one sample.
 k must be positive and divide every chunk side, so a group never crosses a chunk edge; a chunk of 16 x 16 blocks with `SCALE 4` has 4 x 4 samples.
-Each chunk is reduced on its own, so the area can hold any number of chunks.
+Each chunk is reduced on its own. The usual [area limits](paging-limits.md#limits) apply.
 A sample is present when a block of its group is present; samples are numbered like blocks, with each side divided by k.
 Each projected column, or every block column without COLUMNS, takes the value of one present block of the group:
 

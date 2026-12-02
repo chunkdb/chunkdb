@@ -120,6 +120,7 @@ void RequireValidLineage(const StoreManifest& manifest) {
 void DecodeLineage(StoreManifest* manifest) {
     std::optional<StoreId> parent;
     std::optional<std::uint64_t> fork;
+    bool partial_restore = false;
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto length = ReadLe16(manifest->options, at + 2U);
@@ -132,7 +133,10 @@ void DecodeLineage(StoreManifest* manifest) {
                 parent->size(), parent->begin());
         } else if (type == kOptionForkRevision) {
             if (fork) throw std::runtime_error("lineage fork revision appears twice");
-            if (length != 8U) throw std::runtime_error("lineage fork revision has invalid length");
+            partial_restore = length == 9U;
+            if (length != 8U && !partial_restore) throw std::runtime_error("lineage fork revision has invalid length");
+            if (partial_restore && manifest->options[next - 1U] != 1U)
+                throw std::runtime_error("lineage partial restore marker is invalid");
             fork = ReadLe64(manifest->options, at + 4U);
         }
         at = next;
@@ -140,11 +144,11 @@ void DecodeLineage(StoreManifest* manifest) {
     if (parent.has_value() != fork.has_value())
         throw std::runtime_error("lineage parent epoch and fork revision must both be present");
     if (!parent) return;
-    manifest->lineage = TableLineage{*parent, *fork};
+    manifest->lineage = TableLineage{*parent, *fork, partial_restore};
     try { RequireValidLineage(*manifest); }
     catch (const std::invalid_argument& e) { throw std::runtime_error(e.what()); }
     std::vector<std::uint8_t> options;
-    options.reserve(manifest->options.size() - 32U);
+    options.reserve(manifest->options.size() - (partial_restore ? 33U : 32U));
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto next = at + kOptionEntryHeaderSize + ReadLe16(manifest->options, at + 2U);
@@ -431,7 +435,8 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     const bool with_prefix = std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
         [](const auto& index) { return index.prefix != 0U; });
     const auto indexes = EncodeIndexDefinitions(manifest, with_prefix);
-    const auto owned_bytes = (manifest.lineage ? 32U : 0U) + (manifest.commit_owner ? 44U : 0U)
+    const auto owned_bytes = (manifest.lineage ? (manifest.lineage->partial_restore ? 33U : 32U) : 0U)
+        + (manifest.commit_owner ? 44U : 0U)
         + (manifest.follower ? 12U : 0U) + (manifest.name_floor != 0U ? 12U : 0U)
         + (indexes.empty() ? 0U : kOptionEntryHeaderSize + indexes.size());
     if (manifest.options.size() > kStoreManifestMaxSize - owned_bytes)
@@ -466,7 +471,15 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
         WriteLe16(bytes, kOptionParentEpoch);
         WriteLe16(bytes, static_cast<std::uint16_t>(manifest.lineage->parent_epoch.size()));
         bytes.insert(bytes.end(), manifest.lineage->parent_epoch.begin(), manifest.lineage->parent_epoch.end());
-        AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
+        if (manifest.lineage->partial_restore) {
+            // Older readers reject this length before they can resume at the fork.
+            WriteLe16(bytes, kOptionForkRevision);
+            WriteLe16(bytes, 9U);
+            WriteLe64(bytes, manifest.lineage->fork_revision);
+            bytes.push_back(1U);
+        } else {
+            AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
+        }
     }
     AppendOwnerScope(bytes, kOptionCommitOwnerScope, manifest.commit_owner);
     if (manifest.follower) AppendOption(bytes, kOptionFollower, *manifest.follower);

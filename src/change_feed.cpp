@@ -1137,7 +1137,7 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     std::lock_guard lock(mutex_);
     if (error_) std::rethrow_exception(error_);
     result->position_ = options.after.value_or(FeedPosition{epoch_, Watermark()});
-    if (lineage_ && result->position_.epoch == lineage_->parent_epoch &&
+    if (lineage_ && !lineage_->partial_restore && result->position_.epoch == lineage_->parent_epoch &&
         result->position_.revision <= lineage_->fork_revision) result->position_.epoch = epoch_;
     const auto& history = options.replication ? replication_ : ordinary_;
     if (options.replication && replication_started_empty_ && result->position_ == FeedPosition{epoch_, 0U})

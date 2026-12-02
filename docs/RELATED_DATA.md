@@ -1,7 +1,7 @@
 # Related data
 
 chunkdb does not join tables.
-Each statement addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
+Each data query addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
 
 For lookups within one table, index a block column and use GET BLOCKS WHERE. Text and bytes indexes use a declared PREFIX length.
 
@@ -97,7 +97,7 @@ source_version = 2
 ```
 
 In a running application, use SCAN CHUNKS WITH DATA to seed the table. For later slot changes, skip revisions already applied to that chunk. Otherwise compute the summary from GET CHUNK, using a null height for an emptied chunk.
-Write the height and its source version in one SET BLOCK and ACK only after it succeeds. `fsync-wal` makes both values durable before success. With a relaxed destination, wait for a successful [FLUSH WAL](durability/flush-wal.md) before ACK.
+Write each chunk's height and source version in one SET BLOCK. Durably apply the summary for every chunk affected by a slot revision before acknowledging that revision. One source transaction can change several chunks at the same revision. `fsync-wal` makes each summary durable before SET BLOCK succeeds. With a relaxed destination, wait for a successful [FLUSH WAL](durability/flush-wal.md) after all the summaries for that revision are written, then ACK.
 Readers see the last applied summary, which can lag behind `terrain`. The stored version lets a restarted consumer skip changes it already applied. If the slot is lost, follow [Resume a consumer](FEED_RESUME.md).
 
 

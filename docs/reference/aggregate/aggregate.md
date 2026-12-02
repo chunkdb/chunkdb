@@ -17,7 +17,7 @@ A function is `COUNT(*)`, `SUM(column)`, `MIN(column)`, `MAX(column)` or `AVG(co
 - `BLOCKS`: only the blocks from one corner to the other, in block coordinates, as in [GET BLOCKS](../chunks/chunk-statements.md#arguments).
 - `COUNT(*)`: the present blocks.
 - `SUM`, `MIN`, `MAX`, `AVG`: a block column of an integer (`uN`, `iN`) or float (`f32`, `f64`) type.
-- Each function appears at most once.
+- Each function and argument combination appears at most once. For example, `SUM(a), SUM(b)` is valid.
 - WHERE and BY CHUNK may appear in either order, once each.
 - `WHERE`: a [condition](../../cql/conditions.md#conditions); only present blocks for which it is true count, and a block where it is false or NULL is skipped.
 - `BY CHUNK`: one result row per chunk instead of one result for all chunks.
