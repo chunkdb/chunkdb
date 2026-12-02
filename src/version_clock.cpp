@@ -51,6 +51,11 @@ constexpr std::uint64_t ReservationBatch(std::uint64_t start, DurabilityMode dur
         ? kRelaxedVersionClockBatch : kVersionClockBatch;
 }
 
+constexpr std::uint64_t OpeningVersionFloor(std::uint64_t directory_floor, std::uint64_t name_floor) noexcept {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    return std::max(directory_floor, name_floor == max ? max : name_floor + 1U);
+}
+
 // Persisted version-clock bookkeeping format (data_dir/chunkdb.version). The
 // record is exactly kVersionClockRecordSize bytes:
 //   [0, 4)   magic "CKVR"
@@ -326,9 +331,7 @@ void ChunkStore::RaiseVersionClockToFloor() {
     // it or above its own name floor, which its unchanged chunks report.
     // A directory floor left by DROP can exhaust the clock. Persist the
     // lower bound even if a batch no longer fits, so the table can open for reads.
-    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-    const auto above_name_floor = name_floor_ == max ? max : name_floor_ + 1U;
-    const auto floor = std::max(initial_version_floor_, above_name_floor);
+    const auto floor = OpeningVersionFloor(initial_version_floor_, name_floor_);
     opened_clock_ = version_clock_.load(std::memory_order_relaxed);
     first_version_clock_ = std::max(opened_clock_, floor);
     if (first_version_clock_ == opened_clock_) return;
@@ -347,7 +350,8 @@ void ChunkStore::RaiseVersionClockToFloor() {
 void ChunkStore::PrimeVersionClock() {
     // The startup owner has exclusive access and no client can issue a
     // token yet. Move the first required reservation off the request path.
-    const auto next = version_clock_.load(std::memory_order_relaxed);
+    const auto next = std::max(version_clock_.load(std::memory_order_relaxed),
+        OpeningVersionFloor(initial_version_floor_, name_floor_));
     if (next >= version_clock_ceiling_.load(std::memory_order_relaxed) &&
         next <= kLastVersionReservationStart) {
         std::unique_lock lock(version_clock_mutex_);

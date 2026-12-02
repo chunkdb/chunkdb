@@ -518,7 +518,7 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
         if (expected_version || if_absent) {
             AwaitStatementChunkFilesLocked(lock, *regular_chunk);
         } else {
-            AwaitChunkBacklogLocked(lock, *regular_chunk);
+            AwaitChunkBacklogLocked(lock, chunk_coord, *regular_chunk);
         }
         if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
@@ -579,7 +579,7 @@ ChunkMutationResult ChunkStore::TransformChunkStateImpl(const ChunkCoord& coord,
         if (conditional) {
             AwaitStatementChunkFilesLocked(lock, *chunk);
         } else {
-            AwaitChunkBacklogLocked(lock, *chunk);
+            AwaitChunkBacklogLocked(lock, coord, *chunk);
         }
         if (expected_version && ReportedVersion(chunk->version) != *expected_version)
             return {.ok = false, .version = ReportedVersion(chunk->version)};

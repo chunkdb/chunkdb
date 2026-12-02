@@ -152,7 +152,7 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
 | `--background-maintenance` | off | Enable background eviction and extend background checkpoint scheduling to additional write paths. Ordinary relaxed writes already schedule due checkpoints on shared workers. |
 | `--maintenance-workers` | `8` | Positive worker count shared by background maintenance and parallel per-table `FLUSH WAL` barriers. |
-| `--background-checkpoint-queue-limit` | `4096` | Per-table queue for deferred checkpoints. Queue saturation or excessive pending checkpoint work can force inline checkpointing. |
+| `--background-checkpoint-queue-limit` | `4096` | Per-table queue saturation threshold for write paths that can checkpoint inline. Ordinary relaxed writes retain at most one queued checkpoint per resident chunk even after this threshold. |
 | `--cache-max-bytes` | `0` | Shared cache limit in bytes across all tables, beside `--max-loaded-chunks`; `0` sets none. |
 | `--min-free-disk-bytes` | `0` | Data writes answer `DISK_FULL` while the file system of `--data-dir` has fewer bytes available; `0` turns the check off. |
 | `--disk-check-ms` | `1000` | 1–86400000 ms between samples of free space and of the files of tables with `max_disk_bytes`. |

@@ -1,1 +1,2 @@
 - Schedule ordinary relaxed server checkpoints on maintenance workers and increase the revision reserve ahead of a clock sync. (#437)
+- Keep ordinary relaxed checkpoints queued through saturation and backup admission. Refuse writes at the queued chunk's backlog bound before applying them. (#437)

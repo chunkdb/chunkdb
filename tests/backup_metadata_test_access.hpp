@@ -47,6 +47,11 @@ struct BackupTestAccess {
     static void WaitForGateWaiter(ChunkStore& store) {
         WaitGate(store.backup_maintenance_mutex_, false, nullptr);
     }
+    static void WaitForDeferredCheckpoint(ChunkStore& store) {
+        auto& gate = store.backup_maintenance_mutex_;
+        std::unique_lock lock(gate.mutex_);
+        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_notify_ != nullptr; }));
+    }
     static void WaitMetadata(TableCatalog& catalog, bool shared, const std::exception_ptr* failure = nullptr) {
         WaitGate(catalog.backup_metadata_gate_, shared, failure);
     }

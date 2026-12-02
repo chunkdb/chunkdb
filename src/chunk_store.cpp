@@ -568,6 +568,11 @@ ChunkStore::ChunkStore(StoreConfig config)
         RecoverTransactionIntents(true);
         RecoverConditionalRollbackIntents(true);
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
+        if (relaxed_write_maintenance_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
+            // Reserving tokens changes no chunk artifacts. Do it before an
+            // I/O failure could strand a clean table in an odd session.
+            PrimeVersionClock();
+        }
         InitializeSnapshotGeneration(store_preexisting);
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
             // Persist the barrier durability floor conservatively across
@@ -587,9 +592,6 @@ ChunkStore::ChunkStore(StoreConfig config)
             RaiseVersionClockToFloor();
         }
         InitializeSecondaryIndexes(manifest);
-        if (relaxed_write_maintenance_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
-            PrimeVersionClock();
-        }
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
             config.wal_archive && access_mode_ == AccessMode::kReadWrite);

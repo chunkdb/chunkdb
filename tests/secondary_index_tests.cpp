@@ -96,6 +96,7 @@ struct TableIndexTestAccess {
         return lock.owns_lock();
     }
     static void CheckpointEvictedChunk(ChunkStore& store, const ChunkCoord& coord) {
+        const std::shared_lock admission(store.backup_maintenance_mutex_);
         store.RunBackgroundCheckpoint(coord);
     }
     static std::weak_ptr<TableSecondaryIndexes> ReadOnlyIndexOwner(ChunkStore& store) {

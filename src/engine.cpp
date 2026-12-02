@@ -925,6 +925,8 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     // decides.
     if (dynamic_cast<const ChunkCacheFullError*>(&error))
         return Protocol::Error("BUSY", error.what(), {{"reason", "large_chunk_cache_full"}});
+    if (dynamic_cast<const CheckpointBacklogError*>(&error))
+        return Protocol::Error("BUSY", error.what(), {{"reason", "checkpoint_backlog"}});
     if (const auto* full = dynamic_cast<const DiskFullError*>(&error)) {
         // min_free_disk names available and limit; max_disk_bytes names
         // table, used and limit.

@@ -1,4 +1,6 @@
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,7 +41,8 @@ void ChunkStore::StartMaintenanceThread() {
     maintenance_pool_ = resources_->MaintenanceWorkers();
     maintenance_task_ = maintenance_pool_->MakeTask([this] { return MaintenanceStep(); });
     maintenance_stop_.store(false, std::memory_order_release);
-    if (maintenance_eviction_requested_ && !maintenance_pool_->Notify(maintenance_task_))
+    if ((!maintenance_checkpoint_queue_.empty() || maintenance_eviction_requested_) &&
+        !maintenance_pool_->Notify(maintenance_task_))
         maintenance_eviction_requested_ = false;
 }
 
@@ -93,15 +96,11 @@ bool ChunkStore::EnqueueBackgroundEviction(bool defer_while_stopped) {
 }
 
 bool ChunkStore::MaintenanceStep() {
-    ChunkCoord chunk_coord{};
     bool have_checkpoint = false;
     bool run_eviction = false;
     {
         std::lock_guard lock(maintenance_mutex_);
         if (!maintenance_checkpoint_queue_.empty()) {
-            chunk_coord = maintenance_checkpoint_queue_.front();
-            maintenance_checkpoint_queue_.erase(maintenance_checkpoint_queue_.begin());
-            maintenance_checkpoint_queued_keys_.erase(chunk_coord);
             have_checkpoint = true;
         } else if (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed)) {
             maintenance_eviction_requested_ = false;
@@ -112,7 +111,25 @@ bool ChunkStore::MaintenanceStep() {
     }
 
     if (have_checkpoint) {
-        RunBackgroundCheckpoint(chunk_coord);
+        // Leave the job queued until admission opens. The gate schedules
+        // another turn when the backup releases it, without tying up a
+        // pool worker or acquiring a chunk lock while blocked. The gate's
+        // callback takes maintenance_mutex_, so enter it without that lock.
+        if (!backup_maintenance_mutex_.TryLockSharedOrNotify([](void* store) {
+                static_cast<ChunkStore*>(store)->WakeBackgroundCheckpoints();
+            }, this)) return false;
+        const std::shared_lock admission(backup_maintenance_mutex_, std::adopt_lock);
+        std::optional<ChunkCoord> chunk_coord;
+        {
+            std::lock_guard lock(maintenance_mutex_);
+            // Eviction can remove the previously selected entry.
+            if (!maintenance_checkpoint_queue_.empty()) {
+                chunk_coord = maintenance_checkpoint_queue_.front();
+                maintenance_checkpoint_queue_.pop_front();
+                maintenance_checkpoint_queued_keys_.erase(*chunk_coord);
+            }
+        }
+        if (chunk_coord) RunBackgroundCheckpoint(*chunk_coord);
     } else if (run_eviction) {
         // MaybeEvictChunks flushes/checkpoints dirty chunks and can throw
         // on a transient I/O error or when the store is already fail-closed
@@ -151,7 +168,7 @@ bool ChunkStore::MaintenanceStep() {
         (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed));
 }
 
-bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord) {
+bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool retain_if_full) {
     {
         std::lock_guard lock(maintenance_mutex_);
         if (maintenance_stop_.load(std::memory_order_relaxed) || !maintenance_task_) {
@@ -160,23 +177,40 @@ bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord) {
         if (maintenance_checkpoint_queued_keys_.contains(chunk_coord)) {
             return true;
         }
-        if (maintenance_checkpoint_queue_.size() >= background_checkpoint_queue_limit_) {
+        if (!retain_if_full && maintenance_checkpoint_queue_.size() >= background_checkpoint_queue_limit_) {
             stats_background_queue_full_inline_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        maintenance_checkpoint_queued_keys_.insert(chunk_coord);
-        try { maintenance_checkpoint_queue_.push_back(chunk_coord); }
-        catch (const std::exception&) {
-            maintenance_checkpoint_queued_keys_.erase(chunk_coord);
+        const auto queued = maintenance_checkpoint_queue_.insert(maintenance_checkpoint_queue_.end(), chunk_coord);
+        try {
+            maintenance_checkpoint_queued_keys_.emplace(chunk_coord, queued);
+        } catch (const std::exception&) {
+            maintenance_checkpoint_queue_.erase(queued);
             throw;
         }
         if (!maintenance_pool_->Notify(maintenance_task_)) {
-            maintenance_checkpoint_queue_.pop_back();
+            maintenance_checkpoint_queue_.erase(queued);
             maintenance_checkpoint_queued_keys_.erase(chunk_coord);
             return false;
         }
     }
     return true;
+}
+
+void ChunkStore::ForgetQueuedCheckpoint(const ChunkCoord& chunk_coord) {
+    std::lock_guard lock(maintenance_mutex_);
+    const auto queued = maintenance_checkpoint_queued_keys_.find(chunk_coord);
+    if (queued == maintenance_checkpoint_queued_keys_.end()) return;
+    maintenance_checkpoint_queue_.erase(queued->second);
+    maintenance_checkpoint_queued_keys_.erase(queued);
+}
+
+void ChunkStore::WakeBackgroundCheckpoints() {
+    std::lock_guard lock(maintenance_mutex_);
+    if (!maintenance_stop_.load(std::memory_order_relaxed) && maintenance_task_ &&
+        (!maintenance_checkpoint_queue_.empty() || maintenance_eviction_requested_)) {
+        (void)maintenance_pool_->Notify(maintenance_task_);
+    }
 }
 
 void ChunkStore::DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept {
@@ -202,15 +236,14 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
             chunk = GetOrLoadRegularChunk(chunk_coord);
         }
     } catch (const std::exception& e) {
-        // A lookup failure drops this dequeued checkpoint; the next eligible
-        // write re-checkpoints inline, but surface the error rather than
-        // swallowing it silently.
+        // A lookup failure drops this dequeued attempt. A later eligible
+        // write can request another checkpoint.
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
         LogBestEffort([&]() {
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "background checkpoint lookup failed; dequeued request dropped, next write retries inline",
+                "background checkpoint lookup failed; dequeued request dropped",
                 {
                     {"chunk_x", std::to_string(chunk_coord.x)},
                     {"chunk_y", std::to_string(chunk_coord.y)},
@@ -224,7 +257,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "background checkpoint lookup failed; dequeued request dropped, next write retries inline",
+                "background checkpoint lookup failed; dequeued request dropped",
                 {
                     {"chunk_x", std::to_string(chunk_coord.x)},
                     {"chunk_y", std::to_string(chunk_coord.y)},
@@ -274,17 +307,18 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
                 });
             }
         }
-        if (IsCheckpointDue(chunk)) (void)EnqueueBackgroundCheckpoint(chunk_coord);
+        if (IsCheckpointDue(chunk))
+            (void)EnqueueBackgroundCheckpoint(chunk_coord, /*retain_if_full=*/relaxed_write_maintenance_);
     } catch (const std::exception& e) {
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
-        // The next eligible write to this chunk retries the checkpoint
-        // inline so the failure reaches a caller deterministically.
+        // The next eligible write resubmits a relaxed server checkpoint.
+        // Inline-capable paths can also try again in the caller.
         chunk->background_checkpoint_failed = true;
         LogBestEffort([&]() {
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "background checkpoint failed; next write retries inline",
+                "background checkpoint failed; keeping it due",
                 {
                     {"chunk_x", std::to_string(chunk_coord.x)},
                     {"chunk_y", std::to_string(chunk_coord.y)},
@@ -298,7 +332,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "background checkpoint failed; next write retries inline",
+                "background checkpoint failed; keeping it due",
                 {
                     {"chunk_x", std::to_string(chunk_coord.x)},
                     {"chunk_y", std::to_string(chunk_coord.y)},

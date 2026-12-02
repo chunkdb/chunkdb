@@ -260,6 +260,30 @@ void SetFailpoint(const char* key) {
 #endif
 }
 
+void TestFailedStartupReservationLeavesCleanTableReadable() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-version-clock-failed-open");
+    auto config = Config(dir.path());
+    config.relaxed_write_maintenance = true;
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+    }
+    const auto snapshot = dir.path() / "chunkdb.snapshot";
+    const auto closed_session = chunkdb::LoadFile(snapshot);
+    SetFailpoint("CHUNKDB_FAILPOINT_VERSION_EXTENSION_AFTER_REPLACE_BEFORE_DIR_SYNC_ONCE");
+    bool failed = false;
+    try {
+        chunkdb::ChunkStore writer(config);
+    } catch (const std::runtime_error& error) {
+        failed = std::string_view(error.what()).starts_with("injected atomic write failure after replace before directory sync");
+    }
+    assert(failed);
+    config.access_mode = chunkdb::AccessMode::kReadOnly;
+    chunkdb::ChunkStore reader(config);
+    assert(chunkdb::LoadFile(snapshot) == closed_session);
+    assert(reader.GetBlockBits(0, 0) == "10101");
+}
+
 void TestFailedDirectorySyncKeepsPreviousCeiling() {
     chunkdb::test::ScopedTempDir dir("chunkdb-version-clock-dir-sync");
     chunkdb::ChunkStore store(Config(dir.path()));
@@ -379,6 +403,7 @@ int main(int argc, char** argv) {
     }
     TestWritersBelowTheCeilingDoNotWait();
     TestRelaxedServerReservesTheFirstRangeBeforeWriting();
+    TestFailedStartupReservationLeavesCleanTableReadable();
     TestWaiterUsesPublishedRangeWhileNextExtensionIsHeld();
     TestFailedExtensionIsWrittenByTheWriterAtTheCeiling();
     TestFailedDirectorySyncKeepsPreviousCeiling();

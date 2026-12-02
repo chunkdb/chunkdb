@@ -326,6 +326,11 @@ class ChunkCacheFullError : public std::runtime_error {
     ChunkCacheFullError() : std::runtime_error("large-chunk cache capacity reached") {}
 };
 
+class CheckpointBacklogError : public std::runtime_error {
+  public:
+    CheckpointBacklogError() : std::runtime_error("chunk checkpoint backlog limit reached") {}
+};
+
 // A write refused before it changed anything because the disk is nearly full
 // (--min-free-disk-bytes) or the table reached its max_disk_bytes option.
 class DiskFullError : public std::runtime_error {
@@ -1933,8 +1938,8 @@ class ChunkStore {
     bool background_maintenance_ = false;
     std::size_t background_checkpoint_queue_limit_ = 4096;
     mutable std::mutex maintenance_mutex_;
-    std::vector<ChunkCoord> maintenance_checkpoint_queue_;
-    std::unordered_set<ChunkCoord, ChunkCoordHash> maintenance_checkpoint_queued_keys_;
+    std::list<ChunkCoord> maintenance_checkpoint_queue_;
+    std::unordered_map<ChunkCoord, std::list<ChunkCoord>::iterator, ChunkCoordHash> maintenance_checkpoint_queued_keys_;
     bool maintenance_eviction_requested_ = false;
     // Also sampled by a worker choosing victims across stores.
     std::atomic<bool> maintenance_stop_{false};
@@ -2299,8 +2304,11 @@ class ChunkStore {
     bool MaintenanceStep();
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
-    [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord);
+    [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool retain_if_full = false);
+    void ForgetQueuedCheckpoint(const ChunkCoord& chunk_coord);
+    void WakeBackgroundCheckpoints();
     void DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept;
+    // The caller owns shared backup maintenance admission.
     void RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     // Waits, releasing `lock`, while a background checkpoint owns the
     // chunk's files. Cleanup and background paths wait without a stop.
@@ -2310,10 +2318,10 @@ class ChunkStore {
     // with `lock` released.
     void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
-    // Waits only while an ordinary write would also pass the hard bound of
-    // deferred checkpoints (MaybeCheckpointChunk); a statement's stop ends it
-    // like AwaitStatementChunkFilesLocked.
-    void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk);
+    // Waits at the hard bound while a checkpoint owns the chunk's files.
+    // The relaxed server refuses writes at the bound when work is queued.
+    void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+        const RegularChunk& chunk);
     template <typename Ready>
     void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
@@ -2626,9 +2634,9 @@ class ChunkStore {
     // reflects the checkpoint's target state, so a caller whose atomicity
     // depends on the image can distinguish a pre-replace failure (nothing
     // committed, safe to roll back) from a post-replace durability failure.
-    // Given `release`, the chunk's lock, a relaxed checkpoint of a populated
-    // chunk without a feed archive writes and syncs the files with it
-    // unlocked (RegularChunk::checkpoint_io) and returns with it locked.
+    // A maintenance worker passes `release` (the chunk lock) while it owns
+    // shared backup admission. A relaxed checkpoint of a populated chunk
+    // without a feed archive temporarily drops that chunk lock.
     bool CheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,

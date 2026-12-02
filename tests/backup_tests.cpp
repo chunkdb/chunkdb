@@ -1528,6 +1528,41 @@ void BackupWaitsForBackgroundCheckpointFiles() {
     auto lease = restored.Find("default")->Acquire();
     assert(ReadCounter(lease->store(), {0, 0}) == 8U);
 }
+
+void DeferredCheckpointResumesAfterBackup() {
+    ScopedTempDir temp("chunkdb-backup-resume-checkpoint");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto config = Config(root / "source");
+    config.relaxed_write_maintenance = true;
+    config.default_options.checkpoint_update_interval = 2U;
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    WriteCounter(store, {0, 0}, 7U);
+    WriteCounter(store, {0, 0}, 8U);
+    const auto image = ChunkDataPath(store.data_dir(), store.geometry(), {0, 0});
+
+    Pause pause(BackupTestHook::Point::kAfterCut);
+    catalog.SetBackupHookForTests(&pause);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    pause.Wait();
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    WriteCounter(store, {0, 0}, 9U);
+    BackupTestAccess::WaitForDeferredCheckpoint(store);
+    assert(!std::filesystem::exists(image));
+    pause.Release();
+    (void)backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+
+    assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    store.WalBarrier();
+    assert(std::filesystem::exists(image));
+    assert(store.RuntimeStats().background_checkpoints == 1U);
+    assert(ReadCounter(store, {0, 0}) == 9U);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -1536,7 +1571,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--retained-index") { RetainedIdentityCutAndRestore(); FailedIndexRefusesBackup(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--cancel-wal-replay") { CancelBetweenBoundedWalReplayReads(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--batched-eviction") { BatchedEvictionDuringPin(); return 0; }
-    if (argc == 2 && std::string_view(argv[1]) == "--waiting-maintenance") { WaitingBackupDefersCheckpoints(); return 0; }
+    if (argc == 2 && std::string_view(argv[1]) == "--waiting-maintenance") {
+        WaitingBackupDefersCheckpoints(); DeferredCheckpointResumesAfterBackup(); return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--dropped-table") { DropWaitsForSnapshotPins(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--cold-registry") { ColdPinAndStagingAlias(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--review-pin-regressions") {
@@ -1560,6 +1597,7 @@ int main(int argc, char** argv) {
     }
     PlainWriterBounds(true); PlainWriterBounds(false); EndedFeedDoesNotClearNewProducers();
     BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); BackupWaitsForBackgroundCheckpointFiles(); DropWaitsForSnapshotPins();
+    DeferredCheckpointResumesAfterBackup();
     PerTableDdlProgress(); ColdPinAndStagingAlias(); ColdTailRepairPreservesPinnedInode();
     ConditionalRollbackPreservesPinnedPrefix(); CleanupWarningAndAliasRestart(); OrphanedStagingCleanup(); StagingOwnerValidation(); StagingCleanupAliasReplacement(); StagingCleanupRootReplacement();
     CrcChunks();

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <mutex>
 #include <stop_token>
+#include <utility>
 
 namespace chunkdb {
 // Maintenance never waits while holding a chunk lock. Backup can wait for
@@ -42,6 +43,7 @@ class BackupMaintenanceGate {
         std::lock_guard lock(mutex_);
         exclusive_ = false;
         cv_.notify_all();
+        NotifyShared();
     }
     void lock_shared() {
         std::unique_lock lock(mutex_);
@@ -62,6 +64,20 @@ class BackupMaintenanceGate {
         ++readers_;
         return true;
     }
+    // A reusable maintenance job can suspend without occupying a worker.
+    // Its one-shot notification runs under the gate mutex when shared
+    // admission reopens, including when the last exclusive waiter cancels.
+    bool TryLockSharedOrNotify(void (*notify)(void*), void* context) {
+        std::lock_guard lock(mutex_);
+        if (exclusive_ || exclusive_waiters_ != 0U) {
+            shared_notify_ = notify;
+            shared_context_ = context;
+            cv_.notify_all();
+            return false;
+        }
+        ++readers_;
+        return true;
+    }
     void unlock_shared() {
         std::lock_guard lock(mutex_);
         --readers_;
@@ -69,6 +85,10 @@ class BackupMaintenanceGate {
     }
   private:
     friend struct BackupTestAccess;
+    void NotifyShared() {
+        if (exclusive_ || exclusive_waiters_ != 0U) return;
+        if (auto notify = std::exchange(shared_notify_, nullptr)) notify(shared_context_);
+    }
     // Constructed and destroyed under mutex_, including cancellation and
     // exceptional waits. A queued backup closes admission to new maintenance.
     struct ExclusiveWaiter {
@@ -76,7 +96,11 @@ class BackupMaintenanceGate {
             ++gate_.exclusive_waiters_;
             gate_.cv_.notify_all();
         }
-        ~ExclusiveWaiter() { --gate_.exclusive_waiters_; gate_.cv_.notify_all(); }
+        ~ExclusiveWaiter() {
+            --gate_.exclusive_waiters_;
+            gate_.cv_.notify_all();
+            gate_.NotifyShared();
+        }
         BackupMaintenanceGate& gate_;
     };
     struct SharedWaiter {
@@ -93,5 +117,7 @@ class BackupMaintenanceGate {
     std::condition_variable_any cv_;
     std::size_t readers_ = 0;
     bool exclusive_ = false;
+    void (*shared_notify_)(void*) = nullptr;
+    void* shared_context_ = nullptr;
 };
 } // namespace chunkdb

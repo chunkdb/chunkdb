@@ -2101,12 +2101,15 @@ void TestWritesDoNotWaitForBackgroundCheckpointSyncs() {
     assert(reopened.GetBlockBits(0, 1) == "11011");
 }
 
-void TestRelaxedServerQueuesOrdinaryCheckpoints() {
+void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-checkpoint");
     auto config = BaseConfig(dir.path());
     config.checkpoint_update_interval = 1U;
+    config.checkpoint_wal_bytes = wal_threshold;
+    config.background_checkpoint_queue_limit = 1U;
     config.background_maintenance = false;
     config.relaxed_write_maintenance = true;
+    const auto width = config.geometry.chunk_width_blocks;
     {
         chunkdb::ChunkStore store(config);
         store.WalBarrier();
@@ -2115,7 +2118,22 @@ void TestRelaxedServerQueuesOrdinaryCheckpoints() {
         const bool checkpoint_started = store.WaitForCheckpointBeforeWalRemovalForTests();
         const bool trigger_returned = trigger.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
         auto other = std::async(std::launch::async, [&] {
-            store.SetBlockBits(config.geometry.chunk_width_blocks, 0, "01010");
+            store.SetBlockBits(width, 0, "01010");
+            assert(store.RuntimeStats().background_queue_depth == 1U);
+            // The queue already holds the second chunk while the first
+            // owns publication. A third chunk can write and queue its work.
+            store.SetBlockBits(2 * width, 0, "11100");
+            assert(store.RuntimeStats().background_queue_depth == 2U);
+            for (const auto bits : {"11111", "00001", "01010"})
+                store.SetBlockBits(width, 0, bits);
+            const auto version = store.GetChunkVersion(1, 0);
+            bool backpressure = false;
+            try {
+                store.SetBlockBits(width, 0, "01101");
+            } catch (const chunkdb::CheckpointBacklogError&) {
+                backpressure = true;
+            }
+            assert(backpressure && store.GetChunkVersion(1, 0) == version && store.GetBlockBits(width, 0) == "01010");
         });
         const bool other_returned = other.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
         store.ResumeCheckpointBeforeWalRemovalForTests();
@@ -2123,11 +2141,16 @@ void TestRelaxedServerQueuesOrdinaryCheckpoints() {
         other.get();
         assert(checkpoint_started && trigger_returned && other_returned);
         store.WalBarrier();
-        assert(store.RuntimeStats().background_checkpoints >= 1U);
+        assert(store.RuntimeStats().background_queue_full_inline == 0U);
     }
+    // Shutdown drains the worker queue. All three idle chunks made progress.
+    const chunkdb::Geometry geometry(config.geometry);
+    for (const auto coord : {chunkdb::ChunkCoord{0, 0}, chunkdb::ChunkCoord{1, 0}, chunkdb::ChunkCoord{2, 0}})
+        assert(std::filesystem::exists(chunkdb::ChunkDataPath(dir.path(), geometry, coord)));
     chunkdb::ChunkStore reopened(config);
     assert(reopened.GetBlockBits(0, 0) == "10101");
-    assert(reopened.GetBlockBits(config.geometry.chunk_width_blocks, 0) == "01010");
+    assert(reopened.GetBlockBits(width, 0) == "01010");
+    assert(reopened.GetBlockBits(2 * width, 0) == "11100");
 }
 
 // A background checkpoint that fails after taking its image, with the WAL
@@ -2513,7 +2536,8 @@ int main() {
     TestScanContentionFallbackCachesTheChunk();
     TestBackgroundCheckpointFailureRetriesAndRecovers();
     TestWritesDoNotWaitForBackgroundCheckpointSyncs();
-    TestRelaxedServerQueuesOrdinaryCheckpoints();
+    TestRelaxedServerQueuesOrdinaryCheckpoints(1U << 20U);
+    TestRelaxedServerQueuesOrdinaryCheckpoints(std::numeric_limits<std::size_t>::max() / 4U + 1U);
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();
     TestBackgroundCheckpointsKeepConcurrentWrites();
     TestEmptyChunkGcOrderingAndRecovery();

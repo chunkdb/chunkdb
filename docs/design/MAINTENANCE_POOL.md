@@ -15,11 +15,11 @@ One turn processes one checkpoint or one eviction pass, then joins the queue tai
 A busy table therefore cannot repeatedly run ahead of another ready table.
 A table with an `expire_column` also has an expiry job, whether or not background maintenance is enabled; the catalog requests a sweep of it about a second after the previous one ended, never two at once, and one turn is one pass over at most 64 populated chunks.
 An expiry turn takes its table lease without waiting and skips the table while it is busy, so a sweep never waits for a schema change, drop or reopen; they wait at most for the lease of the running turn, a pass over at most 64 chunks.
-Checkpoint admission keeps the existing per-table bound and inline backpressure.
+The queue limit governs paths that can checkpoint inline. Ordinary relaxed server writes retain one queued entry per resident chunk even when that queue is full. Eviction removes a queued chunk's entry after its WAL batch has been drained.
 Ready-queue publication allocates no memory after job registration.
 
 A store publishes its queue change and scheduling notification under its maintenance mutex.
-Stopping maintenance closes admission under that mutex and waits for all accepted work to finish.
+Stopping maintenance closes admission under that mutex and waits for the active task to drain. Work suspended by exclusive backup admission stays queued and is picked up if the task restarts.
 The registration is released before its store can close or reopen.
 Feature activation, migrations, backup and table recovery retain their existing stop and restart boundaries.
 Scheduler locks are never held while a callback takes store, chunk or catalog locks.
@@ -31,11 +31,13 @@ In relaxed mode a background checkpoint writes and syncs the chunk image and rem
 It takes the image, closes the WAL stream and marks the chunk under the lock, and clears the mark when it has retaken the lock.
 While the mark is set, ordinary block writes, full replacements and unconditional SET CHUNK BLOCKS change memory and the batch. Metadata, projected SET CHUNK and conditional writes that use the rollback intent wait for the mark.
 Its group-commit flush and checkpoint check wait for the checkpoint, which runs both when it ends.
-A write waits for the checkpoint once the writes since the image reach the hard bound of four checkpoint intervals or four WAL thresholds.
+A write waits for the active checkpoint once the writes since the image reach the hard bound of four checkpoint intervals or four WAL thresholds.
+When the bound has been reached and a checkpoint has yet to take the files, the ordinary relaxed server path ensures a queued attempt and returns BUSY before the write's decision. Waiting at admission could keep a lease that a backup is waiting to drain.
 Transactions, conditional writes, barriers, eviction, reopen and shutdown flushes, feed-slot syncs and the checkpoints of tombstone compaction wait for the mark before they touch the chunk's files.
 A statement waiting for the mark before its decision stops when it is cancelled, killed or times out, also while it retakes the chunk lock, and reports that it did not apply; background and cleanup paths wait without a stop.
 Exclusive table admission does not stop maintenance, so compaction waits like any other path.
-Backup takes maintenance admission, which the checkpoint holds until it ends, and feed-slot creation stops maintenance before it prepares its baseline, so neither meets the mark.
+Backup takes exclusive maintenance admission. A worker acquires shared admission before dequeuing and taking the chunk lock. If the gate is closed it leaves the work queued and yields the worker. The gate notifies the task when exclusive admission releases or the last exclusive waiter cancels.
+Feed-slot creation stops maintenance before it prepares its baseline.
 The checkpoint holds the publish lock from before the image write until the WAL is removed, so barrier drains and the durability floor order with it as before.
 Synced durability modes and tables with a feed archive keep the whole checkpoint under the chunk lock, because their writes need the files.
 A chunk without present blocks or non-default chunk columns is collected under the lock too, so its strict WAL flush and tombstone publication never run without it.

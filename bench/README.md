@@ -67,7 +67,11 @@ Run the pair on the same idle machine. Set `TMPDIR` to an existing private direc
 ```bash
 TMPDIR=/path/on/benchmark-volume python3 scripts/bench/check_relaxed_world_latency.py \
   before/build/chunkdb_server_bench after/build/chunkdb_server_bench relaxed-world --runs 12
+TMPDIR=/path/on/benchmark-volume python3 scripts/bench/check_relaxed_world_latency.py \
+  before/build/chunkdb_server_bench after/build/chunkdb_server_bench relaxed-world-sustained --profile sustained --runs 12
 ```
+
+The default profile reproduces the 200,000-request run. The sustained profile runs 1,600,000 requests to cross the original relaxed revision ceiling after warm-up. It also fails if either side reports zero completed revision extensions inside any measured window.
 
 For diagnosis, repeat with a new output directory and `--request-timing 1` to collect maximum latency in each sampled stage. The sampling changes the workload cost. Compare the system counters and request timings separately from the throughput budget. The underlying command reproduces #437 with a fresh spawned server.
 

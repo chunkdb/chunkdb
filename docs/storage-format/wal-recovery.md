@@ -20,7 +20,7 @@ Repair truncates to the accepted boundary and syncs it; when backup hard links p
 Archived WALs are closed segments and require complete valid framing throughout; the live trailing-append policy does not apply to them.
 Persisted revisions survive eviction and restart. A never-written coordinate gets a revision on its first committed write. An empty coordinate with a retained tombstone keeps the tombstone's revision.
 The store clock durably reserves ranges of 1,048,576 tokens in relaxed mode when a range of that size fits. In synced modes and near exhaustion it reserves 65,536 at a time. It advances past any recovered revision at or above its ceiling.
-The server makes the first reservation for a writable local relaxed table during opening when its existing ceiling has no tokens left and another range fits.
+The server makes the first reservation for a writable local relaxed table before publishing the odd snapshot recovery session when its existing ceiling has no tokens left at the opening floor and another range fits.
 When the remaining tokens equal half the size of the next reservation, a separate thread writes the next ceiling with the same syncs. Writers below the ceiling can continue issuing tokens from the current range.
 A writer that reaches the ceiling waits until a durable range has a token it can use.
 If an extension stops before publishing a durable ceiling, a writer at the ceiling can write a fresh record while the store is still writable.

@@ -84,7 +84,7 @@ bool ChunkStore::IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noe
 }
 
 bool ChunkStore::CheckpointHardBoundReached(std::size_t updates, std::size_t wal_bytes) const noexcept {
-    return updates >= checkpoint_update_interval_ * 4U || wal_bytes >= checkpoint_wal_bytes_ * 4U;
+    return updates / 4U >= checkpoint_update_interval_ || wal_bytes / 4U >= checkpoint_wal_bytes_;
 }
 
 void ChunkStore::AwaitChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
@@ -126,7 +126,8 @@ void ChunkStore::AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMut
     AwaitStatementCheckpointIoLocked(lock, [&] { return !chunk.checkpoint_io; }, deadline);
 }
 
-void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
+void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    const RegularChunk& chunk) {
     // What the running checkpoint absorbs is not backlog; the writes since
     // are, and they wait once they reach the bound an inline checkpoint
     // would enforce.
@@ -136,6 +137,14 @@ void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lo
                    chunk.pending_updates - chunk.checkpoint_io_updates,
                    chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
     });
+    if (relaxed_write_maintenance_ && !chunk.checkpoint_io &&
+        CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes)) {
+        // Waiting for a queued checkpoint here would keep the table lease
+        // needed by a backup that already holds exclusive maintenance
+        // admission. Leave the checkpoint scheduled and refuse this write.
+        (void)EnqueueBackgroundCheckpoint(coord, /*retain_if_full=*/true);
+        throw CheckpointBacklogError();
+    }
 }
 
 void ChunkStore::MaybeCheckpointChunk(
@@ -152,8 +161,11 @@ void ChunkStore::MaybeCheckpointChunk(
         return;
     }
 
-    if ((background_maintenance_ || (ordinary_write && relaxed_write_maintenance_)) &&
-        !chunk->background_checkpoint_failed) {
+    if (ordinary_write && relaxed_write_maintenance_) {
+        (void)EnqueueBackgroundCheckpoint(chunk_coord, /*retain_if_full=*/true);
+        return;
+    }
+    if (background_maintenance_ && !chunk->background_checkpoint_failed) {
         // Bounded deferral: while checkpoints run in the background the WAL
         // may keep growing, but only up to a hard multiple of the configured
         // thresholds. Past that the writer checkpoints inline (backpressure).
@@ -220,8 +232,8 @@ bool ChunkStore::CheckpointChunk(
             if (needed) (void)store.EnqueueBackgroundEviction(/*defer_while_stopped=*/true);
         }
     } eviction{*this, chunk->cache_charge > previous_charge && CacheBytesOverLimit()};
-    std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::try_to_lock);
-    if (!maintenance_lock.owns_lock()) {
+    std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::defer_lock);
+    if (release == nullptr && !maintenance_lock.try_lock()) {
         chunk->checkpoint_due_armed = true;
         return false;
     }
