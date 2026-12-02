@@ -1017,7 +1017,7 @@ class TableCatalog {
     BackupMaintenanceGate feature_metadata_gate_;
     std::atomic<bool> write_tags_enabled_{false};
     // Named schema operations cannot straddle backup metadata capture.
-    // On Windows this also excludes table moves while backup opens staged hard links.
+    // Ordinary table DDL retains its per-table admission. Copying holds no gate.
     BackupMaintenanceGate backup_metadata_gate_;
     std::atomic<BackupTestHook*> backup_hook_{nullptr};
     std::shared_ptr<MigrationHealth> migration_health_ = std::make_shared<MigrationHealth>();

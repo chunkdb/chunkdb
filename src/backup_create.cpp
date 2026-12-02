@@ -46,16 +46,8 @@ struct PinnedFile {
 };
 struct StagingCleanup {
     std::filesystem::path path;
-#ifdef _WIN32
-    std::unique_lock<BackupMaintenanceGate> metadata{};
-#endif
     ~StagingCleanup() {
-        if (path.empty()) return;
-#ifdef _WIN32
-        // Error and cancellation cleanup also opens the staged hard links.
-        if (!metadata.owns_lock()) metadata.lock();
-#endif
-        RemoveBackupStaging(path);
+        if (!path.empty()) RemoveBackupStaging(path);
     }
 };
 void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
@@ -108,13 +100,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     }();
     // The writer lock and backup guard exclude every other backup of this
     // catalog, so staging left by earlier ones is removed before this one stages.
-    {
-#ifdef _WIN32
-        // Orphans can still link to files under a live table name.
-        auto metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
-#endif
-        RemoveOrphanedBackupStaging(config_.data_dir, source_id);
-    }
+    RemoveOrphanedBackupStaging(config_.data_dir, source_id);
     const auto stage_alias = config_.data_dir / kBackupStagingName;
     // Staging roots intentionally allow a configured directory alias.
     const auto stage_parent = CanonicalBackupPath(stage_alias);
@@ -124,12 +110,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     if (!CreateOwnerOnlyDirectory(stage_path))
         throw std::runtime_error("backup staging directory already exists");
     // Arm cleanup only after this invocation successfully creates the directory.
-    StagingCleanup staging{
-        .path = stage_path,
-#ifdef _WIN32
-        .metadata = std::unique_lock(backup_metadata_gate_, std::defer_lock),
-#endif
-    };
+    StagingCleanup staging{stage_path};
     SyncDirectoryPath(stage_parent);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
     WriteBackupStagingOwner(staging.path, source_id);
@@ -399,12 +380,6 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     }
     hook(BackupTestHook::Point::kBeforeCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_COPY_ONCE");
-#ifdef _WIN32
-    // A staged hard link can still refer to a file in a live table. Windows
-    // can deny a directory move while such a file is open, even with delete
-    // sharing. Exclude table moves until the staged reads and cleanup finish.
-    staging.metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
-#endif
     const auto copy_target = stream ? staging.path / "copy" : target;
     if (stream) EnsureBackupDirectory(copy_target / "tables");
     std::map<std::string, std::unique_ptr<RetainedBackupIndex>> retained_indexes;
@@ -513,15 +488,10 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     }
     hook(BackupTestHook::Point::kAfterCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_COPY_ONCE");
-    if (stream) {
-        RemoveBackupStaging(capture);
-    } else {
+    if (!stream) {
         RemoveBackupStaging(staging.path);
         staging.path.clear();
     }
-#ifdef _WIN32
-    staging.metadata.unlock();
-#endif
     BackupResult result{record.tables, record.files.size(), 0U, record.skipped};
     for (const auto& file : record.files) {
         if (file.size > std::numeric_limits<std::uint64_t>::max() - result.bytes)
@@ -536,6 +506,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             throw std::runtime_error("backup owner changed before completion");
     }
     if (stream) {
+        RemoveBackupStaging(capture);
         ValidateBackupContents(copy_target, record, options.cancelled);
         WriteBackupStream(copy_target, record, options.cancelled, stream->write, stream->progress);
         return result;
