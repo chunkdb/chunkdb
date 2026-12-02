@@ -467,7 +467,7 @@ Compare separate Release binaries built with matching options and the same bench
 cp "$BRANCH_SRC/bench/chunk_map_bench.cpp" "$BRANCH_SRC/bench/chunk_map_bench_args.hpp" "$MAIN_SRC/bench/"
 ```
 
-Run at least 15 fresh process pairs on the same pinned CPU and data filesystem, alternating which build runs first. Compare the one-chunk `lookup` median against 51.5 ns/op and compare `read one` and all three `many` medians against the paired baseline. The payload lock and hash changes still need measured results.
+Run at least 15 fresh process pairs on the same pinned CPU and data filesystem, alternating which build runs first. Compare the one-chunk `lookup` median against 51.5 ns/op and compare `read one` and all three `many` medians against the paired baseline. Measured at 33538acb against main a298ced2 (AMD Ryzen 5 4600H, Linux, GCC 15.2, Release, 8 alternating process pairs pinned to one CPU, 15 runs each, median of the per-process medians in ns/op): lookup one 52.3 against 53.1, lookup many 175.8 against 174.5, read one 167.0 against 171.2, read many 406.8 against 505.3, write one 1,920 against 1,935, write many 2,489 against 2,514. One-chunk lookup stays above the 51.5 ns/op target and read one above the pre-seeding 135.6 ns/op, so the #324 cost box stays open.
 
 ```sh
 taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
