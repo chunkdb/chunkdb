@@ -1,5 +1,9 @@
 # Protocol benchmark
 
+```sh
+./build/chunkdb_server_bench --server-mode spawn --port 0 --tests ping,set,get --requests 5000
+```
+
 `chunkdb_server_bench --help` lists workload, connection and reporting options.
 Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for compiled-in test failure injection, and `commit_time_mode` (`wall-clock` or `constant`). For an external server, the two modes are `"unknown"` and `failpoints` is `null`.
 `--password-file` reads a password from the first line, accepting LF or CRLF endings and requiring a nonempty value.
@@ -67,7 +71,7 @@ Compare it with the same command without `--archive-dir`, with matching `--durab
 
 ## Variable growth after a transaction
 
-For the block-rebase budget comparison, add a paired plain `SET BLOCK` case after a transaction has installed a variable section. The fixed-column workloads do not grow that storage.
+Measure variable buffer growth with a plain `SET BLOCK` after a transaction has installed a variable section.
 
 Use the same relaxed-mode settings and sample coordinates on both builds. In an untimed pass, create a table with `CHUNK 1 x 1` and columns `n u8, note text(4096) NULL`, seed each sampled chunk with `note = 'x'`, then change each sampled note to `'y'` in transactions within the written-chunk limit. Keep the sampled cohort resident and finish setup before timing. Use fresh chunks in each trial so the setup leaves a small variable buffer.
 
@@ -79,6 +83,15 @@ After a rebase, that growth updates the buffer policy's byte bookkeeping and tak
 
 `chunkdb_bench`, `chunkdb_large_world_bench` and `chunkdb_chunk_map_bench` create a private workspace under `--data-dir PATH`, which defaults to the system temporary directory. On POSIX the parent must be owned by the running user or root, and a parent writable by other users must have the sticky bit. Windows workspaces use a protected owner-only ACL.
 
+Run `./build/chunkdb_bench --ops 20000` for direct storage scenarios. To measure steady-state sparse writes, run:
+
+```sh
+./build/chunkdb_large_world_bench --scenario sparse-writes --cache 16384 --chunks 5000 \
+  --threads 1 --repeats 5 --durability relaxed
+```
+
+The cache fill is outside the measured window. Compare `ops_s`, `ms_per_eviction`, and the actual eviction count across runs with the same cache, chunk, thread, and durability settings. Use `--scenario scan-pages` for per-page scan latency.
+
 Each store directory is checked and cleaned independently. The outer workspace is removed only when empty, so a replaced run directory is preserved. Pass `--keep-data` to retain the workspace at the reported path. `chunkdb_bench` places the raw and typed stores inside that workspace.
 
 Large-world repeats close their stores before cleanup, after the measured work. In `sparse-writes`, `--close-store` includes the close time in the report.
@@ -87,7 +100,7 @@ For `chunkdb_large_world_bench --scenario sparse-writes`, `--system-stats` suppo
 
 On Linux, every writer samples itself at both boundaries of its write loop. `writer_cpu_s` sums thread CPU-clock time for the writers counted in `writers_measured`. When scheduler accounting is enabled and readable at both boundaries for all sampled writers, `writer_runqueue_s` and `writer_off_cpu_s` report runnable delay and the remaining elapsed sample time after subtracting CPU time and runnable delay. `writer_sampling_skew_ms` reports the longest boundary sample across those writers, including time spent reading counters. A long sample can affect the residual. `writer_blkio_s` is available with task delay accounting and can overlap off-CPU time. Unavailable writer counters are omitted. The inherited `threads_*` totals cover threads present at both process snapshots. On other platforms use the available process and engine counters.
 
-The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record. See the [writer scaling investigation](../docs/releases/PERFORMANCE_HISTORY.md#writer-scaling-investigation-326) for commands and interpretation.
+The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record.
 
 In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. Large-world CSV output sends diagnostics to stderr.
 
@@ -112,4 +125,3 @@ Each JSON row records the request count, write duration, writes per second and t
 It also records p50, p99 and maximum milliseconds of the dirty and idle barriers.
 Linux rows also report process threads and resident bytes after the write window, and threads and peak resident bytes after the barriers; other platforms report `null` for those counters.
 Table creation, initial population and the initial barrier are outside the measured windows.
-The same driver can compile against baseline public headers; `maintenance_workers: 0` identifies the earlier per-table scheduling model.

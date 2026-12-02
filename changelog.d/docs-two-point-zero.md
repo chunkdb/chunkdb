@@ -1,0 +1,1 @@
+- Document chunkdb 2.0, including the upgrade path, compatibility policy, operational limits and release benchmark method. (#68)

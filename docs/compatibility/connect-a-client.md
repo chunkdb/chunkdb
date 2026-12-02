@@ -1,8 +1,8 @@
 # Connect a client
 
-Begin with `HELLO 3`. A server rejects an unsupported protocol version before executing statements. Protocol 3 keeps existing statements, parameter and reply types, and their meanings. Clients should ignore unfamiliar map keys and check the HELLO feature list before using optional capabilities. See [Protocol](../protocol/hello-features.md) and [CQL](../CQL.md).
+Begin with `HELLO 3`. A server rejects an unsupported protocol version before executing statements. See [Transport and greeting](../protocol/transport-and-greeting.md), [HELLO capabilities](../protocol/hello-features.md) and [CQL](../CQL.md).
 
-Check for HELLO capability `block_value_lookup` before sending GET BLOCKS FROM ... WHERE or ALLOW SCAN. The HELLO option `block_value_lookup=true` opts the connection into explicit scan admission for larger rectangular GET BLOCKS WHERE. Existing clients that use their previous HELLO and rectangular syntax keep coordinate scanning.
+Check for HELLO capability `block_value_lookup` before sending GET BLOCKS FROM ... WHERE or ALLOW SCAN. The HELLO option `block_value_lookup=true` opts the connection into explicit scan admission for larger rectangular GET BLOCKS WHERE. Omitting the option or setting it to false keeps coordinate scanning.
 
 The Go, JavaScript and CLI packages version independently. Use a client that speaks protocol 3 and supports the statements and reply forms your application needs. A 2.0 server only understands capabilities it implements.
 

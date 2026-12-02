@@ -1,6 +1,16 @@
 # Compatibility within 2.x
 
-The 2.0 protocol, CQL statements, on-disk format and durability guarantees grow additively throughout 2.x. A later 2.x server supports the 2.0 client surface and reads valid 2.0 data. An incompatible change requires 3.0.
+Within 2.x, later servers keep the existing protocol 3 and CQL behavior and read valid data written by earlier 2.x releases. The protocol and on-disk formats grow by addition. Breaking changes wait for 3.0.
+
+## Protocol
+
+A release can add HELLO capabilities and options, statements and clauses, map keys, trailing array elements, push kinds, and error codes or fields. Existing statements, types, array positions and meanings stay valid. Selecting a different reply form requires an explicit clause or an applied session option.
+
+Check HELLO `features` before using an optional capability and `options` to confirm a requested setting. The server reports unrecognized options in `not_applied` with `reason=unknown_option`. A recognized option can also be unapplied, such as `default_tag` when the directory feature is disabled. The server returns UNKNOWN_COMMAND or SYNTAX for syntax it does not recognize when it can drain the request's parameter frames. Clients skip unfamiliar map keys, trailing array elements and push kinds, and classify unknown error codes as fatal. See [Connect a client](compatibility/connect-a-client.md).
+
+## On-disk formats
+
+A release can add optional fields, sections and records using feature masks. An unknown `incompat` bit prevents opening the affected data, even if the feature has written no records. An unknown `ro_compat` bit permits read-only opening. An unknown `compat` bit permits opening, and a writer that lacks the extension may discard it. Use `incompat` for data that requires the feature to be read correctly and `ro_compat` when only writing requires it. Readers skip unknown types only where the format permits it and still check bounds and checksums. See [Open stored data](compatibility/open-stored-data.md) and [Feature flags and manifests](storage-format/feature-flags.md).
 
 ## Contents
 

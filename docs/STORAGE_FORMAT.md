@@ -1,6 +1,6 @@
 # Storage format
 
-This reference describes the files written by chunkdb; format version numbers below belong to individual records.
+This reference describes the files chunkdb 2.0 writes and reads. Format tags identify individual encodings.
 All integers are little-endian; `uN` and `iN` denote unsigned and signed N-bit integers, and byte lengths count bytes rather than characters.
 CRC32 uses the reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, and final XOR `0xFFFFFFFF`; checksums are stored as `u32`.
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.

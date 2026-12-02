@@ -147,7 +147,7 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--disk-check-ms` | `1000` | 1–86400000 ms between samples of free space and of the files of tables with `max_disk_bytes`. |
 
 To size `--max-loaded-chunks`, divide the server's resident memory growth after a warm-up with your own data and durability mode by `chunkdb_loaded_chunks` from SHOW METRICS.
-With one 16-bit column at the default chunk size, the first sparse-write warm-up on the recorded Linux/ext4 run added 1,380 B of process RSS per chunk in `relaxed` and 2,390 B in `fsync-wal`. This includes the WAL streams still open at the sample and memory freed by the application but retained by the allocator. Larger chunks, more or wider columns and variable values use more. See the [recorded benchmark](releases/PERFORMANCE_HISTORY.md#recorded-for-the-20-engine-2026-11-08-linuxext4).
+The resident memory sample includes open WAL streams and memory retained by the allocator. Larger chunks, more or wider columns and variable values can increase the cost per chunk. See [Performance](PERFORMANCE.md#your-workload).
 The cache setting also bounds large-chunk containers shared by the tables, including containers being loaded or still held after retirement.
 `chunkdb_large_chunk_containers` reports the count, `chunkdb_large_chunk_container_limit` reports its exact limit, and `chunkdb_large_chunk_refusals_total` counts new containers refused at capacity.
 A new cache miss that cannot fit returns `BUSY reason=large_chunk_cache_full` before applying a mutation; existing container hits remain usable.
@@ -188,9 +188,9 @@ Busy and fenced tables appear in the seal record with their last published posit
 `--archive-command` must succeed again for a file it already archived with the same bytes.
 Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
 If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
-A table needs the `feed_slots` feature, which tables created by this version have; for an older table, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
+A table needs the `feed_slots` feature. It is enabled by default in a fresh directory. If it is disabled, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
 Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
-Format-3 writers cannot resume a session upgraded for covered seals. This applies to both archive options, even when time certification is off.
+See [WAL archive compatibility](compatibility/wal-archive.md) for the requirements for resuming a chain.
 Starting with either archive flag enables the persistent directory feature `wal_archive`. To certify commit times, run `ENABLE FEATURE 'wal_archive_time'` and restart with the same archive configuration. A binary that lacks a recorded feature refuses that directory even after archiving stops.
 To change the archive destination or command, first start the writer without archiving to end the existing chain.
 An archive command gets up to 30 seconds per invocation, and a clean shutdown gives all commands in the final pass up to 30 seconds in total.

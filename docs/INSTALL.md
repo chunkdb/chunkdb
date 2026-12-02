@@ -4,7 +4,7 @@ You can run a downloaded server or build one from source.
 
 ## Download
 
-Choose your platform's latest archive from [Releases](https://github.com/chunkdb/chunkdb/releases/latest).
+Choose a 2.0 archive for your platform from [Releases](https://github.com/chunkdb/chunkdb/releases).
 Follow [Verify a downloaded archive](VERIFY_RELEASE.md) before extracting it.
 The archive contains `chunkdb_server`, `chunkdb_verify`, `chunkdb_restore`, `chunkdb_admin`, and `chunkdb_exporter` ([metrics for Prometheus](EXPORTER.md)).
 Windows executables have the `.exe` suffix.
