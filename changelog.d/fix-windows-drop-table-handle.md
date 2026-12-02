@@ -1,0 +1,1 @@
+- Prevent Windows table drops from racing with backup reads and cleanup of staged hard links. (#130)

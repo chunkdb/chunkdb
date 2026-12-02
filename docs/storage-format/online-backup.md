@@ -24,7 +24,7 @@ The inventory includes root metadata, users/ledger when present, table definitio
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 It excludes archives and recovery intents.
 
-Named migration publication and backup metadata capture exclude each other, keeping ledger, schemas and grants coherent; the metadata hold ends before bulk file copying.
+Named migration publication and backup metadata capture exclude each other, keeping ledger, schemas and grants coherent. The capture hold ends before bulk file copying. On Windows, staged hard-link reads and cleanup take a separate hold on the same gate to exclude table directory moves.
 Backup waits for an active migration to release metadata admission, then captures its completed outcome.
 A fenced catalog, a fenced table or a leftover pending decision requires recovery and refuses backup.
 RECOVER TABLE waits for backup metadata capture and pinning, so a backup copies a recovered table or refuses.

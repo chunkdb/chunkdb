@@ -51,11 +51,11 @@ Record frozen table manifests with schema history, a clock ceiling above S, init
 Slot metadata keeps names and loss state, clamping positions to S; archives are excluded because restore resets consumption to S.
 Release each table's pin and maintenance hold after capturing its links and metadata.
 Then save catalog metadata, the durable users file and the completed migrations ledger outside those table holds, while still holding the metadata gate.
-Release the metadata gate before copying the pinned files, so subsequent migrations may proceed without changing the captured metadata.
+Release the capture metadata hold before copying the pinned files. On Windows, take a separate hold on the metadata gate while reading or removing staged hard links, including orphan cleanup and failure cleanup.
 Read staged image/WAL bounds and fully validate replay outside writer and maintenance locks.
 A WAL whose accepted frames all lie through S can retain its whole captured crash-consistent bytes; otherwise select the final accepted frame end through S.
 Hard links retain old inodes after normal checkpoint/GC resumes.
-Staged reads use delete sharing on Windows so they do not prevent live-name replacement.
+Staged reads use delete sharing on Windows for individual file replacement. A staged handle can still block a table directory move, so Windows releases the copy hold after staged I/O and before backup publication or stream delivery.
 
 ## Intents and publication
 
