@@ -7,7 +7,7 @@ Durability means an acknowledged change survives a process crash or power loss o
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
 - [Message durability](durability/messages.md)
 - [Write tag durability](durability/write-tags.md)
-- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md)
+- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery)
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)

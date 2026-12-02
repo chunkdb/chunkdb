@@ -155,11 +155,12 @@ constexpr const char* kGroupOwnerName = "chunkdb.groups.owner";
 constexpr const char* kGroupObjectsName = "chunkdb.groups.objects";
 
 // Commit group owner state. A data directory and a standalone store with the
-// commit_groups feature claim only their canonical INACTIVE root here; object
-// and journal directories, and any of these names elsewhere, are not admitted
+// commit_groups feature claim only their canonical INACTIVE root here; object,
+// journal and counter artifacts, and any of these names elsewhere, are not admitted
 // by this build, which never publishes an ACTIVE owner.
 [[nodiscard]] bool IsGroupOwnerName(const std::string& name) {
-    return name == kGroupOwnerName || name == kGroupObjectsName || name == chunkdb::kCommitJournalDirectoryName;
+    return name == kGroupOwnerName || name == kGroupObjectsName || name == chunkdb::kCommitJournalDirectoryName ||
+        name == chunkdb::kCommitCounterName;
 }
 void ReportUnclaimedGroupOwner(VerifyCounters* counters, const std::filesystem::path& path) {
     Report(counters, false, "group_owner_unclaimed", path, "commit group owner state is not admitted by this build");

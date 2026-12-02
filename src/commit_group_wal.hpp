@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <istream>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -65,6 +66,10 @@ struct CommitGroupLiveWal {
 
 using CommitGroupWalFrameVisitor = std::function<void(const CommitGroupWalFrame&)>;
 using CommitGroupLiveWalVisitor = std::function<void(const CommitGroupLiveWal&)>;
+using CommitGroupLiveTableVisitor = std::function<void(const StoreId&, std::string_view)>;
+// Called at the complete header and each complete frame boundary, with the
+// running hash of the bytes used for semantic replay.
+using CommitGroupWalBoundaryVisitor = std::function<void(std::uint64_t, const crypto::Sha256&)>;
 
 // Scans a pinned, measured live WAL from byte zero. The caller binds its
 // namespace and table context and retains ownership of the input generation.
