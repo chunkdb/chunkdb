@@ -146,6 +146,7 @@ FeedIo::~FeedIo() {
     Stop();
 }
 void FeedIo::Start() {
+    for (auto& worker : archive_threads_) worker = std::thread([this] { OpenSlotArchives(); });
     catchup_thread_ = std::thread([this] { CatchUp(); });
     thread_ = std::thread([this] { Run(); });
 }
@@ -163,6 +164,13 @@ void FeedIo::Stop() {
     if (catchup_thread_.joinable()) catchup_thread_.join();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterCatchUpJoin, 0U);
+    {
+        std::lock_guard lock(archive_mutex_);
+        archive_stop_ = true;
+        archive_jobs_.clear();
+    }
+    archive_cv_.notify_all();
+    for (auto& worker : archive_threads_) if (worker.joinable()) worker.join();
 }
 void FeedIo::WakeCatchUp() noexcept {
     // A skipped signal precedes the worker's clear, so its next scan sees it.
@@ -199,6 +207,32 @@ void FeedIo::WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) n
         signal = !std::exchange(catchup_pending_, true);
     }
     if (signal) catchup_cv_.notify_one();
+}
+void FeedIo::QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<SlotWatch::ArchiveOpen>& request) {
+    {
+        std::lock_guard lock(archive_mutex_);
+        archive_jobs_.emplace(slot.work_token_, ArchiveJob{slot.weak_from_this(), request});
+    }
+    archive_cv_.notify_one();
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveQueued, static_cast<std::size_t>(slot.work_token_));
+}
+void FeedIo::OpenSlotArchives() {
+    for (;;) {
+        std::unique_lock lock(archive_mutex_);
+        archive_cv_.wait(lock, [&] { return archive_stop_ || !archive_jobs_.empty(); });
+        if (archive_stop_) return;
+        auto job = archive_jobs_.extract(archive_jobs_.begin());
+        lock.unlock();
+        const auto request = job.mapped().request.lock();
+        if (!request) continue;
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveOpen, static_cast<std::size_t>(job.key()));
+        request->Read();
+        if (const auto watch = job.mapped().watch.lock()) WakeSlotWork(*watch, SlotWatch::WorkSignal::kLocal);
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveReady, static_cast<std::size_t>(job.key()));
+    }
 }
 bool FeedIo::Add(std::shared_ptr<ServerConnection> connection) {
     { std::lock_guard lock(mutex_);
@@ -273,6 +307,7 @@ void FeedIo::CatchUp() {
     };
     try {
     bool batch_exhausted = false;
+    std::uint64_t last_served = 0U;
     for (;;) {
         bool stop;
         bool sweep;
@@ -314,6 +349,8 @@ void FeedIo::CatchUp() {
                         if (selected)
                             work.emplace_back(token, &slot);
                     }
+                }
+                if (due_count > 1U || catchup_pending_) {
                     std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
                     work.erase(std::unique(work.begin(), work.end()), work.end());
                 }
@@ -329,13 +366,20 @@ void FeedIo::CatchUp() {
             hook->Run(sweep ? Point::kSlotSweep : Point::kSlotTargetedWork, work.size());
         }
         batch_exhausted = false;
+        // A resumed watch goes behind ready peers, including ones that
+        // became ready while its previous turn was running.
+        const auto next = std::upper_bound(work.begin(), work.end(), last_served,
+            [](auto token, const auto& item) { return token < item.first; });
+        std::rotate(work.begin(), next, work.end());
         for (const auto& [token, slot] : work) {
+            last_served = token;
             const auto state = slot->state;
             if (stop) state->Cancel();
             // An idle step waits for the wake of the event it needs, or the sweep.
             const bool more = state->WorkBatch();
             if (state->Finished()) {
                 deadlines.Remove(*slot->deadline);
+                { std::lock_guard lock(archive_mutex_); archive_jobs_.erase(token); }
                 std::lock_guard lock(catchup_mutex_);
                 slots_.erase(token);
                 const auto table = slot_tables_.find(state->table_.get());

@@ -27,6 +27,7 @@
 namespace chunkdb {
 struct SlotAckDeadlineTestAccess {
     static bool Publish(SlotWatch& watch, const std::shared_ptr<const FeedEntry>& entry) { return watch.Publish(entry); }
+    static bool OpenArchive(SlotWatch& watch) { return watch.OpenArchive(); }
     static void Sent(SlotWatch& watch, std::uint64_t revision, std::chrono::steady_clock::time_point now) {
         watch.SentAt(revision, now);
     }
@@ -255,6 +256,9 @@ struct AckDeadlineIoTestAccess {
     }
     static void ChannelCatchUpKeepsRunning(ChunkServer& server, const std::shared_ptr<SlotWatch>& state,
         std::uint64_t revision) {
+        // Open through the synchronous API before the isolated worker runs.
+        // Its first attempted wait must follow replay of the filtered backlog.
+        assert(SlotAckDeadlineTestAccess::OpenArchive(*state));
         const auto io = std::make_shared<FeedIo>(server);
         struct WaitObserver final : FeedDeliveryTestHook {
             std::function<void()> before_wait;
@@ -2110,6 +2114,47 @@ void SlotArchiveReadDoesNotHoldReadyPush(bool tls) {
     Unwatch(*watch);
 }
 
+void SlotArchiveOpenDoesNotHoldLiveDelivery(bool tls) {
+    struct PauseDiscovery : FeedWalPrefixTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered = false, released = false;
+        void Run(Point point, ChunkCoord) override {
+            if (point != Point::kBeforeDirectoryRead) return;
+            std::unique_lock lock(mutex);
+            entered = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } pause;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    const auto table = harness.catalog->Find("t");
+    const auto first = Set(*writer, 1U);
+    writer->Ok("CREATE SLOT 'live' ON t");
+    auto live = harness.Connect();
+    assert(Start(live->Command("WATCH t SLOT 'live'")).second >= first);
+
+    auto slow = harness.Connect();
+    FeedWalPrefixTestAccess::SetHook(&pause);
+    Cleanup clear([&] { pause.Release(); FeedWalPrefixTestAccess::SetHook(nullptr); });
+    (void)Start(slow->Command("WATCH t SLOT 'consumer'"));
+    {
+        std::unique_lock lock(pause.mutex);
+        assert(pause.changed.wait_for(lock, 10s, [&] { return pause.entered; }));
+    }
+    // The slow open is inside discovery with its captured frontier and
+    // retention pin. A later durable change must still reach the live slot.
+    const auto second = Set(*writer, 2U);
+    FeedSlotTestAccess::Sync(*table);
+    assert(Change(NextChange(*live)) == second);
+    pause.Release();
+    assert(Change(NextChange(*slow)) == first);
+    assert(Change(NextChange(*slow)) == second);
+    Unwatch(*slow); Unwatch(*live);
+}
+
 void ManySlotsResumeReplayAndPartialWrites(bool tls) {
     constexpr std::size_t watches = 8U;
     constexpr std::size_t feed_bytes = 4096U;
@@ -2119,21 +2164,38 @@ void ManySlotsResumeReplayAndPartialWrites(bool tls) {
         std::mutex mutex;
         std::condition_variable changed;
         bool entered = false, all_polled = false, released = false;
-        std::size_t yields = 0U, partials = 0U;
+        std::size_t yields = 0U, partials = 0U, queued = 0U, ready = 0U;
+        std::optional<std::size_t> first_yield{};
+        bool checked_peer = false, interleaved = false;
         std::size_t PlainSlotWriteLimit(std::size_t limit) const noexcept override {
             assert(limit == 64U * 1024U);
             return 53U;
         }
         void Run(Point point, std::size_t count) override {
             std::unique_lock lock(mutex);
-            if (point == Point::kBeforeSlotArchiveRead && !entered) {
-                entered = true;
+            if (point == Point::kSlotArchiveQueued) {
+                ++queued;
                 changed.notify_all();
-                changed.wait(lock, [&] { return released; });
+            } else if (point == Point::kBeforeSlotArchiveOpen) {
+                changed.wait(lock, [&] { return queued == watches || released; });
+            } else if (point == Point::kSlotArchiveReady) {
+                ++ready;
+                changed.notify_all();
+            } else if (point == Point::kBeforeSlotArchiveRead) {
+                if (!entered) {
+                    entered = true;
+                    changed.notify_all();
+                    changed.wait(lock, [&] { return released; });
+                }
+                if (first_yield && !checked_peer) {
+                    checked_peer = true;
+                    interleaved = count != *first_yield;
+                }
             } else if (point == Point::kBeforeIoPoll && count == watches) {
                 all_polled = true;
                 changed.notify_all();
             } else if (point == Point::kSlotReplayYield) {
+                if (!first_yield) first_yield = count;
                 ++yields;
             } else if (point == Point::kAfterPartialFeedWrite) {
                 ++partials;
@@ -2168,7 +2230,9 @@ void ManySlotsResumeReplayAndPartialWrites(bool tls) {
     }
     {
         std::unique_lock lock(schedule.mutex);
-        assert(schedule.changed.wait_for(lock, 10s, [&] { return schedule.entered && schedule.all_polled; }));
+        assert(schedule.changed.wait_for(lock, 10s, [&] {
+            return schedule.entered && schedule.all_polled && schedule.ready == watches;
+        }));
     }
     schedule.Release();
     for (auto& watch : clients) assert(Change(NextChange(*watch)) == expected.front());
@@ -2176,7 +2240,7 @@ void ManySlotsResumeReplayAndPartialWrites(bool tls) {
         for (auto& watch : clients) assert(Change(watch->Read()) == expected[j]);
     {
         std::lock_guard lock(schedule.mutex);
-        assert(schedule.yields >= 2U * watches);
+        assert(schedule.yields >= 2U * watches && schedule.checked_peer && schedule.interleaved);
         if (!tls) assert(schedule.partials >= watches);
     }
     for (auto& watch : clients) {
@@ -5445,6 +5509,7 @@ int main(int argc, char** argv) {
         run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
         run("slot-push-batching", SlotPushBatching);
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
+        run("slot-archive-open-keeps-live-delivery", SlotArchiveOpenDoesNotHoldLiveDelivery);
         run("many-slots-resume-replay-and-partial-writes", ManySlotsResumeReplayAndPartialWrites);
         run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);
         run("snapshot-busy-early-writer-reply", SnapshotBusyReportsEarlyWriterReply);

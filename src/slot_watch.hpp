@@ -50,7 +50,8 @@ struct FeedDeliveryTestHook {
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
-        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield };
+        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -191,7 +192,7 @@ class FeedSlotGroup {
 
 // Socket operations only touch the bounded queue and control fields. A single
 // catch-up worker owns the archive and subscription, including their cleanup.
-class SlotWatch {
+class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
   public:
     struct Output {
         std::shared_ptr<const std::string> bytes;
@@ -250,12 +251,25 @@ class SlotWatch {
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
+    struct ArchiveOpen {
+        const std::shared_ptr<Table> table{};
+        const std::string name{};
+        const FeedPosition after{};
+        std::atomic<bool> ready{false};
+        std::optional<FeedArchiveReader> reader{};
+        std::exception_ptr error{};
+        std::chrono::steady_clock::duration elapsed{};
+        ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after)
+            : table(std::move(table)), name(std::move(name)), after(after) {}
+        void Read();
+    };
     // The server supplies these wakes at registration. Core-only users still
     // use FeedOptions::notify and need no socket transport.
     struct Notifier {
         virtual ~Notifier() = default;
         virtual void WakeSlotSocket(SlotWatch& slot) noexcept = 0;
         virtual void WakeSlotWork(const SlotWatch& slot, WorkSignal signal) noexcept = 0;
+        virtual void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<ArchiveOpen>& request) = 0;
     };
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
     std::atomic<bool> takeover_ready_{false};
@@ -279,8 +293,9 @@ class SlotWatch {
     static constexpr std::size_t kDeliveryBatch = 64U;
     // True when the worker must schedule another turn without an external wake.
     bool WorkBatch();
-    bool WorkStep(bool stage_ack, std::size_t* replay_budget);
-    bool Work(bool stage_ack, std::size_t* replay_budget);
+    bool WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] bool OpenArchive();
     void StageAck();
     bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
@@ -376,6 +391,7 @@ class SlotWatch {
     std::uint64_t join_ = 0, schema_ = 0;
     std::unique_ptr<FeedSubscription> live_;
     std::optional<FeedArchiveReader> archive_;
+    std::shared_ptr<ArchiveOpen> archive_open_{};
     std::shared_ptr<const FeedEntry> pending_;
     // `pending_` holds the chunks push this watch sends.
     bool projected_ = false;

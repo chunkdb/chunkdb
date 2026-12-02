@@ -501,6 +501,7 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     prepared_.reset();
     (void)LeaveExcessQueue();  // The credit wake also serves the next waiter.
     archive_.reset();
+    archive_open_.reset();
     live_.reset();
     claim_.reset();
     bool release_member;
@@ -742,7 +743,49 @@ bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     entry->position = position;
     return Publish(entry);
 }
-bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget) {
+void SlotWatch::ArchiveOpen::Read() {
+    const auto opening = std::chrono::steady_clock::now();
+    try { reader.emplace(table->ReadFeedArchiveForSlot(name, after)); }
+    catch (const std::exception&) { error = std::current_exception(); }
+    elapsed = std::chrono::steady_clock::now() - opening;
+    ready.store(true, std::memory_order_release);
+}
+bool SlotWatch::OpenArchive() {
+    if (!archive_open_) {
+        // The request has neither a watch nor a claim. A slow open must
+        // not keep a disconnected slot attached to its old owner.
+        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_);
+        if (const auto notifier = notifier_.lock()) {
+            notifier->QueueSlotArchive(*this, archive_open_);
+            return false;
+        }
+        archive_open_->Read();
+    }
+    if (!archive_open_->ready.load(std::memory_order_acquire)) return false;
+    auto opened = std::move(archive_open_);
+    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (opened->error) std::rethrow_exception(opened->error);
+    archive_ = std::move(opened->reader);
+    auto elapsed = opened->elapsed;
+    if (const auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->ArchiveOpenElapsed(elapsed);
+    if (std::exchange(archive_after_live_resync_, false)) {
+        LogFeedSlotDiagnostic([&] {
+            LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
+                {{"slot", claim_->name}, {"cursor", std::to_string(cursor_.revision)},
+                 {"live", std::to_string(join_)}, {"durable", std::to_string(archive_->through().revision)}});
+        });
+    }
+    if (elapsed >= kSlowFeedSlotOperation) {
+        LogFeedSlotDiagnostic([&] {
+            LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot archive reader was slow to open",
+                {{"slot", claim_->name}, {"ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())}});
+        });
+    }
+    if (Filtered())
+        archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
+    return true;
+}
+bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
     bool cancelled, unwatch, takeover, admitted, expired;
     {
         std::lock_guard lock(mutex_);
@@ -825,30 +868,7 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget) {
     if (!joined_) {
         if (!archive_) {
             if (slot.durable_watermark <= cursor_.revision) return Progress(slot.durable_watermark) || changed;
-            const auto opening = std::chrono::steady_clock::now();
-            archive_.emplace(table_->ReadClaimedFeedArchive(claim_, cursor_));
-            auto elapsed = std::chrono::steady_clock::now() - opening;
-            if (const auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->ArchiveOpenElapsed(elapsed);
-            if (std::exchange(archive_after_live_resync_, false)) {
-                LogFeedSlotDiagnostic([&] {
-                    LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
-                        {{"slot", claim_->name}, {"cursor", std::to_string(cursor_.revision)},
-                         {"live", std::to_string(join_)}, {"durable", std::to_string(archive_->through().revision)}});
-                });
-            }
-            if (elapsed >= kSlowFeedSlotOperation) {
-                LogFeedSlotDiagnostic([&] {
-                    LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot archive reader was slow to open",
-                        {{"slot", claim_->name}, {"ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())}});
-                });
-            }
-            // The reader keeps only what this watch sends, so its budget
-            // counts the frames this watch sends.
-            if (Filtered())
-                archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
-            // Opening a reader can include cold filesystem discovery. Give
-            // the other watches a turn before reconstructing its state.
-            if (replay_budget) { *replay_budget = 0U; return true; }
+            if (!OpenArchive()) return changed;
             changed = true;
         }
         if (!pending_) {
@@ -856,11 +876,11 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget) {
             // exceed the table budget Admit applies.
             archive_->SetEntryBudget(budget());
             if (auto* hook = hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, 0U);
-            pending_ = archive_->ScanNext(replay_budget);
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, static_cast<std::size_t>(work_token_));
+            pending_ = archive_->ScanNext(replay_budget, deadline);
             if (!pending_ && replay_budget && *replay_budget == 0U) {
                 if (auto* hook = hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kSlotReplayYield, 0U);
+                    hook->Run(FeedDeliveryTestHook::Point::kSlotReplayYield, static_cast<std::size_t>(work_token_));
                 return true;
             }
         }
@@ -950,15 +970,15 @@ bool SlotWatch::WorkBatch() {
     const auto deadline = std::chrono::steady_clock::now() + kTurnTime;
     bool more = true;
     for (std::size_t step = 0U; step < kDeliveryBatch; ++step) {
-        more = WorkStep(step == 0U, &replay_budget);
+        more = WorkStep(step == 0U, &replay_budget, deadline);
         if (!more || replay_budget == 0U ||
             ((step + 1U) % kClockCheckSteps == 0U && std::chrono::steady_clock::now() >= deadline)) break;
     }
     batching_ = false;
     return more;
 }
-bool SlotWatch::WorkStep() { return WorkStep(true, nullptr); }
-bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget) {
+bool SlotWatch::WorkStep() { return WorkStep(true, nullptr, std::chrono::steady_clock::time_point::max()); }
+bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
     progress_wait_.reset();
     waiting_table_credit_ = false;
     waiting_pool_turn_ = false;
@@ -1013,7 +1033,7 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget) {
         }
         finish_failure(code, error.what(), error);
     };
-    try { return Work(stage_ack, replay_budget); }
+    try { return Work(stage_ack, replay_budget, deadline); }
     catch (const FeatureRecoveryRequiredError& error) { finish_failure("INTERNAL", error.what(), error); }
     catch (const MigrationRecoveryRequiredError& error) { finish_failure("INTERNAL", kMigrationRecoveryRequiredMessage, error); }
     catch (const TableNotFoundError& error) { fail("NO_TABLE", error); }

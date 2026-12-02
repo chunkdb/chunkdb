@@ -9,6 +9,7 @@ Durability means an acknowledged change survives a process crash or power loss o
 - [Write tag durability](durability/write-tags.md)
 - <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md)
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
+- [Periodic slot ACKs](durability/slot-handoffs.md#periodic-acks)
 - <a name="secondary-indexes"></a>[Secondary index durability and online build recovery](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)

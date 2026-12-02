@@ -35,7 +35,8 @@ Activation drains table work and syncs an exact pre-slot baseline before persist
 Checkpoint durably links the old base image, publishes the new live image and archives the complete WAL instead of deleting it.
 Catch-up replays archive/live prefixes through the durable frontier and follows rollback decisions, merging transaction frames and historical schemas.
 Replay orders ready WAL cursors by revision and then by cursor order, so a transaction still merges its chunks in the same order. On the retained block-row path, it skips value decoding when presence, fixed fields and variable storage prove the row is equal.
-After opening an archive, a slot schedules another turn to read it. A turn processes at most 64 steps or WAL frames and checks a 250 µs deadline every eight steps. A budget stop explicitly requeues the watch, even if it scanned only frames at or before its start and has no output. Each chunk can reconstruct those earlier frames using one open handle within its turn. A delivered revision is read as a unit across its WAL frames, including when it uses the remainder of the budget. Archive open, filesystem reads, and an individual revision can exceed the time target.
+Two archive-opening threads do cold discovery and wake the catch-up worker when a reader is ready. Requests carry the table, slot name and start position without holding a watch claim. The reader pins its captured durable prefix during discovery. The catch-up worker checks the claim before using the opened reader. Cursor generation matching during capture uses an index keyed by chunk and first revision.
+A catch-up turn budgets 64 steps and 64 WAL frames, with a 250 µs deadline checked between pre-start frames and every eight other steps. A budget stop explicitly requeues the watch, even if it scanned only frames at or before its start and has no output. Ready watches are served in turn before a yield resumes. Each chunk can reconstruct its earlier frames using one open handle within its turn. A delivered revision is read as a unit across its WAL frames. A filesystem read or an individual revision can exceed the time target.
 For a captured live WAL, the reader can use the live name when its generation's base descriptor is absent before and after opening. Checkpoint publishes that descriptor before moving the old WAL. A reader still resolves an archive when the descriptor exists or the live name disappears, and the retention pin keeps the old archive available.
 Immutable archive truncation and damage in a completed live prefix are errors; ordinary torn crash tails are excluded during validation.
 Boundary publication tokens prevent delayed catch-up seeding from replacing newer chunk observations.
@@ -54,7 +55,7 @@ These C++ interfaces are internal and are outside the public compatibility promi
 ## Acknowledgement persistence
 
 Eligible ACKs share a table batch persisted at most every 100 ms.
-Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles its retention work.
+Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles its retention work. Its ACK deadline survives restart and an overdue pass runs before it waits again. If a periodic record write fails before replacement and the store remains writable, the batch stays pending for the next pass. Ambiguous record publication fences the store and keeps the retained history.
 UNWATCH persists its own eligible ACK before replying, syncing its position first when necessary.
 An already admitted change remains deliverable after a later limit reduction.
 New admission waits until charged output fits the current table budget.
@@ -81,18 +82,26 @@ bench=$1
 revision=$2
 results="slot-delivery-results/$revision"
 mkdir -p "$results"
+failures=0
 
 measure() {
   sample=$1
   shift
+  sample_status=0
   "$bench" --server-mode spawn --port 0 --tests set --durability-mode relaxed \
     --clients 4 --server-workers 4 --pipeline 1 --requests 100000 \
     --system-stats --report-cpu --output json "$@" > "$results/$sample.stdout" \
-    2> "$results/$sample.stderr"
+    2> "$results/$sample.stderr" || sample_status=$?
+  printf '%s\n' "$sample_status" > "$results/$sample.status"
   sed -n '/^{"server_mode":/p' "$results/$sample.stdout" > "$results/$sample.json"
   sed '/^{"server_mode":/d' "$results/$sample.stdout" > "$results/$sample.server.log"
+  if [ "$sample_status" -ne 0 ]; then
+    failures=$((failures + 1))
+    printf '%s exited %s\n' "$sample" "$sample_status" >> "$results/failures.log"
+  fi
 }
 
+: > "$results/failures.log"
 for run in 1 2 3; do
   measure "no-watch-$run"
   for watches in 1 10 100; do
@@ -103,6 +112,11 @@ for run in 1 2 3; do
     done
   done
 done
+if [ "$failures" -ne 0 ]; then
+  printf '%s samples failed in %s\n' "$failures" "$results" >&2
+  cat "$results/failures.log" >&2
+  exit 1
+fi
 ```
 
-Compare maximum catch-up time across watches, lag on the last write reply, changes delivered, resyncs, writer throughput and reader CPU. Keep server logs with the results so archive fallback and slow frontier passes can be distinguished from socket delivery. An ordinary watch that resyncs no longer represents a fully delivered stream for that run.
+Compare maximum catch-up time across watches, lag on the last write reply, changes delivered, timeout counts from the failed samples, SET p99, writer throughput and reader CPU. Keep server logs with the results so archive fallback and slow frontier passes can be distinguished from socket delivery. An ordinary watch that resyncs no longer represents a fully delivered stream for that run. The completed matrix above predates `a6c4d43c`. The #423 benchmark gate still needs the paired run for the final candidate before closing the #140 box.

@@ -138,7 +138,8 @@ class FeedArchiveReader {
     void SetEntryBudget(std::size_t budget);
     // An empty result with an exhausted budget can be resumed. A revision
     // included in the stream is read atomically across all its WAL frames.
-    [[nodiscard]] std::shared_ptr<const FeedEntry> ScanNext(std::size_t* frame_budget);
+    [[nodiscard]] std::shared_ptr<const FeedEntry> ScanNext(std::size_t* frame_budget,
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
     std::unique_ptr<Impl> impl_;
 };
 

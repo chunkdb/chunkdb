@@ -6,6 +6,7 @@
 #include "server_credit.hpp"
 #include "statement_control.hpp"
 #include "slot_watch.hpp"
+#include <array>
 #include <deque>
 #include <map>
 #include <type_traits>
@@ -142,6 +143,8 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     void WakeCatchUp() noexcept;
     void WakeSlotSocket(SlotWatch& slot) noexcept override;
     void WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept override;
+    void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<SlotWatch::ArchiveOpen>& request) override;
+    void OpenSlotArchives();
     void CatchUp();
     void Pull(Watch& watch, std::size_t share);
     void Read(Watch& watch);
@@ -188,5 +191,14 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     std::size_t reserved_slots_ = 0U; // Reservations own both nodes until publication.
     std::uint64_t next_slot_token_ = 0U;
     std::thread catchup_thread_;
+    struct ArchiveJob {
+        std::weak_ptr<SlotWatch> watch{};
+        std::weak_ptr<SlotWatch::ArchiveOpen> request{};
+    };
+    std::mutex archive_mutex_;
+    std::condition_variable archive_cv_;
+    bool archive_stop_ = false;
+    std::map<std::uint64_t, ArchiveJob> archive_jobs_;
+    std::array<std::thread, 2U> archive_threads_;
 };
 }

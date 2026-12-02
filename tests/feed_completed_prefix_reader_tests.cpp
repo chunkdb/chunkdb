@@ -206,8 +206,12 @@ void EarlierFramesYieldAndResume() {
     Save(fixture.Live(), wal);
     auto reader = fixture.Reader({{{0, 0}, 2U, 4U, wal.size()}}, 4U, 3U);
     for (unsigned frame = 0U; frame < 2U; ++frame) {
-        std::size_t budget = 1U;
-        assert(!FeedSlotTestAccess::Next(reader, budget) && budget == 0U && reader.position().revision == 3U);
+        // The first call yields on the clock with spare frame credit. The
+        // second still has one pre-start frame to reconstruct.
+        std::size_t budget = frame == 0U ? 64U : 1U;
+        const auto deadline = frame == 0U ? std::chrono::steady_clock::time_point::min()
+            : std::chrono::steady_clock::time_point::max();
+        assert(!FeedSlotTestAccess::Next(reader, budget, deadline) && budget == 0U && reader.position().revision == 3U);
     }
     std::size_t budget = 1U;
     const auto entry = FeedSlotTestAccess::Next(reader, budget);

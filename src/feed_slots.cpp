@@ -297,8 +297,9 @@ void FeedSlotTestAccess::EnableChunkForms(FeedArchiveReader& reader, std::size_t
 void FeedSlotTestAccess::SetEntryBudget(FeedArchiveReader& reader, std::size_t budget) {
     reader.SetEntryBudget(budget);
 }
-std::shared_ptr<const FeedEntry> FeedSlotTestAccess::Next(FeedArchiveReader& reader, std::size_t& frame_budget) {
-    return reader.ScanNext(&frame_budget);
+std::shared_ptr<const FeedEntry> FeedSlotTestAccess::Next(FeedArchiveReader& reader, std::size_t& frame_budget,
+    std::chrono::steady_clock::time_point deadline) {
+    return reader.ScanNext(&frame_budget, deadline);
 }
 void FeedSlotTestAccess::Filter(FeedArchiveReader& reader, const FeedSlotFilters& filters) {
     reader.Filter(filters);
@@ -390,10 +391,22 @@ void FeedSlots::Stop() {
     feed_.reset();
 }
 void FeedSlots::Run() {
+    const auto ack_time = [&](std::chrono::steady_clock::time_point now) {
+        if (const auto* hook = hook_.load(std::memory_order_acquire)) return hook->AckWorkerTime(now);
+        return now;
+    };
     std::unique_lock lock(worker_mutex_);
     auto next_sync = std::chrono::steady_clock::now() + interval_;
     const auto tick = std::min(interval_, std::chrono::milliseconds(100));
-    while (!worker_cv_.wait_for(lock, tick, [this] { return stop_; })) {
+    while (!stop_) {
+        const auto wall_now = std::chrono::steady_clock::now();
+        const auto now = ack_time(wall_now);
+        if (now < acknowledgements_->next_check) {
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedSlotTestHook::Point::kBeforeAckWorkerWait, 0U);
+            worker_cv_.wait_until(lock, wall_now + (acknowledgements_->next_check - now), [this] { return stop_; });
+            continue;
+        }
         lock.unlock();
         try {
             const bool sync_due = active() && std::chrono::steady_clock::now() >= next_sync;
@@ -402,7 +415,7 @@ void FeedSlots::Run() {
                 next_sync = std::chrono::steady_clock::now() + interval_;
             }
             const auto acks = std::chrono::steady_clock::now();
-            const bool acknowledged = FlushAcks(false);
+            const bool acknowledged = FlushAcks(false, ack_time(acks), true);
             if (sync_due || acknowledged || !active()) Retain();
             // The next pass waits for these steps on this thread.
             auto elapsed = std::chrono::steady_clock::now() - acks;
@@ -421,6 +434,7 @@ void FeedSlots::Run() {
                     hook->Run(FeedSlotTestHook::Point::kFeedDisabled, 0U);
             }
             if (!WorkerRequired()) return;
+            acknowledgements_->next_check = ack_time(std::chrono::steady_clock::now()) + tick;
         } catch (const std::exception& error) {
             store_.PoisonDurability("feed slot sync failed: " + std::string(error.what()));
             LogMessage(LogLevel::kError, LogComponent::kStore, "feed slot durability frozen", {{"error", error.what()}});
@@ -429,7 +443,7 @@ void FeedSlots::Run() {
         lock.lock();
     }
 }
-void FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index) {
+bool FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index, bool defer_unpublished) {
     store_.ThrowIfDurabilityPoisoned();
     // Reserve all index storage before the same durable publication that
     // changes the records. A failed publication keeps the current index.
@@ -439,8 +453,8 @@ void FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index) {
         [](const auto& slot) { return !slot.filters.empty() || slot.schema_filter_lost; });
     next.partition_format = next.partition_format || std::any_of(next.slots.begin(), next.slots.end(),
         [](const auto& slot) { return !slot.partitions.empty(); });
-    bool published = false;
-    try { WriteFeedSlotRecords(store_.data_dir_, next, &published); }
+    bool published = false, write_started = false;
+    try { WriteFeedSlotRecords(store_.data_dir_, next, &published, &write_started); }
     catch (const std::exception& error) {
         if (published) {
             // The replacement exists, but its durability is ambiguous. Preserve
@@ -450,6 +464,14 @@ void FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index) {
             throw WriteOutcomeUnknownError("feed slot record publication failed: " + std::string(error.what()),
                 WriteOutcomeUnknownError::Stage::kSlotRecords);
         }
+        if (defer_unpublished && write_started && dynamic_cast<const std::runtime_error*>(&error) &&
+            !store_.durability_poisoned_.load(std::memory_order_acquire)) {
+            LogFeedSlotDiagnostic([&] {
+                LogMessage(LogLevel::kWarn, LogComponent::kStore, "feed slot acknowledgement persistence deferred",
+                    {{"error", error.what()}});
+            });
+            return false;
+        }
         throw;
     }
     records_ = std::move(next);
@@ -457,6 +479,7 @@ void FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index) {
     store_.feed_slots_active_.store(
         std::any_of(records_.slots.begin(), records_.slots.end(), [](const auto& slot) { return !slot.lost; }),
         std::memory_order_release);
+    return true;
 }
 FeedSlot FeedSlots::Create(std::string_view name, std::uint64_t completed, bool if_not_exists, const FeedSlotFilters& filters,
     std::optional<std::string> owner, std::uint32_t partitions) {
@@ -583,7 +606,7 @@ bool FeedSlots::PersistMemberAck(std::string_view name, FeedPosition position, c
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterAckPersist, records_.durable_watermark);
     return true;
 }
-bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now) {
+bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now, bool defer_unpublished) {
     store_.ThrowIfDurabilityPoisoned();
     std::lock_guard lock(mutex_);
     if (acknowledgements_->empty()) return false;
@@ -607,7 +630,7 @@ bool FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::time_point now)
         }
     }
     if (changed) {
-        Persist(std::move(next));
+        if (!Persist(std::move(next), false, defer_unpublished)) return false;
         acknowledgements_->flushed = std::max(now, std::chrono::steady_clock::now());
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterAckPersist, records_.durable_watermark);
     }
@@ -741,6 +764,7 @@ FeedArchiveReader FeedSlots::Reader(FeedPosition after) {
                                     records_.durable_watermark, std::move(pin), store_.features_);
 }
 FeedArchiveReader FeedSlots::ReaderCompletedPrefix(std::string_view slot_name, FeedPosition after) {
+    store_.ThrowIfDurabilityPoisoned();
     StoreId epoch;
     std::uint64_t through;
     std::vector<FeedWalPrefix> prefixes;

@@ -1,5 +1,11 @@
 # Slot member handoffs
 
+## Periodic ACKs
+
+The table worker keeps pending ACKs and its next check deadline across worker restarts. A failed periodic slot record write before replacement leaves its ACKs pending when the store remains writable. A later pass can save them. If the replacement is visible but its durability is uncertain, the table fences writes and preserves history for recovery.
+
+## Member handoffs
+
 A member handoff fences new ACKs from the retiring generation and flushes its accepted ACKs through the durable frontier before granting any of its partitions to another watch. UNWATCH, ACK timeout and disconnect use the same forced record publication. The handoff receives the result of that publication before releasing the claim.
 If the flush fails with accepted ACKs still unwritten, the group refuses new watches with that failure. An ambiguous slot record publication reports `OUTCOME_UNKNOWN stage=slot_records` and requires table recovery or a writer restart. A definite failure in the group can be cleared by restarting the writer.
 If archive cleanup fails after the final ACK is confirmed, the retiring watch can report the cleanup error. A successor can still start from the saved position when the slot remains usable.

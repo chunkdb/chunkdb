@@ -313,6 +313,7 @@ struct FeedArchiveReader::Impl {
 
     void CaptureCompletedPrefixes(const std::vector<FeedWalPrefix>& prefixes) {
         const auto directory = root / kFeedArchiveDirName;
+        std::map<std::pair<ChunkCoord, std::uint64_t>, std::size_t> by_generation;
         if (std::filesystem::exists(directory)) for (const auto& item : std::filesystem::directory_iterator(directory)) {
             if (!item.is_regular_file()) continue;
             const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
@@ -324,6 +325,8 @@ struct FeedArchiveReader::Impl {
             cursor.last = name->last;
             cursor.limit = std::filesystem::file_size(cursor.path);
             cursor.next = cursor.first;
+            if (!by_generation.emplace(std::make_pair(cursor.coord, cursor.first), cursors.size()).second)
+                throw std::runtime_error("feed archive revision ranges overlap for a chunk");
             cursors.push_back(std::move(cursor));
         }
         for (const auto& prefix : prefixes) {
@@ -331,16 +334,15 @@ struct FeedArchiveReader::Impl {
                 prefix.limit <= ChunkWalHeaderBytes(geometry.dims()))
                 throw std::invalid_argument("invalid completed feed WAL prefix");
             if (prefix.last <= position.revision) continue;
-            const auto archived = std::find_if(cursors.begin(), cursors.end(), [&](const auto& cursor) {
-                return cursor.coord == prefix.coord && cursor.first == prefix.first;
-            });
-            if (archived != cursors.end()) {
-                if (archived->last < prefix.last || archived->limit < prefix.limit)
+            const auto found = by_generation.find({prefix.coord, prefix.first});
+            if (found != by_generation.end()) {
+                auto& archived = cursors[found->second];
+                if (archived.last < prefix.last || archived.limit < prefix.limit)
                     throw std::runtime_error("archive is shorter than its completed feed WAL prefix");
-                archived->last = prefix.last;
-                archived->limit = prefix.limit;
-                archived->completed_prefix = true;
-                archived->retained_empty = prefix.retained_empty;
+                archived.last = prefix.last;
+                archived.limit = prefix.limit;
+                archived.completed_prefix = true;
+                archived.retained_empty = prefix.retained_empty;
                 continue;
             }
             Cursor cursor;
@@ -354,6 +356,7 @@ struct FeedArchiveReader::Impl {
             cursor.movable = true;
             cursor.completed_prefix = true;
             cursor.retained_empty = prefix.retained_empty;
+            by_generation.emplace(std::make_pair(cursor.coord, cursor.first), cursors.size());
             cursors.push_back(std::move(cursor));
         }
         std::sort(cursors.begin(), cursors.end(), [](const auto& a, const auto& b) {
@@ -738,7 +741,7 @@ struct FeedArchiveReader::Impl {
         return true;
     }
 
-    std::shared_ptr<const FeedEntry> Next(std::size_t* frame_budget) {
+    std::shared_ptr<const FeedEntry> Next(std::size_t* frame_budget, std::chrono::steady_clock::time_point deadline) {
         const auto has_budget = [&] { return frame_budget == nullptr || *frame_budget != 0U; };
         const auto charge = [&] { if (frame_budget && *frame_budget != 0U) --*frame_budget; };
         while (!ready.empty() && has_budget()) {
@@ -754,6 +757,7 @@ struct FeedArchiveReader::Impl {
                 do {
                     (void)Apply(cursor, opened, nullptr, nullptr, message);
                     charge();
+                    if (frame_budget && std::chrono::steady_clock::now() >= deadline) *frame_budget = 0U;
                 } while (!cursor.done && cursor.next <= position.revision && has_budget());
                 if (!cursor.done) ready.emplace(cursor.next, index);
                 continue;
@@ -808,14 +812,15 @@ FeedArchiveReader& FeedArchiveReader::operator=(FeedArchiveReader&&) noexcept = 
 std::shared_ptr<const FeedEntry> FeedArchiveReader::Next() {
     return ScanNext(nullptr);
 }
-std::shared_ptr<const FeedEntry> FeedArchiveReader::ScanNext(std::size_t* frame_budget) {
+std::shared_ptr<const FeedEntry> FeedArchiveReader::ScanNext(std::size_t* frame_budget,
+    std::chrono::steady_clock::time_point deadline) {
     if (!impl_) return nullptr;
     if (!impl_->usable) throw std::runtime_error("feed archive reader is unusable after a read failure");
     // Several file cursors can advance while merging one transaction. An
     // exception must not permit a later call to emit only the remaining part.
     impl_->started = true;
     impl_->usable = false;
-    auto entry = impl_->Next(frame_budget);
+    auto entry = impl_->Next(frame_budget, deadline);
     impl_->usable = true;
     return entry;
 }
