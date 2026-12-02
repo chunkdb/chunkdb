@@ -52,6 +52,7 @@ enum class CommitGroupWalEnd { kComplete, kCrashTail, kInterruptedCreation };
 struct CommitGroupWalScan {
     CommitGroupWalEnd end = CommitGroupWalEnd::kComplete;
     std::uint64_t complete_bytes = 0U;
+    crypto::Sha256Digest complete_sha256{};  // raw bytes through complete_bytes
 };
 
 struct CommitGroupLiveWal {
@@ -82,5 +83,9 @@ using CommitGroupLiveWalVisitor = std::function<void(const CommitGroupLiveWal&)>
 // Binds a discovered frame to its exact changed member in an already parsed
 // directory decision. A match alone is neither a replay nor a durability proof.
 void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame);
+// The caller has already selected the decision's ordinal by group ID and count.
+void ValidateCommitGroupWalMember(const CommitGroupMember& member, const CommitGroupWalFrame& frame);
+// Null for an exact match, otherwise the same reason used by validation.
+[[nodiscard]] const char* CommitGroupWalMemberMismatch(const CommitGroupMember& member, const CommitGroupWalFrame& frame) noexcept;
 
 }  // namespace chunkdb

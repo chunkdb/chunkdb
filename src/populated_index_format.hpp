@@ -96,6 +96,12 @@ struct IndexInventoryEntry {
     crypto::Sha256Digest replacement_sha256{};
 };
 
+// Read a stream bounded to the committed cut. Checks every record's encoding
+// and the selected coordinate's transitions while retaining only that history's
+// latest record and empty boundary. A forget record remains a distinct boundary.
+[[nodiscard]] std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(
+    std::istream& input, std::uint64_t committed_bytes, const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
+
 // Hash exact borrowed bytes with fixed storage; structure/context admission is
 // separate. The stream starts at zero and must end at the measured extent.
 [[nodiscard]] crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_bytes);

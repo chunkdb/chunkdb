@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "chunkdb/crc32.hpp"
+#include "commit_group_scratch.hpp"
 
 namespace chunkdb {
 namespace {
@@ -23,16 +24,11 @@ template <typename F> auto Admitted(const std::string& where, F&& call) {
         Fail(where + ": " + error.what());
     }
 }
-std::uint32_t Stored(std::span<const std::uint8_t> bytes, std::size_t at) {
-    std::uint32_t value = 0U;
-    for (unsigned i = 0U; i < 4U; ++i) value |= static_cast<std::uint32_t>(bytes[at + i]) << (8U * i);
-    return value;
-}
 bool HeaderChecksum(std::span<const std::uint8_t> header) {
-    return Stored(header, 60U) == Crc32(header.data(), 60U);
+    return group_scratch::Load<std::uint32_t>(header, 60U) == Crc32(header.data(), 60U);
 }
 bool FinalChecksum(std::span<const std::uint8_t> record) {
-    return Stored(record, record.size() - 4U) == Crc32(record.data(), record.size() - 4U);
+    return group_scratch::Load<std::uint32_t>(record, record.size() - 4U) == Crc32(record.data(), record.size() - 4U);
 }
 bool FramedHeader(std::span<const std::uint8_t> bytes) {
     return bytes[0] == 'C' && bytes[1] == 'K' && bytes[2] == 'G' && bytes[3] == 'R' && HeaderChecksum(bytes);
@@ -52,22 +48,103 @@ std::vector<std::uint8_t> ReadRecord(const CommitJournalReader& read, std::uint6
     read(offset + kHeader, std::span(record).subspan(kHeader));
     return record;
 }
-// Any checksum-valid record header after an invalid record is evidence of
-// later framing, so the invalid record is damage rather than an interrupted append.
-void RequireNoLaterFraming(const CommitJournalReader& read, std::uint64_t invalid, std::uint64_t from, std::uint64_t end) {
+bool CheckedRecordAt(const CommitJournalReader& read, std::span<const std::uint8_t> header,
+    std::uint64_t at, std::uint64_t available, std::uint64_t& candidate_budget) {
+    const auto bytes = group_scratch::Load<std::uint64_t>(header, 8U);
+    if (bytes < kHeader + 4U || bytes > available || bytes > kMaxCommitSealBytes ||
+        group_scratch::Load<std::uint64_t>(header, 48U) != bytes - kHeader - 4U) return false;
+    const auto extra = bytes - kHeader;
+    if (extra > candidate_budget) Fail("damaged tail candidate checks exceed byte budget at offset " + At(at));
+    candidate_budget -= extra;
+    auto crc = Crc32(header.data(), header.size());
+    std::array<std::uint8_t, kSearchWindow> block;
+    const auto payload_end = bytes - 4U;
+    for (std::uint64_t used = kHeader; used < payload_end;) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(block.size(), payload_end - used));
+        read(at + used, std::span(block).first(count));
+        crc = Crc32Extend(crc, block.data(), count);
+        used += count;
+    }
+    std::array<std::uint8_t, 4U> trailer{};
+    read(at + payload_end, trailer);
+    return crc == group_scratch::Load<std::uint32_t>(trailer, 0U);
+}
+
+// From a checked boundary, a checked header suffices. In an ambiguous
+// region require the candidate's complete extent and both checksums.
+void RequireNoLaterFraming(const CommitJournalReader& read, std::uint64_t invalid, std::uint64_t from,
+    std::uint64_t end, bool require_complete = false) {
+    auto candidate_budget = end - from;
     std::vector<std::uint8_t> window;
     for (std::uint64_t at = from; at < end && end - at >= kHeader;) {
         const auto amount = static_cast<std::size_t>(std::min<std::uint64_t>(kSearchWindow, end - at));
         window.resize(amount);
         read(at, window);
         for (std::size_t i = 0U; i + kHeader <= amount; ++i) {
-            if (FramedHeader(std::span(window).subspan(i, kHeader)))
+            const auto header = std::span(window).subspan(i, kHeader);
+            if (FramedHeader(header) &&
+                (!require_complete || CheckedRecordAt(read, header, at + i, end - at - i, candidate_budget)))
                 Fail("framing continues at offset " + At(at + i) + " after an invalid record at offset " + At(invalid));
         }
         if (amount == end - at) break;
         at += amount - (kHeader - 1U);
     }
 }
+
+CommitJournalGroup AdmitGroup(const std::optional<CommitJournalGroup>& current,
+    const CommitJournalRecord& record, const crypto::Sha256Digest& decision) {
+    if (record.kind == CommitRecordKind::kDecision) {
+        if (current) Fail("conflicting decisions for one group at offset " + At(record.offset));
+        return {decision, false};
+    }
+    if (!current || current->decision != decision)
+        Fail("receipt at offset " + At(record.offset) + " has no matching decision");
+    if (current->receipt) Fail("duplicate receipt for one group at offset " + At(record.offset));
+    return {decision, true};
+}
+
+template <typename Admit> CommitJournalRecord AdmitRecord(std::span<const std::uint8_t> record, const CommitGroupId& directory,
+    std::uint64_t offset, bool certified, const CommitJournalVisitor& visit, const Admit& admit) {
+    const auto where = Where(certified, offset);
+    if (record.size() < kHeader) Fail(where + ": record is shorter than its header");
+    const auto header = Inspect(record.first(kHeader), directory, where);
+    if (header.record_bytes != record.size()) Fail(where + ": complete extent mismatch");
+    const CommitJournalRecord admitted{offset, record.size(), header.kind, header.id, crypto::Sha256Of(record)};
+    if (header.kind == CommitRecordKind::kDecision) {
+        auto decision = Admitted(where, [&] { return ParseCommitGroupDecision(record, directory); });
+        admit(admitted, admitted.sha256);
+        if (visit) visit(admitted, certified, std::move(decision));
+    } else {
+        const auto receipt = Admitted(where, [&] { return ParseCommitGroupReceipt(record, directory); });
+        admit(admitted, receipt.decision_sha256);
+        if (visit) visit(admitted, certified, receipt);
+    }
+    return admitted;
+}
+
+class ScratchGroups {
+  public:
+    explicit ScratchGroups(const CommitGroupScratchIo& scratch) : records_(scratch), index_(records_) {}
+
+    void Admit(const CommitJournalRecord& record, const crypto::Sha256Digest& digest) {
+        std::optional<CommitJournalGroup> current;
+        if (const auto value = index_.Find(record.group)) {
+            current.emplace();
+            std::copy_n(value->begin(), current->decision.size(), current->decision.begin());
+            current->receipt = value->back() != 0U;
+        }
+        const auto group = AdmitGroup(current, record, digest);
+        Index::Value value{};
+        std::copy(group.decision.begin(), group.decision.end(), value.begin());
+        value.back() = group.receipt ? 1U : 0U;
+        index_.Put(record.group, value);
+    }
+
+  private:
+    using Index = group_scratch::Index<CommitGroupId{}.size(), crypto::Sha256Digest{}.size() + 1U>;
+    group_scratch::Records records_;
+    Index index_;
+};
 }  // namespace
 
 std::string CommitJournalLeafName(const CommitJournalContext& context) {
@@ -82,29 +159,19 @@ std::string CommitJournalLeafName(const CommitJournalContext& context) {
 }
 
 CommitJournalRecord CommitJournalGroups::Admit(std::span<const std::uint8_t> record, const CommitGroupId& directory,
-    std::uint64_t offset, bool certified) {
-    const auto where = Where(certified, offset);
-    if (record.size() < kHeader) Fail(where + ": record is shorter than its header");
-    const auto header = Inspect(record.first(kHeader), directory, where);
-    if (header.record_bytes != record.size()) Fail(where + ": complete extent mismatch");
-    CommitJournalRecord admitted{offset, record.size(), header.kind, header.id, crypto::Sha256Of(record)};
-    if (header.kind == CommitRecordKind::kDecision) {
-        Admitted(where, [&] { (void)ParseCommitGroupDecision(record, directory); });
-        if (!groups_.emplace(header.id, Group{admitted.sha256, false}).second)
-            Fail("conflicting decisions for one group at offset " + At(offset));
-        return admitted;
-    }
-    const auto receipt = Admitted(where, [&] { return ParseCommitGroupReceipt(record, directory); });
-    const auto found = groups_.find(header.id);
-    if (found == groups_.end() || found->second.decision != receipt.decision_sha256)
-        Fail("receipt at offset " + At(offset) + " has no matching decision");
-    if (found->second.receipt) Fail("duplicate receipt for one group at offset " + At(offset));
-    found->second.receipt = true;
-    return admitted;
+    std::uint64_t offset, bool certified, const CommitJournalVisitor& visit) {
+    return AdmitRecord(record, directory, offset, certified, visit,
+        [&](const CommitJournalRecord& admitted, const crypto::Sha256Digest& digest) {
+            const auto found = groups_.find(admitted.group);
+            const auto group = AdmitGroup(found == groups_.end() ? std::nullopt : std::optional(found->second), admitted, digest);
+            if (found == groups_.end()) groups_.emplace(admitted.group, group);
+            else found->second = group;
+        });
 }
 
 CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std::uint64_t measured,
-    const CommitJournalReader& read, std::span<const std::uint64_t> cursors) {
+    const CommitJournalReader& read, std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit,
+    const CommitGroupScratchIo* scratch) {
     Admitted("certified inventory", [&] { (void)SerializeCommitJournalInventory(certified); });
     const auto& context = certified.context;
     const auto& directory = context.directory_id;
@@ -117,6 +184,13 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
 
     CommitJournalScan scan;
     scan.measured_bytes = measured;
+    std::optional<ScratchGroups> groups;
+    if (scratch) groups.emplace(*scratch);
+    const auto admit = [&](std::span<const std::uint8_t> record, std::uint64_t at, bool within_cut) {
+        if (!groups) return scan.groups.Admit(record, directory, at, within_cut, visit);
+        return AdmitRecord(record, directory, at, within_cut, visit,
+            [&](const CommitJournalRecord& admitted, const crypto::Sha256Digest& digest) { groups->Admit(admitted, digest); });
+    };
     crypto::Sha256 prefix;
     prefix.Update(journal_header);
     CommitJournalCut last{kCommitJournalHeaderBytes, {}, CommitRecordKind::kNone, {}};
@@ -141,7 +215,7 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
         const auto declared = Inspect(header, directory, Where(true, offset));
         if (declared.record_bytes > cut - offset) Fail("certified cut " + At(cut) + " is between records");
         const auto record = ReadRecord(read, offset, header, declared.record_bytes);
-        const auto admitted = scan.groups.Admit(record, directory, offset, true);
+        const auto admitted = admit(record, offset, true);
         prefix.Update(record);
         offset += record.size();
         last.last_group = admitted.group;
@@ -169,17 +243,36 @@ CommitJournalScan ScanCommitJournal(const CommitJournalInventory& certified, std
             break;
         }
         const auto declared = Inspect(header, directory, Where(false, offset));
-        // The remainder is the declared body itself, so no later framing can follow it.
-        if (declared.record_bytes > remaining) break;
-        const auto record = ReadRecord(read, offset, header, declared.record_bytes);
-        if (!FinalChecksum(record)) {
-            RequireNoLaterFraming(read, offset, offset + record.size(), measured);
+        const auto check_later = [&](std::uint64_t next) {
+            if (declared.kind == CommitRecordKind::kDecision) {
+                const auto boundary = RecoverCommitDecisionBoundary(header, remaining,
+                    [&](std::uint64_t at, std::span<std::uint8_t> bytes) { read(offset + at, bytes); });
+                if (boundary) {
+                    next = offset + *boundary;
+                } else {
+                    // A claimed tag can enclose a later record. With no
+                    // corroborated boundary, search the entire disputed range.
+                    RequireNoLaterFraming(read, offset, offset + kHeader, measured, true);
+                }
+            }
+            RequireNoLaterFraming(read, offset, next, measured);
+        };
+        if (declared.record_bytes > remaining) {
+            check_later(measured);
             break;
         }
-        scan.uncertified.push_back(scan.groups.Admit(record, directory, offset, false));
+        const auto record = ReadRecord(read, offset, header, declared.record_bytes);
+        if (!FinalChecksum(record)) {
+            check_later(offset + record.size());
+            break;
+        }
+        const auto admitted = admit(record, offset, false);
+        if (!scratch) scan.uncertified.push_back(admitted);
+        prefix.Update(record);
         offset += record.size();
         scan.complete_bytes = offset;
     }
+    scan.complete_sha256 = prefix.Finish();
     return scan;
 }
 

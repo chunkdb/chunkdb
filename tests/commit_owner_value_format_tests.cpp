@@ -767,6 +767,14 @@ void EdgeRefusalsAndBounds() {
     auto never = Coverage(Key()); auto zero = Member(Key(), CommitGroupMemberKind::kObserved); zero.revision = zero.commit_time_ms = zero.schema_version = 0U;
     auto zero_edge = covered; As<CommitOwnerCoveredEdge>(zero_edge).value = measured(never); ValidateCommitOwnerCoveredSource(zero_edge, never, zero);
     auto nonzero = Member(Key(), CommitGroupMemberKind::kObserved); Reject([&] { ValidateCommitOwnerCoveredSource(zero_edge, never, nonzero); });
+    for (const auto& deletion : {RetainedCoverage(Key()), ForgottenCoverage(Key(), 100U)}) {
+        auto edge = covered;
+        As<CommitOwnerCoveredEdge>(edge).value = measured(deletion);
+        ValidateCommitOwnerCoveredSource(edge, deletion, member);
+        auto newer = member;
+        ++newer.revision;
+        Reject([&] { ValidateCommitOwnerCoveredSource(edge, deletion, newer); });
+    }
 
     const std::array<std::uint8_t, 3U> principal{'a', 'b', 'c'};
     CommitOwnerIdKeyHasher hasher(3U, 2U); hasher.Principal(principal); hasher.Id(std::array<std::uint8_t, 2U>{0U, 255U});
