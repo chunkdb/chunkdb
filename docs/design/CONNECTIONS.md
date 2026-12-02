@@ -7,7 +7,7 @@ The [concurrency rules](CONCURRENCY.md) and [durability contract](../DURABILITY_
 
 Each connection owns its socket, TLS state, input buffer, session and transaction independently of any worker stack.
 Exactly one owner may access its socket or TLS object at a time.
-The listener thread polls its nonblocking listener and a shutdown wake channel. The listener owns the descriptor through shutdown and uses the wake channel alone during the 250 ms accept resource-error backoff. A resource error in the poll itself uses a stop-aware 250 ms wait, and publishing the stop state wakes the listener before statement collection.
+The listener thread polls its nonblocking listener and a shutdown wake channel. The listener owns the descriptor through shutdown and uses the wake channel alone during the 250 ms accept-error backoff. A resource error in the poll itself uses a stop-aware 250 ms wait, and publishing the stop state wakes the listener before statement collection.
 An I/O owner handles idle sockets, partial input, TLS handshakes, authentication replies and output readiness.
 The I/O owner keeps socket interest registered with epoll on Linux and kqueue on macOS and FreeBSD, and reuses a poll array elsewhere.
 It serves connections with readiness events, due deadlines, buffered input or a state change, and retries connections waiting for queue space or line credit when it wakes.

@@ -81,6 +81,8 @@ class ChunkServer {
     ~ChunkServer();
 
     void Run();
+    // Requests shutdown and returns; the listening socket stays bound until Run()
+    // returns, so join the thread running Run() before binding the port again.
     void Stop();
 
     // Loads the TLS certificate chain and key again from their paths into a
