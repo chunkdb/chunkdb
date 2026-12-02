@@ -5,12 +5,14 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Operation | After a successful reply |
 | --- | --- |
 | Write in `relaxed` | The change is applied in memory. A process crash can lose changes still in a WAL batch. Power loss can also lose written but unsynced changes. |
-| Write in `fsync-wal` | The WAL and required directory entries are synced before success. |
+| Write in `fsync-wal` | The WAL and required directory entries are synced before success. An ordinary write in a marked standalone writer can instead be covered by a synced shared-log record. |
 | Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
 | Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
 | FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
 | PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
+
+Writers on different chunks of a marked table can share one log sync. A failed log sync fences the table. A successful FLUSH WAL still syncs the tracked native WALs and directory entries. The feature is unavailable through server activation. See [Shared durability log](../storage-format/shared-durability-log.md).
 
 A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
 

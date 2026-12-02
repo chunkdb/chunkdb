@@ -3606,6 +3606,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw std::invalid_argument("ENABLE FEATURE requires a single-process catalog");
     const auto* feature = FindFeature(name);
     if (!feature) throw FeatureAdmissionError("unknown_feature", std::string(name), "unknown feature name");
+    if (feature->incompat == kFeatureSharedDurabilityLog)
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log activation is unavailable");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);

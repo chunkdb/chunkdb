@@ -1,0 +1,1 @@
+- Add shared WAL group commit, startup redo and checkpoint coverage for explicitly prepared standalone synced tables. (#430)

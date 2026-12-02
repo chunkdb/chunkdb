@@ -1176,7 +1176,9 @@ void TestSecondaryIndexesRequireTheirFeature() {
 }
 
 void TestNamedFeatureRegistry() {
-    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes | chunkdb::kFeatureWalArchiveTime;
+    constexpr auto shared_log = chunkdb::kFeatureSharedDurabilityLog;
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes |
+        chunkdb::kFeatureWalArchiveTime | shared_log;
     const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
     assert(catalog_apply == 0x2000U);
     const auto without_catalog_apply = chunkdb::RegisteredFeatures([](const auto& feature) {
@@ -1195,10 +1197,10 @@ void TestNamedFeatureRegistry() {
         assert(feature.incompat != 0U && (feature.incompat & (feature.incompat - 1U)) == 0U);
         assert((bits & feature.incompat) == 0U);
         bits |= feature.incompat;
-        assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
+        assert(feature.table_scoped == (feature.incompat == shared_log || (feature.incompat != chunkdb::kFeatureActivation &&
             feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
             feature.incompat != chunkdb::kFeatureCatalogApply &&
-            (feature.incompat & opt_in) == 0U));
+            (feature.incompat & opt_in) == 0U)));
         assert(feature.enabled_by_default == ((feature.incompat & opt_in) == 0U));
     }
     assert(!chunkdb::FindFeature("unknown"));
@@ -1212,8 +1214,8 @@ void TestNamedFeatureRegistry() {
     assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
-    assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 1901U);
+    assert(table.incompat == (chunkdb::kTableBaselineFeatures.incompat | shared_log));
+    assert(table.incompat == (1901U | 0x10000U));
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }

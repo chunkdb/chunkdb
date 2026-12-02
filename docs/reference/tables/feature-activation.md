@@ -14,6 +14,7 @@ COMMIT makes its writes [durable in every table mode](../../durability/write-ack
 A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 `secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
+The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. Server activation is unavailable.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.
@@ -23,6 +24,7 @@ An incomplete published activation fences serving until writer startup completes
 | INVALID_ARGUMENT reason=feature_disabled | The command needs explicit activation of the named feature. |
 | INVALID_ARGUMENT reason=feature_required | Enable the prerequisite named by `feature` first. |
 | INVALID_ARGUMENT reason=unknown_feature | The feature name is not registered. |
+| INVALID_ARGUMENT reason=feature_unavailable | The named storage feature cannot be activated on a server directory. |
 | OUTCOME_UNKNOWN stage=feature_activation | Publication may have happened; restart to finish recovery. |
 
 [Table reference index](../TABLES.md)

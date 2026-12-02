@@ -30,6 +30,8 @@ data_dir/
     .chunkdb.lock/snapshot.owner      lock that excludes a second writer
     .chunkdb.initialized              checked revision-clock initialization marker
     .chunkdb.intents/                  conditional and transaction recovery intents
+    .chunkdb.durability/               table-local shared durability log, when marked
+      segment-0000000000000001         checked append-only segment
     chunkdb.slots                     persisted feed slots, when present
     chunkdb.index                     checked shard inventory and deletion floor
     .chunkdb.feed/                     archived WALs and base images
@@ -79,4 +81,4 @@ It never completes a decided migration; a pending decision fences the catalog un
 A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
-Writers discover and replay table artifacts during admission. Resident chunks load lazily.
+Writers discover and replay table artifacts during admission. A marked standalone synced writer recovers its shared durability log before discovering the native WALs. Resident chunks load lazily. See [Shared durability log](shared-durability-log.md).

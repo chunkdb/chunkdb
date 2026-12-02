@@ -655,7 +655,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             if ((manifest->features.incompat & chunkdb::kFeatureActivation) != 0U ||
                 (manifest->features.incompat & chunkdb::kFeatureMigrations) != 0U)
                 Report(counters, true, "table_directory_feature", manifest_path, "directory-only feature on table");
-            const auto unknown = chunkdb::UnknownFeatures(manifest->features);
+            const auto unknown = chunkdb::UnknownFeatures(manifest->features, chunkdb::kCommonOpenFeatures);
             if (unknown.incompat != 0U) {
                 Report(
                     counters,
@@ -1236,7 +1236,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 (void)chunkdb::CommitOwnerBootstrap::ReadInactiveRoot(data_dir, *pending->commit_owner);
             }
             ReportFeatures(counters, manifest_path, manifest->features);
-            const auto unknown = chunkdb::UnknownFeatures(manifest->features);
+            const auto unknown = chunkdb::UnknownFeatures(manifest->features, chunkdb::kCommonOpenFeatures);
             if (unknown.incompat != 0U) {
                 Report(
                     counters, true, "data_dir_manifest_unknown_features", manifest_path,

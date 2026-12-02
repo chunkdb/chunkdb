@@ -19,6 +19,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="packed-chunk-state"></a>[Packed chunk state](storage-format/packed-chunk-state.md) · <a name="variable-values-vars"></a>[Variable values (VARS)](storage-format/packed-chunk-state.md#variable-values-vars)
 - <a name="checkpoint-images-chk"></a>[Checkpoint images (`.chk`)](storage-format/checkpoint-images.md) · <a name="zrle"></a>[zrle](storage-format/checkpoint-images.md#zrle)
 - <a name="delta-logs-wal"></a>[Delta logs (`.wal`)](storage-format/delta-logs.md)
+- [Shared durability log](storage-format/shared-durability-log.md)
 - <a name="frames-and-records"></a>[Frames and records](storage-format/wal-frames.md)
 - [WAL metadata TLVs](storage-format/wal-tlvs.md)
 - <a name="live-wal-recovery"></a>[Live-WAL recovery](storage-format/wal-recovery.md)

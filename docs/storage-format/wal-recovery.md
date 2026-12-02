@@ -1,5 +1,7 @@
 # Live-WAL recovery
 
+A marked standalone synced writer first repairs native WALs from its [shared durability log](shared-durability-log.md).
+
 A writer replays a valid image, or an empty state when none exists, followed by committed frames from its live WAL.
 A failed header is recoverable only with the interrupted-creation shape: an expected header prefix followed by zero bytes.
 Feature-byte differences are ignored.

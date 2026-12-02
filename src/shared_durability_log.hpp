@@ -1,0 +1,80 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <span>
+#include <string_view>
+
+#include "chunkdb/chunk_store.hpp"
+#include "chunkdb/wal_append_stream.hpp"
+
+namespace chunkdb {
+
+inline constexpr std::string_view kSharedDurabilityDirectory = ".chunkdb.durability";
+inline constexpr std::string_view kSharedDurabilitySegment = "segment-0000000000000001";
+
+// Prepare the empty log before publishing a manifest that claims it, under
+// exclusive table ownership. May resume a matching empty segment left by
+// interrupted preparation. A marked table requires its segment at open.
+void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+
+class SharedDurabilityLog {
+  public:
+    // Recovers native WALs before making the segment available for append.
+    SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
+        const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
+        std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
+        const std::function<void(const std::filesystem::path&)>& note_unsynced);
+
+    // The caller owns the chunk lock and retains the bytes until return.
+    void Append(const ChunkCoord& coord, std::uint64_t boundary, std::span<const std::uint8_t> frame);
+    // The native WAL and namespace are already synced under the chunk lock.
+    // Once this returns, checkpoint publication may remove that WAL.
+    void Cover(const ChunkCoord& coord);
+
+  private:
+    struct Request {
+        ChunkCoord coord;
+        std::uint64_t boundary;
+        std::span<const std::uint8_t> frame;
+        Request* next = nullptr;
+        bool committed = false;
+    };
+
+    void Submit(Request& request);
+    void WriteGroup(const Request* first);
+
+    const std::filesystem::path path_;
+    const std::uint8_t dims_;
+    std::atomic<bool>& fenced_;
+    std::atomic<std::uint64_t>& syncs_;
+    std::atomic<std::uint64_t>& synced_writes_;
+    // Only the leader accesses the stream and end after startup.
+    WalAppendStream stream_;
+    std::uint64_t end_ = 0U;
+
+    std::mutex mutex_;
+    std::condition_variable completed_;
+    Request* pending_ = nullptr;
+    Request** pending_end_ = &pending_;
+    bool leader_active_ = false;
+    std::exception_ptr failure_{};
+    bool rollback_failed_ = false;
+};
+
+#ifdef CHUNKDB_FAILPOINTS
+struct SharedDurabilityLogTestHook {
+    virtual ~SharedDurabilityLogTestHook() = default;
+    // Queued runs with the queue lock held. It must not wait for a writer.
+    virtual void Queued() noexcept = 0;
+    virtual void BeforeSync() noexcept = 0;
+};
+void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;
+#endif
+
+}  // namespace chunkdb

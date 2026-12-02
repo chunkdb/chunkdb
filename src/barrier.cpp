@@ -20,6 +20,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/logging.hpp"
 #include "durability_io.hpp"
+#include "shared_durability_log.hpp"
 #include "store_manifest.hpp"
 #include "wal_writer.hpp"
 
@@ -219,8 +220,11 @@ std::size_t SyncWholeDataDirectory(const std::filesystem::path& data_dir) {
     // fail. None of them is synced or descended into.
     const auto owned = [](const std::filesystem::path& path) {
         const auto name = path.filename().string();
+        // Every acknowledged shared record has already passed its log sync.
+        // A full sweep syncs the native files and leaves the active segment
+        // to its group leader.
         return IsStoreEntryName(name) && name != kProcessLockDirName &&
-               name != kConditionalIntentDirName;
+               name != kConditionalIntentDirName && name != kSharedDurabilityDirectory;
     };
     std::vector<std::filesystem::path> files;
     std::vector<std::filesystem::path> dirs;
