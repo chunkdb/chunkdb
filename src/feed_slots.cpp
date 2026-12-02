@@ -32,6 +32,8 @@
 
 namespace chunkdb {
 namespace {
+constexpr auto kAckPersistenceRetryWindow = std::chrono::seconds(1);
+
 void RequireLiveSlot(const FeedSlotRecord& slot) {
     if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
         slot.schema_filter_lost ? "schema_filter" : "retention_limit");
@@ -619,7 +621,8 @@ FeedSlots::AckFlush FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::
     store_.ThrowIfDurabilityPoisoned();
     std::lock_guard lock(mutex_);
     if (acknowledgements_->empty()) return AckFlush::kIdle;
-    if (!force && now - acknowledgements_->flushed < std::chrono::milliseconds(100)) return AckFlush::kIdle;
+    const bool retry_expired = defer_unpublished && acknowledgements_->retry_until && now >= *acknowledgements_->retry_until;
+    if (!force && !retry_expired && now - acknowledgements_->flushed < std::chrono::milliseconds(100)) return AckFlush::kIdle;
     auto next = records_;
     bool changed = false;
     std::set<std::string, std::less<>> affected;
@@ -641,10 +644,12 @@ FeedSlots::AckFlush FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::
         }
         if (!advanced) continue;
         changed = true;
-        if (defer_unpublished) affected.insert(slot.name);
+        if (defer_unpublished && !retry_expired) affected.insert(slot.name);
     }
     if (changed) {
-        if (!Persist(std::move(next), false, defer_unpublished)) {
+        if (!Persist(std::move(next), false, defer_unpublished && !retry_expired)) {
+            if (!acknowledgements_->retry_until)
+                acknowledgements_->retry_until = now + kAckPersistenceRetryWindow;
             acknowledgements_->deferred.merge(affected);
             return AckFlush::kDeferred;
         }
@@ -665,6 +670,8 @@ FeedSlots::AckFlush FeedSlots::FlushAcks(bool force, std::chrono::steady_clock::
         const auto next_pending = acknowledgements_->partition_pending.lower_bound({name, 0U});
         return next_pending == acknowledgements_->partition_pending.end() || next_pending->first.first != name;
     });
+    if (acknowledgements_->deferred.empty()) acknowledgements_->retry_until.reset();
+    else if (retry_expired) throw std::runtime_error("deferred feed slot acknowledgement retry window expired");
     return changed ? AckFlush::kPublished : AckFlush::kIdle;
 }
 std::vector<std::uint64_t> FeedSlots::RetainedBytes(const std::vector<std::uint64_t>& positions) const {

@@ -57,70 +57,13 @@ These C++ interfaces are internal and are outside the public compatibility promi
 ## Acknowledgement persistence
 
 Eligible ACKs share a table batch persisted at most every 100 ms.
-Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles its retention work. Its ACK deadline survives restart and an overdue pass runs before it waits again. If a periodic record write fails before replacement and the store remains writable, the batch stays pending and retention defers loss decisions for the affected slots while their ACKs are pending. Reclamation uses saved positions throughout. Ambiguous record publication fences the store and keeps the retained history.
+Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles retention. The ACK check deadline survives worker restarts. A definite failure before replacement starts a one-second retry window for pending ACKs and defers loss decisions for affected slots. Further failures and worker restarts leave that deadline in effect. The first worker pass at or after the deadline fences the store if the deferred ACKs are still unresolved. Ambiguous publication fences the store immediately. Reclamation uses saved positions throughout.
 UNWATCH persists its own eligible ACK before replying, syncing its position first when necessary.
 An already admitted change remains deliverable after a later limit reduction.
 New admission waits until charged output fits the current table budget.
 
-## Slot delivery cost and measurement
+## Slot delivery cost
 
-On `a298ced2`, a slot queued one change at a time, plus its schema frame when needed. Every change ran through the catch-up worker, the slot queue lock and the socket thread. A plain write ordinarily carried one push despite the existing 64-frame `writev` or `WSASend` support. Taking a frame and freeing its bytes signaled the worker again. These signals can coalesce, but both threads scan their watch sets on a wake. TLS writes one frame in records of up to 16 KiB. Accepted ACKs have no reply. The benchmark sends an ACK when its buffered input runs dry, which can amount to one send per push when the server trickles them out.
+An unfiltered change requires one delivery per slot. The live sender decodes and encodes its retained entry once. Each slot checks its claim and frontier through a table lease, and its slot record lookup takes `O(log S)` comparisons for `S` slots using an in-memory name index. A frontier pass runs on the table worker at `--slot-sync-ms` (100 ms by default), flushes pending WAL batches, syncs the captured prefix and persists the frontier. Retention may scan the slot records and archived segments. A socket push performs no WAL sync.
 
-With `S` slots on a table, an unfiltered change requires `S` deliveries. The live sender decodes and encodes its retained entry once. Each slot checks its claim and frontier through a table lease. The slot-record lookup was linear on `a298ced2` and now takes `O(log S)` comparisons using an in-memory name index. The index is built on open and replaced with the records on CREATE SLOT or DROP SLOT. Before batching, an unpersisted ACK could repeatedly stage a position, check whether the shared flush was due and reread the slot record between individual pushes. ACK persistence is still table-wide, with a 100 ms periodic interval and forced flushes for handoffs. A frontier pass runs on the table worker at `--slot-sync-ms` (100 ms by default). It flushes pending WAL batches, syncs the captured prefix and persists the frontier. Each pass scans loaded chunks and may perform retention work across the slots and archived segments. A socket push performs no WAL sync.
-
-Once a watch leaves the live ring, it opens a reader at its cursor through one captured durable frontier. This may seed cold WAL boundaries, list segments, and replay earlier frames to reconstruct each chunk's before state. Before this change, each replayed revision scanned the cursor array twice, and each ordinary change decoded the before and after values for every present block. A live or uncached WAL frame also opened its file and issued up to three reads for its body and the next frame's fixed and complete headers. Live path resolution could list the archive directory on both sides of the open. Every lagging slot repeats that replay. The heap now costs `O(log C)` per advancing cursor among `C` WAL segments. Live prefixes without a rollover descriptor use exact path checks, and equal rows use a storage comparison. File reads and decoding of actual changes still occur independently for each replaying slot.
-
-The issue #140 baseline recorded about 9.16 million changes for 100 slots in 430–473 seconds of catch-up, or about 19–21 thousand aggregate changes per second. The 10- and 100-slot logs show archive replay. The one-slot run was already about 55,000 revisions behind when writes finished. The benchmark reader sends ACKs asynchronously, so these timings do not include a required ACK reply per change.
-
-In the paired runs of `9a730c67` against `a298ced2`, one slot drained in 0.22–0.24 s and ten in 4.02–4.20 s. At 100 slots, two runs timed out after a five-second gap without a push. The successful run took 7.69 s from the first archive-open log to the last. Each watch's old replay call reconstructed every preceding frame before returning its first push. The single catch-up worker could spend that time on one watch while every later watch waited, even with the frontier already persisted. In the two failed runs only 70 and 68 archive opens were logged before teardown. Slicing replay allows other watches to advance while earlier prefixes are still being reconstructed.
-
-The ten-slot SET p99 rose from 230–270 µs to 492–540 µs, with p50 at 54–55 µs. The ten-slot runs on `9a730c67` recorded no archive fallback. The socket owner and catch-up worker run separately from the request workers. Larger delivery bursts can contend for CPU and share table state with writers, and periodic ACK persistence could acquire the checkpoint publication lock for retention. The run reports aggregate CPU and latency, so it cannot attribute the p99 increase to a particular lock or syscall. The socket byte cap, replay turn limit, and table-worker ACK persistence bound or remove those sources of delivery work. Recheck SET p99 alongside catch-up and timeout counts.
-
-Save the block below as `measure-slots.sh`. Run `sh measure-slots.sh /path/to/baseline/chunkdb_server_bench a298ced2` and repeat with the patched Release binary and its revision. The script runs the matrix three times and puts benchmark JSON and server logs under `slot-delivery-results/<revision>`. Use the Linux 12-thread host from the baseline if available.
-
-```sh
-set -eu
-bench=$1
-revision=$2
-results="slot-delivery-results/$revision"
-mkdir -p "$results"
-failures=0
-
-measure() {
-  sample=$1
-  shift
-  sample_status=0
-  "$bench" --server-mode spawn --port 0 --tests set --durability-mode relaxed \
-    --clients 4 --server-workers 4 --pipeline 1 --requests 100000 \
-    --system-stats --report-cpu --output json "$@" > "$results/$sample.stdout" \
-    2> "$results/$sample.stderr" || sample_status=$?
-  printf '%s\n' "$sample_status" > "$results/$sample.status"
-  sed -n '/^{"server_mode":/p' "$results/$sample.stdout" > "$results/$sample.json"
-  sed '/^{"server_mode":/d' "$results/$sample.stdout" > "$results/$sample.server.log"
-  if [ "$sample_status" -ne 0 ]; then
-    failures=$((failures + 1))
-    printf '%s exited %s\n' "$sample" "$sample_status" >> "$results/failures.log"
-  fi
-}
-
-: > "$results/failures.log"
-for run in 1 2 3; do
-  measure "no-watch-$run"
-  for watches in 1 10 100; do
-    for mode in ordinary slots; do
-      watch="default:$watches"
-      if [ "$mode" = slots ]; then watch="$watch:slots"; fi
-      measure "$mode-$watches-$run" --watch "$watch" --watch-delivery measure
-    done
-  done
-done
-if [ "$failures" -ne 0 ]; then
-  printf '%s samples failed in %s\n' "$failures" "$results" >&2
-  cat "$results/failures.log" >&2
-  exit 1
-fi
-```
-
-Compare maximum catch-up time across watches, lag on the last write reply, changes delivered, timeout counts from the failed samples, SET p99, writer throughput and reader CPU. Keep server logs with the results so archive fallback and slow frontier passes can be distinguished from socket delivery. An ordinary watch that resyncs no longer represents a fully delivered stream for that run.
-
-The Linux runs on `9aa1d8ce` completed all three 100-slot samples in 234.6–238.2 s of catch-up, compared with 429–431 s on `a298ced2`. Ten slots took 4.03 s. These runs predate the shared continuation credit, early pin release and FIFO opens. Re-run the paired matrix for the final #423 candidate. The #140 box remains open for shared replay across lagging slots given the nearly four-minute 100-slot catch-up.
+A watch below the live ring opens a reader through one captured durable frontier. Opening can seed cold WAL boundaries and list archive segments. The merge heap costs `O(log C)` per advancing cursor among `C` WAL segments. Each lagging slot still reads and decodes its own changes. Cache misses replay earlier frames to reconstruct each chunk's state.

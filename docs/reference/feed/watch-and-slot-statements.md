@@ -99,7 +99,7 @@ After ordinary UNWATCH, the subscription is removed and its configured history l
 Slot delivery stops at the durable frontier, including in relaxed mode.
 Several ordered slot pushes can arrive together on the stream. Each `change` retains its own revision and becomes ACK-eligible when its complete push is sent.
 ACK persistence is asynchronous; UNWATCH persists that watch's eligible ACK before returning.
-A periodic ACK that fails before the slot record is replaced stays pending when the table remains writable. Retention defers marking that slot lost while it retries the pending ACK. If the replacement's durability is uncertain, the table fences writes for recovery. See [Periodic ACKs](../../durability/slot-handoffs.md#periodic-acks).
+A periodic ACK that fails before the slot record is replaced starts a one-second retry window. During the window, retention defers marking affected slots lost. The table fences writes if the ACKs remain unresolved at the end of the window or immediately if the replacement's durability is uncertain. See [Periodic ACKs](../../durability/slot-handoffs.md#periodic-acks).
 On plain TCP, a client can send its last ACK and UNWATCH, half-close its write side, and read through OK.
 When a manual slot watch ends after losing access or exceeding an ACK or output deadline, its claim is released before the terminal reply or socket closure, so reconnecting can claim it immediately. For member lifecycle rules, see [Member groups](member-groups.md#member-groups).
 After a crash, changes can repeat.

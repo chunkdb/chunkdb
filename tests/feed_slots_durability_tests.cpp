@@ -363,8 +363,10 @@ class AckWorkerSchedule final : public FeedSlotTestHook, public FeedTestHook {
         return sync_due_.exchange(false) ? now + 1h : now;
     }
     void Run(FeedTestHook::Point point, std::uint64_t) override {
-        if (point != FeedTestHook::Point::kBeforeResume || !advance_.exchange(false)) return;
-        ticks_.fetch_add(std::chrono::duration_cast<Clock::duration>(100ms).count());
+        if (point != FeedTestHook::Point::kBeforeResume) return;
+        const auto advance = advance_.exchange(0);
+        if (advance == 0) return;
+        ticks_.fetch_add(advance);
         sync_due_.store(sync_on_resume_.exchange(false));
         ++restarts_;
     }
@@ -376,9 +378,9 @@ class AckWorkerSchedule final : public FeedSlotTestHook, public FeedTestHook {
         observed_restart_ = restarts_.load();
         cv_.notify_all();
     }
-    void AdvanceOnResume(bool sync_due = false) {
+    void AdvanceOnResume(bool sync_due = false, std::chrono::milliseconds advance = 100ms) {
         sync_on_resume_.store(sync_due);
-        advance_.store(true);
+        advance_.store(std::chrono::duration_cast<Clock::duration>(advance).count());
     }
     void StartClock() { ticks_.store((Clock::now() + 1s).time_since_epoch().count()); }
     void RequirePersistedBeforeWait(unsigned restart, unsigned writes, unsigned retentions = 0U) {
@@ -389,7 +391,7 @@ class AckWorkerSchedule final : public FeedSlotTestHook, public FeedTestHook {
     }
   private:
     std::atomic<Clock::duration::rep> ticks_{0};
-    std::atomic<bool> advance_{false};
+    std::atomic<Clock::duration::rep> advance_{0};
     std::atomic<bool> sync_on_resume_{false};
     mutable std::atomic<bool> sync_due_{false};
     std::atomic<unsigned> restarts_{0U};
@@ -521,6 +523,71 @@ void DeferredAckProtectsRetention() {
     const auto saved = table->ListFeedSlots();
     assert(saved.size() == 1U && saved.front().position.revision == frontier);
     assert(Archives(directory.path()) == 0U);
+    FeedTestAccess::SetHook(*table, nullptr);
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+}
+
+void PersistentAckFailureFencesTable() {
+    AckWorkerSchedule schedule;
+    ScopedTempDir directory("chunkdb-feed-slots-persistent-ack-failure");
+    auto config = Configuration(directory.path());
+    config.slot_max_bytes = 1U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    {
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, Bits(1U));
+        lease->store().CheckpointForTests(0, 0);
+    }
+    FeedSlotTestAccess::Sync(*table);
+    const auto frontier = table->ListFeedSlots().front().durable_watermark;
+    const auto file = TablePath(directory.path()) / kFeedSlotsFileName;
+    const auto before = LoadFile(file);
+    assert(frontier > start.revision && Archives(directory.path()) == 1U);
+
+    std::promise<std::string> frozen;
+    auto failure_log = frozen.get_future();
+    std::once_flag observed;
+    const DiagnosticSink sink([&](const std::string& line) {
+        if (line.find("feed slot durability frozen") != std::string::npos)
+            std::call_once(observed, [&] { frozen.set_value(line); });
+    });
+    schedule.StartClock();
+    FeedSlotTestAccess::SetHook(*table, &schedule);
+    schedule.RequirePersistedBeforeWait(0U, 0U);
+    FeedSlotTestAccess::StageAck(*table, "consumer", {start.epoch, frontier});
+    FeedTestAccess::SetHook(*table, &schedule);
+    std::unique_ptr<FeedSubscription> ordinary;
+    constexpr auto failpoint = "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE";
+    {
+        txn_test::ScopedEnv failure(failpoint, "1");
+        schedule.AdvanceOnResume(true);
+        ordinary = table->SubscribeFeed();
+        schedule.RequirePersistedBeforeWait(1U, 0U, 1U);
+    }
+    assert(LoadFile(file) == before && Archives(directory.path()) == 1U);
+    SetBlocks(*table, {{0, 0}}, 2U); // A definite failure leaves the store writable during the retry window.
+    {
+        txn_test::ScopedEnv failure(failpoint, "1");
+        schedule.AdvanceOnResume(false, 500ms);
+        ordinary.reset();
+        schedule.RequirePersistedBeforeWait(2U, 0U, 1U);
+    }
+    assert(LoadFile(file) == before && Archives(directory.path()) == 1U);
+    {
+        // Fail every attempted publication. The second deferral and worker
+        // restarts must not extend the deadline set by the first failure.
+        txn_test::ScopedEnv failure(failpoint, "1");
+        schedule.AdvanceOnResume(false, 500ms);
+        ordinary = table->SubscribeFeed();
+        assert(failure_log.wait_for(10s) == std::future_status::ready);
+        assert(failure_log.get().find("after temp flush and close before replace") != std::string::npos);
+    }
+    assert(txn_test::Throws([&] { SetBlocks(*table, {{0, 0}}, 3U); }));
+    assert(txn_test::Throws([&] { FeedSlotTestAccess::Retain(*table); }));
+    assert(table->ListFeedSlots().front().position == start);
+    assert(LoadFile(file) == before && Archives(directory.path()) == 1U);
     FeedTestAccess::SetHook(*table, nullptr);
     FeedSlotTestAccess::SetHook(*table, nullptr);
 }
@@ -1024,6 +1091,7 @@ int main() {
     BackgroundAckFailure(false);
     BackgroundAckFailure(true);
     DeferredAckProtectsRetention();
+    PersistentAckFailureFencesTable();
     CompletedArchivePassAllowsReclamation();
     LaterPassSyncsNewWal();
     PassCoversPausedBoundary();

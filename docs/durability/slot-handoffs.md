@@ -2,7 +2,7 @@
 
 ## Periodic ACKs
 
-The table worker keeps pending ACKs and its next check deadline across worker restarts. A failed periodic slot record write before replacement leaves its ACKs pending when the store remains writable. Retention defers loss decisions for the affected slots while their ACKs remain pending. Archived files remain protected by the saved positions. If the replacement is visible but its durability is uncertain, the table fences writes and preserves history for recovery.
+The table worker keeps pending ACKs and its next check deadline across worker restarts. A definite failure of a periodic slot record write before replacement starts a one-second retry window and defers retention loss for the affected slots. Further failures and worker restarts leave that deadline in effect. The first worker pass at or after the deadline fences the store and preserves history for recovery if it cannot resolve the deferred ACKs. Archived files remain protected by the saved positions. If the replacement is visible but its durability is uncertain, the table fences writes immediately.
 
 ## Member handoffs
 

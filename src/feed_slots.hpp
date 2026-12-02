@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <map>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -57,8 +58,9 @@ struct FeedSlotAckState {
     // Partitioned slots, by name and partition.
     std::map<std::pair<std::string, std::uint16_t>, std::uint64_t> partition_pending;
     // A definite pre-publication failure protects these slots' saved history
-    // until the worker can persist their pending acknowledgements.
+    // during the retry window. Both survive a worker restart.
     std::set<std::string, std::less<>> deferred;
+    std::optional<std::chrono::steady_clock::time_point> retry_until{};
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
     // Only the current worker reads or changes the deadline. Stop joins it
     // before restart or store replacement, which preserves the deadline.
@@ -68,6 +70,7 @@ struct FeedSlotAckState {
         if (const auto found = pending.find(name); found != pending.end()) pending.erase(found);
         std::erase_if(partition_pending, [&](const auto& item) { return item.first.first == name; });
         if (const auto found = deferred.find(name); found != deferred.end()) deferred.erase(found);
+        if (deferred.empty()) retry_until.reset();
     }
 };
 
