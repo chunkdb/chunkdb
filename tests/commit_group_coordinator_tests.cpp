@@ -1634,12 +1634,42 @@ void RecoveryRetainedIdReplayCut() {
         root.group_tree = files.GroupPage(io, group);
         Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
     };
+    const auto reject = [&](std::string_view reason) {
+        const auto before = RecoveryArtifactSnapshot(f.root);
+        RejectWith(reason, [&] { owner.VerifyRecoveryCheckpointCoverage(); });
+        assert(RecoveryArtifactSnapshot(f.root) == before);
+    };
     publish(first_cut);
     owner.VerifyRecoveryCheckpointCoverage();  // The certified later result is still above the ID cut.
     publish(next_cut);
-    const auto before = RecoveryArtifactSnapshot(f.root);
-    RejectWith("retained ID decision is superseded within the ID replay cut", [&] { owner.VerifyRecoveryCheckpointCoverage(); });
-    assert(RecoveryArtifactSnapshot(f.root) == before);
+    reject("retained ID decision is superseded within the ID replay cut");
+
+    const auto seal = SerializeCommitGroupSeal({first, group.decision_sha256});
+    const CommitOwnerSealSource sealed{seal.size(), crypto::Sha256Of(seal)};
+    Save(files.ObjectPath(sealed.sha256), seal);
+    group.source = sealed;
+
+    // The seal agrees with the certified decision, which is outside the ID cut.
+    publish(files.empty.reference_replay);
+    reject("retained ID decision is past the ID replay cut");
+    publish(first_cut);
+    owner.VerifyRecoveryCheckpointCoverage();
+
+    // In the replacement generation the first decision exists only as a seal.
+    ++root.reference_context.generation;
+    (void)io.CreateJournal(context);
+    std::filesystem::remove(path);
+    const auto replacement = Leaf(f.root, context);
+    const auto header = SerializeCommitJournalHeader(context);
+    const CommitJournalCut empty_cut{header.size(), {}, CommitRecordKind::kNone, crypto::Sha256Of(header)};
+    Append(replacement, next_bytes);
+    root.reference_replay = {header.size() + next_bytes.size(), next.id, CommitRecordKind::kDecision,
+        crypto::Sha256Of(LoadFile(replacement))};
+    root.journal_inventory = io.StageJournalInventory({context, 3U, root.reference_replay}).reference;
+    publish(empty_cut);
+    owner.VerifyRecoveryCheckpointCoverage();
+    publish(root.reference_replay);
+    reject("retained ID decision is superseded within the ID replay cut");
     f.Sentinel();
 }
 
@@ -1907,12 +1937,17 @@ void RecoveryRetainedIdOwnership() {
     publish();
     reject("retained ID decision binding");
 
-    // A seal can retain the original request after its ID edge is removed.
+    // Without the ID edge or a complete-coverage claim, the observed member
+    // can use its capsule while the changed member uses checkpoint coverage.
     root.id_inventory = io.StageIdInventory({root.reference_context, 3U, root.reference_replay, {}}).reference;
-    group.owners = covered_edges;
+    root.coverage_tree = io.StagePage(coverage_pages[1]).reference;
+    group.owners = files.SetOne(io, coverage_edges[1]);
+    group.durability = CommitOwnerDurabilityProof::kUnsettled;
     publish();
     const auto retired = snapshot();
     owner.VerifyRecoveryCheckpointCoverage();
+    const auto capsule = owner.VerifyRecoveryObservation("alpha", {group.group_id, 0U});
+    assert(capsule && capsule->member.revision == decision.members[0].revision);
     assert(snapshot() == retired);
     f.Sentinel();
 }

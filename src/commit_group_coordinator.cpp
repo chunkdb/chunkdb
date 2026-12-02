@@ -281,9 +281,13 @@ void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
         const auto live = records.Find(group.group_id, CommitRecordKind::kDecision);
         const auto use_checked_decision = [&](const CommitGroupDecision& decision, bool retired) {
             use_decision(decision, retired);
-            if (retained_id && checkpoint_ids && live && WithinCut(live->record, checkpoint_ids->replay.bytes) &&
-                records.LatestRequest(*retained_id) != group.group_id)
-                Fail("retained ID decision is superseded within the ID replay cut");
+            if (retained_id && checkpoint_ids) {
+                if (live && live->certified && !WithinCut(live->record, checkpoint_ids->replay.bytes))
+                    Fail("retained ID decision is past the ID replay cut");
+                const auto latest = records.LatestRequest(*retained_id);
+                if (latest && *latest != retained_id->group_id)
+                    Fail("retained ID decision is superseded within the ID replay cut");
+            }
         };
         if (const auto* seal_source = std::get_if<CommitOwnerSealSource>(&group.source)) {
             io_.WithRecoverySeal(*seal_source, group.group_id, [&](const CommitGroupSeal& seal) {

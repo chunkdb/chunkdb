@@ -1,1 +1,1 @@
-- Verify retained-ID ownership during commit-group checkpoint preflight, including journal supersession and checkpoint coverage for retired groups. (#136)
+- Verify retained-ID ownership during commit-group checkpoint preflight, including replay cuts and journal supersession for seal-backed IDs and checkpoint coverage for retired groups retained by ID. (#136)

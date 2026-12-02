@@ -1328,9 +1328,9 @@ class RecoveryOwnerTrees {
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
                 const auto group = ParseCommitOwnerGroup(Read(ref, CommitOwnerObjectKind::kGroupValue, root.generation),
                     scope_, root.generation, DecodeCommitOwnerGroupKey(key));
-                VerifyGroupCoverageLinks(group, links, verify_other_edge);
+                const bool retained_by_id = VerifyGroupCoverageLinks(group, links, verify_other_edge);
                 if (with_decision) with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool retired) {
-                    VerifyCheckpointMembers(group, decision, links, retired);
+                    VerifyCheckpointMembers(group, decision, links, retired && retained_by_id);
                 });
             });
         links.RequireComplete();
@@ -1340,11 +1340,6 @@ class RecoveryOwnerTrees {
         std::span<const std::uint8_t> bytes, const CommitIdEntry& entry, const CommitOwnerDecisionProof& with_decision) const {
         const auto group = SelectGroup(root, entry.group_id);
         if (!group) Damage("retained ID has no selected group");
-        if (const auto* source = std::get_if<CommitOwnerJournalRecord>(&group->source)) {
-            const auto cut = ids.replay.bytes;
-            if (source->offset > cut || source->bytes > cut - source->offset)
-                Damage("retained ID decision is past the ID replay cut");
-        }
         CommitOwnerIdEdge key_source{};
         key_source.key_sha256 = CommitOwnerIdKey(entry.user, entry.id);
         const auto key = EncodeCommitOwnerEdgeKey(key_source);
@@ -1423,7 +1418,7 @@ class RecoveryOwnerTrees {
             });
     }
 
-    void VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links,
+    bool VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links,
         const std::function<void(const CommitOwnerEdge&)>& verify_other_edge) const {
         VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
@@ -1434,6 +1429,7 @@ class RecoveryOwnerTrees {
                     Damage("selected group membership differs from its group or key");
                 links.MatchMember(key, member);
             });
+        bool retained_by_id = false;
         VisitSet(group.owners, CommitOwnerTreeKind::kOwnerEdges, group.generation,
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
                 // VisitSet checks the exact key width before delivering each leaf.
@@ -1444,20 +1440,24 @@ class RecoveryOwnerTrees {
                     links.MatchEdge(edge, *producer, CommitOwnerEdgeClass::kProducer);
                 else if (const auto* covered = std::get_if<CommitOwnerCoveredEdge>(&edge.source))
                     links.MatchEdge(edge, *covered, CommitOwnerEdgeClass::kCovered);
-                else if (verify_other_edge) verify_other_edge(edge);
+                else if (verify_other_edge) {
+                    verify_other_edge(edge);
+                    if (std::holds_alternative<CommitOwnerIdEdge>(edge.source)) retained_by_id = true;
+                }
             });
+        return retained_by_id;
     }
 
     void VerifyCheckpointMembers(const CommitOwnerGroupValue& group, const CommitGroupDecision& decision,
-        const CoverageOwnerLinks& links, bool retired) const {
+        const CoverageOwnerLinks& links, bool retired_id) const {
         const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& member) {
             return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
         });
         ValidateCommitOwnerGroupBinding(group, {decision.directory_id, decision.id, group.decision_sha256,
             decision.durability, decision.members.size(), static_cast<std::uint64_t>(observed)});
-        // Retirement also needs proof when the group value names a different
+        // A retired ID also needs proof when the group value names a different
         // durability mode. An observation capsule alone is not admitted here.
-        const bool require_checkpoint = retired || group.durability == CommitOwnerDurabilityProof::kCompleteCoverage;
+        const bool require_checkpoint = retired_id || group.durability == CommitOwnerDurabilityProof::kCompleteCoverage;
         VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
                 const auto key = DecodeCommitOwnerMemberKey(encoded);
