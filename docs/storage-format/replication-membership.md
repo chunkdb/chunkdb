@@ -21,7 +21,9 @@ The genesis digest is SHA-256 over the ASCII domain `chunkdb replication genesis
 
 ## Sealed genesis inventory
 
-`chunkdb.replication.inventory` is at most 256 MiB. It starts with `CKGI`, version `1` (`u16`), reserved zero (`u16`) and the 32-byte SHA-256 of the normalized root manifest used for the genesis digest. The remaining bytes are entries in the same path order as that digest. Each entry contains the path length (`u32`), the path bytes with forward slashes, the ASCII type byte `D` or `F`, the file size (`u64`) and the SHA-256 of the exact file bytes (32 bytes). Directories use zero for size and all digest bytes. The directory log binds the complete inventory file by SHA-256.
+`chunkdb.replication.inventory` starts with `CKGI`, version `1` (`u16`), reserved zero (`u16`) and the 32-byte SHA-256 of the normalized root manifest used for the genesis digest. The remaining bytes are entries in the same path order as that digest. Each entry contains the path length (`u32`), the path bytes with forward slashes, the ASCII type byte `D` or `F`, the file size (`u64`) and the SHA-256 of the exact file bytes (32 bytes). Directories use zero for size and all digest bytes. The directory log binds the complete inventory file by SHA-256.
+
+The server streams the inventory during sealing and verification. Its format limits are `2^32 − 1` bytes per pathname and `2^61 − 1` total bytes for the SHA-256 bit length. Filesystem limits apply. Startup temporarily holds the sorted path list. Serving retains only a sorted array of references, sizes and digests for live chunk files and rollback intents, plus their packed pathname bytes and per-directory transaction intent counts. Available memory limits these structures.
 
 Startup checks the set of names, types and file sizes and the normalized manifest. It verifies the content digests of metadata and other files at open. The contents of live `tables/<name>/L_…/C_….chk` and `.wal` files are verified on chunk load. The expected WAL length, image and WAL digests, and checked rollback intents bind the bytes eligible for replay to the sealed cut.
 
@@ -41,7 +43,5 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 | 8 | CRC32 of every preceding byte (`u32`) |
 
 Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed it. Payload bytes are opaque to the storage layer. They have no wire or managed apply encoding in this stage.
-
-In log version 1, field 4 is SHA-256 over the ASCII domain `chunkdb replication genesis tables v1` followed by the sorted entries for valid table directories. Each entry has the table name length (`u8`), the name bytes, and the SHA-256 of the raw `table.manifest` bytes. Startup upgrades an empty version 1 log only after rechecking the full genesis cut and syncing the inventory.
 
 Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published version 2 membership requires a valid log, including at genesis. Appends require completed version 2 membership with a version 2 log, no pending bootstrap decision and distinct normalized peer endpoints.

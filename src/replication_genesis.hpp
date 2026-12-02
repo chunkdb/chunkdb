@@ -1,11 +1,13 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "crypto.hpp"
 
@@ -17,11 +19,13 @@ inline constexpr std::string_view kReplicationInventoryName = "chunkdb.replicati
 
 class ReplicationGenesis {
   public:
-    // Capture the exact files used by the original bootstrap digest. When
-    // sealing, also collect their individual checks for the restart record.
     [[nodiscard]] static crypto::Sha256Digest Digest(const std::filesystem::path& root,
-        const DataDirManifest& manifest, bool sync, ReplicationGenesis* inventory = nullptr);
-    [[nodiscard]] crypto::Sha256Digest Publish(const std::filesystem::path& root) const;
+        const DataDirManifest& manifest, bool sync);
+    // Stream the per-file checks from the same pass as the bootstrap digest.
+    // Publish the bootstrap decision, if needed, before the inventory rename.
+    [[nodiscard]] static crypto::Sha256Digest Seal(const std::filesystem::path& root,
+        const DataDirManifest& manifest, bool sync, const crypto::Sha256Digest& expected,
+        const std::function<void()>& before_publish);
     [[nodiscard]] static std::shared_ptr<const ReplicationGenesis> Read(const std::filesystem::path& root,
         const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all = false);
 
@@ -31,13 +35,14 @@ class ReplicationGenesis {
 
   private:
     struct Artifact {
-        bool directory = false;
+        std::size_t name_end = 0;
         std::uint64_t size = 0;
         crypto::Sha256Digest digest{};
     };
     std::filesystem::path root_;
-    crypto::Sha256Digest manifest_digest_{};
-    std::map<std::string, Artifact, std::less<>> artifacts_;
+    // Sorted by pathname. Each pathname starts at the previous entry's end.
+    std::vector<Artifact> artifacts_;
+    std::string artifact_names_;
     std::map<std::filesystem::path, std::size_t> txn_intent_counts_;
 };
 

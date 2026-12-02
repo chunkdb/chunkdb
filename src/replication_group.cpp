@@ -369,24 +369,17 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
         SyncDirectoryPath(root);
         if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE");
     }
-    const bool needs_inventory = !log || !log->inventory_digest();
-    ReplicationGenesis sealing;
-    if ((needs_inventory || pending) &&
-        ReplicationGenesis::Digest(root, manifest, publish, needs_inventory ? &sealing : nullptr) != selected->genesis)
+    if (log && pending && ReplicationGenesis::Digest(root, manifest, publish) != selected->genesis)
         Bad("directory differs from the sealed genesis cut");
+    const auto digest = log ? log->inventory_digest()
+        : ReplicationGenesis::Seal(root, manifest, publish, selected->genesis, [&] {
+            if (!publish || pending) return;
+            AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
+                true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
+        });
     if (log) log->Confirm();
-    if (publish && !pending) {
-        AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
-            true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
-        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
-    }
-    if (needs_inventory && log && log->last().index != 0U)
-        Bad("cannot upgrade a nonempty legacy directory log");
-    const auto digest = needs_inventory ? sealing.Publish(root) : *log->inventory_digest();
-    if (needs_inventory) {
-        if (log) log->UpgradeGenesis(digest);
-        else ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
-    }
+    else ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
     auto inventory = ReplicationGenesis::Read(root, manifest, digest);
     if (upgrade) {
         auto replacement = manifest;

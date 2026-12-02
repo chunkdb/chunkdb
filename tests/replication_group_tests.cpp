@@ -353,6 +353,7 @@ void RestartRejectsOlderWal() {
         assert(Run(engine, session, "GET BLOCK 0 0 FROM blocks") == "*1\r\n:41\r\n");
         first_frame = ReadTestFile(wal);
         assert(Run(engine, session, "SET BLOCK 0 0 IN blocks n = 42").starts_with(':'));
+        assert(Run(engine, session, "SET BLOCK 4 0 IN blocks n = 44").starts_with(':'));
         assert(Run(engine, session, "FLUSH WAL") == "+OK\r\n");
     }
     const auto sealed = ReadTestFile(wal);
@@ -371,6 +372,8 @@ void RestartRejectsOlderWal() {
         CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
         SessionState session;
         assert(Run(engine, session, "HELLO 3").starts_with('%'));
+        assert(Run(engine, session, "GET BLOCK 2 0 FROM blocks") == "_\r\n");
+        assert(Run(engine, session, "GET BLOCK 4 0 FROM blocks") == "*1\r\n:44\r\n");
         return Run(engine, session, "GET BLOCK 0 0 FROM blocks");
     };
     {
@@ -381,6 +384,29 @@ void RestartRejectsOlderWal() {
     }
     AtomicWrite(wal, sealed, true, true);
     assert(read() == "*1\r\n:42\r\n");
+}
+
+void StreamedGenesisInventory() {
+    Fixture fixture(false);
+    for (unsigned i = 0U; i < 512U; ++i) {
+        std::ofstream file(fixture.root / ("artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
+        assert(file);
+    }
+    const ProcessLock lock(fixture.root);
+    const auto manifest = *ReadDataDirManifest(fixture.root);
+    const auto genesis = ReplicationGenesis::Digest(fixture.root, manifest, false);
+    const auto digest = ReplicationGenesis::Seal(fixture.root, manifest, false, genesis, {});
+    const auto path = fixture.root / kReplicationInventoryName;
+    auto bytes = ReadTestFile(path);
+    assert(bytes.size() > 65536U && crypto::Sha256Of(bytes) == digest);
+    assert(ReplicationGenesis::Read(fixture.root, manifest, digest));
+    auto wrong_digest = digest;
+    wrong_digest.back() ^= 1U;
+    Reject([&] { (void)ReplicationGenesis::Read(fixture.root, manifest, wrong_digest); },
+        "inventory digest differs from the directory log");
+    bytes.pop_back();
+    AtomicWrite(path, bytes, true, true);
+    Reject([&] { (void)ReplicationGenesis::Read(fixture.root, manifest, digest); }, "truncated record");
 }
 
 void OrphanedLogFencesWrites() {
@@ -466,10 +492,9 @@ void UpgradeMembership() {
     assert(log && log->last() == DirectoryLogPosition{} && log->committed() == 0U);
 }
 
-void UpgradeLegacyLog() {
+void RejectLegacyLogVersion() {
     Fixture fixture;
     { TableCatalog member(fixture.Config(fixture.root, "a")); }
-    const auto manifest = *ReadDataDirManifest(fixture.root);
     const auto log_path = fixture.root / kReplicationDirectoryLogName;
     const auto current = ReadTestFile(log_path);
     const auto table = ReadTestFile(StoreManifestPath(fixture.root / "tables/blocks"));
@@ -485,14 +510,8 @@ void UpgradeLegacyLog() {
     legacy.resize(legacy.size() - 4U);
     WriteLe32(legacy, Crc32(legacy));
     AtomicWrite(log_path, legacy, true, true);
-    assert(std::filesystem::remove(fixture.root / kReplicationInventoryName));
-    {
-        auto previous = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
-        assert(!previous.inventory_digest());
-    }
-    { TableCatalog member(fixture.Config(fixture.root)); }
-    assert(ReadTestFile(log_path) == current);
-    assert(std::filesystem::exists(fixture.root / kReplicationInventoryName));
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "unknown log version");
+    assert(ReadTestFile(log_path) == legacy);
 }
 
 void UpgradeLegacyEndpointAliases() {
@@ -876,9 +895,10 @@ int main(int argc, char** argv) {
     BootstrapRefusals();
     BootstrapComments();
     RestartRejectsOlderWal();
+    StreamedGenesisInventory();
     OrphanedLogFencesWrites();
     UpgradeMembership();
-    UpgradeLegacyLog();
+    RejectLegacyLogVersion();
     UpgradeLegacyEndpointAliases();
     InterruptedUpgradeFencesAppend();
     LogSyncErrorFencesInstance();

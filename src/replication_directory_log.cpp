@@ -2,13 +2,11 @@
 
 #include <algorithm>
 #include <array>
-#include <map>
 #include <stdexcept>
 #include <utility>
 
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
-#include "chunkdb/table_catalog.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 
@@ -24,32 +22,6 @@ constexpr std::size_t kMaxEntries = 65536U;
 
 [[noreturn]] void InvalidLog(const char* detail) {
     throw std::runtime_error(std::string("replication directory log: ") + detail);
-}
-
-crypto::Sha256Digest GenesisTables(const std::filesystem::path& root) {
-    const auto tables = root / "tables";
-    RequirePlainPath(tables, true);
-    std::map<std::string, crypto::Sha256Digest> manifests;
-    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
-        const auto name = entry.path().filename().string();
-        if (!IsValidTableName(name)) continue;
-        if (entry.is_symlink()) InvalidLog("linked table in genesis catalog");
-        if (!entry.is_directory()) continue;
-        RequireNoPathLinks(root, entry.path().lexically_relative(root));
-        const auto manifest = ReadOptionalRegularFile(StoreManifestPath(entry.path()), kStoreManifestMaxSize,
-            "genesis table manifest");
-        if (!manifest) InvalidLog("table manifest is missing from genesis catalog");
-        manifests.emplace(name, crypto::Sha256Of(*manifest));
-    }
-    crypto::Sha256 hash;
-    hash.Update("chunkdb replication genesis tables v1");
-    for (const auto& [name, digest] : manifests) {
-        const std::array length{static_cast<std::uint8_t>(name.size())};
-        hash.Update(length);
-        hash.Update(name);
-        hash.Update(digest);
-    }
-    return hash.Finish();
 }
 
 std::size_t CountBytes(std::span<const DirectoryLogEntry> entries, std::size_t used) {
@@ -74,7 +46,8 @@ void ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, cons
     if (std::filesystem::symlink_status(path).type() != std::filesystem::file_type::not_found)
         InvalidLog("initialization would replace a published file");
     ReplicationDirectoryLog log(path, directory, membership);
-    log.Publish({}, 0U, inventory);
+    log.inventory_digest_ = inventory;
+    log.Publish({}, 0U);
 }
 
 std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::filesystem::path& root,
@@ -92,20 +65,13 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
     if (bytes.size() < kHeaderBytes + kCrcBytes || !std::ranges::equal(kMagic, std::span(bytes).first(4U)) ||
         ReadLe16(bytes, 6U) != 0U)
         InvalidLog("invalid header");
-    const auto version = ReadLe16(bytes, 4U);
-    if (version != 1U && version != 2U) InvalidLog("unknown log version");
+    if (ReadLe16(bytes, 4U) != 2U) InvalidLog("unknown log version");
     const auto end = bytes.size() - kCrcBytes;
     if (ReadLe32(bytes, end) != Crc32(bytes.data(), end)) InvalidLog("checksum mismatch");
     if (!std::ranges::equal(log.directory_, std::span(bytes).subspan(8U, 16U)) ||
         !std::ranges::equal(log.membership_digest_, std::span(bytes).subspan(24U, 32U)))
         InvalidLog("file belongs to another directory or membership");
-    const auto binding = std::span(bytes).subspan(56U, 32U);
-    if (version == 1U) {
-        if (!std::ranges::equal(GenesisTables(root), binding))
-            InvalidLog("table catalog differs from the sealed genesis");
-    } else {
-        std::ranges::copy(binding, log.inventory_digest_.emplace().begin());
-    }
+    std::ranges::copy(std::span(bytes).subspan(56U, 32U), log.inventory_digest_.begin());
     log.committed_ = ReadLe64(bytes, 88U);
     const auto count = ReadLe32(bytes, 104U);
     if (count > kMaxEntries || count > (end - kHeaderBytes) / kEntryHeaderBytes ||
@@ -113,8 +79,7 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
         InvalidLog("invalid log boundaries");
     if ((!manifest.replication_log_required || pending) && count != 0U)
         InvalidLog("nonempty log before bootstrap publication completed");
-    log.can_append_ = manifest.replication_log_required && !pending && version == 2U &&
-        HasDistinctReplicationEndpoints(*membership);
+    log.can_append_ = manifest.replication_log_required && !pending && HasDistinctReplicationEndpoints(*membership);
 
     log.entries_.reserve(count);
     std::size_t offset = kHeaderBytes;
@@ -154,16 +119,9 @@ std::span<const DirectoryLogEntry> ReplicationDirectoryLog::entries() const {
     return entries_;
 }
 
-const std::optional<crypto::Sha256Digest>& ReplicationDirectoryLog::inventory_digest() const {
+const crypto::Sha256Digest& ReplicationDirectoryLog::inventory_digest() const {
     RequireUsable();
     return inventory_digest_;
-}
-
-void ReplicationDirectoryLog::UpgradeGenesis(const crypto::Sha256Digest& inventory) {
-    RequireUsable();
-    if (inventory_digest_ || !entries_.empty()) InvalidLog("only a legacy empty log can upgrade its genesis record");
-    Publish({}, 0U, inventory);
-    inventory_digest_ = inventory;
 }
 
 void ReplicationDirectoryLog::Confirm() {
@@ -207,7 +165,7 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
 
     const auto commit = std::max(committed_, std::min(leader_commit, matched.index));
     if (changed == entries.size()) {
-        if (commit != committed_) Publish(entries_, commit, *inventory_digest_);
+        if (commit != committed_) Publish(entries_, commit);
         else Confirm();
     } else {
         const auto keep = static_cast<std::size_t>(previous.index) + changed;
@@ -218,15 +176,14 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
         replacement.reserve(keep + suffix.size());
         replacement.insert(replacement.end(), prefix.begin(), prefix.end());
         replacement.insert(replacement.end(), suffix.begin(), suffix.end());
-        Publish(replacement, commit, *inventory_digest_);
+        Publish(replacement, commit);
         entries_.swap(replacement);
     }
     committed_ = commit;
     return matched;
 }
 
-void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed,
-    const crypto::Sha256Digest& inventory) {
+void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed) {
     std::vector<std::uint8_t> bytes;
     bytes.reserve(CountBytes(entries, kHeaderBytes + kCrcBytes));
     bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
@@ -234,7 +191,7 @@ void ReplicationDirectoryLog::Publish(std::span<const DirectoryLogEntry> entries
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), directory_.begin(), directory_.end());
     bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
-    bytes.insert(bytes.end(), inventory.begin(), inventory.end());
+    bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
     WriteLe64(bytes, committed);
     WriteLe64(bytes, 0U);  // applied index, advanced by managed apply
     WriteLe32(bytes, static_cast<std::uint32_t>(entries.size()));

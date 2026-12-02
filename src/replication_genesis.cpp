@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -18,8 +19,10 @@ namespace {
 
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'G', 'I'};
 constexpr std::size_t kHeaderBytes = 40U;
-constexpr std::size_t kEntryBytes = 45U;
-constexpr std::size_t kMaxInventoryBytes = 256U * 1024U * 1024U;
+constexpr std::size_t kArtifactBytes = 41U;  // Type, length and SHA-256.
+constexpr std::size_t kWriteBufferBytes = 65536U;
+// SHA-256 represents its message length in a 64-bit bit count.
+constexpr auto kMaxInventoryBytes = std::numeric_limits<std::uint64_t>::max() / 8U;
 
 [[noreturn]] void BadCut(std::string_view reason, const std::filesystem::path& path) {
     throw std::runtime_error("replication genesis inventory: " + std::string(reason) + ": " + path.string());
@@ -37,8 +40,15 @@ bool Excluded(const std::filesystem::path& relative) {
         leaf.starts_with("chunkdb.replication.pending.tmp.");
 }
 
-std::vector<std::pair<std::string, bool>> CutNames(const std::filesystem::path& root) {
-    std::vector<std::pair<std::string, bool>> entries;
+struct CutName {
+    std::string name;
+    bool directory = false;
+    bool deferred = false;
+    bool intent = false;
+};
+
+std::vector<CutName> CutNames(const std::filesystem::path& root) {
+    std::vector<CutName> entries;
     for (auto it = std::filesystem::recursive_directory_iterator(root);
             it != std::filesystem::recursive_directory_iterator(); ++it) {
         const auto relative = it->path().lexically_relative(root);
@@ -51,9 +61,9 @@ std::vector<std::pair<std::string, bool>> CutNames(const std::filesystem::path& 
         if (!directory && type != std::filesystem::file_type::regular)
             BadCut("expected a plain file or directory", it->path());
         RequirePlainPath(it->path(), directory);
-        entries.emplace_back(relative.generic_string(), directory);
+        entries.push_back({relative.generic_string(), directory});
     }
-    std::ranges::sort(entries);
+    std::ranges::sort(entries, {}, &CutName::name);
     return entries;
 }
 
@@ -71,6 +81,11 @@ bool DeferredPayload(const std::filesystem::path& relative) {
     LargeChunkCoord large_coord;
     return (ParseChunkFileStem(leaf, 2U, &coord) && ParseLargeChunkName(parent, 2U, &large_coord)) ||
         (ParseChunkFileStem(leaf, 3U, &coord) && ParseLargeChunkName(parent, 3U, &large_coord));
+}
+
+bool IntentArtifact(const std::filesystem::path& relative) {
+    const auto directory = relative.parent_path();
+    return directory.filename() == kConditionalIntentDirName && directory.parent_path().parent_path() == "tables";
 }
 
 std::vector<std::uint8_t> GenesisManifest(const DataDirManifest& manifest) {
@@ -107,112 +122,166 @@ crypto::Sha256Digest HashFile(SharedFileHandle& input, const std::filesystem::pa
     return hash.Finish();
 }
 
-}  // namespace
+using InventoryEntrySink = std::function<void(std::string_view, bool, std::uint64_t, const crypto::Sha256Digest&)>;
 
-crypto::Sha256Digest ReplicationGenesis::Digest(const std::filesystem::path& root,
-    const DataDirManifest& manifest, bool sync, ReplicationGenesis* inventory) {
-    const auto envelope = GenesisManifest(manifest);
+crypto::Sha256Digest HashGenesis(const std::filesystem::path& root, std::span<const std::uint8_t> envelope,
+    bool sync, const InventoryEntrySink& sink = {}) {
     crypto::Sha256 hash;
     hash.Update("chunkdb replication genesis v1");
     HashNumber(hash, envelope.size());
     hash.Update(envelope);
-    if (inventory) inventory->manifest_digest_ = crypto::Sha256Of(envelope);
     const auto names = CutNames(root);
     HashNumber(hash, names.size());
-    for (const auto& [name, directory] : names) {
-        HashNumber(hash, name.size());
-        hash.Update(name);
-        hash.Update(directory ? "D" : "F");
-        Artifact artifact{.directory = directory};
-        if (!directory) {
-            const auto path = root / name;
+    for (const auto& entry : names) {
+        HashNumber(hash, entry.name.size());
+        hash.Update(entry.name);
+        hash.Update(entry.directory ? "D" : "F");
+        std::uint64_t size = 0U;
+        crypto::Sha256Digest digest{};
+        if (!entry.directory) {
+            const auto path = root / entry.name;
             if (sync) SyncFilePath(path);
             SharedFileHandle input(path, true);
-            artifact.size = input.Size();
-            HashNumber(hash, artifact.size);
-            artifact.digest = HashFile(input, path, artifact.size, &hash);
+            size = input.Size();
+            HashNumber(hash, size);
+            digest = HashFile(input, path, size, &hash);
         }
-        if (inventory) inventory->artifacts_.emplace(name, artifact);
+        if (sink) sink(entry.name, entry.directory, size, digest);
     }
     if (sync) {
         for (auto it = names.rbegin(); it != names.rend(); ++it)
-            if (it->second) SyncDirectoryPath(root / it->first);
+            if (it->directory) SyncDirectoryPath(root / it->name);
         SyncDirectoryPath(root);
     }
     return hash.Finish();
 }
 
-crypto::Sha256Digest ReplicationGenesis::Publish(const std::filesystem::path& root) const {
+}  // namespace
+
+crypto::Sha256Digest ReplicationGenesis::Digest(const std::filesystem::path& root,
+    const DataDirManifest& manifest, bool sync) {
+    return HashGenesis(root, GenesisManifest(manifest), sync);
+}
+
+crypto::Sha256Digest ReplicationGenesis::Seal(const std::filesystem::path& root,
+    const DataDirManifest& manifest, bool sync, const crypto::Sha256Digest& expected,
+    const std::function<void()>& before_publish) {
     const auto path = root / kReplicationInventoryName;
-    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
-    WriteLe16(bytes, 1U);
-    WriteLe16(bytes, 0U);
-    bytes.insert(bytes.end(), manifest_digest_.begin(), manifest_digest_.end());
-    for (const auto& [name, artifact] : artifacts_) {
-        if (kEntryBytes > kMaxInventoryBytes - bytes.size() ||
-            name.size() > kMaxInventoryBytes - bytes.size() - kEntryBytes)
-            BadCut("record exceeds file size limit", path);
-        WriteLe32(bytes, static_cast<std::uint32_t>(name.size()));
-        bytes.insert(bytes.end(), name.begin(), name.end());
-        bytes.push_back(artifact.directory ? 'D' : 'F');
-        WriteLe64(bytes, artifact.size);
-        bytes.insert(bytes.end(), artifact.digest.begin(), artifact.digest.end());
-    }
-    const auto digest = crypto::Sha256Of(bytes);
-    AtomicWrite(path, bytes, true, true, nullptr, nullptr, false, {},
+    crypto::Sha256 inventory_hash;
+    AtomicWriteStream(path, [&](const AtomicFileSink& write) {
+        const auto envelope = GenesisManifest(manifest);
+        const auto manifest_digest = crypto::Sha256Of(envelope);
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(kWriteBufferBytes);
+        bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
+        WriteLe16(bytes, 1U);
+        WriteLe16(bytes, 0U);
+        bytes.insert(bytes.end(), manifest_digest.begin(), manifest_digest.end());
+        std::uint64_t written = 0U;
+        const auto flush = [&] {
+            if (bytes.size() > kMaxInventoryBytes - written) BadCut("record exceeds SHA-256 length limit", path);
+            inventory_hash.Update(bytes);
+            write(bytes);
+            written += bytes.size();
+            bytes.clear();
+        };
+        const auto genesis = HashGenesis(root, envelope, sync, [&](std::string_view name, bool directory,
+                std::uint64_t size, const crypto::Sha256Digest& digest) {
+            if (name.size() > std::numeric_limits<std::uint32_t>::max()) BadCut("artifact pathname too long", path);
+            WriteLe32(bytes, static_cast<std::uint32_t>(name.size()));
+            bytes.insert(bytes.end(), name.begin(), name.end());
+            bytes.push_back(directory ? 'D' : 'F');
+            WriteLe64(bytes, size);
+            bytes.insert(bytes.end(), digest.begin(), digest.end());
+            if (bytes.size() >= kWriteBufferBytes) flush();
+        });
+        if (genesis != expected) throw std::invalid_argument("replication group: directory differs from the sealed genesis cut");
+        if (!bytes.empty()) flush();
+    }, true, true, nullptr, nullptr, false, before_publish,
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INVENTORY_AFTER_RENAME_ONCE");
-    return digest;
+    return inventory_hash.Finish();
 }
 
 std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::filesystem::path& root,
     const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all) {
     const auto path = root / kReplicationInventoryName;
-    const auto stored = ReadOptionalRegularFile(path, kMaxInventoryBytes, "replication genesis inventory");
-    if (!stored) BadCut("required file is missing", path);
-    const auto& bytes = *stored;
-    if (bytes.size() < kHeaderBytes || !std::ranges::equal(kMagic, std::span(bytes).first(4U)) ||
-        ReadLe16(bytes, 4U) != 1U || ReadLe16(bytes, 6U) != 0U || crypto::Sha256Of(bytes) != digest)
-        BadCut("invalid or mismatched record", path);
+    if (std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found)
+        BadCut("required file is missing", path);
+    SharedFileInput input(path);
+    std::uint64_t remaining = input.Size();
+    if (remaining > kMaxInventoryBytes) BadCut("record exceeds SHA-256 length limit", path);
+    crypto::Sha256 inventory_hash;
+    std::vector<std::uint8_t> bytes;
+    const auto read = [&](std::size_t count) {
+        if (count > remaining) BadCut("truncated record", path);
+        bytes.resize(count);
+        if (input.ReadSome(bytes) != count) BadCut("truncated record", path);
+        remaining -= count;
+        inventory_hash.Update(bytes);
+    };
+    read(kHeaderBytes);
+    if (!std::ranges::equal(kMagic, std::span(bytes).first(4U)) ||
+        ReadLe16(bytes, 4U) != 1U || ReadLe16(bytes, 6U) != 0U)
+        BadCut("invalid record header", path);
     const auto manifest_digest = crypto::Sha256Of(GenesisManifest(manifest));
     if (!std::ranges::equal(manifest_digest, std::span(bytes).subspan(8U, 32U)))
         BadCut("data-directory manifest differs from the sealed genesis", root);
 
     auto inventory = std::make_shared<ReplicationGenesis>();
     inventory->root_ = root;
-    inventory->manifest_digest_ = manifest_digest;
-    std::size_t offset = kHeaderBytes;
-    for (const auto& [name, directory] : CutNames(root)) {
+    auto names = CutNames(root);
+    if (!verify_all) {
+        std::size_t artifacts = 0U;
+        std::size_t name_bytes = 0U;
+        for (auto& entry : names) {
+            if (entry.directory) continue;
+            const std::filesystem::path relative(entry.name);
+            entry.deferred = DeferredPayload(relative);
+            entry.intent = IntentArtifact(relative);
+            if (entry.deferred || entry.intent) {
+                if (entry.name.size() > inventory->artifact_names_.max_size() - name_bytes)
+                    BadCut("retained pathnames exceed the addressable size", path);
+                name_bytes += entry.name.size();
+                ++artifacts;
+            }
+        }
+        inventory->artifact_names_.reserve(name_bytes);
+        inventory->artifacts_.reserve(artifacts);
+    }
+    for (const auto& entry : names) {
+        const auto& name = entry.name;
         const auto file = root / name;
-        if (bytes.size() - offset < kEntryBytes) BadCut("unexpected artifact", file);
-        const auto length = ReadLe32(bytes, offset);
-        offset += 4U;
-        if (length != name.size() || length > bytes.size() - offset - (kEntryBytes - 4U) ||
-            name != std::string_view(reinterpret_cast<const char*>(bytes.data() + offset), length))
+        if (remaining < 4U + kArtifactBytes) BadCut("unexpected artifact", file);
+        read(4U);
+        if (ReadLe32(bytes, 0U) != name.size()) BadCut("artifact names differ from the sealed genesis", file);
+        read(name.size());
+        if (name != std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
             BadCut("artifact names differ from the sealed genesis", file);
-        offset += length;
-        if (bytes[offset++] != (directory ? 'D' : 'F')) BadCut("artifact type differs from the sealed genesis", file);
-        Artifact artifact{.directory = directory, .size = ReadLe64(bytes, offset)};
-        offset += 8U;
-        std::ranges::copy(std::span(bytes).subspan(offset, artifact.digest.size()), artifact.digest.begin());
-        offset += artifact.digest.size();
-        if (directory) {
+        read(kArtifactBytes);
+        if (bytes.front() != (entry.directory ? 'D' : 'F')) BadCut("artifact type differs from the sealed genesis", file);
+        Artifact artifact{.size = ReadLe64(bytes, 1U)};
+        std::ranges::copy(std::span(bytes).subspan(9U), artifact.digest.begin());
+        if (entry.directory) {
             if (artifact.size != 0U || artifact.digest != crypto::Sha256Digest{}) BadCut("invalid directory record", file);
             continue;
         }
         if (std::filesystem::file_size(file) != artifact.size) BadCut("artifact size differs from the sealed genesis", file);
-        const bool deferred = DeferredPayload(name);
-        if (verify_all || !deferred) {
-            SharedFileHandle input(file, true);
-            if (HashFile(input, file, artifact.size) != artifact.digest)
+        if (!entry.deferred) {
+            SharedFileHandle payload(file, true);
+            if (HashFile(payload, file, artifact.size) != artifact.digest)
                 BadCut("artifact bytes differ from the sealed genesis", file);
         }
-        const auto dir = file.parent_path();
-        const bool intent = dir == ConditionalIntentDirectory(dir.parent_path()) &&
-            dir.parent_path().parent_path() == root / "tables";
-        if (deferred || intent) inventory->artifacts_.emplace(name, artifact);
-        if (intent && IsTxnIntentFileName(file.filename().string())) ++inventory->txn_intent_counts_[dir];
+        if (entry.deferred || entry.intent) {
+            inventory->artifact_names_.append(name);
+            artifact.name_end = inventory->artifact_names_.size();
+            inventory->artifacts_.push_back(artifact);
+        }
+        if (entry.intent && IsTxnIntentFileName(file.filename().string()))
+            ++inventory->txn_intent_counts_[file.parent_path()];
     }
-    if (offset != bytes.size()) BadCut("sealed artifacts are missing", root);
+    std::array<std::uint8_t, 1U> extra{};
+    if (remaining != 0U || input.ReadSome(extra) != 0U) BadCut("sealed artifacts are missing", root);
+    if (inventory_hash.Finish() != digest) BadCut("inventory digest differs from the directory log", path);
     return inventory;
 }
 
@@ -224,9 +293,14 @@ void ReplicationGenesis::CheckTxnIntentCount(const std::filesystem::path& direct
 
 void ReplicationGenesis::CheckArtifact(const std::filesystem::path& path, bool present,
     std::span<const std::uint8_t> bytes) const {
-    const auto expected = artifacts_.find(path.lexically_relative(root_).generic_string());
-    if (present != (expected != artifacts_.end()) ||
-        (present && (bytes.size() != expected->second.size || crypto::Sha256Of(bytes) != expected->second.digest)))
+    const auto name = path.lexically_relative(root_).generic_string();
+    const auto name_of = [&](const Artifact& artifact) {
+        const auto start = &artifact == artifacts_.data() ? 0U : (&artifact - 1)->name_end;
+        return std::string_view(artifact_names_.data() + start, artifact.name_end - start);
+    };
+    const auto expected = std::ranges::lower_bound(artifacts_, std::string_view(name), {}, name_of);
+    const bool listed = expected != artifacts_.end() && name_of(*expected) == name;
+    if (present != listed || (present && (bytes.size() != expected->size || crypto::Sha256Of(bytes) != expected->digest)))
         BadCut("chunk artifact differs from the sealed genesis", path);
 }
 

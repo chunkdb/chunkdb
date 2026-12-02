@@ -1342,8 +1342,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             const auto log = chunkdb::ReplicationDirectoryLog::Read(data_dir, *manifest, replication_pending);
             if (!log && !manifest->replication_membership && !replication_pending)
                 throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
-            if (log && log->inventory_digest())
-                (void)chunkdb::ReplicationGenesis::Read(data_dir, *manifest, *log->inventory_digest(), true);
+            if (log)
+                (void)chunkdb::ReplicationGenesis::Read(data_dir, *manifest, log->inventory_digest(), true);
             else
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
