@@ -42,6 +42,11 @@ void FeedDeliveryTestAccess::SetHook(ChunkServer& server, FeedDeliveryTestHook* 
 void FeedDeliveryTestAccess::SetObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook) {
     InstallHook(server, hook, false);
 }
+void FeedDeliveryTestAccess::SetFeedIoObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook) {
+    auto io = server.FeedIoHandle();
+    if (!io) throw std::logic_error("a feed I/O observer needs the server's transports");
+    io->hook_.store(hook, std::memory_order_release);
+}
 void FeedDeliveryTestAccess::SetPendingObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook) {
     {
         std::lock_guard lock(server.pending_clients_mutex_);

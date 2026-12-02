@@ -873,39 +873,22 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     }
     RunHook(FeedTestHook::Point::kBeforeMergeDrain, watermark);
     auto* producers = producers_->head_.load(std::memory_order_seq_cst);
-    auto& heads = merge_heads_;
-    heads.clear();
-    for (auto* p = producers; p != nullptr; p = p->next) {
-        p->Collect();
-        if (p->pending != nullptr && p->pending->revision <= watermark) heads.push_back(p);
-    }
+    for (auto* p = producers; p != nullptr; p = p->next) p->Collect();
     auto lost = lost_until_.load(std::memory_order_seq_cst);
     const bool reset = lost != 0U && watermark >= lost;
     if (lost != 0U && !reset) return;
     auto* hook = hook_.load(std::memory_order_acquire);
     std::size_t queued_since_notify = 0U;
-    const auto notify = [&] {
-        std::lock_guard lock(mutex_);
-        cv_.notify_all();
-        Notify();
-        queued_since_notify = 0U;
-    };
-    const auto later = [](const Producer* a, const Producer* b) { return a->pending->revision > b->pending->revision; };
-    std::make_heap(heads.begin(), heads.end(), later);
-    while (!heads.empty()) {
-        std::pop_heap(heads.begin(), heads.end(), later);
-        auto* selected = heads.back();
-        heads.pop_back();
+    for (;;) {
+        Producer* selected = nullptr;
+        for (auto* p = producers; p != nullptr; p = p->next) {
+            if (p->pending != nullptr && p->pending->revision <= watermark &&
+                (selected == nullptr || p->pending->revision < selected->pending->revision)) selected = p;
+        }
+        if (selected == nullptr) break;
         auto* write = selected->pending;
-        // Let the I/O owner send the ready prefix while the sender decodes
-        // and encodes a potentially large whole-chunk or multi-frame write.
-        if (queued_since_notify != 0U && (write->used != 1U || !write->frames.front().block)) notify();
         selected->pending = write->next;
         if (selected->pending == nullptr) selected->tail = nullptr;
-        else if (selected->pending->revision <= watermark) {
-            heads.push_back(selected);
-            std::push_heap(heads.begin(), heads.end(), later);
-        }
         bool notify_batch = false;
         try {
             if (!reset) {
@@ -929,13 +912,20 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
                 // every frame makes the I/O thread park between frames.
                 // Bound notifications by the same 64-entry batch as I/O,
                 // and always notify the remainder at the end of this scan.
-                notify_batch = ++queued_since_notify == 64U;
+                if (++queued_since_notify == 64U) {
+                    notify_batch = true;
+                    queued_since_notify = 0U;
+                }
             }
         } catch (const std::bad_alloc&) {
             Lost(write->revision);
         }
         if (write != nullptr) Recycle(*selected, write);
-        if (notify_batch) notify();
+        if (notify_batch) {
+            std::lock_guard lock(mutex_);
+            cv_.notify_all();
+            Notify();
+        }
     }
     std::lock_guard lock(mutex_);
     const bool maintenance = DrainMaintenance(watermark, reset);
@@ -986,8 +976,7 @@ void ChangeFeed::Send() {
             }
             wake_.wait(false, std::memory_order_acquire);
         }
-    } catch (const std::bad_alloc&) { fail(); }
-      catch (const std::logic_error&) { fail(); }
+    } catch (const std::logic_error&) { fail(); }
       catch (const std::runtime_error&) { fail(); }
 }
 

@@ -4,7 +4,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -41,53 +40,30 @@ class WatchFrontierLag {
     double catch_up_s_ = 0.0;
 };
 
-// Nearest rank with 0.1 ms bins through 100 ms. Beyond that, use eight
-// bins per power of two so stalls cannot collapse both percentiles to max.
-class CommitLagHistogram {
+// Keep exact values within the benchmark's sample budget. External writes
+// can add observations beyond that budget, so count them separately.
+class CommitLagSamples {
   public:
+    explicit CommitLagSamples(std::size_t limit) : limit_(limit) { lag_ms_.reserve(limit); }
     void Add(double ms) {
         ++samples_;
-        auto bucket = kOverflow;
-        if (ms <= kFineBuckets / 10.0) bucket = static_cast<std::size_t>(std::ceil(ms * 10.0));
-        else {
-            int exponent = 0;
-            auto fraction = std::frexp(ms / 100.0, &exponent);
-            if (fraction == 0.5) { --exponent; fraction = 1.0; }
-            if (exponent <= kTailPowers) {
-                const auto within = static_cast<std::size_t>(std::ceil((fraction * 2.0 - 1.0) * kBinsPerPower));
-                bucket = kFineBuckets + static_cast<std::size_t>(exponent - 1) * kBinsPerPower + std::max(std::size_t{1U}, within);
-            }
-        }
-        ++buckets_[bucket];
-        max_ms_ = std::max(max_ms_, ms);
+        if (lag_ms_.size() < limit_) lag_ms_.push_back(ms);
     }
-    [[nodiscard]] std::size_t samples() const noexcept { return samples_; }
-    [[nodiscard]] double Percentile(double p) const {
-        if (samples_ == 0U) return 0.0;
-        const auto rank = static_cast<std::size_t>(std::ceil(p / 100.0 * static_cast<double>(samples_)));
-        std::size_t seen = 0U;
-        for (std::size_t i = 0U; i < kOverflow; ++i) {
-            seen += buckets_[i];
-            if (seen < rank) continue;
-            if (i <= kFineBuckets) return static_cast<double>(i) / 10.0;
-            const auto tail = i - kFineBuckets - 1U;
-            return std::min(max_ms_, std::ldexp(100.0 * (1.0 + static_cast<double>(tail % kBinsPerPower + 1U) / kBinsPerPower),
-                static_cast<int>(tail / kBinsPerPower)));
-        }
-        return max_ms_;
+    void Summarize(WatcherResult& result) {
+        std::sort(lag_ms_.begin(), lag_ms_.end());
+        result.commit_lag_samples = samples_;
+        result.commit_lag_percentile_samples = lag_ms_.size();
+        result.commit_lag_p50_ms = bench::PercentileFromSorted(lag_ms_, 50.0);
+        result.commit_lag_p99_ms = bench::PercentileFromSorted(lag_ms_, 99.0);
     }
 
   private:
-    static constexpr std::size_t kFineBuckets = 1000U;
-    static constexpr std::size_t kBinsPerPower = 8U;
-    static constexpr int kTailPowers = 44;
-    static constexpr std::size_t kOverflow = kFineBuckets + kTailPowers * kBinsPerPower + 1U;
-    std::array<std::size_t, kOverflow + 1U> buckets_{};
+    std::vector<double> lag_ms_;
+    std::size_t limit_;
     std::size_t samples_ = 0U;
-    double max_ms_ = 0.0;
 };
 
-enum class WatchStage : std::size_t { kDecode, kEncode, kEncoded, kPublished, kQueued, kSent, kCount };
+enum class WatchStage : std::size_t { kDecode, kEncode, kEncoded, kPublished, kQueued, kSent, kCut, kCount };
 
 // One instrumented subscription on a spawned server. Revision slots are
 // bounded by the request count, and each timestamp has a single producer.
@@ -137,7 +113,8 @@ class WatchWriteAudit {
         std::vector<std::uint64_t> expected;
         std::vector<double> lag_ms;
         constexpr std::array names{"write_reply_to_decode", "decode", "encode", "encode_to_ring", "ring_to_queue",
-            "queue_to_socket", "socket_to_recv", "recv_to_observed", "send_to_write_reply", "write_reply_to_observed"};
+            "queue_to_socket", "socket_to_recv", "recv_to_observed", "send_to_write_reply", "write_reply_to_observed",
+            "write_reply_to_cut", "cut_to_decode"};
         std::array<std::vector<double>, names.size()> stages;
         for (std::size_t i = 0U; i < writes_.size(); ++i) {
             const auto& write = writes_[i];
@@ -156,13 +133,16 @@ class WatchWriteAudit {
             const std::array points{write.boundary, mark(WatchStage::kDecode), mark(WatchStage::kEncode),
                 mark(WatchStage::kEncoded), mark(WatchStage::kPublished), mark(WatchStage::kQueued),
                 mark(WatchStage::kSent), receipt.boundary, receipt.at};
-            for (std::size_t j = 0U; j + 1U < points.size(); ++j)
-                if (points[j] != DeliveryClock::time_point{} && points[j + 1U] != DeliveryClock::time_point{})
-                    stages[j].push_back(std::chrono::duration<double, std::micro>(points[j + 1U] - points[j]).count());
-            if (write.boundary != DeliveryClock::time_point{}) {
-                stages[points.size() - 1U].push_back(std::chrono::duration<double, std::micro>(write.boundary - write.at).count());
-                stages[points.size()].push_back(std::chrono::duration<double, std::micro>(receipt.at - write.boundary).count());
-            }
+            const auto record = [&](std::size_t index, DeliveryClock::time_point from, DeliveryClock::time_point to) {
+                if (from != DeliveryClock::time_point{} && to != DeliveryClock::time_point{})
+                    stages[index].push_back(std::chrono::duration<double, std::micro>(to - from).count());
+            };
+            for (std::size_t j = 0U; j + 1U < points.size(); ++j) record(j, points[j], points[j + 1U]);
+            const auto cut = mark(WatchStage::kCut);
+            record(points.size() - 1U, write.at, write.boundary);
+            record(points.size(), write.boundary, receipt.at);
+            record(points.size() + 1U, write.boundary, cut);
+            record(points.size() + 2U, cut, points[1]);
         }
         std::sort(expected.begin(), expected.end());
         result.expected_changes = static_cast<std::size_t>(std::unique(expected.begin(), expected.end()) - expected.begin());

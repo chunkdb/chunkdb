@@ -84,6 +84,8 @@ struct Args {
     std::string watch_delivery = "strict";
     // Tag timed writes for exact delivery and send-to-receipt measurements.
     bool track_write_delivery = false;
+    // Instrument the sender and feed I/O in a spawned single-watch run.
+    bool watch_stage_timing = false;
     // measure: the longest wait for a CREATE SLOT reply.
     std::size_t slot_create_timeout_ms = 600000;
     // Clients that log in as `user` with a wrong password, one login after
@@ -135,6 +137,8 @@ struct WatcherResult {
     double catch_up_s = 0.0;
     // Local wall clock minus the modern ordinary change's commit timestamp.
     std::size_t commit_lag_samples = 0U;
+    // Observations retained within the benchmark request budget.
+    std::size_t commit_lag_percentile_samples = 0U;
     double commit_lag_p50_ms = 0.0;
     double commit_lag_p99_ms = 0.0;
     std::optional<WatchWriteDelivery> write_delivery{};
@@ -239,6 +243,7 @@ struct BenchmarkReport {
     std::string watch_table;
     std::string watch_delivery = "strict";
     bool track_write_delivery = false;
+    bool watch_stage_timing = false;
     std::size_t chunk_width_blocks = 0;
     std::size_t chunk_height_blocks = 0;
     // The --watch value; empty without watches.

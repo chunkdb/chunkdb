@@ -281,8 +281,6 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     std::exception_ptr error_;
     mutable ChunkState before_scratch_, after_scratch_;
     mutable std::vector<std::uint8_t> value_scratch_;
-    // Sender-only scratch. One head per producer eligible for the sampled cut.
-    std::vector<Producer*> merge_heads_;
     std::vector<std::weak_ptr<const std::function<void()>>> notifications_;
     // Under mutex_; the count bounds each group's share of the budget.
     std::vector<std::weak_ptr<FeedProjectionGroup>> groups_;

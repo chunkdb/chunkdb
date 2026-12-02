@@ -137,11 +137,11 @@ void ChunkCaptureLifetime() {
     assert(!unused->chunk_forms_complete && unused->chunk_forms.capacity() == 0U);
 }
 
-void NotifyBeforeWholeChunkDecode() {
+void CoalesceWholeChunkNotification() {
     struct Observer final : FeedTestHook {
         Pause first_scan{Point::kBeforeMergeDrain};
         std::atomic<std::uint64_t> whole_revision{0U};
-        std::atomic<bool> notified{false}, prefix_notified{false};
+        std::atomic<bool> notified{false}, prefix_notified{true};
         void Run(Point point, std::uint64_t revision) override {
             first_scan.Run(point, revision);
             if (point == Point::kBeforeDecode && revision == whole_revision.load())
@@ -171,7 +171,7 @@ void NotifyBeforeWholeChunkDecode() {
     observer.first_scan.Release();
     assert(Next(*feed)->position.revision == point_revision);
     assert(Next(*feed)->position.revision == whole_revision);
-    assert(observer.prefix_notified.load());
+    assert(!observer.prefix_notified.load());
     assert(!feed->Next());
 }
 
@@ -202,6 +202,6 @@ void FailedRollback() {
 int main() {
     ConcurrentModel();
     ChunkCaptureLifetime();
-    NotifyBeforeWholeChunkDecode();
+    CoalesceWholeChunkNotification();
     FailedRollback();
 }

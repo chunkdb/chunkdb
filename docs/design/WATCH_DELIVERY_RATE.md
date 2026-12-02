@@ -33,28 +33,59 @@ The published #434 samples at `630b39cf` matched every change against its origin
 | 98,883 | 114.56 ms | 189.45 ms | 9.33 ms |
 | 33,064 | 137.06 ms | 2,369.74 ms | 2,382.17 ms |
 
-The full-speed runs place the long delay beyond request handling or inside the small socket send preceding the request timer. The slow run also has a storage stall covered by #437. All three commit-lag histograms had about 145,000 samples. Their only bucket above 100 ms returned the maximum for both ranks, so the old p50 and p99 numbers at that lag do not describe the distribution.
+The full-speed runs place the long delay beyond request handling or inside the small socket send preceding the request timer. They recorded only end-to-end latency. The slow run also has a storage stall covered by #437.
 
-The ordinary feed I/O loop wakes on publication and on socket readiness (`src/server_feed.cpp:177` and `FeedIo::Run`). The progress deadline schedules progress notices during silence. Plain writes offer queued frames as soon as the socket is eligible and do not wait for 64. The server enables `TCP_NODELAY` on accepted connections. The sender did hold notifications until 64 retained entries or the end of a drain, so a ready point change could wait behind the next whole-chunk decode. The sender now signals the retained prefix before decoding a whole-chunk or multi-frame write. A heap also replaces the repeated full scan of producer heads. Selection still stays below the sampled completed watermark and publication follows revision order.
+## Early-wake experiment at `b98700b7`
 
-The archived runs lack per-stage timestamps and cannot distinguish accumulated sender work from feed I/O scheduling, socket backlog or reader scheduling. With `--track-write-delivery` the spawned benchmark now records the following by verified revision using its steady clock.
+The same workload produced these stage ranges across the two full-speed runs (`wsec71/pr434-watch-3.txt` and `pr434-watch-4.txt`). All 144,805 and 144,827 expected mutations matched, with zero resyncs. The reader used 1.25–1.26 CPU seconds.
+
+| Interval | p50 (ms) | p99 (ms) |
+| --- | ---: | ---: |
+| Request send to validated write reply | 0.106–0.115 | 0.663–0.884 |
+| Write reply to start of sender decode | 629.050–762.560 | 787.904–943.196 |
+| Decode | 0.003 | 0.113–0.115 |
+| Encode | 0.002 | 0.039–0.040 |
+| Encode to ring append | 0.001 | 0.059–0.060 |
+| Ring append to feed I/O queue | 0.234 | 2.679–2.987 |
+| Feed I/O queue to complete socket write | 0.029–0.031 | 0.363–0.403 |
+| Socket write to final-byte receive | 0.102–0.168 | 9.485–48.976 |
+| Receive to parsed push | 0.165–0.168 | 1.249–1.373 |
+| Write reply to parsed push | 629.821–763.122 | 788.303–943.661 |
+| Request send to parsed push | 629.910–763.240 | 788.448–943.781 |
+
+The full-speed runs handled 94,638–99,270 requests/s and ended 47,121–54,351 revisions behind, with 0.56–0.67 s to catch up. From those counts, delivery advanced about 43,000–48,000 revisions/s during writes and 81,000–84,000 revisions/s during catch-up. The two #437 stall runs handled 43,267–45,675 requests/s. Their reply-to-decode median was still 404–474 ms, and their 1,327–1,422 ms send-lag p99 tracked the same upstream wait. The measured regression accumulated before decode on the sender, with a separate socket receive tail in one fast run.
+
+In `b98700b7`, `ChangeFeed::Merge` reacquired the ring mutex and signaled I/O before every whole-chunk or multi-frame decode with a ready prefix. `world` includes 4,000 whole-chunk requests, so this could split many 64-entry batches. Each signal can send a wake byte and schedule `FeedIo::Pull` to take the same ring mutex and drain a smaller prefix. The decode itself runs outside the mutex. The early wake therefore added opportunities for contention, scheduling and smaller socket writes before the sender could pick up more raw work. The archived runs contain neither wake counts nor socket batch sizes. They also changed producer selection to a heap and added timing hooks, so the stage data do not isolate the cost of each change. The sender now uses the scan and 64-entry-or-end-of-drain notification policy from `630b39cf`.
+
+An ordinary watch wakes on publication and socket readiness (`FeedIo::WakePoll` and `FeedIo::Run`). Its progress deadline schedules notices during silence, and `FeedIo::WritePlain` offers any queued prefix as soon as the socket is eligible. The remaining 100–200 ms at `630b39cf` is consistent with a raw sender backlog, but those runs cannot establish that split. At about 100,000 requests/s this mix delivers about 72,000 changes/s, giving the single sender roughly 14 µs per change on average, including expansion of whole chunks. The sender samples the completed watermark from the clock and in-flight producer bounds, then drains that fixed cut in order before sampling again (`ChangeFeed::Watermark`, `ChangeFeed::Merge`, `ChangeFeed::Send`). Waiting for the next cut and waiting behind earlier entries in an eligible cut are distinct.
+
+Use `--watch-stage-timing` with `--track-write-delivery` in spawn mode to measure the restored sender. Stage timing is independently selectable so a paired run can measure the probe's effect. The stages use the process steady clock and verified revisions.
 
 | Reported stage | Measured interval |
 | --- | --- |
 | `send_to_write_reply` and `write_reply_to_observed` | From the write's socket send to its validated reply, then from that reply to the observed watch push. |
 | `write_reply_to_decode` | Validated write reply to the sender picking up the raw write. Includes time waiting for the completed watermark and earlier decode work. |
+| `write_reply_to_cut` | Validated write reply to the start of the merge drain that includes its revision. Includes waiting for the next sampled completed watermark and any earlier drain. |
+| `cut_to_decode` | Start of that merge drain to this write's decode. Includes collection, producer selection, and work on earlier revisions in the same cut. |
 | `decode` and `encode` | Raw WAL replay and change expansion, then ordinary RESP encoding. |
 | `encode_to_ring` | Encoded frame to ring insertion, including the ring lock and eviction. |
 | `ring_to_queue` and `queue_to_socket` | Ring insertion to feed I/O queue admission, then to the write that accepts the complete frame. |
 | `socket_to_recv` and `recv_to_observed` | Completion of the server write and its byte accounting to the recv supplying the push's final bytes, then to the parsed push. The first interval includes kernel buffering and reader scheduling. |
 
-Overlapping operations can report negative intervals. Compare sample counts and the distributions per stage. Stage percentiles do not add up to the end-to-end percentile. The hooks add timestamps only to tracked spawned runs and leave the writer path unchanged. A stage-instrumented run at the calibrated rate and verification of the 5 ms / 20 ms targets are pending.
+Overlapping operations can report negative intervals. Compare sample counts and distributions per stage. Stage percentiles do not add up to the end-to-end percentile. The stage split for the restored sender and verification of the 5 ms / 20 ms targets are pending.
 
-Inspect the stage data even when the budget check fails, because the script saves both JSON reports before checking its thresholds.
+Compare a matched pair of watched runs at the same rate, one with stage timing enabled. Inspect the two new cut intervals to see where the raw sender wait occurs.
 
 ```bash
-jq '.results[0].watchers[0].write_delivery.stages' watch-relaxed.watch.json
+tracked=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16 \
+         --server-workers 16 --pipeline 1 --durability-mode relaxed --requests 200000 \
+         --track-write-delivery --watch default:1 --watch-delivery measure --system-stats --report-cpu --output json)
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tracked[@]}" > watch-relaxed.json
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tracked[@]}" --watch-stage-timing > watch-relaxed.stages.json
+jq '.results[0].watchers[0].write_delivery.stages' watch-relaxed.stages.json
 ```
+
+The `630b39cf` commit-lag histogram returned the run maximum for every percentile above 100 ms. At `b98700b7`, bucket widths were 50 ms in the 400–800 ms range, giving medians of 450, 500, 650 and 800 ms in these runs. Commit lag now uses the same interpolation over sorted values as send lag. The report gives both the total observed count and the count used for the percentiles, since the latter is bounded by the benchmark request budget.
 
 ## Reproduce
 
@@ -99,4 +130,4 @@ tagged=(--server-mode external --host 127.0.0.1 --port 4242 --tests world --keys
 "$AFTER_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch default:1 --watch-delivery measure > "$SIDE.tagged-watch.json"
 ```
 
-Retain both reports and the calibrated minimum rate across the comparison. Compare watch CPU seconds per change, request rate, first catch-up to the write frontier, delivery counts, resyncs and send-to-receipt p50 and p99. The commit-to-receipt histogram is a separate diagnostic for a wall-clock build on the same host. Tagging adds request and feed metadata, so the tagged measurements use tagged controls. The original slot target still needs its own measurement and any change to the durable frontier cadence needed to meet it.
+Retain both reports and the calibrated minimum rate across the comparison. Compare watch CPU seconds per change, request rate, first catch-up to the write frontier, delivery counts, resyncs and send-to-receipt p50 and p99. Commit-to-receipt lag is a separate diagnostic for a wall-clock build on the same host. Tagging adds request and feed metadata, so the tagged measurements use tagged controls. The original slot target still needs its own measurement and any change to the durable frontier cadence needed to meet it.

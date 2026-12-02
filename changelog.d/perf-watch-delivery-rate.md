@@ -1,1 +1,1 @@
-- Batch ordinary watch reads, wake ready pushes before whole-chunk expansion, and report verified delivery latency by stage in the benchmark (#431)
+- Batch ordinary watch reads and report verified delivery latency and optional stage timings in the benchmark (#431)

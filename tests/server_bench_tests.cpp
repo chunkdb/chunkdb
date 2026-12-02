@@ -1624,6 +1624,8 @@ void TestEnabledBenchmarkOptions() {
                             {"bench", "--watch-mode", "wrong"}, {"bench", "--watch-mode", "chunks"},
                             {"bench", "--track-write-delivery", "--pipeline", "2"},
                             {"bench", "--track-write-delivery", "--watch", "default:2", "--watch-delivery", "measure"},
+                            {"bench", "--server-mode", "spawn", "--watch-stage-timing", "--track-write-delivery"},
+                            {"bench", "--watch-stage-timing", "--track-write-delivery", "--watch", "default", "--watch-delivery", "measure"},
                             {"bench", "--tests", "takeover"}}) {
         bool failed = false;
         try { (void)chunkdb::server_bench::ParseArgs(flags); }
@@ -1971,20 +1973,19 @@ void TestWatchCatchUpLatchesFirstArrival() {
     assert(lag.revisions() == 4U && std::abs(lag.catch_up_s() - 0.2) < 0.0001);
 }
 
-void TestWatchCommitLagHistogram() {
-    chunkdb::server_bench::detail::CommitLagHistogram lag;
-    assert(lag.samples() == 0U && lag.Percentile(99.0) == 0.0);
-    for (std::size_t i = 0U; i < 1000000U; ++i) lag.Add(1.01);
-    for (std::size_t i = 0U; i < 20000U; ++i) lag.Add(200.0);
-    lag.Add(1500.0);
-    assert(lag.samples() == 1020001U);
-    assert(std::abs(lag.Percentile(50.0) - 1.1) < 0.0001 && lag.Percentile(99.0) == 200.0);
-
-    chunkdb::server_bench::detail::CommitLagHistogram all_slow;
-    for (std::size_t i = 0U; i < 51U; ++i) all_slow.Add(150.0);
-    for (std::size_t i = 0U; i < 48U; ++i) all_slow.Add(275.0);
-    all_slow.Add(2300.0);
-    assert(all_slow.Percentile(50.0) == 150.0 && all_slow.Percentile(99.0) == 275.0);
+void TestExactWatchCommitLag() {
+    using namespace chunkdb::server_bench;
+    detail::CommitLagSamples lag(4U);
+    WatcherResult result;
+    lag.Summarize(result);
+    assert(result.commit_lag_samples == 0U && result.commit_lag_percentile_samples == 0U);
+    assert(result.commit_lag_p50_ms == 0.0 && result.commit_lag_p99_ms == 0.0);
+    for (const double sample : {781.75, 415.25, 476.5, 431.25}) lag.Add(sample);
+    lag.Add(2300.0); // Beyond the fixed sample budget.
+    lag.Summarize(result);
+    assert(result.commit_lag_samples == 5U && result.commit_lag_percentile_samples == 4U);
+    assert(std::abs(result.commit_lag_p50_ms - 453.875) < 0.0001);
+    assert(std::abs(result.commit_lag_p99_ms - 772.5925) < 0.0001);
 }
 
 void TestTrackedWatchDelivery() {
@@ -1998,8 +1999,6 @@ void TestTrackedWatchDelivery() {
         const auto& delivery = *watch.write_delivery;
         assert(delivery.expected_changes == watch.changes && delivery.matched_changes == watch.changes);
         assert(delivery.send_lag_samples == watch.changes);
-        assert(delivery.stages.size() == 10U);
-        for (const auto& stage : delivery.stages) assert(stage.samples == watch.changes);
     };
     const auto set = Run(args);
     check_delivery(set);
@@ -2007,13 +2006,18 @@ void TestTrackedWatchDelivery() {
     assert(set.results.front().completed_requests == 2U && set.results.front().watchers.front().changes == 1U);
     const auto json = RenderJsonReport(set);
     assert(json.find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
-    assert(json.find("\"stages\":{\"write_reply_to_decode\":{\"samples\":1") != std::string::npos);
+    assert(!set.watch_stage_timing && set.results.front().watchers.front().write_delivery->stages.empty());
 
     args.tests = {Scenario::kWorld};
     args.keyspace = 32U;
     args.requests = 120U;
+    args.watch_stage_timing = true;
     const auto world = Run(args);
     check_delivery(world); // Exercises TAG after the SET CHUNK payload parameter.
+    const auto& watch = world.results.front().watchers.front();
+    assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 12U);
+    for (const auto& stage : watch.write_delivery->stages) assert(stage.samples == watch.changes);
+    assert(RenderJsonReport(world).find("\"write_reply_to_cut\":{\"samples\":") != std::string::npos);
     const auto& mix = world.results.front().request_mix;
     assert(std::any_of(mix.begin(), mix.end(), [](const auto& entry) { return entry.first == "set_chunk" && entry.second > 0U; }));
 }
@@ -2049,8 +2053,11 @@ void TestCompatibleWatchReplies() {
     const auto& watchers = measured->results.front().watchers;
     assert(watchers.size() == 1U && !watchers.front().slot && watchers.front().resyncs == 1U);
     assert(watchers.front().changes == 1U && watchers.front().other == 1U && watchers.front().events == 3U);
-    assert(watchers.front().commit_lag_samples == 1U && watchers.front().commit_lag_p50_ms > 0.0);
-    assert(chunkdb::server_bench::RenderJsonReport(*measured).find("\"resyncs\":1,") != std::string::npos);
+    assert(watchers.front().commit_lag_samples == 1U && watchers.front().commit_lag_percentile_samples == 1U);
+    assert(watchers.front().commit_lag_p50_ms > 0.0 && watchers.front().commit_lag_p50_ms == watchers.front().commit_lag_p99_ms);
+    const auto measured_json = chunkdb::server_bench::RenderJsonReport(*measured);
+    assert(measured_json.find("\"resyncs\":1,") != std::string::npos);
+    assert(measured_json.find("\"commit_lag_percentile_samples\":1,") != std::string::npos);
     TestScriptedWatch(map + later_change + resync, false, true, false, "", "", "resync went backwards", "", "measure");
     TestScriptedWatch(map + ">5\r\n$6\r\nresync\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n_\r\n_\r\n",
         false, true, false, "", "", "invalid watch resync", "", "measure");
@@ -2329,7 +2336,7 @@ int main(int argc, char** argv) {
     TestWatchCompletedWriteCut();
     TestWatchWriteAuditDetectsMissingBatch();
     TestWatchCatchUpLatchesFirstArrival();
-    TestWatchCommitLagHistogram();
+    TestExactWatchCommitLag();
     TestTrackedWatchDelivery();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();

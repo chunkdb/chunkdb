@@ -927,7 +927,11 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
         using Point = FeedTestHook::Point;
         using Stage = detail::WatchStage;
         switch (point) {
-            case Point::kBeforeDecode: stages_.Mark(Stage::kDecode, revision); break;
+            case Point::kBeforeMergeDrain: cut_ = Clock::now(); break;
+            case Point::kBeforeDecode:
+                stages_.Mark(Stage::kDecode, revision);
+                stages_.Mark(Stage::kCut, revision, cut_);
+                break;
             case Point::kBeforeEncode: stages_.Mark(Stage::kEncode, revision); break;
             case Point::kAfterEncode: stages_.Mark(Stage::kEncoded, revision); break;
             case Point::kAfterRingAppend: stages_.Mark(Stage::kPublished, revision); break;
@@ -943,6 +947,7 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
   private:
     Table& table_;
     detail::WatchStageTrace stages_;
+    Clock::time_point cut_{}; // Only the table sender reads or writes it.
 };
 
 // Only the reader parses input; Unwatch sends UNWATCH and sets a bounded stop
@@ -956,7 +961,9 @@ class WatchingClient {
         detail::WatchWriteAudit* audit, WatchStageObserver* observer)
         : client_(args.host, args.port, args.io_timeout_ms), timeout_(args.io_timeout_ms), args_(args),
           slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure"), audit_(audit),
-          trace_(observer ? &observer->stages() : nullptr) {
+          trace_(observer ? &observer->stages() : nullptr),
+          commit_lag_(measure_ && !slot && args.watch_mode == "ordinary"
+              ? std::max(std::size_t{1U}, args.requests / args.watch_count) : 0U) {
         Hello(client_, args);
         std::string filters;
         if (args.watch_mode == "progress") filters = " AREA -1 -1 TO -1 -1";
@@ -1090,9 +1097,7 @@ class WatchingClient {
         watcher.bytes = client_.consumed_bytes() - initial_bytes_;
         watcher.lag_revisions_at_end = lag_.revisions();
         watcher.catch_up_s = lag_.catch_up_s();
-        watcher.commit_lag_samples = commit_lag_.samples();
-        watcher.commit_lag_p50_ms = commit_lag_.Percentile(50.0);
-        watcher.commit_lag_p99_ms = commit_lag_.Percentile(99.0);
+        commit_lag_.Summarize(watcher);
         if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_, trace_);
         watcher.slot_create_ms = slot_create_ms_;
         result->watchers.push_back(watcher);
@@ -1188,9 +1193,11 @@ class WatchingClient {
             if (measure_ && slot_.empty() && args_.watch_mode == "ordinary" && count >= 10U) {
                 const auto committed = Revision(value.children[3]);
                 const auto now = std::chrono::system_clock::now().time_since_epoch();
-                const auto observed = std::chrono::duration<double, std::milli>(now).count();
-                if (committed != 0U && observed >= static_cast<double>(committed))
-                    commit_lag_.Add(observed - static_cast<double>(committed));
+                const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+                if (committed != 0U && now_ms >= 0 && committed <= static_cast<std::uint64_t>(now_ms)) {
+                    const auto stamp = std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(committed));
+                    commit_lag_.Add(std::chrono::duration<double, std::milli>(now - stamp).count());
+                }
             }
         } else ++chunks_;
     }
@@ -1216,7 +1223,7 @@ class WatchingClient {
     // Sampled and advanced under event_mutex_.
     detail::WatchFrontierLag lag_;
     Clock::time_point last_push_{};
-    detail::CommitLagHistogram commit_lag_;
+    detail::CommitLagSamples commit_lag_;
     double slot_create_ms_ = 0.0;
     double cpu_s_ = 0.0;
     // Only the reader writes the acknowledged revision; send_mutex_ orders ACK with UNWATCH.
@@ -2585,6 +2592,8 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
             args.watch_mode != "ordinary" || args.watch_delivery != "measure"))
             throw std::invalid_argument("--track-write-delivery requires one ordinary --watch default in measure mode or no watch");
     }
+    if (args.watch_stage_timing && (args.server_mode != ServerMode::kSpawn || !args.track_write_delivery || args.watch_table.empty()))
+        throw std::invalid_argument("--watch-stage-timing requires spawn mode, --track-write-delivery and one watch");
     if (std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end() &&
         (args.clients != 1U || args.pipeline != 1U || !args.watch_table.empty() || args.with_metadata != "none"))
         throw std::invalid_argument("takeover requires clients=1, pipeline=1, no --watch or --with");
@@ -2721,6 +2730,7 @@ std::string UsageText() {
         << "                                   --io-timeout-ms fails; measure: counts resyncs, waits\n"
         << "                                   while pushes arrive, reports each watch\n"
         << "  --track-write-delivery          tag timed writes and verify exact sends to one ordinary default watch\n"
+        << "  --watch-stage-timing            spawn: trace stages of tracked delivery to one ordinary watch\n"
         << "  --slot-create-timeout-ms <N>     measure: CREATE SLOT reply wait (default: 600000)\n"
         << "  --with <none|version|schema|both> report-only metadata on applicable block/area reads\n"
         << "  --tests takeover                report-only idle ownership cycles; clients/pipeline must be 1\n"
@@ -2883,6 +2893,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.track_write_delivery = true;
             continue;
         }
+        if (arg == "--watch-stage-timing") {
+            args.watch_stage_timing = true;
+            continue;
+        }
         if (arg == "--slot-create-timeout-ms") {
             args.slot_create_timeout_ms = ParseSize<std::size_t>(
                 require_value("--slot-create-timeout-ms"), "--slot-create-timeout-ms", 1, 86400000);
@@ -3010,6 +3024,8 @@ BenchmarkReport Run(const Args& requested) {
 BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchClock& watch_now,
     const WorkerLauncher& worker_launcher, FeedDeliveryTestHook* spawn_hook) {
     ValidateEnabledArgs(requested);
+    if (requested.watch_stage_timing && spawn_hook)
+        throw std::invalid_argument("watch stage timing requires exclusive use of the feed I/O observer");
     const auto spawn_geometry = requested.server_mode == ServerMode::kSpawn ? SpawnGeometry(requested) : GeometryConfig{};
     // A spawned server on port 0 sets the port the clients use.
     Args args = requested;
@@ -3045,6 +3061,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.watch_mode = args.watch_mode;
     report.watch_delivery = args.watch_delivery;
     report.track_write_delivery = args.track_write_delivery;
+    report.watch_stage_timing = args.watch_stage_timing;
     report.watch_table = args.watch_table;
     report.failed_login_clients = args.failed_logins;
     report.report_cpu = args.report_cpu;
@@ -3079,10 +3096,10 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         report.results.reserve(args.tests.size());
         for (const Scenario scenario : args.tests) {
             WatchStageObserver* observer = nullptr;
-            if (server && !spawn_hook && args.track_write_delivery && !args.watch_table.empty()) {
+            if (args.watch_stage_timing) {
                 observer = watch_observers.emplace_back(std::make_unique<WatchStageObserver>(args.requests,
                     *stats_catalog->Require("default"))).get();
-                FeedDeliveryTestAccess::SetObserverHook(*server, observer);
+                FeedDeliveryTestAccess::SetFeedIoObserverHook(*server, observer);
             }
             report.results.push_back(scenario == Scenario::kTakeover
                 ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher, timing, observer));
@@ -3284,7 +3301,8 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (descriptive) out << "report_only with=" << report.with_metadata << " watch=" << report.watch
                          << " watch_mode=" << report.watch_mode
                          << (report.watch_delivery == "measure" ? " watch_delivery=measure" : "")
-                         << (report.track_write_delivery ? " track_write_delivery=true" : "") << "\n";
+                         << (report.track_write_delivery ? " track_write_delivery=true" : "")
+                         << (report.watch_stage_timing ? " watch_stage_timing=true" : "") << "\n";
     if (report.failed_login_clients != 0U) out << "report_only failed_login_clients=" << report.failed_login_clients << "\n";
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
@@ -3318,6 +3336,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                         << " other=" << w.other << " resyncs=" << w.resyncs << " bytes=" << w.bytes
                         << " lag_revisions_at_end=" << w.lag_revisions_at_end << " catch_up_s=" << w.catch_up_s
                         << " slot_create_ms=" << w.slot_create_ms << " commit_lag_samples=" << w.commit_lag_samples
+                        << " commit_lag_percentile_samples=" << w.commit_lag_percentile_samples
                         << " commit_lag_p50_ms=" << w.commit_lag_p50_ms << " commit_lag_p99_ms=" << w.commit_lag_p99_ms;
                     if (const auto& d = w.write_delivery)
                         out << " expected_changes=" << d->expected_changes << " matched_changes=" << d->matched_changes
@@ -3403,7 +3422,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         << "\",\"watch\":\"" << JsonEscape(report.watch) << "\",\"watch_mode\":\""
         << JsonEscape(report.watch_mode) << "\""
         << (report.watch_delivery == "measure" ? ",\"watch_delivery\":\"measure\"" : "")
-        << (report.track_write_delivery ? ",\"track_write_delivery\":true" : "") << "},";
+        << (report.track_write_delivery ? ",\"track_write_delivery\":true" : "")
+        << (report.watch_stage_timing ? ",\"watch_stage_timing\":true" : "") << "},";
     if (report.failed_login_clients != 0U) out << "\"failed_login_clients\":" << report.failed_login_clients << ",";
     if (report.server_close_s) out << "\"server_close_s\":" << std::fixed << std::setprecision(6) << *report.server_close_s << ",";
     if (report.idle_connections != 0U) out << "\"idle_connections\":" << report.idle_connections << ",";
@@ -3448,6 +3468,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                         << ",\"bytes\":" << watcher.bytes << ",\"lag_revisions_at_end\":" << watcher.lag_revisions_at_end
                         << ",\"catch_up_s\":" << watcher.catch_up_s << ",\"slot_create_ms\":" << watcher.slot_create_ms
                         << ",\"commit_lag_samples\":" << watcher.commit_lag_samples
+                        << ",\"commit_lag_percentile_samples\":" << watcher.commit_lag_percentile_samples
                         << ",\"commit_lag_p50_ms\":" << watcher.commit_lag_p50_ms
                         << ",\"commit_lag_p99_ms\":" << watcher.commit_lag_p99_ms;
                     if (const auto& d = watcher.write_delivery) {
