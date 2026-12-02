@@ -43,7 +43,7 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
     const ReplicationMembership& requested);
 
 [[nodiscard]] std::optional<ReplicationMembership> ReadReplicationDecision(
-    const std::filesystem::path& root, const StoreId& directory);
+    const std::filesystem::path& root, const DataDirManifest& directory);
 void RequireStandaloneMutation(const std::filesystem::path& root);
 
 // Startup alone calls this, under the exclusive catalog lock, before serving

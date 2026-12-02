@@ -1518,19 +1518,23 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
-    // Validate conflicting decisions before either recovery can publish files.
-    if (activation) ValidateFeatureActivationJournal(config_.data_dir, *activation);
-    RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get());
     const auto read_directory = [&] {
         auto manifest = ReadDataDirManifest(config_.data_dir);
         if (!manifest) throw std::runtime_error("data directory manifest disappeared during startup");
         return std::move(*manifest);
     };
     auto directory = read_directory();
+    if (config_.replication_transport_check && (bootstrap_group ||
+            (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
+            (activation && activation->feature == kFeatureQuorumFailover)))
+        config_.replication_transport_check();
+    config_.replication_transport_check = {};
+    const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
+    // Validate conflicting decisions before either recovery can publish files.
+    if (activation) ValidateFeatureActivationJournal(config_.data_dir, *activation);
+    RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get());
+    if (activation) directory = read_directory();
     const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
-    const auto group_decision = ReadReplicationDecision(config_.data_dir, directory.data_dir_id);
-    if (group_decision && !managed)
-        throw std::runtime_error("replication bootstrap decision requires quorum_failover");
     if (managed || bootstrap_group) {
         if (!process_lock_ || config_.wal_archive.enabled())
             throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
@@ -1574,6 +1578,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     OpenExistingTables();
     if (managed || bootstrap_group) {
         if (!fenced_.empty()) throw std::runtime_error("replication genesis has a fenced table");
+        if (!tables_.empty() && !commit_owner_context_)
+            throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
         if (!managed) {
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
             ActivateReplicationGroup(config_.data_dir, directory, *process_lock_);

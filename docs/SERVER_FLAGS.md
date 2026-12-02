@@ -62,7 +62,7 @@ A successful login from a source address clears the failures of its own user nam
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
 
-Bootstrap takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. Restart uses persisted membership. Managed members serve reads with writes and elections fenced even when the flags are omitted. [Bootstrap a group](reference/server/replication-group.md)
+Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. The server validates TLS before publishing or recovering membership. Managed members serve reads with writes and elections fenced even when the bootstrap flags are omitted. [Bootstrap a group](reference/server/replication-group.md)
 
 ## TLS
 

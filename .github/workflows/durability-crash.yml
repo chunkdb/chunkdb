@@ -58,9 +58,15 @@ jobs:
       - name: Build legacy replication admission probe
         if: matrix.os == 'ubuntu-latest'
         run: |
+          cp tests/legacy_replication_table_probe.cpp legacy-replication/
+          cat >> legacy-replication/CMakeLists.txt <<'EOF'
+          add_executable(legacy_replication_table_probe legacy_replication_table_probe.cpp)
+          target_link_libraries(legacy_replication_table_probe PRIVATE chunkdb_core)
+          EOF
           cmake -S legacy-replication -B legacy-replication-build -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
-          cmake --build legacy-replication-build --parallel "$(getconf _NPROCESSORS_ONLN)" --target chunkdb_server
+          cmake --build legacy-replication-build --parallel "$(getconf _NPROCESSORS_ONLN)" --target chunkdb_server legacy_replication_table_probe
           echo "CHUNKDB_LEGACY_REPLICATION_SERVER=$PWD/legacy-replication-build/chunkdb_server" >> "$GITHUB_ENV"
+          echo "CHUNKDB_LEGACY_REPLICATION_TABLE_PROBE=$PWD/legacy-replication-build/legacy_replication_table_probe" >> "$GITHUB_ENV"
 
       - name: Crash Label Tests
         run: ctest --test-dir build -L '^crash$' --output-on-failure

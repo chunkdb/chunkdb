@@ -1,11 +1,13 @@
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,15 +19,20 @@
 #endif
 
 #include "chunkdb/engine.hpp"
+#include "chunkdb/crc32.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_activation_records.hpp"
+#include "checkpoint.hpp"
 #include "replication_group.hpp"
 #include "scram.hpp"
+#include "shared_file_input.hpp"
+#include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "user_registry.hpp"
+#include "verify.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -73,9 +80,17 @@ struct Fixture {
     std::filesystem::path bootstrap = temp.path() / "roster";
     std::string genesis;
 
-    explicit Fixture(bool populated = true) {
+    explicit Fixture(bool populated = true, bool grouped = true) {
         CatalogConfig config;
         config.data_dir = root;
+        if (!grouped) {
+            { TableCatalog initial(config); }
+            auto manifest = *ReadDataDirManifest(root);
+            manifest.features.incompat &= ~kFeatureCommitGroups;
+            manifest.commit_owner.reset();
+            AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(manifest), true, true);
+            assert(std::filesystem::remove(root / "chunkdb.groups.owner"));
+        }
         {
             auto catalog = std::make_shared<TableCatalog>(config);
             auto users = std::make_shared<UserRegistry>(root, std::make_pair(std::string("admin"), Verifier("admin")),
@@ -132,6 +147,74 @@ void AssertFenced(CommandEngine& engine, SessionState& session) {
     }
     assert(Run(engine, session, "APPLY CATALOG $1", {std::string("invalid payload")}).find("replication_fenced") !=
         std::string::npos);
+}
+
+void CopySeedToAnotherHost() {
+    Fixture fixture;
+    const auto lock = fixture.root / ".chunkdb.lock";
+    const auto writer = lock / "writer.meta";
+    std::ifstream input(writer);
+    const std::string original{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    input.close();
+    assert(original.find("host=") != std::string::npos);
+    const std::string foreign = "host=remote-" + original.substr(original.find("host=") + 5U);
+    std::ofstream(writer, std::ios::binary | std::ios::trunc) << foreign;
+    const auto copied = fixture.temp.path() / "copied";
+    std::filesystem::copy(fixture.root, copied, std::filesystem::copy_options::recursive);
+    Reject([&] { TableCatalog refused(fixture.Config(copied, "b")); }, "writer metadata must be cleared");
+    assert((ReadDataDirManifest(copied)->features.incompat & kFeatureQuorumFailover) == 0U);
+
+    const auto clean = fixture.temp.path() / "clean-copy";
+    std::filesystem::create_directory(clean);
+    for (const auto& entry : std::filesystem::directory_iterator(fixture.root)) {
+        if (entry.path() != lock)
+            std::filesystem::copy(entry.path(), clean / entry.path().filename(), std::filesystem::copy_options::recursive);
+    }
+    assert(!std::filesystem::exists(clean / ".chunkdb.lock"));
+    assert(PrintReplicationGenesis(clean) == fixture.genesis);
+    TableCatalog member(fixture.Config(clean, "b"));
+    assert(member.replication_group()->membership->local_member == "b");
+    std::ifstream unchanged(writer);
+    assert(std::string(std::istreambuf_iterator<char>(unchanged), std::istreambuf_iterator<char>()) == foreign);
+}
+
+void PeerDecision(CommandEngine& engine, const std::string& peer) {
+    static StatementControl::Clock::time_point now;
+    const auto clock = []() noexcept { return now; };
+    SessionState refused;
+    (void)Login(engine, refused, "peer_b", true);
+    for (const auto reason : {StatementStopReason::kCancelled, StatementStopReason::kTimeout}) {
+        now = {};
+        StatementControl stopped(now, 1U, clock);
+        assert(stopped.Start());
+        bool entered = false;
+        ScopedStatementControl control(&stopped);
+        ScopedDecisionHook stop([&] {
+            if (reason == StatementStopReason::kTimeout) now += std::chrono::milliseconds(1);
+            assert(stopped.RequestStop(reason));
+        }, entered);
+        const auto reply = Run(engine, refused, peer);
+        assert(reply == StatementStoppedReply(reason) && reply.find("applied=false") != std::string::npos);
+        assert(!entered && !refused.replication_peer);
+        assert(stopped.Complete() == reason);
+    }
+    SessionState accepted;
+    (void)Login(engine, accepted, "peer_b", true);
+    now = {};
+    StatementControl submitted(now, 1U, clock);
+    assert(submitted.Start());
+    {
+        bool entered = false;
+        ScopedStatementControl control(&submitted);
+        ScopedDecisionHook decision({}, entered);
+        assert(Run(engine, accepted, peer).starts_with("%7\r\n"));
+        assert(entered && submitted.decision_entered() && accepted.replication_peer);
+        now += std::chrono::milliseconds(1);
+        assert(!submitted.RequestStop(StatementStopReason::kCancelled));
+        assert(!submitted.RequestStop(StatementStopReason::kTimeout));
+        assert(!submitted.Complete());
+    }
+    assert(Run(engine, refused, peer).find("duplicate_peer") != std::string::npos);
 }
 
 void BootstrapAndPeerAdmission() {
@@ -192,10 +275,12 @@ void BootstrapAndPeerAdmission() {
             assert(Run(engine, duplicate, peer).find("duplicate_peer") != std::string::npos);
         }
         assert(Run(engine, duplicate, peer).starts_with("%7\r\n"));
+        duplicate.replication_peer.reset();
+        PeerDecision(engine, peer);
     }
     const auto disk = *ReadDataDirManifest(fixture.root);
     assert(disk.replication_membership && disk.replication_membership->local_member == "a");
-    assert(!ReadReplicationDecision(fixture.root, disk.data_dir_id));
+    assert(!ReadReplicationDecision(fixture.root, disk));
     const auto check_restart = [&](CatalogConfig config) {
         TableCatalog restarted(std::move(config));
         assert(restarted.replication_group()->membership == disk.replication_membership);
@@ -230,6 +315,9 @@ void BootstrapRefusals() {
     Reject([&] { TableCatalog wrong_cut(fixture.Config(fixture.root, "a")); }, "differs from the requested genesis");
     assert((ReadDataDirManifest(fixture.root)->features.incompat & kFeatureQuorumFailover) == 0U);
     assert(!ReadFeatureActivationJournal(fixture.root));
+    fixture.SaveBootstrap(kGroup, fixture.genesis,
+        "voter a chunks://[::1]:4242/ peer_a\nvoter b chunks://[0:0:0:0:0:0:0:1]:4242/ peer_b\n");
+    Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate peer endpoint");
 }
 
 int Child(const std::string& command) {
@@ -243,6 +331,26 @@ int Child(const std::string& command) {
 
 std::string Quoted(const std::filesystem::path& path) {
     return '"' + path.string() + '"';
+}
+
+void LegacyDirectOpen(const std::filesystem::path& root, bool allowed) {
+    if (const auto* probe = std::getenv("CHUNKDB_LEGACY_REPLICATION_TABLE_PROBE")) {
+        const auto command = Quoted(probe) + ' ' + Quoted(root / "tables/blocks");
+        assert(Child(command) == (allowed ? 0 : 1));
+        if (!allowed) assert(Child(command + " --allow-multiple-processes") == 1);
+    }
+}
+
+void BootstrapRefusesUngrouped() {
+    Fixture fixture(true, false);
+    LegacyDirectOpen(fixture.root, true);
+    // The legacy writer can advance bookkeeping during a writable open.
+    fixture.genesis = PrintReplicationGenesis(fixture.root);
+    fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
+    Reject([&] { TableCatalog root(fixture.Config(fixture.root, "a")); }, "checked commit_groups catalog ownership");
+    const auto disk = *ReadDataDirManifest(fixture.root);
+    assert((disk.features.incompat & kFeatureQuorumFailover) == 0U);
+    assert(!ReadFeatureActivationJournal(fixture.root) && !ReadReplicationDecision(fixture.root, disk));
 }
 
 void LegacyOpen(const Fixture& fixture, bool allowed) {
@@ -271,6 +379,43 @@ void LegacyOpen(const Fixture& fixture, bool allowed) {
     else assert(output.find("unknown or directory-only feature") != std::string::npos ||
         output.find("uses features this build does not support") != std::string::npos ||
         output.find("unknown option type 3") != std::string::npos);
+    LegacyDirectOpen(legacy_root, false);
+}
+
+void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manifest) {
+    const auto path = fixture.root / kReplicationGenesisFileName;
+    const auto decision = *ReadOptionalRegularFile(path, 65536U, "test replication decision");
+    const auto verify = [&](std::string_view finding, std::string_view detail, bool error) {
+        std::ostringstream output;
+        const auto counters = VerifyDataDirectory(fixture.root, output);
+        assert((counters.errors != 0U) == error);
+        assert(output.str().find(finding) != std::string::npos && output.str().find(detail) != std::string::npos);
+    };
+    verify("replication_recovery_pending", "finish bootstrap", false);
+    auto corrupt = decision;
+    corrupt.back() ^= 1U;
+    AtomicWrite(path, corrupt, true, true);
+    verify("replication_pending_invalid", "checksum", true);
+
+    auto foreign = decision;
+    foreign.resize(foreign.size() - 4U);
+    foreign[8U] ^= 1U;
+    WriteLe32(foreign, Crc32(foreign));
+    AtomicWrite(path, foreign, true, true);
+    verify("replication_pending_invalid", "another directory", true);
+    AtomicWrite(path, decision, true, true);
+
+    auto unowned = manifest;
+    unowned.replication_membership.reset();
+    unowned.features.incompat &= ~kFeatureQuorumFailover;
+    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(unowned), true, true);
+    verify("replication_pending_invalid", "requires quorum_failover", true);
+
+    auto mismatch = manifest;
+    mismatch.replication_membership->local_member = "b";
+    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(mismatch), true, true);
+    verify("replication_pending_invalid", "differs from published membership", true);
+    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
 }
 
 void CrashBoundaries(const std::filesystem::path& executable) {
@@ -283,24 +428,32 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE", true, false, false},
         {"CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_PENDING_REMOVE_ONCE", true, false, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE", true, false, false},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE", true, true, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", true, true, false},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE", true, true, false},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE", true, true, true},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE", true, true, true},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_DECISION_REMOVE_ONCE", true, true, true},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_DECISION_AFTER_UNLINK_ONCE", true, false, true},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE", true, false, true},
     };
     for (const auto& point : points) {
-        Fixture fixture(false);
+        Fixture fixture;
         assert(Child(Quoted(executable) + " --child " + Quoted(fixture.root) + ' ' + Quoted(fixture.bootstrap) +
             " " + point.point) == 86);
         const auto disk = *ReadDataDirManifest(fixture.root);
         const auto journal = ReadFeatureActivationJournal(fixture.root);
         assert((journal.has_value() || (disk.features.incompat & kFeatureQuorumFailover) != 0U) == point.activation);
-        assert(ReadReplicationDecision(fixture.root, disk.data_dir_id).has_value() == point.genesis);
+        assert(ReadReplicationDecision(fixture.root, disk).has_value() == point.genesis);
         assert(disk.replication_membership.has_value() == point.membership);
         LegacyOpen(fixture, !point.activation);
         if (point.genesis && !point.membership) {
             Reject([&] { TableCatalog stale(fixture.Config(fixture.root, "b")); }, "differs from the recorded bootstrap");
-            assert(ReadReplicationDecision(fixture.root, disk.data_dir_id)->local_member == "a");
+            assert(ReadReplicationDecision(fixture.root, disk)->local_member == "a");
         }
+        if (std::string_view(point.point) == "CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE")
+            VerifyPendingDecision(fixture, disk);
+        const bool bootstrapped = point.genesis || point.membership;
         {
             const auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
             assert(!ReadFeatureActivationJournal(fixture.root));
@@ -309,19 +462,21 @@ void CrashBoundaries(const std::filesystem::path& executable) {
                 continue;
             }
             assert(catalog->replication_group() &&
-                catalog->replication_group()->membership.has_value() == point.genesis);
+                catalog->replication_group()->membership.has_value() == bootstrapped);
+            if (bootstrapped) assert(catalog->replication_group()->membership->local_member == "a");
             CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
             SessionState monitor;
             (void)Run(engine, monitor, "HELLO 3");
             const auto status = Run(engine, monitor, "SHOW REPLICATION GROUP");
-            assert(status.find(point.genesis ? "bootstrapped" : "bootstrap_required") != std::string::npos);
+            assert(status.find(bootstrapped ? "bootstrapped" : "bootstrap_required") != std::string::npos);
+            assert(status.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
             assert(status.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
             AssertFenced(engine, monitor);
             assert(Run(engine, monitor, PeerHello("b", fixture.genesis, std::string(64U, '0')))
-                .find(point.genesis ? "peer_mismatch" : "replication_fenced") != std::string::npos);
+                .find(bootstrapped ? "peer_mismatch" : "replication_fenced") != std::string::npos);
         }
         const auto after = *ReadDataDirManifest(fixture.root);
-        assert(!ReadReplicationDecision(fixture.root, after.data_dir_id));
+        assert(!ReadReplicationDecision(fixture.root, after));
         TableCatalog explicit_restart(fixture.Config(fixture.root, "a"));
         assert(explicit_restart.replication_group()->membership->local_member == "a");
     }
@@ -340,10 +495,13 @@ int main(int argc, char** argv) {
         return 3;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
+        BootstrapRefusesUngrouped();
         CrashBoundaries(argv[0]);
         return 0;
     }
     assert(argc == 1);
     BootstrapAndPeerAdmission();
     BootstrapRefusals();
+    CopySeedToAnotherHost();
+    BootstrapRefusesUngrouped();
 }

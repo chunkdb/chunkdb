@@ -27,6 +27,7 @@
 #include "chunkdb/server_defaults.hpp"
 #include "chunkdb/server.hpp"
 #include "server_socket.hpp"
+#include "server_tls.hpp"
 #include "audit_log.hpp"
 #include "crypto.hpp"
 #include "decimal.hpp"
@@ -411,13 +412,6 @@ int main(int argc, char** argv) {
             std::cout << digest << '\n';
             return 0;
         }
-        if (!replication_bootstrap.empty()) {
-            if (!engine_config.require_auth || !server_config.tls_enabled)
-                throw std::invalid_argument("replication bootstrap requires SCRAM authentication and a TLS listener");
-#ifndef CHUNKDB_WITH_OPENSSL
-            throw std::invalid_argument("replication bootstrap requires a server built with TLS");
-#endif
-        }
         // The first administrator, used only when the data directory has no
         // users yet.
         std::optional<std::pair<std::string, chunkdb::scram::Verifier>> first_admin;
@@ -583,6 +577,16 @@ int main(int argc, char** argv) {
         catalog_config.wal_archive = wal_archive;
         catalog_config.replication_bootstrap = std::move(replication_bootstrap);
         catalog_config.replication_member = std::move(replication_member);
+        std::shared_ptr<ssl_ctx_st> prepared_tls;
+        catalog_config.replication_transport_check = [&] {
+            if (!engine_config.require_auth || !server_config.tls_enabled)
+                throw std::invalid_argument("managed replication requires SCRAM authentication and a TLS listener");
+#ifdef CHUNKDB_WITH_OPENSSL
+            prepared_tls = std::shared_ptr<SSL_CTX>(chunkdb::server_detail::BuildTlsContext(server_config), SSL_CTX_free);
+#else
+            throw std::invalid_argument("managed replication requires a server built with TLS");
+#endif
+        };
         std::shared_ptr<chunkdb::TableCatalog> catalog;
         try {
             catalog = std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config));
@@ -609,7 +613,7 @@ int main(int argc, char** argv) {
         }
         const auto audit = engine_config.audit;
         auto engine = std::make_shared<chunkdb::CommandEngine>(engine_config, catalog);
-        chunkdb::ChunkServer server(server_config, engine);
+        chunkdb::ChunkServer server(server_config, engine, std::move(prepared_tls));
 
         std::signal(SIGINT, OnSignal);
         std::signal(SIGTERM, OnSignal);

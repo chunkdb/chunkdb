@@ -147,6 +147,9 @@ struct CatalogConfig {
     WalArchiveConfig wal_archive{};
     std::filesystem::path replication_bootstrap{};
     std::string replication_member{};
+    // Server startup uses this under the directory lock, before activation
+    // recovery or publication can change managed state.
+    std::function<void()> replication_transport_check{};
 };
 
 // A catalog configuration whose new-table options and shared budgets come

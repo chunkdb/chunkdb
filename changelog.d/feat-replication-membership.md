@@ -1,1 +1,2 @@
 - Add checked replication group bootstrap, persisted voter membership, authenticated peer admission and SHOW REPLICATION GROUP with writes and elections fenced (#155)
+- Require checked ownership for populated replication seeds and validate TLS before bootstrap or recovery. Report pending or damaged bootstrap decisions in chunkdb_verify (#155)

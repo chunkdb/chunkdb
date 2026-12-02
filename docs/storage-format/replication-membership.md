@@ -13,7 +13,7 @@ The data-directory manifest stores the published membership as option type 3. It
 | Voter count | `u8` from 1 through 64 |
 | Voters | Member ID, endpoint and SCRAM user, each encoded as a `u8` length followed by that many bytes |
 
-Voters are sorted by member ID. Member IDs, endpoint host and port pairs, and SCRAM users are unique. Endpoint comparison uses ASCII lowercase host names with a trailing dot removed and the port as an integer. The receiving member ID appears once in the voter list. The root manifest CRC32 covers the option. An absent option with the bit set means bootstrap is incomplete. The option requires the bit and appears at most once.
+Voters are sorted by member ID. Member IDs, endpoint host and port pairs, and SCRAM users are unique. Endpoint comparison uses the binary form of numeric IPv4 and IPv6 addresses, or ASCII lowercase host names with a trailing dot removed. Ports compare as integers. The receiving member ID appears once in the voter list. The root manifest CRC32 covers the option. An absent option with the bit set means bootstrap is incomplete. The option requires the bit and appears at most once.
 
 The server seals genesis by syncing the selected files and directories before writing `chunkdb.replication.pending`. This decision contains `CKRG`, a version `u16` equal to 1, a reserved zero `u16`, the 16-byte data-directory ID, the membership value above, and CRC32 over the preceding bytes. Startup verifies the decision against the live directory ID and cut. Once the replacement manifest and its parent are synced, the server removes the decision and syncs the parent again.
 

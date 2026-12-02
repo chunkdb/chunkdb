@@ -7,6 +7,16 @@
 #include <stdexcept>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
 #include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
@@ -19,6 +29,7 @@
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "shared_file_input.hpp"
+#include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
 #include "user_registry.hpp"
@@ -69,9 +80,22 @@ void CheckMembership(const ReplicationMembership& membership) {
         const auto uri = ParseConnectionUri(voter.endpoint);
         if (!uri.secure || uri.path != "/") Bad("peer endpoints must be chunks:// server URIs");
         auto host = uri.host;
-        for (auto& c : host) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        if (host.ends_with('.')) host.pop_back();
-        if (host.empty() || !endpoints.emplace(std::move(host), uri.port).second)
+        in_addr ipv4{};
+        in6_addr ipv6{};
+        if (inet_pton(AF_INET, host.c_str(), &ipv4) == 1) {
+            host.assign(reinterpret_cast<const char*>(&ipv4), sizeof(ipv4));
+            host.insert(host.begin(), '4');
+        } else if (inet_pton(AF_INET6, host.c_str(), &ipv6) == 1) {
+            host.assign(reinterpret_cast<const char*>(&ipv6), sizeof(ipv6));
+            host.insert(host.begin(), '6');
+        } else {
+            if (host.find(':') != std::string::npos) Bad("invalid numeric IPv6 peer endpoint");
+            for (auto& c : host) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (host.ends_with('.')) host.pop_back();
+            if (host.empty()) Bad("invalid peer endpoint");
+            host.insert(host.begin(), 'd');
+        }
+        if (!endpoints.emplace(std::move(host), uri.port).second)
             Bad("invalid or duplicate peer endpoint");
         previous = voter.member;
         local = local || voter.member == membership.local_member;
@@ -308,7 +332,7 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
 }
 
 std::optional<ReplicationMembership> ReadReplicationDecision(
-    const std::filesystem::path& root, const StoreId& directory) {
+    const std::filesystem::path& root, const DataDirManifest& directory) {
     const auto bytes = ReadOptionalRegularFile(root / kReplicationGenesisFileName, kMaxMembershipBytes + 28U,
         "replication bootstrap decision");
     if (!bytes) return std::nullopt;
@@ -317,9 +341,14 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
         Bad("invalid bootstrap decision header");
     const auto end = bytes->size() - 4U;
     if (ReadLe32(*bytes, end) != Crc32(bytes->data(), end)) Bad("bootstrap decision checksum");
-    if (!std::ranges::equal(directory, std::span(*bytes).subspan(8U, 16U)))
+    if ((directory.features.incompat & kFeatureQuorumFailover) == 0U)
+        Bad("bootstrap decision requires quorum_failover");
+    if (!std::ranges::equal(directory.data_dir_id, std::span(*bytes).subspan(8U, 16U)))
         Bad("bootstrap decision belongs to another directory");
-    return DecodeReplicationMembership(std::span(*bytes).subspan(24U, end - 24U));
+    auto membership = DecodeReplicationMembership(std::span(*bytes).subspan(24U, end - 24U));
+    if (directory.replication_membership && *directory.replication_membership != membership)
+        Bad("bootstrap decision differs from published membership");
+    return membership;
 }
 
 void RequireStandaloneMutation(const std::filesystem::path& root) {
@@ -328,7 +357,7 @@ void RequireStandaloneMutation(const std::filesystem::path& root) {
     const auto decision = ReadFeatureActivationJournal(root);
     if ((manifest->features.incompat & kFeatureQuorumFailover) != 0U ||
         (decision && decision->feature == kFeatureQuorumFailover) ||
-        ReadReplicationDecision(root, manifest->data_dir_id))
+        ReadReplicationDecision(root, *manifest))
         Bad("managed replication fences offline mutations");
 }
 
@@ -354,8 +383,7 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
     const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
     if (!active) Bad("bootstrap requires completed feature activation");
     const auto& published = manifest.replication_membership;
-    if ((published && pending && published != pending) ||
-        (requested && ((published && published != requested) || (pending && pending != requested))))
+    if (requested && ((published && published != requested) || (pending && pending != requested)))
         Bad("startup membership differs from the recorded bootstrap");
     const auto selected = published ? published : pending ? pending : requested;
     if (!selected) return;
@@ -376,11 +404,12 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
         const auto manifest_bytes = SerializeDataDirManifest(replacement);
         if (!pending) {
             AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
-                true, true, nullptr, nullptr, false);
+                true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
-        AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false);
+        AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false, {},
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE");
         manifest = std::move(replacement);
     }
@@ -389,8 +418,11 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
         // sync. A surviving matching decision is retired only after both syncs.
         SyncFilePath(DataDirManifestPath(root));
         SyncDirectoryPath(root);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_DECISION_REMOVE_ONCE");
         if (!std::filesystem::remove(root / kReplicationGenesisFileName)) Bad("bootstrap decision disappeared");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_DECISION_AFTER_UNLINK_ONCE");
         SyncDirectoryPath(root);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE");
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
 }
@@ -411,10 +443,13 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
         return Admission::kMismatch;
     const auto found = std::ranges::find(membership->voters, member, &ReplicationVoter::member);
     if (found == membership->voters.end() || found->user != user) return Admission::kMismatch;
+    auto prepared = std::make_shared<const ReplicationVoter>(*found);
     std::lock_guard lock(mutex_);
     auto& current = live_[static_cast<std::size_t>(found - membership->voters.begin())];
     if (ticket || !current.expired()) return Admission::kDuplicate;
-    ticket = std::make_shared<const ReplicationVoter>(*found);
+    // No fallible work follows the decision before the session owns the ticket.
+    EnterStatementDecision();
+    ticket = std::move(prepared);
     current = ticket;
     return Admission::kAccepted;
 }

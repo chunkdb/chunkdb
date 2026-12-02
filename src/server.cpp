@@ -13,6 +13,7 @@
 
 #include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
+#include "chunkdb/table_catalog.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -60,7 +61,8 @@ std::uint64_t ServerRecvTimeoutConfigCallsForTests() noexcept {
     return g_test_recv_timeout_config_calls.load(std::memory_order_relaxed);
 }
 
-ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine)
+ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine,
+    std::shared_ptr<ssl_ctx_st> prepared_tls)
     : config_(std::move(config)),
       engine_(std::move(engine)),
       running_(false),
@@ -68,6 +70,8 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
     if (!engine_) {
         throw std::invalid_argument("engine must not be null");
     }
+    if (engine_->catalog_->replication_group() && (!engine_->config_.require_auth || !config_.tls_enabled))
+        throw std::invalid_argument("managed replication requires SCRAM authentication and a TLS listener");
     if (config_.max_line_bytes == 0) {
         throw std::invalid_argument("max_line_bytes must be > 0");
     }
@@ -109,6 +113,7 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
     }
 
 #ifndef CHUNKDB_WITH_OPENSSL
+    (void)prepared_tls;
     if (config_.tls_enabled) {
         throw std::invalid_argument("TLS requested but build does not include OpenSSL");
     }
@@ -121,7 +126,8 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
         SSL_load_error_strings();
         OpenSSL_add_ssl_algorithms();
 
-        tls_context_ = BuildTlsContext(config_);
+        tls_context_ = prepared_tls ? std::move(prepared_tls) :
+            std::shared_ptr<SSL_CTX>(BuildTlsContext(config_), SSL_CTX_free);
         engine_->SetTlsReload([this] { ReloadTls(); });
     }
 #endif
@@ -133,12 +139,6 @@ ChunkServer::~ChunkServer() {
     if (config_.tls_enabled) engine_->SetTlsReload(nullptr);
 #endif
     Stop();
-#ifdef CHUNKDB_WITH_OPENSSL
-    if (tls_context_ != nullptr) {
-        SSL_CTX_free(tls_context_);
-        tls_context_ = nullptr;
-    }
-#endif
 }
 
 void ChunkServer::ReloadTls() {
@@ -148,9 +148,9 @@ void ChunkServer::ReloadTls() {
     if (!config_.tls_enabled) {
         throw std::invalid_argument("this server has no TLS listener to reload");
     }
-    SSL_CTX* next = nullptr;
+    std::shared_ptr<SSL_CTX> next;
     try {
-        next = BuildTlsContext(config_);
+        next = std::shared_ptr<SSL_CTX>(BuildTlsContext(config_), SSL_CTX_free);
     } catch (const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "TLS reload failed; the current certificate stays in use", {
             {"cert", config_.tls_cert_path}, {"key", config_.tls_key_path}, {"error", error.what()},
@@ -158,14 +158,12 @@ void ChunkServer::ReloadTls() {
         throw std::invalid_argument(std::string("TLS reload failed; the current certificate stays in use: ") +
                                     error.what());
     }
-    SSL_CTX* previous = nullptr;
     {
         std::lock_guard lock(tls_context_mutex_);
-        previous = tls_context_;
-        tls_context_ = next;
+        tls_context_.swap(next);
     }
     // Open sessions hold their own reference to the previous context.
-    SSL_CTX_free(previous);
+    next.reset();
     LogMessage(LogLevel::kInfo, LogComponent::kServer, "TLS certificate reloaded", {
         {"cert", config_.tls_cert_path}, {"key", config_.tls_key_path},
     });

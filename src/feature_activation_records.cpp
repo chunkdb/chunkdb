@@ -104,6 +104,8 @@ Participants ValidateParticipants(const std::filesystem::path& root, const Featu
     if ((directory->features.incompat & kFeatureQuorumFailover) != 0U &&
         (journal.feature != kFeatureQuorumFailover || directory->replication_membership))
         Bad("managed replication forbids feature activation after bootstrap");
+    if (journal.feature == kFeatureQuorumFailover && !journal.tables.empty() && !directory->commit_owner)
+        Bad("replication with tables requires checked commit_groups catalog ownership");
     if (directory->commit_owner || journal.feature == kFeatureCommitGroups)
         CommitOwnerBootstrap::ValidateManagedDirectories(root);
     if (journal.feature == kFeatureCommitGroups && directory->commit_owner && directory->commit_owner != journal.commit_owner)

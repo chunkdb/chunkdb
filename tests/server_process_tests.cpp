@@ -41,7 +41,13 @@
 
 #ifndef _WIN32
 #include "chunkdb/protocol.hpp"
+#include "chunkdb/table_catalog.hpp"
+#include "feature_activation_records.hpp"
+#include "replication_group.hpp"
 #include "server_slots_test_utils.hpp"
+#include "store_manifest.hpp"
+#include "tls_test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 
@@ -781,6 +787,73 @@ void TestTlsMinVersionFlag(const std::string& binary) {
         assert(error.find("--tls-min-version") != std::string::npos);
     }
     assert(RunToExit(binary, log, {"--help"}, 0).find("--tls-min-version") != std::string::npos);
+}
+
+void TestReplicationTransport(const std::string& binary) {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-process-replication-transport");
+    const auto data = dir.path() / "data";
+    const auto log = dir.path() / "server.log";
+    const auto roster = dir.path() / "roster";
+    CatalogConfig config;
+    config.data_dir = data;
+    {
+        TableCatalog seed(config);
+        (void)test::MakeUsers(data, "peer_a", "secret");
+    }
+    WriteFile(roster, "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(data) +
+        "\nvoter a chunks://localhost:4242/ peer_a\n");
+    const auto refuse_plaintext = [&] {
+        // If the transport check regresses, this audit path still makes the
+        // process exit before listening.
+        const auto reply = RunToExit(binary, log, {"--data-dir", data.string(), "--audit-log",
+            (dir.path() / "missing" / "audit.log").string()});
+        assert(reply.find("managed replication requires SCRAM authentication and a TLS listener") != std::string::npos);
+    };
+#ifdef CHUNKDB_WITH_OPENSSL
+    const auto cert = dir.path() / "cert.pem";
+    const auto key = dir.path() / "key.pem";
+    test::WriteTestTlsFiles(cert, key);
+    const auto bad_key = dir.path() / "bad.key";
+    WriteFile(bad_key, "invalid TLS key");
+    for (const auto& invalid : {bad_key, dir.path() / "missing.key"}) {
+        const auto reply = RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
+            "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
+            "--tls-key", invalid.string()});
+        assert(reply.find("failed to load TLS private key") != std::string::npos);
+        const auto manifest = *ReadDataDirManifest(data);
+        assert((manifest.features.incompat & kFeatureQuorumFailover) == 0U && !manifest.replication_membership);
+        assert(!ReadFeatureActivationJournal(data) && !std::filesystem::exists(data / kReplicationGenesisFileName));
+    }
+    {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", "1");
+        (void)RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
+            "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
+            "--tls-key", key.string()}, 86);
+    }
+    const auto pending_manifest = *ReadDataDirManifest(data);
+    assert(!pending_manifest.replication_membership && ReadReplicationDecision(data, pending_manifest));
+    refuse_plaintext();
+    const auto after_refusal = *ReadDataDirManifest(data);
+    assert(!after_refusal.replication_membership && ReadReplicationDecision(data, after_refusal));
+    {
+        ServerProcess managed(binary, data, {"--listen-uri", "chunks://127.0.0.1:0/",
+            "--tls-cert", cert.string(), "--tls-key", key.string()});
+        const int status = managed.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#else
+    {
+        // Populate the same durable state through the library for a server
+        // built without TLS, then exercise the plaintext restart refusal.
+        config.replication_bootstrap = roster;
+        config.replication_member = "a";
+        TableCatalog managed(config);
+    }
+#endif
+    assert(ReadDataDirManifest(data)->replication_membership->local_member == "a");
+    refuse_plaintext();
+    assert(ReadDataDirManifest(data)->replication_membership->local_member == "a");
 }
 
 void TestPersistedUsersIgnoreBootstrap(const std::string& binary) {
@@ -1530,6 +1603,7 @@ int main(int argc, char** argv) {
     TestLogAndLimitFlagsAreValidated(argv[1]);
     TestAuditLogReopensOnHangup(argv[1]);
     TestTlsMinVersionFlag(argv[1]);
+    TestReplicationTransport(argv[1]);
     TestTlsReloadsOnHangup(argv[1]);
     TestUnsignedNumericFlags(argv[1]);
     if (argc == 3) {
