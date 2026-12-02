@@ -159,6 +159,28 @@ A cache miss above the byte limit starts eviction of the coldest chunks across a
 Checkpoint growth queues a bounded eviction pass on the maintenance pool even when background checkpoints are off, and overshoot has no fixed byte or time bound if eviction falls behind or a pass cannot free enough eligible chunks.
 Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
+### WAL streams and resident chunk memory
+
+Budget about 130 B of C++ heap per open WAL stream in `fsync-wal` on Linux x86-64 for the stream object and its pool entries. A typical glibc stream on ext4 also uses a 4 KiB stdio buffer and a few hundred bytes of stdio state. The shared `--max-open-wal-streams` cap defaults to 1,024 across all tables and can be lowered by the POSIX descriptor limit. A full default pool uses roughly 4.5 MiB including stdio on that configuration. [Stream memory breakdown](design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
+
+At `98346d78` (Release, GCC 15.2, Linux, Ryzen 5 4600H, ext4), the sparse-write benchmark loaded 16,384 chunks in three interleaved runs per mode. Heap bytes and live allocations are relative to the empty-store baseline.
+
+| Durability | After load (B/chunk) | After checkpoint (B/chunk) | Live allocations per chunk after load | Open WAL streams after load |
+|---|---:|---:|---:|---:|
+| `relaxed` | 1,757.8–1,758.1 | 1,762.9–1,763.2 | 10.06 | 0 |
+| `fsync-wal` | 2,664.7–2,667.8 | 2,659.7–2,662.8 | 13.28 | 1,024 |
+
+Run this pair three times to repeat the comparison.
+
+```sh
+for mode in relaxed fsync-wal; do
+  chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
+    --cache 16384 --repeats 1 --durability "$mode"
+done
+```
+
+The counter covers C++ allocations on the workload thread and excludes POSIX stdio and other direct C allocations. After checkpoint both modes had zero open streams, and the median heap gap was still about 898 B/chunk. Fsync-wal keeps a cached WAL path for each chunk that flushed during this workload, including chunks whose streams have closed. Size the chunk cache with this per-chunk cost in mind as well as the capped cost of open streams. [Benchmark details](design/RESIDENT_CHUNK_MEMORY.md#what-the-counting-run-isolates)
+
 ## Disk space
 
 `--min-free-disk-bytes` is a sampled write admission threshold for the file system of `--data-dir`. When the latest sample finds fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, CREATE INDEX, PROMOTE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower can answer `DISK_FULL reason=min_free_disk` before mutation.
