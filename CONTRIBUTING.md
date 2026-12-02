@@ -171,7 +171,7 @@ The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8`
 
 Calibrate the same binary at the start of each window and retain every raw sample, absolute metric and paired interval. An inconclusive interval is not evidence of equivalent speed. Verify that durable measurements use the intended persistent storage rather than a temporary-memory filesystem.
 
-Select `--profiles fsync-wal-world` on both the control and comparison commands to run only the `world` case from the WAL flush-sharing measurement. This profile uses pipeline depth 1, gates paired requests/s and collects `--system-stats` in the raw output. See the [WAL flush analysis and remeasurement commands](docs/design/WAL_FLUSH_SHARING.md).
+Select `--profiles fsync-wal-world` on both the control and comparison commands to run only the `world` case from the WAL flush-sharing measurement. This profile uses pipeline depth 1, gates paired requests/s and requires the WAL batch flush count in each raw `--system-stats` result. See the [WAL flush analysis and remeasurement commands](docs/design/WAL_FLUSH_SHARING.md).
 
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 

@@ -105,6 +105,9 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                          {"blocks_per_request", F(static_cast<double>(blocks) / static_cast<double>(requests))},
                          {"throughput_blocks_s", F(static_cast<double>(blocks) * r / static_cast<double>(requests))},
                          {"latency_ms", Obj({{"p50", F(0.25)}, {"p99", F(0.75)}})}}));
+        if (profile == "fsync-wal-world") {
+            rows.Items().back().Set("system", Obj({{"engine_wal_batch_flushes", I(requests)}}));
+        }
     }
     Value report = Obj({{"server_mode", S("spawn")},
                         {"requests", I(requests)},
@@ -873,6 +876,21 @@ void TestRunOnceWalWorldCommandAndValidation() {
     assert(Option(run->command, "--clients", "") == "16");
     assert(Option(run->command, "--server-workers", "") == "16");
     assert(run->command.back() == "--system-stats");
+
+    const auto reject_stats = [&](const Value& invalid) {
+        run->stdout_text = bc::DumpJson(invalid);
+        assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),
+                        "requires a positive integer system.engine_wal_batch_flushes"));
+    };
+    Value invalid = report;
+    Row(invalid, 0).Erase("system");
+    reject_stats(invalid);
+    Row(invalid, 0).Set("system", Value::Object());
+    reject_stats(invalid);
+    for (const auto& flushes : {I(0), I(-1), F(1.5), S("42"), Value::Bool(true)}) {
+        At(Row(invalid, 0), "system").Set("engine_wal_batch_flushes", flushes);
+        reject_stats(invalid);
+    }
 
     run->stdout_text = bc::DumpJson(At(Sample("before", "fsync-wal", 5000, 16, 2048), "report"));
     assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),

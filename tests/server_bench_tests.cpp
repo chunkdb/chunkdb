@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -1293,18 +1294,45 @@ void TestSystemStatsWalWritesPerFlush() {
     using chunkdb::server_bench::SystemStatsBetween;
     SystemSample start;
     SystemSample end;
-    const auto ratio = [&] {
+    const auto ratio = [&](std::string_view key) {
         for (const auto& [name, value] : SystemStatsBetween(start, end, 3880U)) {
-            if (name == "engine_wal_writes_per_flush") return value;
+            if (name == key) return value;
         }
         return std::string{};
     };
-    assert(ratio().empty());
+    assert(ratio("engine_wal_writes_per_flush").empty());
+    assert(ratio("engine_wal_changed_writes_per_sync").empty());
     start.engine.emplace().wal_batch_flushes = 20000U;
     end.engine.emplace().wal_batch_flushes = 20000U;
-    assert(ratio().empty());
+    assert(ratio("engine_wal_writes_per_flush").empty());
     end.engine->wal_batch_flushes += 3597U;
-    assert(ratio() == "1.079");
+    assert(ratio("engine_wal_writes_per_flush") == "1.079");
+    start.engine->wal_batch_syncs = end.engine->wal_batch_syncs = 12U;
+    start.engine->wal_batch_synced_updates = end.engine->wal_batch_synced_updates = 13U;
+    assert(ratio("engine_wal_changed_writes_per_sync").empty());
+    end.engine->wal_batch_syncs += 2U;
+    end.engine->wal_batch_synced_updates += 9U;
+    assert(ratio("engine_wal_changed_writes_per_sync") == "4.500");
+}
+
+void TestNoOpWritesDoNotInflateWalSharing() {
+    using namespace chunkdb::server_bench;
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "world",
+                                 "--durability-mode", "fsync-wal", "--chunk-blocks", "1", "--keyspace", "1",
+                                 "--clients", "16", "--server-workers", "16", "--requests", "48", "--system-stats"});
+    // The fill seeds a zero block. Each client reads twice and then writes the
+    // same nonzero value to that block. Only the first write stages a mutation.
+    const auto report = Run(args);
+    assert(report.results.size() == 1U && report.results.front().completed_requests == 48U);
+    const auto& stats = report.results.front().system_stats;
+    const auto has = [&](std::string name, std::string value) {
+        return std::find(stats.begin(), stats.end(), std::pair{std::move(name), std::move(value)}) != stats.end();
+    };
+    assert(has("engine_wal_batch_flushes", "1"));
+    assert(has("engine_wal_writes_per_flush", "16.000"));
+    assert(has("engine_wal_batch_syncs", "1"));
+    assert(has("engine_wal_batch_synced_updates", "1"));
+    assert(has("engine_wal_changed_writes_per_sync", "1.000"));
 }
 
 // --system-stats adds window counters and server close time alongside the
@@ -2258,6 +2286,7 @@ int main(int argc, char** argv) {
     TestSystemSamplerGaps();
     TestSystemStatsMatchThreadLifetimes();
     TestSystemStatsWalWritesPerFlush();
+    TestNoOpWritesDoNotInflateWalSharing();
     TestSystemStats();
     TestShortGridMixAndClippedAreas();
     TestEveryScenario();

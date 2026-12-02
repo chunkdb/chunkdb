@@ -806,6 +806,8 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
         .version_clock_extensions = stats_version_clock_extensions_.load(std::memory_order_relaxed),
         .version_clock_extension_us = stats_version_clock_extension_us_.load(std::memory_order_relaxed),
         .version_clock_wait_us = stats_version_clock_wait_us_.load(std::memory_order_relaxed),
+        .wal_batch_syncs = stats_wal_batch_syncs_.load(std::memory_order_relaxed),
+        .wal_batch_synced_updates = stats_wal_batch_synced_updates_.load(std::memory_order_relaxed),
     };
 }
 

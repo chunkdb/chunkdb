@@ -269,6 +269,8 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
     c.emplace_back("engine_background_checkpoints", static_cast<double>(e.background_checkpoints));
     c.emplace_back("engine_evictions", static_cast<double>(e.evictions));
     c.emplace_back("engine_wal_batch_flushes", static_cast<double>(e.wal_batch_flushes));
+    c.emplace_back("engine_wal_batch_syncs", static_cast<double>(e.wal_batch_syncs));
+    c.emplace_back("engine_wal_batch_synced_updates", static_cast<double>(e.wal_batch_synced_updates));
     c.emplace_back("engine_wal_barriers", static_cast<double>(e.wal_barriers));
     c.emplace_back("engine_version_clock_extensions", static_cast<double>(e.version_clock_extensions));
     c.emplace_back("engine_version_clock_extension_s", static_cast<double>(e.version_clock_extension_us) / 1e6);
@@ -403,13 +405,24 @@ std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
         if (name.starts_with("disk_") && !disk_moved(name)) continue;
         add(name, value - *before);
     }
-    if (completed_writes && start.engine && end.engine &&
-        end.engine->wal_batch_flushes > start.engine->wal_batch_flushes) {
-        const auto flushes = end.engine->wal_batch_flushes - start.engine->wal_batch_flushes;
-        std::ostringstream ratio;
-        ratio << std::fixed << std::setprecision(3)
-              << static_cast<double>(*completed_writes) / static_cast<double>(flushes);
-        out.emplace_back("engine_wal_writes_per_flush", ratio.str());
+    if (start.engine && end.engine) {
+        const auto& before = *start.engine;
+        const auto& after = *end.engine;
+        const auto add_ratio = [&](const char* name, double writes, std::uint64_t operations) {
+            std::ostringstream ratio;
+            ratio << std::fixed << std::setprecision(3) << writes / static_cast<double>(operations);
+            out.emplace_back(name, ratio.str());
+        };
+        if (completed_writes && after.wal_batch_flushes > before.wal_batch_flushes) {
+            add_ratio("engine_wal_writes_per_flush", static_cast<double>(*completed_writes),
+                after.wal_batch_flushes - before.wal_batch_flushes);
+        }
+        if (after.wal_batch_syncs > before.wal_batch_syncs &&
+            after.wal_batch_synced_updates >= before.wal_batch_synced_updates) {
+            add_ratio("engine_wal_changed_writes_per_sync",
+                static_cast<double>(after.wal_batch_synced_updates - before.wal_batch_synced_updates),
+                after.wal_batch_syncs - before.wal_batch_syncs);
+        }
     }
     for (const auto& [name, value] : end.levels) {
         if (const auto* before = Find(start.levels, name)) add(name + "_start", *before);

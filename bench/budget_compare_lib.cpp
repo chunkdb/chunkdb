@@ -520,6 +520,14 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
         if (!PyEqual(GetOr(row, "completed_requests"), requests)) {
             Fail(ErrorKind::kValue, "Benchmark request count mismatch");
         }
+        if (profile == kWalWorldProfile) {
+            const Value* system = row.Find("system");
+            const Value* flushes = system && system->IsObject() ? system->Find("engine_wal_batch_flushes") : nullptr;
+            if (flushes == nullptr || !flushes->IsInt() || !Greater(*flushes, I(0))) {
+                Fail(ErrorKind::kValue,
+                    "Benchmark fsync-wal-world requires a positive integer system.engine_wal_batch_flushes");
+            }
+        }
         const Value mix = GetOr(row, "request_mix");
         bool valid_mix = mix.IsObject() && mix.Members().size() == kKinds.size();
         if (valid_mix) {
