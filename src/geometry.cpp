@@ -1,7 +1,6 @@
 #include "chunkdb/geometry.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <limits>
 #include <string>
 #include <utility>
@@ -70,16 +69,6 @@ Geometry::Geometry(GeometryConfig config, TableSchema schema, TableSchema chunk_
     RequireAtMost(config_.block_bits, kMaxBlockBits, "block_bits");
     RequireAtMost(config_.chunk_depth_blocks, kMaxChunkDimensionBlocks, "chunk_depth_blocks");
     RequireAtMost(config_.large_chunk_depth_chunks, kMaxLargeChunkDimensionChunks, "large_chunk_depth_chunks");
-
-    if (std::has_single_bit(config_.large_chunk_width_chunks) &&
-        std::has_single_bit(config_.large_chunk_height_chunks) &&
-        std::has_single_bit(config_.large_chunk_depth_chunks)) {
-        large_chunk_shifts_ = std::array{
-            static_cast<std::uint8_t>(std::countr_zero(config_.large_chunk_width_chunks)),
-            static_cast<std::uint8_t>(std::countr_zero(config_.large_chunk_height_chunks)),
-            static_cast<std::uint8_t>(std::countr_zero(config_.large_chunk_depth_chunks)),
-        };
-    }
 
     const auto chunk_blocks =
         static_cast<std::uint64_t>(config_.chunk_width_blocks) *
@@ -196,18 +185,12 @@ std::array<std::uint32_t, 3> Geometry::BlockToLocal(
 }
 
 LargeChunkCoord Geometry::ChunkToLarge(const ChunkCoord& chunk_coord) const {
-    const auto z = chunk_coord.z;
-    if (z != 0 && config_.dims == 2)
+    if (config_.dims == 2 && chunk_coord.z != 0)
         throw std::invalid_argument("inactive chunk z coordinate must be 0");
-    if (large_chunk_shifts_) {
-        const auto& [x_shift, y_shift, z_shift] = *large_chunk_shifts_;
-        // A signed right shift rounds toward negative infinity in C++20.
-        return {chunk_coord.x >> x_shift, chunk_coord.y >> y_shift, z >> z_shift};
-    }
     return {
         FloorDiv(chunk_coord.x, static_cast<std::int64_t>(config_.large_chunk_width_chunks)),
         FloorDiv(chunk_coord.y, static_cast<std::int64_t>(config_.large_chunk_height_chunks)),
-        z == 0 ? 0 : FloorDiv(z, config_.large_chunk_depth_chunks),
+        config_.dims == 2 ? 0 : FloorDiv(chunk_coord.z, config_.large_chunk_depth_chunks),
     };
 }
 

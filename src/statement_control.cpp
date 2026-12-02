@@ -215,6 +215,58 @@ void StatementMutex::unlock() noexcept {
     { std::lock_guard lock(mutex_); locked_ = false; }
     changed_.notify_all();
 }
+
+RegularChunkMutex::Waiter::Waiter(RegularChunkMutex& mutex) : owner(mutex) {
+    if (++owner.waiters_ == 1U) owner.state_.fetch_or(kWaiters, std::memory_order_relaxed);
+}
+
+RegularChunkMutex::Waiter::~Waiter() {
+    if (--owner.waiters_ == 0U) owner.state_.fetch_and(~kWaiters, std::memory_order_relaxed);
+}
+
+RegularChunkMutex::WriterWaiter::WriterWaiter(RegularChunkMutex& mutex) : owner(mutex) {
+    if (++owner.writers_ == 1U) owner.state_.fetch_or(kWaitingWriter, std::memory_order_relaxed);
+    owner.NotifyLocked();
+}
+
+RegularChunkMutex::WriterWaiter::~WriterWaiter() {
+    if (--owner.writers_ == 0U) {
+        owner.state_.fetch_and(~kWaitingWriter, std::memory_order_relaxed);
+        owner.NotifyLocked();
+    }
+}
+
+void RegularChunkMutex::WakeWaiters() {
+    std::lock_guard lock(mutex_);
+    NotifyLocked();
+}
+
+bool RegularChunkMutex::WaitForLock(bool shared, std::optional<std::chrono::steady_clock::time_point> deadline,
+    const std::stop_token& cancelled) {
+    std::unique_lock lock(mutex_);
+    std::optional<WriterWaiter> writer;
+    if (!shared) writer.emplace(*this);
+
+    const auto acquire = [&] { return shared ? try_lock_shared() : try_lock(); };
+    if (!acquire()) {
+        // The predicate rechecks ownership after registration. A release either
+        // precedes registration in state_'s modification order or sees the
+        // waiter bit and takes mutex_ before notifying.
+        const Waiter waiter(*this);
+        const bool acquired = deadline ? changed_.wait_until(lock, cancelled, *deadline, acquire)
+                                       : changed_.wait(lock, cancelled, acquire);
+        if (!acquired) return false;
+    }
+    if (cancelled.stop_requested() || (deadline && std::chrono::steady_clock::now() >= *deadline)) {
+        // The predicate may have acquired the lock while the stop or deadline
+        // won the race. Release it with the notification mutex already held.
+        state_.fetch_sub(shared ? kReader : kExclusive, std::memory_order_release);
+        NotifyLocked();
+        return false;
+    }
+    return true;
+}
+
 std::unique_lock<RegularChunkMutex> LockStatementChunk(RegularChunkMutex& mutex) {
     if (!mutex.try_lock() && !mutex.lock(StatementStopToken())) CheckStatementCancellation();
     std::unique_lock lock(mutex, std::adopt_lock);

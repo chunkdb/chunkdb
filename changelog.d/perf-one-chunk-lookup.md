@@ -1,2 +1,2 @@
-- Use signed shifts to map chunks to power-of-two large-chunk geometry on reads and writes. (#324)
+- Use atomic state for uncontended chunk payload locks while preserving cancellable waits and writer priority. (#324)
 - Add a mixed 3D geometry profile to the warm chunk-map benchmark. (#324)

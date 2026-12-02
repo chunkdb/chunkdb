@@ -26,11 +26,11 @@ struct FeatureActivationTestAccess {
     static auto Resident(ChunkStore& store) { return store.GetOrLoadRegularChunk({0, 0}); }
 };
 struct StatementChunkLockTestAccess {
+    static auto HoldWaitMutex(RegularChunkMutex& mutex) { return std::unique_lock(mutex.mutex_); }
     static void WaitWriter(RegularChunkMutex& mutex) {
         std::unique_lock lock(mutex.mutex_);
-        ++mutex.waiters_; // Counted like the lock's own waits, so a writer's arrival wakes it.
+        const RegularChunkMutex::Waiter waiter(mutex);
         const bool arrived = mutex.changed_.wait_for(lock, std::chrono::seconds(5), [&] { return mutex.writers_ != 0U; });
-        --mutex.waiters_;
         assert(arrived);
     }
     // Until a thread blocks inside one of the lock's waits.
@@ -409,6 +409,37 @@ void CancellationInterruptsCatalogAdmission() {
         assert(!catalog.Find("default"));
     }
 }
+void UncontendedChunkLockSkipsWaitMutex() {
+    RegularChunkMutex mutex;
+    auto wait_lock = StatementChunkLockTestAccess::HoldWaitMutex(mutex);
+    std::promise<void> entering;
+    auto locks = std::async(std::launch::async, [&] {
+        entering.set_value();
+        if (!mutex.try_lock_shared()) return false;
+        mutex.unlock_shared();
+        if (!mutex.try_lock()) return false;
+        mutex.unlock();
+        return true;
+    });
+    entering.get_future().get();
+    const bool bypassed = locks.wait_for(5s) == std::future_status::ready;
+    wait_lock.unlock();
+    assert(bypassed && locks.get());
+}
+
+void FailedChunkLockLeavesOwnershipAvailable() {
+    RegularChunkMutex mutex;
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    const auto expired = std::chrono::steady_clock::time_point::min();
+    assert(!mutex.lock(cancelled.get_token()));
+    assert(!mutex.lock_shared(cancelled.get_token()));
+    assert(!mutex.lock_until(expired, {}));
+    assert(!mutex.lock_shared_until(expired, {}));
+    assert(mutex.try_lock());
+    mutex.unlock();
+}
+
 // Each release wakes the waiters its change admits, with no stop requested:
 // the last reader admits a writer, a writer admits a reader, and a reader
 // queued behind a waiting writer follows that writer.
@@ -985,6 +1016,8 @@ void TombstoneCompactionEntersItsDecision() {
 }
 }
 int main(int argc, char** argv) {
+    UncontendedChunkLockSkipsWaitMutex();
+    FailedChunkLockLeavesOwnershipAvailable();
     CancelledWriterReopensReadAdmission();
     ReleaseAdmitsBlockedLockers();
     if (argc == 2 && std::string_view(argv[1]) == "--chunk-mutex-only") return 0;
