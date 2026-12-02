@@ -349,6 +349,23 @@ void LinksReachTheRelevantTopic(const fs::path& source) {
     assert(feed_errors.find("[SWAP TABLES or RENAME TO](../tables/table-names.md)") != std::string::npos);
     const std::string persistence = ReadText(source / "docs/design/PERSISTENCE.md");
     assert(persistence.find("[storage format](../storage-format/online-backup.md)") != std::string::npos);
+    const std::string protocol = ReadText(source / "docs/PROTOCOL.md");
+    assert(protocol.find("](COMPATIBILITY.md#unknown-column-types)") != std::string::npos);
+    assert(Anchors(ReadText(source / "docs/COMPATIBILITY.md")).contains("unknown-column-types"));
+}
+
+void BenchmarkExamplesHaveBuildTargets(const fs::path& source) {
+    const std::string guide = ReadText(source / "bench/README.md");
+    const auto start = guide.find("cmake --build build --config Release --target ");
+    assert(start != std::string::npos);
+    const auto end = guide.find("\n```", start);
+    const auto example = guide.find("./build/chunkdb_server_bench");
+    assert(end != std::string::npos && example != std::string::npos && end < example);
+    const auto command = guide.substr(start, end - start);
+    for (const auto* target : {"chunkdb_server_bench", "chunkdb_bench", "chunkdb_large_world_bench",
+                               "chunkdb_maintenance_bench"}) {
+        assert(command.find(target) != std::string::npos);
+    }
 }
 
 void SchemaRegistriesListOneKindPerRow(const fs::path& source) {
@@ -537,6 +554,7 @@ int main(int argc, char** argv) {
     LinksMatchReference();
     StatementFamilyInventoryLivesInItsReference(source);
     LinksReachTheRelevantTopic(source);
+    BenchmarkExamplesHaveBuildTargets(source);
     SchemaRegistriesListOneKindPerRow(source);
     ExactPageCommands(source);
     DuplicateRejected(source);

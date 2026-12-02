@@ -1,5 +1,14 @@
 # Protocol benchmark
 
+After [configuring a source build](../docs/INSTALL.md#build-from-source), build the benchmark targets used by the examples on this page:
+
+```sh
+cmake --build build --config Release --target chunkdb_server_bench chunkdb_bench \
+  chunkdb_large_world_bench chunkdb_maintenance_bench
+```
+
+Run a local protocol benchmark:
+
 ```sh
 ./build/chunkdb_server_bench --server-mode spawn --port 0 --tests ping,set,get --requests 5000
 ```

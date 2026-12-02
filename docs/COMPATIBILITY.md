@@ -8,6 +8,10 @@ A release can add HELLO capabilities and options, statements and clauses, map ke
 
 Check HELLO `features` before using an optional capability and `options` to confirm a requested setting. The server reports unrecognized options in `not_applied` with `reason=unknown_option`. A recognized option can also be unapplied, such as `default_tag` when the directory feature is disabled. The server returns UNKNOWN_COMMAND or SYNTAX for syntax it does not recognize when it can drain the request's parameter frames. Clients skip unfamiliar map keys, trailing array elements and push kinds, and classify unknown error codes as fatal. See [Connect a client](compatibility/connect-a-client.md).
 
+### Unknown column types
+
+If DESCRIBE reports an unfamiliar column type, retain its type name and read that column's non-null values as raw bytes. Continue decoding the rest of the schema and the known columns normally.
+
 ## On-disk formats
 
 A release can add optional fields, sections and records using feature masks. An unknown `incompat` bit prevents opening the affected data, even if the feature has written no records. An unknown `ro_compat` bit permits read-only opening. An unknown `compat` bit permits opening, and a writer that lacks the extension may discard it. Use `incompat` for data that requires the feature to be read correctly and `ro_compat` when only writing requires it. Readers skip unknown types only where the format permits it and still check bounds and checksums. See [Open stored data](compatibility/open-stored-data.md) and [Feature flags and manifests](storage-format/feature-flags.md).

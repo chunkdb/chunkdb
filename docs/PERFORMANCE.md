@@ -9,6 +9,7 @@ Measure throughput, latency, and memory with a workload that matches your chunkd
 | Workload | Measurement |
 | --- | --- |
 | Protocol requests | Requests/s, blocks/s, and p50/p95/p99 latency for point, chunk, and mixed operations. |
+| Receive spinning | Requests/s, p50/p99 latency, and process CPU with and without receive spinning. |
 | Direct storage | Operations/s and latency for point reads and writes, whole chunks, and warm and cold access. |
 | Sparse writes | Writes/s, milliseconds per eviction, and warm-up RSS growth per resident chunk for each durability mode. |
 | Chunk scans | Page latency and elapsed time for warm and cold scans. |
