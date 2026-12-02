@@ -372,9 +372,8 @@ StoreConfig BackgroundCheckpointConfig(const std::filesystem::path& path, std::u
 }  // namespace
 
 // While a background checkpoint writes a chunk's files without its lock,
-// every whole-state write to that chunk waits for it: metadata and projected
-// SET CHUNK, their IF VERSION and IF ABSENT forms, a plain SET CHUNK with
-// chunk columns and a transaction. An ordinary block write meanwhile returns.
+// Intent-backed writes and transactions wait for the checkpoint's files.
+// Ordinary block and whole-state writes return while the checkpoint is paused.
 // Nothing throws, and every write survives a reopen.
 void ChunkStateWritesWaitForBackgroundCheckpointFiles() {
     for (const std::uint8_t dims : {std::uint8_t{2U}, std::uint8_t{3U}}) {
@@ -407,6 +406,9 @@ void ChunkStateWritesWaitForBackgroundCheckpointFiles() {
                 state.presence_bitmap[0] |= 8U;
                 state.chunk_columns = Owner(store, 11U);
                 assert(store.WriteChunkState(coord, std::move(state), {}).ok);
+                assert(store.EditChunkBlocks(coord, {}, false, [](ChunkState& edited) {
+                    edited.payload[3] = 0x44U;
+                }).ok);
             },
             [&](ChunkStore& store) {
                 auto state = store.ReadChunkState(coord);
@@ -446,14 +448,17 @@ void ChunkStateWritesWaitForBackgroundCheckpointFiles() {
                 auto ordinary = std::async(std::launch::async, [&] { set_bits(store, 1, bits); });
                 const bool unlocked = ordinary.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
                 auto pending = std::async(std::launch::async, [&] { write(store); });
-                const bool waited = pending.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready;
+                // The fourth operation uses the ordinary full-form and BLOCKS paths.
+                const bool ordinary_chunk_writes = round == 3U;
+                const auto status = pending.wait_for(ordinary_chunk_writes ? std::chrono::seconds(10)
+                    : std::chrono::milliseconds(200));
                 store.ResumeCheckpointBeforeWalRemovalForTests();
                 ordinary.get();
                 pending.get();
-                assert(unlocked && waited);
+                assert(unlocked && (status == std::future_status::ready) == ordinary_chunk_writes);
             }
             expected = store.ReadChunkState(coord);
-            assert(expected.payload[0] == 0x77U && expected.payload[2] == 0x5AU && expected.payload[3] == 0x33U);
+            assert(expected.payload[0] == 0x77U && expected.payload[2] == 0x5AU && expected.payload[3] == 0x44U);
             store.WalBarrier();
         }
         config.background_maintenance = false;

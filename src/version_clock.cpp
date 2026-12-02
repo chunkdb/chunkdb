@@ -37,17 +37,19 @@ namespace {
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
 }
 
-// Number of version tokens reserved (and durably persisted) per extension of
-// the version clock. Larger values amortize the persistence fsync over more
-// mutations at the cost of skipping more tokens per restart.
-constexpr std::uint64_t kVersionClockReservationBatch = 65536;
-// When half a range of tokens is left below the ceiling, the next range is
-// written on the extension thread, so a writer waits for a clock write only
-// when it issues this many tokens faster than the record syncs. A restart
-// skips at most one and a half ranges.
-constexpr std::uint64_t kVersionClockExtensionLead = kVersionClockReservationBatch / 2U;
+// Leave enough issued-token headroom for a slow ceiling sync during ordinary
+// writes. Use the original smaller reservations near exhaustion.
+constexpr std::uint64_t kRelaxedVersionClockBatch = 1U << 20U;
+constexpr std::uint64_t kVersionClockBatch = 1U << 16U;
+constexpr auto kLastFullVersionReservationStart =
+    std::numeric_limits<std::uint64_t>::max() - kRelaxedVersionClockBatch;
 constexpr auto kLastVersionReservationStart =
-    std::numeric_limits<std::uint64_t>::max() - kVersionClockReservationBatch;
+    std::numeric_limits<std::uint64_t>::max() - kVersionClockBatch;
+
+constexpr std::uint64_t ReservationBatch(std::uint64_t start, DurabilityMode durability) noexcept {
+    return durability == DurabilityMode::kRelaxed && start <= kLastFullVersionReservationStart
+        ? kRelaxedVersionClockBatch : kVersionClockBatch;
+}
 
 // Persisted version-clock bookkeeping format (data_dir/chunkdb.version). The
 // record is exactly kVersionClockRecordSize bytes:
@@ -342,6 +344,17 @@ void ChunkStore::RaiseVersionClockToFloor() {
     version_clock_.store(first_version_clock_, std::memory_order_relaxed);
 }
 
+void ChunkStore::PrimeVersionClock() {
+    // The startup owner has exclusive access and no client can issue a
+    // token yet. Move the first required reservation off the request path.
+    const auto next = version_clock_.load(std::memory_order_relaxed);
+    if (next >= version_clock_ceiling_.load(std::memory_order_relaxed) &&
+        next <= kLastVersionReservationStart) {
+        std::unique_lock lock(version_clock_mutex_);
+        AdvanceVersionClockCeilingLocked(lock, next);
+    }
+}
+
 std::uint64_t ChunkStore::FeedStartClock(std::uint64_t clock) const noexcept {
     return clock == first_version_clock_ ? opened_clock_ : clock;
 }
@@ -413,7 +426,7 @@ void ChunkStore::AdvanceVersionClockCeilingLocked(std::unique_lock<std::mutex>& 
     if (minimum > kLastVersionReservationStart) {
         throw std::overflow_error("chunk version clock exhausted");
     }
-    const std::uint64_t ceiling = minimum + kVersionClockReservationBatch;
+    const std::uint64_t ceiling = minimum + ReservationBatch(minimum, durability_mode_);
     version_clock_extension_in_flight_ = true;
     // A failed write leaves the ceiling in place. Waiters can try a fresh
     // publication if the store is still writable.
@@ -466,7 +479,7 @@ void ChunkStore::StartVersionClockExtensionLocked(std::uint64_t ceiling) {
 }
 
 void ChunkStore::RunVersionClockExtension(std::uint64_t ceiling) noexcept {
-    const std::uint64_t next = ceiling + kVersionClockReservationBatch;
+    const std::uint64_t next = ceiling + ReservationBatch(ceiling, durability_mode_);
     const auto started = std::chrono::steady_clock::now();
     bool written = false;
     try {
@@ -608,10 +621,13 @@ std::uint64_t ChunkStore::NextChunkVersion() {
         // two always sees the other.
         if (version_clock_.compare_exchange_weak(
                 candidate, candidate + 1U, std::memory_order_seq_cst, std::memory_order_seq_cst)) {
-            // Exactly one writer takes the token half a range below this
-            // ceiling, and it starts writing the next range while the rest
-            // of this one is issued.
-            if (ceiling - candidate == kVersionClockExtensionLead) StartVersionClockExtension(ceiling);
+            // Exactly one writer starts the next range when half the size
+            // of the next reservation remains in the current range.
+            const auto remaining = ceiling - candidate;
+            if ((remaining == kVersionClockBatch / 2U || remaining == kRelaxedVersionClockBatch / 2U) &&
+                remaining == ReservationBatch(ceiling, durability_mode_) / 2U) {
+                StartVersionClockExtension(ceiling);
+            }
             return candidate;
         }
     }
@@ -664,7 +680,7 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
     }
     // The raise can pass the token that starts the next range's write.
     const std::uint64_t ceiling = version_clock_ceiling_.load(std::memory_order_acquire);
-    if (ceiling - next <= kVersionClockExtensionLead) StartVersionClockExtensionLocked(ceiling);
+    if (ceiling - next <= ReservationBatch(ceiling, durability_mode_) / 2U) StartVersionClockExtensionLocked(ceiling);
 }
 
 void ChunkStore::StartFollowerClock() {

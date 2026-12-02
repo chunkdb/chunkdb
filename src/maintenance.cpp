@@ -27,8 +27,13 @@ void LogBestEffort(LogAction&& action) noexcept {
 
 }  // namespace
 
+bool ChunkStore::NeedsMaintenanceTask() const noexcept {
+    return access_mode_ != AccessMode::kReadOnly &&
+        (background_maintenance_ || relaxed_write_maintenance_ || resources_->max_cache_bytes() != 0U);
+}
+
 void ChunkStore::StartMaintenanceThread() {
-    if (access_mode_ == AccessMode::kReadOnly || (!background_maintenance_ && resources_->max_cache_bytes() == 0U)) return;
+    if (!NeedsMaintenanceTask()) return;
     std::lock_guard lock(maintenance_mutex_);
     if (maintenance_task_) return;
     maintenance_pool_ = resources_->MaintenanceWorkers();

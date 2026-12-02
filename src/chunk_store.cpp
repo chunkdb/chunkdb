@@ -439,7 +439,10 @@ ChunkStore::ChunkStore(StoreConfig config)
       acquire_process_lock_(config.acquire_process_lock),
       initial_version_floor_(config.initial_version_floor),
       background_maintenance_(config.background_maintenance),
-      background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit) {
+      background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit),
+      relaxed_write_maintenance_(config.relaxed_write_maintenance &&
+          config.durability_mode == DurabilityMode::kRelaxed),
+      measure_io_phases_(config.measure_io_phases) {
     RequireValidQueryLimits(query_limits_);
     if (access_mode_ == AccessMode::kReadWrite)
         durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
@@ -458,7 +461,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     if (wal_group_commit_updates_ == 0) {
         throw std::invalid_argument("wal_group_commit_updates must be > 0");
     }
-    if (background_maintenance_ && background_checkpoint_queue_limit_ == 0) {
+    if ((background_maintenance_ || relaxed_write_maintenance_) && background_checkpoint_queue_limit_ == 0) {
         throw std::invalid_argument("background_checkpoint_queue_limit must be > 0");
     }
     RequireValidVarLimit(var_max_chunk_bytes_);
@@ -584,6 +587,9 @@ ChunkStore::ChunkStore(StoreConfig config)
             RaiseVersionClockToFloor();
         }
         InitializeSecondaryIndexes(manifest);
+        if (relaxed_write_maintenance_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
+            PrimeVersionClock();
+        }
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
             config.wal_archive && access_mode_ == AccessMode::kReadWrite);
@@ -627,7 +633,7 @@ ChunkStore::ChunkStore(StoreConfig config)
 
     owner_admission_.reset();
     resources_->RegisterStore(this);
-    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U) && access_mode_ != AccessMode::kReadOnly) {
+    if (NeedsMaintenanceTask()) {
         try {
             StartMaintenanceThread();
         } catch (...) {
@@ -806,6 +812,11 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
         .version_clock_extensions = stats_version_clock_extensions_.load(std::memory_order_relaxed),
         .version_clock_extension_us = stats_version_clock_extension_us_.load(std::memory_order_relaxed),
         .version_clock_wait_us = stats_version_clock_wait_us_.load(std::memory_order_relaxed),
+        .inline_checkpoint_us = stats_inline_checkpoint_us_.load(std::memory_order_relaxed),
+        .background_checkpoint_us = stats_background_checkpoint_us_.load(std::memory_order_relaxed),
+        .checkpoint_publish_wait_us = stats_checkpoint_publish_wait_us_.load(std::memory_order_relaxed),
+        .wal_batch_flush_us = stats_wal_batch_flush_us_.load(std::memory_order_relaxed),
+        .wal_batch_append_us = stats_wal_batch_append_us_.load(std::memory_order_relaxed),
     };
 }
 

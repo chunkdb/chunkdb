@@ -1790,7 +1790,8 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         auto& stage = stages[i];
         std::sort(stage.begin(), stage.end());
         result.push_back({.name = names[i], .samples = stage.size(),
-            .p50_us = PercentileFromSorted(stage, 50.0), .p99_us = PercentileFromSorted(stage, 99.0)});
+            .p50_us = PercentileFromSorted(stage, 50.0), .p99_us = PercentileFromSorted(stage, 99.0),
+            .max_us = stage.empty() ? 0.0 : stage.back()});
     }
     return result;
 }
@@ -1799,7 +1800,7 @@ void WriteRequestStages(std::ostream& out, const std::vector<RequestStageResult>
     for (const auto& stage : stages) {
         out << stage.name << " samples=" << stage.samples;
         if (stage.samples) out << std::fixed << std::setprecision(3)
-            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us;
+            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us << " max_us=" << stage.max_us;
         out << "\n";
     }
 }
@@ -2970,6 +2971,8 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             .allow_multiple_processes = false,
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
+        catalog_config.relaxed_write_maintenance = true;
+        catalog_config.measure_io_phases = args.system_stats;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);
@@ -3315,7 +3318,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                 const auto& stage = r.request_stages[j];
                 out << (j ? "," : "") << "\"" << stage.name << "\":{\"samples\":" << stage.samples;
                 if (stage.samples) out << std::fixed << std::setprecision(3)
-                    << ",\"p50_us\":" << stage.p50_us << ",\"p99_us\":" << stage.p99_us;
+                    << ",\"p50_us\":" << stage.p50_us << ",\"p99_us\":" << stage.p99_us
+                    << ",\"max_us\":" << stage.max_us;
                 out << "}";
             }
             out << "},";

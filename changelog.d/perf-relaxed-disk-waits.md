@@ -1,0 +1,1 @@
+- Schedule ordinary relaxed server checkpoints on maintenance workers and increase the revision reserve ahead of a clock sync. (#437)

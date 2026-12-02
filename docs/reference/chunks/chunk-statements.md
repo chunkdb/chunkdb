@@ -73,6 +73,7 @@ edit:
 ## Notes
 
 SET CHUNK with a full form replaces both column domains, including text and bytes.
+An ordinary relaxed full-form or BLOCKS write can proceed while a maintenance worker publishes a populated checkpoint, within the checkpoint backlog limit. See [write acknowledgements](../../durability/write-acknowledgements.md).
 A projected write replaces presence and selected block columns while preserving metadata.
 Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
 Absent positions lose all block values.

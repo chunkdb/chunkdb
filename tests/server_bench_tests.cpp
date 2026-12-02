@@ -324,6 +324,7 @@ void TestRequestTiming() {
         assert(poll.samples > 0U && poll.samples + recv.samples == 5U);
         for (const auto& stage : result.request_stages) {
             assert(std::isfinite(stage.p50_us) && std::isfinite(stage.p99_us) && stage.p99_us >= stage.p50_us);
+            assert(std::isfinite(stage.max_us) && stage.max_us >= stage.p99_us);
             if (stage.name != "server_write_return_to_client_first_byte") assert(stage.p50_us >= 0.0);
             if (stage.name != poll.name && stage.name != recv.name &&
                 stage.name != "client_send_to_server_poll_ready" && stage.name != "client_send_to_server_recv_return")
@@ -338,6 +339,7 @@ void TestRequestTiming() {
         assert(full.p99_us >= first_byte.p99_us && full.p99_us >= validation.p99_us);
     }
     assert(RenderJsonReport(report).find("\"client_send_to_first_byte\":{\"samples\":5,\"p50_us\":") != std::string::npos);
+    assert(RenderJsonReport(report).find("\"max_us\":") != std::string::npos);
     assert(RenderHumanReport(report).find("server_execution samples=5 p50_us=") != std::string::npos);
 
     auto single = args;
@@ -1317,7 +1319,9 @@ void TestSystemStats() {
         return std::nullopt;
     };
     for (const char* name : {"window_s", "engine_checkpoints", "engine_version_clock_extensions",
-                             "engine_version_clock_wait_s", "sampler_max_gap_ms", "requests_over_100ms",
+                             "engine_version_clock_wait_s", "engine_inline_checkpoint_s",
+                             "engine_background_checkpoint_s", "engine_checkpoint_publish_wait_s", "engine_wal_batch_flush_s",
+                             "engine_wal_batch_append_s", "sampler_max_gap_ms", "requests_over_100ms",
                              "requests_over_100ms_s"})
         assert(value(name));
 #ifndef _WIN32

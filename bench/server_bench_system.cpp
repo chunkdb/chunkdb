@@ -273,6 +273,11 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
     c.emplace_back("engine_version_clock_extensions", static_cast<double>(e.version_clock_extensions));
     c.emplace_back("engine_version_clock_extension_s", static_cast<double>(e.version_clock_extension_us) / 1e6);
     c.emplace_back("engine_version_clock_wait_s", static_cast<double>(e.version_clock_wait_us) / 1e6);
+    c.emplace_back("engine_inline_checkpoint_s", static_cast<double>(e.inline_checkpoint_us) / 1e6);
+    c.emplace_back("engine_background_checkpoint_s", static_cast<double>(e.background_checkpoint_us) / 1e6);
+    c.emplace_back("engine_checkpoint_publish_wait_s", static_cast<double>(e.checkpoint_publish_wait_us) / 1e6);
+    c.emplace_back("engine_wal_batch_flush_s", static_cast<double>(e.wal_batch_flush_us) / 1e6);
+    c.emplace_back("engine_wal_batch_append_s", static_cast<double>(e.wal_batch_append_us) / 1e6);
 }
 
 SystemSample Read(const SystemWindow::EngineStats& engine) {

@@ -45,6 +45,8 @@ On Linux, `threads_*` sums the benchmark process's threads alive at both snapsho
 Process and thread counters include the server in spawn mode and cover the benchmark client process in external mode.
 On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover the host running the benchmark, with disk counters reported for devices with activity in the window.
 `engine_*` covers the spawned store's checkpoints, evictions, WAL batch flushes and barriers, completed foreground and background version clock ceiling writes and their time, and the time each writer spent obtaining a ceiling at the limit, including failed attempts.
+Spawned runs with `--system-stats` time checkpoint attempts using `engine_inline_checkpoint_s` and `engine_background_checkpoint_s`. The latter counts work using the maintenance checkpoint path. `engine_checkpoint_publish_wait_s` is the time those attempts spent acquiring the publication lock.
+`engine_wal_batch_flush_s` measures nonempty batch drains and includes `engine_wal_batch_append_s`, which covers writing and flushing bytes through stdio or the Windows file stream before any requested durability sync. Times sum across threads, include failed attempts and are charged when each phase ends.
 `requests_over_100ms` counts requests of 100 ms or more, and `requests_over_100ms_s` sums their latencies.
 `sampler_max_gap_ms` is the longest interval between wakes of a 10 ms timer thread, including the intervals from the initial snapshot to its first wake and from its last wake to the end of sampling.
 
@@ -57,6 +59,23 @@ The process total includes benchmark overhead and any failed-login client work d
 When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
 
 See [artifact formats](artifacts/README.md) for stored results.
+
+### Relaxed world latency budget
+
+Run the pair on the same idle machine. Set `TMPDIR` to an existing private directory on the filesystem being measured. The driver alternates build order and saves JSON and stderr for every run in a new output directory. It exits nonzero if a benchmark fails or any candidate run records a request at or above 100 ms. Use the paired benchmark runner for this wall-clock budget.
+
+```bash
+TMPDIR=/path/on/benchmark-volume python3 scripts/bench/check_relaxed_world_latency.py \
+  before/build/chunkdb_server_bench after/build/chunkdb_server_bench relaxed-world --runs 12
+```
+
+For diagnosis, repeat with a new output directory and `--request-timing 1` to collect maximum latency in each sampled stage. The sampling changes the workload cost. Compare the system counters and request timings separately from the throughput budget. The underlying command reproduces #437 with a fresh spawned server.
+
+```bash
+build/chunkdb_server_bench --server-mode spawn --port 0 --tests world --keyspace 2048 \
+  --clients 16 --server-workers 16 --pipeline 1 --durability-mode relaxed \
+  --requests 200000 --system-stats --report-cpu
+```
 
 ## WAL archive
 
@@ -102,7 +121,7 @@ Latency percentiles use linear interpolation between sorted samples at rank `(n 
 `chunkdb_maintenance_bench --data-dir NEW_PATH` runs separate 1, 100 and 1,000 table cases with background maintenance enabled.
 `--tables N` selects one case, `--requests N` sets its write count, and `--maintenance-workers N` sets the shared pool size.
 `--flushes N` sets the number of timed barriers after one write to every table and of timed barriers with nothing to sync.
-`--background-maintenance off` measures the default server configuration, where only barriers use the pool.
+`--background-maintenance off` measures the standalone driver's foreground checkpoint configuration. Its barriers still use the pool.
 The defaults are 200,000 writes, 20 flushes and two workers.
 Record the hardware, operating system and `chunkdb_maintenance_bench` command. Run one `--tables` case per process to measure each case's memory use independently.
 The executable creates only a new data-directory path and leaves its data for inspection.

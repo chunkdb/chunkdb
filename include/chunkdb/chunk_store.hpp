@@ -233,6 +233,11 @@ struct StoreRuntimeStats {
     std::uint64_t version_clock_extensions = 0;
     std::uint64_t version_clock_extension_us = 0;
     std::uint64_t version_clock_wait_us = 0;
+    std::uint64_t inline_checkpoint_us = 0;
+    std::uint64_t background_checkpoint_us = 0;
+    std::uint64_t checkpoint_publish_wait_us = 0;
+    std::uint64_t wal_batch_flush_us = 0;
+    std::uint64_t wal_batch_append_us = 0;
 };
 
 // Random identity of a data directory, recorded in its manifest.
@@ -445,6 +450,10 @@ struct StoreConfig {
     // holder has published, and refuses while its creation is unfinished, so a
     // caller that holds its own lock passes it here.
     const ProcessLock* bootstrap_process_lock = nullptr;
+    // The server reserves revisions at open and queues due ordinary relaxed checkpoints.
+    bool relaxed_write_maintenance = false;
+    // Diagnostic wall time for checkpoint and batch I/O phases.
+    bool measure_io_phases = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -2232,6 +2241,7 @@ class ChunkStore {
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
+    void PrimeVersionClock();
     [[nodiscard]] std::uint64_t FeedStartClock(std::uint64_t clock) const noexcept;
     // Called with table leases drained, before checking a name move's floor.
     [[nodiscard]] std::uint64_t VersionClockCeilingForNameMove();
@@ -2285,6 +2295,7 @@ class ChunkStore {
 
     void StartMaintenanceThread();
     void StopMaintenanceThread() noexcept;
+    [[nodiscard]] bool NeedsMaintenanceTask() const noexcept;
     bool MaintenanceStep();
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
@@ -2607,7 +2618,7 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         IndexCheckpoint flush_indexes,
-        bool* out_image_committed = nullptr);
+        bool ordinary_write = false);
     // A caller that fences a table can take responsibility for the diagnostic.
     enum class CheckpointFailureLog { kCheckpoint, kCaller };
     // Writes/removes the on-disk image for the chunk and drops the WAL. When
@@ -2635,6 +2646,14 @@ class ChunkStore {
     std::atomic<bool> feed_slots_active_{false};
     std::atomic<bool> feed_watchers_active_{false};
     std::shared_ptr<class FeedSlots> feed_slots_;
+
+    const bool relaxed_write_maintenance_ = false;
+    const bool measure_io_phases_ = false;
+    std::atomic<std::uint64_t> stats_inline_checkpoint_us_{0};
+    std::atomic<std::uint64_t> stats_background_checkpoint_us_{0};
+    std::atomic<std::uint64_t> stats_checkpoint_publish_wait_us_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_flush_us_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_append_us_{0};
 };
 
 // Budgets that the stores of one process share: the number of cached chunks

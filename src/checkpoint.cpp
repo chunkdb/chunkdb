@@ -142,10 +142,7 @@ void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     IndexCheckpoint flush_indexes,
-    bool* out_image_committed) {
-    if (out_image_committed != nullptr) {
-        *out_image_committed = false;
-    }
+    bool ordinary_write) {
     // A background checkpoint owns the files; it schedules the next one for
     // the writes made meanwhile when it ends (RunBackgroundCheckpoint).
     if (chunk->checkpoint_io) {
@@ -155,7 +152,8 @@ void ChunkStore::MaybeCheckpointChunk(
         return;
     }
 
-    if (background_maintenance_ && !chunk->background_checkpoint_failed) {
+    if ((background_maintenance_ || (ordinary_write && relaxed_write_maintenance_)) &&
+        !chunk->background_checkpoint_failed) {
         // Bounded deferral: while checkpoints run in the background the WAL
         // may keep growing, but only up to a hard multiple of the configured
         // thresholds. Past that the writer checkpoints inline (backpressure).
@@ -167,7 +165,7 @@ void ChunkStore::MaybeCheckpointChunk(
 
     // A failed background checkpoint is retried inline on the next eligible
     // write so the error reaches a caller instead of only the log.
-    if (CheckpointChunk(chunk_coord, chunk, out_image_committed, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes))
+    if (CheckpointChunk(chunk_coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes))
         chunk->background_checkpoint_failed = false;
 }
 
@@ -201,6 +199,8 @@ bool ChunkStore::CheckpointChunk(
     std::unique_lock<RegularChunkMutex>* release,
     CheckpointFailureLog failure_log,
     IndexCheckpoint flush_indexes) {
+    const ScopedIoPhaseTimer timing(measure_io_phases_
+        ? (release ? &stats_background_checkpoint_us_ : &stats_inline_checkpoint_us_) : nullptr);
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
@@ -264,7 +264,11 @@ bool ChunkStore::CheckpointChunk(
     // (already held) -> checkpoint_publish_mutex_; WalBarrier's drain takes
     // only checkpoint_publish_mutex_, so there is no cycle.
     NoteCheckpointPublishAttemptForTests();
-    std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_);
+    std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_, std::defer_lock);
+    {
+        const ScopedIoPhaseTimer wait(measure_io_phases_ ? &stats_checkpoint_publish_wait_us_ : nullptr);
+        publish_lock.lock();
+    }
     if (barrier_syncing_.load(std::memory_order_acquire)) {
         checkpoint_publishes_during_barrier_syncs_.fetch_add(1, std::memory_order_relaxed);
     }

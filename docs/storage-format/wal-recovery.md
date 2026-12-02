@@ -19,10 +19,11 @@ Accepted frames are atomic even when their bodies are large; a discarded frame c
 Repair truncates to the accepted boundary and syncs it; when backup hard links pin the inode, destructive truncation uses a synced replacement inode.
 Archived WALs are closed segments and require complete valid framing throughout; the live trailing-append policy does not apply to them.
 Persisted revisions survive eviction and restart. A never-written coordinate gets a revision on its first committed write. An empty coordinate with a retained tombstone keeps the tombstone's revision.
-The store clock reserves ranges of 65536 tokens durably before issuing tokens and advances past any recovered revision at or above its ceiling.
-When half a range is left below the ceiling, a separate thread writes the next ceiling with the same syncs; writers below the ceiling do not wait for it, and no token of the new range is issued before its write completes.
+The store clock durably reserves ranges of 1,048,576 tokens in relaxed mode when a range of that size fits. In synced modes and near exhaustion it reserves 65,536 at a time. It advances past any recovered revision at or above its ceiling.
+The server makes the first reservation for a writable local relaxed table during opening when its existing ceiling has no tokens left and another range fits.
+When the remaining tokens equal half the size of the next reservation, a separate thread writes the next ceiling with the same syncs. Writers below the ceiling can continue issuing tokens from the current range.
 A writer that reaches the ceiling waits until a durable range has a token it can use.
 If an extension stops before publishing a durable ceiling, a writer at the ceiling can write a fresh record while the store is still writable.
 A failed sync of the live directory leaves the old in-memory ceiling in force and fences the table until recovery.
-A crash during an extension leaves the previous or the new ceiling, both above every issued token, so a restart skips at most one and a half ranges.
+A crash during an extension leaves the previous or the new ceiling, both above every issued token. Restart starts at the recorded ceiling and can skip unused tokens.
 When no further range fits below 2^64, every later write is refused with `chunk version clock exhausted` and the clock never wraps.

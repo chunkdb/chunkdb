@@ -570,6 +570,7 @@ int main(int argc, char** argv) {
             store_config);
 
         auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(store_config, option_fields);
+        catalog_config.relaxed_write_maintenance = true;
         catalog_config.feed_buffer_bytes = server_config.feed_buffer_bytes;
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;

@@ -14,6 +14,8 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 
 A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
 
+A due checkpoint after an ordinary relaxed server write normally runs on a maintenance worker. A successful write reply can precede the checkpoint. Group-commit batch drains, checkpoint backpressure and waiting for a durable revision range can delay a write.
+
 Conditional SET CHUNK makes its rollback boundary durable before attempting the change. In relaxed mode its new data can still be lost.
 
 Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk revision and one WAL frame for the complete edit list.

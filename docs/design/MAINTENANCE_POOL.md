@@ -9,7 +9,7 @@ Read-only opening starts no maintenance work.
 
 ## Scheduling and ownership
 
-Each writable store registers one reusable job when background maintenance is enabled.
+Each writable store registers one reusable job when background maintenance, ordinary relaxed server checkpointing, or the cache byte limit requires it.
 A ready job appears once in a FIFO queue and runs on at most one worker.
 One turn processes one checkpoint or one eviction pass, then joins the queue tail if work remains.
 A busy table therefore cannot repeatedly run ahead of another ready table.
@@ -29,7 +29,7 @@ Pool destruction drains accepted jobs and joins its workers.
 
 In relaxed mode a background checkpoint writes and syncs the chunk image and removes the WAL without holding the chunk lock.
 It takes the image, closes the WAL stream and marks the chunk under the lock, and clears the mark when it has retaken the lock.
-While the mark is set, an ordinary block write changes only memory and the batch; SET CHUNK in every form, including metadata and projected SET CHUNK, waits for the mark.
+While the mark is set, ordinary block writes, full replacements and unconditional SET CHUNK BLOCKS change memory and the batch. Metadata, projected SET CHUNK and conditional writes that use the rollback intent wait for the mark.
 Its group-commit flush and checkpoint check wait for the checkpoint, which runs both when it ends.
 A write waits for the checkpoint once the writes since the image reach the hard bound of four checkpoint intervals or four WAL thresholds.
 Transactions, conditional writes, barriers, eviction, reopen and shutdown flushes, feed-slot syncs and the checkpoints of tombstone compaction wait for the mark before they touch the chunk's files.

@@ -515,7 +515,11 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        if (expected_version || if_absent) {
+            AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        } else {
+            AwaitChunkBacklogLocked(lock, *regular_chunk);
+        }
         if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
         }
@@ -572,8 +576,11 @@ ChunkMutationResult ChunkStore::TransformChunkStateImpl(const ChunkCoord& coord,
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);
-        // Whole-state writes wait for the checkpoint that owns these files.
-        AwaitStatementChunkFilesLocked(lock, *chunk);
+        if (conditional) {
+            AwaitStatementChunkFilesLocked(lock, *chunk);
+        } else {
+            AwaitChunkBacklogLocked(lock, *chunk);
+        }
         if (expected_version && ReportedVersion(chunk->version) != *expected_version)
             return {.ok = false, .version = ReportedVersion(chunk->version)};
         if (if_absent && ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))

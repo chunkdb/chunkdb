@@ -373,6 +373,38 @@ void TestCheckpointTempSyncFailureKeepsAcknowledgedWrite(const std::string& exec
     RemoveAllWithRetry(data_dir);
 }
 
+[[noreturn]] void RunRelaxedCheckpointCrashChild(const std::filesystem::path& data_dir) {
+    auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kRelaxed);
+    config.checkpoint_update_interval = 2U;
+    config.wal_group_commit_updates = 100U;
+    config.relaxed_write_maintenance = true;
+    chunkdb::ChunkStore store(config);
+    store.SetBlockBits(0, 0, "00000001");
+    store.WalBarrier();  // Keep an older frame in the live WAL.
+    store.SetBlockBits(0, 0, "00000010");
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    store.SetBlockBits(1, 0, "00000011");
+    assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+    store.SetBlockBits(0, 0, "00000100");  // Accepted into the next batch.
+    assert(store.GetBlockBits(0, 0) == "00000100");
+    chunkdb::ExitAbruptly(86);
+}
+
+void TestCrashDuringRelaxedBackgroundCheckpoint(const std::string& executable) {
+    const auto data_dir = TempDataDir("relaxed-background-checkpoint");
+    RunCrashChild(executable, "--relaxed-background-checkpoint-crash-child", data_dir, 86);
+    {
+        chunkdb::ChunkStore store(BuildConfig(data_dir, chunkdb::DurabilityMode::kRelaxed));
+        assert(store.GetBlockBits(0, 0) == "00000010");
+        assert(store.GetBlockBits(1, 0) == "00000011");
+        const auto checkpoint_version = store.GetChunkVersion(0, 0);
+        store.SetBlockBits(0, 0, "00000101");
+        assert(store.GetChunkVersion(0, 0) > checkpoint_version);
+        store.WalBarrier();
+    }
+    RemoveAllWithRetry(data_dir);
+}
+
 void TestCrashPointAfterRenameBeforeDirSync() {
     const auto data_dir = TempDataDir("failpoint-after-rename-before-dirsync");
     const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint);
@@ -1416,6 +1448,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--checkpoint-temp-sync-crash-child") {
         RunCheckpointTempSyncCrashChild(argv[2]);
     }
+    if (argc == 3 && std::string(argv[1]) == "--relaxed-background-checkpoint-crash-child") {
+        RunRelaxedCheckpointCrashChild(argv[2]);
+    }
     if (argc == 4 && std::string(argv[1]) == "--manifest-crash-child") {
         return RunManifestCrashChild(argv[2], argv[3]);
     }
@@ -1434,6 +1469,7 @@ int main(int argc, char** argv) {
     TestWalAfterFailedDirectoryPreparationSyncsParent();
     TestOrphanTempArtifactCleanup();
     TestCheckpointTempSyncFailureKeepsAcknowledgedWrite(argv[0]);
+    TestCrashDuringRelaxedBackgroundCheckpoint(argv[0]);
     TestRejectedWriteAfterWalSyncFailureDoesNotResurrect();
     TestVersionClockDirectorySyncFailureFencesStore();
     TestRelaxedGroupCommitFlushFailureRollsBackOnlyRejectedWrite();

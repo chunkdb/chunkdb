@@ -124,6 +124,7 @@ struct RequestStageResult {
     std::size_t samples = 0U;
     double p50_us = 0.0;
     double p99_us = 0.0;
+    double max_us = 0.0;
 };
 
 struct ReceiveSpinReport {

@@ -2101,6 +2101,35 @@ void TestWritesDoNotWaitForBackgroundCheckpointSyncs() {
     assert(reopened.GetBlockBits(0, 1) == "11011");
 }
 
+void TestRelaxedServerQueuesOrdinaryCheckpoints() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-checkpoint");
+    auto config = BaseConfig(dir.path());
+    config.checkpoint_update_interval = 1U;
+    config.background_maintenance = false;
+    config.relaxed_write_maintenance = true;
+    {
+        chunkdb::ChunkStore store(config);
+        store.WalBarrier();
+        store.ArmCheckpointBeforeWalRemovalPauseForTests();
+        auto trigger = std::async(std::launch::async, [&] { store.SetBlockBits(0, 0, "10101"); });
+        const bool checkpoint_started = store.WaitForCheckpointBeforeWalRemovalForTests();
+        const bool trigger_returned = trigger.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        auto other = std::async(std::launch::async, [&] {
+            store.SetBlockBits(config.geometry.chunk_width_blocks, 0, "01010");
+        });
+        const bool other_returned = other.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        store.ResumeCheckpointBeforeWalRemovalForTests();
+        trigger.get();
+        other.get();
+        assert(checkpoint_started && trigger_returned && other_returned);
+        store.WalBarrier();
+        assert(store.RuntimeStats().background_checkpoints >= 1U);
+    }
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+    assert(reopened.GetBlockBits(config.geometry.chunk_width_blocks, 0) == "01010");
+}
+
 // A background checkpoint that fails after taking its image, with the WAL
 // kept or already removed, keeps the writes made while it synced; a barrier
 // issued meanwhile waits for it and every write survives a reopen.
@@ -2484,6 +2513,7 @@ int main() {
     TestScanContentionFallbackCachesTheChunk();
     TestBackgroundCheckpointFailureRetriesAndRecovers();
     TestWritesDoNotWaitForBackgroundCheckpointSyncs();
+    TestRelaxedServerQueuesOrdinaryCheckpoints();
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();
     TestBackgroundCheckpointsKeepConcurrentWrites();
     TestEmptyChunkGcOrderingAndRecovery();
