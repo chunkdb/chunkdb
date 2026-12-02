@@ -1466,33 +1466,49 @@ void DropWaitsForSnapshotPins() {
 void DirectoryMoveWithOpenIndexLinks() {
     ScopedTempDir temp("chunkdb-open-index-links");
     const auto root = std::filesystem::canonical(temp.path());
-    const auto table = root / "tables" / "a";
-    const auto live = table / kChunkIndexFileName;
-    const auto staged = root / kBackupStagingName / "a" / kChunkIndexFileName;
-    const auto parked = root / "dropped" / "a";
-    SaveBytes(live, {'i'});
-    std::filesystem::create_directories(staged.parent_path());
+    const auto source = root / "source";
+    TableCatalog catalog(Config(source));
+    const auto table = catalog.Create("a", txn_test::Config({}).geometry, catalog.default_options());
+    const auto table_dir = source / "tables" / "a";
+    const auto live = table_dir / kChunkIndexFileName;
+    const auto parked = source / ".chunkdb.dropped" / "a";
     std::filesystem::create_directories(parked.parent_path());
-    std::filesystem::create_hard_link(live, staged);
-    assert(std::filesystem::equivalent(live, staged));
+    const auto index = (std::filesystem::path("tables/a") / kChunkIndexFileName).generic_string();
+    Pause pause(BackupTestHook::Point::kAfterCopySourceOpen, index);
+    catalog.SetBackupHookForTests(&pause);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    pause.Wait();
+    std::filesystem::path staged;
     {
-        SharedFileHandle input(staged, /*sequential=*/true);
-        const auto error = MoveDirectoryNoReplace(table, parked);
-        if (error) std::fprintf(stderr, "directory move with staging link open: %s\n", error.message().c_str());
-        assert(!error && !std::filesystem::exists(table));
-        assert(std::filesystem::equivalent(parked / kChunkIndexFileName, staged));
+        const auto staging = std::filesystem::directory_iterator(source / kBackupStagingName);
+        assert(staging != std::filesystem::directory_iterator{});
+        staged = staging->path() / index;
     }
-    assert(!MoveDirectoryNoReplace(parked, table));
+    assert(std::filesystem::equivalent(live, staged));
+
+    // Match DROP's close-before-move order. The writer's snapshot mappings
+    // would otherwise be open through names inside the directory being moved.
+    auto store = BackupTestAccess::BeginExclusive(*table);
+    assert(store && store.use_count() == 1);
+    store.reset();
+    BackupTestAccess::EndExclusive(*table, nullptr);
     {
         SharedFileHandle input(live, /*sequential=*/true);
-        const auto error = MoveDirectoryNoReplace(table, parked);
+        const auto error = MoveDirectoryNoReplace(table_dir, parked);
         const auto denied = std::error_code(ERROR_ACCESS_DENIED, std::system_category());
         if (error != denied) std::fprintf(stderr, "directory move with live link open: %s\n", error.message().c_str());
         assert(error == denied);
         assert(std::filesystem::exists(live) && !std::filesystem::exists(parked));
     }
-    assert(!MoveDirectoryNoReplace(table, parked));
+    // The same backup handle is still open. Only the live-name handle closed.
+    const auto error = MoveDirectoryNoReplace(table_dir, parked);
+    if (error) std::fprintf(stderr, "directory move with only the backup's staged link open: %s\n", error.message().c_str());
+    assert(!error && !std::filesystem::exists(table_dir));
     assert(std::filesystem::equivalent(parked / kChunkIndexFileName, staged));
+    pause.Release();
+    assert(backup.get().tables.size() == 1U);
+    catalog.SetBackupHookForTests(nullptr);
+    ValidateBackupInventory(root / "backup", ReadBackupRecord(root / "backup"));
 }
 #endif
 
