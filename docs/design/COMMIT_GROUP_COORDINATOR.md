@@ -65,6 +65,8 @@ For a journal-backed observation, when replay first sees a GROUP frame, the veri
 
 `VerifyRecoveryCoverageOwnership` checks links in both directions across the directory under one canonical ACTIVE root and exclusive quiescence. It walks the coverage and group trees, verifies selected member and edge set commitments, and checks every covered or producer edge against the selected coverage object and original member fields. The scratch join keeps memory bounded by the checked tree depth and fixed-size records. Whole-group durability, other owner edge sources and WAL replay still need planner admission.
 
+`VerifyRecoveryCheckpointCoverage` combines that join with a native artifact check for every selected checkpoint. It resolves managed table names by the checked table epochs, then rechecks the table inventory and canonical owner before returning. One streamed journal index supplies the exact certified decisions and any selected receipts. A selected seal must contain the exact original decision and agree with any live decision of the same identity. Each group's selected member and capsule metadata must match that original decision. A complete-coverage claim needs a matched covered-member or producer edge for every nonzero member. The check refuses other edge classes and uncovered nonzero members, including members whose sole proof would be a capsule. Outcome admission and WAL replay remain separate.
+
 ## Verification
 
 `chunkdb_verify --data-dir <path>` checks the canonical INACTIVE root of a catalog or standalone store whose manifest claims `commit_groups` before checking chunk artifacts.

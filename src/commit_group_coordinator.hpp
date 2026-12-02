@@ -117,6 +117,11 @@ class CommitGroupCoordinator {
     // check, independent of native producing artifacts and group outcomes.
     void VerifyRecoveryCoverageOwnership() const;
 
+    // Check all selected native checkpoint artifacts and their group links
+    // under one ACTIVE root and exclusive quiescence. A complete-coverage
+    // claim requires a checkpoint proof for every nonzero member.
+    void VerifyRecoveryCheckpointCoverage() const;
+
     // With exclusive quiescence, bind the selected capsule to its decision in
     // the certified journal or a selected immutable seal. A missing group or a
     // member requiring no capsule returns none.
@@ -148,6 +153,8 @@ class CommitGroupCoordinator {
         const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
     void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;
     void RecheckCounter(const CommitOwnerRoot& root, const CommitOwnerCounterProof& expected) const;
+    void WithCoverageDecisions(const CommitOwnerRoot& root,
+        const std::function<void(const CommitOwnerDecisionProof&)>& verify) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -1235,6 +1236,13 @@ class CoverageOwnerLinks {
         });
     }
 
+    [[nodiscard]] bool HasCheckpoint(const CommitOwnerMemberKey& member) const {
+        for (const auto kind : {CommitOwnerEdgeClass::kCovered, CommitOwnerEdgeClass::kProducer}) {
+            if (const auto link = links_.Find(Key(member, kind)); link && (*link)[kState] == kEdgeMatched) return true;
+        }
+        return false;
+    }
+
   private:
     static constexpr std::size_t kExtent = 0U;
     static constexpr std::size_t kGeneration = kExtent + sizeof(std::uint64_t);
@@ -1297,12 +1305,15 @@ class RecoveryOwnerTrees {
         }
     }
 
-    void VerifyCoverageOwnership(const CommitOwnerRoot& root, const CommitGroupScratchIo& scratch) const {
+    void VerifyCoverageOwnership(const CommitOwnerRoot& root, const CommitGroupScratchIo& scratch,
+        const std::function<void(const CommitOwnerCoverageValue&)>& verify_native = {},
+        const CommitOwnerDecisionProof& with_decision = {}) const {
         CoverageOwnerLinks links(scratch);
         VisitRootTree(root, CommitOwnerTreeKind::kCoverage,
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
                 const auto coverage = ParseCommitOwnerCoverage(Read(ref, CommitOwnerObjectKind::kCoverageValue, root.generation),
                     scope_, root.generation, DecodeCommitOwnerCoverageKey(key));
+                if (verify_native) verify_native(coverage);
                 VisitCoveredMembers(coverage, [&](const CommitOwnerMemberValue& member) {
                     links.Add(coverage, ref, member, CommitOwnerEdgeClass::kCovered);
                 });
@@ -1312,7 +1323,10 @@ class RecoveryOwnerTrees {
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
                 const auto group = ParseCommitOwnerGroup(Read(ref, CommitOwnerObjectKind::kGroupValue, root.generation),
                     scope_, root.generation, DecodeCommitOwnerGroupKey(key));
-                VerifyGroupCoverageLinks(group, links);
+                VerifyGroupCoverageLinks(group, links, static_cast<bool>(with_decision));
+                if (with_decision) with_decision(group, [&](const CommitGroupDecision& decision) {
+                    VerifyCheckpointMembers(group, decision, links);
+                });
             });
         links.RequireComplete();
     }
@@ -1373,7 +1387,7 @@ class RecoveryOwnerTrees {
             });
     }
 
-    void VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links) const {
+    void VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links, bool verify_native_sources) const {
         VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
                 const auto key = DecodeCommitOwnerMemberKey(encoded);
@@ -1393,6 +1407,33 @@ class RecoveryOwnerTrees {
                     links.MatchEdge(edge, *producer, CommitOwnerEdgeClass::kProducer);
                 else if (const auto* covered = std::get_if<CommitOwnerCoveredEdge>(&edge.source))
                     links.MatchEdge(edge, *covered, CommitOwnerEdgeClass::kCovered);
+                else if (verify_native_sources)
+                    Damage("selected checkpoint group has an owner edge requiring separate native admission");
+            });
+    }
+
+    void VerifyCheckpointMembers(const CommitOwnerGroupValue& group, const CommitGroupDecision& decision,
+        const CoverageOwnerLinks& links) const {
+        const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& member) {
+            return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
+        });
+        ValidateCommitOwnerGroupBinding(group, {decision.directory_id, decision.id, group.decision_sha256,
+            decision.durability, decision.members.size(), static_cast<std::uint64_t>(observed)});
+        VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
+            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
+                const auto key = DecodeCommitOwnerMemberKey(encoded);
+                const auto member = ReadMember(ref, group.generation);
+                ValidateCommitOwnerMemberBinding(member, key, member.coverage, decision, group.decision_sha256);
+                if (group.durability == CommitOwnerDurabilityProof::kCompleteCoverage && member.revision != 0U &&
+                        !links.HasCheckpoint(key))
+                    Damage("complete checkpoint coverage is missing a member proof");
+            });
+        VisitSet(group.observations, CommitOwnerTreeKind::kObservations, group.generation,
+            [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
+                const auto key = DecodeCommitOwnerMemberKey(encoded);
+                const auto capsule = ParseCommitOwnerObservation(Read(ref, CommitOwnerObjectKind::kObservation, group.generation),
+                    scope_, group.generation, key);
+                ValidateCommitOwnerMemberBinding(capsule.member, key, capsule.member.coverage, decision, group.decision_sha256);
             });
     }
 
@@ -1615,6 +1656,63 @@ struct CommitOwnerArtifactIo::Impl {
     Impl(const std::filesystem::path& path, const CommitOwnerScope& expected, Native pin)
         : directory(path), scope(expected), root(std::move(pin)) {}
     explicit Impl(const std::filesystem::path& path) : directory(path), root(OpenRoot(path, false)) {}
+
+    template <typename Visit>
+    crypto::Sha256Digest ReadRecoveryTableBindings(const Visit& visit) const {
+        NativeArtifactBindings bindings;
+        bindings.Directory("", root);
+        std::set<StoreId> epochs;
+        const auto scan = [&](const Native& table, const std::filesystem::path& label, std::string_view name) {
+            RequireNoPendingMetadataAt(table, label);
+            const auto bytes = ReadManifestAt(table, label, false);
+            if (!bytes) Damage("missing table manifest during group recovery table discovery");
+            const auto manifest = ParseStoreManifest(*bytes);
+            if (manifest.schema.pending) Damage("pending table schema needs metadata recovery before group recovery table discovery");
+            RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+            if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
+            if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during group recovery table discovery");
+            bindings.Manifest(*bytes);
+            visit(table, label, name, manifest, bindings);
+            if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during group recovery table discovery");
+            RequireNoPendingMetadataAt(table, label);
+        };
+
+        if (scope.role == CommitOwnerRole::kStandalone) {
+            scan(root, directory, {});
+            return bindings.Finish();
+        }
+
+        RequireNoPendingMetadataAt(root, directory);
+        const auto manifest_bytes = ReadManifestAt(root, directory, true);
+        if (!manifest_bytes) Damage("missing catalog manifest during group recovery table discovery");
+        const auto manifest = ParseDataDirManifest(*manifest_bytes);
+        RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+        if (manifest.commit_owner != scope) Damage("catalog manifest claims another commit owner scope");
+        bindings.Manifest(*manifest_bytes);
+        const auto require_no_swap = [&] {
+            const auto name = std::string(kTableSwapPendingFileName);
+            if (OpenChild(root, name, false, false, false, true, directory / name))
+                Damage("pending swap needs metadata recovery before group recovery table discovery");
+        };
+        require_no_swap();
+
+        const auto label = directory / "tables";
+        const auto tables = OpenChild(root, "tables", true, false, false, true, label);
+        if (tables) {
+            bindings.Directory("tables", tables);
+            for (const auto& name : ManagedTableNames(tables, true)) {
+                const auto table = OpenChild(tables, name, true, false, false, false, label / name);
+                bindings.Directory(name, table);
+                scan(table, label / name, name);
+                RequireChildBinding(tables, table, name, true, label / name);
+            }
+            RequireChildBinding(root, tables, "tables", true, label);
+        }
+        require_no_swap();
+        RequireNoPendingMetadataAt(root, directory);
+        if (ReadManifestAt(root, directory, true) != manifest_bytes) Damage("catalog manifest changed during group recovery table discovery");
+        return bindings.Finish();
+    }
 
     template <typename Verify>
     void WithRecoveryProofTable(std::string_view table, const CommitOwnerCoverageKey& key, const Verify& verify) const {
@@ -2231,6 +2329,33 @@ void CommitOwnerArtifactIo::VerifyCoverageOwnership(const CommitOwnerRoot& root)
     RequireNoPendingMetadata();
 }
 
+void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root,
+    const CommitOwnerDecisionProof& with_decision) const {
+    if (!with_decision) throw std::invalid_argument("checkpoint coverage requires a checked decision reader");
+    RequireNoPendingMetadata();
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    const auto scratch = MakeRecoveryScratch();
+    std::map<StoreId, std::string> tables;
+    const auto table_binding = impl_->ReadRecoveryTableBindings([&](const Native&, const std::filesystem::path&,
+        std::string_view name, const StoreManifest& manifest, NativeArtifactBindings&) {
+        tables.emplace(manifest.store_id, name);
+    });
+    RecoveryOwnerTrees(objects, label, impl_->scope).VerifyCoverageOwnership(root, scratch,
+        [&](const CommitOwnerCoverageValue& coverage) {
+            const auto table = tables.find(coverage.key.table_epoch);
+            if (table == tables.end()) Damage("checkpoint coverage epoch has no admitted managed table");
+            impl_->WithRecoveryProofTable(table->second, coverage.key, [&](const Native& native_table,
+                const std::filesystem::path& table_path, const StoreManifest& manifest, const Geometry& geometry) {
+                CheckCoverageSource(native_table, table_path, manifest, geometry, coverage);
+            });
+        }, with_decision);
+    if (impl_->ReadRecoveryTableBindings([](const auto&, const auto&, const auto&, const auto&, const auto&) {}) != table_binding)
+        Damage("managed table bindings changed during checkpoint coverage");
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
+}
+
 void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,
     const std::function<void(const CommitGroupSeal&)>& verify) const {
     RequireNoPendingMetadata();
@@ -2265,61 +2390,11 @@ void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source
 
 crypto::Sha256Digest CommitOwnerArtifactIo::ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
     const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table) const {
-    const auto& scope = impl_->scope;
-    NativeArtifactBindings bindings;
-    bindings.Directory("", impl_->root);
-    std::set<StoreId> epochs;
-    const auto scan = [&](const Native& table, const std::filesystem::path& label, std::string_view name) {
-        RequireNoPendingMetadataAt(table, label);
-        const auto bytes = ReadManifestAt(table, label, false);
-        if (!bytes) Damage("missing table manifest during live WAL discovery");
-        const auto manifest = ParseStoreManifest(*bytes);
-        if (manifest.schema.pending) Damage("pending table schema needs metadata recovery before live WAL discovery");
-        RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
-        if (manifest.commit_owner != scope) Damage("table manifest claims another commit owner scope");
-        if (!epochs.insert(manifest.store_id).second) Damage("duplicate table epoch during live WAL discovery");
-        bindings.Manifest(*bytes);
+    return impl_->ReadRecoveryTableBindings([&](const Native& table, const std::filesystem::path& label,
+        std::string_view name, const StoreManifest& manifest, NativeArtifactBindings& bindings) {
         if (visit_table) visit_table(manifest.store_id, name);
         ScanTableWals(table, label, manifest, bindings, visit_frame, visit_wal);
-        if (ReadManifestAt(table, label, false) != bytes) Damage("table manifest changed during live WAL discovery");
-        RequireNoPendingMetadataAt(table, label);
-    };
-
-    if (scope.role == CommitOwnerRole::kStandalone) {
-        scan(impl_->root, impl_->directory, {});
-        return bindings.Finish();
-    }
-
-    RequireNoPendingMetadata();
-    const auto manifest_bytes = ReadManifestBytes(true);
-    if (!manifest_bytes) Damage("missing catalog manifest during live WAL discovery");
-    const auto manifest = ParseDataDirManifest(*manifest_bytes);
-    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
-    if (manifest.commit_owner != scope) Damage("catalog manifest claims another commit owner scope");
-    bindings.Manifest(*manifest_bytes);
-    const auto require_no_swap = [&] {
-        const auto name = std::string(kTableSwapPendingFileName);
-        if (OpenChild(impl_->root, name, false, false, false, true, impl_->directory / name))
-            Damage("pending swap needs metadata recovery before live WAL discovery");
-    };
-    require_no_swap();
-
-    const auto label = impl_->directory / "tables";
-    const auto tables = OpenChild(impl_->root, "tables", true, false, false, true, label);
-    if (tables) {
-        bindings.Directory("tables", tables);
-        for (const auto& name : ManagedTableNames(tables, true)) {
-            const auto table = OpenChild(tables, name, true, false, false, false, label / name);
-            bindings.Directory(name, table);
-            scan(table, label / name, name);
-            RequireChildBinding(tables, table, name, true, label / name);
-        }
-        RequireChildBinding(impl_->root, tables, "tables", true, label);
-    }
-    require_no_swap();
-    RequireNoPendingMetadata();
-    if (ReadManifestBytes(true) != manifest_bytes) Damage("catalog manifest changed during live WAL discovery");
-    return bindings.Finish();
+    });
 }
 
 std::optional<CommitOwnerRootArtifact> CommitOwnerArtifactIo::ReadCanonicalRoot() const {
