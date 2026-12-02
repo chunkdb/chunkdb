@@ -136,6 +136,10 @@ class FeedArchiveReader {
     void Filter(const FeedSlotFilters& filters, const std::vector<std::uint64_t>& partition_floors = {});
     // Applies to the changes read after it.
     void SetEntryBudget(std::size_t budget);
+    // Before reading: chunk generations that `finished` read through this
+    // reader's start resume where it stopped, so their earlier frames are not
+    // replayed. Ignored unless `finished` read every frame through that start.
+    void ContinueFrom(FeedArchiveReader&& finished);
     // An empty result with an exhausted budget can be resumed. A revision
     // included in the stream is read atomically across all its WAL frames.
     [[nodiscard]] std::shared_ptr<const FeedEntry> ScanNext(std::size_t* frame_budget,

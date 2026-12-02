@@ -501,6 +501,7 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     prepared_.reset();
     (void)LeaveExcessQueue();  // The credit wake also serves the next waiter.
     archive_.reset();
+    finished_archive_.reset();
     archive_open_.reset();
     live_.reset();
     claim_.reset();
@@ -745,8 +746,12 @@ bool SlotWatch::Progress(std::uint64_t durable_watermark) {
 }
 void SlotWatch::ArchiveOpen::Read() {
     const auto opening = std::chrono::steady_clock::now();
-    try { reader.emplace(table->ReadFeedArchiveForSlot(name, after)); }
-    catch (const std::exception&) { error = std::current_exception(); }
+    try {
+        reader.emplace(table->ReadFeedArchiveForSlot(name, after));
+        if (finished) reader->ContinueFrom(std::move(*finished));
+    } catch (const std::exception&) { error = std::current_exception(); }
+    // The finished reader and its retention pin end on this thread.
+    finished.reset();
     elapsed = std::chrono::steady_clock::now() - opening;
     ready.store(true, std::memory_order_release);
 }
@@ -754,7 +759,7 @@ bool SlotWatch::OpenArchive() {
     if (!archive_open_) {
         // The request has neither a watch nor a claim. A slow open must
         // not keep a disconnected slot attached to its old owner.
-        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_);
+        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_, std::exchange(finished_archive_, std::nullopt));
         if (const auto notifier = notifier_.lock()) {
             notifier->QueueSlotArchive(*this, archive_open_);
             return false;
@@ -886,8 +891,11 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         }
         if (pending_) return Deliver(Filtered()) || changed;
         cursor_ = archive_->through();
-        archive_.reset();
         joined_ = cursor_.revision >= join_;
+        // Short of the live join point, the next reader starts here and
+        // continues this one: its chunks need not replay their WAL again.
+        if (!joined_) finished_archive_ = std::move(archive_);
+        archive_.reset();
         return true;
     }
     if (!pending_) pending_ = live_->Next();

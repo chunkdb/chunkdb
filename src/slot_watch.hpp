@@ -257,10 +257,13 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         const FeedPosition after{};
         std::atomic<bool> ready{false};
         std::optional<FeedArchiveReader> reader{};
+        // The reader whose pass ended at `after`; the new reader continues it.
+        std::optional<FeedArchiveReader> finished{};
         std::exception_ptr error{};
         std::chrono::steady_clock::duration elapsed{};
-        ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after)
-            : table(std::move(table)), name(std::move(name)), after(after) {}
+        ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after,
+            std::optional<FeedArchiveReader> finished = std::nullopt)
+            : table(std::move(table)), name(std::move(name)), after(after), finished(std::move(finished)) {}
         void Read();
     };
     // The server supplies these wakes at registration. Core-only users still
@@ -391,6 +394,9 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     std::uint64_t join_ = 0, schema_ = 0;
     std::unique_ptr<FeedSubscription> live_;
     std::optional<FeedArchiveReader> archive_;
+    // A pass that ended before the live join point; the next archive open
+    // continues its chunk states instead of replaying them.
+    std::optional<FeedArchiveReader> finished_archive_;
     std::shared_ptr<ArchiveOpen> archive_open_{};
     std::shared_ptr<const FeedEntry> pending_;
     // `pending_` holds the chunks push this watch sends.

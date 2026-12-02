@@ -392,6 +392,54 @@ void AreaReplayBudgetsOnlyDeliveredMessages() {
     assert(refused);
 }
 
+// A slot whose archive pass ends before its live join point opens the next
+// reader at that pass's end. Continuing the finished reader must give the same
+// changes without replaying each chunk's earlier frames again.
+void ContinuedArchiveReaderResumesChunks() {
+    ScopedTempDir dir("chunkdb-feed-reader-continuation");
+    TableCatalog catalog(SlotsConfig(dir.path()));
+    const auto table = CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    std::uint32_t value = 0U;
+    const auto write = [&](ChunkCoord coord, std::size_t count) {
+        auto lease = table->Acquire();
+        for (std::size_t i = 0U; i < count; ++i) txn_test::WriteCounter(lease->store(), coord, ++value);
+    };
+    write({0, 0}, 100U);
+    write({1, 0}, 20U);
+    write({2, 0}, 3U);
+    FeedSlotTestAccess::Sync(*table);
+    auto finished = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
+    std::size_t first_pass = 0U;
+    while (finished.Next()) ++first_pass;
+    assert(first_pass == 123U);
+    const auto through = finished.through();
+    // (0, 0) continues its WAL generation; (1, 0) is archived and starts a
+    // new one; (2, 0) has nothing newer; (3, 0) is first written now.
+    write({0, 0}, 5U);
+    { auto lease = table->Acquire(); lease->store().CheckpointForTests(1, 0); }
+    write({1, 0}, 4U);
+    write({3, 0}, 2U);
+    FeedSlotTestAccess::Sync(*table);
+    auto fresh = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", through);
+    auto continued = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", through);
+    FeedSlotTestAccess::Continue(continued, std::move(finished));
+    // A fresh reader replays the 100 earlier frames of (0, 0) first. The
+    // continued reader returns its first change within a one-frame budget.
+    std::size_t budget = 1U;
+    assert(!FeedSlotTestAccess::Next(fresh, budget) && budget == 0U);
+    budget = 1U;
+    auto entry = FeedSlotTestAccess::Next(continued, budget);
+    assert(entry);
+    std::size_t second_pass = 0U;
+    for (; entry; entry = continued.Next(), ++second_pass) {
+        const auto expected = fresh.Next();
+        assert(expected && expected->position == entry->position);
+        assert(expected->protocol_frame && entry->protocol_frame && *expected->protocol_frame == *entry->protocol_frame);
+    }
+    assert(second_pass == 11U && !fresh.Next());
+}
+
 void WriteTagsInSlotHistory() {
     ScopedTempDir dir("chunkdb-feed-slots-write-tags");
     const auto config = SlotsConfig(dir.path());
@@ -1239,6 +1287,7 @@ int main() {
     MessagesInSlotHistory();
     WriteTagsInSlotHistory();
     AreaReplayBudgetsOnlyDeliveredMessages();
+    ContinuedArchiveReaderResumesChunks();
     ActivationBaseline();
     UnloadedActivation();
     AliasRecovery();

@@ -2,3 +2,4 @@
 - Wake slot sockets as soon as pushes are ready and use indexed slot lookups during delivery. (#140)
 - Let other slot watches continue while a lagging watch reconstructs its earlier WAL history. (#140)
 - Open slot archives off the delivery worker and preserve pending ACKs across definite publication failures and worker restarts. (#140)
+- Continue a lagging slot's archive reader when the durable frontier advances instead of replaying each chunk's earlier WAL frames again. (#140)

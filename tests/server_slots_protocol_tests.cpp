@@ -2250,6 +2250,46 @@ void ManySlotsResumeReplayAndPartialWrites(bool tls) {
     for (const auto& slot : table->ListFeedSlots()) assert(slot.position.revision == expected.back());
 }
 
+// The first archive pass ends at a durable frontier below the live join
+// point. The next reader continues it: the chunk's earlier frames are not
+// replayed, so no turn of the second pass ends without a change.
+void SlotArchiveContinuesBelowJoinPoint(bool tls) {
+    struct Turns : FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::size_t opened = 0U, yields_after_reopen = 0U;
+        void Run(Point point, std::size_t) override {
+            std::lock_guard lock(mutex);
+            if (point == Point::kSlotArchiveReady) ++opened;
+            else if (point == Point::kSlotReplayYield && opened >= 2U) ++yields_after_reopen;
+        }
+    } turns;
+    // Only explicit syncs advance the durable frontier.
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u16) CHUNK 4 x 4");
+    const auto table = harness.catalog->Find("t");
+    writer->Ok("CREATE SLOT 's' ON t");
+    std::vector<std::uint64_t> expected;
+    for (unsigned value = 1U; value <= 160U; ++value) expected.push_back(Set(*writer, value));
+    FeedSlotTestAccess::Sync(*table);
+    for (unsigned value = 161U; value <= 170U; ++value) expected.push_back(Set(*writer, value));
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &turns);
+    Cleanup clear([&] { FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    auto watch = harness.Connect();
+    (void)Start(watch->Command("WATCH t SLOT 's'"));
+    assert(Change(NextChange(*watch)) == expected.front());
+    for (std::size_t i = 1U; i < 160U; ++i) assert(Change(watch->Read()) == expected[i]);
+    FeedSlotTestAccess::Sync(*table);
+    for (std::size_t i = 160U; i < expected.size(); ++i) assert(Change(watch->Read()) == expected[i]);
+    {
+        std::lock_guard lock(turns.mutex);
+        assert(turns.opened == 2U && turns.yields_after_reopen == 0U);
+    }
+    watch->Line("ACK " + std::to_string(expected.back()));
+    watch->Ok("UNWATCH");
+    assert(table->ListFeedSlots().front().position.revision == expected.back());
+}
+
 void LostAndDrop(bool tls) {
     Harness harness(tls, false, 1U, 1h);
     auto writer = harness.Connect(); Create(*writer);
@@ -5511,6 +5551,7 @@ int main(int argc, char** argv) {
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
         run("slot-archive-open-keeps-live-delivery", SlotArchiveOpenDoesNotHoldLiveDelivery);
         run("many-slots-resume-replay-and-partial-writes", ManySlotsResumeReplayAndPartialWrites);
+        run("slot-archive-continues-below-join-point", SlotArchiveContinuesBelowJoinPoint);
         run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);
         run("snapshot-busy-early-writer-reply", SnapshotBusyReportsEarlyWriterReply);
         run("subscriber-reply-diagnostics", SubscriberReplyDiagnostics);

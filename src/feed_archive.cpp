@@ -185,6 +185,8 @@ struct FeedArchiveReader::Impl {
     // A slot watch refuses a change whose frame would exceed its table
     // budget; other readers keep every change.
     std::size_t entry_budget = std::numeric_limits<std::size_t>::max();
+    // Final chunk states kept for a continuing reader.
+    std::size_t kept_state_bytes = 0U;
 
     Impl(const std::filesystem::path& directory, const Geometry& shape, const StoreId& store_id,
          FeedPosition from, std::uint64_t durable, std::shared_ptr<void> retention, FeatureFlags flags,
@@ -735,10 +737,58 @@ struct FeedArchiveReader::Impl {
         cursor.offset += cursor.frame_size;
         Peek(cursor, *opened.file);
         if (cursor.done) {
-            cursor.state = {};
+            if (!KeepFinished(cursor)) cursor.state = {};
             ReleaseArchive(cursor);
         }
         return true;
+    }
+
+    // A captured live generation, or one that continues past the durable
+    // frontier, keeps its final state for a reader that continues this one,
+    // within the entry budget across all such states.
+    bool KeepFinished(const Cursor& cursor) {
+        if (!cursor.movable && cursor.next == 0U) return false;
+        const auto& state = cursor.state;
+        const auto bytes = state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() +
+            (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
+        if (bytes > entry_budget - std::min(entry_budget, kept_state_bytes)) return false;
+        kept_state_bytes += bytes;
+        return true;
+    }
+
+    // Resumes each chunk generation that `finished` read through this
+    // reader's start, instead of replaying its frames from the generation's
+    // first one. Applies only when `finished` read every frame through
+    // exactly this start; the other generations replay as usual.
+    void Continue(Impl& finished) {
+        if (finished.epoch != epoch || !finished.usable || !finished.ready.empty() ||
+            finished.through != position.revision)
+            return;
+        std::map<std::pair<ChunkCoord, std::uint64_t>, Cursor*> read;
+        for (auto& cursor : finished.cursors)
+            if (cursor.done && cursor.loaded && !cursor.state.payload.empty())
+                read.emplace(std::make_pair(cursor.coord, cursor.first), &cursor);
+        bool resumed = false;
+        for (auto& cursor : cursors) {
+            if (cursor.initialized) continue;
+            const auto found = read.find({cursor.coord, cursor.first});
+            if (found == read.end()) continue;
+            auto& source = *found->second;
+            // A generation never loses completed frames; anything else replays from its start.
+            if (source.offset > cursor.limit || (cursor.last != 0U && source.previous > cursor.last)) continue;
+            cursor.initialized = true;
+            cursor.loaded = true;
+            cursor.offset = source.offset;
+            cursor.previous = source.previous;
+            cursor.schema_version = source.schema_version;
+            cursor.state = std::move(source.state);
+            source.state = {};
+            const auto opened = Open(cursor);
+            Peek(cursor, *opened.file);
+            if (cursor.done) ReleaseArchive(cursor);
+            resumed = true;
+        }
+        if (resumed) QueueCursors();
     }
 
     std::shared_ptr<const FeedEntry> Next(std::size_t* frame_budget, std::chrono::steady_clock::time_point deadline) {
@@ -838,6 +888,15 @@ void FeedArchiveReader::Filter(const FeedSlotFilters& filters, const std::vector
 void FeedArchiveReader::SetEntryBudget(std::size_t budget) {
     if (!impl_ || budget == 0U) throw std::logic_error("archive entry budget must be positive");
     impl_->entry_budget = budget;
+}
+void FeedArchiveReader::ContinueFrom(FeedArchiveReader&& finished) {
+    if (!impl_ || impl_->started) throw std::logic_error("an archive reader continues another only before reading");
+    const auto source = std::move(finished.impl_);
+    if (!source) return;
+    // A failure can leave some cursors resumed; the reader is then unusable.
+    impl_->usable = false;
+    impl_->Continue(*source);
+    impl_->usable = true;
 }
 FeedPosition FeedArchiveReader::position() const noexcept { return impl_ ? impl_->position : FeedPosition{}; }
 FeedPosition FeedArchiveReader::through() const noexcept { return impl_ ? FeedPosition{impl_->position.epoch, impl_->through} : FeedPosition{}; }

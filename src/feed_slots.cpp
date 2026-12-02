@@ -297,6 +297,9 @@ void FeedSlotTestAccess::EnableChunkForms(FeedArchiveReader& reader, std::size_t
 void FeedSlotTestAccess::SetEntryBudget(FeedArchiveReader& reader, std::size_t budget) {
     reader.SetEntryBudget(budget);
 }
+void FeedSlotTestAccess::Continue(FeedArchiveReader& reader, FeedArchiveReader&& finished) {
+    reader.ContinueFrom(std::move(finished));
+}
 std::shared_ptr<const FeedEntry> FeedSlotTestAccess::Next(FeedArchiveReader& reader, std::size_t& frame_budget,
     std::chrono::steady_clock::time_point deadline) {
     return reader.ScanNext(&frame_budget, deadline);
