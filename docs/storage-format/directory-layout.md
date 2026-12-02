@@ -32,6 +32,7 @@ data_dir/
     .chunkdb.intents/                  conditional and transaction recovery intents
     .chunkdb.durability/               table-local shared durability log, when marked
       segment-0000000000000001         checked append-only segment
+      settled                         checked recovery position and close certificate, when published
     chunkdb.slots                     persisted feed slots, when present
     chunkdb.index                     checked shard inventory and deletion floor
     .chunkdb.feed/                     archived WALs and base images

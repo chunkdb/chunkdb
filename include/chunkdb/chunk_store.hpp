@@ -2261,7 +2261,7 @@ class ChunkStore {
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
     [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config);
-    void InitializeSnapshotGeneration(bool store_preexisting);
+    [[nodiscard]] std::uint64_t InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
     void FinishSnapshotGenerationWrite();

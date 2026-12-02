@@ -581,16 +581,12 @@ ChunkStore::ChunkStore(StoreConfig config)
         // odd recovery generation, preserving read-only inspection on refusal.
         if (!recover_shared_log) prepare_native_recovery();
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
-        InitializeSnapshotGeneration(store_preexisting);
+        const auto previous_snapshot = InitializeSnapshotGeneration(store_preexisting);
         if (recover_shared_log) {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                 data_dir_, geometry_, store_id_, features_, durability_poisoned_,
-                stats_wal_batch_syncs_, stats_wal_batch_synced_updates_,
-                [this](const auto& wal) {
-                    NoteUnsyncedFile(wal);
-                    NoteUnsyncedDir(wal.parent_path());
-                });
+                stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot);
             prepare_native_recovery();
         }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
@@ -614,6 +610,10 @@ ChunkStore::ChunkStore(StoreConfig config)
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
             config.wal_archive && access_mode_ == AccessMode::kReadWrite);
+        if (shared_durability_log_) {
+            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            shared_durability_log_->PublishRecovered(version_clock_.load(std::memory_order_relaxed) - 1U);
+        }
     } catch (...) {
         // AcquireProcessLock starts the metadata heartbeat. A throwing
         // constructor does not run ChunkStore's destructor, so release the
@@ -733,18 +733,26 @@ void ChunkStore::SyncUnsyncedOnClose() noexcept {
             return;
         }
     }
-    const auto log_failure = [this](const char* error) noexcept {
+    const char* failure_message =
+        "close could not sync writes made without a sync; they may be lost on power loss";
+    const auto log_failure = [this, &failure_message](const char* error) noexcept {
         try {
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "close could not sync writes made without a sync; they may be lost on power loss",
+                failure_message,
                 {{"data_dir", data_dir_.string()}, {"error", error}});
         } catch (...) {
         }
     };
     try {
         WalBarrier();
+        if (shared_durability_log_ && !SnapshotGenerationFailed()) {
+            failure_message = "close could not publish the settled shared durability prefix";
+            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            shared_durability_log_->PublishCleanClose(
+                version_clock_.load(std::memory_order_relaxed) - 1U, snapshot_generation_ + 1U);
+        }
     } catch (const std::exception& e) {
         log_failure(e.what());
     } catch (...) {

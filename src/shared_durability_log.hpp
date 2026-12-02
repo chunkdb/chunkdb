@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <functional>
 #include <istream>
 #include <memory>
 #include <mutex>
@@ -21,6 +20,7 @@ namespace chunkdb {
 
 inline constexpr std::string_view kSharedDurabilityDirectory = ".chunkdb.durability";
 inline constexpr std::string_view kSharedDurabilitySegment = "segment-0000000000000001";
+inline constexpr std::string_view kSharedDurabilitySettled = "settled";
 
 // Prepare the empty log before publishing a manifest that claims it, under
 // exclusive table ownership. May resume a matching empty segment left by
@@ -38,13 +38,15 @@ struct SharedDurabilityWal {
 class SharedDurabilityRecovery {
   public:
     SharedDurabilityRecovery(const std::filesystem::path& table, const Geometry& geometry,
-        const StoreId& epoch, FeatureFlags features);
+        const StoreId& epoch, FeatureFlags features, std::optional<std::uint64_t> previous_snapshot = std::nullopt);
     ~SharedDurabilityRecovery();
     [[nodiscard]] std::vector<ChunkCoord> RedoCoordinates() const;
     [[nodiscard]] SharedDurabilityWal OpenWal(const ChunkCoord& coord,
         std::optional<std::uint64_t> rollback_cut = std::nullopt) const;
     [[nodiscard]] bool has_torn_group() const noexcept;
-    [[nodiscard]] std::uint64_t Recover(const std::function<void(const std::filesystem::path&)>& note_unsynced);
+    [[nodiscard]] bool has_clean_close() const noexcept;
+    [[nodiscard]] std::uint64_t settled_revision() const noexcept;
+    [[nodiscard]] std::uint64_t Recover();
 
   private:
     struct State;
@@ -57,7 +59,11 @@ class SharedDurabilityLog {
     SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-        const std::function<void(const std::filesystem::path&)>& note_unsynced);
+        std::uint64_t previous_snapshot);
+
+    // Called with exclusive table ownership and no active writers.
+    void PublishRecovered(std::uint64_t revision);
+    void PublishCleanClose(std::uint64_t revision, std::uint64_t snapshot);
 
     // The caller owns the chunk lock and retains the bytes until return.
     void Append(const ChunkCoord& coord, std::uint64_t boundary, std::span<const std::uint8_t> frame);
@@ -67,17 +73,20 @@ class SharedDurabilityLog {
 
   private:
     struct Request {
-        ChunkCoord coord;
-        std::uint64_t boundary;
-        std::span<const std::uint8_t> frame;
+        ChunkCoord coord{};
+        std::uint64_t boundary = 0U;
+        std::span<const std::uint8_t> frame{};
         Request* next = nullptr;
         bool committed = false;
+        bool record_attempted = false;
     };
 
     void Submit(Request& request);
-    void WriteGroup(const Request* first);
+    void WriteGroup(Request* first);
+    void PublishSettled(std::uint64_t revision, std::uint64_t snapshot);
 
     const std::filesystem::path path_;
+    const StoreId epoch_;
     const std::uint8_t dims_;
     std::atomic<bool>& fenced_;
     std::atomic<std::uint64_t>& syncs_;
@@ -85,6 +94,8 @@ class SharedDurabilityLog {
     // Only the leader accesses the stream and end after startup.
     WalAppendStream stream_;
     std::uint64_t end_ = 0U;
+    std::uint64_t settled_revision_ = 0U;
+    bool recovery_needs_publication_ = true;
 
     std::mutex mutex_;
     std::condition_variable completed_;
@@ -102,6 +113,8 @@ struct SharedDurabilityLogTestHook {
     virtual void Queued() noexcept = 0;
     virtual void BeforeSync() noexcept = 0;
     virtual void BeforeWalReplace(const std::filesystem::path&) {}
+    virtual void RecoveryScan(std::uint64_t) {}
+    virtual void RecoveryWal(const ChunkCoord&) {}
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;
 #endif
