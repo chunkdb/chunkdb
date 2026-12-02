@@ -233,6 +233,9 @@ struct StoreRuntimeStats {
     std::uint64_t version_clock_extensions = 0;
     std::uint64_t version_clock_extension_us = 0;
     std::uint64_t version_clock_wait_us = 0;
+    // Successful durability steps for appended WAL batches and the mutations they covered.
+    std::uint64_t wal_batch_syncs = 0;
+    std::uint64_t wal_batch_synced_updates = 0;
 };
 
 // Random identity of a data directory, recorded in its manifest.
@@ -1737,6 +1740,8 @@ class ChunkStore {
     std::atomic<std::uint64_t> stats_evictions_{0};
     std::atomic<std::uint64_t> stats_checkpoints_{0};
     std::atomic<std::uint64_t> stats_wal_batch_flushes_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_syncs_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_synced_updates_{0};
     std::atomic<std::uint64_t> stats_unique_loaded_chunks_{0};
     std::atomic<std::uint64_t> stats_wal_open_count_{0};
     std::atomic<std::uint64_t> stats_eviction_snapshot_builds_{0};

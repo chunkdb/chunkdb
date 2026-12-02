@@ -587,6 +587,8 @@ void ChunkStore::FlushWalBatch(
         }
         if (force_sync) {
             SyncWalAppend(chunk->wal_path, first_create ? &wal_parent : nullptr);
+            stats_wal_batch_synced_updates_.fetch_add(chunk->pending_wal_flush_updates, std::memory_order_relaxed);
+            stats_wal_batch_syncs_.fetch_add(1, std::memory_order_relaxed);
         } else {
             NoteUnsyncedFile(chunk->wal_path);
             if (first_create) {

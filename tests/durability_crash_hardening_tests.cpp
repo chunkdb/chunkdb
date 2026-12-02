@@ -556,6 +556,8 @@ void TestWalFirstCreateAfterFileSyncBeforeDirSync() {
         }
         assert(store.GetBlockBits(0, 0) == "01010101");
         assert(!std::filesystem::exists(wal_path));
+        const auto stats = store.RuntimeStats();
+        assert(stats.wal_batch_syncs == 0U && stats.wal_batch_synced_updates == 0U);
     }
     assert(threw);
 
@@ -831,6 +833,8 @@ void TestRejectedWriteAfterWalSyncFailureDoesNotResurrect() {
         }
         assert(threw);
         assert(store.GetBlockBits(0, 0) == "11110000");
+        const auto stats = store.RuntimeStats();
+        assert(stats.wal_batch_syncs == 1U && stats.wal_batch_synced_updates == 1U);
         try {
             store.SetBlockBits(1, 0, "10101010");
             assert(false);
