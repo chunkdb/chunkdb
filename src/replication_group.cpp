@@ -29,6 +29,7 @@
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -59,15 +60,17 @@ std::array<std::uint8_t, Size> ParseHex(std::string_view text) {
     return result;
 }
 
-void CheckMembership(const ReplicationMembership& membership) {
+bool CheckMembership(const ReplicationMembership& membership) {
     if (membership.group == StoreId{} || membership.genesis == crypto::Sha256Digest{})
         Bad("zero group ID or genesis digest");
     if (membership.voters.empty() || membership.voters.size() > kMaxVoters)
         Bad("expected 1 to 64 voters");
     std::set<std::pair<std::string, std::uint16_t>> endpoints;
+    std::set<std::pair<std::string, std::uint16_t>> normalized;
     std::set<std::string_view> users;
     std::string_view previous;
     bool local = false;
+    bool distinct = true;
     for (const auto& voter : membership.voters) {
         if (!IsValidTableName(voter.member) || (!previous.empty() && previous >= voter.member))
             Bad("invalid, unordered or duplicate member ID");
@@ -81,6 +84,7 @@ void CheckMembership(const ReplicationMembership& membership) {
         const auto uri = ParseConnectionUri(voter.endpoint);
         if (!uri.secure || uri.path != "/") Bad("peer endpoints must be chunks:// server URIs");
         auto host = uri.host;
+        std::optional<std::string> mapped;
         in_addr ipv4{};
         in6_addr ipv6{};
         if (inet_pton(AF_INET, host.c_str(), &ipv4) == 1) {
@@ -88,12 +92,11 @@ void CheckMembership(const ReplicationMembership& membership) {
             host.insert(host.begin(), '4');
         } else if (inet_pton(AF_INET6, host.c_str(), &ipv6) == 1) {
             const auto* bytes = reinterpret_cast<const char*>(&ipv6);
+            host.assign(bytes, sizeof(ipv6));
+            host.insert(host.begin(), '6');
             if (IN6_IS_ADDR_V4MAPPED(&ipv6)) {
-                host.assign(bytes + 12U, sizeof(ipv4));
-                host.insert(host.begin(), '4');
-            } else {
-                host.assign(bytes, sizeof(ipv6));
-                host.insert(host.begin(), '6');
+                mapped.emplace(bytes + 12U, sizeof(ipv4));
+                mapped->insert(mapped->begin(), '4');
             }
         } else {
             if (host.find(':') != std::string::npos) Bad("invalid numeric IPv6 peer endpoint");
@@ -102,12 +105,14 @@ void CheckMembership(const ReplicationMembership& membership) {
             if (host.empty()) Bad("invalid peer endpoint");
             host.insert(host.begin(), 'd');
         }
-        if (!endpoints.emplace(std::move(host), uri.port).second)
+        if (!endpoints.emplace(host, uri.port).second)
             Bad("invalid or duplicate peer endpoint");
+        if (!normalized.emplace(mapped ? *mapped : host, uri.port).second) distinct = false;
         previous = voter.member;
         local = local || voter.member == membership.local_member;
     }
     if (!local) Bad("local member is missing from the voter roster");
+    return distinct;
 }
 
 void PutText(std::vector<std::uint8_t>& bytes, std::string_view text) {
@@ -154,80 +159,11 @@ void RequireSettledCut(const std::filesystem::path& root) {
         Bad("resolve pending directory recovery before sealing genesis");
 }
 
-bool ExcludeFromCut(const std::filesystem::path& relative, bool root_entry) {
-    const auto leaf = relative.filename().string();
-    if (leaf == ".chunkdb.lock") return true;
-    if (!root_entry) {
-        return leaf == "chunkdb.snapshot.live" || leaf == "chunkdb.snapshot.changes";
+void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
+    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName}) {
+        if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
+            Bad("directory log or inventory has no bootstrap or membership owner");
     }
-    return leaf == kDataDirManifestFileName || leaf == kReplicationGenesisFileName ||
-        leaf == kReplicationDirectoryLogName || leaf.starts_with("chunkdb.replication.log.tmp.") ||
-        leaf.starts_with("chunkdb.manifest.tmp.") || leaf.starts_with("chunkdb.feature.pending.tmp.") ||
-        leaf.starts_with("chunkdb.replication.pending.tmp.");
-}
-
-void HashNumber(crypto::Sha256& hash, std::uint64_t value) {
-    std::array<std::uint8_t, 8> bytes{};
-    for (auto& byte : bytes) {
-        byte = static_cast<std::uint8_t>(value);
-        value >>= 8U;
-    }
-    hash.Update(bytes);
-}
-
-crypto::Sha256Digest GenesisDigest(const std::filesystem::path& root, const DataDirManifest& manifest, bool sync) {
-    auto baseline = manifest;
-    baseline.features.incompat &= ~kFeatureQuorumFailover;
-    baseline.replication_membership.reset();
-    baseline.replication_log_required = false;
-    const auto envelope = SerializeDataDirManifest(baseline);
-    crypto::Sha256 hash;
-    hash.Update("chunkdb replication genesis v1");
-    HashNumber(hash, envelope.size());
-    hash.Update(envelope);
-    std::vector<std::filesystem::path> directories{root};
-    std::vector<std::pair<std::string, std::filesystem::file_type>> entries;
-    for (auto it = std::filesystem::recursive_directory_iterator(root);
-         it != std::filesystem::recursive_directory_iterator(); ++it) {
-        const auto relative = it->path().lexically_relative(root);
-        const auto name = relative.generic_string();
-        const auto type = it->symlink_status().type();
-        if (ExcludeFromCut(relative, relative.parent_path().empty())) {
-            if (type == std::filesystem::file_type::directory) it.disable_recursion_pending();
-            continue;
-        }
-        if (type != std::filesystem::file_type::directory && type != std::filesystem::file_type::regular)
-            Bad("genesis may contain only regular files and directories");
-        entries.emplace_back(name, type);
-        if (type == std::filesystem::file_type::directory) directories.push_back(it->path());
-    }
-    std::ranges::sort(entries);
-    HashNumber(hash, entries.size());
-    std::array<std::uint8_t, 65536> buffer{};
-    for (const auto& [name, type] : entries) {
-        HashNumber(hash, name.size());
-        hash.Update(name);
-        const bool file = type == std::filesystem::file_type::regular;
-        hash.Update(file ? "F" : "D");
-        if (!file) continue;
-        const auto path = root / name;
-        RequireNoPathLinks(root, name);
-        if (sync) SyncFilePath(path);
-        SharedFileHandle input(path, true);
-        const auto size = input.Size();
-        HashNumber(hash, size);
-        std::uint64_t left = size;
-        while (left != 0U) {
-            const auto got = input.Read(std::span(buffer).first(static_cast<std::size_t>(
-                std::min<std::uint64_t>(left, buffer.size()))));
-            if (got == 0U) Bad("file shortened during genesis verification");
-            hash.Update(std::span(buffer).first(got));
-            left -= got;
-        }
-        if (input.Read(std::span(buffer).first(1U)) != 0U) Bad("file grew during genesis verification");
-    }
-    if (sync) for (auto it = directories.rbegin(); it != directories.rend(); ++it) SyncDirectoryPath(*it);
-    return hash.Finish();
 }
 
 std::vector<std::uint8_t> EncodeDecision(const StoreId& directory, const ReplicationMembership& membership) {
@@ -243,8 +179,12 @@ std::vector<std::uint8_t> EncodeDecision(const StoreId& directory, const Replica
 
 }  // namespace
 
+bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership) {
+    return CheckMembership(membership);
+}
+
 std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership, bool requires_log) {
-    CheckMembership(membership);
+    (void)CheckMembership(membership);
     std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(requires_log ? 2U : 1U)};
     bytes.insert(bytes.end(), membership.group.begin(), membership.group.end());
     bytes.insert(bytes.end(), membership.genesis.begin(), membership.genesis.end());
@@ -268,7 +208,7 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     for (std::size_t i = 0; i < count; ++i)
         membership.voters.push_back({reader.Text(), reader.Text(), reader.Text()});
     if (!reader.End()) Bad("trailing membership bytes");
-    CheckMembership(membership);
+    (void)CheckMembership(membership);
     if (requires_log) *requires_log = version == 2U;
     return membership;
 }
@@ -308,7 +248,7 @@ ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path
         if (membership.voters.size() > kMaxVoters) Bad("too many voters");
     }
     std::ranges::sort(membership.voters, {}, &ReplicationVoter::member);
-    CheckMembership(membership);
+    if (!CheckMembership(membership)) Bad("invalid or duplicate peer endpoint");
     return membership;
 }
 
@@ -332,9 +272,8 @@ std::string PrintReplicationGenesis(const std::filesystem::path& root) {
     RequireSettledCut(root);
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest) Bad("directory manifest disappeared");
-    (void)ReplicationDirectoryLog::Read(root, *manifest, std::nullopt);
     RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
-    return ReplicationDigestHex(GenesisDigest(root, *manifest, false));
+    return ReplicationDigestHex(ReplicationGenesis::Digest(root, *manifest, false));
 }
 
 void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
@@ -350,7 +289,7 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
             return !users->users.contains(voter.user);
         }))
         Bad("the genesis users file must contain every peer user");
-    if (GenesisDigest(root, manifest, false) != requested.genesis)
+    if (ReplicationGenesis::Digest(root, manifest, false) != requested.genesis)
         Bad("directory differs from the requested genesis cut");
 }
 
@@ -358,7 +297,10 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
     const std::filesystem::path& root, const DataDirManifest& directory) {
     const auto bytes = ReadOptionalRegularFile(root / kReplicationGenesisFileName, kMaxMembershipBytes + 28U,
         "replication bootstrap decision");
-    if (!bytes) return std::nullopt;
+    if (!bytes) {
+        if (!directory.replication_membership) RequireNoOrphanedReplicationArtifacts(root);
+        return std::nullopt;
+    }
     if (bytes->size() < 28U || !std::ranges::equal(kDecisionMagic, std::span(*bytes).first(4U)) ||
         ReadLe16(*bytes, 4U) != 1U || ReadLe16(*bytes, 6U) != 0U)
         Bad("invalid bootstrap decision header");
@@ -376,7 +318,10 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
 
 void RequireStandaloneMutation(const std::filesystem::path& root) {
     const auto manifest = ReadDataDirManifest(root);
-    if (!manifest) return;
+    if (!manifest) {
+        RequireNoOrphanedReplicationArtifacts(root);
+        return;
+    }
     const auto decision = ReadFeatureActivationJournal(root);
     if ((manifest->features.incompat & kFeatureQuorumFailover) != 0U ||
         (decision && decision->feature == kFeatureQuorumFailover) ||
@@ -400,7 +345,8 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
     CompleteFeatureActivationJournal(root, journal, &lock);
 }
 
-void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManifest& manifest,
+std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
+    const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending) {
     RequireSettledCut(root);
     const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
@@ -412,7 +358,7 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
     if (log && log->committed() != 0U)
         Bad("committed directory log requires managed apply before startup");
     const auto selected = published ? published : pending ? pending : requested;
-    if (!selected) return;
+    if (!selected) return {};
 
     const bool publish = !published;
     const bool upgrade = !manifest.replication_log_required;
@@ -423,20 +369,30 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
         SyncDirectoryPath(root);
         if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE");
     }
-    if ((upgrade || pending) && GenesisDigest(root, manifest, publish) != selected->genesis)
+    const bool needs_inventory = !log || !log->inventory_digest();
+    ReplicationGenesis sealing;
+    if ((needs_inventory || pending) &&
+        ReplicationGenesis::Digest(root, manifest, publish, needs_inventory ? &sealing : nullptr) != selected->genesis)
         Bad("directory differs from the sealed genesis cut");
     if (log) log->Confirm();
+    if (publish && !pending) {
+        AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
+            true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
+    }
+    if (needs_inventory && log && log->last().index != 0U)
+        Bad("cannot upgrade a nonempty legacy directory log");
+    const auto digest = needs_inventory ? sealing.Publish(root) : *log->inventory_digest();
+    if (needs_inventory) {
+        if (log) log->UpgradeGenesis(digest);
+        else ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
+    }
+    auto inventory = ReplicationGenesis::Read(root, manifest, digest);
     if (upgrade) {
         auto replacement = manifest;
         replacement.replication_membership = selected;
         replacement.replication_log_required = true;
         const auto manifest_bytes = SerializeDataDirManifest(replacement);
-        if (publish && !pending) {
-            AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
-                true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
-            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
-        }
-        if (!log) ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
         AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false, {},
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE");
@@ -456,6 +412,8 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
     CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName);
+    CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
+    return inventory;
 }
 
 ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value)

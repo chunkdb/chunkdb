@@ -1587,7 +1587,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         } else if (requested_membership && !group_decision && !directory.replication_membership) {
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
-        AdmitReplicationMembership(config_.data_dir, directory, requested_membership, group_decision);
+        resources_->replication_genesis_ = AdmitReplicationMembership(
+            config_.data_dir, directory, requested_membership, group_decision);
         replication_group_ = std::make_unique<ReplicationGroup>(std::move(directory.replication_membership));
     }
     if (!writable) {

@@ -19,4 +19,4 @@
 | `0x1000` | `secondary_indexes` | Directory: index activation. Tables: index definitions and derived runs. | Before the feature was enabled. |
 | `0x2000` | `catalog_apply` | Directory: `chunkdb.follow`, the upstream catalog position of APPLY CATALOG. | Before the feature was enabled. |
 | `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |
-| `0x8000` | `quorum_failover` | Directory: sealed genesis decision, persisted replication membership and the required log for membership version 2. | Before publication of the checked feature activation decision for a binary without `quorum_failover`. Before the membership upgrade for a binary that supports only membership version 1. |
+| `0x8000` | `quorum_failover` | Directory: sealed genesis decision, persisted replication membership, directory log and sealed genesis inventory. | Before publication of the checked feature activation decision for a binary without `quorum_failover`. Before a membership or log format upgrade for a binary that only understands the previous format. |

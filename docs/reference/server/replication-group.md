@@ -38,7 +38,7 @@ The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax
 
 After membership is published, restart with the data directory, SCRAM authentication, and a `chunks://` listener with a valid certificate and key. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. A crash that leaves an activation bit alone can be resumed with the bootstrap flags. A surviving bootstrap decision resumes without those flags. A managed member always holds the exclusive writer lock. [Replication group bootstrap durability](../../durability/replication-group.md)
 
-Keep `chunkdb.replication.log` with the member's data directory. Once membership has been upgraded, startup checks the local log and table manifests without recomputing the full genesis digest. A missing or invalid required file prevents startup. Check the directory with `chunkdb_verify` if startup reports damage. Peers can authenticate while log transfer and snapshot installation are pending. [Managed directory log durability](../../durability/replication-group.md)
+Keep `chunkdb.replication.log` and `chunkdb.replication.inventory` with the member's data directory. Routine startup checks the sealed file names, lengths and metadata. Reads check the image and WAL contents as they load chunks. A missing or invalid required file prevents startup. Check the directory with `chunkdb_verify` if startup or a read reports damage. An upgraded roster can retain a legacy endpoint alias. Log append stays fenced for such a roster. [Managed directory log durability](../../durability/replication-group.md)
 
 ## Inspect membership
 

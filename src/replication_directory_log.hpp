@@ -34,13 +34,15 @@ class ReplicationDirectoryLog {
     ReplicationDirectoryLog& operator=(ReplicationDirectoryLog&&) noexcept = default;
 
     static void Initialize(const std::filesystem::path& root, const StoreId& directory,
-        const ReplicationMembership& membership);
+        const ReplicationMembership& membership, const crypto::Sha256Digest& inventory);
     [[nodiscard]] static std::optional<ReplicationDirectoryLog> Read(const std::filesystem::path& root,
         const DataDirManifest& manifest, const std::optional<ReplicationMembership>& pending);
 
     [[nodiscard]] DirectoryLogPosition last() const;
     [[nodiscard]] std::uint64_t committed() const;
     [[nodiscard]] std::span<const DirectoryLogEntry> entries() const;
+    [[nodiscard]] const std::optional<crypto::Sha256Digest>& inventory_digest() const;
+    void UpgradeGenesis(const crypto::Sha256Digest& inventory);
 
     // Startup confirms a replacement that may have survived before directory sync.
     void Confirm();
@@ -55,16 +57,18 @@ class ReplicationDirectoryLog {
     ReplicationDirectoryLog(std::filesystem::path path, const StoreId& directory,
         const ReplicationMembership& membership);
     void RequireUsable() const;
-    void Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed);
+    void Publish(std::span<const DirectoryLogEntry> entries, std::uint64_t committed,
+        const crypto::Sha256Digest& inventory);
 
     std::filesystem::path path_;
     StoreId directory_{};
     crypto::Sha256Digest membership_digest_{};
-    crypto::Sha256Digest genesis_tables_{};
+    std::optional<crypto::Sha256Digest> inventory_digest_{};
     std::vector<DirectoryLogEntry> entries_{};
     std::uint64_t committed_ = 0;
     bool confirmed_ = false;
     bool uncertain_ = false;
+    bool can_append_ = false;
 };
 
 }  // namespace chunkdb

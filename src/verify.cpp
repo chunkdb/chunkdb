@@ -35,6 +35,7 @@
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
@@ -1332,13 +1333,21 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         }
     }
     const auto replication_log_path = data_dir / chunkdb::kReplicationDirectoryLogName;
-    if ((manifest && manifest->replication_log_required) || Present(replication_log_path)) {
+    const auto replication_inventory_path = data_dir / chunkdb::kReplicationInventoryName;
+    if ((manifest && manifest->replication_log_required) || Present(replication_log_path) ||
+            Present(replication_inventory_path)) {
         ++counters->checked;
         try {
             if (!manifest) throw std::runtime_error("directory log has no valid data-directory manifest");
             const auto log = chunkdb::ReplicationDirectoryLog::Read(data_dir, *manifest, replication_pending);
-            if (!log) throw std::runtime_error("directory log disappeared during verification");
-            if (log->committed() != 0U) {
+            if (!log && !manifest->replication_membership && !replication_pending)
+                throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
+            if (log && log->inventory_digest())
+                (void)chunkdb::ReplicationGenesis::Read(data_dir, *manifest, *log->inventory_digest(), true);
+            else
+                Report(counters, false, "replication_inventory_pending", replication_inventory_path,
+                    "genesis inventory requires a managed server start to finish publication");
+            if (log && log->committed() != 0U) {
                 Report(counters, false, "replication_apply_pending", replication_log_path,
                     "committed directory log entries require managed apply");
             }
@@ -1354,6 +1363,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
             name == chunkdb::kTableSwapPendingFileName || name == chunkdb::kReplicationGenesisFileName ||
             name == chunkdb::kReplicationDirectoryLogName ||
+            name == chunkdb::kReplicationInventoryName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
             continue;
         }

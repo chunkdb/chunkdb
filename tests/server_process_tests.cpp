@@ -45,6 +45,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "feature_activation_records.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "server_slots_test_utils.hpp"
 #include "store_manifest.hpp"
@@ -833,7 +834,8 @@ void TestReplicationTransport(const std::string& binary) {
                 continue;
             }
             const auto name = it->path().lexically_relative(data);
-            if (name == kDataDirManifestFileName || name == kReplicationDirectoryLogName) continue;
+            if (name == kDataDirManifestFileName || name == kReplicationDirectoryLogName ||
+                name == kReplicationInventoryName) continue;
             if (it->is_directory()) files.emplace(name, std::nullopt);
             else {
                 assert(it->is_regular_file());
@@ -892,6 +894,7 @@ void TestReplicationTransport(const std::string& binary) {
     assert(files_at_cut() == seed_files);
     const auto published_manifest = ReadFile(DataDirManifestPath(data));
     const auto published_log = ReadFile(data / kReplicationDirectoryLogName);
+    const auto published_inventory = ReadFile(data / kReplicationInventoryName);
     {
         ServerProcess managed(binary, data, tls_options);
         check_serving(managed.port());
@@ -901,6 +904,7 @@ void TestReplicationTransport(const std::string& binary) {
     assert(files_at_cut() == seed_files);
     assert(ReadFile(DataDirManifestPath(data)) == published_manifest);
     assert(ReadFile(data / kReplicationDirectoryLogName) == published_log);
+    assert(ReadFile(data / kReplicationInventoryName) == published_inventory);
     auto baseline = *ReadDataDirManifest(data);
     baseline.features.incompat &= ~kFeatureQuorumFailover;
     baseline.replication_membership.reset();
