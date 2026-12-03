@@ -1,8 +1,7 @@
 # Backup stream
 
 BACKUP TO and BACKUP STREAM capture a common cut of the table data in a multi-table catalog. The directory reply and stream file still enumerate one epoch and revision per table.
-For each table with `shared_durability_log`, the file inventory includes a materialized native WAL cut and its checked certificate. [Shared durability log](../storage-format/shared-durability-log.md)
-Clients that validate the inventory's path names need to admit the shared durability artifacts. Use BACKUP TO when a stream client rejects these paths. [Backup stream file inventory](../storage-format/backup-stream-file.md)
+For each table with `shared_durability_log`, the stream uses a synced copy of its native files through the cut, encoded as native WAL. The file inventory is compatible with existing stream clients. Restored streamed tables use native WAL. Use BACKUP TO to retain the shared durability feature in a backup. [Backup stream file inventory](../storage-format/backup-stream-file.md)
 
 Send `BACKUP STREAM\r\n` on an authenticated session (or after HELLO 3 with auth none) and wait for the complete reply before sending another request.
 Admission and preparation failures use an ordinary error reply.

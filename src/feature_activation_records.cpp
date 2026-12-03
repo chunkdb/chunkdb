@@ -162,6 +162,20 @@ Participants ValidateParticipants(const std::filesystem::path& root, const Featu
     }
     return result;
 }
+
+bool EligibleForSharedDurability(const StoreManifest& manifest) {
+    return !manifest.follower && DecodeTableOptions(manifest.options).durability_mode == DurabilityMode::kFsyncWal;
+}
+
+void PrepareSharedDurabilityParticipants(const std::filesystem::path& root,
+    const FeatureActivationJournal& journal, const Participants& participants) {
+    if (journal.feature != kFeatureSharedDurabilityLog) return;
+    for (std::size_t i = 0; i < journal.tables.size(); ++i) {
+        const auto& manifest = participants.tables[i];
+        if (EligibleForSharedDurability(manifest) && (manifest.features.incompat & journal.feature) == 0U)
+            InitializeSharedDurabilityLog(root / "tables" / journal.tables[i].name, manifest.store_id, manifest.geometry.dims);
+    }
+}
 }  // namespace
 
 std::vector<std::uint8_t> EncodeFeatureActivationJournal(const FeatureActivationJournal& journal) {
@@ -212,8 +226,9 @@ void ValidateFeatureActivationJournal(const std::filesystem::path& root, const F
 }
 
 void WriteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal, bool* published) {
-    ValidateFeatureActivationJournal(root, journal);
+    const auto participants = ValidateParticipants(root, journal);
     if (ReadFeatureActivationJournal(root)) Bad("a decision is already pending");
+    PrepareSharedDurabilityParticipants(root, journal, participants);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE");
     AtomicWrite(root / kFeaturePendingFileName, EncodeFeatureActivationJournal(journal), true, true,
         published, "CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision);
@@ -227,6 +242,11 @@ void CompleteFeatureActivationJournal(const std::filesystem::path& root, const F
     auto participants = ValidateParticipants(root, journal);
     const auto decision = ReadFeatureActivationJournal(root);
     if (!decision || *decision != journal) Bad("decision identity changed");
+    // A process restart can see a rename that never reached stable storage.
+    // Make the decision durable before publishing any participant.
+    SyncFilePath(root / kFeaturePendingFileName);
+    SyncDirectoryPath(root);
+    PrepareSharedDurabilityParticipants(root, journal, participants);
     if (journal.feature == kFeatureCommitGroups) {
         if (!exclusive_lock) Bad("group activation requires its native exclusive owner");
         CommitOwnerBootstrap::CompleteFeatureOwner(root, *exclusive_lock);
@@ -245,15 +265,13 @@ void CompleteFeatureActivationJournal(const std::filesystem::path& root, const F
         auto& manifest = participants.tables[i];
         const auto table = root / "tables" / journal.tables[i].name;
         if (shared_log) {
-            if (manifest.follower || DecodeTableOptions(manifest.options).durability_mode != DurabilityMode::kFsyncWal)
-                continue;
+            if (!EligibleForSharedDurability(manifest)) continue;
             // Finish a possibly interrupted manifest sync. An earlier
             // activation may already have admitted appends to this log.
             if ((manifest.features.incompat & journal.feature) != 0U) {
                 SyncDirectoryPath(table);
                 continue;
             }
-            InitializeSharedDurabilityLog(table, manifest.store_id, manifest.geometry.dims);
         }
         manifest.features.incompat |= journal.feature;
         if (journal.feature == kFeatureCommitGroups) manifest.commit_owner = journal.commit_owner;

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
@@ -11,12 +12,14 @@
 #endif
 
 #include "chunk_store_internal.hpp"
+#include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
+#include "shared_durability_log.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -526,6 +529,69 @@ void SharedDurabilityActivation(const std::string& executable) {
     }
 }
 
+void SharedDurabilityPreparationAndDecisionSync(bool obstruct_preparation) {
+    test::ScopedTempDir dir("chunkdb-shared-log-feature-preparation");
+    CatalogConfig config;
+    config.data_dir = std::filesystem::canonical(dir.path());
+    config.shared_durability_log_for_new_tables = false;
+    const auto alpha = config.data_dir / "tables" / "alpha";
+    const auto beta = config.data_dir / "tables" / "beta";
+    const auto decision = config.data_dir / kFeaturePendingFileName;
+    const auto obstruction = beta / kSharedDurabilityDirectory;
+    const GeometryConfig geometry{1U, 1U, 2U, 2U, 8U};
+    TableOptions options;
+    options.durability_mode = DurabilityMode::kFsyncWal;
+    {
+        TableCatalog catalog(config);
+        const auto first = catalog.Create("alpha", geometry, options);
+        const auto second = catalog.Create("beta", geometry, options);
+        if (obstruct_preparation) {
+            Save(obstruction, {1U});
+            Reject([&] { (void)catalog.EnableFeature("shared_durability_log"); }, kSharedDurabilityDirectory);
+            assert(!std::filesystem::exists(decision));
+            assert(std::filesystem::exists(alpha / kSharedDurabilityDirectory / kSharedDurabilitySegment));
+            assert((ReadStoreManifest(alpha)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+            assert((ReadStoreManifest(beta)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+            assert(std::filesystem::remove(obstruction));
+        }
+        for (const auto& table : {first, second}) {
+            const auto lease = table->Acquire();
+            assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+            lease->store().SetBlockBits(0, 0, "10101010");
+        }
+        txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", "1");
+        Reject([&] { (void)catalog.EnableFeature("shared_durability_log"); }, "feature activation may be applied");
+        assert(std::filesystem::exists(decision));
+        assert((ReadStoreManifest(alpha)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+        assert((ReadStoreManifest(beta)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+    }
+    std::atomic<bool> file_synced{false};
+    std::atomic<bool> decision_synced{false};
+    struct ResetObservers {
+        ~ResetObservers() {
+            SetDirectorySyncObserverForTests({});
+            SetFileSyncObserverForTests({});
+        }
+    } reset;
+    SetFileSyncObserverForTests([&](const auto& path) {
+        if (path == decision) file_synced = true;
+    });
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == config.data_dir && file_synced) decision_synced = true;
+        if ((path == alpha || path == beta) && (ReadStoreManifest(path)->features.incompat & kFeatureSharedDurabilityLog) != 0U)
+            assert(decision_synced);
+    });
+    TableCatalog catalog(config);
+    SetDirectorySyncObserverForTests({});
+    SetFileSyncObserverForTests({});
+    assert(decision_synced && !std::filesystem::exists(decision));
+    for (const auto* name : {"alpha", "beta"}) {
+        const auto lease = catalog.Require(name)->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+        assert(lease->store().GetBlockBits(0, 0) == "10101010");
+    }
+}
+
 void BootstrapCrashRecovery(const std::string& executable) {
     for (const char* point : {"CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_BEFORE_PUBLISH_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_AFTER_PUBLISH_ONCE", "CHUNKDB_FAILPOINT_FEATURE_ACTIVATION_SYNC_FAIL_ONCE"}) {
@@ -663,4 +729,6 @@ int main(int argc, char** argv) {
     assert(argc == 1);
     RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); WriteTagsActivation(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
     SharedDurabilityActivation(argv[0]);
+    SharedDurabilityPreparationAndDecisionSync(false);
+    SharedDurabilityPreparationAndDecisionSync(true);
 }

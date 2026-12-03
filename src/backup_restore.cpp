@@ -1582,12 +1582,21 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     const auto backup = std::filesystem::canonical(source);
 #endif
     const auto target = CanonicalBackupPath(destination);
+    const auto source_record = ReadBackupRecord(backup);
+    if (!archive.empty()) {
+        for (const auto& cut : source_record.tables) {
+            const auto relative = std::filesystem::path("tables") / cut.name;
+            RequireNoPathLinks(backup, relative / "table.manifest");
+            const auto table = ReadStoreManifest(backup / relative);
+            if (table && (table->features.incompat & kFeatureSharedDurabilityLog) != 0U)
+                throw std::invalid_argument("WAL archive restore requires a backup without shared_durability_log");
+        }
+    }
     RevisionRestoreDestination revision_destination;
     if (guarded_restore) {
         RequireDisjointBackupPaths(archive, target);
         revision_destination = GuardRevisionRestore(backup, target, point.hook);
     }
-    const auto source_record = ReadBackupRecord(backup);
     if (revision_destination.claim.installed) {
         const auto& identity = revision_destination.claim.identity;
         if (!identity || ArchiveRestoreRequestIdentity(source_record, backup, archive, point, identity->seal) != identity->request)
@@ -1600,13 +1609,6 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     }
     std::uint64_t snapshot_time_ms = 0U;
     ValidateBackupInventory(backup, source_record, point.until_ms ? &snapshot_time_ms : nullptr);
-    if (!archive.empty()) {
-        for (const auto& cut : source_record.tables) {
-            const auto table = ReadStoreManifest(backup / "tables" / cut.name);
-            if (table && (table->features.incompat & kFeatureSharedDurabilityLog) != 0U)
-                throw std::invalid_argument("WAL archive restore requires a backup without shared_durability_log");
-        }
-    }
     auto record = source_record;
     std::optional<ArchiveRestorePlan> archive_plan;
     if (!archive.empty()) {

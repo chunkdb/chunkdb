@@ -82,7 +82,7 @@ class SharedDurabilityLog {
 
     // One maintenance task, or exclusive close, owns reclamation. Between
     // these calls it completes producers and syncs their WALs in the barrier.
-    [[nodiscard]] bool BeginReclamation();
+    [[nodiscard]] bool BeginReclamation(bool under_pressure);
     void RetirePrefix(std::uint64_t revision);
     void FinishRetiredUnlinks();
 
@@ -148,10 +148,12 @@ struct SharedDurabilityLogTestHook {
     virtual void BeforeSync() noexcept = 0;
     virtual void BeforeWalReplace(const std::filesystem::path&) {}
     virtual void RecoveryScan(std::uint64_t) {}
+    virtual void BeforeReadOnlyCertificate() {}
     virtual void RecoveryWal(const ChunkCoord&) {}
     virtual std::uint64_t SegmentTargetBytes(std::uint64_t target) const noexcept { return target; }
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;
+void RunSharedDurabilityReadOnlyCertificateHook();
 #endif
 
 }  // namespace chunkdb

@@ -226,6 +226,7 @@ struct RunRequest {
     // the output is parsed.
     std::string record_prefix;
     std::string_view profile{};
+    bool native_wal = false;
 };
 
 struct ExitStatus {

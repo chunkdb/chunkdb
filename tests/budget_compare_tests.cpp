@@ -128,6 +128,8 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                         {"chunk_width_blocks", I(3)},
                         {"chunk_height_blocks", I(3)},
                         {"results", rows}});
+    if (profile == "fsync-wal-world")
+        report.Set("wal_durability_path", S(build == "after" ? "shared-durability-log" : "native-wal"));
     return Obj({{"pair", I(seed - 1336)},
                 {"order", I((seed % 2 == 1) == (build == "before") ? 1 : 2)},
                 {"report", report},
@@ -490,6 +492,21 @@ void TestWalWorldProfileGatesThroughput() {
     check(199, 1250, 0.75, false);
     check(200, 1251, 0.75, false);
     check(200, 1250, 0.76, false);
+
+    for (const auto* wrong_side : {"before", "after"}) {
+        const auto mislabeled = RunMain({"--runs", "2", "--profiles", "fsync-wal-world", "--json", "-"},
+            I(200), {}, false, [=](const bc::RunRequest& request, Value& report) {
+                if (request.build_dir == "after") At(Row(report, 0), "system").Set("engine_wal_batch_syncs", I(1250));
+                if (request.build_dir == wrong_side)
+                    report.Set("wal_durability_path", S(request.build_dir == "before" ? "shared-durability-log" : "native-wal"));
+            });
+        assert(mislabeled.status == 1);
+        const auto report = bc::ParseJson(mislabeled.out);
+        const auto& row = At(At(report, "profiles").Items().front(), "results").Items().front();
+        const auto& targets = At(row, "shared_durability_targets");
+        assert(At(targets, "native_baseline").AsBool() == (std::string_view(wrong_side) != "before"));
+        assert(At(targets, "shared_durability_candidate").AsBool() == (std::string_view(wrong_side) != "after"));
+    }
 }
 
 void TestDefaultFifteenAlternatingPairsAndWatch() {
@@ -887,6 +904,7 @@ void TestRunOnceWalWorldCommandAndValidation() {
     request.seed = 1337;
     request.record_prefix = (directory / "fsync-wal-world-pair01-before").string();
     request.profile = "fsync-wal-world";
+    request.native_wal = true;
     auto run = std::make_shared<FakeRun>();
     const Value report = At(Sample("before", "fsync-wal", 5000, 16, 2048, 1337, I(100), request.profile), "report");
     run->stdout_text = bc::DumpJson(report);
@@ -901,6 +919,13 @@ void TestRunOnceWalWorldCommandAndValidation() {
     assert(Option(run->command, "--clients", "") == "16");
     assert(Option(run->command, "--server-workers", "") == "16");
     assert(run->command.back() == "--system-stats");
+    assert(std::find(run->command.begin(), run->command.end(), "--no-shared-durability-log") != run->command.end());
+
+    auto no_path = report;
+    no_path.Erase("wal_durability_path");
+    run->stdout_text = bc::DumpJson(no_path);
+    assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),
+        "requires wal_durability_path from the spawned table"));
 
     const auto reject_stats = [&](const Value& invalid) {
         run->stdout_text = bc::DumpJson(invalid);

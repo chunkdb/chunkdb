@@ -21,6 +21,7 @@
 namespace chunkdb {
 
 class SharedFileInput;
+class SharedFileHandle;
 struct StatementLogInfo;
 
 inline constexpr std::string_view kBackupMarkerName = "chunkdb.backup";
@@ -183,9 +184,12 @@ void RequireNotBackupDirectory(const std::filesystem::path& path, AccessMode acc
     const std::filesystem::path& relative_path, const BackupCancel& cancelled = {});
 // Copies exactly size bytes in bounded blocks and returns their inventory.
 // The source may grow afterwards; shortening its required prefix is damage.
+using BackupFileProducer = std::function<void(SharedFileHandle&,
+    const std::function<void(std::span<const std::uint8_t>)>&)>;
 [[nodiscard]] BackupFileRecord CopyBackupFile(const std::filesystem::path& source,
     const std::filesystem::path& root, const std::filesystem::path& relative_path,
-    std::uint64_t size, const BackupCancel& cancelled = {}, BackupTestHook* hook = nullptr);
+    std::uint64_t size, const BackupCancel& cancelled = {}, BackupTestHook* hook = nullptr,
+    const BackupFileProducer& produce = {});
 // Reads only a pinned prefix, permitting replacement of its live name.
 [[nodiscard]] std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source,
     std::uint64_t size, const BackupCancel& cancelled = {});

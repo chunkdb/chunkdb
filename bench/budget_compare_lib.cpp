@@ -516,6 +516,11 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
     if (!complete) {
         Fail(ErrorKind::kValue, "Benchmark scenario set is incomplete or duplicated");
     }
+    if (profile == kWalWorldProfile) {
+        const auto path = GetOr(report, "wal_durability_path");
+        if (!PyEqual(path, S("native-wal")) && !PyEqual(path, S("shared-durability-log")))
+            Fail(ErrorKind::kValue, "Benchmark fsync-wal-world requires wal_durability_path from the spawned table");
+    }
     for (const Value& row : rows.Items()) {
         if (!PyEqual(GetOr(row, "completed_requests"), requests)) {
             Fail(ErrorKind::kValue, "Benchmark request count mismatch");
@@ -912,6 +917,14 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     bool any_regression = false;
     const bool wal_world = name.AsString() == kWalWorldProfile;
     const bool sharing_gate = gate_shared_durability && wal_world;
+    const auto uses_path = [&](std::string_view side, std::string_view path) {
+        for (const auto& sample : Iterate(GetItem(samples, side))) {
+            if (!PyEqual(GetOr(GetItem(sample, "report"), "wal_durability_path"), S(std::string(path)))) return false;
+        }
+        return true;
+    };
+    if (wal_world && !sharing_gate && !(uses_path("before", "native-wal") && uses_path("after", "native-wal")))
+        Fail(ErrorKind::kValue, "The fsync-wal-world noise control requires native WAL on both sides");
     bool sharing_failed = false;
     for (const std::string_view scenario : ScenarioNames(name.AsString())) {
         Value before = SummarizeSide(GetItem(samples, "before"), scenario, wal_world);
@@ -924,14 +937,16 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
         const Value& regression = GetItem(paired, "regression");
         Value targets;
         if (sharing_gate) {
-            const bool native_baseline = !Greater(GetItem(GetItem(before, "wal_changed_writes_per_sync"), "max"), I(1));
+            const bool native_baseline = uses_path("before", "native-wal");
+            const bool shared_candidate = uses_path("after", "shared-durability-log");
             const bool writes = !Less(GetItem(GetItem(after, "wal_changed_writes_per_sync"), "median"), I(4));
             const bool throughput = !Less(GetItem(paired, "median_ratio"), I(2));
             const bool p99 = !Greater(GetItem(GetItem(after, "p99_ms"), "median"),
                 GetItem(GetItem(before, "p99_ms"), "median"));
-            sharing_failed = !(native_baseline && writes && throughput && p99);
+            sharing_failed = !(native_baseline && shared_candidate && writes && throughput && p99);
             targets = Value::Object();
             targets.Set("native_baseline", Value::Bool(native_baseline));
+            targets.Set("shared_durability_candidate", Value::Bool(shared_candidate));
             targets.Set("at_least_four_writes_per_sync", Value::Bool(writes));
             targets.Set("at_least_double_throughput", Value::Bool(throughput));
             targets.Set("p99_no_worse", Value::Bool(p99));
@@ -1272,8 +1287,8 @@ std::string RenderMarkdown(const Value& report) {
                 Metric(GetItem(before, "wal_changed_writes_per_sync"), 3) + " / " +
                 Metric(GetItem(after, "wal_changed_writes_per_sync"), 3) + ".");
             if (row.Find("shared_durability_targets"))
-                lines.push_back("The comparison also requires a native WAL baseline, at least four changed writes "
-                    "per durability sync, twice the requests/s and p99 no worse.");
+                lines.push_back("The comparison requires native WAL before, shared durability after, at least four changed "
+                    "writes per durability sync, twice the requests/s and p99 no worse.");
             lines.push_back("");
         }
         lines.push_back(
@@ -1802,6 +1817,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
                                         "error",
                                         "--output",
                                         "json"};
+    if (request.native_wal) command.push_back("--no-shared-durability-log");
     if (wal_world) command.push_back("--system-stats");
     if (request.watch && !request.watch->empty()) {
         command.push_back("--watch");
@@ -1877,7 +1893,7 @@ constexpr std::string_view kHelp =
     "\n"
     "Alternate builds for 15 runs per profile by default. The relaxed and optional\n"
     "fsync-wal-world profiles gate the upper 95% paired-bootstrap median-ratio bound\n"
-    "at a 5% drop. The fsync-wal-world comparison also requires a native WAL baseline,\n"
+    "at a 5% drop. The fsync-wal-world comparison runs native WAL before and requires shared durability after,\n"
     "at least four changed writes per sync, twice the requests/s and p99 no worse.\n"
     "The fsync-wal profile is reported only. Use --noise-floor with\n"
     "the same binary twice at the start of each window. Source comparisons require\n"
@@ -2485,6 +2501,7 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
                     request.keyspace = profile.keyspace;
                     request.seed = 1337 + run;
                     request.profile = profile.name;
+                    request.native_wal = profile.name == kWalWorldProfile && (side == "before" || options.noise_floor);
                     if (side == "after" || watch_both) {
                         request.watch = options.watch;
                     }

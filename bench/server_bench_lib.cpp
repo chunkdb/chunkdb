@@ -52,6 +52,7 @@
 #include "user_registry.hpp"
 #include "sectioned_chunk_form.hpp"
 #include "store_manifest.hpp"
+#include "feature_flags.hpp"
 #include "server_bench_system.hpp"
 #include "server_request_timing.hpp"
 #include "server_receive_spin.hpp"
@@ -2685,6 +2686,8 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (!args.archive_dir.empty() && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--archive-dir requires --server-mode spawn");
+    if (!args.shared_durability_log_for_new_tables && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--no-shared-durability-log requires --server-mode spawn");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
         args.with_metadata != "schema" && args.with_metadata != "both") throw std::invalid_argument("invalid --with value");
     if (args.watch_mode != "ordinary" && args.watch_mode != "progress" &&
@@ -2861,6 +2864,7 @@ std::string UsageText() {
         << "  --system-stats                   report-only: process and machine counters of each window\n"
         << "                                   except takeover, plus engine counters, WAL flush and sync ratios,\n"
         << "                                   and close time in spawn mode\n"
+        << "  --no-shared-durability-log       use native WAL for new fsync-wal tables in spawn mode\n"
         << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
         << "                                   idle until it ends; an external server's\n"
@@ -3059,6 +3063,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--system-stats") {
             args.system_stats = true;
+            continue;
+        }
+        if (arg == "--no-shared-durability-log") {
+            args.shared_durability_log_for_new_tables = false;
             continue;
         }
         if (arg == "--idle-connections") {
@@ -3261,12 +3269,18 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             .allow_multiple_processes = false,
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
+        catalog_config.shared_durability_log_for_new_tables = args.shared_durability_log_for_new_tables;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);
         }
         catalog = std::make_shared<TableCatalog>(std::move(catalog_config));
-        (void)catalog->Create("default", store_config.geometry, catalog->default_options());
+        const auto table = catalog->Create("default", store_config.geometry, catalog->default_options());
+        if (store_config.durability_mode == DurabilityMode::kFsyncWal) {
+            const auto lease = table->Acquire();
+            report.wal_durability_path = (lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U
+                ? "shared-durability-log" : "native-wal";
+        }
 
         // With a user, the spawned server requires logins and that user is
         // its first administrator.
@@ -3418,6 +3432,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (!report.durability_mode.empty()) {
         out << "durability_mode=" << report.durability_mode << "\n";
     }
+    if (!report.wal_durability_path.empty()) out << "wal_durability_path=" << report.wal_durability_path << "\n";
     if (!report.archive_dir.empty()) out << "archive_dir=" << report.archive_dir << "\n";
     if (report.active_clients < report.requested_clients) {
         out << "some clients were idle due to requests distribution\n";
@@ -3535,6 +3550,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"keyspace\":" << report.keyspace << ",";
     out << "\"seed\":" << report.seed << ",";
     out << "\"durability_mode\":\"" << JsonEscape(report.durability_mode) << "\",";
+    if (!report.wal_durability_path.empty())
+        out << "\"wal_durability_path\":\"" << JsonEscape(report.wal_durability_path) << "\",";
     out << "\"watch\":\"" << JsonEscape(report.watch) << "\",";
     out << "\"keepalive\":\"on\",";
     out << "\"chunk_lock_mode\":\"" << JsonEscape(report.chunk_lock_mode) << "\",";

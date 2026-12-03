@@ -44,7 +44,7 @@ A crash can leave a tentative native frame with no log record at all. Crash reco
 
 At the 64 MiB target, the maintenance worker waits for the current group, syncs the successor header, and publishes an updated `settled` record naming the successor. The old segment is sealed and the next group can proceed on the successor. Only one sealed segment can await retirement. The worker samples the table revision after sealing, waits for producers through it and drains the table with the native WAL barrier. The unsynced set and checkpoint publication rules cover the correct WAL generation and its directory entries. The worker records the retirement cut before unlinking, then syncs the segment directory. Recovery tolerates retired files surviving and refuses holes through the recorded active segment. It permits an unpublished, header-only successor which writer recovery removes. FLUSH WAL and the slot barrier still use the unsynced set. They can complete independently of physical log deletion.
 
-The recursive disk sampler and table totals include segment bytes. Rotation uses the normal segment target, so a low disk limit can refuse writes before a rotation is due. The crash suite interrupts successor and cut publication, native durability and the unlink sequence. A failure preparing the successor leaves the catalog table serving on the current segment. See [Shared durability log format](../storage-format/shared-durability-log.md) for the record layout and exact recovery rules.
+The recursive disk sampler and table totals include segment bytes. A table at its sampled quota requests rotation of a nonempty segment below the usual target. The crash suite interrupts successor and cut publication, native durability and the unlink sequence. A failure preparing or syncing the unpublished successor leaves the catalog table serving on the current segment. See [Shared durability log format](../storage-format/shared-durability-log.md) for the record layout and exact recovery rules.
 
 ## Other paths
 
@@ -55,30 +55,31 @@ The recursive disk sampler and table totals include segment bytes. Rotation uses
 | Commit groups | Keep their own journal and native WAL certificates. Any owner recovery that scans member WALs before table open must first reconcile shared-log records. |
 | Slots | Keep using materialized per-chunk WAL bytes and the existing publication and checkpoint boundaries. Verify restart catch-up and archive watermark advancement after materialization. |
 | WAL archive | Refuses marked tables because its seals carry only native WAL ranges. Managed replication genesis also requires native WAL tables. |
-| Backup | Waits for cut producers and pins the native cut under maintenance and chunk admission. Backup syncs the copied native files and directories before installing the empty segment and settled record that certify the copy. Restore rebinds both files to the new epoch. Offline quarantine still refuses marked tables. |
+| Backup | Waits for cut producers and pins the native cut under maintenance and chunk admission. BACKUP TO syncs the copied native files and directories before installing the empty segment and settled record. Restore rebinds both files to the new epoch. BACKUP STREAM copies the cut as native WAL and keeps the existing inventory. Offline quarantine still refuses marked tables. |
 | Read-only | Uses the live snapshot bracket through the shared sync. A stopped writer needs a matching clean-close certificate before its native files can be read. |
 
 Expiry uses the ordinary whole-chunk mutation path and shares its durability decision on a marked writer.
 
 ## Remeasurement
 
-Use a native WAL before build that includes the #433 counters (at least `5fdbb4e9`) and an after build with default shared durability. Successful native syncs and shared groups with ordinary writes each update the two table-wide counters. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both builds. On Linux, point `TMPDIR` at an existing directory on the test device. Run the measured workload and its single-writer control on both builds.
+Use benchmark binaries that report `wal_durability_path` from the spawned table and accept `--no-shared-durability-log`. The before side runs with that flag. The after side uses default shared durability. The same build in both positions measures the durability change in isolation. Successful native syncs and shared groups with ordinary writes each update the two table-wide counters. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both sides. On Linux, point `TMPDIR` at an existing directory on the test device. Run the measured workload and its single-writer control on both sides.
 
 To isolate the counter cost, also compare the raw workload from `f1bdea20` and `5fdbb4e9` under the same conditions. The pre-counter build cannot supply the WAL counters required by the paired profile.
 
 ```sh
-for bench in BEFORE_BUILD_DIR/chunkdb_server_bench AFTER_BUILD_DIR/chunkdb_server_bench; do
-  for writers in 16 1; do
-    "$bench" --server-mode spawn --tests world --keyspace 2048 \
-      --clients "$writers" --server-workers "$writers" --pipeline 1 \
-      --durability-mode fsync-wal --requests 5000 --system-stats --output json
-  done
+for writers in 16 1; do
+  BEFORE_BUILD_DIR/chunkdb_server_bench --server-mode spawn --tests world --keyspace 2048 \
+    --clients "$writers" --server-workers "$writers" --pipeline 1 --durability-mode fsync-wal \
+    --no-shared-durability-log --requests 5000 --system-stats --output json
+  AFTER_BUILD_DIR/chunkdb_server_bench --server-mode spawn --tests world --keyspace 2048 \
+    --clients "$writers" --server-workers "$writers" --pipeline 1 --durability-mode fsync-wal \
+    --requests 5000 --system-stats --output json
 done
 ```
 
 Use the current comparator for both sides. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The A/A control uses the existing 5% paired regression budget. The source comparison also checks the following targets.
 
-- Each before run has at most one changed write per counted sync.
+- Every before run reports `native-wal` and every after run reports `shared-durability-log`.
 - The after median has at least four changed writes per counted sync.
 - The median paired after/before requests/s ratio is at least two.
 - The after median p99 is at most the before median p99.

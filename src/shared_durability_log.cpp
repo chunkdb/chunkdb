@@ -799,12 +799,24 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
     const auto path = directory / kSharedDurabilitySegment;
     (void)CleanupAtomicTmpArtifacts(path);
     const auto header = SegmentHeader(epoch, dims, 1U);
+    // An unmarked table can only have preparation artifacts.
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.path().filename() != path.filename())
+            BadLog(entry.path(), "unexpected shared durability preparation entry");
+    }
     if (PublishNewFile(path, header)) return;
 
+    RequirePlainPath(path);
     SharedFileHandle input(path);
     if (std::filesystem::hard_link_count(path) != 1U ||
         input.Size() != header.size() || input.ReadAt(0U, header.size()) != header)
         BadLog(path, "preparation found a different or nonempty segment");
+    input.Close();
+    WalAppendStream append;
+    append.open(path, std::ios::binary | std::ios::app, true);
+    if (!append.is_open()) throw BuildWalOpenError(path, append.error());
+    append.close();
+    if (!append.good()) throw BuildErrnoError("close prepared shared durability segment", path, append.error());
     SyncFilePath(path);
     SyncDirectoryPath(directory);
 }
@@ -917,7 +929,7 @@ void SharedDurabilityLog::PublishCleanClose(std::uint64_t revision, std::uint64_
     PublishSettled(end_, revision, snapshot);
 }
 
-bool SharedDurabilityLog::BeginReclamation() {
+bool SharedDurabilityLog::BeginReclamation(bool under_pressure) {
     if (first_required_ != segment_) return true;
 
     std::unique_lock lock(mutex_);
@@ -930,7 +942,9 @@ bool SharedDurabilityLog::BeginReclamation() {
     try {
         completed_.wait(lock, [this] { return !leader_active_; });
         if (failure_) std::rethrow_exception(failure_);
-        if (end_ >= segment_target_) {
+        // The table quota stops user writes. The small successor and cut
+        // publications can still use filesystem space to retire existing redo.
+        if (end_ >= segment_target_ || (under_pressure && end_ > kSegmentHeaderBytes)) {
             if (segment_ == std::numeric_limits<std::uint64_t>::max()) BadLog(path_, "segment numbers exhausted");
             const auto next = segment_ + 1U;
             successor = SegmentPath(directory_, next);
@@ -949,7 +963,8 @@ bool SharedDurabilityLog::BeginReclamation() {
                     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE");
                     rename_attempted = true;
                 }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false,
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE");
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE",
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_TEMP_SYNC_FAIL_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE");
             WriteSettledPrefix(directory_, epoch_, {first_required_, settled_end_, settled_revision_, settled_snapshot_, next, end_},
                 "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_ROTATION_CUT_ONCE",
@@ -1143,6 +1158,9 @@ void SharedDurabilityLog::Submit(Request& request) {
 #ifdef CHUNKDB_FAILPOINTS
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept {
     log_test_hook.store(hook, std::memory_order_release);
+}
+void RunSharedDurabilityReadOnlyCertificateHook() {
+    if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeReadOnlyCertificate();
 }
 #endif
 

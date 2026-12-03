@@ -1177,7 +1177,7 @@ BackupFileRecord InspectBackupFile(const std::filesystem::path& root, const std:
 namespace {
 BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesystem::path& root,
     const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled,
-    bool exact_size = false) {
+    bool exact_size = false, const BackupFileProducer& produce = {}) {
     const auto changed = [&] {
         return std::runtime_error("backup inventory checksum or length mismatch: " + relative.generic_string());
     };
@@ -1191,7 +1191,15 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
     directory.Open(target.parent_path(), true);
     ExclusiveOutput output(directory, target.filename());
     std::array<std::uint8_t, 65536U> buffer{}; auto remaining = size; std::uint32_t crc = 0;
-    while (remaining != 0U) {
+    const auto write = [&](std::span<const std::uint8_t> bytes) {
+        Cancelled(cancelled);
+        if (bytes.size() > remaining) throw changed();
+        output.Write(bytes.data(), bytes.size());
+        remaining -= bytes.size();
+        crc = Crc32Extend(crc, bytes.data(), bytes.size());
+    };
+    if (produce) produce(input, write);
+    while (!produce && remaining != 0U) {
         Cancelled(cancelled); const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
         std::size_t read = 0U;
         while (read < count) {
@@ -1199,9 +1207,9 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
             if (n == 0U) throw std::runtime_error("backup required prefix was shortened");
             read += n;
         }
-        output.Write(buffer.data(), count);
-        remaining -= count; crc = Crc32Extend(crc, buffer.data(), count);
+        write(std::span(buffer).first(count));
     }
+    if (remaining != 0U) throw changed();
     if (exact_size && input.Read({buffer.data(), 1U}) != 0U) throw changed();
     output.Finish();
     directory.Sync();
@@ -1210,12 +1218,13 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
 }  // namespace
 
 BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
-    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook,
+    const BackupFileProducer& produce) {
     RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
     if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
     SharedFileHandle input(source, /*sequential=*/true);
     if (hook) hook->Run(BackupTestHook::Point::kAfterCopySourceOpen, relative.generic_string(), 0U);
-    return CopyOpenedBackupFile(input, root, relative, size, cancelled);
+    return CopyOpenedBackupFile(input, root, relative, size, cancelled, false, produce);
 }
 std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source, std::uint64_t size, const BackupCancel& cancelled) {
     RequirePath(source); RequireRegular(source);

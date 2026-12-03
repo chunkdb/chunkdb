@@ -921,6 +921,20 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(report.results.front().max_in_flight >= 2);
 }
 
+void TestSpawnReportsActualWalPath() {
+    using namespace chunkdb::server_bench;
+    const std::vector<std::string> flags{"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping",
+        "--clients", "1", "--requests", "1", "--durability-mode", "fsync-wal", "--log-level", "error"};
+    for (const bool shared : {true, false}) {
+        auto argv = flags;
+        if (!shared) argv.push_back("--no-shared-durability-log");
+        const auto report = Run(ParseArgs(argv));
+        const std::string expected = shared ? "shared-durability-log" : "native-wal";
+        assert(report.wal_durability_path == expected);
+        assert(RenderJsonReport(report).find("\"wal_durability_path\":\"" + expected + '"') != std::string::npos);
+    }
+}
+
 void TestIdleClientsNoteWhenRequestsLessThanClients() {
     const auto report = chunkdb::server_bench::Run(chunkdb::server_bench::Args{
         .server_mode = chunkdb::server_bench::ServerMode::kSpawn,
@@ -2422,6 +2436,7 @@ int main(int argc, char** argv) {
     TestSpawnModeWithUser();
     TestFailedLoginClients();
     TestSpawnModeStartsAndStops();
+    TestSpawnReportsActualWalPath();
     TestOutputContainsPercentilesAndJsonFields();
     {
         chunkdb::server_bench::BenchmarkReport report{};

@@ -222,7 +222,8 @@ void AtomicWriteImpl(
     const char* after_replace_crash_failpoint,
     bool enable_replace_failpoints,
     std::string_view temporary_stem,
-    const char* directory_sync_failpoint) {
+    const char* directory_sync_failpoint,
+    const char* temp_sync_failpoint = nullptr) {
     if (out_replaced != nullptr) {
         *out_replaced = false;
     }
@@ -233,7 +234,7 @@ void AtomicWriteImpl(
     const auto tmp_path = BuildAtomicTmpPath(temporary_stem.empty() ? path : parent / temporary_stem);
 
     WriteAtomicTempFile(
-        tmp_path, bytes, fsync_file, enable_generic_failpoints);
+        tmp_path, bytes, fsync_file, enable_generic_failpoints, temp_sync_failpoint);
 
     if (enable_generic_failpoints &&
         ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE")) {
@@ -312,10 +313,11 @@ void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8
 void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
     bool enable_generic_failpoints, const std::function<void()>& before_replace,
-    const char* after_replace_crash_failpoint, bool enable_replace_failpoints, const char* directory_sync_failpoint) {
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints, const char* directory_sync_failpoint,
+    const char* temp_sync_failpoint) {
     AtomicWriteImpl(path, produce, fsync_file, fsync_directory, out_replaced,
         after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
-        enable_replace_failpoints, {}, directory_sync_failpoint);
+        enable_replace_failpoints, {}, directory_sync_failpoint, temp_sync_failpoint);
 }
 
 bool PublishNewFile(

@@ -588,11 +588,6 @@ ChunkStore::ChunkStore(StoreConfig config)
         if (!recover_shared_log) prepare_native_recovery();
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
         const auto previous_snapshot = InitializeSnapshotGeneration(store_preexisting);
-        if (marked && access_mode_ == AccessMode::kReadOnly && (previous_snapshot & 1U) == 0U) {
-            const SharedDurabilityRecovery log(data_dir_, geometry_, store_id_, features_, previous_snapshot);
-            if (!log.has_clean_close())
-                throw std::runtime_error("shared_durability_log needs a read-write open to recover its native WALs");
-        }
         if (recover_shared_log) {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(

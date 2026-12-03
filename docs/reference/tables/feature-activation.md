@@ -18,6 +18,7 @@ Starting a writer with WAL archiving also enables the directory's `wal_archive` 
 New `fsync-wal` primary tables in a single-process writer use `shared_durability_log` by default when WAL archiving is off. Start the server with `--no-shared-durability-log` to use native WAL syncs for new tables.
 `ENABLE FEATURE 'shared_durability_log'` marks existing `fsync-wal` primary tables. It is a no-op when all eligible tables already have the bit or there are no eligible tables. SHOW STATUS reports the bit in each marked table's `enabled` list. A marked table can use either synced mode and cannot switch to `relaxed`.
 Activation needs the exclusive writer lock and takes the exclusive serving lease while publishing, so close independent read-only servers first. With WAL archiving configured, the command returns `feature_unavailable` before checking the directory's activation prerequisite or table fences. Follower tables retain native WAL durability for APPLY. [Shared durability log](../../storage-format/shared-durability-log.md)
+Activation prepares every eligible log before recording its decision. If preparation fails, the tables remain available with their current feature bits. Recovery syncs the journal and its parent before publishing table manifests.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.
