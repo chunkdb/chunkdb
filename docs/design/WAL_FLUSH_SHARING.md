@@ -10,7 +10,7 @@ One log belongs to one table data directory and its epoch. Table incompat bit `0
 
 ## Format
 
-The table-local `.chunkdb.durability/` directory starts with `segment-0000000000000001`. The 40-byte header contains magic `CKDL`, version u16 = 2, dimensions u8, a zero reserved u8, the 16-byte table epoch, the segment number u64, a zero reserved u32 and CRC32 over the first 36 bytes. The directory and initial header are published durably before the first append. Recovery checks required segment identities and rejects unexpected entries.
+The table-local `.chunkdb.durability/` directory starts with `segment-0000000000000001`. The 40-byte header contains magic `CKDL`, version u16 = 2, dimensions u8, a zero reserved u8, the 16-byte table epoch, the segment number u64, a zero reserved u32 and CRC32 over the first 36 bytes. For tables without a disk quota, creation writes the header and zero fills the segment through 64 MiB, then syncs the file and publishes the directory entry durably. Complete groups overwrite the reservation from the logical end. Segments can still grow when a group extends past the reservation. Recovery checks required segment identities and rejects unexpected entries.
 
 A group starts with a checked `CKDG` header containing its start and record-byte extent. It ends with a checked `CKDE` footer binding the start and the CRC32 of the group header and record bytes. A single file sync covers the entire envelope. A later checked group boundary after damaged bytes is an interior error. Otherwise an incomplete final group is discarded in full, even if the device preserved its length and later bytes.
 
@@ -24,7 +24,7 @@ Success makes every record in the list durable before its writer publishes the m
 
 ## Recovery and checkpoint coverage
 
-Writer recovery scans the log after opening the snapshot recovery generation, before intent recovery or native replay. It checks the segment owner and complete group envelopes before indexing records. It truncates and syncs an interrupted terminal group as a unit. A complete surviving group is recoverable even when its client did not receive a reply. Before the table accepts new appends, recovery syncs the accepted log prefix, including complete groups that may have survived in the system cache.
+Writer recovery scans the log after opening the snapshot recovery generation, before intent recovery or native replay. It checks the segment owner and complete group envelopes before indexing records. A checked scan can leave an all-zero reservation after the last group in the active segment. Recovery truncates and syncs an interrupted terminal group as a unit. A complete surviving group is recoverable even when its client did not receive a reply. Before the table accepts new appends, recovery syncs the accepted log prefix, including complete groups that may have survived in the system cache.
 
 The recovery plan merges native and logged ranges per WAL. Each recorded frame after the latest coverage must land on a frame boundary in the merged image. A different intact native frame at that boundary is damage. A complete marked native frame beyond checkpoint coverage and the applicable settled frontier requires a matching log record. Recovery removes an unmatched marked tail, including when the native file fully survived. Later checked native frames after an unmatched marked frame are damage. Reconciliation admits native-only prefixes by syncing them or by relying on existing checkpoint coverage. A header-only prefix is reconstructible. This ensures that a later acknowledged append cannot depend on an unsynced orphaned frame.
 
@@ -42,9 +42,9 @@ A crash can leave a tentative native frame with no log record at all. Crash reco
 
 ## Reclamation
 
-At the 64 MiB target, the maintenance worker waits for the current group, syncs the successor header, and publishes an updated `settled` record naming the successor. The old segment is sealed and the next group can proceed on the successor. Only one sealed segment can await retirement. The worker samples the table revision after sealing, waits for producers through it and drains the table with the native WAL barrier. The unsynced set and checkpoint publication rules cover the correct WAL generation and its directory entries. The worker records the retirement cut before unlinking, then syncs the segment directory. Recovery tolerates retired files surviving and refuses holes through the recorded active segment. It permits an unpublished, header-only successor which writer recovery removes. FLUSH WAL and the slot barrier still use the unsynced set. They can complete independently of physical log deletion.
+At the 64 MiB logical target, the maintenance worker writes and syncs the private successor while groups can continue on the old segment. It then waits for the current group, publishes the successor, strips any unused padding from the sealed segment and publishes an updated `settled` record naming the successor. The next group can proceed once publication is durable. Only one sealed segment can await retirement. The worker samples the table revision after sealing, waits for producers through it and drains the table with the native WAL barrier. The unsynced set and checkpoint publication rules cover the correct WAL generation and its directory entries. The worker records the retirement cut before unlinking, then syncs the segment directory. Recovery tolerates retired files surviving and refuses holes through the recorded active segment. It permits an unpublished successor containing a checked header and optional zero padding, which writer recovery removes. FLUSH WAL and the slot barrier still use the unsynced set. They can complete independently of physical log deletion.
 
-The recursive disk sampler and table totals include segment bytes. A table at its sampled quota requests rotation of a nonempty segment below the usual target. The crash suite interrupts successor and cut publication, native durability and the unlink sequence. A failure preparing or syncing the unpublished successor leaves the catalog table serving on the current segment. See [Shared durability log format](../storage-format/shared-durability-log.md) for the record layout and exact recovery rules.
+The recursive disk sampler and table totals include segment bytes, including the reservation. Tables with `max_disk_bytes` prepare header-only segments. A table at its sampled quota requests rotation of a nonempty segment below the usual target. The crash suite interrupts successor and cut publication, native durability and the unlink sequence. A failure preparing or syncing the unpublished successor leaves the catalog table serving on the current segment. See [Shared durability log format](../storage-format/shared-durability-log.md) for the record layout and exact recovery rules.
 
 ## Other paths
 
@@ -74,6 +74,25 @@ Release builds at `9f27d575` (native) and `e9cfa0b0` (shared) ran on a Ryzen 5 4
 The 16-client world ratios were 0.728, 0.877 and 0.909. The paired median was 0.877 and the upper bootstrap bound for these three pairs was about 0.909, below the 0.95 regression threshold. The four-writes-per-sync target passes. The 2× throughput and p99 targets fail. Single-client shared canvas rates ranged from 147 to 378 requests/s. Process-attributed write bytes for that case increased from a median of 74.3 MiB to 130.9 MiB, while device write sectors rose from 635,200 to 985,984. At 16 clients the measured device sectors fell in all three scenarios. Those counters include filesystem and checkpoint I/O and do not isolate WAL frame bytes.
 
 Native syncs for different chunk files can overlap. Their much higher engine sync count with a similar number of device flushes is consistent with ext4 and the device coalescing concurrent work. The shared leader serializes appending and syncing a group, and a writer arriving during its sync waits for the next group to start. Each shared write also copies its frame into both files, so a full chunk image contributes its payload twice to the logical appends. The single-client canvas runs have no ordinary-write batching benefit and show the extra write traffic alongside a large increase in device flush time. The device totals and thread off-CPU counters cannot isolate time in the engine sync call, group append or queue. [Chunk WAL path](../../src/wal_writer.cpp) · [Shared leader path](../../src/shared_durability_log.cpp)
+
+## Zero-filled segment experiment
+
+The ext4 hypothesis is that `fdatasync` after extending a file can wait for the journal to commit metadata for the new blocks or file length. Overwriting already written blocks may avoid that work. The experiment writes and syncs zeros before publishing each new shared segment so that groups within the reservation change neither the file length nor unwritten extents. Each group still gets its own sync before acknowledgement. Native WAL growth and the shared path's second frame copy are held constant for this comparison.
+
+Use a Release build at `d1dfd5da` for growing shared segments and the candidate Release build for zero-filled segments. Run the three modes below on the same filesystem and device with fresh benchmark tables. Use the same seed within each set and vary the run order across seeds. Run without the timing flag as well when checking the throughput gate. For the timing runs, record mean engine sync service time, group size, append time and queue wait, plus native frame bytes and shared-log bytes. Also record requests/s, p50 and p99, and device flush count and time. Compare the two shared runs first to see whether the sync time changes. Then compare native and zero-filled shared on the candidate binary. To observe the reservation through rotation, repeat using enough requests to pass 64 MiB of shared-log appends and record the run's shared-log bytes.
+
+```sh
+wal_world() {
+  "$1/chunkdb_server_bench" --server-mode spawn --tests world --keyspace 2048 \
+    --clients 16 --server-workers 16 --pipeline 1 --durability-mode fsync-wal \
+    "$2" --requests 20000 --seed "$3" --system-stats --wal-durability-timing --output json
+}
+wal_world BEFORE_BUILD_DIR --shared-durability-log 1337
+wal_world AFTER_BUILD_DIR --no-shared-durability-log 1337
+wal_world AFTER_BUILD_DIR --shared-durability-log 1337
+```
+
+Results for zero-filled segments are pending. Use the measured append cost and frame bytes to decide whether to try removing the second frame append. Use native sync time to decide whether to test zero-filled native WALs under the same workload. Shared durability stays opt-in until the native-vs-shared comparison meets the gate below.
 
 
 ## Remeasurement

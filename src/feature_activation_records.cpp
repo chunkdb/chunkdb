@@ -173,7 +173,8 @@ void PrepareSharedDurabilityParticipants(const std::filesystem::path& root,
     for (std::size_t i = 0; i < journal.tables.size(); ++i) {
         const auto& manifest = participants.tables[i];
         if (EligibleForSharedDurability(manifest) && (manifest.features.incompat & journal.feature) == 0U)
-            InitializeSharedDurabilityLog(root / "tables" / journal.tables[i].name, manifest.store_id, manifest.geometry.dims);
+            InitializeSharedDurabilityLog(root / "tables" / journal.tables[i].name, manifest.store_id, manifest.geometry.dims,
+                !DecodeTableOptions(manifest.options).max_disk_bytes);
     }
 }
 }  // namespace

@@ -12,9 +12,9 @@ namespace chunkdb {
 
 class NativeFilePath;
 
-// Append-only owner-private file. Windows handles have delete sharing so a
-// staged hard link can be removed while the live WAL remains open. POSIX
-// writes are buffered until flush; durable sync stays in the existing paths.
+// Sequential writer for an owner-private file. Windows handles have delete
+// sharing so a staged hard link can be removed while the live WAL remains
+// open. POSIX writes are buffered until flush.
 class WalAppendStream {
   public:
     WalAppendStream() = default;
@@ -52,6 +52,12 @@ class WalAppendStream {
     static void ResetPeakOpenCountForTests() noexcept;
 
   private:
+    friend class SharedDurabilityLog;
+    // Open an existing segment at its logical end and return its measured
+    // physical size. The shared log tracks both ends for this stream.
+    [[nodiscard]] std::optional<std::uint64_t> OpenAt(const std::filesystem::path& path, std::uint64_t offset);
+    void Open(NativeFilePath path, std::ios_base::openmode mode, bool existing,
+        const std::filesystem::path* known_parent, bool positioned);
     void NoteOpened() noexcept;
     void NoteClosed() noexcept;
 

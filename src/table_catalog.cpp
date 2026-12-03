@@ -2527,7 +2527,7 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     std::shared_ptr<const CommitOwnerContext> owner_admission;
     try {
         if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
-            InitializeSharedDurabilityLog(staging, epoch, geometry.dims);
+            InitializeSharedDurabilityLog(staging, epoch, geometry.dims, !options.max_disk_bytes);
         if (!ChunkCoordinateIndex::InitializeEmpty(staging, table_geometry, manifest.store_id))
             throw std::runtime_error("coordinate inventory appeared in table staging");
         if (!PublishNewFile(StoreManifestPath(staging), SerializeStoreManifest(manifest))) {
@@ -3835,7 +3835,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                         store.shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                             store.data_dir_, store.geometry_, store.store_id_, features, store.durability_poisoned_,
                             store.stats_wal_batch_syncs_, store.stats_wal_batch_synced_updates_, std::nullopt,
-                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); }, store.wal_durability_timing_.get());
+                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); },
+                            store.wal_durability_timing_.get(), !participant.options.max_disk_bytes);
                         store.feed_slots_->UseSharedDurability();
                     }
                     store.features_ = features;

@@ -597,7 +597,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                 data_dir_, geometry_, store_id_, features_, durability_poisoned_,
                 stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot,
-                [this] { RequestSharedLogReclamation(); }, wal_durability_timing_.get());
+                [this] { RequestSharedLogReclamation(); }, wal_durability_timing_.get(),
+                !DecodeTableOptions(manifest.options).max_disk_bytes);
             prepare_native_recovery();
         }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {

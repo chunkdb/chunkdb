@@ -1,0 +1,1 @@
+- Zero-fill shared durability log segments for tables without a disk quota before publishing them, and recover at the last checked group boundary. (#430)
