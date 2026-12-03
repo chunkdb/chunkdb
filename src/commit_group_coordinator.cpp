@@ -224,6 +224,7 @@ void CommitGroupCoordinator::ValidateRecoveryInputs(const CommitGroupRecoveryInp
         io_.OpenJournalReadOnly(inventory.value.context).ReadBinding() != inputs.journal_binding)
         Fail("selected journal changed during recovery input discovery");
     RecheckCounter(owner->value, inputs.counter);
+    if (inputs.native_proofs) io_.ValidateRecoveryProofBindings(*inputs.native_proofs);
     const auto current = ReadOwner();
     if (!current || current->reference != inputs.wals.owner) Fail("canonical owner changed during recovery input discovery");
 }
@@ -245,7 +246,8 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
 
 void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
     const std::function<void(const CommitOwnerDecisionProof&)>& verify,
-    const CommitIdInventoryHeader* checkpoint_ids, const CommitJournalVisitor& visit, CommitGroupRecoveryInputs* inputs) const {
+    const CommitIdInventoryHeader* checkpoint_ids, const CommitJournalVisitor& visit, CommitGroupRecoveryInputs* inputs,
+    CommitOwnerProofBindings* bindings) const {
     const auto scratch = io_.NewRecoveryScratch();
     CoverageJournalRecords records(scratch);
     std::optional<CommitGroupJournalFile> journal;
@@ -288,7 +290,7 @@ void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
         }
         const auto live = records.Find(group.group_id, CommitRecordKind::kDecision);
         const auto use_checked_decision = [&](const CommitGroupDecision& decision, bool retired) {
-            use_decision(decision, retired);
+            use_decision(decision, retired, live ? live->record.offset : 0U);
             if (retained_id && checkpoint_ids) {
                 if (live && live->certified && !WithinCut(live->record, checkpoint_ids->replay.bytes))
                     Fail("retained ID decision is past the ID replay cut");
@@ -305,7 +307,7 @@ void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
                     Fail("complete decision/member/observation binding differs from the selected seal");
                 RequireReservedTransaction(seal.decision.txn, counter);
                 use_checked_decision(seal.decision, !live || !live->certified);
-            });
+            }, bindings);
             return;
         }
         const auto& source = std::get<CommitOwnerJournalRecord>(group.source);
@@ -332,7 +334,7 @@ std::optional<CommitOwnerCoverageValue> CommitGroupCoordinator::VerifyRecoveryCo
     WithCoverageDecisions(owner->value, [&](const CommitOwnerDecisionProof& with_decision) {
         coverage = io_.VerifySelectedCoverage(owner->value, table, key,
             [&](const CommitOwnerGroupValue& group, const CommitOwnerMemberValue& member) {
-                with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool) {
+                with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool, std::uint64_t) {
                     BindOwnerDecision(group, member, {member.group_id, member.ordinal}, decision, group.decision_sha256);
                 });
             });

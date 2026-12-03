@@ -1,1 +1,2 @@
 - Join private commit-group recovery evidence across managed tables, including selected rollback and feed owners, retained IDs, checkpointed dependencies and sealed decisions. (#136)
+- Revalidate native commit-group proofs, enforce journal order for sealed decisions, and check rollback certificates in one live WAL scan. (#136)

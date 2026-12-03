@@ -44,6 +44,7 @@ struct CommitGroupRecoveryInputs {
     std::uint64_t journal_complete_bytes = kCommitJournalHeaderBytes;
     std::uint64_t journal_measured_bytes = kCommitJournalHeaderBytes;
     CommitOwnerCounterProof counter{};
+    std::shared_ptr<const CommitOwnerProofBindings> native_proofs{};
 };
 
 // The lazy owner of one data directory's or standalone store's commit group
@@ -162,7 +163,8 @@ class CommitGroupCoordinator {
     void WithCoverageDecisions(const CommitOwnerRoot& root,
         const std::function<void(const CommitOwnerDecisionProof&)>& verify,
         const CommitIdInventoryHeader* checkpoint_ids = nullptr,
-        const CommitJournalVisitor& visit = {}, CommitGroupRecoveryInputs* inputs = nullptr) const;
+        const CommitJournalVisitor& visit = {}, CommitGroupRecoveryInputs* inputs = nullptr,
+        CommitOwnerProofBindings* bindings = nullptr) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;
