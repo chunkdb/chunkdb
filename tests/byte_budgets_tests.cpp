@@ -271,17 +271,7 @@ class BarrierArrival {
     std::atomic<State> state_{State::kPending};
 };
 
-void QueuedBarrierObservesSyncFailure(bool fail_before_sync = false) {
-    Fixture f;
-    f.config.default_options.wal_group_commit_updates = 8U;
-    f.Open();
-    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
-    Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
-    auto lease = f.catalog->Require("t")->Acquire();
-    auto& store = lease->store();
-    txn_test::ScopedEnv failed("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
-    std::optional<txn_test::ScopedEnv> append_failure;
-    if (fail_before_sync) append_failure.emplace("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE", "1");
+void RunQueuedBarriers(ChunkStore& store) {
     BarrierArrival before_sync;
     BarrierArrival contended;
     const std::function<void(BarrierTestPoint)> pause_hook = [&](BarrierTestPoint point) {
@@ -321,14 +311,43 @@ void QueuedBarrierObservesSyncFailure(bool fail_before_sync = false) {
     }
 }
 
-void BarrierFailureBeforePauseReachesCaller() {
-    try {
-        QueuedBarrierObservesSyncFailure(/*fail_before_sync=*/true);
-        assert(false);
-    } catch (const std::system_error& error) {
-        assert(error.code() == std::errc::no_space_on_device);
-        assert(std::string_view(error.what()).starts_with("injected ENOSPC while appending to WAL"));
+void QueuedBarrierObservesSyncFailure() {
+    Fixture f;
+    f.config.default_options.wal_group_commit_updates = 8U;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
+    Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
+    auto lease = f.catalog->Require("t")->Acquire();
+    txn_test::ScopedEnv failed("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
+    RunQueuedBarriers(lease->store());
+}
+
+void BarrierFailureBeforePauseKeepsAcknowledgedWrite() {
+    Fixture f;
+    f.config.default_options.wal_group_commit_updates = 8U;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
+    Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
+    {
+        auto lease = f.catalog->Require("t")->Acquire();
+        txn_test::ScopedEnv full("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE", "1");
+        try {
+            RunQueuedBarriers(lease->store());
+            assert(false);
+        } catch (const std::system_error& error) {
+            assert(error.code() == std::errc::no_space_on_device);
+            assert(std::string_view(error.what()).starts_with("injected ENOSPC while appending to WAL"));
+        }
+        assert(lease->store().RuntimeStats().wal_batch_flushes == 0U);
     }
+    assert(!f.catalog->Fence("t"));
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
+    Expect(f.Run("SET BLOCK 1 0 IN t n=2"), ":");
+    assert(f.Run("FLUSH WAL") == "+OK\r\n");
+    assert(f.catalog->Require("t")->Acquire()->store().RuntimeStats().wal_batch_flushes == 1U);
+    f.Reopen();
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
+    assert(f.Run("GET BLOCK 1 0 FROM t") == "*1\r\n:2\r\n");
 }
 
 void BarrierBatchSyncFailureFailsClosed() {
@@ -914,7 +933,7 @@ int main() {
     CheckpointGrowthQueuesEviction(true);
     BarrierSyncFailureFailsClosed();
     QueuedBarrierObservesSyncFailure();
-    BarrierFailureBeforePauseReachesCaller();
+    BarrierFailureBeforePauseKeepsAcknowledgedWrite();
     BarrierBatchSyncFailureFailsClosed();
     MultiTableBarrierFailures("FLUSH WAL", false);
     MultiTableBarrierFailures("FLUSH WAL", true);
