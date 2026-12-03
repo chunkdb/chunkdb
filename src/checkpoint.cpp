@@ -143,7 +143,8 @@ void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     IndexCheckpoint flush_indexes,
-    bool* out_image_committed) {
+    bool* out_image_committed,
+    FeedTestHook* write_hook) {
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
@@ -168,6 +169,7 @@ void ChunkStore::MaybeCheckpointChunk(
 
     // A failed background checkpoint is retried inline on the next eligible
     // write so the error reaches a caller instead of only the log.
+    const FeedWritePhaseTiming timing{write_hook, FeedTestHook::WritePhase::kInlineCheckpoint, chunk->version};
     if (CheckpointChunk(chunk_coord, chunk, out_image_committed, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes))
         chunk->background_checkpoint_failed = false;
 }

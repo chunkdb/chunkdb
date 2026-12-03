@@ -30,6 +30,7 @@ Revisions have gaps and define order; timestamps do not.
 AFTER can resume at a progress revision within the retained prefix, including a gap without a change frame.
 
 On a `relaxed` table, ordinary WATCH can send a committed change while its WAL frame is still buffered in memory. The sender preserves revision order, so an earlier write with an unresolved outcome can delay later changes. An ordinary `change`, `chunks`, or `progress` push conveys a live position with no crash-survival guarantee for relaxed writes. A watch attached to a slot sends changes and progress only through the persisted durable frontier.
+After recovery, a `relaxed` table sends `resync` for ordinary AFTER positions that could include changes lost by the previous writer, including the last revision below that writer's reserved ceiling. A restorable fork can continue when its prefix is provable.
 
 Only UNWATCH, WATCH AREA, and ACK on a slot watch are accepted while streaming; another statement receives PROTOCOL and closes.
 WATCH AREA replaces the areas of an ordinary table watch without SLOT and replies `{epoch, revision}` after the pushes sent with the old areas, including buffered CHUNKS pushes.

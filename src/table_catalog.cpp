@@ -1968,6 +1968,7 @@ std::shared_ptr<Table> TableCatalog::OpenFoundTable(FoundTable& table) {
         table.manifest.geometry,
         0U,
         table.options);
+    store->AdvanceRelaxedFeedRecoveryCut();
     // Read from the store before it is moved: argument evaluation order
     // is unspecified.
     const StoreId store_id = store->store_id();

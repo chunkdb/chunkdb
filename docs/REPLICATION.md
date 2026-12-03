@@ -114,6 +114,8 @@ The reply gives the new `epoch`, the `parent_epoch` and the `fork_revision`. Swi
 
 After a disconnect, reconnect with `WATCH world REPLICATION AFTER epoch revision` using the follower's current epoch and last confirmed position. After a follower restart, read the recovered position with DESCRIBE. Continue applying in order if the source still has continuous capture from that position. A `resync` calls for a new baseline. It gives a source position and does not repair missing data.
 
+A follower can retain changes that it applied durably from a `relaxed` primary which then lost them in a crash. If the recovered primary is authoritative, rebuild the follower from that state when the stream requires resync. See [Replication durability](durability/replication-watch.md).
+
 To replace a lost follower, you can replay a complete, externally retained sequence of supported pushes for an epoch that started with an empty table. Create an empty follower with the matching schema and epoch, replay from the beginning, then resume the live feed from the last applied position if continuity is still available. Keep the replacement out of service until the positions and data have been checked.
 
 A backup, including one rolled forward with the [WAL archive](BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision), restores a writable table in a new epoch. Chunkdb has no backup-to-follower restore that preserves the source epoch and cut. If the needed history is missing, there is no supported same-epoch rebuild from the backup and archive alone. Use the restored table as a separate recovery copy and keep any returning former primary isolated from the promoted branch.

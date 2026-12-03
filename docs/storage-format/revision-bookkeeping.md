@@ -7,6 +7,7 @@
 | `chunkdb.snapshot` | `CKSG`, generation `u64`, CRC32 over the first 12 bytes |
 
 Clock reservations sync their complete record and directory entry before tokens are issued; first initialization publishes the clock before the initialized marker.
+For a recovered single-writer `relaxed` primary, the catalog uses the first revision at or above the old ceiling as the live cut if the previous writer could have exposed revisions. It can use an existing opening gap or reserve a revision with the record above. An untouched restored fork keeps its proven cut. At clock exhaustion, explicit ordinary resume positions require resync.
 A valid initialized marker with missing, unreadable, or malformed clock is damage and refuses writer opening.
 Offline, `chunkdb_admin rebuild-version-clock` replaces a missing or malformed clock and marker above every revision on disk; see [Rebuild a lost version clock](../REBUILD_VERSION_CLOCK.md).
 With both records missing, chunk artifacts or a capped or unavailable startup inventory prevent writer opening before it publishes any recovery records. `chunkdb_verify` uses the same bounded inventory to report an error in those cases.

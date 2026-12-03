@@ -50,6 +50,7 @@ class WalPathBuffer;
 
 class ChangeFeed;
 class FeedWriteGuard;
+struct FeedTestHook;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
 struct WriteMetadata;
@@ -1417,8 +1418,9 @@ class ChunkStore {
     // Threads waiting for another thread's preparation of the same WAL
     // directory.
     [[nodiscard]] std::size_t WalDirPrepareWaitersForTests() const;
-    void ArmCheckpointPublishAttemptForTests();
+    void ArmCheckpointPublishAttemptForTests(bool pause = false);
     [[nodiscard]] bool WaitForCheckpointPublishAttemptForTests();
+    void ResumeCheckpointPublishAttemptForTests();
     void ArmConditionalMutationPauseForTests(
         ConditionalMutationPausePoint point);
     [[nodiscard]] bool WaitForConditionalMutationPauseForTests();
@@ -1916,6 +1918,7 @@ class ChunkStore {
     bool checkpoint_before_wal_remove_reached_ = false;
     bool checkpoint_before_wal_remove_resumed_ = false;
     bool checkpoint_publish_attempt_armed_ = false;
+    bool checkpoint_publish_attempt_paused_ = false;
     // Under durability_hook_mutex_, except the armed flag.
     std::atomic<bool> version_clock_pause_armed_{false};
     bool version_clock_pause_reached_ = false;
@@ -2282,6 +2285,8 @@ class ChunkStore {
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
     [[nodiscard]] std::uint64_t FeedStartClock(std::uint64_t clock) const noexcept;
+    [[nodiscard]] bool FeedRecoveryCutExhausted() const noexcept;
+    void AdvanceRelaxedFeedRecoveryCut();
     // Called with table leases drained, before checking a name move's floor.
     [[nodiscard]] std::uint64_t VersionClockCeilingForNameMove();
     // An ordinary table taking a name needs room for a reservation above its name floor.
@@ -2668,7 +2673,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         IndexCheckpoint flush_indexes,
-        bool* out_image_committed = nullptr);
+        bool* out_image_committed = nullptr,
+        FeedTestHook* write_hook = nullptr);
     // A caller that fences a table can take responsibility for the diagnostic.
     enum class CheckpointFailureLog { kCheckpoint, kCaller };
     // Writes/removes the on-disk image for the chunk and drops the WAL. When

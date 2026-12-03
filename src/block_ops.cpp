@@ -178,6 +178,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     // Group commit counts mutations, whatever number of records each one
     // appended (docs/storage-format/wal-frames.md).
     const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
+    auto* const write_hook = feed.WriteHook();
     const auto flush_indexes = CommitWithSecondaryIndexes<Indexed>(reserved_version,
         [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
         [&](const auto& publish) {
@@ -192,6 +193,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             if (sync_required ||
                 (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
                 // The caller rolls back memory, batch, and counters on failure.
+                const FeedWritePhaseTiming timing{write_hook, FeedTestHook::WritePhase::kWalFlush, reserved_version};
                 FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kOrdinary);
             }
             publish();
@@ -238,7 +240,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     // mutation has already succeeded by this point.
     if (!sync_required) feed.Commit(/*complete=*/true);
     try {
-        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
+        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes, nullptr, write_hook);
     } catch (...) {
         try {
             LogMessage(

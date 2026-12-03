@@ -1,1 +1,2 @@
 - Publish committed relaxed writes to live watches before post-commit checkpoint I/O, in revision order (#431)
+- Resync ordinary relaxed watches that resume from a recovered table position that could include lost writes (#431)

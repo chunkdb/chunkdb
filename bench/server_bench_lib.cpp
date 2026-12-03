@@ -1032,7 +1032,9 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
     void Arm(std::uint64_t baseline) {
         stages_.Arm(baseline);
         FeedTestAccess::SetHook(table_, this);
+        FeedTestAccess::SetWriteHook(table_, this);
     }
+    void StopWriters() { FeedTestAccess::SetWriteHook(table_, nullptr); }
     [[nodiscard]] const detail::WatchStageTrace& stages() const noexcept { return stages_; }
 
     void Run(FeedTestHook::Point point, std::uint64_t revision) override {
@@ -1051,6 +1053,15 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
         }
     }
     void Run(FeedDeliveryTestHook::Point, std::size_t) override {}
+    void ObserveProducerCut(std::uint64_t clock, std::uint64_t producer) noexcept override {
+        stages_.RecordProducerCut(clock, producer);
+    }
+    void ObserveWritePhase(WritePhase phase, std::uint64_t revision, Clock::time_point start, Clock::time_point end) noexcept override {
+        using Stage = detail::WatchStage;
+        const bool wal = phase == WritePhase::kWalFlush;
+        stages_.Mark(wal ? Stage::kWalFlushStart : Stage::kCheckpointStart, revision, start);
+        stages_.Mark(wal ? Stage::kWalFlushEnd : Stage::kCheckpointEnd, revision, end);
+    }
     bool ObserveOrdinaryFrames() const noexcept override { return true; }
     void ObserveOrdinaryFrame(OrdinaryFrameStage stage, std::uint64_t revision, Clock::time_point time) noexcept override {
         stages_.Mark(stage == OrdinaryFrameStage::kQueued ? detail::WatchStage::kQueued : detail::WatchStage::kSent, revision, time);
@@ -3341,6 +3352,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             report.results.push_back(scenario == Scenario::kTakeover
                 ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher, timing, observer,
                     observe_slots ? &slot_observer : nullptr));
+            if (observer) observer->StopWriters();
         }
     };
 
@@ -3592,7 +3604,13 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                             << " send_lag_samples=" << d->send_lag_samples << " send_lag_p50_ms=" << d->send_lag_p50_ms
                             << " send_lag_p99_ms=" << d->send_lag_p99_ms;
                     out << '\n';
-                    if (const auto& d = w.write_delivery) WriteRequestStages(out, d->stages);
+                    if (const auto& d = w.write_delivery) {
+                        WriteRequestStages(out, d->stages);
+                        if (const auto& cut = d->producer_cut)
+                            out << "  Producer cuts: samples=" << cut->samples << " limited_samples=" << cut->limited_samples
+                                << " clock_at_largest_gap=" << cut->clock_at_largest_gap
+                                << " producer_at_largest_gap=" << cut->producer_at_largest_gap << '\n';
+                    }
                     if (!w.delivery_stats.empty()) {
                         out << "  Delivery:";
                         for (const auto& [name, value] : w.delivery_stats) out << ' ' << name << '=' << value;
@@ -3742,6 +3760,10 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                             WriteStagesJson(out, d->stages);
                             out << std::setprecision(6);
                         }
+                        if (const auto& cut = d->producer_cut)
+                            out << ",\"producer_cut\":{\"samples\":" << cut->samples << ",\"limited_samples\":" << cut->limited_samples
+                                << ",\"clock_at_largest_gap\":" << cut->clock_at_largest_gap
+                                << ",\"producer_at_largest_gap\":" << cut->producer_at_largest_gap << '}';
                         out << "}";
                     }
                     if (!watcher.delivery_stats.empty()) {

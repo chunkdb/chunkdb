@@ -703,10 +703,11 @@ std::size_t ChunkStore::WalDirPrepareWaitersForTests() const {
     return wal_parent_dir_waiters_;
 }
 
-void ChunkStore::ArmCheckpointPublishAttemptForTests() {
+void ChunkStore::ArmCheckpointPublishAttemptForTests(bool pause) {
     std::lock_guard lock(durability_hook_mutex_);
     checkpoint_publish_attempt_armed_ = true;
     checkpoint_publish_attempt_reached_ = false;
+    checkpoint_publish_attempt_paused_ = pause;
 }
 
 bool ChunkStore::WaitForCheckpointPublishAttemptForTests() {
@@ -715,6 +716,12 @@ bool ChunkStore::WaitForCheckpointPublishAttemptForTests() {
         lock,
         std::chrono::seconds(5),
         [this] { return checkpoint_publish_attempt_reached_; });
+}
+
+void ChunkStore::ResumeCheckpointPublishAttemptForTests() {
+    std::lock_guard lock(durability_hook_mutex_);
+    checkpoint_publish_attempt_paused_ = false;
+    durability_hook_cv_.notify_all();
 }
 
 void ChunkStore::ArmConditionalMutationPauseForTests(
@@ -740,13 +747,14 @@ void ChunkStore::ResumeConditionalMutationForTests() {
 }
 
 void ChunkStore::NoteCheckpointPublishAttemptForTests() {
-    std::lock_guard lock(durability_hook_mutex_);
+    std::unique_lock lock(durability_hook_mutex_);
     if (!checkpoint_publish_attempt_armed_) {
         return;
     }
     checkpoint_publish_attempt_reached_ = true;
     checkpoint_publish_attempt_armed_ = false;
     durability_hook_cv_.notify_all();
+    durability_hook_cv_.wait(lock, [this] { return !checkpoint_publish_attempt_paused_; });
 }
 
 void ChunkStore::PauseCheckpointBeforeWalRemovalForTests() {

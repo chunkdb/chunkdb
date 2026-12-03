@@ -2154,6 +2154,32 @@ void TestExactWatchCommitLag() {
     assert(std::abs(result.commit_lag_p99_ms - 772.5925) < 0.0001);
 }
 
+void TestWatchProducerCutAndWritePhases() {
+    using namespace chunkdb::server_bench;
+    using detail::WatchStage;
+    detail::WatchStageTrace trace(3U);
+    trace.Arm(10U);
+    trace.RecordProducerCut(11U, 11U);
+    trace.RecordProducerCut(15U, 12U);
+    trace.RecordProducerCut(16U, 15U);
+    trace.RecordProducerCut(20U, 10U); // Outside the sample budget.
+    const auto start = detail::DeliveryClock::time_point(std::chrono::microseconds(10));
+    trace.Mark(WatchStage::kWalFlushStart, 11U, start);
+    trace.Mark(WatchStage::kWalFlushEnd, 11U, start + std::chrono::microseconds(25));
+    trace.Mark(WatchStage::kCheckpointStart, 11U, start);
+    trace.Mark(WatchStage::kCheckpointEnd, 11U, start + std::chrono::microseconds(50));
+    detail::WatchWriteAudit audit(3U);
+    audit.Write(0U, 11U, start);
+    audit.Receive(0U, 11U, start + std::chrono::microseconds(60));
+    const auto report = audit.Summarize(10U, &trace);
+    assert(report.producer_cut && report.producer_cut->samples == 3U && report.producer_cut->limited_samples == 2U);
+    assert(report.producer_cut->clock_at_largest_gap == 15U && report.producer_cut->producer_at_largest_gap == 12U);
+    const auto& wal = report.stages.at(report.stages.size() - 2U);
+    const auto& checkpoint = report.stages.back();
+    assert(wal.name == "wal_batch_flush" && wal.samples == 1U && wal.p50_us == 25.0);
+    assert(checkpoint.name == "inline_checkpoint" && checkpoint.samples == 1U && checkpoint.p99_us == 50.0);
+}
+
 void TestTrackedWatchDelivery() {
     using namespace chunkdb::server_bench;
     auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--clients", "2", "--requests", "2",
@@ -2172,7 +2198,8 @@ void TestTrackedWatchDelivery() {
     assert(set.results.front().completed_requests == 2U && set.results.front().watchers.front().changes == 1U);
     const auto json = RenderJsonReport(set);
     assert(json.find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
-    assert(!set.watch_stage_timing && set.results.front().watchers.front().write_delivery->stages.empty());
+    const auto& uninstrumented = *set.results.front().watchers.front().write_delivery;
+    assert(!set.watch_stage_timing && uninstrumented.stages.empty() && !uninstrumented.producer_cut);
 
     args.tests = {Scenario::kWorld};
     args.keyspace = 32U;
@@ -2181,9 +2208,16 @@ void TestTrackedWatchDelivery() {
     const auto world = Run(args);
     check_delivery(world); // Exercises TAG after the SET CHUNK payload parameter.
     const auto& watch = world.results.front().watchers.front();
-    assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 12U);
-    for (const auto& stage : watch.write_delivery->stages) assert(stage.samples == watch.changes);
-    assert(RenderJsonReport(world).find("\"write_reply_to_cut\":{\"samples\":") != std::string::npos);
+    assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 14U);
+    for (const auto& stage : watch.write_delivery->stages) {
+        if (stage.name == "wal_batch_flush") assert(stage.samples > 0U && stage.samples <= watch.changes);
+        else if (stage.name == "inline_checkpoint") assert(stage.samples <= watch.changes);
+        else assert(stage.samples == watch.changes);
+    }
+    assert(watch.write_delivery->producer_cut && watch.write_delivery->producer_cut->samples > 0U);
+    const auto stages_json = RenderJsonReport(world);
+    assert(stages_json.find("\"write_reply_to_cut\":{\"samples\":") != std::string::npos);
+    assert(stages_json.find("\"producer_cut\":{\"samples\":") != std::string::npos);
     const auto& mix = world.results.front().request_mix;
     assert(std::any_of(mix.begin(), mix.end(), [](const auto& entry) { return entry.first == "set_chunk" && entry.second > 0U; }));
 
@@ -2514,6 +2548,7 @@ int main(int argc, char** argv) {
     TestWatchWriteAuditDetectsMissingBatch();
     TestWatchCatchUpLatchesFirstArrival();
     TestExactWatchCommitLag();
+    TestWatchProducerCutAndWritePhases();
     TestTrackedWatchDelivery();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();
