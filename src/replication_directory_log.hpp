@@ -47,7 +47,7 @@ class ReplicationDirectoryLog {
     ReplicationDirectoryLog(ReplicationDirectoryLog&&) noexcept = default;
     ReplicationDirectoryLog& operator=(ReplicationDirectoryLog&&) noexcept = default;
 
-    static void Initialize(const std::filesystem::path& root, const StoreId& directory,
+    [[nodiscard]] static ReplicationDirectoryLog Initialize(const std::filesystem::path& root, const StoreId& directory,
         const ReplicationMembership& membership, const crypto::Sha256Digest& inventory);
     [[nodiscard]] static std::optional<ReplicationDirectoryLog> Read(const std::filesystem::path& root,
         const DataDirManifest& manifest, const std::optional<ReplicationMembership>& pending);
@@ -56,6 +56,8 @@ class ReplicationDirectoryLog {
     [[nodiscard]] std::uint64_t committed() const;
     [[nodiscard]] std::uint64_t applied() const;
     [[nodiscard]] const DirectoryLogSnapshot& snapshot() const;
+    // Includes the base (or the empty genesis position at index zero).
+    [[nodiscard]] const DirectoryLogEntry* CommittedEntry(std::uint64_t index) const;
     // Entries strictly after snapshot().entry.position, starting at its index + 1.
     [[nodiscard]] std::span<const DirectoryLogEntry> entries() const;
     [[nodiscard]] const crypto::Sha256Digest& inventory_digest() const;

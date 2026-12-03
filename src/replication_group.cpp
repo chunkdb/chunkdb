@@ -362,7 +362,7 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
     CompleteFeatureActivationJournal(root, journal, &lock);
 }
 
-std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
+AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending) {
     RequireSettledCut(root);
@@ -398,9 +398,14 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
                 true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
         });
-    if (log) log->Confirm();
-    else ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
-    auto inventory = log ? ReplayManagedCatalog(root, manifest, *log) : ReplicationGenesis::Read(root, manifest, digest);
+    std::shared_ptr<const ReplicationGenesis> inventory;
+    if (log) {
+        log->Confirm();
+        inventory = ReplayManagedCatalog(root, manifest, *log);
+    } else {
+        log = ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
+        inventory = ReplicationGenesis::Read(root, manifest, digest);
+    }
     if (upgrade) {
         auto replacement = manifest;
         replacement.replication_membership = selected;
@@ -425,16 +430,18 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
     CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
-    return inventory;
+    return {.inventory = std::move(inventory), .log = HasDistinctReplicationEndpoints(*selected)
+        ? std::make_shared<const ReplicationDirectoryLog>(std::move(*log)) : nullptr};
 }
 
-ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value)
+ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
+    std::shared_ptr<const ReplicationDirectoryLog> history)
     : membership(std::move(value)), roster_digest([&] {
         if (!membership) return std::string{};
         std::vector<std::uint8_t> bytes;
         PutVoters(bytes, membership->voters);
         return ReplicationDigestHex(crypto::Sha256Of(bytes));
-    }()), live_(membership ? membership->voters.size() : 0U) {}
+    }()), log(std::move(history)), live_(membership ? membership->voters.size() : 0U) {}
 
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
     std::string_view member, std::string_view genesis, std::string_view roster,
@@ -453,6 +460,53 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     ticket = std::move(prepared);
     current = ticket;
     return Admission::kAccepted;
+}
+
+std::string FetchReplicationLog(const ReplicationDirectoryLog& log, std::uint64_t term,
+    std::uint64_t index, std::uint64_t offset) {
+    const auto base = log.snapshot().entry.position;
+    const auto committed = log.committed();
+    const auto* previous = log.CommittedEntry(index);
+    const DirectoryLogEntry* next = nullptr;
+    std::string_view state;
+    if (index < base.index) state = "snapshot_required";
+    else if (!previous || previous->position.term != term) state = "no_match";
+    else if (index == committed) state = "caught_up";
+    else {
+        next = log.CommittedEntry(index + 1U);
+        state = "entry";
+        if (offset >= next->payload.size())
+            return Protocol::Error("INVALID_ARGUMENT", "offset is outside the entry payload",
+                {{"reason", "replication_offset"}});
+    }
+    auto fragment = std::span<const std::uint8_t>{};
+    if (next) {
+        const auto start = static_cast<std::size_t>(offset);
+        fragment = std::span(next->payload).subspan(start, std::min(next->payload.size() - start, kReplicationFetchBytes));
+    }
+    // The server already admits a 64 KiB reply before dispatch. Keep both the
+    // encoded reply and its capacity within that reservation.
+    std::string reply;
+    reply.reserve(512U + fragment.size());
+    const auto number = [&](std::string_view key, std::uint64_t value) {
+        Protocol::AppendBulk(reply, key);
+        Protocol::AppendInteger(reply, value);
+    };
+    Protocol::AppendMapHeader(reply, next ? 9U : 4U);
+    Protocol::AppendBulk(reply, "state");
+    Protocol::AppendBulk(reply, state);
+    number("base_term", base.term);
+    number("base_index", base.index);
+    number("commit_index", committed);
+    if (next) {
+        number("entry_term", next->position.term);
+        number("entry_index", next->position.index);
+        number("entry_size", next->payload.size());
+        number("offset", offset);
+        Protocol::AppendBulk(reply, "data");
+        Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(fragment.data()), fragment.size()});
+    }
+    return reply;
 }
 
 void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, bool include_voters) {

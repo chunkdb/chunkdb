@@ -1600,9 +1600,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         } else if (requested_membership && !group_decision && !directory.replication_membership) {
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
-        resources_->replication_genesis_ = AdmitReplicationMembership(
+        auto admitted = AdmitReplicationMembership(
             config_.data_dir, directory, requested_membership, group_decision);
-        replication_group_ = std::make_unique<ReplicationGroup>(std::move(directory.replication_membership));
+        resources_->replication_genesis_ = std::move(admitted.inventory);
+        replication_group_ = std::make_unique<ReplicationGroup>(
+            std::move(directory.replication_membership), std::move(admitted.log));
     }
     if (!writable) {
         RequireNoPendingTableSwap(config_.data_dir);

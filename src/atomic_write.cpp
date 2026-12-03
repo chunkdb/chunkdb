@@ -193,6 +193,13 @@ std::error_code ReplaceAtomicFile(
 #else
             rename_ec = std::make_error_code(std::errc::no_space_on_device);
 #endif
+        } else if (kFailpointsCompiled && enable_replace_failpoints &&
+            ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_QUOTA_ONCE")) {
+#ifdef _WIN32
+            rename_ec = {ERROR_DISK_QUOTA_EXCEEDED, std::system_category()};
+#else
+            rename_ec = {EDQUOT, std::generic_category()};
+#endif
         } else {
             rename_ec = ReplacePathAtomically(prepared, target);
         }

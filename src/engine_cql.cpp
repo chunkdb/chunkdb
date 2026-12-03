@@ -1425,6 +1425,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowStatus>(statement) ||
            std::holds_alternative<cql::ShowReplicationGroup>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
+           std::holds_alternative<cql::ReplicationFetch>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
            std::holds_alternative<cql::Commit>(statement) || std::holds_alternative<cql::Rollback>(statement) ||
@@ -1709,6 +1710,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
             [&](const cql::ShowReplicationGroup&) { info.verb = "SHOW REPLICATION GROUP"; },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
+            [&](const cql::ReplicationFetch&) { info.verb = "REPLICATION FETCH"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
             [&](const cql::Cancel& cancel) {
@@ -2362,7 +2364,8 @@ std::string CommandEngine::ExecuteStatement(
         }
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (session.replication_peer && !std::holds_alternative<cql::Ping>(parsed.statement) &&
-                !std::holds_alternative<cql::ReplicationHello>(parsed.statement)) {
+                !std::holds_alternative<cql::ReplicationHello>(parsed.statement) &&
+                !std::holds_alternative<cql::ReplicationFetch>(parsed.statement)) {
                 return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
                     {{"reason", "peer_connection"}});
             }
@@ -4460,6 +4463,17 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "a peer connection already holds this member",
                             {{"reason", "duplicate_peer"}});
                     return reply;
+                },
+                [&](const cql::ReplicationFetch& fetch) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.replication_peer)
+                        return Protocol::Error("AUTH_FAILED", "directory log fetch requires an admitted peer",
+                            {{"reason", "peer_required"}});
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->log)
+                        return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
+                            {{"reason", "replication_fenced"}});
+                    return FetchReplicationLog(*group->log, fetch.term, fetch.index, fetch.offset);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

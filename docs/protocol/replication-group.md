@@ -20,10 +20,29 @@ REPLICATION HELLO 'group-id' 'sending-member-id' 'genesis-sha256' 'roster-sha256
 
 Connect to the receiving member's roster endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own member ID, the common genesis digest and the roster digest. The receiving server verifies the login user against the named voter, checks group and both digests, and excludes its own member ID. On success the reply is the bootstrapped map without `voters`. Verify its group, digests and receiving member ID against the intended destination before treating the connection as a peer.
 
-An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=peer_mismatch`. A second live session for the same authenticated member on the same receiving server, or a repeated admission on the same connection, receives `INVALID_ARGUMENT reason=duplicate_peer`. A successful admission reserves that connection for replication control until it closes. `PING` is available and ordinary CQL receives `INVALID_ARGUMENT reason=peer_connection`. A standalone server or a managed server awaiting bootstrap returns `INVALID_ARGUMENT reason=replication_fenced` for peer admission.
+An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=peer_mismatch`. A second live session for the same authenticated member on the same receiving server, or a repeated admission on the same connection, receives `INVALID_ARGUMENT reason=duplicate_peer`. A successful admission reserves that connection for replication control until it closes. `PING` and `REPLICATION FETCH` are available. Ordinary CQL receives `INVALID_ARGUMENT reason=peer_connection`. A standalone server or a managed server awaiting bootstrap returns `INVALID_ARGUMENT reason=replication_fenced` for peer admission.
 
 An accepted cancellation or timeout with `applied=false` leaves the member unreserved by that statement. Once admission enters its decision, cancellation cannot replace the admission reply.
 
 Duplicate-session rejection is local to each receiving server. Copies using the same credentials can authenticate to different receivers. Voting stays fenced until group-wide instance fencing is available.
 
-The managed directory log and genesis inventory are checked locally at startup. Committed catalog metadata is replayed before connections are admitted. A member can compact its applied catalog prefix into a local snapshot base. Bootstrap and managed startup require exclusive serving access to the live directory. The authenticated control session supports peer admission and PING. Log and snapshot transfer are pending. [Managed directory log durability](../durability/replication-group.md)
+## Fetch committed log entries
+
+```sql
+REPLICATION FETCH <preceding-term> <preceding-index> [OFFSET <bytes>]
+```
+
+After `REPLICATION HELLO`, request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. Fetch is fenced with `INVALID_ARGUMENT reason=replication_fenced` on rosters with legacy endpoint aliases.
+
+Every successful fetch reply is a map with bulk-string `state` and unsigned `base_term`, `base_index` and `commit_index`. The base is the local snapshot position, or term and index zero for an uncompacted log. The reply describes the committed log confirmed at startup of the source process.
+
+| State | Condition |
+|---|---|
+| `entry` | The preceding term and index match a retained committed position and a committed entry follows. |
+| `caught_up` | The preceding position matches the source's committed end. |
+| `snapshot_required` | The preceding index is below the source's compacted base. |
+| `no_match` | The preceding index is above the source's commit index, or its retained term differs. |
+
+Only `entry` adds the unsigned fields `entry_term`, `entry_index`, `entry_size` and `offset`, plus the binary bulk string `data`. The data contains at most 32,768 bytes, starting at the requested offset. An offset at or above `entry_size` returns `INVALID_ARGUMENT reason=replication_offset` for an entry reply. Other states are determined by the preceding position alone. Request the next fragment with the same preceding position and the offset advanced by the data length. After the complete entry has been checked, use its term and index as the preceding position for the next entry. When opening a new peer session, begin again at offset zero for any incomplete entry. Each request returns at most one fragment and uses the normal server reply admission budget. `commit_index` may be ahead of the returned fragment or entry.
+
+The source confirms and replays the committed log before serving it, and withholds uncommitted entries. The reported position and bytes carry no authority to append to another server or cast a vote. Peer receive, apply and snapshot installation are pending. [Managed directory log durability](../durability/replication-group.md)

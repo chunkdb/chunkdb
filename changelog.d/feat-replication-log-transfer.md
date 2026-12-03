@@ -1,0 +1,2 @@
+- Let authenticated replication peers fetch bounded fragments of committed directory log entries and detect when the source compacted the requested position. (#155)
+- Defer directory log compaction when filesystem quota is exhausted before the log replacement. (#155)

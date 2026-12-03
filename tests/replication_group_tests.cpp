@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -18,7 +19,12 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #endif
 
@@ -1322,23 +1328,28 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
                 assert(temporary_count() == 0);
             }
             AtomicWrite(log_path, original_log, true, true);
-            {
-                txn_test::ScopedEnv full("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE", "1");
+            for (const auto* failure : {"CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE",
+                    "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_QUOTA_ONCE"}) {
+                txn_test::ScopedEnv full(failure, "1");
                 TableCatalog member(fixture.Config(fixture.root));
-                const auto* armed = std::getenv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE");
+                const auto* armed = std::getenv(failure);
                 assert(!armed || *armed == '\0');
                 assert(ReadTestFile(log_path) == original_log && ReadTestFile(applied_path) == applied);
             }
             {
-                // The same error after rename must prevent admission.
+                // Quota exhaustion after rename must still prevent admission.
                 const auto root = std::filesystem::weakly_canonical(fixture.root);
+#ifdef _WIN32
+                const std::error_code quota(ERROR_DISK_QUOTA_EXCEEDED, std::system_category());
+#else
+                const std::error_code quota(EDQUOT, std::generic_category());
+#endif
                 struct ResetObserver {
                     ~ResetObserver() { SetDirectorySyncObserverForTests({}); }
                 } reset_observer;
                 SetDirectorySyncObserverForTests([&](const auto& synced) {
                     if (synced == root && ReadTestFile(log_path) != original_log)
-                        throw std::system_error(std::make_error_code(std::errc::no_space_on_device),
-                            "injected directory log sync error after replacement");
+                        throw std::system_error(quota, "injected directory log sync error after replacement");
                 });
                 Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "sync error after replacement");
                 assert(open().snapshot().entry.position == base);

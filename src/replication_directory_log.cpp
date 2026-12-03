@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +15,13 @@
 #include "replication_catalog_replay.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace chunkdb {
 namespace {
@@ -33,6 +41,16 @@ constexpr std::size_t kCompactBytes = 32U * 1024U * 1024U;
 
 [[noreturn]] void InvalidLog(const char* detail) {
     throw std::runtime_error(std::string("replication directory log: ") + detail);
+}
+
+bool IsLogSpaceExhausted(const std::error_code& error) {
+    if (error == std::errc::no_space_on_device) return true;
+#ifdef _WIN32
+    return error == std::error_code(ERROR_DISK_QUOTA_EXCEEDED, std::system_category());
+#else
+    return error == std::error_code(EDQUOT, std::generic_category()) ||
+        error == std::error_code(EDQUOT, std::system_category());
+#endif
 }
 
 crypto::Sha256Digest ExtendPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
@@ -83,7 +101,7 @@ ReplicationDirectoryLog::ReplicationDirectoryLog(std::filesystem::path path, con
     : path_(std::move(path)), directory_(directory),
       membership_digest_(crypto::Sha256Of(EncodeReplicationMembership(membership))) {}
 
-void ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, const StoreId& directory,
+ReplicationDirectoryLog ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, const StoreId& directory,
     const ReplicationMembership& membership, const crypto::Sha256Digest& inventory) {
     const auto path = root / kReplicationDirectoryLogName;
     if (std::filesystem::symlink_status(path).type() != std::filesystem::file_type::not_found)
@@ -91,6 +109,7 @@ void ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, cons
     ReplicationDirectoryLog log(path, directory, membership);
     log.inventory_digest_ = inventory;
     log.Publish({}, {}, 0U);
+    return log;
 }
 
 std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::filesystem::path& root,
@@ -197,6 +216,15 @@ const DirectoryLogSnapshot& ReplicationDirectoryLog::snapshot() const {
     return snapshot_;
 }
 
+const DirectoryLogEntry* ReplicationDirectoryLog::CommittedEntry(std::uint64_t index) const {
+    RequireUsable();
+    if (!confirmed_) InvalidLog("fetch requires a confirmed directory log");
+    const auto base = snapshot_.entry.position.index;
+    if (index < base || index > committed_) return nullptr;
+    if (index == base) return &snapshot_.entry;
+    return &entries_[static_cast<std::size_t>(index - base - 1U)];
+}
+
 std::span<const DirectoryLogEntry> ReplicationDirectoryLog::entries() const {
     RequireUsable();
     return entries_;
@@ -249,9 +277,9 @@ void ReplicationDirectoryLog::CompactApplied(const DirectoryLogCatalogGenesis& g
     try {
         Publish(replacement, suffix, committed_);
     } catch (const std::system_error& error) {
-        if (uncertain_ || error.code() != std::errc::no_space_on_device) throw;
-        LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "directory log compaction deferred because the disk is full",
-            {{"path", path_.string()}});
+        if (uncertain_ || !IsLogSpaceExhausted(error.code())) throw;
+        LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "directory log compaction deferred due to storage limits",
+            {{"path", path_.string()}, {"error", error.what()}});
         return;
     }
     snapshot_ = std::move(replacement);
