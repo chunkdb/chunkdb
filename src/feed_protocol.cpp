@@ -530,9 +530,13 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         return out;
     }
     if (entry.kind != FeedEntry::Kind::kChange) throw std::logic_error("unknown feed entry kind");
-    out = entry.messages.empty() ? ">10\r\n" : ">11\r\n";
-    Protocol::AppendBulk(out, "change");
-    Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch));
+    // Reserve space for typical point events and scale the hint for larger
+    // changes without walking their rows.
+    out.reserve(128U + 16U * (entry.blocks.size() + entry.chunk_changes.size()));
+    out += entry.messages.empty() ? ">10\r\n$6\r\nchange\r\n" : ">11\r\n$6\r\nchange\r\n";
+    Number(out, '$', entry.position.epoch.size() * 2U);
+    AppendStoreIdHex(out, entry.position.epoch);
+    out += "\r\n";
     Number(out, ':', entry.position.revision);
     Number(out, ':', entry.commit_time_ms);
     if (entry.user) Protocol::AppendBulk(out, *entry.user); else Protocol::AppendNull(out);

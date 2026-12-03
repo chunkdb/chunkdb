@@ -1231,7 +1231,7 @@ class WatchingClient {
         reader_.join();
     }
     // Adds this watch's counts to the result; the duration is the longest watch's.
-    void Finish(ScenarioResult* result) {
+    void Finish(ScenarioResult* result, Clock::time_point writes_start, Clock::time_point writes_end) {
         if (error_) std::rethrow_exception(error_);
         if (args_.report_cpu) result->watch_cpu_s += cpu_s_;
         result->watch_bytes += client_.consumed_bytes() - initial_bytes_;
@@ -1246,7 +1246,7 @@ class WatchingClient {
         watcher.lag_revisions_at_end = lag_.revisions();
         watcher.catch_up_s = lag_.catch_up_s();
         commit_lag_.Summarize(watcher);
-        if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_, trace_);
+        if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_, trace_, writes_start, writes_end);
         watcher.slot_create_ms = slot_create_ms_;
         if (args_.system_stats && measure_ && watcher.slot) {
             watcher.delivery_stats = {{"client_readiness_calls", readiness_calls_}, {"client_readiness_ns", readiness_ns_},
@@ -2558,7 +2558,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     }
     for (const auto& watch : watches) watch->Unwatch();
     for (const auto& watch : watches) watch->WaitForUnwatch();
-    for (const auto& watch : watches) watch->Finish(&result);
+    for (const auto& watch : watches) watch->Finish(&result, start, end);
     return result;
 }
 
@@ -3605,6 +3605,11 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                             << " send_lag_p99_ms=" << d->send_lag_p99_ms;
                     out << '\n';
                     if (const auto& d = w.write_delivery) {
+                        if (const auto& rates = d->rates)
+                            out << "  Delivery rate: changes_during_writes=" << rates->changes_during_writes
+                                << " changes_after_writes=" << rates->changes_after_writes
+                                << " changes_per_second_during_writes=" << rates->changes_per_second_during_writes
+                                << " changes_per_second_during_drain=" << rates->changes_per_second_during_drain << '\n';
                         WriteRequestStages(out, d->stages);
                         if (const auto& cut = d->producer_cut)
                             out << "  Producer cuts: samples=" << cut->samples << " limited_samples=" << cut->limited_samples
@@ -3764,6 +3769,11 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                             out << ",\"producer_cut\":{\"samples\":" << cut->samples << ",\"limited_samples\":" << cut->limited_samples
                                 << ",\"clock_at_largest_gap\":" << cut->clock_at_largest_gap
                                 << ",\"producer_at_largest_gap\":" << cut->producer_at_largest_gap << '}';
+                        if (const auto& rates = d->rates)
+                            out << ",\"changes_during_writes\":" << rates->changes_during_writes
+                                << ",\"changes_after_writes\":" << rates->changes_after_writes
+                                << ",\"changes_per_second_during_writes\":" << rates->changes_per_second_during_writes
+                                << ",\"changes_per_second_during_drain\":" << rates->changes_per_second_during_drain;
                         out << "}";
                     }
                     if (!watcher.delivery_stats.empty()) {

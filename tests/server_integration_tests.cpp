@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -10327,7 +10328,17 @@ class IoDrainStopHook final : public chunkdb::FeedDeliveryTestHook {
             joining_ = true; changed_.notify_all();
         } else if (point == Point::kAfterOrdinaryFeedBatch) {
             batches_.push_back(frame_count);
+        } else if (point == Point::kBeforePlainFeedWrite) {
+            offered_.push_back(frame_count);
         }
+    }
+    bool ObserveOrdinaryFrames() const noexcept override { return !sent_.empty(); }
+    void ObserveOrdinaryFrame(OrdinaryFrameStage stage, std::uint64_t revision,
+        std::chrono::steady_clock::time_point) noexcept override {
+        if (stage != OrdinaryFrameStage::kSent) return;
+        std::lock_guard lock(mutex_);
+        assert(sent_count_ < sent_.size());
+        sent_[sent_count_++] = revision;
     }
     void WaitDrain() {
         std::unique_lock lock(mutex_);
@@ -10345,10 +10356,22 @@ class IoDrainStopHook final : public chunkdb::FeedDeliveryTestHook {
         std::lock_guard lock(mutex_);
         return batches_;
     }
+    std::vector<std::size_t> Offered() {
+        std::lock_guard lock(mutex_);
+        return offered_;
+    }
+    std::vector<std::uint64_t> Sent() {
+        std::lock_guard lock(mutex_);
+        return std::vector<std::uint64_t>(sent_.begin(), sent_.begin() + static_cast<std::ptrdiff_t>(sent_count_));
+    }
+    void SizeSentBuffer(std::size_t size) { sent_.resize(size); }
   private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::size_t> batches_;
+    std::vector<std::size_t> offered_;
+    std::vector<std::uint64_t> sent_;
+    std::size_t sent_count_ = 0U;
     bool entered_ = false, joining_ = false, released_ = false;
 };
 
@@ -10364,14 +10387,21 @@ void TestOrdinaryWatchBatchesReadyChanges() {
     const auto epoch = FeedMap(start, "epoch").value;
     auto published = harness.catalog->Find("default")->SubscribeFeed();
 
+#ifdef _WIN32
+    constexpr std::size_t batch_size = 64U;
+#else
+    const auto maximum = sysconf(_SC_IOV_MAX);
+    const auto batch_size = maximum > 0 ? std::min(static_cast<std::size_t>(maximum), std::size_t{256U}) : 64U;
+#endif
+    std::vector<std::uint64_t> revisions(2U * batch_size + 2U);
+    hook.SizeSentBuffer(revisions.size());
     chunkdb::FeedDeliveryTestAccess::SetHook(*harness.server, &hook);
     hook.WaitDrain();
-    std::array<std::string, 130U> revisions;
     for (std::size_t i = 0U; i < revisions.size(); ++i) {
         auto& writer = i % 2U == 0U ? first : second;
         writer.SendLine(i % 2U == 0U ? "SET BLOCK 0 0 IN default bits = b'0001'" : "SET BLOCK 0 0 IN default bits = b'0010'");
         const auto revision = ReadVersion(writer);
-        revisions[i] = std::to_string(revision);
+        revisions[i] = revision;
         // The writer and sender both complete while the watch socket is held.
         const auto entry = published->Next(std::chrono::seconds(10));
         assert(entry && entry->kind == chunkdb::FeedEntry::Kind::kChange && entry->position.revision == revision);
@@ -10380,11 +10410,14 @@ void TestOrdinaryWatchBatchesReadyChanges() {
     for (const auto& revision : revisions) {
         const auto push = ReadFeedReply(watch);
         assert(push.type == '>' && push.items.size() == 10U);
-        assert(push.items[0].value == "change" && push.items[1].value == epoch && push.items[2].value == revision);
+        assert(push.items[0].value == "change" && push.items[1].value == epoch && push.items[2].value == std::to_string(revision));
     }
-    assert((hook.Batches() == std::vector<std::size_t>{64U, 64U, 2U}));
     watch.SendLine("UNWATCH");
     assert(watch.ReadLine() == "+OK\r\n");
+    assert((hook.Batches() == std::vector<std::size_t>{batch_size, batch_size, 2U}));
+    const auto offered = hook.Offered();
+    assert(!offered.empty() && offered.front() == batch_size);
+    assert(hook.Sent() == revisions);
 }
 
 void TestFeedIoStopAfterDrain() {

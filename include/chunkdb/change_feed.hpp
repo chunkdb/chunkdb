@@ -173,6 +173,7 @@ class FeedSubscription {
     friend class ChangeFeed;
     friend class FeedIo;
     friend class SlotWatch;
+    friend struct FeedFrameBatchTestAccess;
     FeedSubscription(std::shared_ptr<ChangeFeed> feed, const FeedOptions& options, std::vector<std::string> channels);
     // Nonblocking read for the shared I/O loop. Each ring entry inspected
     // spends one unit of the budget, including entries rejected by filters.
@@ -181,15 +182,17 @@ class FeedSubscription {
         std::size_t count = 0U;
         bool changed = false;
         bool overflow = false;
+        bool more = false;
     };
     struct WireFrame {
         std::shared_ptr<const std::string> bytes{};
         std::uint64_t revision = 0U;
     };
-    // Takes a bounded prefix of pre-encoded ordinary frames. A missing batch
-    // delegates projection, resync and terminal entries to NextAvailable.
+    // Takes a bounded prefix of pre-encoded ordinary frames. The byte target
+    // may be exceeded by the first frame within the output share. A missing
+    // batch delegates projection, resync and terminal entries to NextAvailable.
     [[nodiscard]] std::optional<FrameBatch> TakeFrames(
-        std::span<WireFrame> frames, std::size_t available_bytes);
+        std::span<WireFrame> frames, std::size_t available_bytes, std::size_t batch_bytes);
     struct SlotFrames {
         struct Frame {
             std::shared_ptr<const std::string> bytes{};

@@ -204,6 +204,7 @@ void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor);
 
 [[nodiscard]] StoreId NewStoreId();
 [[nodiscard]] std::string StoreIdHex(const StoreId& store_id);
+void AppendStoreIdHex(std::string& out, const StoreId& store_id);
 [[nodiscard]] std::string DescribeGeometry(const GeometryConfig& geometry);
 [[nodiscard]] bool SameGeometry(const GeometryConfig& lhs, const GeometryConfig& rhs) noexcept;
 

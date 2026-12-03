@@ -2126,6 +2126,31 @@ void TestWatchWriteAuditDetectsMissingBatch() {
     assert(report.send_lag_samples == 1U && std::abs(report.send_lag_p50_ms - 31.0) < 0.001);
 }
 
+void TestWatchWriteAuditDeliveryRates() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::detail::DeliveryClock;
+    using chunkdb::server_bench::detail::WatchWriteAudit;
+    const DeliveryClock::time_point start{1s};
+    const auto end = start + 1s;
+    WatchWriteAudit audit(5U);
+    audit.Write(0U, 1U, start);
+    audit.Write(1U, 4U, start);
+    audit.Write(2U, 2U, start);
+    audit.Write(3U, 3U, start);
+    audit.Write(4U, 5U, start);
+    // Request tags can be out of commit order. Measure through the latest
+    // matched receipt and exclude a push whose tag and reply disagree.
+    audit.Receive(0U, 1U, start);
+    audit.Receive(2U, 2U, end);
+    audit.Receive(3U, 3U, end + 500ms);
+    audit.Receive(1U, 4U, end + 1s);
+    audit.Receive(4U, 6U, end + 2s);
+    const auto report = audit.Summarize(0U, nullptr, start, end);
+    assert(report.expected_changes == 5U && report.matched_changes == 4U);
+    assert(report.rates && report.rates->changes_during_writes == 2U && report.rates->changes_after_writes == 2U);
+    assert(report.rates->changes_per_second_during_writes == 2.0 && report.rates->changes_per_second_during_drain == 2.0);
+}
+
 void TestWatchCatchUpLatchesFirstArrival() {
     using namespace std::chrono_literals;
     using chunkdb::server_bench::detail::DeliveryClock;
@@ -2191,6 +2216,7 @@ void TestTrackedWatchDelivery() {
         const auto& delivery = *watch.write_delivery;
         assert(delivery.expected_changes == watch.changes && delivery.matched_changes == watch.changes);
         assert(delivery.send_lag_samples == watch.changes);
+        assert(delivery.rates && delivery.rates->changes_during_writes + delivery.rates->changes_after_writes == watch.changes);
     };
     const auto set = Run(args);
     check_delivery(set);
@@ -2198,6 +2224,7 @@ void TestTrackedWatchDelivery() {
     assert(set.results.front().completed_requests == 2U && set.results.front().watchers.front().changes == 1U);
     const auto json = RenderJsonReport(set);
     assert(json.find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
+    assert(json.find("\"changes_per_second_during_writes\":") != std::string::npos);
     const auto& uninstrumented = *set.results.front().watchers.front().write_delivery;
     assert(!set.watch_stage_timing && uninstrumented.stages.empty() && !uninstrumented.producer_cut);
 
@@ -2546,6 +2573,7 @@ int main(int argc, char** argv) {
     TestWorkerLaunchFailureCleansSlots();
     TestWatchCompletedWriteCut();
     TestWatchWriteAuditDetectsMissingBatch();
+    TestWatchWriteAuditDeliveryRates();
     TestWatchCatchUpLatchesFirstArrival();
     TestExactWatchCommitLag();
     TestWatchProducerCutAndWritePhases();

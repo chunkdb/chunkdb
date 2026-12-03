@@ -132,8 +132,11 @@ class WatchWriteAudit {
             throw std::runtime_error("unexpected or duplicate benchmark watch tag");
         receipts_[static_cast<std::size_t>(request)] = {revision, received, socket_read};
     }
-    [[nodiscard]] WatchWriteDelivery Summarize(std::uint64_t baseline, const WatchStageTrace* trace = nullptr) const {
+    [[nodiscard]] WatchWriteDelivery Summarize(std::uint64_t baseline, const WatchStageTrace* trace = nullptr,
+        DeliveryClock::time_point writes_start = {}, DeliveryClock::time_point writes_end = {}) const {
         WatchWriteDelivery result;
+        if (writes_end > writes_start) result.rates.emplace();
+        auto last_drained = writes_end;
         std::vector<std::uint64_t> expected;
         std::vector<double> lag_ms;
         constexpr std::array names{"write_reply_to_decode", "decode", "encode", "encode_to_ring", "ring_to_queue",
@@ -150,6 +153,13 @@ class WatchWriteAudit {
             expected.push_back(write.revision);
             if (receipt.revision != write.revision) continue;
             ++result.matched_changes;
+            if (result.rates && receipt.at >= writes_start) {
+                if (receipt.at <= writes_end) ++result.rates->changes_during_writes;
+                else {
+                    ++result.rates->changes_after_writes;
+                    last_drained = std::max(last_drained, receipt.at);
+                }
+            }
             if (receipt.at >= write.at)
                 lag_ms.push_back(std::chrono::duration<double, std::milli>(receipt.at - write.at).count());
             if (!trace) continue;
@@ -176,6 +186,13 @@ class WatchWriteAudit {
         result.send_lag_samples = lag_ms.size();
         result.send_lag_p50_ms = bench::PercentileFromSorted(lag_ms, 50.0);
         result.send_lag_p99_ms = bench::PercentileFromSorted(lag_ms, 99.0);
+        if (auto& rates = result.rates) {
+            rates->changes_per_second_during_writes = static_cast<double>(rates->changes_during_writes) /
+                std::chrono::duration<double>(writes_end - writes_start).count();
+            if (last_drained > writes_end)
+                rates->changes_per_second_during_drain = static_cast<double>(rates->changes_after_writes) /
+                    std::chrono::duration<double>(last_drained - writes_end).count();
+        }
         if (trace) result.producer_cut = trace->SummarizeProducerCuts();
         if (trace) for (std::size_t i = 0U; i < stages.size(); ++i) {
             auto& samples = stages[i];

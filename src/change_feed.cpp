@@ -1,6 +1,7 @@
 #include "change_feed.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -882,7 +883,47 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     const bool reset = lost != 0U && watermark >= lost;
     if (lost != 0U && !reset) return;
     auto* hook = hook_.load(std::memory_order_acquire);
+    struct Publication {
+        Producer* producer = nullptr;
+        RawWrite* write = nullptr;
+        Decoded decoded{};
+        std::size_t ordinary_bytes = 0U;
+        std::size_t replication_bytes = 0U;
+    };
+    constexpr std::size_t kNotifyEntries = 64U;
+    const auto staging_limit = std::min(std::size_t{64U * 1024U}, EntryBudget() / 8U);
+    std::array<Publication, 16U> staged;
+    std::size_t staged_count = 0U, staged_bytes = 0U;
     std::size_t queued_since_notify = 0U;
+    const auto publish = [&] {
+        if (staged_count == 0U) return;
+        std::lock_guard lock(mutex_);
+        for (auto& item : std::span{staged}.first(staged_count)) {
+            const auto revision = item.write->revision;
+            try {
+                DrainMaintenance(revision - 1U);
+                if (item.decoded.entry) {
+                    Append(ordinary_, std::move(item.decoded.entry), item.ordinary_bytes, item.write);
+                    if (hook) hook->Run(FeedTestHook::Point::kAfterRingAppend, revision);
+                } else ordinary_.floor = std::max(ordinary_.floor, revision);
+                if (item.decoded.replication)
+                    Append(replication_, std::move(item.decoded.replication), item.replication_bytes, item.write);
+                else if (capturing_replication()) replication_.floor = std::max(replication_.floor, revision);
+                ++queued_since_notify;
+            } catch (const std::bad_alloc&) {
+                Lost(revision);
+                item.decoded = {};
+            }
+            // Return capture capacity before releasing the ring to readers.
+            Recycle(*item.producer, item.write);
+        }
+        staged_count = staged_bytes = 0U;
+        if (queued_since_notify >= kNotifyEntries) {
+            queued_since_notify = 0U;
+            cv_.notify_all();
+            Notify();
+        }
+    };
     for (;;) {
         Producer* selected = nullptr;
         for (auto* p = producers; p != nullptr; p = p->next) {
@@ -893,44 +934,27 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
         auto* write = selected->pending;
         selected->pending = write->next;
         if (selected->pending == nullptr) selected->tail = nullptr;
-        bool notify_batch = false;
+        if (reset) { Recycle(*selected, write); continue; }
+        Decoded decoded;
         try {
-            if (!reset) {
-                if (hook) hook->Run(FeedTestHook::Point::kBeforeDecode, write->revision);
-                auto decoded = Decode(*write, hook);
-                const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
-                const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
-                std::lock_guard lock(mutex_);
-                DrainMaintenance(write->revision - 1U);
-                if (decoded.entry) {
-                    Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
-                    if (hook) hook->Run(FeedTestHook::Point::kAfterRingAppend, write->revision);
-                } else ordinary_.floor = std::max(ordinary_.floor, write->revision);
-                if (decoded.replication) Append(replication_, std::move(decoded.replication), replication_bytes, write);
-                else if (capturing_replication()) replication_.floor = std::max(replication_.floor, write->revision);
-                // A reader can start its next write as soon as mutex_ is
-                // released. Return this capacity before publishing it.
-                Recycle(*selected, write);
-                write = nullptr;
-                // Ring publication is immediate, but waking readers for
-                // every frame makes the I/O thread park between frames.
-                // Bound notifications by the same 64-entry batch as I/O,
-                // and always notify the remainder at the end of this scan.
-                if (++queued_since_notify == 64U) {
-                    notify_batch = true;
-                    queued_since_notify = 0U;
-                }
-            }
+            if (hook) hook->Run(FeedTestHook::Point::kBeforeDecode, write->revision);
+            decoded = Decode(*write, hook);
         } catch (const std::bad_alloc&) {
             Lost(write->revision);
+            Recycle(*selected, write);
+            continue;
         }
-        if (write != nullptr) Recycle(*selected, write);
-        if (notify_batch) {
-            std::lock_guard lock(mutex_);
-            cv_.notify_all();
-            Notify();
-        }
+        const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
+        const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
+        // At most one large decoded write can sit beside the small staged prefix.
+        const auto staged_size = std::min(ordinary_bytes, staging_limit) + std::min(replication_bytes, staging_limit);
+        if (staged_bytes + staged_size > staging_limit) publish();
+        staged[staged_count++] = {selected, write, std::move(decoded), ordinary_bytes, replication_bytes};
+        staged_bytes += staged_size;
+        if (staged_count == staged.size() || staged_bytes >= staging_limit ||
+            queued_since_notify + staged_count >= kNotifyEntries) publish();
     }
+    publish();
     std::lock_guard lock(mutex_);
     const bool maintenance = DrainMaintenance(watermark, reset);
     if (reset) {
@@ -1138,7 +1162,7 @@ std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& sc
     return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
 }
 std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
-    std::span<WireFrame> frames, std::size_t available_bytes) {
+    std::span<WireFrame> frames, std::size_t available_bytes, std::size_t batch_bytes) {
     if (group_ || slot_ || replication_) return std::nullopt;
     std::lock_guard lock(feed_->mutex_);
     const auto& history = feed_->ordinary_;
@@ -1157,9 +1181,13 @@ std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
         const auto& entry = *next->entry;
         // Ordinary history contains pre-encoded change and schema frames.
         const auto size = entry.protocol_frame->size();
+        // End the current socket batch before looking for overflow beyond it.
+        // A single large push still gets its normal output share.
+        if (batch.count != 0U && size > batch_bytes) { batch.more = true; break; }
         batch.changed |= entry.kind == FeedEntry::Kind::kChange;
         if (size > available_bytes) { batch.overflow = true; break; }
         available_bytes -= size;
+        batch_bytes -= std::min(batch_bytes, size);
         frames[batch.count++] = {entry.protocol_frame, entry.position.revision};
         position_ = entry.position;
     }

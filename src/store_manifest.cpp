@@ -1,6 +1,7 @@
 #include "store_manifest.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <random>
@@ -991,14 +992,20 @@ StoreId NewStoreId() {
 }
 
 std::string StoreIdHex(const StoreId& store_id) {
-    static constexpr char kDigits[] = "0123456789abcdef";
     std::string text;
-    text.reserve(store_id.size() * 2U);
-    for (const auto byte : store_id) {
-        text.push_back(kDigits[byte >> 4U]);
-        text.push_back(kDigits[byte & 0x0FU]);
-    }
+    AppendStoreIdHex(text, store_id);
     return text;
+}
+
+void AppendStoreIdHex(std::string& out, const StoreId& store_id) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::array<char, 2U * StoreId{}.size()> text;
+    auto at = text.begin();
+    for (const auto byte : store_id) {
+        *at++ = kDigits[byte >> 4U];
+        *at++ = kDigits[byte & 0x0FU];
+    }
+    out.append(text.data(), text.size());
 }
 
 std::string DescribeGeometry(const GeometryConfig& geometry) {

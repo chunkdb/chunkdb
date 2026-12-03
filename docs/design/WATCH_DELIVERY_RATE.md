@@ -108,7 +108,35 @@ An ordinary writer copies the new frame from the per-chunk WAL batch before it c
 
 The ordinary mutation path previously held the bound through an inline checkpoint even after the mutation was settled. A checkpoint can serialize and write a chunk image, sync files or wait for the checkpoint publication lock, holding back both its own revision and later commits on unrelated chunks. Captured relaxed mutations now publish the change and clear the producer bound after in-memory publication and before that I/O. The live sender still merges in revision order. Slot delivery waits for a persisted durable frontier, and a full frontier pass still drains buffered WAL and syncs the captured prefix.
 
-Compare before and after builds using the [paired commands below](#reproduce) and the [stage-timed tracked command above](#december-3-measurements). `write_reply_to_cut` includes both time held by producer bounds and time the sender spends draining older cuts. `cut_to_decode` measures work within the eligible cut. The `producer_cut` summary records the number of sender samples, how often an active producer limited the sampled clock, and the two watermarks at the largest observed gap, before applying any maintenance bound. The first samples are retained up to the request count. Compare those values with the `wal_batch_flush` and `inline_checkpoint` durations to investigate write-path stalls. These summaries sample at merge boundaries and cannot attribute every delayed change to one writer. Box 2 remains open until a full-rate run verifies both send-to-receipt targets. If threshold appends dominate, evaluate moving rejectable append preparation ahead of revision reservation while preserving rollback and ordered delivery.
+`write_reply_to_cut` includes both time held by producer bounds and time the sender spends draining older cuts. `cut_to_decode` measures work within the eligible cut. The `producer_cut` summary records the number of sender samples, how often an active producer limited the sampled clock, and the two watermarks at the largest observed gap, before applying any maintenance bound. The first samples are retained up to the request count. Compare those values with the `wal_batch_flush` and `inline_checkpoint` durations to investigate write-path stalls. These summaries sample at merge boundaries and cannot attribute every delayed change to one writer. If threshold appends dominate, evaluate moving rejectable append preparation ahead of revision reservation while preserving rollback and ordered delivery.
+
+## Full-rate relaxed comparison and delivery capacity
+
+The comparative runs used a Ryzen 5 4600H with Linux and Release builds, `world` with a 2,048-key space, 16 clients and 16 server workers, pipeline 1, 200,000 requests and one tagged ordinary watch on `default`. Each build ran three times.
+
+| Build | Requests/s | Send-to-receipt p50 (ms) | Send-to-receipt p99 (ms) |
+| --- | ---: | ---: | ---: |
+| Main `44a39641` | 90,087–97,395 | 109–164 | 190–268 |
+| `ab22c636`, full-rate runs | 96,666–101,583 | 134–170 | 221–249 |
+| `ab22c636`, lower-rate run | 45,201 | 12.8 | 57.0 |
+
+Earlier publication did not reduce full-rate lag in these runs. The drop in lag at the lower request rate is consistent with a queue accumulating when commits arrive faster than one watch can observe them. These runs reported end-to-end latency. The stage split and the change rate sustained during the timed request window are pending for both sides of the batching comparison.
+
+The sender decodes and encodes each ordinary change once, outside the ring lock. It now publishes up to 16 entries under one lock, flushing before the staged entries exceed the smaller of 64 KiB and one-eighth of the feed entry budget. A single larger change can publish on its own. The sender still finishes the same completed revision prefix and notifies every 64 publications or at the end of the drain. Encoding appends the epoch directly to the output string and reserves space for typical point writes without walking their rows. Feed I/O runs independently and takes a bounded prefix of shared wire bytes. Ordinary plain TCP can take up to 256 frames, capped by the platform scatter-write limit, and targets 64 KiB per pull. A single larger frame still uses its normal output share. Windows and TLS keep the 64-frame pull limit. Socket timing records completed frames as the write advances them, including when one call accepts more than 64 frames or leaves a partial frame.
+
+Run the following on the build before batching and the build with batching, with stage timing on each. Use repeat runs with `--watch-stage-timing` omitted to compare probe overhead and check the latency targets. `changes_per_second_during_writes` is the number of matched changes observed during the timed request window divided by that window's length. A full-rate run with backlog at the end of this window estimates the achieved delivery ceiling under load. `changes_after_writes` counts the matched changes still to be observed at that boundary, and `changes_per_second_during_drain` divides that count by the time from the boundary to the last matched push. Track both rates, the end-to-end p50 and p99, the stage percentiles and their sample counts. Require zero resyncs and matching expected and observed change counts. Box 2 remains open until the full-rate run verifies 5 ms p50 and 20 ms p99.
+
+```bash
+tagged=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16 \
+        --server-workers 16 --pipeline 1 --durability-mode relaxed --requests 200000 \
+        --track-write-delivery --watch default:1 --watch-delivery measure --system-stats --report-cpu --output json)
+"$BEFORE_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch-stage-timing > watch-before.stages.json
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch-stage-timing > watch-after.stages.json
+jq '.results[0] | {throughput_req_s, watch: (.watchers[0] | {changes, resyncs, write_delivery})}' \
+   watch-before.stages.json watch-after.stages.json
+```
+
+For directly comparable rates, use the updated `bench/server_bench_lib.cpp`, `bench/server_bench_watch_delivery.hpp` and `include/chunkdb/server_bench.hpp` on the before build. In the stage report, a growing `cut_to_decode` points to work queued behind previously eligible changes. Compare it with `write_reply_to_cut`, the producer cut and the write-phase durations to check whether writes still hold the cut. Compare `encode_to_ring`, `ring_to_queue`, `queue_to_socket`, `socket_to_recv` and `recv_to_observed` to locate downstream delay. The results will determine whether to parallelize change preparation before its ordered publication or address a downstream bottleneck.
 
 ## Fsync-wal slot frontier
 

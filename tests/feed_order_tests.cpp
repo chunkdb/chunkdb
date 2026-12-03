@@ -9,6 +9,23 @@
 #include "feed_protocol.hpp"
 #include "typed_chunk_form.hpp"
 
+namespace chunkdb {
+struct FeedFrameBatchTestAccess {
+    static void ExpectByteTarget(FeedSubscription& feed, const FeedEntry& first, const FeedEntry& second) {
+        assert(first.protocol_frame && second.protocol_frame);
+        // Even a one-byte target can offer a complete frame using the hard
+        // output share. The next frame stays available in revision order.
+        std::array<FeedSubscription::WireFrame, 2U> frames;
+        const auto prefix = feed.TakeFrames(frames, first.protocol_frame->size(), 1U);
+        assert(prefix && prefix->count == 1U && prefix->more && !prefix->overflow);
+        assert(frames[0].bytes == first.protocol_frame && frames[0].revision == first.position.revision);
+        const auto tail = feed.TakeFrames(frames, second.protocol_frame->size(), 1U);
+        assert(tail && tail->count == 1U && !tail->more && !tail->overflow);
+        assert(frames[0].bytes == second.protocol_frame && frames[0].revision == second.position.revision);
+    }
+};
+}  // namespace chunkdb
+
 namespace {
 using namespace chunkdb;
 using namespace chunkdb::feed_test;
@@ -175,6 +192,52 @@ void CoalesceWholeChunkNotification() {
     assert(!feed->Next());
 }
 
+void PublishPointChangesInOrder() {
+    struct Observer final : FeedTestHook {
+        Pause initial_scan{Point::kBeforeMergeDrain};
+        Pause second_decode{Point::kBeforeDecode};
+        std::atomic<std::uint64_t> second_revision{0U};
+        void Run(Point point, std::uint64_t revision) override {
+            initial_scan.Run(point, revision);
+            if (point == Point::kBeforeDecode && revision == second_revision.load()) second_decode.Run(point, revision);
+        }
+    } observer;
+    ScopedTempDir dir("chunkdb-watch-point-batch");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto wire_feed = table->SubscribeFeed();
+    struct Release {
+        Observer& observer;
+        ~Release() { observer.initial_scan.Release(); observer.second_decode.Release(); }
+    } release{observer};
+    FeedTestAccess::SetHook(*table, &observer);
+    (void)observer.initial_scan.Wait();
+    std::uint64_t first_revision = 0U, second_revision = 0U;
+    {
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.SetBlockBits(0, 0, Bits(1U));
+        first_revision = store.GetChunkVersion(0, 0);
+        store.SetBlockBits(0, 0, Bits(2U));
+        second_revision = store.GetChunkVersion(0, 0);
+    }
+    assert(first_revision < second_revision);
+    observer.second_revision.store(second_revision);
+    observer.initial_scan.Release();
+    assert(observer.second_decode.Wait() == second_revision);
+    assert(!feed->Next());
+    const auto progress = feed->Progress();
+    assert(progress && progress->revision < first_revision);
+    observer.second_decode.Release();
+    const auto first = Next(*feed);
+    const auto second = Next(*feed);
+    assert(first->position.revision == first_revision && second->position.revision == second_revision);
+    assert(!feed->Next());
+
+    FeedFrameBatchTestAccess::ExpectByteTarget(*wire_feed, *first, *second);
+}
+
 void FailedRollback() {
     ScopedTempDir dir("chunkdb-feed-vars");
     TableCatalog catalog(Config(dir.path()));
@@ -203,5 +266,6 @@ int main() {
     ConcurrentModel();
     ChunkCaptureLifetime();
     CoalesceWholeChunkNotification();
+    PublishPointChangesInOrder();
     FailedRollback();
 }
