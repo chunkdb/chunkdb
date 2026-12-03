@@ -9,6 +9,7 @@
 #include "eviction.hpp"
 #include "feed_slots.hpp"
 #include "process_lock.hpp"
+#include "replication_genesis.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
 #include "wal_writer.hpp"
@@ -516,12 +517,15 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
         seed();
     };
     if (!writable) {
+        const auto& genesis = resources_->replication_genesis_;
+        const auto intent_path = ConditionalIntentPath(data_dir_, geometry_, chunk_coord);
+        const auto intent_dir = ConditionalIntentDirectory(data_dir_);
         const auto snapshot =
             LoadStableReadOnlyChunkDiskSnapshot(
                 data_path,
                 wal_path,
-                ConditionalIntentPath(data_dir_, geometry_, chunk_coord),
-                ConditionalIntentDirectory(data_dir_),
+                intent_path,
+                intent_dir,
                 snapshot_generation_path_,
                 snapshot_generation_record_seen_,
                 chunk_coord,
@@ -529,7 +533,9 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                     return LoadChunkImageFile(path, geometry_, chunk_coord, store_id_, features_);
                 },
                 [this](const std::filesystem::path& path) {
-                    return LoadRecoveryTxnIntent(path, geometry_.dims(), store_id_);
+                    auto bytes = LoadRecoveryTxnIntent(path, geometry_.dims(), store_id_);
+                    if (const auto& cut = resources_->replication_genesis_) cut->CheckArtifact(path, true, bytes);
+                    return bytes;
                 },
                 [this](
                     std::size_t collection,
@@ -537,7 +543,12 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
                     PauseReadOnlySnapshotForTests(
                         collection, artifact);
                 },
-                [&] { if (!recovery_index) retained_index = RetainedIndexForSnapshot(); });
+                [&] { if (!recovery_index) retained_index = RetainedIndexForSnapshot(); }, genesis.get());
+        if (genesis) {
+            genesis->CheckArtifact(data_path, snapshot.image.present, snapshot.image.bytes);
+            genesis->CheckArtifact(intent_path, snapshot.intent.present, snapshot.intent.bytes);
+            genesis->CheckTxnIntentCount(intent_dir, snapshot.txn_intents.size());
+        }
         loaded.read_only_generation = snapshot.generation;
         if (!recovery_index && retained_index) {
             RememberReadOnlyRetainedIndex(retained_index);

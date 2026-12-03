@@ -20,9 +20,11 @@ class ProcessLock {
   public:
     // Throws when another process holds the lock or it cannot be created.
     explicit ProcessLock(const std::filesystem::path& data_dir);
-    enum class Mode { kExclusive, kShared };
+    // Readers share the serving lease with other readers and ordinary writers.
+    // Managed startup owns it exclusively before it changes the directory cut.
+    enum class Mode { kExclusive, kShared, kServingReader, kServingManaged };
     ProcessLock(const std::filesystem::path& data_dir, Mode mode);
-    // Every lock pins the directory `data_dir` reaches, following a link at
+    // The writer lock pins the directory `data_dir` reaches, following a link at
     // `data_dir` itself once, so a writer can stage commit owner artifacts
     // relative to it. The pin is taken before the lock directory is created,
     // so a refused root leaves no lock directory. This overload is the same.

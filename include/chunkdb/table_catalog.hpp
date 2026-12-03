@@ -1010,6 +1010,7 @@ class TableCatalog {
     std::unique_ptr<ProcessLock> process_lock_;
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
+    std::unique_ptr<ProcessLock> replication_serving_lease_;
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;

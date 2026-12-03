@@ -318,6 +318,7 @@ struct TableOptions {
 };
 
 class StoreResources;
+class ReplicationGenesis;
 class MaintenancePool;
 class MaintenanceTask;
 
@@ -2715,6 +2716,8 @@ class StoreResources {
     std::shared_ptr<MaintenancePool> maintenance_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
+    // Set during managed catalog admission, before the process serves reads.
+    std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
 
     struct WalStreamState {
         std::weak_ptr<ChunkStore::RegularChunk> chunk;

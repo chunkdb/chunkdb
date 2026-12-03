@@ -220,7 +220,8 @@ void AtomicWriteImpl(
     bool enable_generic_failpoints,
     const std::function<void()>& before_replace,
     const char* after_replace_crash_failpoint,
-    bool enable_replace_failpoints) {
+    bool enable_replace_failpoints,
+    std::string_view temporary_stem) {
     if (out_replaced != nullptr) {
         *out_replaced = false;
     }
@@ -228,7 +229,7 @@ void AtomicWriteImpl(
     if (fsync_directory) ScopedDurabilitySync::Check();
     EnsureDirectoryPathExists(parent, fsync_directory);
 
-    const std::filesystem::path tmp_path = BuildAtomicTmpPath(path);
+    const auto tmp_path = BuildAtomicTmpPath(temporary_stem.empty() ? path : parent / temporary_stem);
 
     WriteAtomicTempFile(
         tmp_path, bytes, fsync_file, enable_generic_failpoints);
@@ -298,17 +299,17 @@ void AtomicWriteImpl(
 void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
     bool enable_generic_failpoints, const std::function<void()>& before_replace,
-    const char* after_replace_crash_failpoint, bool enable_replace_failpoints) {
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints, std::string_view temporary_stem) {
     AtomicWriteImpl(path, bytes, fsync_file, fsync_directory, out_replaced,
         after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
-        enable_replace_failpoints);
+        enable_replace_failpoints, temporary_stem);
 }
 
 void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
-    bool enable_generic_failpoints, void (*before_replace)()) {
+    bool enable_generic_failpoints, const std::function<void()>& before_replace, const char* after_replace_crash_failpoint) {
     AtomicWriteImpl(path, produce, fsync_file, fsync_directory, out_replaced,
-        after_rename_failpoint, enable_generic_failpoints, before_replace, nullptr, true);
+        after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint, true, {});
 }
 
 bool PublishNewFile(

@@ -195,6 +195,9 @@ add_library(chunkdb_core STATIC
     src/wal_archive.cpp
     src/table_indexes.cpp
     src/table_stats.cpp
+    src/replication_directory_log.cpp
+    src/replication_genesis.cpp
+    src/replication_catalog_replay.cpp
 )
 
 target_include_directories(chunkdb_core
