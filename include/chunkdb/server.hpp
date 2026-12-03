@@ -164,17 +164,17 @@ class ChunkServer {
     // whether a dispatch was refused since the last pop.
     std::size_t free_workers_ = 0U;
     bool dispatch_refused_ = false;
-    // Whether queued requests outnumber the free workers. It is stored
-    // under pending_clients_mutex_ after each change of those counts,
-    // so the check before a bounded receive needs no mutex.
-    std::atomic<bool> workers_short_{false};
+    enum class WorkerAvailability { kShort, kCovered, kSpare };
+    // The queue and free-worker counts are published under their mutex so
+    // the checks before a bounded receive or poll need no mutex.
+    std::atomic<WorkerAvailability> worker_availability_{WorkerAvailability::kCovered};
     std::vector<std::shared_ptr<WorkerState>> worker_states_;
     // Under pending_clients_mutex_. Plain workers waiting without a socket,
     // most recently parked at the back. Capacity is reserved at startup.
     std::vector<WorkerState*> parked_workers_;
     // Under pending_clients_mutex_. Each selected waiter yields one worker.
-    std::vector<WorkerState*> tls_waiters_;
-    std::size_t tls_yielding_workers_ = 0U;
+    std::vector<WorkerState*> input_waiters_;
+    std::size_t yielding_workers_ = 0U;
     // Connections before HELLO, by source address key.
     std::mutex handshakes_mutex_;
     std::unordered_map<std::string, std::size_t> handshakes_;
@@ -201,12 +201,14 @@ class ChunkServer {
     // `replied` is the clock reading before the send that set the idle deadline.
     NextRequest PrepareWorkerReceive(WorkerState& worker, ServerConnection& connection,
         std::chrono::steady_clock::time_point replied);
-    NextRequest AwaitTlsWorkerInput(WorkerState& worker, const ServerConnection& connection);
-    void RemoveTlsWaiterLocked(WorkerState& worker) noexcept;
+    NextRequest AwaitWorkerInput(WorkerState& worker, ServerConnection& connection,
+        std::optional<std::chrono::steady_clock::time_point> plain_until = std::nullopt);
+    void RemoveInputWaiterLocked(WorkerState& worker) noexcept;
+    void WakeWorkerInput(const ServerConnection& connection) noexcept;
     // The worker holds no connection any more: it counts for queued requests.
     void FreeWorker(WorkerState& worker) noexcept;
-    // Stores workers_short_; the caller holds pending_clients_mutex_.
-    void PublishWorkerShortageLocked() noexcept;
+    // Stores worker_availability_; the caller holds pending_clients_mutex_.
+    void PublishWorkerAvailabilityLocked() noexcept;
     bool HandOff(const std::shared_ptr<ServerConnection>& connection);
     bool ParkClient(const std::shared_ptr<ServerConnection>& connection);
     template <bool Measure, typename Lookup>

@@ -93,6 +93,8 @@ struct PipelineReply {
 
 // The bound of a worker's plain POSIX receive or TLS wait after a reply.
 inline constexpr std::size_t kWorkerReceiveWaitMs = 2U;
+// Total time from a plain reply, including any preceding bounded receive.
+inline constexpr auto kPlainWorkerRetention = std::chrono::milliseconds(16);
 
 struct WorkerState {
     // Worker only. This worker's connection does not count toward free_workers_.
@@ -101,11 +103,13 @@ struct WorkerState {
     // The handoff slot and the wait predicate share pending_clients_mutex_.
     std::condition_variable pending_ready{};
     ChunkServer::PendingClient assigned{};
-    // Only ordinary workers on a TLS listener have a private wake channel.
-    std::optional<server_detail::SocketPoller> tls_poller{};
+    // TLS channels open at startup. Plain workers open a channel on their
+    // first eligible wait. A failed channel retires with its worker.
+    std::optional<server_detail::SocketPoller> input_poller{};
+    bool input_poll_failed = false;
     // Guarded by pending_clients_mutex_. During an armed wait, an absent
     // index means dispatch has selected this worker to yield.
-    std::optional<std::size_t> tls_wait_index{};
+    std::optional<std::size_t> input_wait_index{};
 };
 
 // Owns transport phases; statement workers receive only complete requests.

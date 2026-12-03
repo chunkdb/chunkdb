@@ -211,15 +211,15 @@ void ChunkServer::StartWorkers() {
         std::vector<std::shared_ptr<WorkerState>> states;
         for (std::size_t i = 0; i < config_.worker_threads; ++i) {
             auto worker = std::make_shared<WorkerState>();
-            if (config_.tls_enabled) worker->tls_poller.emplace(1U);
+            if (config_.tls_enabled) worker->input_poller.emplace(1U);
             states.push_back(std::move(worker));
         }
         std::lock_guard lock(pending_clients_mutex_);
-        if (config_.tls_enabled) tls_waiters_.reserve(states.size());
+        if (config_.tls_enabled || config_.worker_threads > 1U) input_waiters_.reserve(states.size());
         if (!shared_worker_queue_) parked_workers_.reserve(states.size());
         worker_states_ = std::move(states);
         free_workers_ = config_.worker_threads;
-        PublishWorkerShortageLocked();
+        PublishWorkerAvailabilityLocked();
     }
     io->Start();
     idle->Start();
@@ -563,7 +563,7 @@ bool ChunkServer::StopRunning() {
         // worker can miss the notification between a false predicate and wait.
         std::lock_guard lock(pending_clients_mutex_);
         was_running = running_.exchange(false);
-        for (auto* worker : tls_waiters_) worker->tls_poller->Wake();
+        for (auto* worker : input_waiters_) worker->input_poller->Wake();
         for (auto* worker : parked_workers_) worker->pending_ready.notify_one();
         parked_workers_.clear();
     }
@@ -636,7 +636,7 @@ void ChunkServer::Stop() {
         // Tracked statements retain their connection until the transport
         // claims queued cancellation or the running worker returns it.
         while (!pending_clients_.empty()) pending_clients_.pop();
-        PublishWorkerShortageLocked();
+        PublishWorkerAvailabilityLocked();
     }
 
     active_count = ShutdownActiveClients();
@@ -729,7 +729,7 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
                 client = std::move(pending_clients_.front());
                 pending_clients_.pop();
                 --free_workers_;
-                PublishWorkerShortageLocked();
+                PublishWorkerAvailabilityLocked();
                 // A refused dispatch stays with IdleIo until a FIFO pop.
                 wake_io = std::exchange(dispatch_refused_, false);
                 engine_->metrics()->SetPendingConnections(pending_clients_.size());

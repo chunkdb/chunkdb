@@ -63,7 +63,7 @@ struct FeedDeliveryTestHook {
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterPayloadCreditRefused, kAfterStatementTrackerScan,
         kAfterInputReadRegistered,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
-        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService, kBeforeIdleTimeoutClose,
+        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforePlainWorkerWait, kBeforeInputDeadlineService, kBeforeIdleTimeoutClose,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError, kBeforeListenerPoll,
         kBeforeHandshakeDeadlineService,
@@ -97,6 +97,7 @@ struct FeedDeliveryTestHook {
     virtual std::optional<int> ListenerPollError() { return std::nullopt; }
     virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
     virtual int TlsWorkerWaitTimeout(std::uint64_t, int timeout_ms) const noexcept { return timeout_ms; }
+    virtual int PlainWorkerWaitTimeout(std::uint64_t, int timeout_ms) const noexcept { return timeout_ms; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }

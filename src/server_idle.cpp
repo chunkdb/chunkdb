@@ -351,6 +351,7 @@ bool IdleIo::Initialize(ServerConnection& connection) {
         std::shared_ptr<StatementControl> statement;
         { std::lock_guard lock(target->record->mutex); statement = target->record->statement; }
         if (statement) (void)statement->RequestStop(StatementStopReason::kKilled);
+        server_.WakeWorkerInput(*target);
         Touch(target);
         if (auto feed = server_.FeedIoHandle()) feed->Wake();
         return killed;

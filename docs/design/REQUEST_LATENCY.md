@@ -103,7 +103,7 @@ jq -r '.results[] | .test as $test | .request_stages | to_entries[] |
 
 Check the direct and FIFO sample counts first. Compare active framing, credit wait, poller updates and dispatch-to-worker-start across the pair. The credit-wait interval and the actual poller removal can overlap. A registered socket that sends a complete buffered frame before the credit grant normally incurs the removal during credit parking. The final `Remove` then retires the entry. Compare percentiles for the same interval across runs. The sum of stage percentiles can differ from the percentile of the whole request. Repeat without `--request-gap-ms 10` to see how often continuously cycling clients avoid dispatch. A parent spawn run can compare the aggregate stages with `2c2fc5ee`. The matched FIFO control isolates the dispatch change on the candidate code.
 
-On Linux, use a separate, shorter trace to confirm whether `EPOLL_CTL_ADD` finishes during the gap, and to see whether `EPOLL_CTL_DEL` is followed by a condition-variable wake. For this diagnostic, replace `--requests 200000` in `trace` with `--requests 5000` and run the following command with and without `--request-timing-fifo`. Use `perf sched record -- ...` and `perf sched timehist` separately if the dispatch-to-worker interval warrants isolating runnable delay.
+On Linux, use a separate, shorter trace to confirm whether `EPOLL_CTL_ADD` finishes during the gap, and to see whether `EPOLL_CTL_DEL` is followed by a condition-variable wake. For this diagnostic, replace `--requests 200000` in `trace` with `--requests 5000` and run the following command with and without `--request-timing-fifo`.
 
 ```bash
 strace -f -ttt -T -yy -e trace=epoll_wait,epoll_ctl,recvfrom,sendto,futex \

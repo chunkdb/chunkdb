@@ -4925,6 +4925,149 @@ void TestBytewiseRequestAfterIdleHandoff(bool tls) {
     assert(client.ReadReply() == BitsReply("\x01"));
 }
 
+class PlainWorkerWaitHook final : public WorkerHandoffHook {
+  public:
+    explicit PlainWorkerWaitHook(bool expire = false) : expire_(expire) {}
+
+    int PlainWorkerWaitTimeout(std::uint64_t id, int timeout_ms) const noexcept override {
+        if (id != target || armed_.load()) return timeout_ms;
+        static_assert(chunkdb::kPlainWorkerRetention > std::chrono::milliseconds(10));
+        assert(timeout_ms >= 0 && timeout_ms <= chunkdb::kPlainWorkerRetention.count());
+        // Let the test schedule readiness or a wake without racing the short
+        // production timeout. The expiry case uses an actual bounded poll.
+        return expire_ ? std::max(1, timeout_ms) : 30000;
+    }
+
+    void Run(Point point, std::size_t value) override {
+        WorkerHandoffHook::Run(point, value);
+        if (point == Point::kBeforeStatementStart && blocker != 0U && value == blocker) blocked.Hold();
+        if (point == Point::kBeforeClientShutdown && hold_shutdown) shutting_down.Hold();
+        if (point != Point::kBeforePlainWorkerWait) return;
+        assert(no_spare == 0U || value != no_spare);
+        if (value == target && !armed_.exchange(true)) waiting_.set_value();
+    }
+
+    std::size_t ClientReadChunk(std::uint64_t id, std::span<char> buffer, std::size_t received) override {
+        if (id != target || !script_follow_on || !armed_.load()) return received;
+        // Preserve a real readiness event and make request boundaries independent of TCP segmentation.
+        assert(received == 1U && buffer.front() == '~');
+        return std::string_view("GET BLOCK 0 0 FROM default\r\n").copy(buffer.data(), buffer.size());
+    }
+
+    void WaitArmed() {
+        assert(waiting_.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    }
+
+    std::uint64_t target = 0U, blocker = 0U, no_spare = 0U;
+    bool script_follow_on = false, hold_shutdown = false;
+    PipelinePause blocked{"the other statement worker"};
+    PipelinePause shutting_down{"before shutting down client sockets"};
+
+  private:
+    const bool expire_;
+    std::atomic<bool> armed_{false};
+    std::promise<void> waiting_;
+};
+
+void TestPlainWorkerWait(bool expire) {
+    PlainWorkerWaitHook hook(expire);
+    auto config = OneWorkerConfig();
+    config.worker_threads = 2U;
+    ServerHarness harness(expire ? "plain-worker-wait-expires" : "plain-worker-follow-on", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient client("127.0.0.1", harness.port);
+    hook.target = HelloId(client);
+    hook.script_follow_on = true;
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+
+    client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitArmed();
+    if (expire) hook.WaitHandoff(hook.target);
+    client.SendBytes("~");
+    assert(client.ReadLine() == "_\r\n");
+    assert(hook.Queued(hook.target) == (expire ? 2U : 1U));
+}
+
+void TestQueuedWorkWakesPlainWorker() {
+    PlainWorkerWaitHook hook;
+    auto config = OneWorkerConfig();
+    config.worker_threads = 2U;
+    ServerHarness harness("plain-worker-shortage", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { PipelinePause& pause; ~Release() { pause.Release(); } } release{hook.blocked};
+    RawClient retained("127.0.0.1", harness.port);
+    RawClient blocker("127.0.0.1", harness.port);
+    RawClient queued("127.0.0.1", harness.port);
+    hook.target = HelloId(retained);
+    hook.blocker = HelloId(blocker);
+    hook.no_spare = HelloId(queued);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+
+    retained.SendLine("PING");
+    assert(retained.ReadLine() == "+PONG\r\n");
+    hook.WaitArmed();
+    blocker.SendLine("PING");
+    hook.blocked.Wait();
+    queued.SendLine("PING");
+    assert(queued.ReadLine() == "+PONG\r\n");
+    hook.WaitHandoff(hook.target);
+    hook.WaitHandoff(hook.no_spare);
+    assert(hook.Queued(hook.target) == 1U && hook.Queued(hook.no_spare) == 1U);
+    hook.blocked.Release();
+    assert(blocker.ReadLine() == "+PONG\r\n");
+    retained.SendLine("PING");
+    assert(retained.ReadLine() == "+PONG\r\n");
+    assert(hook.Queued(hook.target) == 2U);
+}
+
+void TestKillWakesPlainWorkerPoll() {
+    PlainWorkerWaitHook hook;
+    auto config = OneWorkerConfig();
+    config.worker_threads = 2U;
+    ServerHarness harness("kill-plain-worker-poll", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient retained("127.0.0.1", harness.port);
+    RawClient controller("127.0.0.1", harness.port);
+    hook.target = HelloId(retained);
+    (void)HelloId(controller);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+
+    retained.SendLine("PING");
+    assert(retained.ReadLine() == "+PONG\r\n");
+    hook.WaitArmed();
+    controller.SendLine("KILL CONNECTION " + std::to_string(hook.target));
+    assert(controller.ReadReply().ends_with("#t\r\n"));
+    assert(retained.WaitForClose(std::chrono::seconds(5)) && retained.Received().empty());
+}
+
+void TestStopWakesPlainWorkerPoll() {
+    PlainWorkerWaitHook hook;
+    auto config = OneWorkerConfig();
+    config.worker_threads = 2U;
+    ServerHarness harness("stop-plain-worker-poll", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient retained("127.0.0.1", harness.port);
+    hook.target = HelloId(retained);
+    hook.HoldHandoff(hook.target);
+    hook.hold_shutdown = true;
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+
+    retained.SendLine("PING");
+    assert(retained.ReadLine() == "+PONG\r\n");
+    hook.WaitArmed();
+    std::jthread stopper([&] { harness.server->Stop(); });
+    struct Release {
+        PlainWorkerWaitHook& hook;
+        ~Release() { hook.ReleaseHandoff(); hook.shutting_down.Release(); }
+    } release{hook};
+    hook.shutting_down.Wait();
+    // The worker's channel must release it before a socket shutdown can.
+    hook.WaitHandoff(hook.target);
+    hook.ReleaseHandoff();
+    hook.shutting_down.Release();
+    stopper.join();
+    harness.JoinStopped();
+    assert(retained.WaitForClose(std::chrono::seconds(5)));
+}
+
 #ifdef CHUNKDB_WITH_OPENSSL
 class TlsWorkerWaitHook final : public WorkerHandoffHook {
   public:
@@ -11610,6 +11753,11 @@ int main(int argc, char** argv) {
         run("TestTableCommandsRequireAuth", TestTableCommandsRequireAuth);
         run("TestReadRelatedChunksAtOneCut", TestReadRelatedChunksAtOneCut);
         run("TestBytewiseRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<RawClient>(false); });
+        run("TestPlainWorkerReadsFollowOn", [] { TestPlainWorkerWait(false); });
+        run("TestPlainWorkerWaitExpires", [] { TestPlainWorkerWait(true); });
+        run("TestQueuedWorkWakesPlainWorker", TestQueuedWorkWakesPlainWorker);
+        run("TestKillWakesPlainWorkerPoll", TestKillWakesPlainWorkerPoll);
+        run("TestStopWakesPlainWorkerPoll", TestStopWakesPlainWorkerPoll);
         run("TestLargePartialBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<RawClient>(false); });
         run("TestBufferedWorkerStatementTimesOut", TestBufferedWorkerStatementTimesOut);
         run("TestPipelinedReplyGathering", [] { TestPipelinedReplyGathering<RawClient>(false); });
