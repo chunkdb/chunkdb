@@ -1972,8 +1972,17 @@ struct ClientRequestTiming {
     std::vector<ClientRequestSample> samples{};
 };
 
+double TimingUs(Clock::duration elapsed) {
+    return std::chrono::duration<double, std::micro>(elapsed).count();
+}
+
 double TimingUs(Clock::time_point start, Clock::time_point end) {
-    return std::chrono::duration<double, std::micro>(end - start).count();
+    return TimingUs(end - start);
+}
+
+std::optional<Clock::duration> PollerUnregisterTime(const ServerRequestSample& sample) {
+    if (!sample.input_poller.unregister_time) return sample.handoff_unregister;
+    return *sample.input_poller.unregister_time + sample.handoff_unregister.value_or(Clock::duration::zero());
 }
 
 void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const ClientRequestSample& c,
@@ -1991,13 +2000,24 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
     mark("server_parsed_us", s.parsed);
     mark("server_unregister_start_us", s.unregistering);
     mark("server_unregister_return_us", s.unregistered);
+    const auto duration = [&](const char* name, std::optional<Clock::duration> elapsed) {
+        if (elapsed) out << ' ' << name << "=" << TimingUs(*elapsed);
+    };
+    duration("server_framing_us", s.framing);
+    duration("server_payload_credit_wait_us", s.payload_credit_wait);
+    duration("server_poller_register_us", s.input_poller.register_time);
+    duration("server_poller_unregister_us", PollerUnregisterTime(s));
     if (s.dispatched) out << " server_dispatch_route=" << (s.direct ? "direct" : "fifo");
     mark("server_dispatch_us", s.dispatched);
+    mark("server_worker_take_us", s.worker_took);
     mark("server_worker_start_us", s.worker_started);
     mark("server_execution_start_us", s.executing);
     mark("server_reply_built_us", s.built);
     mark("server_send_start_us", s.send_started);
     mark("server_write_return_us", s.written);
+    mark("server_reply_drained_us", s.reply_drained);
+    mark("server_handback_published_us", s.handback_published);
+    mark("server_input_armed_us", s.input_armed);
     mark("client_send_return_us", c.send_return);
     mark("client_first_byte_us", c.first_byte);
 }
@@ -2014,13 +2034,19 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
         "server_successful_send_syscall",
         "server_poll_ready_to_read_begin", "server_read_begin_to_recv_return", "server_poll_recv_return_to_parsed",
-        "server_parsed_to_unregister_begin", "server_poller_unregister", "server_unregister_to_dispatch",
+        "server_parsed_to_unregister_begin", "server_handoff_unregister_call", "server_unregister_to_dispatch",
         "server_direct_dispatch_to_worker_start", "server_fifo_dispatch_to_worker_start", "server_worker_start_to_execution",
+        "server_framing", "server_payload_credit_wait", "server_poller_register", "server_poller_unregister",
+        "server_dispatch_to_worker_take", "server_worker_take_to_statement_start", "server_first_write_to_reply_drained",
+        "server_reply_drained_to_handback", "server_handback_to_input_armed",
     };
     std::array<std::vector<double>, names.size()> stages;
     const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
         std::optional<Clock::time_point> end) {
         if (start && end) stages[stage].push_back(TimingUs(*start, *end));
+    };
+    const auto add_duration = [&](std::size_t stage, std::optional<Clock::duration> elapsed) {
+        if (elapsed) stages[stage].push_back(TimingUs(*elapsed));
     };
     for (std::size_t id = 0; id < clients.size(); ++id) {
         const auto& client = clients[id];
@@ -2050,6 +2076,15 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
             add(20, s.unregistered, s.dispatched);
             add(s.direct ? 21 : 22, s.dispatched, s.worker_started);
             add(23, s.worker_started, s.executing);
+            add_duration(24, s.framing);
+            add_duration(25, s.payload_credit_wait);
+            add_duration(26, s.input_poller.register_time);
+            add_duration(27, PollerUnregisterTime(s));
+            add(28, s.dispatched, s.worker_took);
+            add(29, s.worker_took, s.worker_started);
+            add(30, s.written, s.reply_drained);
+            add(31, s.reply_drained, s.handback_published);
+            add(32, s.handback_published, s.input_armed);
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }
@@ -2771,6 +2806,8 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         (args.server_mode != ServerMode::kSpawn || args.pipeline != 1U || args.pipeline_burst ||
          std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
         throw std::invalid_argument("--request-timing requires spawn, pipeline depth 1, no --pipeline-burst and no takeover");
+    if (args.request_timing_fifo && args.request_timing_every == 0U)
+        throw std::invalid_argument("--request-timing-fifo requires --request-timing");
     if (args.server_recv_spin_us > kMaxReceiveSpinUs || args.client_recv_spin_us > kMaxReceiveSpinUs)
         throw std::invalid_argument("receive spin bounds must be between 0 and 200 microseconds");
 #ifdef _WIN32
@@ -2929,6 +2966,7 @@ std::string UsageText() {
         << "  --pipeline <N>                   default: 1\n"
         << "  --request-gap-ms <N>            pause after each depth-one reply before the next request\n"
         << "  --request-timing <N>             sample one in N requests (spawn, depth 1)\n"
+        << "  --request-timing-fifo            use the shared worker queue for the timing control\n"
         << "  --pipeline-burst                 send up to N requests in one batch, then read replies\n"
         << "                                   batches up to 4096 bytes; larger requests are sent alone\n"
         << "  --io-timeout-ms <N>              send/receive wait: 1..86400000 ms (default: 5000);\n"
@@ -3050,6 +3088,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         if (arg == "--request-timing") {
             args.request_timing_every = ParseSize(require_value("--request-timing"), "--request-timing");
             if (args.request_timing_every == 0U) throw std::invalid_argument("--request-timing must be > 0");
+            continue;
+        }
+        if (arg == "--request-timing-fifo") {
+            args.request_timing_fifo = true;
             continue;
         }
         if (arg == "--pipeline-burst") {
@@ -3280,6 +3322,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.pipeline = args.pipeline;
     report.pipeline_burst = args.pipeline_burst;
     report.request_timing_every = args.request_timing_every;
+    report.request_timing_fifo = args.request_timing_fifo;
     report.server_recv_spin_us = args.server_recv_spin_us;
     report.client_recv_spin_us = args.client_recv_spin_us;
     report.io_timeout_ms = args.io_timeout_ms;
@@ -3313,7 +3356,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         if (!lease) return std::nullopt;
         return lease->store().RuntimeStats();
     };
-    const auto timing = args.request_timing_every ? std::make_shared<ServerRequestTiming>() : nullptr;
+    const auto timing = args.request_timing_every ? std::make_shared<ServerRequestTiming>(args.request_timing_fifo) : nullptr;
     const auto server_spin = args.server_recv_spin_us
         ? std::make_shared<server_detail::ReceiveSpinCounter>(ThreadCpuSeconds) : nullptr;
     // Hooks can remain loaded until the spawned transports and feed stop.
@@ -3545,6 +3588,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
     if (report.request_timing_every) out << "request_timing_every=" << report.request_timing_every << "\n";
+    if (report.request_timing_fifo) out << "request_timing_fifo=true\n";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
     if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
@@ -3644,6 +3688,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     if (report.tls) out << "\"tls_version\":\"1.3\",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
+    if (report.request_timing_fifo) out << "\"request_timing_fifo\":true,";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
             << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";

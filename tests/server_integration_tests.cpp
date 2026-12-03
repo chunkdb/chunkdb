@@ -2896,6 +2896,13 @@ void TestRequestTimingInputOwners() {
         assert(*sample.input <= *sample.parsed && *sample.parsed <= *sample.executing &&
             *sample.executing <= *sample.built && *sample.built <= *sample.written);
     }
+    assert(samples.back().dispatched && samples.back().worker_took && samples.back().worker_started);
+    assert(*samples.back().dispatched <= *samples.back().worker_took &&
+        *samples.back().worker_took <= *samples.back().worker_started);
+    const auto& before_park = samples[samples.size() - 2U];
+    assert(before_park.reply_drained && before_park.handback_published && before_park.input_armed);
+    assert(*before_park.written <= *before_park.reply_drained && *before_park.reply_drained <= *before_park.handback_published &&
+        *before_park.handback_published <= *before_park.input_armed && *before_park.input_armed <= *samples.back().input);
 }
 
 // KILL closes a parked connection before its idle deadline.
@@ -7517,6 +7524,41 @@ class PayloadCreditHook : public chunkdb::FeedDeliveryTestHook {
     std::atomic<std::uint64_t> refusal_reply_{0U};
 };
 
+void TestBufferedFrameTimingIncludesCreditPark() {
+    struct BufferedChunk final : chunkdb::FeedDeliveryTestHook {
+        void Run(Point, std::size_t) override {}
+
+        std::size_t ClientReadChunk(std::uint64_t connection, std::span<char> buffer, std::size_t received) override {
+            if (connection != id) return received;
+            // Script a single recv containing the entire request independent of TCP segmentation.
+            assert(received == 1U && buffer.front() == '~' && request.size() <= buffer.size());
+            return request.copy(buffer.data(), buffer.size());
+        }
+
+        const std::string request = "SET CHUNK 0 0 IN default $1\r\n" +
+            Frame(ChunkFormOf(std::string(2U, '\xff'), std::string(8U, '\x44')));
+        std::uint64_t id = 0U;
+    } hook;
+    auto config = OneWorkerConfig();
+    config.request_timing = std::make_shared<chunkdb::ServerRequestTiming>();
+    ServerHarness harness("buffered-frame-timing", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    RawClient client("127.0.0.1", harness.port);
+    hook.id = HelloId(client);
+    const auto timing = std::make_shared<chunkdb::RequestTimingConnection>(0U, 1U, 1U);
+    config.request_timing->Register(hook.id, timing);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    client.SendBytes("~");
+    assert(ReadVersion(client) != 0U);
+
+    const auto samples = timing->Take(std::chrono::seconds(5));
+    const auto& sample = samples.front();
+    assert(sample.polled && sample.received && sample.parsed && sample.framing && sample.payload_credit_wait);
+    assert(sample.input_poller.unregister_time && !sample.handoff_unregister);
+    assert(!sample.input_poller.register_time && sample.unregistering && sample.unregistered);
+    assert(*sample.input_poller.unregister_time <= *sample.payload_credit_wait);
+    assert(*sample.framing + *sample.payload_credit_wait <= *sample.parsed - *sample.received);
+}
+
 void TestFramedSetBlockResolvesCurrentSchema() {
     PayloadCreditHook hook;
     auto config = BaseServerConfig();
@@ -11441,6 +11483,7 @@ int main(int argc, char** argv) {
         run("TestMaxLineOverflowDisconnects", TestMaxLineOverflowDisconnects);
         run("TestProtocolThreeFrames", TestProtocolThreeFrames);
         run("TestFramedSetBlockResolvesCurrentSchema", TestFramedSetBlockResolvesCurrentSchema);
+        run("TestBufferedFrameTimingIncludesCreditPark", TestBufferedFrameTimingIncludesCreditPark);
         run("TestFramedSetBlockSurvivesSyntaxAllocationFailure", TestFramedSetBlockSurvivesSyntaxAllocationFailure);
         run("TestFramedSetBlockSyntaxBudget", TestFramedSetBlockSyntaxBudget);
         run("TestHelloNegotiation", TestHelloNegotiation);

@@ -119,6 +119,7 @@ class ChunkServer {
 
     ServerConfig config_;
     std::shared_ptr<CommandEngine> engine_;
+    const bool shared_worker_queue_ = false;
     std::atomic<bool> running_;
     std::atomic<std::uint16_t> bound_port_{0U};
     // Isolated schedule observer; installed hooks outlive server shutdown.
@@ -208,6 +209,8 @@ class ChunkServer {
     void PublishWorkerShortageLocked() noexcept;
     bool HandOff(const std::shared_ptr<ServerConnection>& connection);
     bool ParkClient(const std::shared_ptr<ServerConnection>& connection);
+    template <bool Measure, typename Lookup>
+    bool ParkClient(const std::shared_ptr<ServerConnection>& connection, Lookup lookup);
     // Clears the I/O owner's reference once dispatched or closed.
     template <bool Measure> void DispatchClient(std::shared_ptr<ServerConnection>& connection);
     bool DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection);

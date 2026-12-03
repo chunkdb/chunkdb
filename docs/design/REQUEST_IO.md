@@ -74,7 +74,7 @@ The first gathering change (`9e841de7`) let a worker stage a small reply when it
 1. Both pollers still scan the registered descriptor array on Windows and other platforms using `poll`. A publication wake can still revisit all feed subscriptions on any platform.
 2. With receive spinning and timing disabled, a depth-one plain POSIX request that arrives complete during the bounded receive retains the existing send and receive calls, reply reservation and two transport clock readings. No per-request lock, allocation, syscall or clock read is added on that path. Its first kept receive needs one fewer `setsockopt`, and later writes use a flag on the same `send` call. A fully buffered pipeline stays with the worker as before. Gathering has a record try-lock, its reserved batch allocation and copy, and for point successors the existing deferred flush and prefix lock.
 3. For a TLS follow-on request with no buffered input, a worker that can wait adds one clock read, one bounded readiness syscall and two pending-queue mutex acquisitions to publish and remove the waiter. A published wake also uses the worker's wake channel. TLS listeners allocate one channel per statement worker at startup, and the worker's poll array grows on first use. When the worker receives a complete ordinary request, it retains line and reply credit and avoids registration and redispatch through `IdleIo`. OpenSSL's buffered-record checks add no socket syscalls. The worker still returns a quiet connection after the bounded wait.
-4. After an empty POSIX receive, handoff restores nonblocking mode. `ParkClient` takes the lifecycle mutex to obtain `IdleIo`, then publishes the connection under the I/O owner's mutex. Quiet TLS and plain Windows connections use the same handoff without the socket mode change. The next ordinary point request makes three credit acquisitions. The I/O owner takes unclassified line credit, replaces it with data-line credit after classification, and the worker acquires the 65536-byte reply reservation. Each acquisition allocates a credit object and a shared-pointer control block and takes the pool mutex. The readiness path still pays for poller registration and removal, framing on `IdleIo`, the pending mutex, and a worker wake. Direct assignment uses storage reserved at startup and skips FIFO traffic and pending-gauge updates. Dispatch drops the old enqueue clock read, and a worker that already returned its slot skips the second pending-mutex acquisition on exit. Only the first service of an already-due quiet handoff can probe for input before closure.
+4. After an empty POSIX receive, handoff restores nonblocking mode. The worker uses the `IdleIo` handle it acquired for the request and publishes the connection under the I/O owner's mutex. Quiet TLS and plain Windows connections use the same handoff without the socket mode change. The next ordinary point request makes three credit acquisitions. The I/O owner takes unclassified line credit, replaces it with data-line credit after classification, and the worker acquires the 65536-byte reply reservation. Each acquisition allocates a credit object and a shared-pointer control block and takes the pool mutex. The readiness path still pays for poller registration and removal, framing on `IdleIo`, the pending mutex, and a worker wake. Direct assignment uses storage reserved at startup and skips FIFO traffic and pending-gauge updates. Dispatch drops the old enqueue clock read, and a worker that already returned its slot skips the second pending-mutex acquisition on exit. Only the first service of an already-due quiet handoff can probe for input before closure.
 5. A large frame or long pipeline still takes one system call per 4096 bytes. Increasing the read size requires charging the new read size in the line budget.
 6. Listener readiness uses one additional wake channel per server and one nonblocking mode change at startup. Shutdown signals the channel under the lifecycle mutex. Established connections bypass the listener.
 
@@ -144,7 +144,12 @@ workload=(--server-mode external --create-default --tests world,canvas,simulatio
 "$BENCH" "${workload[@]}" --uri chunks://127.0.0.1:4243/ --tls-ca-file "$CA" > "${LABEL}-tls.json"
 ```
 
-Record `throughput_blocks_s`, `latency_ms.p50` and `latency_ms.p99` for each workload. The 10 ms delay starts after validating a complete reply. It counts toward wall time and falls outside the per-request latency sample. Use the [paired stage timings](REQUEST_LATENCY.md#paced-handoff-pairs) and a separate socket trace to attribute the handoff costs.
+Record blocks/s and p50/p99 for world, canvas and simulation in all three profiles with timing disabled. The 10 ms delay starts after validating a complete reply. It counts toward wall time and falls outside the per-request latency sample. Use the [paired stage timings](REQUEST_LATENCY.md#paced-handoff-pairs) and a separate socket trace to attribute the handoff costs.
+
+```bash
+jq -r '.results[] | [input_filename, .test, .throughput_blocks_s, .latency_ms.p50, .latency_ms.p99] | @tsv' \
+  "${LABEL}-plain.json" "${LABEL}-paced.json" "${LABEL}-tls.json"
+```
 
 ### Socket traces and feed delivery
 
@@ -164,6 +169,63 @@ For idle-slot scheduling, measure an additional interval with 64 slot watches an
 
 ## Measurements
 
+### Plain TCP handoff comparison
+
+Release builds at `0036448d` and `995dffb8` ran three alternating external-server pairs on an AMD Ryzen 5 4600H with Linux and GCC 15. Each run used 50 workers, 50 clients and pipeline depth one. These are the ranges across the three runs. Latency is in µs and throughput is in millions of blocks/s. The paced runs used a 10 ms reply-to-request gap.
+
+| Profile | Workload | Blocks/s, millions, baseline → direct | p50 µs, baseline → direct | p99 µs, baseline → direct |
+| --- | --- | ---: | ---: | ---: |
+| Paced | world | 0.323–0.326 → 0.325–0.325 | 100.2–102.5 → 146.0–151.6 | 484.3–510.2 → 619.6–653.1 |
+| Paced | canvas | 0.999–1.000 → 0.996–0.996 | 111.0–114.1 → 162.7–167.6 | 548.0–569.6 → 637.6–650.9 |
+| Paced | simulation | 1.242–1.243 → 1.234–1.235 | 118.0–118.8 → 195.3–196.0 | 553.5–563.8 → 768.5–800.2 |
+| Plain | world | 7.72–7.96 → 7.16–7.76 | 114.7–128.2 → 86.8–143.7 | 1327.1–1497.1 → 1233.8–1898.8 |
+| Plain | canvas | 24.69–25.33 → 23.62–25.35 | 188.9–226.4 → 204.1–228.5 | 1553.4–1923.1 → 1460.8–2640.4 |
+| Plain | simulation | 29.40–32.90 → 31.03–31.56 | 201.4–223.8 → 177.7–225.7 | 1149.0–1780.4 → 1370.4–1771.8 |
+| TLS 1.3 | world | 5.41–5.62 → 5.24–5.69 | 205.4–235.9 → 210.8–231.4 | 1785.1–2788.9 → 1880.6–2693.7 |
+| TLS 1.3 | canvas | 15.73–16.14 → 13.79–16.89 | 317.2–335.5 → 328.1–403.1 | 2632.0–2986.8 → 2512.2–3759.7 |
+| TLS 1.3 | simulation | 19.93–20.83 → 20.02–20.72 | 325.7–378.0 → 335.3–383.1 | 1891.8–2628.8 → 2368.2–2524.2 |
+
+Direct dispatch reduced paced world p50 from about 159 µs on the preceding main build to about 150 µs. The external pairs did not collect stage timestamps. On `0036448d`, a worker can wait in its private poll after the bounded receive and then read, parse and execute on the same thread. The direct path uses `IdleIo` to read and frame the request and a separate worker to execute it. The return to the shared poller follows reply delivery and will usually fall inside the pace gap. Source inspection identifies these differences. It cannot assign their wall-clock costs.
+
+### One-connection stage comparison
+
+Use one measured connection and 50 server workers to expose the cost of the two ownership paths with sparse traffic. Use a fresh plain external server for every benchmark invocation using the [server command above](#depth-one-handoff-pairs) and the same current driver. Use Release binaries with debug information for the trace. Capture the runs in alternation. Keep the 50-client external throughput runs separate from the traces.
+
+```bash
+one=(--server-mode external --create-default --uri chunk://127.0.0.1:4242/
+     --clients 1 --pipeline 1 --requests 500 --request-gap-ms 10 --keyspace 512
+     --seed 1337 --io-timeout-ms 5000 --log-level error --output json)
+"$BENCH" "${one[@]}" --tests "$TEST" > "${LABEL}-${TEST}-one.json"
+```
+
+`0036448d` predates `--request-timing`. For the historical pair, use the same Linux trace boundaries on both builds. Install executable-specific userspace probes with `perf probe` using the debug line table for each build. For example, `perf probe -x "$SERVER" --add 'chunkdb_paced:execute=ExecutePlanned@engine.cpp'` marks engine entry. Use its return probe or the first source instruction after the call for engine return. Select the remaining userspace locations by the boundaries below. `perf probe -x "$SERVER" --line 'Parse@server_idle.cpp'` lists probeable parser lines. The line numbers below are for the historical build. Use a distinct trace group or remove the comparison probes between server builds.
+
+| Interval | Historical boundary | Direct-dispatch boundary |
+| --- | --- | --- |
+| Readiness return → read | Worker socket `poll` return with input readiness → first read attempt. The historical waiter checks yield, KILL and its deadline before `IdleIo::Read` (`server_connection.cpp:409,416,423,259`). | Shared `epoll_wait` return with input readiness → `IdleIo::Read` entry on that connection. |
+| Receive → parsed | First positive application `recvfrom` return → immediately before `AdmitUserStatement` (`server_idle.cpp:527–528`). | Same receive boundary → the same admission boundary in `IdleIo::Parse`. Also record active framing and payload-credit wait separately in the sampled trace. |
+| Dispatch and worker wake | For a kept request there is no application dispatch. Pair the socket wake with the first scheduling of the poll waiter instead. | `worker_queued` publication in `DispatchClient` → `worker.holding` set after the pending mutex is released in `RunWorker`. Use the worker’s scheduler wake and first switch onto a CPU for the kernel part. Statement start has its own endpoint. |
+| Execution and write | `ExecutePlanned` entry → return → first positive reply `sendto` return. | Same engine and application-socket boundaries. |
+| After the reply | First positive send return → last fragment sent → the retained worker returns to its private socket poll. If the worker hands the socket back, identify the publish and re-arm separately. | First positive send return → reply drained in `IdleIo::Write` → quiet connection added to `incoming_` → `IdleIo` completes `Set` for input interest. |
+
+For each named source probe, pass the printed event name to `perf record` through `probe_events`. The syscall and scheduling trace uses the same monotonic clock as the userspace events.
+
+```bash
+sudo perf record -a --clockid mono -o "${LABEL}-${TEST}.perf" "${probe_events[@]}" \
+  -e sched:sched_waking -e sched:sched_switch \
+  -e syscalls:sys_enter_poll -e syscalls:sys_exit_poll \
+  -e syscalls:sys_enter_epoll_wait -e syscalls:sys_exit_epoll_wait \
+  -e syscalls:sys_enter_epoll_ctl -e syscalls:sys_exit_epoll_ctl \
+  -e syscalls:sys_enter_recvfrom -e syscalls:sys_exit_recvfrom \
+  -e syscalls:sys_enter_sendto -e syscalls:sys_exit_sendto \
+  -- "$BENCH" "${one[@]}" --tests "$TEST" > "${LABEL}-${TEST}-traced.json"
+sudo perf script --ns -i "${LABEL}-${TEST}.perf" > "${LABEL}-${TEST}-events.txt"
+```
+
+Pair events by server TID, the measured connection’s socket descriptor and request order. Exclude login, fill, wake sockets and failed receives. A thread already running at publication has no separate scheduler wake sample. For a retained request leave the application dispatch interval empty. Report each stage’s sample count and p50/p99, and compare the hand-back intervals with the next client send. Corroborate the direct-path userspace boundaries with `--request-timing` in a separate [spawn run](REQUEST_LATENCY.md#paced-handoff-pairs) using `--clients 1`. Stage results for the historical pair remain pending.
+
+### General depth-one budget
+
 The depth-one budget benchmark compared Release builds at `a3bcae2e` and `25c6fa28` on a Ryzen 5 4600H (6 cores, 12 threads, 30.22 GiB), Linux 7.0.0-43 x86-64. It used ten alternating runs per build, no watches, a 5000 ms I/O timeout, and 16 × 16 chunks. The relaxed profile used four clients and workers, 200,000 requests per run and a 2048-block keyspace per axis. The fsync-WAL profile used 16 clients and workers, 5,000 requests per run and a 256-block keyspace per axis. The table reports medians across runs.
 
 | Profile | Workload | Blocks/s before → after | p50 ms before → after | p99 ms before → after |
@@ -175,4 +237,4 @@ The depth-one budget benchmark compared Release builds at `a3bcae2e` and `25c6fa
 | fsync-WAL | canvas | 1,321,115 → 1,307,592 | 2.431 → 2.431 | 4.987 → 5.047 |
 | fsync-WAL | simulation | 2,953,498 → 3,009,926 | 0.436 → 0.427 | 3.564 → 3.495 |
 
-This budget window spans multiple changes and ends before the listener patch. Candidate pairs for the listener and backup changes, and the isolated readiness, burst-gathering, paced handoff and TLS cases, remain pending.
+This budget window spans multiple changes and ends before the listener patch. Candidate pairs for the listener, backup and burst-gathering changes remain pending.

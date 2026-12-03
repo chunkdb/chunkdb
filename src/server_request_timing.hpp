@@ -17,11 +17,19 @@ namespace chunkdb {
 
 using RequestTimingClock = std::chrono::steady_clock;
 
+struct RequestPollerTiming {
+    std::optional<RequestTimingClock::duration> register_time{}, unregister_time{};
+};
+
 struct ServerRequestSample {
     std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{};
     std::optional<RequestTimingClock::time_point> send_started{}, write_attempt{}, written{};
     std::optional<RequestTimingClock::time_point> read_started{}, received{};
-    std::optional<RequestTimingClock::time_point> unregistering{}, unregistered{}, dispatched{}, worker_started{};
+    std::optional<RequestTimingClock::time_point> unregistering{}, unregistered{}, dispatched{}, worker_took{}, worker_started{};
+    std::optional<RequestTimingClock::time_point> reply_drained{}, handback_published{}, input_armed{};
+    std::optional<RequestTimingClock::duration> framing{}, payload_credit_wait{};
+    RequestPollerTiming input_poller{};
+    std::optional<RequestTimingClock::duration> handoff_unregister{};
     bool polled = false;
     bool direct = false;
 };
@@ -71,11 +79,38 @@ class RequestTimingConnection {
         slot.Publish(Stage::kReceived);
     }
 
+    [[nodiscard]] bool SamplesInput() const noexcept { return Samples(next_); }
+
+    void AddFramingTime(RequestTimingClock::duration elapsed) noexcept {
+        framing_ = framing_.value_or(RequestTimingClock::duration::zero()) + elapsed;
+    }
+
+    void PayloadCreditQueued() noexcept {
+        if (SamplesInput()) credit_queued_ = RequestTimingClock::now();
+    }
+
+    void PayloadCreditGranted(RequestTimingClock::time_point at) noexcept {
+        if (const auto queued = std::exchange(credit_queued_, std::nullopt)) credit_wait_ = at - *queued;
+    }
+
+    std::optional<RequestTimingClock::duration>* InputPollerChange(bool removing) noexcept {
+        if (!SamplesInput()) return nullptr;
+        return removing ? &input_poller_.unregister_time : &input_poller_.register_time;
+    }
+
+    std::optional<RequestTimingClock::duration>* HandoffUnregister() noexcept {
+        return active_ ? &handoff_unregister_ : nullptr;
+    }
+
     void Parsed() noexcept {
+        replied_ = nullptr;
         const auto index = next_++;
         active_ = Samples(index) ? &samples_[SampleSlot(index)] : nullptr;
         if (!active_) return;
         active_->value.parsed = RequestTimingClock::now();
+        active_->value.framing = std::exchange(framing_, std::nullopt);
+        active_->value.payload_credit_wait = std::exchange(credit_wait_, std::nullopt);
+        active_->value.input_poller = std::exchange(input_poller_, {});
         active_->Publish(Stage::kParsed);
     }
 
@@ -95,11 +130,13 @@ class RequestTimingConnection {
         if (!active_) return;
         active_->value.dispatched = RequestTimingClock::now();
         active_->value.direct = direct;
+        active_->value.handoff_unregister = std::exchange(handoff_unregister_, std::nullopt);
         active_->Publish(Stage::kDispatched);
     }
 
-    void WorkerStarted() noexcept {
+    void WorkerStarted(RequestTimingClock::time_point took) noexcept {
         if (!active_) return;
+        active_->value.worker_took = took;
         active_->value.worker_started = RequestTimingClock::now();
         active_->Publish(Stage::kWorkerStarted);
     }
@@ -132,6 +169,7 @@ class RequestTimingConnection {
         active_->value.write_attempt = attempt;
         active_->Publish(Stage::kWritten);
         const bool last = active_ == &samples_.back();
+        replied_ = active_;
         active_ = nullptr;
         if (last) {
             {
@@ -140,6 +178,25 @@ class RequestTimingConnection {
             }
             ready_.notify_one();
         }
+    }
+
+    void ReplyDrained() noexcept {
+        if (!replied_ || replied_->value.reply_drained) return;
+        replied_->value.reply_drained = RequestTimingClock::now();
+        replied_->Publish(Stage::kDrained);
+    }
+
+    void HandbackPublished() noexcept {
+        if (!replied_ || !replied_->value.reply_drained || replied_->value.handback_published) return;
+        replied_->value.handback_published = RequestTimingClock::now();
+        replied_->Publish(Stage::kHandback);
+    }
+
+    void InputArmed() noexcept {
+        if (!replied_ || !replied_->value.handback_published) return;
+        auto* replied = std::exchange(replied_, nullptr);
+        replied->value.input_armed = RequestTimingClock::now();
+        replied->Publish(Stage::kArmed);
     }
 
     std::vector<ServerRequestSample> Take(std::chrono::milliseconds timeout) {
@@ -167,7 +224,7 @@ class RequestTimingConnection {
   private:
     enum class Stage {
         kNone, kInput, kReading, kReceived, kParsed, kUnregistering, kUnregistered,
-        kDispatched, kWorkerStarted, kExecuting, kBuilt, kSending, kWritten
+        kDispatched, kWorkerStarted, kExecuting, kBuilt, kSending, kWritten, kDrained, kHandback, kArmed
     };
     struct Slot {
         ServerRequestSample value{};
@@ -184,14 +241,23 @@ class RequestTimingConnection {
             }
             if (stage >= Stage::kReading) sample.read_started = value.read_started;
             if (stage >= Stage::kReceived) sample.received = value.received;
-            if (stage >= Stage::kParsed) sample.parsed = value.parsed;
+            if (stage >= Stage::kParsed) {
+                sample.parsed = value.parsed;
+                sample.framing = value.framing;
+                sample.payload_credit_wait = value.payload_credit_wait;
+                sample.input_poller = value.input_poller;
+            }
             if (stage >= Stage::kUnregistering) sample.unregistering = value.unregistering;
             if (stage >= Stage::kUnregistered) sample.unregistered = value.unregistered;
             if (stage >= Stage::kDispatched) {
                 sample.dispatched = value.dispatched;
                 sample.direct = value.direct;
+                sample.handoff_unregister = value.handoff_unregister;
             }
-            if (stage >= Stage::kWorkerStarted) sample.worker_started = value.worker_started;
+            if (stage >= Stage::kWorkerStarted) {
+                sample.worker_took = value.worker_took;
+                sample.worker_started = value.worker_started;
+            }
             if (stage >= Stage::kExecuting) sample.executing = value.executing;
             if (stage >= Stage::kBuilt) sample.built = value.built;
             if (stage >= Stage::kSending) sample.send_started = value.send_started;
@@ -199,6 +265,9 @@ class RequestTimingConnection {
                 sample.write_attempt = value.write_attempt;
                 sample.written = value.written;
             }
+            if (stage >= Stage::kDrained) sample.reply_drained = value.reply_drained;
+            if (stage >= Stage::kHandback) sample.handback_published = value.handback_published;
+            if (stage >= Stage::kArmed) sample.input_armed = value.input_armed;
             return sample;
         }
     };
@@ -207,6 +276,10 @@ class RequestTimingConnection {
     std::vector<Slot> samples_;
     std::size_t next_ = 0U;
     Slot* active_ = nullptr;
+    Slot* replied_ = nullptr;
+    RequestPollerTiming input_poller_{};
+    std::optional<RequestTimingClock::duration> framing_{}, credit_wait_{}, handoff_unregister_{};
+    std::optional<RequestTimingClock::time_point> credit_queued_{};
     std::mutex mutex_;
     std::condition_variable ready_;
     bool last_written_ = false;
@@ -214,6 +287,9 @@ class RequestTimingConnection {
 
 class ServerRequestTiming {
   public:
+    explicit ServerRequestTiming(bool fifo_dispatch = false) : fifo_dispatch_(fifo_dispatch) {}
+    [[nodiscard]] bool FifoDispatch() const noexcept { return fifo_dispatch_; }
+
     void Register(std::uint64_t id, const std::shared_ptr<RequestTimingConnection>& connection) {
         std::lock_guard lock(mutex_);
         registrations_.emplace(id, connection);
@@ -226,6 +302,7 @@ class ServerRequestTiming {
     }
 
   private:
+    const bool fifo_dispatch_ = false;
     std::mutex mutex_;
     std::unordered_map<std::uint64_t, std::shared_ptr<RequestTimingConnection>> registrations_;
 };

@@ -84,6 +84,7 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
     std::shared_ptr<ssl_ctx_st> prepared_tls)
     : config_(std::move(config)),
       engine_(std::move(engine)),
+      shared_worker_queue_(config_.tls_enabled || (config_.request_timing && config_.request_timing->FifoDispatch())),
       running_(false) {
     if (!engine_) {
         throw std::invalid_argument("engine must not be null");
@@ -215,7 +216,7 @@ void ChunkServer::StartWorkers() {
         }
         std::lock_guard lock(pending_clients_mutex_);
         if (config_.tls_enabled) tls_waiters_.reserve(states.size());
-        else parked_workers_.reserve(states.size());
+        if (!shared_worker_queue_) parked_workers_.reserve(states.size());
         worker_states_ = std::move(states);
         free_workers_ = config_.worker_threads;
         PublishWorkerShortageLocked();
@@ -714,7 +715,7 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
                 trace(FeedDeliveryTestHook::Point::kBeforePendingWait);
                 return false;
             };
-            if (config_.tls_enabled) pending_clients_cv_.wait(lock, ready);
+            if (shared_worker_queue_) pending_clients_cv_.wait(lock, ready);
             else if (running_.load() && pending_clients_.empty()) {
                 parked_workers_.push_back(&worker);
                 worker.pending_ready.wait(lock, [&] { return worker.assigned.resumed || ready(); });
@@ -734,6 +735,8 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
                 engine_->metrics()->SetPendingConnections(pending_clients_.size());
             }
         }
+        [[maybe_unused]] RequestTimingClock::time_point took{};
+        if constexpr (Measure) took = RequestTimingClock::now();
         worker.holding = true;
         const auto& connection = client.resumed;
         if (wake_io)
@@ -752,7 +755,7 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
             continue;
         }
         if constexpr (Measure) {
-            if (const auto& timing = connection->request_timing) timing->WorkerStarted();
+            if (const auto& timing = connection->request_timing) timing->WorkerStarted(took);
         }
         auto& current = *connection;
         trace(FeedDeliveryTestHook::Point::kBeforeWorkerHandle);

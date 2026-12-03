@@ -44,6 +44,7 @@ struct Args {
     bool pipeline_burst = false;
     // Spawned depth-one benchmark: one timing sample per N requests per client.
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     std::size_t requests = 5000;
@@ -222,6 +223,7 @@ struct BenchmarkReport {
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     // The whole spawned-server lifetime, including setup and teardown.

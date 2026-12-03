@@ -1,1 +1,3 @@
 - Dispatch framed plain TCP requests directly to parked workers and report the readiness, dispatch, and worker-start stages in the server benchmark (#138)
+- Add a matched FIFO benchmark control and measure parser work, payload credit waits, and actual poller updates (#138)
+- Trace worker acquisition and quiet connection hand-back, and reuse the worker's I/O handle when returning the socket (#138)

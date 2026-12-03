@@ -37,6 +37,17 @@ BufferedRequest LookAhead(const PendingLineBuffer& pending, std::size_t max_line
 }
 }
 
+template <bool Measure, typename Lookup>
+bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection, Lookup lookup) {
+    try {
+        if (const auto& io = lookup(); io && io->template Add<Measure>(connection)) return true;
+    } catch (const std::exception& error) {
+        LogMessage(LogLevel::kError, LogComponent::kServer,
+            "connection transport hand-off failed", {{"error", error.what()}});
+    }
+    return false;
+}
+
 template <bool Measure, bool Spin>
 bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,
     bool keep_connection) {
@@ -70,7 +81,7 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
             hook && connection->phase == ServerConnection::Phase::kInput && !connection->input_deadline &&
             connection->pending.empty() && connection->request_line.empty() && !session.Watching())
             hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerIdleHandoff, session.connection_id);
-        return ParkClient(connection);
+        return ParkClient<Measure>(connection, [&io]() -> const auto& { return io; });
     };
     std::shared_ptr<PipelineReply> prefix;
     struct ReleasePrefix {
@@ -362,13 +373,7 @@ template bool ChunkServer::HandleClient<true, true>(
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
 
 bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection) {
-    try {
-        if (auto io = IdleIoHandle(); io && io->Add(connection)) return true;
-    } catch (const std::exception& error) {
-        LogMessage(LogLevel::kError, LogComponent::kServer,
-            "connection transport hand-off failed", {{"error", error.what()}});
-    }
-    return false;
+    return ParkClient<false>(connection, [this] { return IdleIoHandle(); });
 }
 
 #ifdef CHUNKDB_WITH_OPENSSL
@@ -533,7 +538,7 @@ void ChunkServer::DispatchClient(std::shared_ptr<ServerConnection>& connection) 
                     ++tls_yielding_workers_;
                     waiter.tls_poller->Wake();
                 }
-                if (config_.tls_enabled) pending_clients_cv_.notify_one();
+                if (shared_worker_queue_) pending_clients_cv_.notify_one();
                 engine_->metrics()->SetPendingConnections(pending_clients_.size());
             }
             if (hook) {

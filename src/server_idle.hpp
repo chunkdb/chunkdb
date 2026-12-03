@@ -116,7 +116,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     void Start();
     void Stop();
     void Wake() noexcept;
-    bool Add(std::shared_ptr<ServerConnection> connection);
+    template <bool Measure = false> bool Add(std::shared_ptr<ServerConnection> connection);
     // Makes the I/O thread serve `connection` if it owns it, after another
     // thread changed what the connection waits for.
     void Touch(const std::shared_ptr<ServerConnection>& connection);
@@ -176,7 +176,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     template <bool Measure = false>
     void Serve(std::shared_ptr<ServerConnection>& connection, bool first_service);
     void Abandon(std::shared_ptr<ServerConnection>& connection, const std::exception& error);
-    void PumpCredits();
+    template <bool Measure> void PumpCredits();
     // Charges a request before login for the kept frame lengths its headers
     // gave so far; false when the login credit cannot hold them.
     bool ChargeLoginInput(ServerConnection& connection);
