@@ -275,7 +275,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | `--feed-linger-ms` | `30000` | Keep live history after the last watch closes, 0–2147483647 ms; 0 releases it immediately. Writes keep copying into the feed during this interval; slots retain history independently. |
 | `--max-watches` | `64` | Concurrent server watches; excess receives BUSY. |
 | `--slot-max-bytes` | `1073741824` | Default retained history per slot for tables without an explicit `slot_max_bytes` option; exceeding it marks that slot lost. |
-| `--slot-sync-ms` | `100` | Durable frontier pass interval in ms, 1–2147483647; see [Feed statements](reference/feed/watch-and-slot-statements.md#notes). |
+| `--slot-sync-ms` | `5` for native `fsync-wal` writer tables, `100` otherwise | Durable frontier pass interval in ms, 1–2147483647. An explicit value applies to every table. See [Feed statements](reference/feed/watch-and-slot-statements.md#notes). |
 
 Watches release workers and have no idle timeout.
 The four area and chunk-count limits must be positive and are reported by HELLO.

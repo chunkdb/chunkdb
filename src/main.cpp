@@ -94,6 +94,8 @@ void PrintUsage() {
         << "  --max-watches <n>\n"
         << "  --slot-max-bytes <n>\n"
         << "  --slot-sync-ms <ms>\n"
+        << "      Durable slot frontier interval (default 5 for native fsync-wal tables,\n"
+        << "      100 otherwise).\n"
         << "  --txn-history-bytes <n>\n"
         << "      Transactions: how long one stays open (5000), the bytes of the\n"
         << "      chunks one writes (16 MiB) and all open ones write (256 MiB), and\n"
@@ -257,6 +259,7 @@ int main(int argc, char** argv) {
                 store_config.slot_max_bytes = number();
             } else if (arg == "--slot-sync-ms") {
                 store_config.slot_sync_interval = std::chrono::milliseconds(number(1U, kMaxIntervalMs));
+                store_config.slot_sync_interval_explicit = true;
             } else if (arg == "--max-handshakes-per-ip") {
                 server_config.max_handshakes_per_ip = number(0U);
             } else if (arg == "--max-line-bytes") {
