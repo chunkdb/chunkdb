@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <map>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -14,21 +15,32 @@
 
 namespace chunkdb {
 class ChangeFeed;
+struct FeedSlotStatus;
 struct FeedSlotTestHook {
     enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
-        kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder };
+        kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder, kSlotLookup,
+        kBeforeAckWorkerWait };
     virtual ~FeedSlotTestHook() = default;
     virtual void Run(Point point, std::uint64_t captured) = 0;
     // Only the diagnostic timestamps use this clock.
     virtual std::chrono::steady_clock::time_point SyncTime(std::chrono::steady_clock::time_point now) const noexcept { return now; }
     virtual std::chrono::steady_clock::duration AckRetentionElapsed(std::chrono::steady_clock::duration elapsed) noexcept { return elapsed; }
+    virtual std::chrono::steady_clock::time_point AckWorkerTime(std::chrono::steady_clock::time_point now) const noexcept { return now; }
+    virtual std::chrono::steady_clock::time_point SyncWorkerTime(std::chrono::steady_clock::time_point now) const noexcept { return now; }
 };
 struct FeedSlotTestAccess {
     static void Sync(Table& table);
+    static FeedSlotStatus GetStatus(Table& table, std::string_view name);
     static std::size_t PrefixEntries(Table& table);
     static FeedArchiveReader CompletedPrefix(Table& table, std::string_view name, FeedPosition after);
     static void EnableChunkForms(FeedArchiveReader& reader, std::size_t budget);
     static void SetEntryBudget(FeedArchiveReader& reader, std::size_t budget);
+    using Continuation = std::shared_ptr<FeedArchiveReader::Continuation>;
+    static void Continue(FeedArchiveReader& reader, Continuation saved,
+        const std::shared_ptr<std::atomic<std::size_t>>& bytes, std::size_t limit);
+    static Continuation FinishPass(FeedArchiveReader& reader);
+    static std::shared_ptr<const FeedEntry> Next(FeedArchiveReader& reader, std::size_t& frame_budget,
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
     static void Filter(FeedArchiveReader& reader, const FeedSlotFilters& filters);
     static void Retain(Table& table);
     static void SetHook(Table& table, FeedSlotTestHook* hook);
@@ -45,11 +57,20 @@ struct FeedSlotAckState {
     std::map<std::string, std::uint64_t, std::less<>> pending;
     // Partitioned slots, by name and partition.
     std::map<std::pair<std::string, std::uint16_t>, std::uint64_t> partition_pending;
+    // A definite pre-publication failure protects these slots' saved history
+    // during the retry window. Both survive a worker restart.
+    std::set<std::string, std::less<>> deferred;
+    std::optional<std::chrono::steady_clock::time_point> retry_until{};
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
+    // Only the current worker reads or changes the deadline. Stop joins it
+    // before restart or store replacement, which preserves the deadline.
+    std::chrono::steady_clock::time_point next_check = std::chrono::steady_clock::now();
     [[nodiscard]] bool empty() const noexcept { return pending.empty() && partition_pending.empty(); }
     void Erase(std::string_view name) noexcept {
         if (const auto found = pending.find(name); found != pending.end()) pending.erase(found);
         std::erase_if(partition_pending, [&](const auto& item) { return item.first.first == name; });
+        if (const auto found = deferred.find(name); found != deferred.end()) deferred.erase(found);
+        if (deferred.empty()) retry_until.reset();
     }
 };
 
@@ -92,7 +113,9 @@ class FeedSlots {
     // Force a retiring member's accepted position without exposing a newly
     // staged ACK to the background batch before this handoff sees its result.
     bool PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
-    bool FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    enum class AckFlush { kIdle, kPublished, kDeferred };
+    AckFlush FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
+        bool defer_unpublished = false);
     [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {}) const;
     [[nodiscard]] FeedSlot Get(std::string_view name) const;
@@ -118,9 +141,10 @@ class FeedSlots {
     friend struct FeedSlotTestAccess;
     struct SyncTiming;
     // Under mutex_.
+    [[nodiscard]] const FeedSlotRecord* LookupSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
-    void Persist(FeedSlotRecords next);
+    bool Persist(FeedSlotRecords next, bool rebuild_index = false, bool defer_unpublished = false);
     void Run();
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing);
     void RecoverAliases();
@@ -131,6 +155,9 @@ class FeedSlots {
     const std::chrono::milliseconds interval_;
     mutable std::mutex mutex_;
     FeedSlotRecords records_;
+    // Indices into records_.slots in name order. Record rewrites preserve
+    // vector order except for CREATE and DROP, which publish a new index.
+    std::vector<std::size_t> slot_index_{};
     FeedWalPrefixIndex prefix_index_;
     std::shared_ptr<FeedSlotAckState> acknowledgements_ = std::make_shared<FeedSlotAckState>();
     std::shared_ptr<std::atomic<std::size_t>> readers_;

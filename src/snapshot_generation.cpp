@@ -34,6 +34,7 @@
 #include "chunkdb/zrle.hpp"
 
 #include "snapshot_generation.hpp"
+#include "replication_genesis.hpp"
 #include "shared_file_input.hpp"
 #include "txn_history.hpp"
 #include "file_permissions.hpp"
@@ -522,11 +523,16 @@ template <typename Reader>
     const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& txn_intent_reader,
     const std::function<void(
         std::size_t,
-        ReadOnlySnapshotArtifact)>& observation) {
+        ReadOnlySnapshotArtifact)>& observation,
+    const ReplicationGenesis* genesis) {
     ReadOnlyChunkDiskSnapshot snapshot;
     snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
-    snapshot.wal = ReadArtifactForSnapshot(wal_path);
+    if (genesis) {
+        if (auto wal = genesis->ReadWal(wal_path)) snapshot.wal = {.present = true, .bytes = std::move(*wal)};
+    } else {
+        snapshot.wal = ReadArtifactForSnapshot(wal_path);
+    }
     observation(collection, ReadOnlySnapshotArtifact::kWal);
     snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
@@ -677,7 +683,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
     const std::function<void(
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation,
-    const std::function<void()>& index_reader) {
+    const std::function<void()>& index_reader, const ReplicationGenesis* genesis) {
     // Bounded backoff, not an unbounded wait: the reader still fails closed,
     // it just stops treating a normal-length writer bracket as damage.
     const auto backoff_budget =
@@ -698,7 +704,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
                 }
             }
             auto snapshot = CollectReadOnlyChunkDiskSnapshot(
-                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation);
+                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation, genesis);
             const auto after =
                 ReadSnapshotGeneration(generation_path, generation_record_required);
             if ((before.second & 1U) == 0U && before == after &&
@@ -812,7 +818,7 @@ void ChunkStore::SnapshotGenerationWriteGuard::Finish() {
     store_->FinishSnapshotGenerationWrite();
 }
 
-void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
+std::uint64_t ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     (void)store_preexisting;
     snapshot_generation_path_ =
         data_dir_ / std::string(kSnapshotGenerationFile);
@@ -856,7 +862,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
                     "be recovering it, so try again, and with no writer running open it read-write once to recover it");
             }
         }
-        return;
+        return persisted;
     }
     if (persisted >
         std::numeric_limits<std::uint64_t>::max() - 2U) {
@@ -900,6 +906,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     snapshot_generation_record_seen_ = true;
     CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+    return persisted;
 }
 
 void ChunkStore::FinishSnapshotGenerationRecovery() {

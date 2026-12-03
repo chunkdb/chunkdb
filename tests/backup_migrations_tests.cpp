@@ -120,7 +120,7 @@ void MetadataCutAndCopyProgress() {
     assert(ReadStoreManifest(target.path()/"tables/realm")->schema.version == 1U);
 
     test::ScopedTempDir second("chunkdb-backup-migrations-copy-progress");
-    BackupPause copy(BackupTestHook::Point::kBeforeCopy); e.catalog->SetBackupHookForTests(&copy);
+    BackupPause copy(BackupTestHook::Point::kBeforeCopyCreate); e.catalog->SetBackupHookForTests(&copy);
     auto copying = std::async(std::launch::async, [&] { return e.catalog->BackupTo(std::filesystem::canonical(second.path()), {}); }); copy.Wait();
     auto during_copy = std::async(std::launch::async, [&] { return e.catalog->Migrate(Add("during_copy", "more"), nullptr); });
     Ready(during_copy); assert(during_copy.get()); copy.Release(); Ready(copying); (void)copying.get();

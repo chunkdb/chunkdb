@@ -52,6 +52,7 @@ struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
+class SharedDurabilityLog;
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -66,93 +67,81 @@ inline constexpr const char* kChunkLockModeName = "shared-mutex";
 
 class RegularChunkMutex {
   public:
-    void lock() { (void)lock(std::stop_token{}); }
+    void lock() { if (!try_lock()) (void)WaitForLock(false, {}, {}); }
     [[nodiscard]] bool lock(std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        WriterWaiter waiter(*this);
-        const auto ready = [this] { return !exclusive_ && readers_ == 0U; };
-        if (!ready() && !Wait(lock, cancelled, ready)) return false;
-        if (cancelled.stop_requested()) return false;
-        exclusive_ = true;
-        return true;
+        return WaitForLock(false, {}, cancelled);
     }
     [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        WriterWaiter waiter(*this);
-        const auto ready = [this] { return !exclusive_ && readers_ == 0U; };
-        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
-        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
-        exclusive_ = true;
-        return true;
+        return WaitForLock(false, deadline, cancelled);
     }
     bool try_lock() {
-        std::lock_guard lock(mutex_);
-        if (exclusive_ || readers_ != 0U) return false;
-        exclusive_ = true;
-        return true;
+        auto state = state_.load(std::memory_order_relaxed);
+        while ((state & (kExclusive | kReaderMask)) == 0U) {
+            if (state_.compare_exchange_weak(state, state | kExclusive,
+                    std::memory_order_acquire, std::memory_order_relaxed)) return true;
+        }
+        return false;
     }
     void unlock() {
-        std::lock_guard lock(mutex_);
-        exclusive_ = false;
-        Notify();
+        if ((state_.fetch_sub(kExclusive, std::memory_order_release) & kWaiters) != 0U) WakeWaiters();
     }
-    void lock_shared() { (void)lock_shared(std::stop_token{}); }
+    void lock_shared() { if (!try_lock_shared()) (void)WaitForLock(true, {}, {}); }
     [[nodiscard]] bool lock_shared(std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        const auto ready = [this] { return CanRead(); };
-        if (!ready() && !Wait(lock, cancelled, ready)) return false;
-        if (cancelled.stop_requested()) return false;
-        ++readers_;
-        return true;
+        return WaitForLock(true, {}, cancelled);
     }
     [[nodiscard]] bool lock_shared_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        const auto ready = [this] { return CanRead(); };
-        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
-        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
-        ++readers_;
-        return true;
+        return WaitForLock(true, deadline, cancelled);
     }
     bool try_lock_shared() {
-        std::lock_guard lock(mutex_);
-        if (!CanRead()) return false;
-        ++readers_;
-        return true;
+        constexpr auto blocked = kExclusive | kWaitingWriter | (kSerialChunkReaders ? kReaderMask : 0U);
+        auto state = state_.load(std::memory_order_relaxed);
+        while ((state & blocked) == 0U && (state & kReaderMask) != kReaderMask) {
+            if (state_.compare_exchange_weak(state, state + kReader,
+                    std::memory_order_acquire, std::memory_order_relaxed)) return true;
+        }
+        return false;
     }
     void unlock_shared() {
-        std::lock_guard lock(mutex_);
-        --readers_;
-        if (readers_ == 0U) Notify();
+        const auto previous = state_.fetch_sub(kReader, std::memory_order_release);
+        if ((previous & kWaiters) != 0U) {
+            const auto readers = previous & kReaderMask;
+            if (readers == kReader || readers == kReaderMask) WakeWaiters();
+        }
     }
   private:
     friend struct StatementChunkLockTestAccess;
-    struct WriterWaiter {
-        explicit WriterWaiter(RegularChunkMutex& mutex) : owner(mutex) {
-            ++owner.writers_;
-            owner.Notify();
-        }
-        ~WriterWaiter() { --owner.writers_; owner.Notify(); }
+    static constexpr std::size_t kExclusive = 1U;
+    static constexpr std::size_t kWaitingWriter = 2U;
+    static constexpr std::size_t kWaiters = 4U;
+    static constexpr std::size_t kReader = 8U;
+    static constexpr std::size_t kReaderMask = ~(kReader - 1U);
+
+    // Wait registration and notification use mutex_. Lock ownership and
+    // waiting-writer priority are updated together in state_. All updates
+    // are RMWs so a lock acquire observes preceding releases of the payload.
+    struct Waiter {
+        explicit Waiter(RegularChunkMutex& mutex);
+        Waiter(const Waiter&) = delete;
+        Waiter& operator=(const Waiter&) = delete;
+        ~Waiter();
         RegularChunkMutex& owner;
     };
-    // Every state change and every wait happen under mutex_, so a change with
-    // no thread inside a wait has no one to wake.
-    void Notify() { if (waiters_ != 0U) changed_.notify_all(); }
-    template <typename Ready> bool Wait(std::unique_lock<std::mutex>& lock, std::stop_token cancelled, Ready ready) {
-        ++waiters_;
-        struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
-        return changed_.wait(lock, std::move(cancelled), ready);
-    }
-    template <typename Ready> bool WaitUntil(std::unique_lock<std::mutex>& lock,
-        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled, Ready ready) {
-        ++waiters_;
-        struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
-        return changed_.wait_until(lock, std::move(cancelled), deadline, ready);
-    }
-    bool CanRead() const { return !exclusive_ && writers_ == 0U && (!kSerialChunkReaders || readers_ == 0U); }
+    struct WriterWaiter {
+        explicit WriterWaiter(RegularChunkMutex& mutex);
+        WriterWaiter(const WriterWaiter&) = delete;
+        WriterWaiter& operator=(const WriterWaiter&) = delete;
+        ~WriterWaiter();
+        RegularChunkMutex& owner;
+    };
+    bool WaitForLock(bool shared, std::optional<std::chrono::steady_clock::time_point> deadline,
+        const std::stop_token& cancelled);
+    void NotifyLocked() { if (waiters_ != 0U) changed_.notify_all(); }
+    void WakeWaiters();
+
+    std::atomic<std::size_t> state_{0U};
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::size_t readers_ = 0U, writers_ = 0U, waiters_ = 0U;
-    bool exclusive_ = false;
+    std::size_t writers_ = 0U, waiters_ = 0U;
 };
 
 [[nodiscard]] inline constexpr const char* ChunkLockModeName() noexcept {
@@ -245,6 +234,10 @@ struct StoreRuntimeStats {
     std::uint64_t version_clock_extensions = 0;
     std::uint64_t version_clock_extension_us = 0;
     std::uint64_t version_clock_wait_us = 0;
+    // Successful WAL batch syncs and the mutations they covered, including
+    // one sync per shared-log group that includes an ordinary append.
+    std::uint64_t wal_batch_syncs = 0;
+    std::uint64_t wal_batch_synced_updates = 0;
 };
 
 // Random identity of a data directory, recorded in its manifest.
@@ -325,6 +318,7 @@ struct TableOptions {
 };
 
 class StoreResources;
+class ReplicationGenesis;
 class MaintenancePool;
 class MaintenanceTask;
 
@@ -850,6 +844,11 @@ enum class CachePausePoint {
     kColdChunkBeforeLoad,
     kCount,
 };
+
+#ifdef CHUNKDB_FAILPOINTS
+enum class CacheLockTestPoint { kBeforeWait, kBeforeWake, kPointReadContainerBusy };
+using CacheLockTestHook = std::function<void(CacheLockTestPoint)>;
+#endif
 
 class ChunkStore {
   public:
@@ -1467,6 +1466,7 @@ class ChunkStore {
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;
+    friend struct ChunkMapBenchAccess;
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
@@ -1650,7 +1650,10 @@ class ChunkStore {
         std::condition_variable changed;
         void Wake() noexcept;
 #ifdef CHUNKDB_FAILPOINTS
-        std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
+        void RunTestHook(CacheLockTestPoint point) const {
+            if (const auto* hook = test_hook.load(std::memory_order_acquire)) (*hook)(point);
+        }
+        std::atomic<const CacheLockTestHook*> test_hook{nullptr};
 #endif
     };
     class CacheMutex {
@@ -1659,8 +1662,13 @@ class ChunkStore {
         void lock() { mutex_.lock(); }
         bool try_lock() { return mutex_.try_lock(); }
         void unlock() noexcept {
+            if (UnlockAndCheckWaiters()) wait_.Wake();
+        }
+        // The caller must keep this mutex alive through the waiter check and
+        // wake the store's wait channel if this returns true.
+        [[nodiscard]] bool UnlockAndCheckWaiters() noexcept {
             mutex_.unlock();
-            if (waiters_.load() != 0U) wait_.Wake();
+            return waiters_.load() != 0U;
         }
         [[nodiscard]] bool lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
 
@@ -1749,6 +1757,8 @@ class ChunkStore {
     std::atomic<std::uint64_t> stats_evictions_{0};
     std::atomic<std::uint64_t> stats_checkpoints_{0};
     std::atomic<std::uint64_t> stats_wal_batch_flushes_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_syncs_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_synced_updates_{0};
     std::atomic<std::uint64_t> stats_unique_loaded_chunks_{0};
     std::atomic<std::uint64_t> stats_wal_open_count_{0};
     std::atomic<std::uint64_t> stats_eviction_snapshot_builds_{0};
@@ -1820,6 +1830,7 @@ class ChunkStore {
     // preserved for the error surfaced to callers.
     std::atomic<bool> durability_poisoned_{false};
     std::unique_ptr<DurabilitySyncState> durability_sync_state_;
+    std::unique_ptr<SharedDurabilityLog> shared_durability_log_;
     mutable std::mutex poison_mutex_;
     std::string poison_reason_;
 
@@ -2030,6 +2041,7 @@ class ChunkStore {
     [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
         const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, std::stop_token stop = {});
+    [[nodiscard]] std::shared_ptr<RegularChunk> GetPointReadChunk(const ChunkCoord& chunk_coord);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
@@ -2252,8 +2264,8 @@ class ChunkStore {
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
-    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner);
-    void InitializeSnapshotGeneration(bool store_preexisting);
+    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config);
+    [[nodiscard]] std::uint64_t InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
     void FinishSnapshotGenerationWrite();
@@ -2326,7 +2338,7 @@ class ChunkStore {
     // it; a failed preparation is not recorded.
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
-    enum class WalFlushMode { kLive, kConditional, kEviction, kClose };
+    enum class WalFlushMode { kLive, kOrdinary, kConditional, kEviction, kClose };
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2704,6 +2716,8 @@ class StoreResources {
     std::shared_ptr<MaintenancePool> maintenance_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
+    // Set during managed catalog admission, before the process serves reads.
+    std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
 
     struct WalStreamState {
         std::weak_ptr<ChunkStore::RegularChunk> chunk;

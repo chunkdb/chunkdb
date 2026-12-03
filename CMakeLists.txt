@@ -186,6 +186,7 @@ add_library(chunkdb_core STATIC
     src/wal_stream_pool.cpp
     src/wal_durability_pin.cpp
     src/wal_writer.cpp
+    src/shared_durability_log.cpp
     src/world_read.cpp
     src/world_read_3d.cpp
     src/zrle.cpp
@@ -194,6 +195,9 @@ add_library(chunkdb_core STATIC
     src/wal_archive.cpp
     src/table_indexes.cpp
     src/table_stats.cpp
+    src/replication_directory_log.cpp
+    src/replication_genesis.cpp
+    src/replication_catalog_replay.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -257,6 +261,19 @@ add_executable(chunkdb_large_world_bench
 add_executable(chunkdb_maintenance_bench bench/maintenance_bench.cpp)
 target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
 target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
+
+# Keep the global allocator replacement out of the stock timing benchmark.
+add_executable(chunkdb_large_world_heap_bench
+    bench/large_world_bench.cpp
+    bench/heap_accounting.cpp
+    bench/server_bench_system.cpp
+)
+target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING=1)
+target_link_libraries(chunkdb_large_world_heap_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
+if(MINGW)
+    # Keep filesystem allocations and frees on the executable's matched new/delete.
+    target_link_options(chunkdb_large_world_heap_bench PRIVATE -static-libstdc++ -static-libgcc)
+endif()
 
 add_executable(chunkdb_compression_bench
     bench/compression_bench.cpp
@@ -326,7 +343,9 @@ target_compile_definitions(chunkdb_server_bench_lib PRIVATE
 add_executable(chunkdb_chunk_map_bench bench/chunk_map_bench.cpp)
 target_link_libraries(chunkdb_chunk_map_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 add_dependencies(chunkdb_chunk_map_bench chunkdb_bench_metadata)
-target_include_directories(chunkdb_chunk_map_bench PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(chunkdb_chunk_map_bench PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(chunkdb_chunk_map_bench PRIVATE
     CHUNKDB_BENCH_BUILD_TYPE="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>")
 
@@ -360,6 +379,7 @@ if(WIN32)
     target_link_libraries(chunkdb_server_bench_lib PUBLIC ws2_32)
     target_link_libraries(chunkdb_budget_compare_lib PUBLIC ws2_32 shell32)
     target_link_libraries(chunkdb_large_world_bench PRIVATE psapi)
+    target_link_libraries(chunkdb_large_world_heap_bench PRIVATE psapi)
 endif()
 
 if(CHUNKDB_WITH_TLS)
@@ -996,6 +1016,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_wal_group_commit_test PRIVATE chunkdb_core)
     add_test(NAME wal_group_commit COMMAND chunkdb_wal_group_commit_test)
 
+    add_executable(chunkdb_shared_durability_log_test tests/shared_durability_log_tests.cpp)
+    target_link_libraries(chunkdb_shared_durability_log_test PRIVATE chunkdb_core)
+    add_test(NAME shared_durability_log COMMAND chunkdb_shared_durability_log_test)
+    chunkdb_add_crash_test(shared_durability_log_crash chunkdb_shared_durability_log_test --crash)
+    set_tests_properties(shared_durability_log_crash PROPERTIES TIMEOUT 300)
+
     add_executable(
         chunkdb_security_regression_test
         tests/security_regression_tests.cpp
@@ -1225,6 +1251,15 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_bench_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
     endif()
     add_test(NAME server_bench COMMAND chunkdb_server_bench_test)
+    if(UNIX)
+        find_program(CHUNKDB_BENCH_BASH bash)
+        find_program(CHUNKDB_BENCH_JQ jq)
+        if(CHUNKDB_BENCH_BASH AND CHUNKDB_BENCH_JQ)
+            add_test(NAME watch_lag_gate COMMAND "${CHUNKDB_BENCH_BASH}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/watch_lag_gate_test.sh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/check_watch_lag.sh" "${CHUNKDB_BENCH_JQ}")
+        endif()
+    endif()
 
     add_executable(chunkdb_chunk_map_bench_test tests/chunk_map_bench_tests.cpp)
     target_link_libraries(chunkdb_chunk_map_bench_test PRIVATE chunkdb_bench_data_dir)
@@ -1240,6 +1275,12 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME large_world_bench_workers COMMAND chunkdb_large_world_bench_test)
     set_tests_properties(large_world_bench_workers PROPERTIES TIMEOUT 60)
 
+    target_sources(chunkdb_large_world_heap_bench PRIVATE tests/heap_accounting_tests.cpp)
+    target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING_TESTS=1)
+    target_include_directories(chunkdb_large_world_heap_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
+    add_test(NAME heap_accounting COMMAND chunkdb_large_world_heap_bench --check-heap-accounting)
+    set_tests_properties(heap_accounting PROPERTIES TIMEOUT 30)
+
     add_test(NAME chunk_map_bench_smoke COMMAND chunkdb_chunk_map_bench --chunks 256 --ops 2048 --runs 2)
     add_test(NAME chunk_map_bench_lookup_breakdown
         COMMAND "${CMAKE_COMMAND}"
@@ -1249,6 +1290,9 @@ if(CHUNKDB_BUILD_TESTS)
         COMMAND "${CMAKE_COMMAND}"
             "-DSMALL_BENCH=$<TARGET_FILE:chunkdb_bench>"
             "-DLARGE_BENCH=$<TARGET_FILE:chunkdb_large_world_bench>"
+            "-DLARGE_HEAP_BENCH=$<TARGET_FILE:chunkdb_large_world_heap_bench>"
+            "-DMINGW=$<BOOL:${MINGW}>"
+            "-DOBJDUMP=${CMAKE_OBJDUMP}"
             "-DCOMPRESSION_BENCH=$<TARGET_FILE:chunkdb_compression_bench>"
             "-DCRC32_BENCH=$<TARGET_FILE:chunkdb_crc32_bench>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_bench_tests.cmake")
@@ -1597,6 +1641,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_server_slots_process_test
         chunkdb_server_slots_protocol_test
         chunkdb_server_socket_test
+        chunkdb_shared_durability_log_test
         chunkdb_shared_file_input_test
         chunkdb_shared_mutex_first_use_test
         chunkdb_snapshot_generation_linger_test
@@ -1782,6 +1827,7 @@ if(CHUNKDB_BUILD_TESTS)
         wal_recovery_scenarios
         wal_checkpoint_cycle
         wal_group_commit
+        shared_durability_log
         world_ops
         world_ops_regression
         version_clock
@@ -1819,6 +1865,7 @@ if(CHUNKDB_BUILD_TESTS)
         wal_archive
         feed_replication
         large_world_bench_workers
+        heap_accounting
         local_bench_cli
     )
     if(WIN32)

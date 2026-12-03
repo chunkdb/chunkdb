@@ -96,9 +96,10 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
 struct BackupTestHook {
     // kWaitingForCompletion runs under the producer wait mutex. A producer
     // clearing its bound may need that mutex to exit its write scope.
+    // kAfterCopySourceOpen passes the relative file path instead of a table name.
     enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen,
         kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval, kAfterStartupGuardCheck, kBeforeRestoreCleanupMove,
-        kAfterArchiveTableList };
+        kAfterArchiveTableList, kAfterCopySourceOpen };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
     virtual void StreamStagingCleanupAttempt(const std::filesystem::path&) noexcept {}

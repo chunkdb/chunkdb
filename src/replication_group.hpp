@@ -15,6 +15,7 @@
 namespace chunkdb {
 
 class ProcessLock;
+class ReplicationGenesis;
 struct DataDirManifest;
 
 inline constexpr std::string_view kReplicationGenesisFileName = "chunkdb.replication.pending";
@@ -34,9 +35,12 @@ struct ReplicationMembership {
     friend bool operator==(const ReplicationMembership&, const ReplicationMembership&) = default;
 };
 
-[[nodiscard]] std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership);
-[[nodiscard]] ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes);
+[[nodiscard]] std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership,
+    bool requires_log = false);
+[[nodiscard]] ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes,
+    bool* requires_log = nullptr);
 [[nodiscard]] ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path, std::string member);
+[[nodiscard]] bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership);
 [[nodiscard]] std::string ReplicationDigestHex(const crypto::Sha256Digest& digest);
 [[nodiscard]] std::string PrintReplicationGenesis(const std::filesystem::path& root);
 void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
@@ -50,7 +54,8 @@ void RequireStandaloneMutation(const std::filesystem::path& root);
 // sessions or opening writable table stores.
 void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ProcessLock& lock);
-void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManifest& manifest,
+[[nodiscard]] std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
+    const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending);
 
 class ReplicationGroup {

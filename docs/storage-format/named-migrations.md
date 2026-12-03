@@ -52,7 +52,7 @@ DROP TABLE and ALTER TABLE ... RENAME TO outside MIGRATE use format version 2 fo
 3. Participant count `u32` (0 or 1): only `chunkdb.users`, with its before-image, encoded as in version 1 with each image bounded by the users-file limit of 64 MiB.
 4. CRC32 over all preceding bytes.
 
-It needs no `migrations` feature and has no ledger. A build that reads only version 1 refuses it and does not open the directory.
+It needs no `migrations` feature and has no ledger. Opening a directory with this pending decision requires support for the version 2 format.
 The maximum version-2 record size is twice the users-file limit plus the maximum encoded record metadata, including the checksum.
 Readers check the version-specific file bound and reject image lengths that exceed the users-file limit or the remaining record bytes before allocating an image.
 The journal is synced before the directory move, and the move, not the journal, commits the operation; the table directory and the moved name must hold exactly one table of the journal's identity.

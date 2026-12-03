@@ -417,7 +417,7 @@ class Table : public std::enable_shared_from_this<Table> {
     void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
-    [[nodiscard]] FeedArchiveReader ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after);
+    [[nodiscard]] FeedArchiveReader ReadFeedArchiveForSlot(std::string_view name, FeedPosition after);
     enum class State { kOpen, kBusy, kFailed, kGone };
 
     Table(
@@ -563,6 +563,7 @@ class Table : public std::enable_shared_from_this<Table> {
     std::uint64_t next_slot_member_generation_ = 1U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
+    std::shared_ptr<std::atomic<std::size_t>> slot_continuation_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;
     // What the catalog's last disk sample found for the max_disk_bytes
     // option (TableCatalog::SampleDisk).
@@ -1012,6 +1013,7 @@ class TableCatalog {
     std::unique_ptr<ProcessLock> process_lock_;
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
+    std::unique_ptr<ProcessLock> replication_serving_lease_;
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;

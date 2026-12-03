@@ -226,7 +226,8 @@ void IdleIo::RestartPieceDeadline(ServerConnection& connection, std::chrono::ste
 }
 
 void IdleIo::ExpireFrame(ServerConnection& connection) {
-    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded"));
+    const auto progress = connection.frames->Progress(connection.pending.unconsumed_size());
+    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded: " + progress.Describe()));
     connection.frames.reset();
     connection.input_deadline.reset();
     ReplyTerminalInputError(connection, Protocol::Error("PROTOCOL", "incomplete parameter frame",
@@ -577,6 +578,13 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         // After authentication each frame header and each frame body (from
         // the end of its header) has the I/O timeout of its own.
         if (connection.session.greeted && connection.frames->pieces() != pieces) RestartPieceDeadline(connection, now());
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire)) {
+            if (complete) hook->ClientFrameProgress(connection.session.connection_id, nullptr);
+            else {
+                const auto progress = connection.frames->Progress(connection.pending.unconsumed_size());
+                hook->ClientFrameProgress(connection.session.connection_id, &progress);
+            }
+        }
         if (!complete) return true;
         if (connection.frames->total_exceeded()) {
             const auto total_limit = discard ? server_.config_.max_unparsed_parameter_bytes : plan.parameter_bytes_limit;
@@ -1391,11 +1399,14 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
             // Unread frames follow the line, so the refused request closes.
             LogMessage(LogLevel::kWarn, LogComponent::kServer, "request refused", {
                 {"reason", "input_budget"}, {"error", "payload credit was not granted within the I/O timeout"},
+                {"phase", "input_credit"}, {"requested_bytes", std::to_string(connection->payload_credit_bytes)},
                 {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
             });
             connection->waiting_credit = false;
             connection->credit_deadline.reset();
             connection->session.close_after_reply = true;
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditRefused, connection->session.connection_id);
             Reply(*connection, Protocol::Error("BUSY", "input byte budget is full", {{"reason", "input_budget"}}));
         }
     } else if (alive && ((connection->input_deadline && now >= *connection->input_deadline) ||
@@ -1415,6 +1426,9 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
                 : MakePhaseDeadlineTermination("read", connection->request_line.empty() ?
                     "request line deadline exceeded" : "payload deadline exceeded");
             LogTransportTimeout(*connection, termination);
+            if (!connection->input_deadline && !connection->output_deadline)
+                if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeIdleTimeoutClose, connection->session.connection_id);
             alive = false;
         }
     }
@@ -1609,8 +1623,8 @@ void IdleIo::Run() {
         }
         const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
         const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
-        poller_.Set(token, connection.socket,
-            static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait));
+        const auto events = static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
+        poller_.Set(token, connection.socket, events);
         auto due = Clock::time_point::max();
         const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
         if (delayed) until(connection.session.reply_not_before);
@@ -1621,8 +1635,12 @@ void IdleIo::Run() {
         else if (connection.phase == Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
         deadlines.Set(owned.deadline, due);
         if (parked) waiting.push_back(token);
-        if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput)
+        if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput) {
             immediate.push_back(token);
+        } else if (connection.phase == Phase::kInput && connection.input_deadline && (events & POLLIN) != 0) {
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kAfterInputReadRegistered, connection.session.connection_id);
+        }
     };
     try {
         while (server_.running_.load()) {

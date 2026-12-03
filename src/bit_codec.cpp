@@ -1,5 +1,6 @@
 #include "chunkdb/bit_codec.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -21,25 +22,17 @@ const std::array<std::array<char, 8>, 256>& ByteToBitCharsLsb() {
     return table;
 }
 
-std::uint8_t ParseBitByteLsb(const char* bits) noexcept {
-    std::uint8_t value = 0U;
-    for (std::size_t bit = 0; bit < 8; ++bit) {
-        if (bits[bit] == '1') {
-            value = static_cast<std::uint8_t>(value | (1U << bit));
-        }
+unsigned ParseBitsLsb(const char* bits, std::size_t count) noexcept {
+    unsigned value = 0U;
+    for (std::size_t bit = 0; bit < count; ++bit) {
+        value |= static_cast<unsigned>(bits[bit] == '1') << bit;
     }
     return value;
 }
 
-void WriteSingleBit(std::vector<std::uint8_t>& data, std::size_t bit_index, bool one) noexcept {
-    const std::size_t byte_index = bit_index / 8U;
-    const std::size_t offset = bit_index % 8U;
-    const std::uint8_t mask = static_cast<std::uint8_t>(1U << offset);
-    if (one) {
-        data[byte_index] = static_cast<std::uint8_t>(data[byte_index] | mask);
-    } else {
-        data[byte_index] = static_cast<std::uint8_t>(data[byte_index] & ~mask);
-    }
+void WritePartialByte(std::uint8_t& byte, std::size_t shift, const char* bits, std::size_t count) noexcept {
+    const auto mask = ((1U << count) - 1U) << shift;
+    byte = static_cast<std::uint8_t>((byte & ~mask) | (ParseBitsLsb(bits, count) << shift));
 }
 
 }  // namespace
@@ -61,51 +54,35 @@ std::string ExtractBits(
         return {};
     }
     const std::size_t total_bits = data.size() * 8U;
-    if (bit_offset + bit_count > total_bits) {
+    if (bit_offset > total_bits || bit_count > total_bits - bit_offset) {
         throw std::out_of_range("bit range out of bounds");
     }
 
     std::string result(bit_count, '0');
     const auto& lut = ByteToBitCharsLsb();
 
-    std::size_t absolute_bit = bit_offset;
-    std::size_t out_index = 0;
-    std::size_t remaining = bit_count;
-
-    // Align to byte boundary first.
-    while (remaining > 0 && (absolute_bit % 8U) != 0U) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        const std::size_t bit_index = absolute_bit % 8U;
-        const std::uint8_t mask = static_cast<std::uint8_t>(1U << bit_index);
-        result[out_index++] = (data[byte_index] & mask) != 0U ? '1' : '0';
-        ++absolute_bit;
-        --remaining;
-    }
-
-    while (remaining >= 8U) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        std::uint8_t merged = 0U;
-        const std::size_t bit_index = absolute_bit % 8U;
-        if (bit_index == 0U) {
-            merged = data[byte_index];
-        } else {
-            const std::uint8_t lhs = static_cast<std::uint8_t>(data[byte_index] >> bit_index);
-            const std::uint8_t rhs = static_cast<std::uint8_t>(data[byte_index + 1U] << (8U - bit_index));
-            merged = static_cast<std::uint8_t>(lhs | rhs);
+    const auto* in = data.data() + bit_offset / 8U;
+    auto* out = result.data();
+    const auto shift = bit_offset % 8U;
+    const auto whole = bit_count / 8U;
+    if (shift == 0U) {
+        for (std::size_t i = 0; i < whole; ++i)
+            std::memcpy(out + 8U * i, lut[in[i]].data(), 8U);
+    } else {
+        for (std::size_t i = 0; i < whole; ++i) {
+            const auto window = static_cast<unsigned>(in[i]) | (static_cast<unsigned>(in[i + 1U]) << 8U);
+            const auto byte = static_cast<std::uint8_t>(window >> shift);
+            std::memcpy(out + 8U * i, lut[byte].data(), 8U);
         }
-        std::memcpy(result.data() + out_index, lut[merged].data(), 8U);
-        absolute_bit += 8U;
-        out_index += 8U;
-        remaining -= 8U;
     }
 
-    while (remaining > 0) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        const std::size_t bit_index = absolute_bit % 8U;
-        const std::uint8_t mask = static_cast<std::uint8_t>(1U << bit_index);
-        result[out_index++] = (data[byte_index] & mask) != 0U ? '1' : '0';
-        ++absolute_bit;
-        --remaining;
+    const auto tail = bit_count % 8U;
+    if (tail != 0U) {
+        // At the end of the payload there may be no next byte.
+        auto window = static_cast<unsigned>(in[whole]);
+        if (shift + tail > 8U) window |= static_cast<unsigned>(in[whole + 1U]) << 8U;
+        const auto byte = static_cast<std::uint8_t>(window >> shift);
+        std::memcpy(out + 8U * whole, lut[byte].data(), tail);
     }
     return result;
 }
@@ -114,9 +91,12 @@ void WriteBits(std::vector<std::uint8_t>& data, std::size_t bit_offset, std::str
     if (!IsBitString(bits)) {
         throw std::invalid_argument("bits must contain only 0 or 1");
     }
+    detail::WriteValidatedBits(data, bit_offset, bits);
+}
 
+void detail::WriteValidatedBits(std::vector<std::uint8_t>& data, std::size_t bit_offset, std::string_view bits) {
     const std::size_t total_bits = data.size() * 8U;
-    if (bit_offset + bits.size() > total_bits) {
+    if (bit_offset > total_bits || bits.size() > total_bits - bit_offset) {
         throw std::out_of_range("bit range out of bounds");
     }
 
@@ -124,28 +104,19 @@ void WriteBits(std::vector<std::uint8_t>& data, std::size_t bit_offset, std::str
         return;
     }
 
-    std::size_t absolute_bit = bit_offset;
-    std::size_t input_index = 0;
-    const char* raw_bits = bits.data();
-
-    while (input_index < bits.size() && (absolute_bit % 8U) != 0U) {
-        WriteSingleBit(data, absolute_bit, raw_bits[input_index] == '1');
-        ++absolute_bit;
-        ++input_index;
+    auto* out = data.data() + bit_offset / 8U;
+    const auto shift = bit_offset % 8U;
+    if (shift != 0U) {
+        const auto count = std::min(8U - shift, bits.size());
+        WritePartialByte(*out++, shift, bits.data(), count);
+        bits.remove_prefix(count);
     }
 
-    while ((input_index + 8U) <= bits.size()) {
-        const std::size_t byte_index = absolute_bit / 8U;
-        data[byte_index] = ParseBitByteLsb(raw_bits + input_index);
-        absolute_bit += 8U;
-        input_index += 8U;
+    while (bits.size() >= 8U) {
+        *out++ = static_cast<std::uint8_t>(ParseBitsLsb(bits.data(), 8U));
+        bits.remove_prefix(8U);
     }
-
-    while (input_index < bits.size()) {
-        WriteSingleBit(data, absolute_bit, raw_bits[input_index] == '1');
-        ++absolute_bit;
-        ++input_index;
-    }
+    if (!bits.empty()) WritePartialByte(*out, 0U, bits.data(), bits.size());
 }
 
 }  // namespace chunkdb::BitCodec

@@ -1,6 +1,9 @@
 # Durability contract
 
-Durability means an acknowledged change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
+In chunkdb 2.0, a durable acknowledgement means the change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
+
+An explicitly prepared standalone synced writer with `shared_durability_log` can acknowledge an ordinary write once its complete redo group is synced. Writer startup restores missing native frames and discards unmatched tentative native frames before serving. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
 ## Contents
@@ -8,11 +11,11 @@ To save a [backup stream](durability/backup-and-name-changes.md), the receiver n
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
 - [Message durability](durability/messages.md)
 - [Write tag durability](durability/write-tags.md)
-- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md)
+- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery)
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
-- [Replication group bootstrap durability](durability/replication-group.md)
+- [Replication group bootstrap, serving lease and guarded catalog replay](durability/replication-group.md)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)
@@ -22,3 +25,4 @@ To save a [backup stream](durability/backup-and-name-changes.md), the receiver n
 - <a name="disk-full"></a>[Disk full](durability/disk-full.md)
 - <a name="replication-watch"></a>[Replication watch](durability/replication-watch.md)
 - <a name="platform-requirements"></a>[Platform requirements](durability/platform-requirements.md)
+- [Periodic slot ACKs and retention after a deferred write](durability/slot-handoffs.md#periodic-acks)

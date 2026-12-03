@@ -56,6 +56,140 @@ if(NOT output MATCHES "^run,threads,cache,[^\r\n]*,wal_streams_after_warmup\r?\n
     message(FATAL_ERROR "Relaxed sparse warm-up must report clean CSV with zero open streams: ${output}")
 endif()
 
+if(MINGW)
+    execute_process(COMMAND "${OBJDUMP}" -p "${LARGE_HEAP_BENCH}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE imports ERROR_VARIABLE error TIMEOUT 10)
+    string(TOLOWER "${imports}" imports)
+    if(NOT status STREQUAL "0" OR NOT imports MATCHES "dll name:"
+       OR imports MATCHES "dll name:[^\r\n]*libstdc")
+        message(FATAL_ERROR "Expected the counting benchmark to link libstdc++ statically (${status}): ${error}\n${imports}")
+    endif()
+endif()
+
+function(check_heap_samples durability warm_streams)
+    execute_process(COMMAND "${LARGE_HEAP_BENCH}" --data-dir "${large}" --cache 8 --repeats 2
+        --durability "${durability}" --heap-accounting --max-open-wal-streams 1 --log-level info
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+    string(REGEX MATCHALL "[^\r\n]+" rows "${output}")
+    list(LENGTH rows count)
+    if(NOT status STREQUAL "0" OR NOT count EQUAL 2)
+        message(FATAL_ERROR "Expected two heap JSON rows for ${durability} (${status}): ${error}\n${output}")
+    endif()
+
+    set(expected_run 0)
+    foreach(row IN LISTS rows)
+        math(EXPR expected_run "${expected_run} + 1")
+        string(JSON run GET "${row}" run)
+        string(JSON mode GET "${row}" durability)
+        if(NOT run EQUAL expected_run OR NOT mode STREQUAL durability)
+            message(FATAL_ERROR "Wrong run or mode in heap sample: ${row}")
+        endif()
+
+        set(previous_total 0)
+        foreach(phase IN ITEMS baseline after_load after_checkpoint)
+            foreach(field IN ITEMS loaded_chunks open_wal_streams checkpoints live_heap_bytes
+                    live_allocations total_allocations live_heap_bytes_per_chunk)
+                string(JSON ${field} GET "${row}" ${phase} ${field})
+            endforeach()
+            if(live_heap_bytes LESS_EQUAL 0 OR live_allocations LESS_EQUAL 0
+               OR live_allocations GREATER total_allocations OR total_allocations LESS_EQUAL previous_total)
+                message(FATAL_ERROR "Invalid heap counters at ${phase}: ${row}")
+            endif()
+            set(previous_total "${total_allocations}")
+
+            if(phase STREQUAL "baseline")
+                string(JSON per_chunk_type TYPE "${row}" ${phase} live_heap_bytes_per_chunk)
+                if(NOT loaded_chunks EQUAL 0 OR NOT open_wal_streams EQUAL 0
+                   OR NOT checkpoints EQUAL 0 OR NOT per_chunk_type STREQUAL "NULL")
+                    message(FATAL_ERROR "Expected an empty-store heap baseline: ${row}")
+                endif()
+                set(baseline_bytes "${live_heap_bytes}")
+                continue()
+            endif()
+
+            if(phase STREQUAL "after_load")
+                set(expected_streams "${warm_streams}")
+                set(expected_checkpoints 0)
+            else()
+                set(expected_streams 0)
+                set(expected_checkpoints 8)
+            endif()
+            if(NOT loaded_chunks EQUAL 8 OR NOT checkpoints EQUAL expected_checkpoints
+               OR NOT open_wal_streams EQUAL expected_streams OR live_heap_bytes LESS_EQUAL baseline_bytes)
+                message(FATAL_ERROR "Unexpected resident chunks, checkpoints or streams at ${phase}: ${row}")
+            endif()
+
+            # A denominator of eight gives an exact result with three decimal places.
+            math(EXPR thousandths "(${live_heap_bytes} - ${baseline_bytes}) * 125")
+            math(EXPR whole "${thousandths} / 1000")
+            math(EXPR remainder "${thousandths} % 1000")
+            set(fraction "00${remainder}")
+            string(LENGTH "${fraction}" fraction_length)
+            math(EXPR fraction_start "${fraction_length} - 3")
+            string(SUBSTRING "${fraction}" ${fraction_start} 3 fraction)
+            if(NOT live_heap_bytes_per_chunk EQUAL "${whole}.${fraction}")
+                message(FATAL_ERROR "Incorrect heap bytes per chunk at ${phase}: ${row}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
+check_heap_samples(relaxed 0)
+check_heap_samples(fsync-wal 1)
+
+set(failed_heap "${fixture}/failed-heap")
+file(MAKE_DIRECTORY "${failed_heap}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE=1"
+    "${LARGE_HEAP_BENCH}" --data-dir "${failed_heap}" --cache 1 --repeats 1 --durability fsync-wal --heap-accounting
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "large_world_bench error: injected checkpoint failure before image replacement"
+   OR NOT output STREQUAL "")
+    message(FATAL_ERROR "Expected a failed checkpoint and no heap JSON row (${status}): ${error}\n${output}")
+endif()
+file(GLOB failed_heap_contents "${failed_heap}/*")
+if(NOT IS_DIRECTORY "${failed_heap}" OR failed_heap_contents)
+    message(FATAL_ERROR "Heap benchmark failed to clean up its owned workspace: ${failed_heap_contents}")
+endif()
+
+execute_process(COMMAND "${LARGE_BENCH}" --heap-accounting
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting requires chunkdb_large_world_heap_bench")
+    message(FATAL_ERROR "Expected the stock benchmark to reject heap accounting (${status}): ${error}")
+endif()
+
+execute_process(COMMAND "${LARGE_HEAP_BENCH}"
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "chunkdb_large_world_heap_bench requires --heap-accounting")
+    message(FATAL_ERROR "Expected the counting benchmark to require the heap flag (${status}): ${error}")
+endif()
+
+execute_process(COMMAND "${LARGE_HEAP_BENCH}" --scenario flush --heap-accounting
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting requires the sparse-writes scenario")
+    message(FATAL_ERROR "Expected heap accounting to reject other scenarios (${status}): ${error}")
+endif()
+
+execute_process(COMMAND "${LARGE_HEAP_BENCH}" --output csv --heap-accounting
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting supplies its own JSON output")
+    message(FATAL_ERROR "Expected heap accounting to reject CSV output (${status}): ${error}")
+endif()
+
+function(expect_heap_flag_rejected flag)
+    # Use a file as the data parent so an ignored flag cannot start the workload.
+    execute_process(COMMAND "${LARGE_HEAP_BENCH}" "${flag}" ${ARGN} --heap-accounting
+        --data-dir "${large}/chunkdb-sync-probe.tmp"
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 5)
+    if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting cannot be combined with ${flag}"
+       OR NOT output STREQUAL "")
+        message(FATAL_ERROR "Expected heap accounting to reject ${flag} (${status}): ${error}\n${output}")
+    endif()
+endfunction()
+
+expect_heap_flag_rejected(--trim-warmup)
+expect_heap_flag_rejected(--chunks 5000)
+expect_heap_flag_rejected(--threads 1)
+
 execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 2
     --threads 2 --repeats 2 --output csv --system-stats
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)

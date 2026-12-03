@@ -102,13 +102,14 @@ struct WalPrefixEvidence {
 
 // Replay an exact prefix over a checked base in private scratch.
 // Reports its producing identity before any upgrade to the current schema and
-// hashes exactly the bytes consumed. The admission callback must prove a whole
-// group before its exact frame can be applied or skipped. An absent callback
-// refuses GROUP frames. A certificate must match at a complete prefix cut.
+// hashes exactly the bytes consumed. The callback checks each GROUP frame
+// before it is applied or skipped. In a multi-coordinate proof all replay
+// stays private until the whole dependency closure is verified. An absent
+// callback refuses GROUP frames. A certificate must match at a complete cut.
 [[nodiscard]] WalPrefixEvidence ReplayWalPrefixForEvidence(std::istream& input, std::uint64_t prefix_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     ChunkState state, std::uint64_t schema_version, const CommitGroupWalFrameVisitor& require_group = {},
-    const CommitWalPrefixCertificate& certified = {});
+    const CommitWalPrefixCertificate& certified = {}, const CommitGroupWalBoundaryVisitor& visit_boundary = {});
 
 // Replays the frames of a WAL onto `payload`, `presence_bitmap` and `vars`
 // (the chunk's state from its image, whose revision is `base_revision`; 0

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 #include "chunk_store_internal.hpp"
@@ -47,6 +48,7 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path);
 // Published files are readable and writable by their owner alone.
 // The optional crash failpoint ends the process before the directory sync.
 // Background writers can opt out of consuming the replacement test failures.
+// A nonempty temporary_stem reserves a distinct temp basename in the same parent.
 void AtomicWrite(
     const std::filesystem::path& path,
     const std::vector<std::uint8_t>& bytes,
@@ -57,7 +59,8 @@ void AtomicWrite(
     bool enable_generic_failpoints = true,
     const std::function<void()>& before_replace = {},
     const char* after_replace_crash_failpoint = nullptr,
-    bool enable_replace_failpoints = true);
+    bool enable_replace_failpoints = true,
+    std::string_view temporary_stem = {});
 // Installs an already prepared file with AtomicWrite's replacement policy.
 [[nodiscard]] std::error_code ReplaceAtomicFile(
     const std::filesystem::path& prepared, const std::filesystem::path& target,
@@ -66,7 +69,7 @@ void AtomicWriteStream(
     const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced = nullptr,
     const char* after_rename_failpoint = nullptr, bool enable_generic_failpoints = true,
-    void (*before_replace)() = nullptr);
+    const std::function<void()>& before_replace = {}, const char* after_replace_crash_failpoint = nullptr);
 // Durably creates `path` with `bytes` unless it already exists: the bytes are
 // written and synced under a temporary name, published only if `path` is
 // still free, and the directory entry is synced. Returns false, leaving the

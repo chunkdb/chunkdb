@@ -29,6 +29,6 @@ Secondary index definitions stay in the sealed manifest. The copy omits derived 
 
 If the guard is absent on exclusive writer startup, recovery syncs the data directory before a later operation can reuse a name or discard staging.
 An invalid record or layout refuses writer startup and leaves the record in place.
-Windows, Linux and macOS builds recognize the guard. It uses no feature bit. Builds that support only `CKSW` version 1 refuse a pending version 2 promotion.
+Windows, Linux and macOS builds recognize the guard. It uses no feature bit. A pending promotion requires a reader that understands `CKSW` version 2.
 
 `.chunkdb.table_generation` is a 24-byte record containing `CKDG`, a 16-byte generation identity and a little-endian CRC32 `u32` over the first 20 bytes. Before moving a guarded directory, the writer replaces and syncs this record after the guard is durable. Read-only startup samples the generation, which may be absent, before checking for a guard and again after opening the table inventory. It refuses to start if either guard check finds a pending decision or the generation changed. Multi-process startup also refuses a pending guard.
