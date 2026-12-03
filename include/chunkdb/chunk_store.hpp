@@ -1323,7 +1323,8 @@ class ChunkStore {
     // Pauses the next barrier after it allows checkpoint publication again,
     // before its first sync.
     void ArmBarrierBeforeSyncPauseForTests();
-    [[nodiscard]] bool WaitForBarrierBeforeSyncForTests();
+    [[nodiscard]] bool WaitForBarrierBeforeSyncForTests(
+        std::optional<std::chrono::milliseconds> timeout = std::chrono::seconds{5});
     void ResumeBarrierBeforeSyncForTests();
     // Checkpoint publications that began while a barrier's sync phase (from
     // the drain to the last sync) was in progress.

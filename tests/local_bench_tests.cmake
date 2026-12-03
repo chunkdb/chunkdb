@@ -1,4 +1,4 @@
-# Exercise the real CLI paths with a private fixture.
+# Exercise the real CLI paths with a private fixture. CTest bounds the entire suite.
 cmake_minimum_required(VERSION 3.20)
 
 string(RANDOM LENGTH 20 ALPHABET 0123456789abcdef suffix)
@@ -10,7 +10,7 @@ file(MAKE_DIRECTORY "${fixture}")
 
 function(run_small parent)
     execute_process(COMMAND "${SMALL_BENCH}" --ops 4 --data-dir "${parent}" ${ARGN}
-        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
     if(NOT status STREQUAL "0")
         message(FATAL_ERROR "chunkdb_bench failed (${status}): ${error}\n${output}")
     endif()
@@ -44,7 +44,7 @@ file(MAKE_DIRECTORY "${large}/run-1-t1")
 file(WRITE "${large}/run-1-t1/other.txt" "run contents\n")
 file(WRITE "${large}/chunkdb-sync-probe.tmp" "probe contents\n")
 execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1 --output csv
-    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "0")
     message(FATAL_ERROR "chunkdb_large_world_bench failed (${status}): ${error}\n${output}")
 endif()
@@ -58,18 +58,13 @@ endif()
 
 execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 2
     --threads 2 --repeats 2 --output csv --system-stats
-    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 string(REGEX MATCH "^[^\n]+" stats_csv_header "${output}")
 string(REGEX MATCHALL "\n[0-9]+,[^\n]*" stats_csv_rows "${output}")
 list(LENGTH stats_csv_rows count)
 if(NOT status STREQUAL "0" OR NOT stats_csv_header STREQUAL csv_header
    OR NOT count EQUAL 2 OR output MATCHES "sparse_system ")
     message(FATAL_ERROR "Large-world system stats changed CSV output (${status}): ${error}\n${output}")
-endif()
-set(sched_accounting "0")
-if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/sys/kernel/sched_schedstats")
-    file(READ "/proc/sys/kernel/sched_schedstats" sched_accounting)
-    string(STRIP "${sched_accounting}" sched_accounting)
 endif()
 foreach(run RANGE 1 2)
     string(REGEX MATCHALL "\n${run},2,16,2,relaxed,[^\n]*" csv_run_rows "${output}")
@@ -101,15 +96,18 @@ foreach(run RANGE 1 2)
             if(NOT phase_line MATCHES " writers_measured=${writers} writer_cpu_s=[0-9]+[.][0-9]+ writer_sampling_skew_ms=[0-9]+[.][0-9]+")
                 message(FATAL_ERROR "Expected CPU and sample skew for all writers: ${phase_line}")
             endif()
-            if(NOT sched_accounting STREQUAL "1" AND phase_line MATCHES " writer_(runqueue|off_cpu)_s=")
-                message(FATAL_ERROR "Reported writer delay with scheduler accounting unavailable: ${phase_line}")
+            # Availability is sampled at the writer boundaries. Check the
+            # pair if supplied, regardless of the host's current setting.
+            if(phase_line MATCHES " writer_(runqueue|off_cpu)_s=" AND
+               NOT phase_line MATCHES " writer_runqueue_s=[0-9]+[.][0-9]+ writer_off_cpu_s=[0-9]+[.][0-9]+( |$)")
+                message(FATAL_ERROR "Expected both writer delay fields when available: ${phase_line}")
             endif()
         endif()
     endforeach()
 endforeach()
 
 execute_process(COMMAND "${LARGE_BENCH}" --scenario flush --system-stats
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "--system-stats requires the sparse-writes scenario")
     message(FATAL_ERROR "Expected --system-stats to reject other large-world scenarios (${status}): ${error}")
 endif()
@@ -117,7 +115,7 @@ endif()
 # Use a file as the parent so a broken argument check cannot start the workload.
 execute_process(COMMAND "${LARGE_BENCH}" --data-dir "${large}/chunkdb-sync-probe.tmp"
     --threads 4294967294 --cache 1 --chunks 1 --system-stats
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "--system-stats supports at most 1024 writers")
     message(FATAL_ERROR "Expected oversized system-stats request to fail during parsing (${status}): ${error}")
 endif()
@@ -135,7 +133,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
         execute_process(COMMAND sh -c [=[ulimit -S -n 64 && exec "$@"]=] sh
             "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1
             --durability fsync-wal --output csv ${ARGN}
-            RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+            RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
         if(NOT status STREQUAL "0" OR
            NOT output MATCHES "^run,threads,cache,[^\n]*,wal_streams_after_warmup\n1,[^\n]*,${expected_streams}\n$")
             message(FATAL_ERROR "Expected clean CSV and ${expected_streams} warm streams (${status}): ${error}\n${output}")
@@ -157,7 +155,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
 
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=LD_PRELOAD
         "${LARGE_BENCH}" --data-dir "${large}" --cache 16 --chunks 1 --repeats 1 --trim-warmup
-        RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 30)
+        RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
     if(status STREQUAL "0")
         if(NOT error MATCHES "phase=post-trim rss_anon_bytes=[0-9]+ rss_file_bytes=[0-9]+ rss_shmem_bytes=[0-9]+" OR
            NOT error MATCHES "warmup_trim run=1 released=[01]")
@@ -170,14 +168,14 @@ endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=HEAPPROFILE "${LARGE_BENCH}"
     --data-dir "${fixture}/unprofiled" --profile-warmup
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "--profile-warmup (requires|is supported)")
     message(FATAL_ERROR "Expected an error when requesting heap profiles without a running profiler (${status}): ${error}")
 endif()
 
 function(expect_bad_flag binary flag value expected_status)
     execute_process(COMMAND "${binary}" "${flag}" "${value}" ${ARGN}
-        RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+        RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
     if(NOT status STREQUAL expected_status OR NOT error MATCHES "invalid ${flag} value")
         message(FATAL_ERROR "${flag} ${value} did not give a flag-specific error (${status}): ${error}")
     endif()

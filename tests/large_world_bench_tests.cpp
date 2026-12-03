@@ -88,10 +88,15 @@ void TestWriterCpuWithoutSchedulerAccounting() {
     using chunkdb::server_bench::WriterThreadSample;
     const auto base = std::chrono::steady_clock::time_point{} + 1s;
     const WriterThreadSample before{.started = base, .at = base, .cpu_s = 0.25, .runqueue_s = 0.0};
-    const WriterThreadSample after{.started = base + 1s, .at = base + 1s, .cpu_s = 1.25, .runqueue_s = 0.0};
+    WriterThreadSample after{.started = base + 1s, .at = base + 1s, .cpu_s = 1.25, .runqueue_s = 0.0};
     const auto timing = chunkdb::server_bench::WriterTimingBetween(before, after);
     assert(timing.cpu_s == 1.0);
     assert(!timing.runqueue_s && !timing.off_cpu_s && !timing.blkio_s);
+
+    // Accounting enabled only at the end cannot supply a delay delta.
+    after.scheduler_accounting = true;
+    const auto changed = chunkdb::server_bench::WriterTimingBetween(before, after);
+    assert(changed.cpu_s == 1.0 && !changed.runqueue_s && !changed.off_cpu_s);
 }
 
 void TestWriterTimingUsesSampleInterval() {

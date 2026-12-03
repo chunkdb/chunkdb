@@ -560,12 +560,12 @@ void ChunkStore::ArmBarrierBeforeSyncPauseForTests() {
     barrier_before_sync_resumed_ = false;
 }
 
-bool ChunkStore::WaitForBarrierBeforeSyncForTests() {
+bool ChunkStore::WaitForBarrierBeforeSyncForTests(std::optional<std::chrono::milliseconds> timeout) {
     std::unique_lock lock(durability_hook_mutex_);
-    return durability_hook_cv_.wait_for(
-        lock,
-        std::chrono::seconds(5),
-        [this] { return barrier_before_sync_reached_; });
+    const auto reached = [this] { return barrier_before_sync_reached_; };
+    if (timeout) return durability_hook_cv_.wait_for(lock, *timeout, reached);
+    durability_hook_cv_.wait(lock, reached);
+    return true;
 }
 
 void ChunkStore::ResumeBarrierBeforeSyncForTests() {
