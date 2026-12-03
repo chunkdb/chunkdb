@@ -1473,6 +1473,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
 
     const bool writable = config_.access_mode == AccessMode::kReadWrite;
     const bool bootstrap_group = !config_.replication_bootstrap.empty();
+    if (config_.replication_startup_fetch &&
+            (!writable || config_.allow_multiple_processes || !ReadDataDirManifest(config_.data_dir)))
+        throw std::invalid_argument("replication catch-up requires an initialized directory and exclusive writer lock");
     if (bootstrap_group != !config_.replication_member.empty())
         throw std::invalid_argument("--replication-bootstrap and --replication-member must be supplied together");
     if (bootstrap_group && (!writable || config_.allow_multiple_processes || config_.wal_archive.enabled()))
@@ -1555,6 +1558,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const bool needs_managed_lease = bootstrap_group ||
         (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
         (activation && activation->feature == kFeatureQuorumFailover);
+    if (config_.replication_startup_fetch && !needs_managed_lease)
+        throw std::invalid_argument("replication catch-up requires bootstrapped membership");
     if (needs_managed_lease) {
         if (!process_lock_ || config_.wal_archive.enabled())
             throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
@@ -1626,7 +1631,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
         auto admitted = AdmitReplicationMembership(
-            config_.data_dir, directory, requested_membership, group_decision);
+            config_.data_dir, directory, requested_membership, group_decision, config_.replication_startup_fetch);
+        config_.replication_startup_fetch = {};
         resources_->replication_genesis_ = std::move(admitted.inventory);
         replication_group_ = std::make_unique<ReplicationGroup>(
             std::move(directory.replication_membership), std::move(admitted.fetch_view));

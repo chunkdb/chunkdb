@@ -20,7 +20,7 @@ To save a [backup stream](durability/backup-and-name-changes.md), the receiver n
 - [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
-- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and peer fetch](durability/replication-group.md)
+- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and startup catch-up](durability/replication-group.md)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)

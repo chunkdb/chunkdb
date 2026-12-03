@@ -44,7 +44,7 @@ class UserConnectionTicket {
     bool admitted_ = false;
 };
 
-enum class UserAdmissionStatus { kAllowed, kStale, kConnectionLimit, kRateLimit };
+enum class UserAdmissionStatus { kAllowed, kStale, kConnectionLimit, kRateLimit, kHistoryMemory };
 struct UserAdmissionResult {
     UserAdmissionStatus status = UserAdmissionStatus::kAllowed;
     std::uint64_t retry_after_ms = 0U;
@@ -79,7 +79,6 @@ struct UserAdmissionUpdate {
     bool retire = false;
     std::uint64_t verifier_generation = 0U;
     std::uint64_t max_connections = 0U, statements_per_sec = 0U;
-    std::vector<UserAdmissionTime> grown_history{};
 };
 struct UserPublication {
     UserPublication() = default;

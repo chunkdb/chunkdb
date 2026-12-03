@@ -33,6 +33,7 @@ CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found f
 VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH include `current`, the chunk or schema version; schema rejection also includes `actual` and `table`.
 RATE_LIMITED authentication bans include remaining `retry_after_ms`.
 Per-user admission refusals also return RATE_LIMITED with `retry_after_ms`, using `reason=max_connections` for login and `reason=statements_per_sec` for statement admission.
+If the server cannot allocate space for a user's statement history, it returns `BUSY reason=user_admission_memory` before executing the statement.
 
 OUTCOME_UNKNOWN includes `stage` and requires writer recovery before retrying ([durability](../DURABILITY_CONTRACT.md)).
 An unknown barrier outcome during FLUSH WAL, SWAP TABLES or ALTER TABLE ... RENAME TO includes the affected `table`.
