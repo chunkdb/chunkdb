@@ -51,6 +51,7 @@ A standalone table uses role 1 with its own `store_id` as the scope's directory 
 Scope is separate from mutable options and survives schema, option, lineage and name-floor replacements.
 
 Each known option appears at most once; absent options take defaults, and incorrect lengths or values are invalid.
+The table feature `shared_durability_log` requires durability value 1 or 2. A catalog fences a table whose manifest claims the feature with relaxed durability.
 Types 8 and 9 are written only for explicit table overrides; leaving them absent preserves inheritance across restart and unrelated option changes.
 Type 7 is not a known option.
 Type 13 is written only while the table has an `expire_column`; a manifest whose type 13 names no unsigned 64-bit block column, or one a pending narrowing changes, is refused, and so is any change that would write one.

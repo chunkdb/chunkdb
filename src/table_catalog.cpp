@@ -58,6 +58,7 @@ constexpr std::array<std::string_view, 4> kWindowsDeviceNames = {"con", "prn", "
 constexpr const char* kFenceReopen = "a change could not reopen it";
 constexpr const char* kFenceIndexManifest = "index definition publication could not be made durable";
 constexpr const char* kFenceIndexLayers = "secondary index layers need recovery";
+constexpr const char* kFenceTableOptions = "its stored options conflict with its enabled features";
 constexpr const char* kFenceDropReopen = "a failed drop could not reopen it";
 constexpr const char* kFenceDropUnknown = "a failed drop could not confirm its directory state";
 constexpr const char* kFenceCreate = "a failed create could not remove it";
@@ -1878,11 +1879,20 @@ void TableCatalog::OpenExistingTables() {
     std::set<StoreId> epochs;
     std::string mismatches;
     for (const auto& [name, dir] : found) {
-        tables.push_back(ReadTableToOpen(name, dir));
-        const auto& epoch = tables.back().manifest.store_id;
+        auto table = ReadTableToOpen(name, dir);
+        const auto& epoch = table.manifest.store_id;
         if (!epochs.insert(epoch).second)
             throw std::runtime_error("duplicate table epoch " + StoreIdHex(epoch) + " in tables/ (table '" + name + "')");
-        mismatches += OptionFlagMismatches(name, tables.back().options);
+        try {
+            RequireCompatibleTableOptions(table.manifest.features, table.options);
+        } catch (const IncompatibleTableOptionsError& error) {
+            fenced_.emplace(name, Fenced{nullptr, kFenceTableOptions, epoch});
+            LogMessage(LogLevel::kError, LogComponent::kRecovery, "incompatible stored options; table fenced",
+                {{"table", name}, {"error", error.what()}});
+            continue;
+        }
+        mismatches += OptionFlagMismatches(name, table.options);
+        tables.push_back(std::move(table));
     }
     if (!mismatches.empty()) throw std::runtime_error(OptionMismatchMessage(mismatches));
 
@@ -2409,7 +2419,9 @@ FeatureFlags TableCatalog::NewTableFeatures(FeatureFlags directory_features, con
 }
 
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const {
-    RequireRecoverableOptions(name, DecodeTableOptions(manifest.options));
+    const auto options = DecodeTableOptions(manifest.options);
+    RequireCompatibleTableOptions(manifest.features, options);
+    RequireRecoverableOptions(name, options);
 }
 
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const TableOptions& options) const {
@@ -2921,9 +2933,7 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& u
     const TableOptions options = update.ApplyTo(info.options, &info.schema);
     RequireValidTableOptions(options);
     RewriteManifest(*table, options, [&](StoreManifest* manifest) {
-        if (options.durability_mode == DurabilityMode::kRelaxed &&
-            (manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U)
-            throw std::invalid_argument("shared_durability_log requires synced table durability");
+        RequireCompatibleTableOptions(manifest->features, options);
         ReplaceTableOptions(manifest, options);
     },
         "CHUNKDB_FAILPOINT_TABLESET_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");

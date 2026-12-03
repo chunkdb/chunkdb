@@ -22,6 +22,7 @@ namespace {
 constexpr std::string_view kScenarios = "world,canvas,simulation";
 constexpr std::array<std::string_view, 3> kScenarioNames = {"world", "canvas", "simulation"};
 constexpr std::string_view kWalWorldProfile = "fsync-wal-world";
+constexpr std::string_view kSharedWalWorldProfile = "fsync-wal-world-shared";
 constexpr std::array<std::string_view, 6> kKinds = {"ping", "set_block", "get_block", "set_chunk", "get_chunk", "get_area"};
 constexpr std::array<std::string_view, 9> kBuildFields = {
     "source_commit", "source_state", "build_type", "benchmark_source_sha256",
@@ -42,15 +43,20 @@ struct Profile {
     bool gates;
 };
 
-constexpr std::array<Profile, 3> kProfiles = {{
+constexpr std::array<Profile, 4> kProfiles = {{
     {"relaxed", "relaxed", 200000, 4, 2048, true},
     {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
     {kWalWorldProfile, "fsync-wal", 5000, 16, 2048, true},
+    {kSharedWalWorldProfile, "fsync-wal", 5000, 16, 2048, true},
 }};
+
+bool IsWalWorldProfile(std::string_view profile) {
+    return profile == kWalWorldProfile || profile == kSharedWalWorldProfile;
+}
 
 std::span<const std::string_view> ScenarioNames(std::string_view profile) {
     const std::span<const std::string_view> names = kScenarioNames;
-    return profile == kWalWorldProfile ? names.first(1U) : names;
+    return IsWalWorldProfile(profile) ? names.first(1U) : names;
 }
 
 std::string_view Description(std::string_view scenario) {
@@ -516,26 +522,27 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
     if (!complete) {
         Fail(ErrorKind::kValue, "Benchmark scenario set is incomplete or duplicated");
     }
-    if (profile == kWalWorldProfile) {
+    const bool wal_world = IsWalWorldProfile(profile);
+    if (wal_world) {
         const auto path = GetOr(report, "wal_durability_path");
         if (!PyEqual(path, S("native-wal")) && !PyEqual(path, S("shared-durability-log")))
-            Fail(ErrorKind::kValue, "Benchmark fsync-wal-world requires wal_durability_path from the spawned table");
+            Fail(ErrorKind::kValue, "Benchmark " + std::string(profile) + " requires wal_durability_path from the spawned table");
     }
     for (const Value& row : rows.Items()) {
         if (!PyEqual(GetOr(row, "completed_requests"), requests)) {
             Fail(ErrorKind::kValue, "Benchmark request count mismatch");
         }
-        if (profile == kWalWorldProfile) {
+        if (wal_world) {
             const Value* system = row.Find("system");
             const Value* flushes = system && system->IsObject() ? system->Find("engine_wal_batch_flushes") : nullptr;
             if (flushes == nullptr || !flushes->IsInt() || !Greater(*flushes, I(0))) {
                 Fail(ErrorKind::kValue,
-                    "Benchmark fsync-wal-world requires a positive integer system.engine_wal_batch_flushes");
+                    "Benchmark " + std::string(profile) + " requires a positive integer system.engine_wal_batch_flushes");
             }
             for (const auto metric : {"engine_wal_batch_syncs", "engine_wal_batch_synced_updates"}) {
                 const Value* count = system->Find(metric);
                 if (count == nullptr || !count->IsInt() || !Greater(*count, I(0)))
-                    Fail(ErrorKind::kValue, std::string("Benchmark fsync-wal-world requires a positive integer system.") + metric);
+                    Fail(ErrorKind::kValue, "Benchmark " + std::string(profile) + " requires a positive integer system." + metric);
             }
         }
         const Value mix = GetOr(row, "request_mix");
@@ -915,18 +922,23 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     Value results = Value::Array();
     bool any_unknown = false;
     bool any_regression = false;
-    const bool wal_world = name.AsString() == kWalWorldProfile;
-    const bool sharing_gate = gate_shared_durability && wal_world;
+    const std::string_view profile_name = name.AsString();
+    const bool wal_world = IsWalWorldProfile(profile_name);
+    const bool sharing_gate = gate_shared_durability && profile_name == kWalWorldProfile;
     const auto uses_path = [&](std::string_view side, std::string_view path) {
         for (const auto& sample : Iterate(GetItem(samples, side))) {
             if (!PyEqual(GetOr(GetItem(sample, "report"), "wal_durability_path"), S(std::string(path)))) return false;
         }
         return true;
     };
-    if (wal_world && !sharing_gate && !(uses_path("before", "native-wal") && uses_path("after", "native-wal")))
+    if (profile_name == kWalWorldProfile && !sharing_gate &&
+        !(uses_path("before", "native-wal") && uses_path("after", "native-wal")))
         Fail(ErrorKind::kValue, "The fsync-wal-world noise control requires native WAL on both sides");
+    if (profile_name == kSharedWalWorldProfile &&
+        !(uses_path("before", "shared-durability-log") && uses_path("after", "shared-durability-log")))
+        Fail(ErrorKind::kValue, "The fsync-wal-world-shared profile requires shared durability on both sides");
     bool sharing_failed = false;
-    for (const std::string_view scenario : ScenarioNames(name.AsString())) {
+    for (const std::string_view scenario : ScenarioNames(profile_name)) {
         Value before = SummarizeSide(GetItem(samples, "before"), scenario, wal_world);
         Value after = SummarizeSide(GetItem(samples, "after"), scenario, wal_world);
         const Value change = Mul(I(100), Sub(Div(GetItem(GetItem(after, "throughput_req_s"), "median"),
@@ -1279,7 +1291,7 @@ std::string RenderMarkdown(const Value& report) {
                             PyStr(GetItem(build, "benchmark_source_sha256")) + "`.");
         }
         lines.push_back("");
-        if (GetItem(profile, "name").AsString() == kWalWorldProfile) {
+        if (IsWalWorldProfile(GetItem(profile, "name").AsString())) {
             const auto& row = GetIndex(GetItem(profile, "results"), 0);
             const auto& before = GetItem(row, "before");
             const auto& after = GetItem(row, "after");
@@ -1791,7 +1803,7 @@ std::optional<std::int64_t> ParseIsoTime(const std::string& text) {
 
 Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
     const std::string bench = AbsolutePath(PathJoin(request.build_dir, BenchBinaryName()));
-    const bool wal_world = request.profile == kWalWorldProfile;
+    const bool wal_world = IsWalWorldProfile(request.profile);
     std::vector<std::string> command = {bench,
                                         "--server-mode",
                                         "spawn",
@@ -1891,10 +1903,11 @@ constexpr std::string_view kHelp =
     "\n"
     "Compare two builds with self-contained hot-path budget tables.\n"
     "\n"
-    "Alternate builds for 15 runs per profile by default. The relaxed and optional\n"
-    "fsync-wal-world profiles gate the upper 95% paired-bootstrap median-ratio bound\n"
-    "at a 5% drop. The fsync-wal-world comparison runs native WAL before and requires shared durability after,\n"
-    "at least four changed writes per sync, twice the requests/s and p99 no worse.\n"
+    "Alternate builds for 15 runs per profile by default. The paired throughput gate\n"
+    "uses the upper 95% bootstrap median-ratio bound and a 5% budget by default.\n"
+    "The fsync-wal-world-shared profile gates two builds using shared durability.\n"
+    "The fsync-wal-world comparison runs native WAL before and shared durability after\n"
+    "with targets of four changed writes per sync, twice the requests/s and p99 no worse.\n"
     "The fsync-wal profile is reported only. Use --noise-floor with\n"
     "the same binary twice at the start of each window. Source comparisons require\n"
     "that completed --noise-reference and --window-id. Rebuild both benchmarks\n"
@@ -1914,8 +1927,8 @@ constexpr std::string_view kHelp =
     "  -h, --help            show this help message and exit\n"
     "  --runs RUNS           alternating runs per build (default 15)\n"
     "  --budget BUDGET       paired CI regression threshold (default 5%)\n"
-    "  --profiles PROFILES   relaxed,fsync-wal by default. Add fsync-wal-world for\n"
-    "                        16 clients on a 2048x2048 fsync-wal world with system stats\n"
+    "  --profiles PROFILES   relaxed,fsync-wal by default. The fsync-wal-world and\n"
+    "                        fsync-wal-world-shared profiles use 16 clients and system stats\n"
     "  --watch WATCH         attach a WATCH only to the after build (table name)\n"
     "  --watch-both WATCH    attach TABLE[:N][:slots] watches to both builds\n"
     "  --json [FILE]         write full artifact JSON; omit FILE for stdout\n"

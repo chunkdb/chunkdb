@@ -404,6 +404,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 (void)Geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
                 next_options = DecodeTableOptions(manifest->options);
                 RequireValidTableOptions(next_options);
+                RequireCompatibleTableOptions(manifest->features, next_options);
                 add_file("tables/" + request.table + "/" + std::string(kStoreManifestFileName), SerializeStoreManifest(*manifest));
             } else {
                 RequireValidFeedSlotName(request.slot);
@@ -738,6 +739,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         (void)Geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
         next_options = DecodeTableOptions(manifest.options);
         RequireValidTableOptions(next_options);
+        RequireCompatibleTableOptions(manifest.features, next_options);
         return true;
     };
     try {

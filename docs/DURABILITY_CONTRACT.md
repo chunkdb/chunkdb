@@ -4,6 +4,8 @@ In chunkdb 2.0, a durable acknowledgement means the change survives a process cr
 
 New single-process server tables in `fsync-wal` use a shared durability log by default when WAL archiving is off and the table is a primary. A marked synced table acknowledges an ordinary write after its complete redo group is synced. Writer startup restores missing native frames and discards unmatched tentative native frames before serving. Maintenance retires a segment after a native WAL barrier makes its effects independently durable and a synced cut records that proof. This can run below the usual segment size when the table reaches its sampled disk limit. Both backup forms sync their native file copies. A directory backup preserves the feature with a materialized cut that restore rebinds to the new epoch. A stream backup encodes the same cut as native WAL for the existing stream readers. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
 
+ALTER TABLE and MIGRATE refuse to set a marked table to `relaxed`. If startup encounters that combination in a stored manifest, it fences the table before opening it.
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
 ## Contents

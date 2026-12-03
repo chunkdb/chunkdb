@@ -28,11 +28,13 @@
 #endif
 
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feed_completion_test_access.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/backup.hpp"
 #include "../src/checkpoint.hpp"
+#include "../src/feature_activation_records.hpp"
 #include "../src/maintenance_pool.hpp"
 #include "../src/process_lock.hpp"
 #include "../src/shared_durability_log.hpp"
@@ -61,6 +63,9 @@ constexpr std::string_view kSecondSegment = "segment-0000000000000002";
 constexpr std::string_view kThirdSegment = "segment-0000000000000003";
 constexpr const char* kCrashAfterActivation = "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_SYNCED_ONCE";
 constexpr const char* kCrashAfterRetirement = "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_SYNCED_ONCE";
+constexpr const char* kActivationAcknowledged = "catalog-activation-acknowledged";
+constexpr const char* kBeforeFirstActivationManifest = "CHUNKDB_FAILPOINT_FEATURE_TABLE_0_BEFORE_PUBLISH_ONCE";
+constexpr const char* kBeforeActivationJournalRemoval = "CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE";
 
 StoreConfig Config(const std::filesystem::path& path, DurabilityMode mode = DurabilityMode::kFsyncWal) {
     auto config = txn_test::Config(path, mode, 8U);
@@ -776,6 +781,27 @@ struct ReclamationProducerWait final : FeedTestHook {
 };
 
 int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
+    if (scenario == kActivationAcknowledged || scenario == kBeforeFirstActivationManifest ||
+        scenario == kBeforeActivationJournalRemoval) {
+        auto config = CatalogConfigFromStoreConfig(Config(table));
+        config.shared_durability_log_for_new_tables = false;
+        auto catalog = std::make_shared<TableCatalog>(config);
+        if (scenario != kActivationAcknowledged) {
+            const std::string point(scenario);
+            txn_test::ScopedEnv armed(point.c_str(), "1");
+            (void)catalog->EnableFeature("shared_durability_log");
+            return 3;
+        }
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3").starts_with('%'));
+        assert(engine.Execute(session, "ENABLE FEATURE 'shared_durability_log'") == "+OK\r\n");
+        assert(engine.Execute(session, "SET BLOCK 1 0 IN alpha bits = b'01000000'").starts_with(':'));
+        const auto lease = catalog->Require("alpha")->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+        assert(lease->store().UnsyncedTrackedCountForTests() > 0U);
+        ExitAbruptly(86);
+    }
     if (scenario == "catalog-acknowledged") {
         const auto config = Config(table);
         TableCatalog catalog(CatalogConfigFromStoreConfig(config));
@@ -1297,6 +1323,54 @@ void TestCatalogCrash(const std::string& executable) {
     assert(recovered.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kBefore);
 }
 
+void TestOnlineActivationCrash(const std::string& executable) {
+    for (std::string_view point : {kBeforeFirstActivationManifest, kBeforeActivationJournalRemoval, kActivationAcknowledged}) {
+        test::ScopedTempDir dir("chunkdb-shared-log-online-activation-crash");
+        auto config = CatalogConfigFromStoreConfig(Config(dir.path()));
+        config.shared_durability_log_for_new_tables = false;
+        const auto table_config = Config(dir.path() / "tables" / "alpha");
+        const auto wal = Wal(table_config, 0);
+        {
+            TableCatalog catalog(config);
+            for (const auto* name : {"alpha", "beta"}) {
+                const auto table = catalog.Create(name, table_config.geometry, config.default_options);
+                const auto lease = table->Acquire();
+                assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+                lease->store().SetBlockBits(0, 0, kBefore);
+            }
+        }
+        const auto native = LoadFile(wal);
+        const auto header = ChunkWalHeaderBytes(table_config.geometry.dims);
+        assert(native.size() > header && (ReadLe32(native, 16U) & kFeatureSharedDurabilityLog) == 0U);
+        assert(RunCrashChild(executable, dir.path(), point) == 86);
+        const auto pending = ReadFeatureActivationJournal(dir.path());
+        if (point == kActivationAcknowledged) {
+            assert(!pending);
+            const auto appended = LoadFile(wal);
+            assert(appended.size() > native.size() && std::equal(native.begin(), native.end(), appended.begin()));
+            // Keep the native header and pre-activation frame. Model loss of
+            // only the unsynced suffix that the shared log must recover.
+            std::filesystem::resize_file(wal, native.size());
+        } else {
+            assert(pending && pending->feature == kFeatureSharedDurabilityLog && pending->tables.size() == 2U);
+            for (const auto* name : {"alpha", "beta"}) {
+                const auto manifest = ReadStoreManifest(dir.path() / "tables" / name);
+                assert(manifest && ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U) ==
+                    (point == kBeforeActivationJournalRemoval));
+            }
+        }
+        TableCatalog recovered(config);
+        assert(!ReadFeatureActivationJournal(dir.path()));
+        for (const auto* name : {"alpha", "beta"}) {
+            const auto lease = recovered.Require(name)->Acquire();
+            assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+            assert(lease->store().GetBlockBits(0, 0) == kBefore);
+            const bool acknowledged = point == kActivationAcknowledged && std::string_view(name) == "alpha";
+            assert(lease->store().GetBlockBits(1, 0) == (acknowledged ? kAfter : kAbsent));
+        }
+    }
+}
+
 void TestReclamationCrash(const std::string& executable, const char* point,
     bool native_durable, bool first_retired, bool first_unlinked, bool lose_successor_rename = false) {
     test::ScopedTempDir dir("chunkdb-shared-log-retire-crash");
@@ -1387,6 +1461,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         for (const auto scenario : {"synced", "torn", "coverage"}) TestCrash(argv[0], scenario);
         TestCatalogCrash(argv[0]);
+        TestOnlineActivationCrash(argv[0]);
         TestSurvivingOrphan(argv[0]);
         TestPendingNativeRollback(argv[0]);
         TestRollbackCrash(argv[0]);

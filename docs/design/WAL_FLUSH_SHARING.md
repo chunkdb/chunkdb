@@ -62,7 +62,9 @@ Expiry uses the ordinary whole-chunk mutation path and shares its durability dec
 
 ## Remeasurement
 
-Use benchmark binaries that report `wal_durability_path` from the spawned table and accept `--no-shared-durability-log`. The before side runs with that flag. The after side uses default shared durability. The same build in both positions measures the durability change in isolation. Successful native syncs and shared groups with ordinary writes each update the two table-wide counters. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both sides. On Linux, point `TMPDIR` at an existing directory on the test device. Run the measured workload and its single-writer control on both sides.
+Use benchmark binaries that report `wal_durability_path` from the spawned table and accept `--no-shared-durability-log`. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both sides. On Linux, point `TMPDIR` at an existing directory on the test device. Keep the drive's cache and flush settings the same across runs.
+
+The 2× target measures the benefit of saving durability syncs on the test device. A drive with cheap flushes can deliver a smaller throughput gain even when the same number of writes share a sync. Calibrate on the intended device with an alternating same-binary native WAL control, then use that binary on both sides of the native-vs-shared comparison to isolate the effect of the log. Compare the 16-connection result with a single-connection run on each durability path. Record requests/s, p50, p99, changed writes per sync and device flush counts and times when available. Use the measured variation and flush cost to interpret whether the device can demonstrate the fixed 2× target.
 
 To isolate the counter cost, also compare the raw workload from `f1bdea20` and `5fdbb4e9` under the same conditions. The pre-counter build cannot supply the WAL counters required by the paired profile.
 
@@ -77,7 +79,7 @@ for writers in 16 1; do
 done
 ```
 
-Use the current comparator for both sides. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The A/A control uses the existing 5% paired regression budget. The source comparison also checks the following targets.
+Use `fsync-wal-world` for the calibration and fixed targets. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The same-binary control uses native WAL on both sides. The source comparison checks the following targets in addition to the paired throughput check.
 
 - Every before run reports `native-wal` and every after run reports `shared-durability-log`.
 - The after median has at least four changed writes per counted sync.
@@ -93,4 +95,15 @@ AFTER_BUILD_DIR/chunkdb_budget_compare BEFORE_BUILD_DIR AFTER_BUILD_DIR \
   --markdown wal-budget.md --json wal-budget.json
 ```
 
-Record before and after requests/s, p50, p99, completed writes, WAL batch flushes and device cache flushes when available. `system.engine_wal_changed_writes_per_sync` displays the sharing ratio. The comparator computes it from the unrounded counters and counts each shared group with an ordinary write once. Compare single-writer latency separately.
+Use `fsync-wal-world-shared` for ongoing regressions. Its same-binary control and both compared builds must report `shared-durability-log`. The default 5% throughput budget uses the upper bound of the 95% paired-bootstrap median-ratio interval. The 2×, writes-per-sync and p99 targets apply to the native-vs-shared comparison only.
+
+```sh
+AFTER_BUILD_DIR/chunkdb_budget_compare BEFORE_BUILD_DIR BEFORE_BUILD_DIR \
+  --profiles fsync-wal-world-shared --noise-floor --window-id WINDOW \
+  --markdown shared-noise.md --json shared-noise.json
+AFTER_BUILD_DIR/chunkdb_budget_compare BEFORE_BUILD_DIR AFTER_BUILD_DIR \
+  --profiles fsync-wal-world-shared --noise-reference shared-noise.json --window-id WINDOW \
+  --markdown shared-budget.md --json shared-budget.json
+```
+
+`system.engine_wal_changed_writes_per_sync` displays the sharing ratio. The comparator computes it from the unrounded counters and counts each shared group with an ordinary write once.

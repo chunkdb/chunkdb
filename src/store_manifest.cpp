@@ -661,6 +661,11 @@ void RequireValidExpireColumn(const TableOptions& options, const TableSchema& sc
     }
 }
 
+void RequireCompatibleTableOptions(FeatureFlags features, const TableOptions& options) {
+    if ((features.incompat & kFeatureSharedDurabilityLog) != 0U && options.durability_mode == DurabilityMode::kRelaxed)
+        throw IncompatibleTableOptionsError("shared_durability_log requires synced table durability");
+}
+
 void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options) {
     ValidateOptions(manifest->options, manifest->features, IsKnownTableOptionType);
     auto replacement = EncodeTableOptions(options);

@@ -301,7 +301,7 @@ An explicit table limit persists; change it with ALTER TABLE SET.
 | `--checkpoint-compression` | `none` | `checkpoint_compression`: none or zrle for new images. |
 
 These defaults apply to newly created tables.
-An explicitly supplied option flag must also match every existing table's stored option; a mismatch refuses startup without changing data.
+An explicitly supplied option flag must match the stored options of each table eligible to open. A flag mismatch refuses startup without changing data. A table whose own stored options conflict with its enabled features is fenced and reported by SHOW STATUS.
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.

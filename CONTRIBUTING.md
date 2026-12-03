@@ -168,10 +168,11 @@ The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8`
 | `relaxed` | `relaxed` | 200 000 | 4 / 4 | 2048x2048 blocks | yes, 5% |
 | `fsync-wal` | `fsync-wal` | 5 000 | 16 / 16 | 256x256 blocks | no, reported only |
 | `fsync-wal-world` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | 5% paired budget and shared durability targets |
+| `fsync-wal-world-shared` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | 5% paired budget with shared durability on both sides |
 
 Calibrate the same binary at the start of each window and retain every raw sample, absolute metric and paired interval. An inconclusive interval is not evidence of equivalent speed. Verify that durable measurements use the intended persistent storage rather than a temporary-memory filesystem.
 
-Select `--profiles fsync-wal-world` on both commands to measure the 16-connection `world` case. The comparator uses native WAL for the control and before runs and checks the durability path each spawned table reports. The comparison requires shared durability after, an after median of at least four changed writes per durability sync, a median paired throughput ratio of at least 2 and an after median p99 at or below the baseline median. [WAL flush analysis and paired commands](docs/design/WAL_FLUSH_SHARING.md)
+Select `--profiles fsync-wal-world-shared` on both commands to check shared durability regressions. The control and both compared builds must report shared durability. Use `fsync-wal-world` to measure the improvement over native WAL. That profile uses native WAL for the control and before runs and requires shared durability after, at least four changed writes per sync, twice the median paired throughput and p99 at or below the baseline median. The achievable improvement depends on the storage device's flush cost. [Calibration and paired commands](docs/design/WAL_FLUSH_SHARING.md#remeasurement)
 
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 
