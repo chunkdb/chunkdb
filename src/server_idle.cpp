@@ -36,6 +36,25 @@ bool WouldBlock(int error) {
     return error == EAGAIN || error == EWOULDBLOCK;
 #endif
 }
+
+// A readiness batch can omit bytes that arrive before the backup decision.
+// The backup owner has already put this socket in nonblocking mode.
+bool BackupPeerInputPending(const ServerConnection& connection) {
+#ifdef CHUNKDB_WITH_OPENSSL
+    if (connection.tls && SSL_pending(connection.tls) > 0) return true;
+#endif
+#ifdef _WIN32
+    constexpr int flags = MSG_PEEK;
+#else
+    constexpr int flags = MSG_PEEK | MSG_DONTWAIT;
+#endif
+    char byte{};
+    for (;;) {
+        if (recv(connection.socket, &byte, 1, flags) >= 0) return true;
+        const auto error = CurrentSocketErrorCode();
+        if (!IsSocketInterruptedError(error)) return !WouldBlock(error);
+    }
+}
 // A login failure or ban reply held back by the failed-login delay. Its
 // write deadline, from the end of the delay, replaces the HELLO deadline,
 // which then ends the connection once the reply is written.
@@ -105,12 +124,17 @@ void IdleIo::Start() {
     // cannot take what logged-in connections read and control with.
     login_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
     login_line_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
+    backup_producer_ = std::thread([this] { RunBackupProducer(); });
     thread_ = std::thread([this] {
         if (server_.config_.request_timing) Run<true>();
         else Run<false>();
     });
 }
-void IdleIo::Stop() { Wake(); if (thread_.joinable()) thread_.join(); }
+void IdleIo::Stop() {
+    Wake();
+    if (thread_.joinable()) thread_.join();
+    JoinBackupProducer();
+}
 void IdleIo::Wake() noexcept { poller_.Wake(); }
 void IdleIo::Touch(const std::shared_ptr<ServerConnection>& connection) {
     {
@@ -853,9 +877,9 @@ bool IdleIo::WriteBuffer(const ServerConnection& connection, std::string_view by
     return true;
 }
 
-void IdleIo::StreamBackup(ServerConnection& connection, SocketPoller& poller,
+void IdleIo::PrepareBackup(ServerConnection& connection,
     const std::shared_ptr<StatementControl>& control,
-    const std::function<void(const BackupStreamWrite&)>& produce, bool& close_on_error) {
+    const std::function<std::unique_ptr<BackupStreamSource>()>& prepare, bool& close_on_error) {
     bool has_input = !connection.pending.empty();
 #ifdef CHUNKDB_WITH_OPENSSL
     if (connection.tls && SSL_pending(connection.tls) > 0) has_input = true;
@@ -870,102 +894,233 @@ void IdleIo::StreamBackup(ServerConnection& connection, SocketPoller& poller,
             throw std::runtime_error("cannot configure backup stream socket: " + error);
         connection.worker_blocking = false;
     }
-    const auto input = std::make_shared<BackupInput>(connection.socket, control);
+    auto backup = std::make_shared<BackupOutput>();
+    backup->input = std::make_shared<BackupInput>(connection.socket, control);
+    backup->stop = control->StopToken();
     {
         std::lock_guard lock(mutex_);
         if (!server_.running_.load()) throw std::runtime_error("server is stopping");
-        incoming_backup_inputs_.push_back(input);
+        incoming_backup_inputs_.push_back(backup->input);
     }
     Wake();
-    struct Registration {
-        IdleIo& owner;
-        BackupInput& input;
-        bool& close_on_error;
-        bool started = false;
-        bool finished = false;
-        bool released = false;
-        bool peer_input = false;
-        void Release() {
-            if (released) return;
-            std::unique_lock lock(input.mutex);
-            peer_input = input.state.exchange(BackupInput::kReleased) == BackupInput::kPeerInput;
-            if (input.registered) {
-                owner.Wake();
-                input.unregistered.wait(lock, [&] { return !input.registered; });
-            }
-            released = true;
-        }
-        ~Registration() {
-            Release();
-            close_on_error = peer_input || (started && !finished);
-        }
-    } registration{*this, *input, close_on_error};
-    const auto wake_worker = [&] { poller.Wake(); };
-    const auto stopped = control->StopToken();
-    std::stop_callback statement(stopped, wake_worker);
-    std::stop_callback shutdown(connection.session.backup_cancelled, wake_worker);
-    const auto check = [&] {
+    try {
         control->Check();
-        if (!server_.running_.load() || connection.record->killed.load() ||
-            input->state.load() == BackupInput::kPeerInput)
+        if (!server_.running_.load() || connection.record->killed.load())
             throw std::runtime_error("backup stream connection closed");
-    };
-    const auto interval = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
-    const auto check_deadline = [&] {
-        if (std::chrono::steady_clock::now() >= *connection.output_deadline) {
-            LogConnectionTermination(MakeWriteDeadlineTermination(connection.response_offset, connection.response.size()));
-            throw std::runtime_error("backup stream output deadline exceeded");
+        backup->source = prepare();
+    } catch (const std::exception&) {
+        close_on_error = ReleaseBackupInput(*backup->input);
+        throw;
+    }
+    connection.backup_output = std::move(backup);
+}
+
+bool IdleIo::ReleaseBackupInput(BackupInput& input) {
+    std::unique_lock lock(input.mutex);
+    const bool peer_input = input.state.exchange(BackupInput::kReleased) == BackupInput::kPeerInput;
+    if (input.token != 0U) {
+        Wake();
+        input.unregistered.wait(lock, [&] { return input.token == 0U; });
+    }
+    return peer_input;
+}
+
+void IdleIo::CancelPreparedBackup(ServerConnection& connection) {
+    auto backup = std::move(connection.backup_output);
+    (void)ReleaseBackupInput(*backup->input);
+    (void)backup->input->control->RequestStop(StatementStopReason::kKilled);
+    if (backup->job == BackupOutput::Job::kFinish && backup->done.load(std::memory_order_acquire)) {
+        if (backup->job_error) std::rethrow_exception(backup->job_error);
+        return;
+    }
+    backup->source.reset();
+    const ScopedStatementControl context(backup->input->control.get());
+    if (!backup->failure) backup->failure = backup->job_error;
+    if (!backup->failure)
+        backup->failure = std::make_exception_ptr(std::runtime_error("backup stream connection closed"));
+    (void)server_.engine_->FinishBackupStream(connection.session, backup->log, backup->admitted, backup->failure);
+}
+
+void IdleIo::QueueBackup(ServerConnection& connection, BackupOutput::Job job) {
+    auto& backup = *connection.backup_output;
+    backup.job = job;
+    backup.done.store(false, std::memory_order_relaxed);
+    backup.job_error = {};
+    {
+        std::lock_guard lock(backup_mutex_);
+        backup_job_ = connection.shared_from_this();
+    }
+    backup_ready_.notify_one();
+}
+
+void IdleIo::RunBackupProducer() {
+    for (;;) {
+        std::shared_ptr<ServerConnection> connection;
+        {
+            std::unique_lock lock(backup_mutex_);
+            backup_ready_.wait(lock, [&] { return backup_job_ || backup_stopping_; });
+            if (!backup_job_) return;
+            connection = std::move(backup_job_);
         }
-    };
-    produce([&](std::span<const std::uint8_t> bytes, bool last) {
-        check();
-        if (!registration.started) {
-            connection.response.reserve(65536U);
-            connection.response.assign("+BACKUP STREAM\r\n");
-            std::lock_guard lock(connection.record->mutex);
-            connection.record->state = "writing";
-        } else connection.response.clear();
-        Protocol::AppendBulk(connection.response,
-            std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-        if (last) Protocol::AppendBulk(connection.response, "");
-        connection.response_offset = 0U;
-        connection.io_wait = POLLOUT;
-        if (connection.response.size() > connection.reply_credit_bytes)
-            throw std::logic_error("backup stream frame exceeds reserved output credit");
-        if (last) {
-            // The terminal frame commits the result. A following request
-            // may arrive as soon as the client has read its terminator.
-            registration.Release();
-            if (registration.peer_input) throw std::runtime_error("backup stream connection closed");
-            control->EnterDecision();
-        }
-        registration.started = true;
-        // Producing or admitting the next buffer is covered by the statement,
-        // and only a ready buffer can stall on the socket.
-        connection.output_deadline = std::chrono::steady_clock::now() + interval;
-        while (connection.response_offset != connection.response.size()) {
-            check();
-            check_deadline();
-            const auto offset = connection.response_offset;
-            if (!WriteBuffer(connection)) throw std::runtime_error("backup stream write failed");
-            if (connection.response_offset != offset) {
-                if (connection.response_offset != connection.response.size())
-                    connection.output_deadline = std::chrono::steady_clock::now() + interval;
-                continue;
+        auto& backup = *connection->backup_output;
+        const ScopedStatementControl context(backup.input->control.get());
+        try {
+            if (backup.job == BackupOutput::Job::kRead) backup.fragment = backup.source->Next();
+            else {
+                backup.source.reset();
+                backup.result = server_.engine_->FinishBackupStream(connection->session, backup.log,
+                    backup.admitted, backup.failure);
             }
-            poller.DrainWake();
-            check(); // Observe any stop published before the drain.
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                *connection.output_deadline - std::chrono::steady_clock::now()).count();
-            SocketInterest interest{connection.socket, connection.io_wait, 0};
-            (void)poller.Wait(std::span(&interest, 1U),
-                static_cast<int>(std::clamp<std::int64_t>(remaining, 0, INT_MAX)));
-            if ((interest.ready & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-                throw std::runtime_error("backup stream connection closed");
+        } catch (const std::exception&) {
+            backup.job_error = std::current_exception();
         }
-        connection.output_deadline.reset();
-    });
-    registration.finished = true;
+        backup.done.store(true, std::memory_order_release);
+        Wake();
+    }
+}
+
+void IdleIo::JoinBackupProducer() {
+    if (!backup_producer_.joinable()) return;
+    {
+        std::lock_guard lock(backup_mutex_);
+        backup_stopping_ = true;
+    }
+    backup_ready_.notify_one();
+    backup_producer_.join();
+}
+
+template <bool Measure>
+bool IdleIo::AdvanceBackup(ServerConnection& connection) {
+    using Job = BackupOutput::Job;
+    using Clock = std::chrono::steady_clock;
+    auto& backup = *connection.backup_output;
+    const auto& control = backup.input->control;
+    const bool done = backup.done.load(std::memory_order_acquire);
+    const auto ready = std::exchange(backup.ready, 0);
+    const auto mark_peer_input = [&] {
+        if (backup.peer_input) return;
+        backup.peer_input = true;
+        (void)control->RequestStop(StatementStopReason::kKilled);
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kAfterBackupPeerInput, connection.session.connection_id);
+    };
+    if (!backup.terminal && (ready & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) mark_peer_input();
+    if (backup.job == Job::kFinish) {
+        if (!done) return true;
+        if (backup.job_error) std::rethrow_exception(backup.job_error);
+        if constexpr (Measure) {
+            if (const auto& timing = connection.request_timing) timing->ReplyBuilt();
+        }
+        // The error may be ready on a producer-only wake. Check the receive
+        // queue before relinquishing the guard and sending a pre-stream error.
+        if (backup.failure && !backup.started && !backup.peer_input && BackupPeerInputPending(connection))
+            mark_peer_input();
+        const auto stopped = control->Complete(&connection.irreversible_reply);
+        if ((backup.failure && backup.started) || backup.peer_input || !server_.running_.load()) return false;
+        auto response = std::move(backup.result);
+        connection.backup_output.reset();
+        if (stopped == StatementStopReason::kKilled) {
+            ReplyStopped(connection, *stopped);
+        } else {
+            if (stopped) response = StatementStoppedReply(*stopped);
+            connection.response = std::move(response);
+            connection.response_offset = 0U;
+            connection.response_write_size = 0;
+            connection.phase = ServerConnection::Phase::kReply;
+            connection.io_wait = POLLOUT;
+            connection.output_deadline = Clock::now() + std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+        }
+        if (!Write<Measure>(connection)) return false;
+#ifdef CHUNKDB_WITH_OPENSSL
+        if (connection.phase == ServerConnection::Phase::kInput && connection.tls && SSL_pending(connection.tls) > 0)
+            connection.read_ready = true;
+#endif
+        return true;
+    }
+
+    bool timed_out = false;
+    if (!backup.failure) {
+        try {
+            const auto check_open = [&] {
+                control->Check();
+                if (!server_.running_.load() || connection.record->killed.load() || backup.peer_input ||
+                    (ready & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    throw std::runtime_error("backup stream connection closed");
+            };
+            check_open();
+
+            const auto interval = std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+            bool new_buffer = false;
+            if (backup.job == Job::kRead) {
+                if (!done) return true;
+                backup.job = Job::kNone;
+                if (backup.job_error) std::rethrow_exception(backup.job_error);
+                const auto [bytes, last] = backup.fragment;
+                connection.response.clear();
+                if (!backup.started) {
+                    connection.response.reserve(65536U);
+                    connection.response.assign("+BACKUP STREAM\r\n");
+                    std::lock_guard lock(connection.record->mutex);
+                    connection.record->state = "writing";
+                }
+                Protocol::AppendBulk(connection.response,
+                    std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+                if (last) Protocol::AppendBulk(connection.response, "");
+                if (connection.response.size() > connection.reply_credit_bytes)
+                    throw std::logic_error("backup stream frame exceeds reserved output credit");
+                if (last) {
+                    if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                        hook->Run(FeedDeliveryTestHook::Point::kBeforeBackupTerminalDecision,
+                            static_cast<std::size_t>(connection.socket));
+                    if (BackupPeerInputPending(connection)) {
+                        mark_peer_input();
+                        check_open();
+                    }
+                    // The peer can send a new request once it reads the terminator.
+                    control->EnterDecision();
+                    backup.terminal = true;
+                }
+                backup.started = true;
+                connection.response_offset = 0U;
+                connection.response_write_size = 0;
+                connection.io_wait = POLLOUT;
+                connection.output_deadline = Clock::now() + interval;
+                new_buffer = true;
+            }
+            if (connection.output_deadline) {
+                const bool can_write = new_buffer || (ready & connection.io_wait) != 0;
+                // Bound this turn to one encoded buffer. Once a write makes
+                // no progress, resume only on readiness or its deadline.
+                while (connection.response_offset != connection.response.size()) {
+                    check_open();
+                    if (Clock::now() >= *connection.output_deadline) {
+                        timed_out = true;
+                        throw std::runtime_error("backup stream output deadline exceeded");
+                    }
+                    if (!can_write) return true;
+                    const auto offset = connection.response_offset;
+                    if (!WriteBuffer(connection)) throw std::runtime_error("backup stream write failed");
+                    if (connection.response_offset == offset) return true;
+                    if (connection.response_offset != connection.response.size())
+                        connection.output_deadline = Clock::now() + interval;
+                }
+                connection.output_deadline.reset();
+            }
+            connection.io_wait = 0;
+            QueueBackup(connection, backup.terminal ? Job::kFinish : Job::kRead);
+            return true;
+        } catch (const std::exception&) {
+            backup.failure = std::current_exception();
+            connection.output_deadline.reset();
+            connection.io_wait = 0;
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kAfterBackupFailure, connection.session.connection_id);
+        }
+    }
+    if (backup.job != Job::kRead || done) QueueBackup(connection, Job::kFinish);
+    if (timed_out)
+        DeferWriteDeadlineTermination(connection.response_offset, connection.response.size());
+    return true;
 }
 
 template <bool Measure>
@@ -1185,6 +1340,14 @@ bool IdleIo::Progress(ServerConnection& connection) {
 template <bool Measure>
 void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_service) {
     using Phase = ServerConnection::Phase;
+    if (connection->phase == Phase::kBackup) {
+        if (!AdvanceBackup<Measure>(*connection)) {
+            connection->backup_output.reset();
+            server_.CloseClient(*connection);
+            connection.reset();
+        }
+        return;
+    }
     bool alive = true;
     if (connection->record->killed.load()) {
         // The control request can arrive after this pass scanned queued
@@ -1327,6 +1490,7 @@ void IdleIo::Run() {
     std::vector<server_detail::ReadinessPoller::Ready> ready;
     std::vector<std::shared_ptr<BackupInput>> backup_arrived;
     std::unordered_map<std::uint64_t, std::shared_ptr<BackupInput>> backup_inputs;
+    std::vector<std::uint64_t> backup_outputs;
     struct PipelineOutput {
         PipelineOutput(std::uint64_t token, DeferredPipeline args) : args(std::move(args)), deadline(token) {}
         DeferredPipeline args;
@@ -1409,7 +1573,7 @@ void IdleIo::Run() {
     const auto release_backup = [](BackupInput& input) {
         {
             std::lock_guard lock(input.mutex);
-            input.registered = false;
+            input.token = 0U;
         }
         input.unregistered.notify_one();
     };
@@ -1419,7 +1583,19 @@ void IdleIo::Run() {
         server_.Stop();
     };
     const auto own = [&](std::shared_ptr<ServerConnection>& connection) {
-        const auto token = ++next_token;
+        auto token = ++next_token;
+        if (auto& backup = connection->backup_output; backup) {
+            auto& input = *backup->input;
+            backup->peer_input = input.state.exchange(BackupInput::kReleased) == BackupInput::kPeerInput;
+            // Transfer the input guard's registration without a gap. The
+            // worker published the prepared connection and no longer uses it.
+            if (input.token != 0U) {
+                token = input.token;
+                backup_inputs.erase(token);
+                release_backup(input);
+            }
+            backup_outputs.push_back(token);
+        }
         connection->io_token = token;
         if (connection->session.slot_watch)
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
@@ -1437,6 +1613,14 @@ void IdleIo::Run() {
     // After a step: the events the connection waits for and its next deadline.
     const auto settle = [&](std::uint64_t token, Owned& owned) {
         const auto& connection = *owned.connection;
+        if (connection.phase == Phase::kBackup) {
+            const auto& backup = *connection.backup_output;
+            auto events = connection.io_wait;
+            if (!backup.terminal && !backup.peer_input) events = static_cast<short>(events | POLLIN);
+            poller_.Set(token, connection.socket, events);
+            deadlines.Set(owned.deadline, connection.output_deadline.value_or(Clock::time_point::max()));
+            return;
+        }
         const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
         const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
         const auto events = static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
@@ -1509,12 +1693,12 @@ void IdleIo::Run() {
                 const auto registered = backup_inputs.try_emplace(token, input).first;
                 try {
                     poller_.Set(token, input->socket, POLLIN);
-                    input->registered = true;
+                    input->token = token;
                 } catch (const std::exception& error) {
                     poller_.Remove(token);
                     backup_inputs.erase(registered);
                     stop_backup(*input);
-                    LogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
+                    DeferLogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
                         {{"error", error.what()}});
                 }
             }
@@ -1524,6 +1708,15 @@ void IdleIo::Run() {
             for (const auto& weak : touched) if (const auto connection = weak.lock()) mark(connection, serve);
             touched.clear();
             CheckStatements();
+            std::erase_if(backup_outputs, [&](std::uint64_t token) {
+                const auto found = clients.find(token);
+                if (found == clients.end() || found->second.connection->phase != Phase::kBackup) return true;
+                const auto& backup = *found->second.connection->backup_output;
+                if ((backup.job != BackupOutput::Job::kNone && backup.done.load(std::memory_order_acquire)) ||
+                    (backup.job != BackupOutput::Job::kFinish && !backup.failure && backup.stop.stop_requested()))
+                    serve.push_back(token);
+                return false;
+            });
             for (auto& connection : clients_returned_) own(connection);
             clients_returned_.clear();
             for (const auto& connection : touched_) mark(connection, serve);
@@ -1562,12 +1755,34 @@ void IdleIo::Run() {
                 if (connection->socket == kInvalidSocket) connection.reset();
                 else {
                     try { Serve<Measure>(connection, std::exchange(found->second.first_service, false)); }
-                    catch (const std::exception& error) { Abandon(connection, error); }
+                    catch (const std::exception& error) {
+                        // AdvanceBackup reports failures after its cleanup job.
+                        // An exception escaping it is a failure of finalization.
+                        if (connection) connection->backup_output.reset();
+                        Abandon(connection, error);
+                    }
                 }
                 if (connection) {
                     // A registration the poller refuses closes only this connection.
                     try { settle(token, found->second); continue; }
-                    catch (const std::exception& error) { Abandon(connection, error); }
+                    catch (const std::exception& error) {
+                        if (connection->phase == Phase::kBackup) {
+                            auto& backup = *connection->backup_output;
+                            if (backup.job != BackupOutput::Job::kFinish && !backup.failure)
+                                backup.failure = std::current_exception();
+                            backup.peer_input = true;
+                            (void)backup.input->control->RequestStop(StatementStopReason::kKilled);
+                            connection->io_wait = 0;
+                            connection->output_deadline.reset();
+                            poller_.Remove(token);
+                            deadlines.Remove(found->second.deadline);
+                            if (backup.job == BackupOutput::Job::kNone) immediate.push_back(token);
+                            DeferLogMessage(LogLevel::kError, LogComponent::kServer, "cannot monitor backup connection",
+                                {{"error", error.what()}});
+                            continue;
+                        }
+                        Abandon(connection, error);
+                    }
                 }
                 // Handed on, which Serve took out of the wait first, or closed.
                 poller_.Forget(token);
@@ -1612,7 +1827,9 @@ void IdleIo::Run() {
                 }
                 // A writable reply is not input: Write runs in its phase regardless.
                 auto& connection = *found->second.connection;
-                if (connection.phase != Phase::kReply) connection.read_ready = true;
+                if (connection.phase == Phase::kBackup)
+                    connection.backup_output->ready = static_cast<short>(connection.backup_output->ready | reported.events);
+                else if (connection.phase != Phase::kReply) connection.read_ready = true;
                 if constexpr (Measure) {
                     if (connection.phase == Phase::kInput && (reported.events & POLLIN) != 0) {
                         ClaimTiming(connection);
@@ -1624,8 +1841,6 @@ void IdleIo::Run() {
         }
     } catch (const std::exception& error) {
         // Only the poller, wake-ups and the scan itself fail here.
-        for (const auto& connection : arrived) if (connection) server_.CloseClient(*connection);
-        for (const auto& connection : clients_returned_) if (connection) server_.CloseClient(*connection);
         fail(error);
     }
     // The poller will not wait again. Workers can close their borrowed sockets,
@@ -1637,7 +1852,26 @@ void IdleIo::Run() {
         reply.registered_token = 0U;
         reply.unregistered.notify_one();
     }
-    for (const auto& entry : clients) if (entry.second.connection) server_.CloseClient(*entry.second.connection);
+    for (const auto& entry : clients) {
+        if (const auto& backup = entry.second.connection->backup_output; backup)
+            (void)backup->input->control->RequestStop(StatementStopReason::kKilled);
+    }
+    JoinBackupProducer();
+    const auto close_owned = [&](const std::shared_ptr<ServerConnection>& connection) {
+        if (!connection) return;
+        if (connection->backup_output) {
+            try { CancelPreparedBackup(*connection); }
+            catch (const std::exception& error) {
+                LogMessage(LogLevel::kError, LogComponent::kServer, "backup stream finalization failed",
+                    {{"error", error.what()}});
+            }
+        }
+        server_.CloseClient(*connection);
+    };
+    for (const auto& entry : clients) close_owned(entry.second.connection);
+    for (const auto& connection : arrived) close_owned(connection);
+    for (const auto& connection : clients_returned_) close_owned(connection);
+    arrived.clear();
     const auto close_queued = [&](const auto& tracked) {
         if (tracked.statement) (void)tracked.statement->RequestStop(StatementStopReason::kKilled);
         if (tracked.io_claimed || (tracked.statement && tracked.statement->TakeQueuedStop()))
@@ -1645,17 +1879,19 @@ void IdleIo::Run() {
     };
     for (const auto& tracked : statements_) close_queued(tracked);
     statements_.clear();
-    std::lock_guard lock(mutex_);
-    for (const auto& tracked : incoming_statements_) close_queued(tracked);
-    incoming_statements_.clear();
-    for (const auto& connection : incoming_) if (connection) server_.CloseClient(*connection);
-    incoming_.clear();
-    incoming_backup_inputs_.clear();
-    incoming_pipelines_.clear();
-    while (pipeline_releases_) {
-        const auto reply = std::move(pipeline_releases_);
-        pipeline_releases_ = std::move(reply->next_release);
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& tracked : incoming_statements_) close_queued(tracked);
+        incoming_statements_.clear();
+        arrived.swap(incoming_);
+        incoming_backup_inputs_.clear();
+        incoming_pipelines_.clear();
+        while (pipeline_releases_) {
+            const auto reply = std::move(pipeline_releases_);
+            pipeline_releases_ = std::move(reply->next_release);
+        }
     }
+    for (const auto& connection : arrived) close_owned(connection);
 }
 
 // The worker and transport tests call these from other translation units.

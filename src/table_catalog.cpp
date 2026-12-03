@@ -237,6 +237,7 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.txn_history_bytes = config.txn_history_bytes;
     catalog.slot_max_bytes = config.slot_max_bytes;
     catalog.slot_sync_interval = config.slot_sync_interval;
+    catalog.slot_sync_interval_explicit = config.slot_sync_interval_explicit;
     catalog.byte_limits = config.byte_limits;
     catalog.query_limits = config.query_limits;
     return catalog;
@@ -1968,6 +1969,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.txn_history_bytes = config_.txn_history_bytes;
     store_config.slot_max_bytes = options.slot_max_bytes.value_or(config_.slot_max_bytes);
     store_config.slot_sync_interval = config_.slot_sync_interval;
+    store_config.slot_sync_interval_explicit = config_.slot_sync_interval_explicit;
     store_config.wal_archive = config_.wal_archive.enabled();
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;

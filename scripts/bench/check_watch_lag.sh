@@ -11,8 +11,8 @@ profile=$2
 min_rate=$3
 out=$4
 case "$profile" in
-    relaxed) requests=200000 ;;
-    fsync-wal) requests=5000 ;;
+    relaxed) requests=200000; watch=default:1 ;;
+    fsync-wal) requests=5000; watch=default:1:slots ;;
     *) echo "unknown watch lag profile: $profile" >&2; exit 2 ;;
 esac
 
@@ -20,7 +20,7 @@ args=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16
       --server-workers 16 --pipeline 1 --durability-mode "$profile" --requests "$requests"
       --track-write-delivery --system-stats --report-cpu --output json)
 "$bench" "${args[@]}" > "$out.control.json"
-"$bench" "${args[@]}" --watch default:1 --watch-delivery measure > "$out.watch.json"
+"$bench" "${args[@]}" --watch "$watch" --watch-delivery measure > "$out.watch.json"
 
 jq -e --argjson min_rate "$min_rate" --slurpfile control "$out.control.json" '
     .active_clients == 16 and .enabled_config.track_write_delivery == true and
@@ -30,7 +30,8 @@ jq -e --argjson min_rate "$min_rate" --slurpfile control "$out.control.json" '
         .throughput_req_s >= $min_rate and
         .throughput_req_s >= 0.85 * $control[0].results[0].throughput_req_s and
         (.watchers | length == 1) and
-        (.watchers[0] | .resyncs == 0 and .changes > 0 and .catch_up_s >= 0 and .catch_up_s < 1 and
+        (.watchers[0] | .slot == ($mode == "fsync-wal") and
+            .resyncs == 0 and .changes > 0 and .catch_up_s >= 0 and .catch_up_s < 1 and
             (.changes as $changes | .write_delivery |
                 .expected_changes == $changes and .matched_changes == $changes and .send_lag_samples == $changes and
                 .send_lag_p50_ms >= 0 and .send_lag_p99_ms >= 0 and

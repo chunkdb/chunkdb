@@ -145,14 +145,24 @@ bool ChunkServer::HandleClient(
             {
                 ScopedStatementControl context(control.get());
                 bool close_on_stream_error = false;
-                const auto stream_backup = [&](const auto& produce) {
-                    io->StreamBackup(*connection, worker.backup_poller, control, produce, close_on_stream_error);
+                const auto prepare_backup = [&](const auto& prepare) {
+                    io->PrepareBackup(*connection, control, prepare, close_on_stream_error);
                 };
                 struct Transport final : BackupStreamTransport {
-                    explicit Transport(const decltype(stream_backup)& stream) : stream(stream) {}
-                    void Run(const std::function<void(const BackupStreamWrite&)>& produce) override { stream(produce); }
-                    const decltype(stream_backup)& stream;
-                } transport(stream_backup);
+                    Transport(const decltype(prepare_backup)& prepare, ServerConnection& connection)
+                        : prepare(prepare), connection(connection) {}
+                    void Prepare(const std::function<std::unique_ptr<BackupStreamSource>()>& factory) override {
+                        prepare(factory);
+                    }
+                    bool DeferCompletion(std::chrono::steady_clock::time_point started, StatementLogInfo&& info) override {
+                        if (!connection.backup_output) return false;
+                        connection.backup_output->admitted = started;
+                        connection.backup_output->log = std::move(info);
+                        return true;
+                    }
+                    const decltype(prepare_backup)& prepare;
+                    ServerConnection& connection;
+                } transport(prepare_backup, *connection);
                 const std::function<void(std::size_t)> reserve_reply = [&](std::size_t bytes) {
                     if (!io->ReserveReply(*connection, bytes, false))
                         throw ReplyAdmissionError("reply capture budget is full");
@@ -174,6 +184,14 @@ bool ChunkServer::HandleClient(
                         std::move(connection->payload_rejection)) :
                     engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
                         &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
+                if (connection->backup_output) {
+                    connection->phase = ServerConnection::Phase::kBackup;
+                    connection->io_wait = 0;
+                    connection->read_ready = false;
+                    if (park()) return true;
+                    io->CancelPreparedBackup(*connection);
+                    return false;
+                }
                 if constexpr (Measure) {
                     if (const auto& timing = connection->request_timing) timing->ReplyBuilt();
                 }
@@ -192,7 +210,6 @@ bool ChunkServer::HandleClient(
             connection->parameters.clear();
             connection->payload_credit.reset();
             if (stopped == StatementStopReason::kKilled) {
-                // A started stream already returned through close_on_stream_error.
                 if (record_lock.owns_lock()) record_lock.unlock();
                 io->ReplyStopped(*connection, *stopped, static_cast<bool>(prefix));
                 if (!pack_replies()) return false;
@@ -335,6 +352,7 @@ bool ChunkServer::HandleClient(
                     hook->Run(FeedDeliveryTestHook::Point::kBeforeBufferedPointExecution, session.connection_id);
         }
     } catch (const std::exception& error) {
+        if (connection->backup_output) io->CancelPreparedBackup(*connection);
         LogMessage(LogLevel::kError, LogComponent::kServer,
             "statement connection closed", {{"error", error.what()}});
     }

@@ -3,6 +3,7 @@
 This reference describes the files chunkdb 2.0 writes and reads. Format tags identify individual encodings.
 All integers are little-endian; `uN` and `iN` denote unsigned and signed N-bit integers, and byte lengths count bytes rather than characters.
 CRC32 uses the reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, and final XOR `0xFFFFFFFF`; checksums are stored as `u32`.
+The [backup stream file](storage-format/backup-stream-file.md) is assembled from the nonempty payloads of a complete stream, from the `CKST` header through the `CKBE` trailer.
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.
 
 ## Contents
@@ -27,8 +28,9 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="coordinate-index-and-tombstones"></a>[Coordinate index and tombstones](storage-format/coordinate-index.md)
 - <a name="secondary-indexes"></a>[Secondary index definitions, run encoding and read-only admission](storage-format/secondary-indexes.md)
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
-- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage)
+- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage) · [Retained-ID ownership](storage-format/commit-group-owner.md#retained-id-ownership)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)
+- [Durable slot frontier publication](storage-format/feed-slots.md#durable-frontier-publication)
 - [Slot record publication, deferred ACK retention and recovery](durability/slot-handoffs.md#periodic-acks)
 - [Feed archives](storage-format/feed-archives.md)
 - <a name="wal-archive"></a>[WAL archive](storage-format/wal-archive.md)
@@ -38,7 +40,8 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="backup-stream-file"></a>[Backup stream file](storage-format/backup-stream-file.md)
 - <a name="quarantined-chunks"></a>[Quarantined chunks](storage-format/quarantined-chunks.md)
 - <a name="checkpoint-and-verification-boundaries"></a>[Checkpoint and verification boundaries](storage-format/verification.md)
-- [Shared durability log](storage-format/shared-durability-log.md)
+- [Shared durability log, segment rotation and retirement](storage-format/shared-durability-log.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
 - [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log)
+- [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

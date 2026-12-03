@@ -527,6 +527,9 @@ class CommandEngine {
         const StatementLogInfo& info,
         std::chrono::steady_clock::time_point started,
         const std::string& response) const;
+    void ReportBackupFailure(const std::exception& error);
+    std::string FinishBackupStream(SessionState& session, const StatementLogInfo& info,
+        std::chrono::steady_clock::time_point started, const std::exception_ptr& failure);
     // Writes the audit line of a login attempt that ended with `response`.
     void AuditLogin(const SessionState& session, std::string_view user, bool known_user, bool unbound_refused,
                     bool succeeded, const std::string& response) const;

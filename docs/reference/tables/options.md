@@ -11,7 +11,7 @@
 | `slot_max_bytes` | Retained history per durable slot; default 1073741824 bytes. |
 | `follower` | Standalone CREATE TABLE only. Takes the primary table's nonzero epoch as a quoted string of 32 hex digits and requires REPLICATION and the `feed_slots` table feature. The table takes writes through [APPLY](../feed/apply.md#apply). |
 | `expire_column` | A `u64` block column, as a name or quoted name, holding expiry times in Unix milliseconds for sweeps on primary tables. Use `NULL` or `''` to disable expiry, the default. See [Expiry](expiry.md#expiry). |
-| `max_disk_bytes` | Bytes the table's files may take before its writes answer `DISK_FULL reason=max_disk_bytes`; unset by default, and `0` removes it. |
+| `max_disk_bytes` | Sampled limit on the table's regular files, including any shared durability log files. At the limit, writes can answer `DISK_FULL reason=max_disk_bytes`. Unset by default. Set it to `0` to remove it. |
 
 On a directory where the feature is disabled, an administrator can run `ENABLE FEATURE 'feed_slots'` before creating a follower.
 The checkpoint thresholds, WAL batch threshold, feed budget and slot budget must be positive integers. WITH rejects duplicate option names.

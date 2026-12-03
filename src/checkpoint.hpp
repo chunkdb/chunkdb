@@ -39,9 +39,11 @@ void SetDescriptorCloseObserverForTests(std::function<void(int)> observer);
 // empty function stops it.
 void SetFileSyncObserverForTests(std::function<void(const std::filesystem::path&)> observer);
 // Removes stale temporary files of `target_path` left by atomic writes.
+// Pass exclusively_owned only when the current owner excludes all other
+// publishers of the target. Then every matching temporary is abandoned.
 // Returns false, having looked at nothing else, when the directory holding
 // `target_path` does not exist.
-bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path);
+bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path, bool exclusively_owned = false);
 // Atomically replaces `path` with `bytes` via a temp file and rename.
 // When `out_replaced` is non-null it is set to true as soon as the rename
 // completes, so a caller can tell whether a post-rename failure (directory
@@ -49,6 +51,7 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path);
 // `out_replaced` is false after a throw, the target file is unchanged.
 // Published files are readable and writable by their owner alone.
 // The optional crash failpoint ends the process before the directory sync.
+// The directory sync failpoint injects an I/O error into that sync.
 // Background writers can opt out of consuming the replacement test failures.
 // A nonempty temporary_stem reserves a distinct temp basename in the same parent.
 void AtomicWrite(
@@ -62,7 +65,8 @@ void AtomicWrite(
     const std::function<void()>& before_replace = {},
     const char* after_replace_crash_failpoint = nullptr,
     bool enable_replace_failpoints = true,
-    std::string_view temporary_stem = {});
+    std::string_view temporary_stem = {},
+    const char* directory_sync_failpoint = nullptr);
 // Installs an already prepared file with AtomicWrite's replacement policy.
 [[nodiscard]] std::error_code ReplaceAtomicFile(
     const std::filesystem::path& prepared, const std::filesystem::path& target,
@@ -71,7 +75,10 @@ void AtomicWriteStream(
     const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced = nullptr,
     const char* after_rename_failpoint = nullptr, bool enable_generic_failpoints = true,
-    const std::function<void()>& before_replace = {}, const char* after_replace_crash_failpoint = nullptr);
+    const std::function<void()>& before_replace = {},
+    const char* after_replace_crash_failpoint = nullptr,
+    bool enable_replace_failpoints = true,
+    const char* directory_sync_failpoint = nullptr);
 // Durably creates `path` with `bytes` unless it already exists: the bytes are
 // written and synced under a temporary name, published only if `path` is
 // still free, and the directory entry is synced. Returns false, leaving the

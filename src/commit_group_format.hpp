@@ -177,6 +177,10 @@ struct CommitIdInventoryHeader {
     std::uint64_t record_bytes = 0U;
 };
 
+// Visits exact entry boundaries only after the complete inventory passes its
+// format checks. Spans and decoded entries are valid for the visit only.
+using CommitIdEntryVisitor = std::function<void(std::uint64_t, std::span<const std::uint8_t>, const CommitIdEntry&)>;
+
 // These codecs publish nothing and never authorize replay or ID resurrection.
 // Header inspection bounds the declared buffer before allocation; the owner
 // separately checks available file bytes before reading the complete extent.
@@ -214,6 +218,8 @@ void ValidateCommitJournalPrefix(const CommitJournalInventory& inventory, const 
     std::span<const std::uint8_t> header, const CommitJournalContext& expected);
 [[nodiscard]] CommitIdInventory ParseCommitIdInventory(
     std::span<const std::uint8_t> bytes, const CommitJournalContext& expected);
+void VisitCommitIdEntries(std::span<const std::uint8_t> bytes, const CommitJournalContext& expected,
+    const CommitIdEntryVisitor& visit);
 void ValidateCommitIdInventoryCursor(const CommitIdInventory& inventory, const CommitJournalInventory& certified,
     const CommitJournalPrefixProof& checked_cursor);
 void ValidateCommitIdEntry(const CommitIdEntry& entry, const CommitGroupId& expected_directory, const CommitGroupDecision& decision,
