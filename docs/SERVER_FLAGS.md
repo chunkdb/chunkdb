@@ -198,7 +198,7 @@ The counter covers C++ allocations on the workload thread and excludes POSIX std
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
 The table option `max_disk_bytes` is a sampled threshold for one table. When its latest sample finds at least that many bytes in the table's files, SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes, CREATE INDEX, PROMOTE TABLE and APPLY that advances the table can answer `DISK_FULL reason=max_disk_bytes`. See [Table options](reference/tables/options.md#options).
 The server samples at startup and every `--disk-check-ms` on a background thread. Writes between samples can cross either threshold or exhaust the file system's free space.
-A sample lists the files of each table with `max_disk_bytes`, so it reads more with more files; raise `--disk-check-ms` for tables with many chunks.
+A sample lists the regular files of each table with `max_disk_bytes`, including any shared durability log files under the table directory. Raise `--disk-check-ms` for tables with many chunks.
 Refusals end when a successful sample shows sufficient free space or table use below its limit.
 ALTER TABLE ... SET max_disk_bytes requests a sample immediately.
 If free space cannot be queried, the last result stands and the server log reports it.

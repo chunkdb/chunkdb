@@ -40,7 +40,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="backup-stream-file"></a>[Backup stream file](storage-format/backup-stream-file.md)
 - <a name="quarantined-chunks"></a>[Quarantined chunks](storage-format/quarantined-chunks.md)
 - <a name="checkpoint-and-verification-boundaries"></a>[Checkpoint and verification boundaries](storage-format/verification.md)
-- [Shared durability log](storage-format/shared-durability-log.md)
+- [Shared durability log, segment rotation and retirement](storage-format/shared-durability-log.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
 - [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

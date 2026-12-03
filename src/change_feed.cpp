@@ -1530,7 +1530,10 @@ void FeedWriteGuard::Finish() noexcept {
 
 void FeedTestAccess::SetWriteHook(Table& table, FeedTestHook* hook) {
     std::lock_guard lock(table.mutex_);
-    auto& registry = *table.store_->write_producers_;
+    SetWriteHook(*table.store_, hook);
+}
+void FeedTestAccess::SetWriteHook(ChunkStore& store, FeedTestHook* hook) {
+    auto& registry = *store.write_producers_;
     registry.hook_.store(hook, std::memory_order_release);
     for (auto* producer = registry.head_.load(std::memory_order_seq_cst); producer != nullptr; producer = producer->next)
         producer->hook = hook;

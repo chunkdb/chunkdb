@@ -2,7 +2,7 @@
 
 The table manifest incompat bit `0x10000` claims this log for its table epoch. This implementation admits an explicitly prepared standalone writer that acquires its own exclusive process lock and has an inactive standalone commit owner. Both the stored and requested durability modes must be synced modes (`fsync-wal` or `fsync-checkpoint`). New tables omit the bit. Catalog-managed, online read-only, relaxed, follower, multiple-process, and WAL-archive writer opens refuse marked tables. Offline `chunkdb_verify` checks a quiescent marked standalone table.
 
-The log is `.chunkdb.durability/segment-0000000000000001` relative to the table directory. The initial segment and its directory are synced before publishing the manifest bit. The directory also admits the optional `settled` record and its unpublished `settled.tmp.*` regular files. A missing claimed directory or segment, a linked segment or settled record, or an unexpected directory entry is damage. This implementation retains this one segment from byte zero and limits its length to the maximum signed stream offset. All integers are little-endian.
+The table-local `.chunkdb.durability/` directory contains `segment-` files named by a 16-digit lowercase hexadecimal number starting at `0000000000000001`. The initial segment and its directory are synced before publishing the manifest bit. The directory also admits the optional `settled` record and unpublished regular `settled.tmp.*` and `segment-<number>.tmp.*` files. A missing claimed directory or required segment, a linked segment or settled record, or an unexpected directory entry is damage. Each segment can reach the maximum signed stream offset. All integers are little-endian.
 
 | Segment offset | Encoding | Value |
 |---|---|---|
@@ -11,7 +11,7 @@ The log is `.chunkdb.durability/segment-0000000000000001` relative to the table 
 | 6 | u8 | Table dimensions |
 | 7 | u8 | Zero |
 | 8 | 16 bytes | Table epoch |
-| 24 | u64 | Segment number 1 |
+| 24 | u64 | Segment number, matching the filename |
 | 32 | u32 | Zero |
 | 36 | u32 | CRC32 over bytes 0 through 35 |
 
@@ -46,28 +46,34 @@ The 20-byte group footer begins immediately after the record bytes.
 
 A record with zero payload size and zero boundary covers every preceding record for its coordinate through the latest preceding shared revision. A checkpoint first syncs the native WAL and its required directories, then syncs the coverage record before replacing the replay base or removing the WAL. The next WAL for the same chunk may reuse the same byte offsets.
 
-Startup checks complete groups in order. It discards an incomplete or checksum-invalid final group as a unit even if later bytes of that group survive. A damaged group followed by another checked group boundary, or an invalid record inside a checksum-valid group, refuses recovery. Writer recovery syncs the accepted segment prefix before allowing further appends.
+Startup checks complete groups in segment order. It discards an incomplete or checksum-invalid final group in the active segment as a unit even if later bytes of that group survive. Damage in the scanned part of a sealed segment, a damaged group followed by another checked group boundary, or an invalid record inside a checksum-valid group refuses recovery. Writer recovery syncs the accepted active segment prefix before allowing further appends when it scanned new groups or trimmed the tail.
 
-For each native WAL, recovery merges uncovered redo at the logged offsets and validates the resulting frame boundaries. A byte-identical native frame needs no repair. A different intact frame at that offset is damage. A missing or interrupted header can be reconstructed when the first redo has no preceding data frame. Retained native-only frames are synced before further appends or use a previously synced rollback boundary. A complete native frame with flag `0x2` outside checkpoint coverage requires checked redo. An unmatched marked tail is discarded. Pending conditional and transaction rollback intents bound the native prefix and retain responsibility for their rejected suffixes.
+For each native WAL, recovery merges uncovered redo at the logged offsets and validates the resulting frame boundaries. A byte-identical native frame needs no repair. A different intact frame at that offset is damage. A missing or interrupted header can be reconstructed when the first redo has no preceding data frame. Retained native-only frames are synced before further appends or use a previously synced rollback boundary. A complete native frame with flag `0x2` requires checked redo when its revision is above both checkpoint coverage and the applicable settled frontier. Writer recovery uses the settled frontier. Offline verification uses it when the cut has retired an earlier segment. An unmatched marked tail beyond those bounds is discarded. Pending conditional and transaction rollback intents bound the native prefix and retain responsibility for their rejected suffixes.
 
 Recovery writes the repaired ranges in place for a single-link WAL. A WAL with multiple links is repaired by one synced, bounded streaming replacement that preserves the pinned inode. Recovery syncs repaired files and their required directories before native replay. The verifier checks the same merged state and reports pending repair without writing either file.
 
-## Settled prefix
+## Settled prefix and segment rotation
 
-The optional 60-byte `.chunkdb.durability/settled` record is atomically replaced and synced with its directory after crash recovery makes the accepted WAL prefixes durable and resolves native intents, or after a successful shutdown barrier. An open that finds a matching clean-close certificate does not replace it, so the certificate stays in place for the whole next session; a record that names an odd snapshot generation is refused. The writer starts redo at the settled cut, while `chunkdb_verify` scans the whole segment: a native WAL removed outside chunkdb after a clean close is reported by the verifier as pending repair, but the writer does not restore redo before the cut.
+The optional `.chunkdb.durability/settled` record is atomically replaced and synced with its directory. Without the record, segment 1 is active and its 40-byte header is the cut, with revision zero. Version 1 records are 60 bytes and describe segment 1. Version 2 records are 76 bytes and explicitly name the active segment. Writers use version 2 from the first rotation onward.
 
 | Offset | Encoding | Value |
 |---|---|---|
 | 0 | 4 bytes | ASCII `CKDS` |
-| 4 | u16 | Version 1 |
+| 4 | u16 | Version 1 or 2 |
 | 6 | u16 | Zero |
 | 8 | 16 bytes | Table epoch |
-| 24 | u64 | Segment number 1 |
-| 32 | u64 | Segment offset immediately after the settled prefix |
+| 24 | u64 | First required segment (1 in version 1) |
+| 32 | u64 | Offset immediately after the settled groups in the first required segment |
 | 40 | u64 | Inclusive table revision frontier through that cut |
-| 48 | u64 | Zero for a recovery publication, or the expected even snapshot generation for a clean close |
-| 56 | u32 | CRC32 over bytes 0 through 55 |
+| 48 | u64 | Zero for a recovery or retirement cut, or the expected even snapshot generation for a clean close |
+| 56 | u64 in version 2 | Active segment. It equals the first required segment or its immediate successor. Version 1 implies segment 1. |
+| 64 | u64 in version 2 | Exact byte length of the sealed segment, or zero if the active segment is also the first required segment |
+| 56 (version 1), 72 (version 2) | u32 | CRC32 over all preceding bytes |
 
-Writer recovery checks the cut against the segment header or the last group's envelope at that cut. It scans groups after the cut and recognizes previously settled marked native frames by revision. When the cut covers the segment and the certified even snapshot is the previous writer's durable snapshot generation, the writer skips the shared native-WAL reconciliation pass. Ordinary coordinate admission still runs. Without a clean-close certificate, recovery inspects native WALs for tentative tails even when the shared-log suffix is empty. Offline verification checks the complete retained segment.
+The maintenance worker rotates at a 64 MiB target checked after complete groups. The active segment can grow past the target while maintenance runs or an earlier segment awaits retirement. Rotation waits for the current group leader. It publishes and syncs the next segment's header, then replaces and syncs `settled` with the new active number, sealed length and previous cut. The next segment takes appends after both publications succeed. If rotation fails before the successor can be visible, appends continue on the current segment and maintenance retries. A failure once the successor may be visible fences the writer. Recovery requires every segment from the first required through the active number and checks the sealed file's length. When no sealed segment is required, recovery accepts a checked, header-only immediate successor left by interrupted rotation. Writer recovery removes that unpublished successor before appending.
 
-Version 1 of the segment was a development format. This implementation refuses it.
+After rotation, maintenance waits for producers through its sampled revision and completes the native WAL barrier, including WAL generations replaced by durable checkpoints and their directory entries. The new cut starts at the successor's header and certifies native marked frames through the sampled revision. The successor can already hold redo for revisions within that frontier. Maintenance syncs the replacement cut before unlinking earlier segments and syncs the log directory after unlinking. Segment files below the cut may survive an interruption and are ignored for redo. A healthy writer retries failed retirement work in maintenance even when the table is idle. Once the cut is durable, it can retry unlinking without another native barrier. A later writer open can also reclaim these files. Explicit `FLUSH WAL` completes its native barrier independently of physical log deletion.
+
+Writer recovery checks the cut against the segment header or the last group's envelope at that cut. It scans groups after the cut and recognizes settled marked native frames by revision. After making the accepted WAL prefixes durable and resolving native intents, recovery publishes a cut at the active segment's end. Clean shutdown can record the same cut with the expected even snapshot generation, which is published last. A record naming an odd generation is refused. When the cut covers the only required segment and the certified generation matches the previous writer's durable snapshot generation, the writer keeps that record and skips shared native-WAL reconciliation. Ordinary coordinate admission still runs. Otherwise recovery inspects native WALs for tentative tails even when the shared-log suffix is empty. Offline verification scans all groups in the required segments and admits certified native revisions from retired segments. It can report repairable redo that the writer skips before its settled cut.
+
+Segment headers still use version 2. Version 1 of the segment was a development format and is refused. A reader that implements only the single-segment layout refuses a rotated log.
