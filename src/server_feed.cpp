@@ -346,6 +346,7 @@ void FeedIo::CatchUp() {
     ConnectionDeadlines deadlines;
     // Only this worker erases entries. Other threads can insert while it works.
     std::vector<std::pair<std::uint64_t, SlotWork*>> work;
+    std::vector<std::shared_ptr<SlotWatch::ArchiveHistory>> offers;
     const auto fail = [&](const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "slot catch-up terminated", {{"error", error.what()}});
         server_.Stop();
@@ -368,6 +369,19 @@ void FeedIo::CatchUp() {
                 catchup_cv_.wait_until(lock, due, [&] { return catchup_stop_ || catchup_wake_ || catchup_pending_; });
             stop = catchup_stop_;
             const auto now = Clock::now();
+            bool archive_delivery = false;
+            // A decoded revision that needs room waits while ready watches
+            // consume the retained entries. A watch that blocks on credit
+            // gives up its turn and can reopen after the window advances.
+            for (const auto& entry : slot_tables_) {
+                const auto& history = entry.second.history;
+                if (history->staged) {
+                    history->offering = true;
+                    history->offer_more = false;
+                    offers.push_back(history);
+                }
+                archive_delivery |= history->offering || history->resume_offer;
+            }
             sweep = std::exchange(catchup_wake_, false) || stop || now >= sweep_at;
             if (sweep) {
                 // Still sweep deferred ACK persistence and terminal state.
@@ -382,12 +396,12 @@ void FeedIo::CatchUp() {
                     work.emplace_back(*token, &slots_.at(*token));
                     ++due_count;
                 }
-                if (catchup_pending_) {
+                if (catchup_pending_ || archive_delivery) {
                     for (auto& [token, slot] : slots_) {
                         const auto& state = *slot.state;
-                        bool selected = std::exchange(slot.pending, false);
+                        const auto& table = slot_tables_.at(state.table_.get());
+                        bool selected = std::exchange(slot.pending, false) || table.history->offering || table.history->resume_offer;
                         if (!selected && (state.waiting_table_credit_ || state.waiting_pool_turn_ || state.waiting_archive_)) {
-                            const auto& table = slot_tables_.at(state.table_.get());
                             selected = (state.waiting_table_credit_ && table.credit) ||
                                 (state.waiting_pool_turn_ && table.pool_turn) ||
                                 (state.waiting_archive_ && table.archive_ready);
@@ -396,7 +410,7 @@ void FeedIo::CatchUp() {
                             work.emplace_back(token, &slot);
                     }
                 }
-                if (due_count > 1U || catchup_pending_) {
+                if (due_count > 1U || catchup_pending_ || archive_delivery) {
                     std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
                     work.erase(std::unique(work.begin(), work.end()), work.end());
                 }
@@ -404,6 +418,8 @@ void FeedIo::CatchUp() {
             if (std::exchange(catchup_pending_, false))
                 for (auto& entry : slot_tables_)
                     entry.second.credit = entry.second.pool_turn = entry.second.archive_ready = false;
+            if (archive_delivery)
+                for (const auto& entry : slot_tables_) entry.second.history->resume_offer = false;
         }
         if (due_count != 0U)
             if (auto* hook = hook_.load(std::memory_order_acquire))
@@ -445,6 +461,10 @@ void FeedIo::CatchUp() {
                 }
             } else if (!stop) {
                 if (more) {
+                    const auto& history = state->archive_history_;
+                    // Another bounded turn can offer more of the old window
+                    // to a watch that used its whole work slice.
+                    if (history->offering && state->HasArchiveOffer()) history->offer_more = true;
                     batch_exhausted = true;
                     WakeSlotWork(*state, SlotWatch::WorkSignal::kLocal);
                 }
@@ -453,6 +473,15 @@ void FeedIo::CatchUp() {
             }
         }
         if (stop) return;
+        for (const auto& history : offers) {
+            history->offering = false;
+            if (!history->offer_more) {
+                history->PublishStaged();
+                history->resume_offer = true;
+            }
+            batch_exhausted = true;
+        }
+        offers.clear();
         work.clear();
         if (sweep) sweep_at = Clock::now() + sweep_interval();
     }

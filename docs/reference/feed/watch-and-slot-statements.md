@@ -110,7 +110,7 @@ Store the applied position atomically with your own output to prevent duplicate 
 ## Limits
 
 Defaults are 64 watches, 67108864 live feed bytes per table, and 1073741824 retained bytes per slot.
-Decoded replay windows on a table share the greater of `feed_buffer_bytes` and 256 KiB of credit. A watch can hold its current pending change while waiting for output credit.
+Decoded replay windows on a table share the greater of `feed_buffer_bytes` and 256 KiB of credit. One additional revision within that limit can wait while ready watches drain the window. A watch can hold its current pending change while waiting for output credit.
 Slot watches on a table share another `feed_buffer_bytes` of credit for replay state carried between durable frontiers. Finished replay passes release their pin on archived files.
 Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches.
 A slot change larger than its share waits until the watch has sent its earlier output, then takes its turn, in arrival order, for a separate table pool of `feed_buffer_bytes`.

@@ -751,14 +751,20 @@ struct FeedArchiveReader::Impl {
             if (!shared && chunk_forms) entry->chunk_forms_complete = true;
             if (kept && (chunk_forms || (shared && shared->forms))) {
                 FeedChunkForm chunk{cursor.coord, info.revision, {}};
+                std::optional<SectionedChunkStateEncoding> encoding;
                 if (ChunkPopulated(frame_geometry, cursor.state.presence_bitmap, cursor.state.chunk_columns.get())) {
-                    const auto form = EncodeSectionedChunkState(frame_geometry, cursor.state, kVarMaxChunkBytesLimit, selected);
-                    chunk.form = std::make_shared<const std::string>(form.begin(), form.end());
+                    encoding.emplace(frame_geometry, cursor.state, kVarMaxChunkBytesLimit, selected, nullptr);
                 }
-                if (count(FeedChunkFormMinimumEncodedBytes(dims, chunk.form),
-                        shared ? shared->form_bytes : *frame_bytes, shared ? &shared->forms : nullptr))
+                const auto size = encoding ? std::optional{encoding->size()} : std::nullopt;
+                if (count(FeedChunkFormMinimumEncodedBytes(dims, size),
+                        shared ? shared->form_bytes : *frame_bytes, shared ? &shared->forms : nullptr)) {
+                    if (encoding) {
+                        FeedWalPrefixTestAccess::Run(FeedWalPrefixTestHook::Point::kBeforeArchiveChunkFormEncode, cursor.coord);
+                        const auto form = encoding->Encode(false, std::numeric_limits<std::uint32_t>::max());
+                        chunk.form = std::make_shared<const std::string>(form.begin(), form.end());
+                    }
                     entry->chunk_forms.push_back(std::move(chunk));
-                else decltype(entry->chunk_forms){}.swap(entry->chunk_forms);
+                } else decltype(entry->chunk_forms){}.swap(entry->chunk_forms);
             }
             const auto project = [&](std::optional<std::vector<ColumnValue>>& row) {
                 if (!row || selected.empty()) return;

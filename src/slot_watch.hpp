@@ -57,7 +57,8 @@ struct FeedDeliveryTestHook {
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
-        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted, kSlotArchiveWindowMiss };
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted, kSlotArchiveWindowMiss,
+        kSlotArchiveWaiting };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -267,7 +268,9 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     struct ArchiveOpen {
         const std::shared_ptr<Table> table{};
         const std::string name{};
-        const FeedPosition after{};
+        // Discovery snapshots the earliest requested start before opening.
+        std::atomic<std::uint64_t> requested_revision{0U};
+        FeedPosition after{};
         std::atomic<bool> ready{false};
         std::optional<FeedArchiveReader> reader{};
         std::shared_ptr<FeedArchiveReader::Continuation> continuation{};
@@ -276,7 +279,8 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         std::chrono::steady_clock::duration elapsed{};
         ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after,
             std::shared_ptr<FeedArchiveReader::Continuation> continuation, std::size_t budget)
-            : table(std::move(table)), name(std::move(name)), after(after), continuation(std::move(continuation)), budget(budget) {}
+            : table(std::move(table)), name(std::move(name)), requested_revision(after.revision), after(after),
+              continuation(std::move(continuation)), budget(budget) {}
         void Read();
     };
     struct ArchivePass {
@@ -291,6 +295,8 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         const std::weak_ptr<ChangeFeed> feed{};
         FeedPosition floor{};
         std::uint64_t covered = 0U;
+        bool can_lower_start = true;
+        bool retry_own_cursor = false;
         std::optional<std::uint64_t> forms_after{};
         std::deque<Record> records{};
         std::size_t first_record = 0U;
@@ -305,11 +311,24 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     // Catch-up worker only. The latest completed window can be reused after
     // its last reader has joined live delivery. It carries no retention pin.
     struct ArchiveHistory {
+        struct Staged {
+            std::weak_ptr<ArchivePass> pass{};
+            ArchivePass::Record record{};
+            std::size_t limit = 0U;
+        };
         std::vector<std::weak_ptr<ArchivePass>> passes{};
         std::shared_ptr<ArchivePass> last_finished{};
         std::uint64_t sequence = 0U;
-        [[nodiscard]] std::shared_ptr<ArchivePass> Find(FeedPosition after, const std::shared_ptr<ChangeFeed>& source, bool chunks);
-        void Append(ArchivePass& pass, FeedArchiveReader::SharedChange change, std::size_t limit);
+        // At most one decoded revision waits for a table delivery round.
+        std::optional<Staged> staged{};
+        bool offering = false, offer_more = false, resume_offer = false;
+        [[nodiscard]] std::shared_ptr<ArchivePass> Find(FeedPosition after, const std::shared_ptr<ChangeFeed>& source,
+            bool chunks, bool join = false);
+        [[nodiscard]] bool Append(const std::shared_ptr<ArchivePass>& pass, FeedArchiveReader::SharedChange change, std::size_t limit);
+        void PublishStaged();
+      private:
+        [[nodiscard]] std::size_t Bytes() const;
+        void Store(ArchivePass& pass, ArchivePass::Record record);
     };
     // The server supplies these wakes at registration. Core-only users still
     // use FeedOptions::notify and need no socket transport.
@@ -351,6 +370,8 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     void LogArchiveResync(std::uint64_t through);
     bool WorkArchive(std::uint64_t durable, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
     bool WorkSharedArchive(std::uint64_t durable, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] bool HasArchiveOffer() const noexcept;
+    void StartSharedPass(bool retry_own_cursor = false);
     bool DeliverArchiveRecord(const ArchivePass::Record& record, std::uint64_t durable);
     bool ReplayYield(std::size_t* replay_budget);
     void ArchiveReadHook();
