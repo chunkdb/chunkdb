@@ -20,7 +20,10 @@ using RequestTimingClock = std::chrono::steady_clock;
 struct ServerRequestSample {
     std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{};
     std::optional<RequestTimingClock::time_point> send_started{}, write_attempt{}, written{};
+    std::optional<RequestTimingClock::time_point> read_started{}, received{};
+    std::optional<RequestTimingClock::time_point> unregistering{}, unregistered{}, dispatched{}, worker_started{};
     bool polled = false;
+    bool direct = false;
 };
 
 // The benchmark registers after HELLO and before sending the first timed
@@ -52,12 +55,53 @@ class RequestTimingConnection {
         slot.Publish(Stage::kInput);
     }
 
+    void BeforeRead() noexcept {
+        if (!Samples(next_)) return;
+        auto& slot = samples_[SampleSlot(next_)];
+        if (!slot.value.polled || slot.value.read_started) return;
+        slot.value.read_started = RequestTimingClock::now();
+        slot.Publish(Stage::kReading);
+    }
+
+    void Received(RequestTimingClock::time_point at) noexcept {
+        if (!Samples(next_)) return;
+        auto& slot = samples_[SampleSlot(next_)];
+        if (!slot.value.read_started || slot.value.received) return;
+        slot.value.received = at;
+        slot.Publish(Stage::kReceived);
+    }
+
     void Parsed() noexcept {
         const auto index = next_++;
         active_ = Samples(index) ? &samples_[SampleSlot(index)] : nullptr;
         if (!active_) return;
         active_->value.parsed = RequestTimingClock::now();
         active_->Publish(Stage::kParsed);
+    }
+
+    void BeforeUnregister() noexcept {
+        if (!active_ || active_->value.unregistering) return;
+        active_->value.unregistering = RequestTimingClock::now();
+        active_->Publish(Stage::kUnregistering);
+    }
+
+    void AfterUnregister() noexcept {
+        if (!active_ || active_->value.unregistered) return;
+        active_->value.unregistered = RequestTimingClock::now();
+        active_->Publish(Stage::kUnregistered);
+    }
+
+    void Dispatched(bool direct) noexcept {
+        if (!active_) return;
+        active_->value.dispatched = RequestTimingClock::now();
+        active_->value.direct = direct;
+        active_->Publish(Stage::kDispatched);
+    }
+
+    void WorkerStarted() noexcept {
+        if (!active_) return;
+        active_->value.worker_started = RequestTimingClock::now();
+        active_->Publish(Stage::kWorkerStarted);
     }
 
     void ExecutionStarted() noexcept {
@@ -121,7 +165,10 @@ class RequestTimingConnection {
     }
 
   private:
-    enum class Stage { kNone, kInput, kParsed, kExecuting, kBuilt, kSending, kWritten };
+    enum class Stage {
+        kNone, kInput, kReading, kReceived, kParsed, kUnregistering, kUnregistered,
+        kDispatched, kWorkerStarted, kExecuting, kBuilt, kSending, kWritten
+    };
     struct Slot {
         ServerRequestSample value{};
         std::atomic<Stage> through{Stage::kNone};
@@ -135,7 +182,16 @@ class RequestTimingConnection {
                 sample.input = value.input;
                 sample.polled = value.polled;
             }
+            if (stage >= Stage::kReading) sample.read_started = value.read_started;
+            if (stage >= Stage::kReceived) sample.received = value.received;
             if (stage >= Stage::kParsed) sample.parsed = value.parsed;
+            if (stage >= Stage::kUnregistering) sample.unregistering = value.unregistering;
+            if (stage >= Stage::kUnregistered) sample.unregistered = value.unregistered;
+            if (stage >= Stage::kDispatched) {
+                sample.dispatched = value.dispatched;
+                sample.direct = value.direct;
+            }
+            if (stage >= Stage::kWorkerStarted) sample.worker_started = value.worker_started;
             if (stage >= Stage::kExecuting) sample.executing = value.executing;
             if (stage >= Stage::kBuilt) sample.built = value.built;
             if (stage >= Stage::kSending) sample.send_started = value.send_started;

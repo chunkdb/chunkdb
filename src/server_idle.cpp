@@ -458,7 +458,10 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
     if constexpr (Measure) {
         if (at && !connection.pending.empty()) {
             ClaimTiming(connection);
-            if (connection.request_timing) connection.request_timing->ObserveInput(*at, false);
+            if (connection.request_timing) {
+                connection.request_timing->ObserveInput(*at, false);
+                connection.request_timing->Received(*at);
+            }
         }
     }
     const auto now = [&at] {
@@ -1343,6 +1346,9 @@ bool IdleIo::Progress(ServerConnection& connection) {
     if (!Parse<Measure>(connection) || connection.phase != Phase::kInput) return true;
     if (!connection.read_ready) return true;
     connection.read_ready = false;
+    if constexpr (Measure) {
+        if (const auto& timing = connection.request_timing) timing->BeforeRead();
+    }
     const auto alive = Read(connection);
     return alive && Parse<Measure>(connection);
 }
@@ -1449,13 +1455,21 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
         PumpCredits();
     } else if (connection->phase == Phase::kReady) {
         // Out of this thread's wait before another thread can own or close the socket.
+        if constexpr (Measure) {
+            if (!connection->index_build_request && connection->request_timing)
+                connection->request_timing->BeforeUnregister();
+        }
         poller_.Remove(connection->io_token);
+        if constexpr (Measure) {
+            if (!connection->index_build_request && connection->request_timing)
+                connection->request_timing->AfterUnregister();
+        }
         if (connection->index_build_request) {
             if (server_.DispatchIndexBuild(connection)) connection.reset();
             else if (const auto stop = connection->record->statement->Complete()) ReplyStopped(*connection, *stop);
             else Reply(*connection, Protocol::Error("BUSY", "the index build executor is full",
                 {{"reason", "index_build_capacity"}}));
-        } else if (server_.DispatchClient(connection)) connection.reset();
+        } else server_.DispatchClient<Measure>(connection);
     } else if (connection->phase == Phase::kInput &&
         (connection->session.Watching())) {
         poller_.Remove(connection->io_token);

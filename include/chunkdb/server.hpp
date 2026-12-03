@@ -110,16 +110,11 @@ class ChunkServer {
     friend class FeedIo;
     friend class IdleIo;
     friend struct FeedDeliveryTestAccess;
+    friend struct WorkerState;
     struct Listener;
     struct PendingClient {
         std::shared_ptr<ServerConnection> resumed{};
         std::shared_ptr<StatementControl> statement{};
-#ifdef _WIN32
-        std::uintptr_t socket = 0;
-#else
-        int socket = -1;
-#endif
-        std::chrono::steady_clock::time_point accepted_at{};
     };
 
     ServerConfig config_;
@@ -173,10 +168,12 @@ class ChunkServer {
     // so the check before a bounded receive needs no mutex.
     std::atomic<bool> workers_short_{false};
     std::vector<std::shared_ptr<WorkerState>> worker_states_;
+    // Under pending_clients_mutex_. Plain workers waiting without a socket,
+    // most recently parked at the back. Capacity is reserved at startup.
+    std::vector<WorkerState*> parked_workers_;
     // Under pending_clients_mutex_. Each selected waiter yields one worker.
     std::vector<WorkerState*> tls_waiters_;
     std::size_t tls_yielding_workers_ = 0U;
-    std::atomic<bool> pending_queue_overload_warned_{false};
     // Connections before HELLO, by source address key.
     std::mutex handshakes_mutex_;
     std::unordered_map<std::string, std::size_t> handshakes_;
@@ -196,16 +193,8 @@ class ChunkServer {
     void IndexBuildWorkerLoop(WorkerState& worker);
 
     template <bool Measure = false, bool Spin = false>
-    bool HandleClient(
-#ifdef _WIN32
-        std::uintptr_t client_socket
-#else
-        int client_socket
-#endif
-        , const std::shared_ptr<ServerConnection>& connection
-        , WorkerState& worker
-        , bool keep_connection = true
-    );
+    bool HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,
+        bool keep_connection = true);
     enum class NextRequest { kRead, kReturn, kClose };
     // Permit one bounded plain POSIX receive or TLS readiness wait.
     // `replied` is the clock reading before the send that set the idle deadline.
@@ -219,7 +208,8 @@ class ChunkServer {
     void PublishWorkerShortageLocked() noexcept;
     bool HandOff(const std::shared_ptr<ServerConnection>& connection);
     bool ParkClient(const std::shared_ptr<ServerConnection>& connection);
-    bool DispatchClient(const std::shared_ptr<ServerConnection>& connection);
+    // Clears the I/O owner's reference once dispatched or closed.
+    template <bool Measure> void DispatchClient(std::shared_ptr<ServerConnection>& connection);
     bool DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection);
     void ReturnClient(std::shared_ptr<ServerConnection> connection);
     void CloseClient(ServerConnection& connection);

@@ -2010,6 +2010,8 @@ class QueuedOwnershipHook : public chunkdb::FeedDeliveryTestHook {
     explicit QueuedOwnershipHook(bool pause_scan) : pause_scan_(pause_scan) {}
     void Run(Point point, std::size_t value) override {
         std::unique_lock lock(mutex_);
+        if (point == Point::kBeforePendingWait) { parked_ = true; changed_.notify_all(); }
+        if (point == Point::kAfterDirectWorkerDispatch && value == target_id_) direct_ = true;
         if (point == Point::kBeforeStatementStart && !worker_) {
             report_("statement worker: entered queued statement barrier");
             worker_ = true; changed_.notify_all();
@@ -2031,6 +2033,7 @@ class QueuedOwnershipHook : public chunkdb::FeedDeliveryTestHook {
         chunkdb::test::FeedPhaseWatchdog::Phase("hook: wait for queued statement worker");
         Wait([&] { return worker_; });
     }
+    void WaitParked() { Wait([&] { return parked_; }); }
     void WaitIo() {
         chunkdb::test::FeedPhaseWatchdog::Phase("hook: wait for queued reply barrier in idle I/O");
         Wait([&] { return io_; });
@@ -2040,6 +2043,7 @@ class QueuedOwnershipHook : public chunkdb::FeedDeliveryTestHook {
         Wait([&] { return drained_; });
     }
     void SetTarget(std::uint64_t id) { std::lock_guard lock(mutex_); target_id_ = id; }
+    bool WasDirect() { std::lock_guard lock(mutex_); return direct_; }
     void ReleaseWorker() { { std::lock_guard lock(mutex_); release_worker_ = true; } changed_.notify_all(); }
     void ReleaseIo() { { std::lock_guard lock(mutex_); release_io_ = true; } changed_.notify_all(); }
   private:
@@ -2048,6 +2052,7 @@ class QueuedOwnershipHook : public chunkdb::FeedDeliveryTestHook {
         assert(changed_.wait_for(lock, std::chrono::seconds(10), predicate));
     }
     bool pause_scan_, worker_ = false, io_ = false, refused_ = false, drained_ = false, release_worker_ = false, release_io_ = false;
+    bool parked_ = false, direct_ = false;
     std::uint64_t target_id_ = 0U;
     std::mutex mutex_;
     std::condition_variable changed_;
@@ -2063,9 +2068,12 @@ void TestExpiredQueueRetainsTransportOwner() {
     target.SendLine("HELLO 3 WITH statement_timeout_ms=1000");
     const auto hello = ReadHelloReply(target);
     const auto id = std::stoull(hello.at("connection_id"));
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    hook.SetTarget(id);
+    chunkdb::FeedDeliveryTestAccess::SetPendingObserverHook(*harness.server, &hook);
+    hook.WaitParked();
     target.SendLine("PING");
     hook.WaitWorker(); hook.WaitIo();
+    assert(hook.WasDirect());
     const auto statement = chunkdb::FeedDeliveryTestAccess::CurrentStatement(*harness.server, id);
     assert(statement && statement->deadline());
     std::mutex deadline_mutex;
@@ -3495,8 +3503,10 @@ void TestStalledReplyReleasesWorker(bool tls) {
 // tell it that space returned.
 class RefusedDispatchHook : public chunkdb::FeedDeliveryTestHook {
   public:
-    void Run(Point point, std::size_t) override {
+    void Run(Point point, std::size_t value) override {
         std::unique_lock lock(mutex_);
+        if (point == Point::kBeforePendingWait) parked_ = true;
+        if (point == Point::kAfterDirectWorkerDispatch) { ++direct_count_; direct_id_ = value; }
         if (point == Point::kIdleQueueBackpressure) ++refusals_;
         if (point == Point::kAfterStatementQueued) ++queued_;
         if (point == Point::kBeforeWorkerHandle && !entered_) {
@@ -3515,6 +3525,7 @@ class RefusedDispatchHook : public chunkdb::FeedDeliveryTestHook {
         assert(changed_.wait_for(lock, std::chrono::seconds(10), predicate));
     }
     void WaitEntered() { Wait([&] { return entered_; }); }
+    void WaitParked() { Wait([&] { return parked_; }); }
     void WaitQueued() { Wait([&] { return queued_ >= 2U; }); }
     void WaitRefused() { Wait([&] { return refusals_ >= 1U; }); }
     void Release() {
@@ -3522,10 +3533,17 @@ class RefusedDispatchHook : public chunkdb::FeedDeliveryTestHook {
         changed_.notify_all();
     }
     bool RefusedAgain() { std::lock_guard lock(mutex_); return held_ && refused_again_; }
+    bool OnlyDirectDispatchWas(std::uint64_t id) {
+        std::lock_guard lock(mutex_);
+        return direct_count_ == 1U && direct_id_ == id;
+    }
   private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::size_t refusals_ = 0U, queued_ = 0U, base_ = 0U;
+    std::size_t direct_count_ = 0U;
+    std::uint64_t direct_id_ = 0U;
+    bool parked_ = false;
     bool entered_ = false, released_ = false, held_ = false, refused_again_ = false;
 };
 
@@ -3536,16 +3554,20 @@ void TestRefusedDispatchWakesAfterPop() {
     ServerHarness harness("refused-dispatch-pop", BaseStoreConfig(),
         chunkdb::EngineConfig{.require_auth = false}, config);
     struct Release { RefusedDispatchHook& hook; ~Release() { hook.Release(); } } release{hook};
-    RawClient busy("127.0.0.1", harness.port); (void)HelloId(busy);
+    RawClient busy("127.0.0.1", harness.port); const auto busy_id = HelloId(busy);
     RawClient queued("127.0.0.1", harness.port); (void)HelloId(queued);
     RawClient refused("127.0.0.1", harness.port); (void)HelloId(refused);
-    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    chunkdb::FeedDeliveryTestAccess::SetPendingObserverHook(*harness.server, &hook);
+    hook.WaitParked();
     busy.SendLine("PING");
     hook.WaitEntered();
     queued.SendLine("PING");
     hook.WaitQueued();
     refused.SendLine("PING");
     hook.WaitRefused();
+    // Only the first request had a parked worker. The second filled the
+    // one-entry FIFO, so the third must wait for that worker to pop it.
+    assert(hook.OnlyDirectDispatchWas(busy_id));
     hook.Release();
     assert(busy.ReadLine() == "+PONG\r\n");
     assert(queued.ReadLine() == "+PONG\r\n");

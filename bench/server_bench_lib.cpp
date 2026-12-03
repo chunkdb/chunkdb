@@ -1986,7 +1986,14 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
     };
     if (s.input) out << " server_input_source=" << (s.polled ? "poll_ready" : "recv_return");
     mark("server_input_us", s.input);
+    mark("server_read_start_us", s.read_started);
+    mark("server_recv_return_us", s.received);
     mark("server_parsed_us", s.parsed);
+    mark("server_unregister_start_us", s.unregistering);
+    mark("server_unregister_return_us", s.unregistered);
+    if (s.dispatched) out << " server_dispatch_route=" << (s.direct ? "direct" : "fifo");
+    mark("server_dispatch_us", s.dispatched);
+    mark("server_worker_start_us", s.worker_started);
     mark("server_execution_start_us", s.executing);
     mark("server_reply_built_us", s.built);
     mark("server_send_start_us", s.send_started);
@@ -2006,6 +2013,9 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         "server_write_return_to_client_first_byte", "client_first_byte_to_validation", "client_send_to_validation",
         "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
         "server_successful_send_syscall",
+        "server_poll_ready_to_read_begin", "server_read_begin_to_recv_return", "server_poll_recv_return_to_parsed",
+        "server_parsed_to_unregister_begin", "server_poller_unregister", "server_unregister_to_dispatch",
+        "server_direct_dispatch_to_worker_start", "server_fifo_dispatch_to_worker_start", "server_worker_start_to_execution",
     };
     std::array<std::vector<double>, names.size()> stages;
     const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
@@ -2032,6 +2042,14 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
             add(12, c.send_return, c.validated);
             add(13, s.built, s.send_started);
             add(14, s.write_attempt, s.written);
+            add(15, s.input, s.read_started);
+            add(16, s.read_started, s.received);
+            add(17, s.received, s.parsed);
+            add(18, s.parsed, s.unregistering);
+            add(19, s.unregistering, s.unregistered);
+            add(20, s.unregistered, s.dispatched);
+            add(s.direct ? 21 : 22, s.dispatched, s.worker_started);
+            add(23, s.worker_started, s.executing);
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }

@@ -55,12 +55,45 @@ If a measured client fails, stderr includes the error, the available stage distr
 | `client_send_to_validation` | Before the first send → that same post-validation timestamp, paired per request. The legacy `latency_ms` uses send completion as its start. |
 | `client_send_to_server_poll_ready` / `client_send_to_server_recv_return` | Client send start → the corresponding server input observation. Captures time before server parsing, including socket delivery and the wait for the server thread to run. |
 | `server_write_return_to_client_first_byte` | Server send return → first successful client recv return. Can be negative when the peer receives before the sending thread returns. |
+| `server_poll_ready_to_read_begin` | Poller result observed → `IdleIo` is about to read, including the service pass before the connection is visited |
+| `server_read_begin_to_recv_return` | Before the first read attempt on `IdleIo` → its first positive receive timestamp, including line-credit acquisition |
+| `server_poll_recv_return_to_parsed` | Positive receive → parsed, including the buffer copy, line classification and framing |
+| `server_parsed_to_unregister_begin` | Parsed → before the first poller removal, including statement admission and publication |
+| `server_poller_unregister` | First poller removal call → return, including the registration lookup and `epoll_ctl(DEL)` on Linux when registered |
+| `server_unregister_to_dispatch` | Poller removal returns → a worker assignment or FIFO entry is published, including any wait for queue space |
+| `server_direct_dispatch_to_worker_start` / `server_fifo_dispatch_to_worker_start` | Dispatch publication → the selected worker has acquired the statement and `StatementControl::Start` succeeds. This includes notification, scheduling, mutex reacquisition and statement start. |
+| `server_worker_start_to_execution` | Successful statement start → engine entry, including running-state publication and the reply reservation |
 
 A blocked worker's kernel socket-ready instant is invisible to this userspace trace. Its recv-return timestamp reuses the input-deadline clock. The reactor timestamp is after the poller has decoded the readiness batch. Those paired endpoints bracket the total input delay. A separate Linux socket and scheduler trace can partition TCP time, wake-to-run time and syscall work. On Linux a syscall trace can include `sendto,recvfrom,epoll_wait,epoll_ctl,futex,fcntl,setsockopt,write,fdatasync,fsync`. Count application and wake sockets separately and exclude setup and cleanup. Scheduler wake/switch events are needed to quantify runnable delay. Keep those traces out of the throughput runs.
 
 The server selects its timing variant once per owner thread at startup. With timing enabled, each measured connection has a preallocated sample buffer. The poll path samples the clock on ready batches. Sampled requests publish timestamps as stages finish and signal completion after the first positive write. These probes can influence the next request. With timing disabled, the request path performs zero extra timing checks, locking, heap allocations, syscalls or clock reads. Each connection carries a timing pointer and flag.
 
 Start the ordinary before/after budget comparison with timing disabled, identical world/canvas/simulation workloads, and the supplied 10-run settings. Use separate sampled runs to explain the result. For #144 pair ordinary and slow windows with the existing CPU, context-switch, machine I/O-wait/dirty/writeback, engine WAL/checkpoint and version-clock counters. Compare the raw run totals and the sampled stage tails. Quiet runs can help establish the cost of parking. Attribution depends on the Linux measurements.
+
+### Paced handoff pairs
+
+The existing external 50-client pairs show a world median increase from about 103 µs to 159–161 µs after the readiness change. Those reports contain end-to-end latency and throughput. The stage trace below is needed to attribute the increase.
+
+Use the [external depth-one pairs](REQUEST_IO.md#depth-one-handoff-pairs) for the end-to-end comparison. For attribution, run the parent (`2c2fc5ee`) and candidate Release benchmark binaries in spawn mode, alternating builds. Each driver starts the server from its own build. Keep the seed, compiler, run count and machine fixed.
+
+```bash
+trace=(--server-mode spawn --port 0 --tests world,canvas,simulation
+       --clients 50 --server-workers 50 --requests 200000 --pipeline 1
+       --keyspace 512 --seed 1337 --request-gap-ms 10 --durability-mode relaxed
+       --io-timeout-ms 5000 --log-level error --request-timing 64
+       --system-stats --report-cpu --output json)
+"$BASE_BENCH" "${trace[@]}" > main-paced-stages.json
+"$CANDIDATE_BENCH" "${trace[@]}" > direct-paced-stages.json
+```
+
+Compare the parent and candidate on the common `client_send_to_server_poll_ready`, `server_poll_ready_to_parsed` and `server_parsed_to_execution` intervals. For candidate results, check the direct and FIFO sample counts, then inspect the splits for poller service, framing, unregister, dispatch and worker start. The parent binary reports the aggregate stages. For a stage-for-stage comparison, use the same timing probes in a parent build with FIFO dispatch and run the same command. Repeat without `--request-gap-ms 10` to see how often the continuously cycling clients avoid dispatch. Compare percentiles for the same interval across paired runs. The sum of stage percentiles can differ from the percentile of the whole request.
+
+On Linux, use a separate, shorter trace to confirm whether `EPOLL_CTL_ADD` finishes during the gap, and to see whether `EPOLL_CTL_DEL` is followed by a condition-variable wake. For this diagnostic, replace `--requests 200000` in `trace` with `--requests 5000` and run the following command for each build under comparison. Use `perf sched record -- ...` and `perf sched timehist` separately if the dispatch-to-worker interval warrants isolating runnable delay.
+
+```bash
+strace -f -ttt -T -yy -e trace=epoll_wait,epoll_ctl,recvfrom,sendto,futex \
+  -o "${LABEL}-paced-sockets.log" "$TRACE_BENCH" "${trace[@]}"
+```
 
 ## First change and remaining waits
 

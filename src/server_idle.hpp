@@ -3,6 +3,7 @@
 #include "backup.hpp"
 #include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/server.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
@@ -94,9 +95,12 @@ struct PipelineReply {
 inline constexpr std::size_t kWorkerReceiveWaitMs = 2U;
 
 struct WorkerState {
-    // Guarded by pending_clients_mutex_. A worker holding a connection
-    // does not count toward free_workers_.
+    // Worker only. This worker's connection does not count toward free_workers_.
     bool holding = false;
+    // Plain workers wait on this condition when they have no connection.
+    // The handoff slot and the wait predicate share pending_clients_mutex_.
+    std::condition_variable pending_ready{};
+    ChunkServer::PendingClient assigned{};
     // Only ordinary workers on a TLS listener have a private wake channel.
     std::optional<server_detail::SocketPoller> tls_poller{};
     // Guarded by pending_clients_mutex_. During an armed wait, an absent

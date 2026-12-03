@@ -326,19 +326,24 @@ void TestRequestTiming() {
     assert(report.request_timing_every == 2U && report.results.size() == 3U);
     for (const auto& result : report.results) {
         assert(result.completed_requests == 11U && result.max_in_flight == 1U);
-        assert(result.request_stages.size() == 15U);
+        assert(result.request_stages.size() == 24U);
         const auto& poll = result.request_stages[0];
         const auto& recv = result.request_stages[1];
         assert(poll.name == "server_poll_ready_to_parsed" && recv.name == "server_recv_return_to_parsed");
         // The first request of client zero is sampled and follows HELLO on IdleIo.
         assert(poll.samples > 0U && poll.samples + recv.samples == 5U);
-        for (const auto& stage : result.request_stages) {
+        for (std::size_t i = 0; i < result.request_stages.size(); ++i) {
+            const auto& stage = result.request_stages[i];
             assert(std::isfinite(stage.p50_us) && std::isfinite(stage.p99_us) && stage.p99_us >= stage.p50_us);
             if (stage.name != "server_write_return_to_client_first_byte") assert(stage.p50_us >= 0.0);
-            if (stage.name != poll.name && stage.name != recv.name &&
+            if (i < 15U && stage.name != poll.name && stage.name != recv.name &&
                 stage.name != "client_send_to_server_poll_ready" && stage.name != "client_send_to_server_recv_return")
                 assert(stage.samples == 5U); // floor(6 / 2) + floor(5 / 2) paired samples.
         }
+        assert(result.request_stages[15].samples <= poll.samples);
+        assert(result.request_stages[16].samples == result.request_stages[17].samples);
+        assert(result.request_stages[21].samples + result.request_stages[22].samples == result.request_stages[23].samples);
+        assert(result.request_stages[19].samples == result.request_stages[23].samples);
         assert(result.request_stages[6].samples == poll.samples && result.request_stages[7].samples == recv.samples);
         const auto& first_byte = result.request_stages[5];
         const auto& validation = result.request_stages[9];
@@ -363,6 +368,13 @@ void TestRequestTiming() {
     assert(std::abs(stages[12].p50_us - result.latency_p50_ms * 1000.0) < 1e-6);
     assert(std::abs(stages[10].p50_us - stages[11].p50_us - stages[12].p50_us) < 1e-6);
     assert(std::abs(stages[4].p50_us - stages[13].p50_us - stages[14].p50_us) < 1e-6);
+    for (std::size_t i = 15U; i < 21U; ++i) assert(stages[i].samples == 1U);
+    assert(stages[21].name == "server_direct_dispatch_to_worker_start");
+    assert(stages[22].name == "server_fifo_dispatch_to_worker_start");
+    assert(stages[21].samples + stages[22].samples == 1U && stages[23].samples == 1U);
+    assert(std::abs(stages[0].p50_us - stages[15].p50_us - stages[16].p50_us - stages[17].p50_us) < 1e-6);
+    assert(std::abs(stages[2].p50_us - stages[18].p50_us - stages[19].p50_us - stages[20].p50_us -
+        stages[21].p50_us - stages[22].p50_us - stages[23].p50_us) < 1e-6);
 }
 
 void TestReceiveSpinOptions() {

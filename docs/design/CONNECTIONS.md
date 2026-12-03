@@ -15,6 +15,7 @@ The heap holds only the earliest deadline for each connection, and the portable 
 A connection waiting for nothing on its socket (queued for a worker, waiting for credit, or holding a delayed login reply) leaves the poller until its interest returns.
 The socket is removed from the readiness poller before a handoff to a worker or the feed owner.
 A statement worker receives a fully framed request and returns the resulting output continuation.
+For plain TCP, the I/O owner assigns that request to a parked statement worker when one is available. Otherwise the request enters the bounded FIFO. A worker parked for an assignment holds no socket. The assigned statement still races cancellation and timeout at statement start, just like a statement in the FIFO.
 Buffered complete requests retain their worker while bounded input and output credit remains available.
 After a reply, a plain POSIX worker may make one blocking receive with a 2 ms socket timeout while no queued request needs it. It keeps the socket in that mode only while it owns the connection. KILL, shutdown and queued work published after the receive starts can take effect when it returns, subject to kernel timer rounding or the one statement just received.
 After a TLS reply, a worker with no buffered input and enough idle-deadline margin can wait once for read readiness with a 2 ms poll timeout. It keeps the TLS socket nonblocking. Dispatch signals a waiting worker when queued work needs one, and shutdown signals all TLS waiters. The worker also checks KILL around the wait. Plain Windows sockets hand off without a blocking receive.
@@ -165,4 +166,4 @@ An oversized session listing must explicitly refuse instead of hiding entries.
 User tests cover drop/recreate during authentication, admission races, rate-window boundaries, unchanged limits and exact ticket release.
 The complete platform suites and independent review precede review readiness.
 Hot-path budgets use paired runs and same-window noise controls on the measurement server, with scheduling and enabled-limit costs measured separately.
-See the [depth-one plain, paced and TLS pairs](REQUEST_IO.md#method) for the handoff measurements.
+See the [depth-one plain, paced and TLS pairs](REQUEST_IO.md#depth-one-handoff-pairs) for the handoff measurements.
