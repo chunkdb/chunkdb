@@ -90,13 +90,18 @@ struct PipelineReply {
     bool failed = false;
 };
 
-// The bound of a worker's one receive after a reply on a plain POSIX socket.
+// The bound of a worker's plain POSIX receive or TLS wait after a reply.
 inline constexpr std::size_t kWorkerReceiveWaitMs = 2U;
 
 struct WorkerState {
     // Guarded by pending_clients_mutex_. A worker holding a connection
     // does not count toward free_workers_.
     bool holding = false;
+    // Only ordinary workers on a TLS listener have a private wake channel.
+    std::optional<server_detail::SocketPoller> tls_poller{};
+    // Guarded by pending_clients_mutex_. During an armed wait, an absent
+    // index means dispatch has selected this worker to yield.
+    std::optional<std::size_t> tls_wait_index{};
 };
 
 // Owns transport phases; statement workers receive only complete requests.

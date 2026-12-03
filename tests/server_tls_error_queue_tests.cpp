@@ -172,6 +172,53 @@ void PriorThreadErrorDoesNotEndWrite(Transport& transport) {
     assert(count == reply.size() && reply == connection.response);
 }
 
+void ReadAheadSurvivesReply(Transport& transport, bool split_record) {
+    TlsPair pair(transport);
+    SSL_set_read_ahead(pair.server.get(), 1);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    constexpr std::string_view hello = "HELLO 3\r\n";
+    const auto bytes = static_cast<int>(hello.size());
+    assert(SSL_write(pair.client.get(), hello.data(), bytes) == bytes);
+    assert(SSL_write(pair.client.get(), hello.data(), bytes) == bytes);
+    auto* input = SSL_get_rbio(pair.server.get());
+    auto* output = SSL_get_wbio(pair.client.get());
+    char last_byte{};
+    if (split_record) {
+        // Deliver both encrypted records except for the last byte of the second.
+        std::string records(BIO_ctrl_pending(input), '\0');
+        std::size_t count = 0U;
+        assert(records.size() > 1U);
+        assert(BIO_read_ex(input, records.data(), records.size(), &count) == 1 && count == records.size());
+        last_byte = records.back();
+        records.pop_back();
+        assert(BIO_write_ex(output, records.data(), records.size(), &count) == 1 && count == records.size());
+    }
+    connection.read_ready = true;
+    assert(IdleTransportTestAccess::Progress(transport.io, connection));
+    assert(connection.phase == Phase::kReply && connection.session.greeted);
+    assert(BIO_ctrl_pending(input) == 0U && SSL_pending(pair.server.get()) == 0);
+    assert(SSL_has_pending(pair.server.get()) != 0 && connection.read_ready);
+
+    // Exercise the write-to-input transition independently of the read hint.
+    connection.read_ready = false;
+    assert(IdleTransportTestAccess::Progress(transport.io, connection));
+    assert(connection.phase == Phase::kInput && connection.read_ready);
+    assert(IdleTransportTestAccess::Progress(transport.io, connection));
+    if (split_record) {
+        assert(connection.phase == Phase::kInput && connection.io_wait == POLLIN);
+        assert(connection.record_deadline && connection.input_deadline && !connection.read_ready);
+        assert(SSL_has_pending(pair.server.get()) != 0 && BIO_ctrl_pending(input) == 0U);
+        std::size_t count = 0U;
+        assert(BIO_write_ex(output, &last_byte, 1U, &count) == 1 && count == 1U);
+        connection.read_ready = true; // The transport has reported readability for the remainder.
+        assert(IdleTransportTestAccess::Progress(transport.io, connection));
+        assert(!connection.record_deadline && !connection.input_deadline);
+    }
+    assert(connection.phase == Phase::kReply);
+    assert(connection.response.find("HELLO was already sent on this connection") != std::string::npos);
+}
+
 void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
     TlsPair pair(transport);
     pair.FinishHandshake();
@@ -255,7 +302,9 @@ int main(int argc, char** argv) {
     PriorThreadErrorDoesNotEndRead(transport, true);
     PriorThreadErrorDoesNotEndRead(transport, false);
     PriorThreadErrorDoesNotEndWrite(transport);
+    ReadAheadSurvivesReply(transport, false);
+    ReadAheadSurvivesReply(transport, true);
     ExpiredFrameRefusesReadableRemainder(transport);
     WriteTimeoutCountsCompletedTlsRecord(transport);
-    std::puts("TLS transport passed: error queue, late frame refusal and record write progress");
+    std::puts("TLS transport passed: error queue, buffered reads, late frame refusal and record write progress");
 }

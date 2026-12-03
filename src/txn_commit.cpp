@@ -29,6 +29,7 @@
 #include "txn_block_rows.hpp"
 #include "txn_block_stage.hpp"
 #include "wal_writer.hpp"
+#include "wal_path.hpp"
 #include "change_feed.hpp"
 #include "feature_flags.hpp"
 #include "feed_prefix.hpp"
@@ -323,8 +324,8 @@ void ChunkStore::AppendTxnFrameLocked(
     const std::vector<std::uint8_t>& bytes,
     bool new_wal,
     bool& artifact_touched) {
-    // The rollback boundary initialized the path and flushed any older batch.
-    const auto& wal_path = chunk->wal_path;
+    const WalPathBuffer wal_buffer(data_dir_, geometry_, chunk_coord);
+    const auto wal_path = WalPathName(wal_buffer);
     std::filesystem::path wal_parent;
     std::span<const std::uint8_t> header;
     if (new_wal) {
@@ -334,7 +335,16 @@ void ChunkStore::AppendTxnFrameLocked(
     }
     constexpr auto kind = WalAppendKind::kTransaction;
     WalAppendStream stream;
-    OpenWalAppendFile(chunk_coord, stream, wal_path, new_wal, kind, artifact_touched, header);
+#ifdef _WIN32
+    // Windows verifies the parent volume's ACL support even on an open of an
+    // existing WAL. Supply the parent without constructing an owning WAL path.
+    if (!new_wal) wal_parent = wal_path.parent_path();
+    const auto* known_parent = &wal_parent;
+#else
+    const auto* known_parent = new_wal ? &wal_parent : nullptr;
+#endif
+    OpenWalAppendFile(chunk_coord, stream, wal_path, new_wal, kind, artifact_touched, header,
+        known_parent);
     AppendWalRecords(stream, wal_path, bytes, kind);
     SyncWalAppend(wal_path, new_wal ? &wal_parent : nullptr);
     if (new_wal) chunk->wal_header_written = true;
@@ -818,11 +828,13 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         auto& change = changes[i];
         const auto& chunk = change.target->chunk;
         // The shared pool may be full of streams of chunks this commit holds.
-        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
+        const WalPathBuffer wal_buffer(data_dir_, geometry_, change.target->coord);
+        const auto wal_path = WalPathName(wal_buffer);
+        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true, wal_path);
         // The commit appends through a stream of its own, and the pool gets
         // the slot back.
         CloseWalAppendStream(chunk);
-        change.boundary = CurrentWalFileSize(chunk);
+        change.boundary = CurrentWalFileSize(*chunk, wal_path);
         change.before_count = chunk->present_blocks;
         change.new_wal = change.boundary == 0U || !chunk->wal_header_written;
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_BOUNDARY_FAIL_ONCE")) {
@@ -968,8 +980,8 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
                 break;
             }
             auto& change = changes[i];
-            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes, change.new_wal,
-                change.append_started);
+            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes,
+                change.new_wal, change.append_started);
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
@@ -1032,7 +1044,9 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
                 continue;
             }
             try {
-                TruncateWalTail(change.target->coord, change.target->chunk, change.boundary, /*force_sync=*/true);
+                const WalPathBuffer wal_buffer(data_dir_, geometry_, change.target->coord);
+                TruncateWalTail(change.target->coord, change.target->chunk, change.boundary, /*force_sync=*/true,
+                    WalPathName(wal_buffer));
             } catch (const std::exception& truncate_error) {
                 repair_error = truncate_error.what();
                 break;

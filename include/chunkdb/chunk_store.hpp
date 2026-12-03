@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -43,6 +44,9 @@
 #include "chunkdb/wal_append_stream.hpp"
 
 namespace chunkdb {
+
+class NativeFilePath;
+class WalPathBuffer;
 
 class ChangeFeed;
 class SnapshotGenerationMapping;
@@ -1601,22 +1605,18 @@ class ChunkStore {
         bool wal_boundary_durable = false;
         std::vector<std::uint8_t> wal_batch;
         std::vector<std::uint8_t> scratch_before;
-        std::filesystem::path wal_path;
-        // Held by pointer, not by value: an inline std::ofstream costs 568 B
-        // inside every resident chunk plus the ~4 KiB stream buffer libc++
-        // allocates in the basic_filebuf constructor - before the stream is
-        // ever opened. Sparse workloads keep the overwhelming majority of
-        // resident chunks with no open WAL stream (the pool caps open streams
-        // at max_open_wal_streams anyway), so both costs are paid lazily:
-        // EnsureWalAppendStream creates it, CloseWalAppendStream destroys it.
-        // Created, dereferenced and destroyed only under `mutex`, exactly
-        // like the inline member it replaces.
-        std::unique_ptr<WalAppendStream> wal_append_stream;
+        // Pool retirement and checkpoint close release the stream and its
+        // POSIX stdio buffer. A flush supplies the path independently.
+        std::unique_ptr<WalAppendStream> wal_append_stream{};
+        // A replay or earlier WAL operation can require probing for a
+        // rollback baseline even when the stream is closed or the header
+        // flag is clear. Fresh pooled appends can skip the size probe.
+        bool wal_size_needs_probe = false;
         bool wal_header_written = false;
         // Mirrors WalAppendStreamOpen(*this). Written only under `mutex`;
         // atomic because the shared WAL stream pool reads it for other chunks
         // (of any store) under its own mutex alone, where touching the
-        // ofstream - or the pointer to it - is a race.
+        // stream or the pointer to it is a race.
         std::atomic<bool> wal_stream_initialized{false};
 
         std::atomic<std::uint64_t> last_access_tick{0};
@@ -1714,6 +1714,9 @@ class ChunkStore {
     bool coordinate_index_complete_ = false;
     std::vector<ChunkCoord> coordinate_startup_candidates_;
     std::filesystem::path data_dir_;
+#ifdef _WIN32
+    std::string data_dir_narrow_{};
+#endif
     DurabilityMode durability_mode_;
     AccessMode access_mode_;
     bool allow_multiple_processes_;
@@ -2027,7 +2030,6 @@ class ChunkStore {
         std::size_t wal_bytes = 0;
         bool deferred_wal_compaction = false;
         bool wal_header_written = false;
-        std::filesystem::path wal_path;
         ChunkVars vars{};
         std::shared_ptr<const ChunkColumnState> chunk_columns{};
         // Read-only stores: the stable snapshot generation the files were
@@ -2303,7 +2305,7 @@ class ChunkStore {
         VarUpdate var_update,
         std::shared_ptr<const ChunkColumnState> chunk_columns = {}, bool force_write = false);
 
-    void NoteUnsyncedFile(const std::filesystem::path& path);
+    void NoteUnsyncedFile(NativeFilePath path);
     void NoteUnsyncedDir(const std::filesystem::path& path);
     // Keeps the unsynced set within unsynced_limit_. Requires unsynced_mutex_.
     void LimitUnsyncedLocked();
@@ -2348,14 +2350,16 @@ class ChunkStore {
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
     enum class WalFlushMode { kLive, kOrdinary, kConditional, kEviction, kClose };
+    [[nodiscard]] NativeFilePath WalPathName(const WalPathBuffer& buffer) const noexcept;
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool force_sync,
         bool allow_pool = true,
-        WalFlushMode mode = WalFlushMode::kLive);
+        WalFlushMode mode = WalFlushMode::kLive,
+        const NativeFilePath* known_path = nullptr);
     static void SyncRemovedWalDirectory(
-        const std::filesystem::path& wal_path,
+        NativeFilePath wal_path,
         bool inject_failure = false);
     // Before a conditional write or a transaction names the WAL's size as a
     // rollback boundary: writes the chunk's batch with a sync and, unless
@@ -2369,20 +2373,21 @@ class ChunkStore {
     void MakeWalBoundaryDurableLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        bool own_stream);
+        bool own_stream,
+        NativeFilePath wal_path);
     // Removes `files` and `dirs` from the unsynced set for a caller that
     // syncs them itself; returns those that were in it. They stay in flight,
     // and every barrier drain includes them, until FinishForgottenUnsynced.
     [[nodiscard]] UnsyncedArtifacts ForgetUnsynced(
-        const std::vector<std::filesystem::path>& files,
-        const std::vector<std::filesystem::path>& dirs);
+        std::initializer_list<NativeFilePath> files,
+        std::initializer_list<std::reference_wrapper<const std::filesystem::path>> dirs);
     // Ends the caller's own sync of `forgotten`: they are no longer in
     // flight and, if `restore` is set, are tracked again.
     void FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool restore);
     // Adds `artifacts` to the unsynced set. Requires unsynced_mutex_.
     void InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts);
     [[nodiscard]] std::uint64_t CurrentWalFileSize(
-        const std::shared_ptr<RegularChunk>& chunk) const;
+        const RegularChunk& chunk, NativeFilePath wal_path) const;
     // Truncates the chunk's WAL file back to `committed_size` bytes (removing
     // records appended by a failed mutation) and re-syncs it in synced modes.
     // A committed_size of zero removes the WAL file entirely.
@@ -2390,7 +2395,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         std::uint64_t committed_size,
-        bool force_sync);
+        bool force_sync,
+        NativeFilePath wal_path);
     [[nodiscard]] std::filesystem::path WriteConditionalRollbackIntent(
         const ChunkCoord& chunk_coord,
         RegularChunk& chunk,
@@ -2417,22 +2423,24 @@ class ChunkStore {
     void OpenWalAppendFile(
         const ChunkCoord& chunk_coord,
         WalAppendStream& stream,
-        const std::filesystem::path& path,
+        NativeFilePath path,
         bool first_create,
         WalAppendKind kind,
         bool& artifact_touched,
-        std::span<const std::uint8_t> inline_header = {});
+        std::span<const std::uint8_t> inline_header = {},
+        const std::filesystem::path* known_parent = nullptr);
     void AppendWalRecords(
         WalAppendStream& stream,
-        const std::filesystem::path& path,
+        NativeFilePath path,
         std::span<const std::uint8_t> bytes,
         WalAppendKind kind);
     static void SyncWalAppend(
-        const std::filesystem::path& path,
+        NativeFilePath path,
         const std::filesystem::path* new_wal_parent);
     void EnsureWalAppendStream(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
+        NativeFilePath path,
         bool& first_create,
         std::filesystem::path& wal_parent,
         bool& artifact_touched);

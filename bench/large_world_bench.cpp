@@ -804,7 +804,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
 
 #ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
 struct HeapSample {
-    chunkdb::bench::HeapCounters heap{};
+    chunkdb::bench::HeapSnapshot heap{};
     std::size_t loaded_chunks = 0;
     std::uint64_t open_wal_streams = 0;
     std::uint64_t checkpoints = 0;
@@ -813,30 +813,45 @@ struct HeapSample {
 HeapSample SampleHeap(const chunkdb::ChunkStore& store) {
     const auto stats = store.RuntimeStats();
     return {
-        .heap = chunkdb::bench::ReadHeapCounters(),
+        .heap = chunkdb::bench::ReadHeapSnapshot(),
         .loaded_chunks = store.ApproxLoadedChunkCount(),
         .open_wal_streams = stats.open_wal_streams,
         .checkpoints = stats.checkpoints,
     };
 }
 
-void PrintHeapSample(const HeapSample& sample, std::uint64_t baseline_bytes) {
+void PrintHeapBytesPerChunk(std::uint64_t bytes, std::uint64_t baseline_bytes, std::size_t chunks) {
+    if (chunks == 0) {
+        std::cout << "null";
+    } else {
+        const double growth = bytes >= baseline_bytes ? static_cast<double>(bytes - baseline_bytes)
+                                                      : -static_cast<double>(baseline_bytes - bytes);
+        std::cout << growth / static_cast<double>(chunks);
+    }
+}
+
+void PrintHeapSample(const HeapSample& sample, const HeapSample& baseline) {
+    const auto& total = sample.heap.total;
     std::cout << "{\"loaded_chunks\":" << sample.loaded_chunks
               << ",\"open_wal_streams\":" << sample.open_wal_streams
               << ",\"checkpoints\":" << sample.checkpoints
-              << ",\"live_heap_bytes\":" << sample.heap.live_bytes
-              << ",\"live_allocations\":" << sample.heap.live_allocations
-              << ",\"total_allocations\":" << sample.heap.total_allocations
+              << ",\"live_heap_bytes\":" << total.live_bytes
+              << ",\"live_allocations\":" << total.live_allocations
+              << ",\"total_allocations\":" << total.total_allocations
               << ",\"live_heap_bytes_per_chunk\":";
-    if (sample.loaded_chunks == 0) {
-        std::cout << "null";
-    } else {
-        const auto bytes = sample.heap.live_bytes;
-        const double growth = bytes >= baseline_bytes ? static_cast<double>(bytes - baseline_bytes)
-                                                      : -static_cast<double>(baseline_bytes - bytes);
-        std::cout << growth / static_cast<double>(sample.loaded_chunks);
+    PrintHeapBytesPerChunk(total.live_bytes, baseline.heap.total.live_bytes, sample.loaded_chunks);
+    std::cout << ",\"by_tag\":{";
+    for (std::size_t i = 0; i < chunkdb::bench::kHeapTagNames.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        const auto& counters = sample.heap.by_tag[i];
+        std::cout << '"' << chunkdb::bench::kHeapTagNames[i] << "\":{\"live_heap_bytes\":" << counters.live_bytes
+                  << ",\"live_allocations\":" << counters.live_allocations
+                  << ",\"total_allocations\":" << counters.total_allocations
+                  << ",\"live_heap_bytes_per_chunk\":";
+        PrintHeapBytesPerChunk(counters.live_bytes, baseline.heap.by_tag[i].live_bytes, sample.loaded_chunks);
+        std::cout << '}';
     }
-    std::cout << '}';
+    std::cout << "}}";
 }
 
 void RunHeapRepeat(const Args& args, std::size_t run) {
@@ -866,11 +881,11 @@ void RunHeapRepeat(const Args& args, std::size_t run) {
 
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
               << "{\"run\":" << run << ",\"durability\":\"" << args.durability_name << "\",\"baseline\":";
-    PrintHeapSample(baseline, baseline.heap.live_bytes);
+    PrintHeapSample(baseline, baseline);
     std::cout << ",\"after_load\":";
-    PrintHeapSample(loaded, baseline.heap.live_bytes);
+    PrintHeapSample(loaded, baseline);
     std::cout << ",\"after_checkpoint\":";
-    PrintHeapSample(checkpointed, baseline.heap.live_bytes);
+    PrintHeapSample(checkpointed, baseline);
     std::cout << "}\n";
 }
 #endif
