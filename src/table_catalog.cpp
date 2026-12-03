@@ -246,6 +246,7 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.byte_limits = config.byte_limits;
     catalog.query_limits = config.query_limits;
     catalog.measure_wal_durability = config.measure_wal_durability;
+    catalog.shared_durability_segment_bytes = config.shared_durability_segment_bytes;
     return catalog;
 }
 
@@ -1441,6 +1442,7 @@ TableCatalog::TableCatalog(CatalogConfig config) : TableCatalog(std::move(config
 TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook)
     : config_(std::move(config)) {
     RequireValidQueryLimits(config_.query_limits);
+    RequireValidSharedDurabilitySegmentBytes(config_.shared_durability_segment_bytes);
     if (config_.data_dir.empty()) {
         throw std::invalid_argument("data_dir must not be empty");
     }
@@ -1575,7 +1577,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
     // Validate conflicting decisions before either recovery can publish files.
     if (activation) ValidateFeatureActivationJournal(config_.data_dir, *activation);
-    RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get());
+    RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get(), config_.shared_durability_segment_bytes);
     if (activation) directory = read_directory();
     const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
     if (managed || bootstrap_group) {
@@ -1936,6 +1938,7 @@ void TableCatalog::OpenExistingTables() {
 }
 
 TableCatalog::FoundTable TableCatalog::ReadTableToOpen(const std::string& name, const std::filesystem::path& dir) {
+    RequireNoPendingNativeWalConversion(dir);
     auto manifest = ReadOpenableManifest(dir);
     const TableOptions options = DecodeTableOptions(manifest.options);
     bool dropped_pending = false;
@@ -2017,6 +2020,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.slot_sync_interval_explicit = config_.slot_sync_interval_explicit;
     store_config.wal_archive = config_.wal_archive.enabled();
     store_config.measure_wal_durability = config_.measure_wal_durability;
+    store_config.shared_durability_segment_bytes = config_.shared_durability_segment_bytes;
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
     store_config.bootstrap_process_lock = process_lock_.get();
@@ -2539,7 +2543,8 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     std::shared_ptr<const CommitOwnerContext> owner_admission;
     try {
         if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
-            InitializeSharedDurabilityLog(staging, epoch, geometry.dims);
+            InitializeSharedDurabilityLog(staging, epoch, geometry.dims, !options.max_disk_bytes,
+                config_.shared_durability_segment_bytes);
         if (!ChunkCoordinateIndex::InitializeEmpty(staging, table_geometry, manifest.store_id))
             throw std::runtime_error("coordinate inventory appeared in table staging");
         if (!PublishNewFile(StoreManifestPath(staging), SerializeStoreManifest(manifest))) {
@@ -3845,8 +3850,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             // archiver begins certifying time only on the next startup.
             if (feature->incompat == kFeatureWalArchiveTime && config_.wal_archive.enabled())
                 (void)PrepareWalArchiveTimeFloor(config_.data_dir, directory->data_dir_id, false);
-            WriteFeatureActivationJournal(config_.data_dir, journal, &published);
-            CompleteFeatureActivationJournal(config_.data_dir, journal, process_lock_.get());
+            WriteFeatureActivationJournal(config_.data_dir, journal, &published, config_.shared_durability_segment_bytes);
+            CompleteFeatureActivationJournal(config_.data_dir, journal, process_lock_.get(), config_.shared_durability_segment_bytes);
             if (feature->incompat == kFeatureCommitGroups) {
                 commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
                 for (auto& participant : participants) participant.store->commit_owner_context_ = commit_owner_context_;
@@ -3861,7 +3866,9 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                         store.shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                             store.data_dir_, store.geometry_, store.store_id_, features, store.durability_poisoned_,
                             store.stats_wal_batch_syncs_, store.stats_wal_batch_synced_updates_, std::nullopt,
-                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); }, store.wal_durability_timing_.get());
+                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); },
+                            store.wal_durability_timing_.get(), !participant.options.max_disk_bytes,
+                            config_.shared_durability_segment_bytes);
                         store.feed_slots_->UseSharedDurability();
                     }
                     store.features_ = features;

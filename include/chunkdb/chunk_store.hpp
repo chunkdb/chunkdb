@@ -218,6 +218,7 @@ struct WalDurabilityTimingStats {
     std::uint64_t shared_queue_wait_ns = 0U;
     std::uint64_t shared_log_bytes = 0U;
     std::uint64_t shared_native_frame_bytes = 0U;
+    std::uint64_t shared_rotations = 0U;
 };
 
 struct StoreRuntimeStats {
@@ -402,6 +403,10 @@ inline void RequireValidQueryLimits(const QueryLimits& limits) {
     if (limits.txn_max_read_chunks == 0U) throw std::invalid_argument("txn_max_read_chunks must be > 0");
 }
 
+inline constexpr std::uint64_t kMinSharedDurabilitySegmentBytes = 1024U * 1024U;
+inline constexpr std::uint64_t kDefaultSharedDurabilitySegmentBytes = 16U * 1024U * 1024U;
+inline constexpr std::uint64_t kMaxSharedDurabilitySegmentBytes = 64U * 1024U * 1024U;
+
 struct StoreConfig {
     // Geometry is fixed when a store is created and recorded in its manifest.
     // A new store is created with `geometry`. An existing store opens with the
@@ -487,6 +492,7 @@ struct StoreConfig {
     // Server policy for relaxed checkpoints. Embedded callers inherit
     // background_maintenance unless they choose a policy explicitly.
     std::optional<bool> background_relaxed_checkpoints{};
+    std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -1491,6 +1497,7 @@ class ChunkStore {
   private:
     friend class StoreResources;
     friend class TableCatalog;
+    friend class ReplicationGenesis;
     friend struct TableIndexBuild;
     friend class Table;
     friend class CommandEngine;

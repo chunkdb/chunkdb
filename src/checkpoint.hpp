@@ -93,5 +93,7 @@ void AtomicWriteStream(
     const std::vector<std::uint8_t>& bytes,
     const char* before_publish_crash_failpoint = nullptr,
     const char* after_publish_crash_failpoint = nullptr);
+[[nodiscard]] bool PublishNewFileStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
+    const char* before_publish_crash_failpoint = nullptr, const char* after_publish_crash_failpoint = nullptr);
 
 }  // namespace chunkdb

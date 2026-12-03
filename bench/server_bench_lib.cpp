@@ -2826,8 +2826,7 @@ bool TakeoverTerminal(std::string_view line) {
     return result;
 }
 
-void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
-                         std::string_view shared_durability_flag = {}) {
+void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
     const bool takeover = std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end();
@@ -2871,9 +2870,16 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
         throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (!args.archive_dir.empty() && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--archive-dir requires --server-mode spawn");
-    if (args.server_mode != ServerMode::kSpawn && (args.shared_durability_log_for_new_tables || !shared_durability_flag.empty())) {
-        const auto flag = shared_durability_flag.empty() ? "--shared-durability-log" : shared_durability_flag;
+    if (args.server_mode != ServerMode::kSpawn && args.shared_durability_log_for_new_tables.has_value()) {
+        const auto* flag = *args.shared_durability_log_for_new_tables ? "--shared-durability-log" : "--no-shared-durability-log";
         throw std::invalid_argument(std::string(flag) + " requires --server-mode spawn");
+    }
+    if (args.shared_durability_segment_bytes) {
+        if (args.server_mode != ServerMode::kSpawn)
+            throw std::invalid_argument("--shared-durability-segment-bytes requires --server-mode spawn");
+        if (*args.shared_durability_segment_bytes < kMinSharedDurabilitySegmentBytes ||
+            *args.shared_durability_segment_bytes > kMaxSharedDurabilitySegmentBytes)
+            throw std::invalid_argument("--shared-durability-segment-bytes must be 1048576..67108864");
     }
     if (args.wal_durability_timing && (args.server_mode != ServerMode::kSpawn || !args.system_stats))
         throw std::invalid_argument("--wal-durability-timing requires --server-mode spawn and --system-stats");
@@ -3058,8 +3064,9 @@ std::string UsageText() {
         << "  --system-stats                   report-only: process and machine counters of each window\n"
         << "                                   except takeover, plus engine counters, WAL flush and sync ratios,\n"
         << "                                   and close time in spawn mode\n"
-        << "  --shared-durability-log          opt into shared durability for fsync-wal in spawn mode\n"
-        << "  --no-shared-durability-log       use native WAL for fsync-wal in spawn mode (default)\n"
+        << "  --shared-durability-log          use shared durability for eligible spawned fsync-wal tables (server default)\n"
+        << "  --no-shared-durability-log       use native WAL for spawned fsync-wal tables\n"
+        << "  --shared-durability-segment-bytes <N> shared segment target in spawn mode (default 16777216)\n"
         << "  --wal-durability-timing          time WAL syncs and shared-group queueing with --system-stats\n"
         << "  --background-maintenance        enable background maintenance on the spawned server\n"
         << "  --foreground-relaxed-checkpoints run due relaxed checkpoints inline in spawn mode\n"
@@ -3091,7 +3098,6 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     bool port_overridden = false;
     bool user_overridden = false;
     bool geometry_flags_supplied = false;
-    std::string_view shared_durability_flag;
 
     for (std::size_t i = 1; i < argv.size(); ++i) {
         const std::string& arg = argv[i];
@@ -3269,8 +3275,11 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--shared-durability-log" || arg == "--no-shared-durability-log") {
-            shared_durability_flag = arg;
             args.shared_durability_log_for_new_tables = arg == "--shared-durability-log";
+            continue;
+        }
+        if (arg == "--shared-durability-segment-bytes") {
+            args.shared_durability_segment_bytes = ParseSize<std::uint64_t>(require_value(arg.c_str()), arg.c_str());
             continue;
         }
         if (arg == "--wal-durability-timing") {
@@ -3361,7 +3370,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     if (args.tests.empty()) {
         throw std::invalid_argument("--tests must not be empty");
     }
-    ValidateEnabledArgs(args, geometry_flags_supplied, shared_durability_flag);
+    ValidateEnabledArgs(args, geometry_flags_supplied);
     if (args.server_mode == ServerMode::kSpawn) (void)SpawnGeometry(args);
     return args;
 }
@@ -3490,13 +3499,15 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             .max_open_wal_streams = 1024,
             .allow_multiple_processes = false,
             .measure_wal_durability = args.wal_durability_timing,
+            .shared_durability_segment_bytes = args.shared_durability_segment_bytes.value_or(kDefaultSharedDurabilitySegmentBytes),
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
-        catalog_config.shared_durability_log_for_new_tables = args.shared_durability_log_for_new_tables;
         catalog_config.prime_relaxed_clock = true;
         catalog_config.measure_io_phases = args.system_stats;
         catalog_config.background_maintenance = args.background_maintenance;
         catalog_config.background_relaxed_checkpoints = !args.foreground_relaxed_checkpoints;
+        if (args.shared_durability_log_for_new_tables.has_value())
+            catalog_config.shared_durability_log_for_new_tables = *args.shared_durability_log_for_new_tables;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);

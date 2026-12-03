@@ -50,6 +50,7 @@ struct WalDurabilityTiming {
             .shared_queue_wait_ns = shared_queue_wait_ns.load(std::memory_order_relaxed),
             .shared_log_bytes = shared_log_bytes.load(std::memory_order_relaxed),
             .shared_native_frame_bytes = shared_native_frame_bytes.load(std::memory_order_relaxed),
+            .shared_rotations = shared_rotations.load(std::memory_order_relaxed),
         };
     }
 
@@ -61,6 +62,7 @@ struct WalDurabilityTiming {
     std::atomic<std::uint64_t> shared_queue_wait_ns{0U};
     std::atomic<std::uint64_t> shared_log_bytes{0U};
     std::atomic<std::uint64_t> shared_native_frame_bytes{0U};
+    std::atomic<std::uint64_t> shared_rotations{0U};
 };
 
 class ScopedIoPhaseTimer {

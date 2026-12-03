@@ -331,7 +331,8 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                                    .options = EncodeTableOptions(definition.options), .schema = block_schema,
                                    .chunk_schema = geometry.chunk_schema(), .commit_owner = root->commit_owner};
             if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
-                InitializeSharedDurabilityLog(staging, manifest.store_id, manifest.geometry.dims);
+                InitializeSharedDurabilityLog(staging, manifest.store_id, manifest.geometry.dims,
+                    !definition.options.max_disk_bytes, config_.shared_durability_segment_bytes);
             if (!ChunkCoordinateIndex::InitializeEmpty(staging, geometry, journal.table_id))
                 throw std::runtime_error("coordinate inventory appeared in migration staging");
             const auto bytes = SerializeStoreManifest(manifest);
@@ -769,7 +770,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     const auto geometry = definition.chunk_schema ? Geometry(definition.geometry, block_schema, *definition.chunk_schema)
                                                                  : Geometry(definition.geometry, block_schema);
                     prepared_create.table_id = NewStoreId();
-                    staged_manifest = StoreManifest{.features = NewTableFeatures(initial_root->features, definition.options),
+                    staged_manifest = StoreManifest{.features = TableScopedFeatures(initial_root->features),
                         .geometry = definition.geometry,
                         .store_id = prepared_create.table_id, .options = EncodeTableOptions(definition.options),
                         .schema = block_schema, .chunk_schema = geometry.chunk_schema(), .commit_owner = initial_root->commit_owner};
@@ -784,11 +785,13 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                         if (step.kind == Kind::kCreateSlot || step.kind == Kind::kDropSlot)
                             throw std::invalid_argument("CREATE SLOT and DROP SLOT on a table that the same migration creates run in a later migration");
                     }
+                    staged_manifest.features = NewTableFeatures(initial_root->features, next_options);
                     EnsureDirectoryPathExists(StagingDir(), true);
                     if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("migration stage already exists");
                     staging_owned = true;
                     if ((staged_manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
-                        InitializeSharedDurabilityLog(staging, staged_manifest.store_id, staged_manifest.geometry.dims);
+                        InitializeSharedDurabilityLog(staging, staged_manifest.store_id, staged_manifest.geometry.dims,
+                            !next_options.max_disk_bytes, config_.shared_durability_segment_bytes);
                     const Geometry final_geometry(staged_manifest.geometry, staged_manifest.schema, *staged_manifest.chunk_schema);
                     if (!ChunkCoordinateIndex::InitializeEmpty(staging, final_geometry, prepared_create.table_id))
                         throw std::runtime_error("coordinate inventory appeared in migration staging");
