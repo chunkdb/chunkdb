@@ -5670,6 +5670,68 @@ class AckPersistCount : public FeedSlotTestHook {
   private:
     std::atomic<std::size_t> writes_{0U};
 };
+void SlotDeliveryDuringAckPersistence(bool tls) {
+    struct PausePersistence : FeedSlotTestHook {
+        std::promise<void> entered;
+        std::promise<void> release;
+        std::shared_future<void> resumed = release.get_future().share();
+        std::once_flag first;
+        std::once_flag released;
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kAfterAckPersist) std::call_once(first, [&] {
+                entered.set_value();
+                resumed.wait();
+            });
+        }
+        void Release() { std::call_once(released, [&] { release.set_value(); }); }
+    } pause;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    writer->Ok("CREATE SLOT 'second' ON t");
+    const auto table = harness.catalog->Find("t");
+    const auto epoch = table->Info().store_id;
+    auto peer = SlotWatch::Create(table, "second", {});
+    assert(peer->Activate());
+    auto witness = table->SubscribeFeed();
+    const auto first = Set(*writer, 1U);
+    assert(feed_test::Next(*witness)->position.revision == first);
+    FeedSlotTestAccess::Sync(*table);
+    const auto take_change = [&] {
+        while (auto output = peer->Take(kDefaultFeedBufferBytes)) {
+            peer->Consumed(output->bytes->size());
+            if (output->revision) return *output->revision;
+        }
+        throw std::runtime_error("no mutation ready to send");
+    };
+    assert(peer->WorkStep() && take_change() == first);
+    peer->Sent(first);
+    assert(peer->Ack(first) == SlotWatch::AckResult::kAccepted);
+
+    const auto second = Set(*writer, 2U);
+    assert(feed_test::Next(*witness)->position.revision == second);
+    FeedSlotTestAccess::Sync(*table);
+    FeedSlotTestAccess::SetHook(*table, &pause);
+    Cleanup clear([&] { pause.Release(); FeedSlotTestAccess::SetHook(*table, nullptr); });
+    FeedSlotTestAccess::StageAck(*table, "consumer", {epoch, first});
+    auto flush = std::async(std::launch::async, [&] {
+        FeedSlotTestAccess::FlushAcks(*table, true, std::chrono::steady_clock::now());
+    });
+    Cleanup release([&] { pause.Release(); });
+    auto entered = pause.entered.get_future();
+    assert(entered.wait_for(10s) == std::future_status::ready);
+    auto delivered = std::async(std::launch::async, [&] {
+        assert(peer->WorkStep());
+        return take_change();
+    });
+    const bool made_progress = delivered.wait_for(10s) == std::future_status::ready;
+    pause.Release();
+    flush.get();
+    assert(made_progress && delivered.get() == second);
+    assert(FeedSlotTestAccess::GetStatus(*table, "second").position.revision < first);
+    peer->Unwatch();
+    assert(peer->WorkStep() && peer->Finished());
+    assert(FeedSlotTestAccess::GetStatus(*table, "second").position.revision == first);
+}
 void TableAckBatching(bool tls) {
     AckPersistCount count; // Outlives the manager's background callbacks.
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
@@ -6159,6 +6221,7 @@ int main(int argc, char** argv) {
         run("feed-registration-failure", FeedRegistrationFailure); run("slot-controls-before-half-close", SlotControlsBeforeHalfClose);
         run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
         run("slot-push-batching", SlotPushBatching);
+        run("slot-delivery-during-ack-persistence", SlotDeliveryDuringAckPersistence);
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
         run("slot-archive-open-keeps-live-delivery", SlotArchiveOpenDoesNotHoldLiveDelivery);
         run("slot-disconnect-during-discovery-keeps-delivery", SlotDisconnectDuringDiscoveryDoesNotHoldDelivery);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -29,6 +30,20 @@ struct ServerConnection;
 namespace server_detail {
 struct ParameterFrameProgress;
 }
+
+// Optional per-slot counters for the in-process delivery benchmark. Normal
+// delivery has no counter storage and reads no diagnostic clocks.
+struct SlotDeliveryMetrics {
+    enum Metric : std::size_t {
+        kTurns, kSteps, kTurnStepLimit, kTurnTimeLimit, kReplayLimit,
+        kStatusNs, kAckStageDeferred, kDurableWaits, kDiscoveryWaits, kDiscoveryNs,
+        kArchiveScanNs, kQueueFull, kWatchCreditWaits, kTableCreditWaits, kPoolWaits,
+        kAdmissions, kSocketWakes, kPulls, kPulledFrames, kWrites, kOfferedFrames,
+        kWriteBlocked, kWrittenBytes, kAcks, kWindowWaits, kProgressWaits, kTurnNs,
+        kRunnableNs, kDurableWaitNs, kDiscoveryWaitNs, kCreditWaitNs, kWindowWaitNs, kProgressWaitNs, kIdleNs, kCount
+    };
+    std::array<std::atomic<std::uint64_t>, kCount> values{};
+};
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -61,6 +76,7 @@ struct FeedDeliveryTestHook {
         kSlotArchiveWaiting, kSlotArchiveEvicted };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
+    virtual std::shared_ptr<SlotDeliveryMetrics> ObserveSlot(std::string_view) noexcept { return {}; }
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     // The snapshot is valid for this call. Null marks a normal end of framing; a frame that times out or fails to parse sends no null.
     virtual void ClientFrameProgress(std::uint64_t, const server_detail::ParameterFrameProgress*) {}
@@ -260,6 +276,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     friend class Table;
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
+    [[nodiscard]] std::list<Output> TakeBatch(std::size_t quota);
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
     struct RetiredFeed {
         std::shared_ptr<Table> table{};
@@ -343,6 +360,24 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         virtual void RetireSlotFeed(std::list<RetiredFeed>& feed) noexcept = 0;
     };
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
+    std::shared_ptr<SlotDeliveryMetrics> metrics_{};
+    std::chrono::steady_clock::time_point measured_turn_end_{};
+    SlotDeliveryMetrics::Metric measured_wait_ = SlotDeliveryMetrics::kIdleNs;
+    void Count(SlotDeliveryMetrics::Metric metric, std::uint64_t value = 1U) const noexcept {
+        if (metrics_) metrics_->values[metric].fetch_add(value, std::memory_order_relaxed);
+    }
+    [[nodiscard]] auto MetricStart() const noexcept {
+        return metrics_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    }
+    void CountTime(SlotDeliveryMetrics::Metric metric, std::chrono::steady_clock::time_point since) const noexcept {
+        if (metrics_) Count(metric, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - since).count()));
+    }
+    void CountWait(SlotDeliveryMetrics::Metric count, SlotDeliveryMetrics::Metric duration) noexcept {
+        if (!metrics_) return;
+        Count(count);
+        measured_wait_ = duration;
+    }
     std::atomic<bool> takeover_ready_{false};
     std::atomic<bool> io_ready_{false};
     std::atomic<bool> io_pending_{false};
@@ -379,7 +414,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool ReplayYield(std::size_t* replay_budget);
     void ArchiveReadHook();
     std::shared_ptr<const FeedEntry> ProjectArchiveChange(const FeedArchiveReader::SharedChange& change) const;
-    void StageAck();
+    void StageAck(bool wait);
     bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
     bool Progress(std::uint64_t durable_watermark);
@@ -396,6 +431,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now);
     void ClearReceipts() noexcept;
     void NotifySocket() noexcept;
+    void FlushSocketWake() noexcept;
     void NotifyWork(WorkSignal signal = WorkSignal::kLocal) noexcept;
     void Release(std::size_t shared, std::size_t excess) noexcept;
     void RequestTakeoverAndWait();
@@ -466,6 +502,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;
     // Worker-only fields.
     bool batching_ = false;
+    bool socket_wake_pending_ = false;
     bool waiting_table_credit_ = false;
     bool waiting_pool_turn_ = false;
     bool waiting_archive_ = false;

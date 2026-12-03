@@ -25,7 +25,7 @@ Its connection closes, releasing its charges at once, when no byte of its queued
 A watch waiting for the pool sends no progress, and reads no ACK while more than its share of a pool frame is unsent.
 Only the catch-up worker charges either counter; while waiting, only frames within a share and the head of the pool queue keep their encoded form.
 Within-share slot output and receipts use another table counter bounded by the budget, so a pending large frame never delays them.
-The catch-up worker wakes the socket thread as soon as it fills an empty slot queue. Several ready pushes can share that wake while the worker fills the queue within the watch's share. Later table admission or WAL replay can wait while the socket sends queued pushes. A socket turn writes up to 64 KiB for a slot, with at most 64 frames in a plain scatter write or 64 TLS calls. A partial write leaves the suffix registered for writing and advances the ACK bound only through complete eligible frames. CHUNKS retains its lag-driven merge.
+For a non-member slot without CHUNKS or ACK TIMEOUT, the catch-up worker coalesces empty-queue wakes until the end of its bounded turn, or until it attempts a WAL read or waits for a table lease. Member, CHUNKS and ACK TIMEOUT queues wake I/O immediately when the first push is ready. The socket thread takes up to 64 frames under one queue lock. A socket turn writes up to 64 KiB for a slot, with at most 64 frames in a plain scatter write or 64 TLS calls. A partial write leaves the suffix registered for writing and advances the ACK bound only through complete eligible frames. CHUNKS retains its lag-driven merge.
 Write captures evict the oldest retained changes before they are refused, so only readers below the evicted floor resync.
 An admitted frame remains valid when output shares change, and teardown releases ownership before rewatch.
 
@@ -61,13 +61,36 @@ These C++ interfaces are internal and are outside the public compatibility promi
 ## Acknowledgement persistence
 
 Eligible ACKs share a table batch persisted at most every 100 ms.
-Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles retention. The ACK check deadline survives worker restarts. A definite failure before replacement starts a one-second retry window for pending ACKs and defers loss decisions for affected slots. Further failures and worker restarts leave that deadline in effect. The first worker pass at or after the deadline fences the store if the deferred ACKs are still unresolved. Ambiguous publication fences the store immediately. Reclamation uses saved positions throughout.
+Delivery turns stage each new accepted position once. When the records lock is busy, the watch keeps its accepted position for the next turn or periodic sweep. The table's frontier worker persists the periodic batch and handles retention. The ACK check deadline survives worker restarts. A definite failure before replacement starts a one-second retry window for pending ACKs and defers loss decisions for affected slots. Further failures and worker restarts leave that deadline in effect. The first worker pass at or after the deadline fences the store if the deferred ACKs are still unresolved. Ambiguous publication fences the store immediately. Reclamation uses saved positions throughout.
 UNWATCH persists its own eligible ACK before replying, syncing its position first when necessary.
 An already admitted change remains deliverable after a later limit reduction.
 New admission waits until charged output fits the current table budget.
 
 ## Slot delivery cost
 
-An unfiltered change requires one delivery per slot. The live sender decodes and encodes its retained entry once. Each slot checks its claim and frontier through a table lease, and its slot record lookup takes `O(log S)` comparisons for `S` slots using an in-memory name index. A frontier pass runs on the table worker at `--slot-sync-ms` (100 ms by default), flushes pending WAL batches, syncs the captured prefix and persists the frontier. Retention may scan the slot records and archived segments. A socket push performs no WAL sync.
+An unfiltered change requires one delivery per slot. The live sender decodes and encodes its retained entry once. Each slot checks its claim and frontier through a table lease, and its slot record lookup takes `O(log S)` comparisons for `S` slots using an in-memory name index. A short status lock covers that lookup and the in-memory publication of persisted records and their index. The ACK and retention lock covers filesystem work. A frontier pass runs on the table worker at `--slot-sync-ms` (100 ms by default), flushes pending WAL batches, syncs the captured prefix and persists the frontier. Retention may scan the slot records and archived segments. A socket push performs no WAL sync.
 
 A replay pass below the live ring opens one reader through a captured durable frontier. Opening can seed cold WAL boundaries and list archive segments. The merge heap costs `O(log C)` per advancing cursor among `C` WAL segments. Once a watch finds its position in the decoded window, its next entry is indexed directly. Cache misses can replay earlier frames to reconstruct each chunk's state.
+
+### Catch-up measurements
+
+The Release Linux run of `0ee0da2c` on the Ryzen 5 4600H took 0.27 s for one slot, 4.26–4.32 s for 10 slots and 44.1–44.4 s for 100 slots after the last write. Writes ran at 41,371–48,554 requests/s. The 100-slot CPU run delivered about 9.16 million changes and 1.21 GB. The readers used 80.6 CPU seconds over 47.5 s, or about 8.8 µs of reader CPU per change. The 15.2 process CPU seconds in that run cover the 2.31 s write window. Spawn mode runs the server and benchmark clients in the same process, so that sample does not give server CPU during catch-up. A single delivery thread can saturate even with spare cores.
+
+| Stage | What the baseline establishes | Per-slot diagnostic |
+| --- | --- | --- |
+| Byte credit and ACKs | This workload omits ACK TIMEOUT. Socket writes return output credit as bytes are sent, and ACKs do not gate credit in this configuration. The old delivery loop still acquired the records lock between pushes and when staging ACKs, sharing it with record persistence and retention. | `status_ns`, `ack_stage_deferred`, `credit_wait_ns`, `acks`, `client_ack_ns` |
+| Durable frontier and replay | The 100-slot run captured a durable frontier at revision 72,598 while readers were at roughly 2,000. That already-durable backlog can replay without waiting for the next sync tick. | `durable_wait_ns`, `discovery_wait_ns`, `archive_scan_ns`, `window_wait_ns` |
+| Turns and timers | The 64-step, 64-WAL-frame and 250 µs limits yield to other ready watches. The worker immediately requeues a yielded watch. Its 100 ms sweep is used when work has no earlier wake, and a progress deadline schedules a progress push. | `admissions` per `turns`, `turn_step_limit`, `turn_time_limit`, `replay_limit`, `runnable_ns`, `progress_wait_ns` |
+| Socket and reader | The baseline reported byte totals, with no write batch sizes, would-block counts or reader readiness times. The socket takes ordered batches and can write several pushes with one syscall. | `offered_frames` per `writes`, `socket_wakes`, `write_blocked`, `client_readiness_ns`, `client_read_parse_ns` |
+
+With `--system-stats --watch-delivery measure`, spawned runs emit server counters per slot and their changes since the writes ended with a `drain_` prefix. The wait times cover gaps between turns, attributed to the previous turn's stop condition. Runnable time is the gap after yielding with more work. A gap includes scheduling time, and activity can overlap across watches. Archive scan, claim/status and reader read/parse times include time spent inside those calls. Client counters cover the watch through UNWATCH. With `--report-cpu`, `watch_drain_process_s` covers from worker join through reaching the watch frontier and includes both server and clients in spawn mode. Run without diagnostics for elapsed-time comparisons.
+
+```sh
+for n in 1 10 100; do
+  chunkdb_server_bench --server-mode spawn --tests set --durability-mode relaxed \
+    --clients 4 --server-workers 4 --pipeline 1 --requests 100000 \
+    --watch "default:${n}:slots" --watch-delivery measure
+done
+```
+
+Repeat with `--report-cpu --system-stats` to attribute the waits. The targets are under 1 s for 10 slots and under 10 s for 100 slots. The new counters have yet to be collected for this workload.

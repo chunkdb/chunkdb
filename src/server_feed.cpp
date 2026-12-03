@@ -189,8 +189,10 @@ void FeedIo::WakePoll() noexcept {
     poller_.Wake();
 }
 void FeedIo::WakeSlotSocket(SlotWatch& slot) noexcept {
-    slot.io_pending_.store(true, std::memory_order_release);
-    poller_.Wake();
+    if (!slot.io_pending_.exchange(true, std::memory_order_acq_rel)) {
+        slot.Count(SlotDeliveryMetrics::kSocketWakes);
+        poller_.Wake();
+    }
 }
 void FeedIo::WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept {
     bool signal;
@@ -309,7 +311,9 @@ class FeedIo::ReservedSlot final : public SlotWatchReservation {
         if (io->catchup_stop_) return;
         const auto token = ++io->next_slot_token_;
         state->member_transport_ = !state->member_generation().empty();
-        state->hook_.store(io->hook_.load(std::memory_order_acquire), std::memory_order_release);
+        const auto hook = io->hook_.load(std::memory_order_acquire);
+        state->hook_.store(hook, std::memory_order_release);
+        if (hook) state->metrics_ = hook->ObserveSlot(state->claim_->name);
         state->work_token_ = token;
         state->notifier_ = io;
         table_.key() = state->table_.get();
@@ -354,6 +358,7 @@ void FeedIo::CatchUp() {
     try {
     bool batch_exhausted = false;
     std::uint64_t last_served = 0U;
+    std::vector<SlotWork*> resume;
     for (;;) {
         bool stop;
         bool sweep;
@@ -364,6 +369,11 @@ void FeedIo::CatchUp() {
                     hook->Run(FeedDeliveryTestHook::Point::kBeforeCatchUpWait, 0U);
             }
             std::unique_lock lock(catchup_mutex_);
+            if (!resume.empty()) {
+                for (auto* slot : resume) slot->pending = true;
+                resume.clear();
+                catchup_pending_ = true;
+            }
             const auto due = std::min(sweep_at, deadlines.Next().value_or(Clock::time_point::max()));
             if (!batch_exhausted)
                 catchup_cv_.wait_until(lock, due, [&] { return catchup_stop_ || catchup_wake_ || catchup_pending_; });
@@ -410,7 +420,7 @@ void FeedIo::CatchUp() {
                             work.emplace_back(token, &slot);
                     }
                 }
-                if (due_count > 1U || catchup_pending_ || archive_delivery) {
+                if (due_count != 0U && work.size() > 1U) {
                     std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
                     work.erase(std::unique(work.begin(), work.end()), work.end());
                 }
@@ -466,7 +476,7 @@ void FeedIo::CatchUp() {
                     // to a watch that used its whole work slice.
                     if (history->offering && state->HasArchiveOffer()) history->offer_more = true;
                     batch_exhausted = true;
-                    WakeSlotWork(*state, SlotWatch::WorkSignal::kLocal);
+                    resume.push_back(slot);
                 }
                 const auto progress = state->progress_wait_.value_or(Clock::time_point::max());
                 deadlines.Set(*slot->deadline, std::min(progress, state->AckDeadline().value_or(Clock::time_point::max())));
@@ -603,16 +613,16 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         // already holds, and frames accepted before another watch reduced the
         // share. Take accepted output whenever it is ready; Read bounds the
         // uncharged replies queued beside it.
-        slot->SetQuota(share > 128U ? share - 128U : share);
-        std::size_t taken = 0U;
-        while (taken < SlotWatch::kDeliveryBatch) {
-            auto entry = slot->Take(std::numeric_limits<std::size_t>::max());
-            if (!entry) break;
-            ++taken;
-            watch.close = entry->close;
-            watch.return_ready = entry->resume;
-            Queue(watch, std::move(entry->bytes), entry->revision, entry->charged, entry->excess);
-            if (watch.close || watch.return_ready) break;
+        auto batch = slot->TakeBatch(share > 128U ? share - 128U : share);
+        const auto taken = batch.size();
+        if (taken != 0U) {
+            slot->Count(SlotDeliveryMetrics::kPulls);
+            slot->Count(SlotDeliveryMetrics::kPulledFrames, taken);
+        }
+        for (auto& entry : batch) {
+            watch.close = entry.close;
+            watch.return_ready = entry.resume;
+            Queue(watch, std::move(entry.bytes), entry.revision, entry.charged, entry.excess);
         }
         if (taken != 0U) WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal);
         watch.pull_again = taken == SlotWatch::kDeliveryBatch && !watch.close && !watch.return_ready;
@@ -870,6 +880,7 @@ void FeedIo::Write(Watch& watch) {
 }
 void FeedIo::Advance(Watch& watch, std::size_t bytes) {
     const auto& slot = watch.connection->session.slot_watch;
+    if (slot) slot->Count(SlotDeliveryMetrics::kWrittenBytes, bytes);
     std::size_t released = 0U;
     std::optional<std::uint64_t> sent;
     watch.bytes -= bytes;
@@ -910,7 +921,7 @@ void FeedIo::WritePlain(Watch& watch) {
 #else
     std::array<iovec, 64> buffers{};
 #endif
-    const bool slot = static_cast<bool>(watch.connection->session.slot_watch);
+    const auto& slot = watch.connection->session.slot_watch;
     auto* hook = slot ? hook_.load(std::memory_order_acquire) : nullptr;
     auto limit = slot ? kSlotWriteBytes : static_cast<std::size_t>(INT_MAX);
     if (hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
@@ -930,6 +941,10 @@ void FeedIo::WritePlain(Watch& watch) {
     // A partial scatter write advances across complete frames and pins only
     // the actually started front frame for subsequent resync.
     if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforePlainFeedWrite, count);
+    if (slot) {
+        slot->Count(SlotDeliveryMetrics::kWrites);
+        slot->Count(SlotDeliveryMetrics::kOfferedFrames, count);
+    }
     for (;;) {
 #ifdef _WIN32
         DWORD written = 0U;
@@ -941,6 +956,7 @@ void FeedIo::WritePlain(Watch& watch) {
 #endif
         if (result < 0 && IsSocketInterruptedError(CurrentSocketErrorCode())) continue;
         if (result < 0 && WouldBlock(CurrentSocketErrorCode())) {
+            if (slot) slot->Count(SlotDeliveryMetrics::kWriteBlocked);
             watch.write_wait = POLLOUT;
             watch.write_blocked = true;
             if (auto* hook = hook_.load(std::memory_order_acquire))

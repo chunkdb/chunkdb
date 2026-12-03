@@ -297,6 +297,21 @@ std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room, bool terminal
     bytes_ -= result.bytes->size();
     return result;
 }
+std::list<SlotWatch::Output> SlotWatch::TakeBatch(std::size_t quota) {
+    std::list<Output> batch;
+    std::lock_guard lock(mutex_);
+    quota_ = quota;
+    if (member_transport_ && Rebalancing()) return batch;
+    auto end = output_.begin();
+    for (std::size_t count = 0U; count < kDeliveryBatch && end != output_.end(); ++count) {
+        bytes_ -= end->bytes->size();
+        const bool terminal = end->close || end->resume;
+        ++end;
+        if (terminal) break;
+    }
+    batch.splice(batch.end(), output_, output_.begin(), end);
+    return batch;
+}
 void SlotWatch::Sent(std::uint64_t revision) {
     SentAt(revision, options_.ack_timeout_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
 }
@@ -362,6 +377,7 @@ SlotWatch::AckResult SlotWatch::Ack(std::uint64_t revision, std::string_view gen
         if (!receipt.sent) throw std::logic_error("ACK crossed an unsent mutation receipt");
     }
     acknowledged_ = revision;
+    Count(SlotDeliveryMetrics::kAcks);
     // Finish resets claim_ outside mutex_; generation_ stays.
     if (const auto claim = generation_.lock()) claim->last_ack.store(now.time_since_epoch().count(), std::memory_order_release);
     while (!receipts_.empty() && receipts_.front().revision <= revision) {
@@ -387,6 +403,9 @@ void SlotWatch::NotifySocket() noexcept {
         }
     }
     if (options_.notify) options_.notify();
+}
+void SlotWatch::FlushSocketWake() noexcept {
+    if (std::exchange(socket_wake_pending_, false)) NotifySocket();
 }
 void SlotWatch::NotifyWork(WorkSignal signal) noexcept {
     if (io_ready_.load(std::memory_order_acquire)) {
@@ -548,14 +567,20 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     NotifyWork(WorkSignal::kCredit);
     NotifySocket();
 }
-void SlotWatch::StageAck() {
+void SlotWatch::StageAck(bool wait) {
     std::uint64_t acknowledged;
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
     if (acknowledged <= std::max(written_, staged_)) return;
-    table_->StageClaimedFeedSlotAck(claim_, {start_.epoch, acknowledged});
+    const FeedPosition position{start_.epoch, acknowledged};
+    if (wait) table_->StageClaimedFeedSlotAck(claim_, position);
+    else if (!table_->TryStageClaimedFeedSlotAck(claim_, position)) {
+        Count(SlotDeliveryMetrics::kAckStageDeferred);
+        return;
+    }
     staged_ = acknowledged;
 }
 bool SlotWatch::FlushAck() {
+    FlushSocketWake();
     std::uint64_t acknowledged;
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
     const bool member_handoff = !member_generation_.empty();
@@ -634,21 +659,29 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
         return Admission::kWait;
     };
     const auto wait_for_table_credit = [&] {
+        CountWait(SlotDeliveryMetrics::kTableCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
         waiting_table_credit_ = true;
+        return wait_elsewhere();
+    };
+    const auto wait_for_watch_credit = [&] {
+        CountWait(SlotDeliveryMetrics::kWatchCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
         return wait_elsewhere();
     };
     // Unacknowledged receipts stay within the share; the first one always fits.
     const auto held = receipts_.size() * kReceiptBytes;
-    if (held != 0U && (held > quota_ || receipt_bytes > quota_ - held)) return wait_elsewhere();
+    if (held != 0U && (held > quota_ || receipt_bytes > quota_ - held)) return wait_for_watch_credit();
     if (!excess) {
-        if (held > quota_ - charge || unsent_ > quota_ - charge - held) return wait_elsewhere();
+        if (held > quota_ - charge || unsent_ > quota_ - charge - held) return wait_for_watch_credit();
         if (!prepared.built) return Admission::kBuild;
         if (!Charge(*table_bytes_, charge, table_budget)) return wait_for_table_credit();
     } else if (!queues) {
         // Progress and resync frames are a few bytes and are rebuilt for each
         // attempt, so they never queue: they use the pool whenever this watch
         // has no unsent output and the pool has room.
-        if (unsent_ != 0U) return Admission::kWait;
+        if (unsent_ != 0U) {
+            CountWait(SlotDeliveryMetrics::kWatchCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
+            return Admission::kWait;
+        }
         if (!Charge(pool_->bytes, size, table_budget)) return wait_for_table_credit();
         excess_ = size;
         for (auto& output : prepared.next) output.excess = true;
@@ -657,16 +690,22 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
         // watch has no unsent output, then for its turn in the table's pool
         // queue. Only the head keeps its built form, so the waiting frames
         // held outside the counters are at most one per table.
-        if (unsent_ != 0U) { prepared.Drop(); return Admission::kWait; }
+        if (unsent_ != 0U) {
+            CountWait(SlotDeliveryMetrics::kWatchCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
+            prepared.Drop();
+            return Admission::kWait;
+        }
         std::lock_guard pool_lock(pool_->mutex);
         auto& waiters = pool_->waiters;
         if (!queued_) { waiters.push_back(this); queued_ = true; }
         if (waiters.front() != this) {
+            CountWait(SlotDeliveryMetrics::kPoolWaits, SlotDeliveryMetrics::kCreditWaitNs);
             waiting_pool_turn_ = true;
             prepared.Drop();
             return Admission::kWait;
         }
         if (size > table_budget - std::min(table_budget, pool_->bytes.load(std::memory_order_acquire))) {
+            CountWait(SlotDeliveryMetrics::kTableCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
             waiting_table_credit_ = true;
             return Admission::kWait;
         }
@@ -678,6 +717,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
             Release(0U, size);
             waiters.pop_front(); queued_ = false; left_head = true;
             prepared.Drop();
+            CountWait(SlotDeliveryMetrics::kTableCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
             waiting_table_credit_ = true;
             return Admission::kWait;
         }
@@ -697,7 +737,10 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     {
         std::lock_guard lock(mutex_);
         const auto limit = batching_ ? kDeliveryBatch : 1U;
-        if (output_.size() >= limit) return false;
+        if (output_.size() >= limit) {
+            CountWait(SlotDeliveryMetrics::kQueueFull, SlotDeliveryMetrics::kCreditWaitNs);
+            return false;
+        }
     }
     if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
         // A different entry gives up this watch's place in the pool queue.
@@ -723,6 +766,7 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     const auto kind = prepared_->kind;
     const auto schema_version = prepared_->schema_version;
     const auto size = prepared_->size;
+    Count(SlotDeliveryMetrics::kAdmissions);
     prepared_.reset();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterAdmission, size);
@@ -732,16 +776,22 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kSchema) schema_ = schema_version;
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kProgress)
         next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
-    // Once the queue is ready, I/O can pull it even if the next step waits
-    // for a table lease or a WAL read. Additional ready frames share this wake.
-    if (wake_socket) NotifySocket();
+    if (wake_socket) {
+        if (batching_ && member_generation_.empty() && !options_.ack_timeout_ms) socket_wake_pending_ = true;
+        else NotifySocket();
+    }
     return true;
 }
 bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     // The cursor has passed the merged pushes; no progress before their frame.
     if (Merging()) return FlushMerge();
     const auto now = std::chrono::steady_clock::now();
-    if (now < next_progress_) { progress_wait_ = next_progress_; return false; }
+    if (now < next_progress_) {
+        if (measured_wait_ == SlotDeliveryMetrics::kIdleNs)
+            CountWait(SlotDeliveryMetrics::kProgressWaits, SlotDeliveryMetrics::kProgressWaitNs);
+        progress_wait_ = next_progress_;
+        return false;
+    }
     next_progress_ = now + options_.progress_interval;
     auto position = cursor_;
     if (joined_ && live_ && !pending_) {
@@ -770,7 +820,10 @@ bool SlotWatch::OpenArchive() {
     if (!archive_open_) {
         StartArchive(archive_open_, claim_->name, cursor_, std::move(archive_continuation_));
     }
-    if (!archive_open_->ready.load(std::memory_order_acquire)) return false;
+    if (!archive_open_->ready.load(std::memory_order_acquire)) {
+        CountWait(SlotDeliveryMetrics::kDiscoveryWaits, SlotDeliveryMetrics::kDiscoveryWaitNs);
+        return false;
+    }
     auto opened = std::move(archive_open_);
     if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     if (opened->error) std::rethrow_exception(opened->error);
@@ -789,6 +842,8 @@ void SlotWatch::StartArchive(std::shared_ptr<ArchiveOpen>& request, std::string 
     else request->Read();
 }
 void SlotWatch::ArchiveAdopted(const ArchiveOpen& opened, const FeedArchiveReader& reader) {
+    Count(SlotDeliveryMetrics::kDiscoveryNs, static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(opened.elapsed).count()));
     auto elapsed = opened.elapsed;
     if (auto* hook = hook_.load(std::memory_order_acquire)) {
         hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveAdopted, static_cast<std::size_t>(work_token_));
@@ -900,6 +955,8 @@ std::size_t SlotWatch::ArchiveHistory::PublishStaged() {
     return evicted;
 }
 void SlotWatch::ArchiveReadHook() {
+    // Deliver the current batch before replay can block in a filesystem read.
+    FlushSocketWake();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, static_cast<std::size_t>(work_token_));
 }
@@ -950,7 +1007,10 @@ std::shared_ptr<const FeedEntry> SlotWatch::ProjectArchiveChange(const FeedArchi
     return projected;
 }
 bool SlotWatch::DeliverArchiveRecord(const ArchivePass::Record& record, std::uint64_t durable) {
-    if (record.revision > durable) return Progress(durable);
+    if (record.revision > durable) {
+        CountWait(SlotDeliveryMetrics::kDurableWaits, SlotDeliveryMetrics::kDurableWaitNs);
+        return Progress(durable);
+    }
     if (archive_after_live_resync_) {
         const auto& pass = *archive_pass_;
         LogArchiveResync(pass.reader ? pass.reader->through().revision : pass.covered);
@@ -993,7 +1053,10 @@ bool SlotWatch::WorkSharedArchive(std::uint64_t durable, std::size_t* replay_bud
         archive_next_.reset();
         archive_pass_ = archive_history_->Find(cursor_, source, options_.chunks, true);
         if (!archive_pass_) {
-            if (durable <= cursor_.revision) return Progress(durable);
+            if (durable <= cursor_.revision) {
+                CountWait(SlotDeliveryMetrics::kDurableWaits, SlotDeliveryMetrics::kDurableWaitNs);
+                return Progress(durable);
+            }
             StartSharedPass();
         }
     }
@@ -1018,7 +1081,10 @@ bool SlotWatch::WorkSharedArchive(std::uint64_t durable, std::size_t* replay_bud
             return true;
         }
     }
-    if (archive_history_->staged) return false;
+    if (archive_history_->staged) {
+        CountWait(SlotDeliveryMetrics::kWindowWaits, SlotDeliveryMetrics::kWindowWaitNs);
+        return false;
+    }
     if (!pass.reader && !pass.opening) {
         if (cursor_.revision >= join_) {
             joined_ = true;
@@ -1027,13 +1093,17 @@ bool SlotWatch::WorkSharedArchive(std::uint64_t durable, std::size_t* replay_bud
             archive_continuation_.reset();
             return true;
         }
-        if (durable <= cursor_.revision) return Progress(durable);
+        if (durable <= cursor_.revision) {
+            CountWait(SlotDeliveryMetrics::kDurableWaits, SlotDeliveryMetrics::kDurableWaitNs);
+            return Progress(durable);
+        }
         if (archive_history_->last_finished == archive_pass_) archive_history_->last_finished.reset();
         const auto after = pass.can_lower_start ? pass.floor : cursor_;
         StartArchive(pass.opening, {}, after, std::move(pass.continuation));
     }
     if (pass.opening) {
         if (!pass.opening->ready.load(std::memory_order_acquire)) {
+            CountWait(SlotDeliveryMetrics::kDiscoveryWaits, SlotDeliveryMetrics::kDiscoveryWaitNs);
             waiting_archive_ = true;
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveWaiting, static_cast<std::size_t>(work_token_));
@@ -1081,7 +1151,9 @@ bool SlotWatch::WorkSharedArchive(std::uint64_t durable, std::size_t* replay_bud
         return true;
     };
     try {
+        const auto start = MetricStart();
         (void)reader.ScanNext(replay_budget, deadline, &change, pass.forms_after.has_value());
+        CountTime(SlotDeliveryMetrics::kArchiveScanNs, start);
     } catch (const std::logic_error&) {
         if (fail()) return true;
         throw;
@@ -1110,14 +1182,19 @@ bool SlotWatch::WorkArchive(std::uint64_t durable, std::size_t* replay_budget,
     if (archive_history_ && !archive_exact_through_) return WorkSharedArchive(durable, replay_budget, deadline);
     bool opened = false;
     if (!archive_) {
-        if (durable <= cursor_.revision) return Progress(durable);
+        if (durable <= cursor_.revision) {
+            CountWait(SlotDeliveryMetrics::kDurableWaits, SlotDeliveryMetrics::kDurableWaitNs);
+            return Progress(durable);
+        }
         if (!OpenArchive()) return false;
         opened = true;
     }
     if (!pending_) {
         archive_->SetEntryBudget(budget());
         ArchiveReadHook();
+        const auto start = MetricStart();
         pending_ = archive_->ScanNext(replay_budget, deadline);
+        CountTime(SlotDeliveryMetrics::kArchiveScanNs, start);
         if (!pending_ && ReplayYield(replay_budget)) return true;
         if (archive_exact_through_) {
             if (!pending_ && archive_->through().revision < *archive_exact_through_) {
@@ -1145,6 +1222,7 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
     bool cancelled, unwatch, takeover, admitted, expired;
     {
         std::lock_guard lock(mutex_);
+        if (finished_ || (!active_ && !cancelled_)) return false;
         cancelled = cancelled_; unwatch = unwatch_; takeover = takeover_; expired = ack_expired_;
         admitted = active_ || member_reply_sent_;
     }
@@ -1162,7 +1240,7 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
             Finish(std::nullopt, end);
             return true;
         }
-        StageAck();
+        StageAck(true);
         Finish(std::nullopt);
         return true;
     }
@@ -1171,15 +1249,14 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         Finish(Output{std::make_shared<const std::string>(Protocol::SimpleString("OK")), {}, false, true});
         return true;
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (ExpireAckDeadline(now)) {
+    if (options_.ack_timeout_ms && ExpireAckDeadline(std::chrono::steady_clock::now())) {
         if (!FlushAck()) return false;
         Finish(Output{std::make_shared<const std::string>(Protocol::Error("TIMEOUT", "oldest mutation was not acknowledged",
             {{"reason", "ack_timeout"}})), {}, true, false});
         return true;
     }
     if (const auto group = claim_->group.lock()) {
-        (void)group->Refresh(now);
+        (void)group->Refresh(std::chrono::steady_clock::now());
         if (Rebalancing()) {
             if (!FlushAck()) return false;
             std::string push = ">3\r\n";
@@ -1191,12 +1268,14 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
             return true;
         }
     }
-    const auto slot = table_->ReadClaimedFeedSlotStatus(claim_);
+    const auto status_start = MetricStart();
+    const auto slot = table_->ReadClaimedFeedSlotStatus(claim_, socket_wake_pending_ ? this : nullptr);
+    CountTime(SlotDeliveryMetrics::kStatusNs, status_start);
     if (stage_ack) {
         written_ = slot.position.revision;
         // The table's frontier worker persists periodic ACKs. A watch's
         // delivery turn only stages them, so retention and fsync do not run here.
-        StageAck();
+        StageAck(false);
     }
     if (resync_) {
         auto entry = std::make_shared<FeedEntry>();
@@ -1238,6 +1317,7 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
     }
     if (pending_->position.revision <= cursor_.revision) { pending_.reset(); projected_ = false; return true; }
     if (pending_->position.revision > slot.durable_watermark) {
+        CountWait(SlotDeliveryMetrics::kDurableWaits, SlotDeliveryMetrics::kDurableWaitNs);
         // The pending entry is already read from the live ring. Progress
         // may cover the processed prefix, with any merged pushes sent first.
         if (auto* hook = hook_.load(std::memory_order_acquire))
@@ -1299,14 +1379,41 @@ bool SlotWatch::WorkBatch() {
     std::size_t replay_budget = kDeliveryBatch;
     constexpr auto kTurnTime = std::chrono::microseconds(250);
     constexpr std::size_t kClockCheckSteps = 8U;
-    const auto deadline = std::chrono::steady_clock::now() + kTurnTime;
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + kTurnTime;
+    if (metrics_ && measured_turn_end_ != std::chrono::steady_clock::time_point{})
+        Count(measured_wait_, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            start - measured_turn_end_).count()));
+    Count(SlotDeliveryMetrics::kTurns);
     bool more = true;
+    std::size_t steps = 0U;
     for (std::size_t step = 0U; step < kDeliveryBatch; ++step) {
+        if (metrics_) measured_wait_ = SlotDeliveryMetrics::kIdleNs;
         more = WorkStep(step == 0U, &replay_budget, deadline);
-        if (!more || replay_budget == 0U ||
-            ((step + 1U) % kClockCheckSteps == 0U && std::chrono::steady_clock::now() >= deadline)) break;
+        ++steps;
+        if (!more) break;
+        if (replay_budget == 0U) {
+            Count(SlotDeliveryMetrics::kReplayLimit);
+            break;
+        }
+        if (steps == kDeliveryBatch) {
+            Count(SlotDeliveryMetrics::kTurnStepLimit);
+            break;
+        }
+        if (steps % kClockCheckSteps == 0U && std::chrono::steady_clock::now() >= deadline) {
+            Count(SlotDeliveryMetrics::kTurnTimeLimit);
+            break;
+        }
     }
+    Count(SlotDeliveryMetrics::kSteps, steps);
     batching_ = false;
+    FlushSocketWake();
+    if (metrics_) {
+        measured_turn_end_ = std::chrono::steady_clock::now();
+        Count(SlotDeliveryMetrics::kTurnNs, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            measured_turn_end_ - start).count()));
+        if (more) measured_wait_ = SlotDeliveryMetrics::kRunnableNs;
+    }
     return more;
 }
 bool SlotWatch::WorkStep() { return WorkStep(true, nullptr, std::chrono::steady_clock::time_point::max()); }
@@ -1315,7 +1422,6 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
     waiting_table_credit_ = false;
     waiting_pool_turn_ = false;
     waiting_archive_ = false;
-    { std::lock_guard lock(mutex_); if (finished_ || (!active_ && !cancelled_)) return false; }
     const auto finish_failure = [&](std::string_view code, std::string_view message, const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "slot watch terminated", {{"error", error.what()}});
         bool no_control;
@@ -1339,6 +1445,7 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
         Finish(Output{std::make_shared<const std::string>(reply), {}, true, false});
     };
     const auto fail = [&](std::string_view code, const std::exception& error) {
+        FlushSocketWake();
         // A concurrent drop may have moved the files before publishing Gone.
         // A fence encountered while checking that state is terminal locally.
         // A table fenced or recovered is not dropped: say how to resume.
