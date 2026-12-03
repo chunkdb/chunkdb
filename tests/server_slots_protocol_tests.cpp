@@ -122,7 +122,7 @@ struct AckDeadlineIoTestAccess {
         assert(later->WorkStep() && later->Finished());
     }
     static void SharedArchiveJoinLead(ChunkServer& server, const std::shared_ptr<SlotWatch>& older,
-        const std::shared_ptr<SlotWatch>& near, const std::shared_ptr<SlotWatch>& far, bool adopt_first, bool descending,
+        const std::shared_ptr<SlotWatch>& near_watch, const std::shared_ptr<SlotWatch>& far_watch, bool adopt_first, bool descending,
         std::uint64_t expected) {
         const auto io = std::make_shared<FeedIo>(server);
         const auto attach = [&](const std::shared_ptr<SlotWatch>& state) {
@@ -133,8 +133,8 @@ struct AckDeadlineIoTestAccess {
             return state->WorkStep();
         };
         if (descending) {
-            assert(!attach(far));
-            assert(!attach(near) && io->archive_jobs_.size() == 1U);
+            assert(!attach(far_watch));
+            assert(!attach(near_watch) && io->archive_jobs_.size() == 1U);
             // The oldest cursor is within 64 of the lowered start. It
             // would leave the first watch more than 64 revisions ahead.
             assert(!attach(older) && io->archive_jobs_.size() == 2U);
@@ -144,23 +144,23 @@ struct AckDeadlineIoTestAccess {
                 OpenQueuedArchives(*io);
                 assert(older->WorkStep() && !older->Finished());
             }
-            assert(attach(near) == adopt_first);
+            assert(attach(near_watch) == adopt_first);
             assert(io->archive_jobs_.size() == (adopt_first ? 0U : 1U));
-            assert(!attach(far));
+            assert(!attach(far_watch));
             OpenQueuedArchives(*io, adopt_first ? 1U : 2U);
-            assert(far->WorkStep() && !far->Finished());
+            assert(far_watch->WorkStep() && !far_watch->Finished());
             bool delivered = false;
-            while (auto output = far->Take(4096U)) {
+            while (auto output = far_watch->Take(4096U)) {
                 assert(!output->close);
                 if (output->revision) {
                     assert(!delivered && output->revision == expected);
                     delivered = true;
                 }
-                far->Consumed(output->bytes->size());
+                far_watch->Consumed(output->bytes->size());
             }
             assert(delivered);
         }
-        for (const auto& state : {older, near, far}) {
+        for (const auto& state : {older, near_watch, far_watch}) {
             state->Cancel();
             assert(state->WorkStep() && state->Finished());
         }
@@ -2854,10 +2854,10 @@ void SharedArchiveBoundsJoinLead(bool tls) {
     FeedSlotTestAccess::Sync(*table);
     for (const auto& [adopt_first, descending] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
         auto older = SlotWatch::Create(table, "consumer", {});
-        auto near = SlotWatch::Create(table, "near", {.after = FeedPosition{table->store_id(), revisions[63U]}});
-        auto far = SlotWatch::Create(table, "far", {.after = FeedPosition{table->store_id(), revisions.back()}});
-        assert(near->position().revision - older->position().revision == 64U);
-        AckDeadlineIoTestAccess::SharedArchiveJoinLead(harness.server(), older, near, far, adopt_first, descending, expected);
+        auto near_watch = SlotWatch::Create(table, "near", {.after = FeedPosition{table->store_id(), revisions[63U]}});
+        auto far_watch = SlotWatch::Create(table, "far", {.after = FeedPosition{table->store_id(), revisions.back()}});
+        assert(near_watch->position().revision - older->position().revision == 64U);
+        AckDeadlineIoTestAccess::SharedArchiveJoinLead(harness.server(), older, near_watch, far_watch, adopt_first, descending, expected);
     }
 }
 
