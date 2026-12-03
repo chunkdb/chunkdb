@@ -1,0 +1,1 @@
+- Allow fenced replication group members to catch up retained committed catalog entries from a pinned peer before serving reads. (#155)

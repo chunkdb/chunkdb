@@ -228,6 +228,8 @@ endif()
 
 add_executable(chunkdb_server
     src/main.cpp
+    src/chunk_connection.cpp
+    src/replication_receiver.cpp
     src/server.cpp
     src/server_socket.cpp
     src/server_tls.cpp
@@ -309,6 +311,7 @@ target_link_libraries(chunkdb_admin PRIVATE chunkdb_tools)
 add_executable(chunkdb_exporter
     src/exporter_main.cpp
     src/exporter_client.cpp
+    src/chunk_connection.cpp
     src/metrics_http.cpp
     src/server_socket.cpp
     src/server_poller.cpp
@@ -955,6 +958,9 @@ if(CHUNKDB_BUILD_TESTS)
         add_dependencies(chunkdb_server_process_test chunkdb_restore)
         if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+            chunkdb_add_crash_test(replication_catch_up_crash chunkdb_server_process_test --replication-catch-up-crash
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_catch_up_crash PROPERTIES TIMEOUT 180)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1084,7 +1090,7 @@ if(CHUNKDB_BUILD_TESTS)
     set_tests_properties(metrics_http PROPERTIES TIMEOUT 60 LABELS "smoke")
 
     if(NOT WIN32)
-        add_executable(chunkdb_exporter_test tests/exporter_tests.cpp src/exporter_client.cpp src/metrics_http.cpp
+        add_executable(chunkdb_exporter_test tests/exporter_tests.cpp src/exporter_client.cpp src/chunk_connection.cpp src/metrics_http.cpp
             src/server_socket.cpp src/server_poller.cpp)
         target_link_libraries(chunkdb_exporter_test PRIVATE chunkdb_core)
         target_include_directories(chunkdb_exporter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

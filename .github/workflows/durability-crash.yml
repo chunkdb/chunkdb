@@ -35,12 +35,17 @@ jobs:
         with:
           name: crash
 
+      - name: Install OpenSSL for the peer catch-up crash test
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 12
+        run: scripts/ci/apt-install.sh libssl-dev openssl
+
       - name: Configure
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
           -DCHUNKDB_BUILD_TESTS=ON
-          -DCHUNKDB_WITH_TLS=OFF
+          -DCHUNKDB_WITH_TLS=${{ matrix.os == 'ubuntu-latest' && 'ON' || 'OFF' }}
 
       - name: Build Crash Targets
         shell: bash

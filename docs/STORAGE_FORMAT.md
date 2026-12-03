@@ -42,6 +42,6 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="checkpoint-and-verification-boundaries"></a>[Checkpoint and verification boundaries](storage-format/verification.md)
 - [Shared durability log, segment rotation and retirement](storage-format/shared-durability-log.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
-- [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch](protocol/replication-group.md#fetch-committed-log-entries)
+- [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch and startup catch-up](protocol/replication-group.md#fetch-committed-log-entries)
 - [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

@@ -256,10 +256,12 @@ void BootstrapAndPeerAdmission() {
         assert(hello.find("quorum_failover") != std::string::npos);
         assert(hello.find("bootstrapped") != std::string::npos && hello.find("log_fetch") == std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
-        assert(show.starts_with("%8\r\n") && show.find(fixture.genesis) != std::string::npos &&
+        assert(show.starts_with("%10\r\n") && show.find(fixture.genesis) != std::string::npos &&
             show.find(group->roster_digest) != std::string::npos && show.find("chunks://b.example:4242/") != std::string::npos);
         assert(show.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
         assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
+        assert(show.find("$11\r\ncommit_term\r\n:0\r\n") != std::string::npos);
+        assert(show.find("$12\r\ncommit_index\r\n:0\r\n") != std::string::npos);
         assert(show.find("log_fetch") == std::string::npos);
         AssertFenced(engine, admin);
         assert(Run(engine, admin, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);

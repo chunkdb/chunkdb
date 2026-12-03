@@ -37,6 +37,9 @@ class WalArchiver;
 
 struct StoreManifest;
 class ReplicationGroup;
+class ReplicationDirectoryLog;
+struct ReplicationMembership;
+struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
@@ -151,6 +154,9 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    // Fetches a checked committed suffix under exclusive startup admission.
+    std::function<std::vector<DirectoryLogEntry>(
+        const ReplicationMembership&, const ReplicationDirectoryLog&)> replication_startup_fetch{};
     bool slot_sync_interval_explicit = false;
 };
 
