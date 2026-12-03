@@ -13,11 +13,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,10 +38,16 @@ class FeedPhaseWatchdog {
   public:
     explicit FeedPhaseWatchdog(std::string name,
                               std::chrono::milliseconds limit = std::chrono::seconds(60))
+        : FeedPhaseWatchdog(std::move(name), limit, {}, {}) {}
+
+    // A watchdog test can capture the report and continue its fixture after expiry.
+    FeedPhaseWatchdog(std::string name, std::chrono::milliseconds limit, std::function<std::string()> detail,
+        std::function<void(std::string)> capture_timeout)
         : name_(std::move(name)), limit_(limit), previous_(active_) {
+        state_->timeout_detail = std::move(detail);
         std::fprintf(stderr, "BEGIN %s pid=%ld at=%s\n", name_.c_str(), Pid(), HostClocks::Now().utc.data());
         std::fflush(stderr);
-        observer_ = std::thread([state = state_, name = name_, limit = limit_] {
+        observer_ = std::thread([state = state_, name = name_, limit = limit_, capture_timeout = std::move(capture_timeout)] {
             std::unique_lock lock(state->mutex);
             auto wait = limit;
             while (!state->done) {
@@ -71,7 +79,22 @@ class FeedPhaseWatchdog {
                     std::fprintf(stderr, "WORKER pid=%ld case=%s thread=%s last_phase=%s\n",
                                  Pid(), name.c_str(), id.str().c_str(), phase.data());
                 }
+                auto detail = std::move(state->timeout_detail);
+                lock.unlock();
+                std::string report;
+                if (detail) {
+                    try {
+                        report = detail();
+                        std::fprintf(stderr, "DETAIL pid=%ld case=%s %s\n", Pid(), name.c_str(), report.c_str());
+                    } catch (const std::bad_alloc&) {
+                        std::fprintf(stderr, "DETAIL pid=%ld case=%s unavailable: allocation failed\n", Pid(), name.c_str());
+                    }
+                }
                 std::fflush(stderr);
+                if (capture_timeout) {
+                    capture_timeout(std::move(report));
+                    return;
+                }
                 std::_Exit(124);
             }
         });
@@ -89,6 +112,13 @@ class FeedPhaseWatchdog {
     }
     static void Phase(std::string_view phase) {
         if (active_) Publish(active_->state_, active_->name_, phase);
+    }
+    // Must use an owned snapshot source that can be read without waiting for
+    // the stalled test or server threads.
+    static void SetTimeoutDetail(std::function<std::string()> detail) {
+        if (!active_) return;
+        std::lock_guard lock(active_->state_->mutex);
+        active_->state_->timeout_detail = std::move(detail);
     }
     // Worker observers retain only a weak phase state, never a watchdog or
     // server pointer. A callback after group teardown is a harmless no-op.
@@ -205,6 +235,7 @@ class FeedPhaseWatchdog {
         std::condition_variable changed;
         std::array<char, 256> phase{"group entry"};
         std::map<std::thread::id, std::array<char, 256>> worker_phases;
+        std::function<std::string()> timeout_detail{};
         HostClocks changed_at = HostClocks::Now();
         std::size_t generation = 0U;
         std::int64_t simulated_suspension_ms = 0;

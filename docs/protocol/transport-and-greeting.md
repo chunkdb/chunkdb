@@ -6,6 +6,7 @@ The terminator counts toward `--max-line-bytes` (65536 by default). An overlong 
 Before authentication, request lines and parameter header lines take at most 8192 bytes or `--max-line-bytes`, whichever is smaller. The same bound applies to the `client_name` payload. An overlong `client_name` payload receives `INVALID_ARGUMENT reason=option_value` when the server can drain it.
 Binary parameter frames do not count toward that line limit.
 A PROXY protocol v2 header and the TLS handshake each have their own `--client-io-timeout-ms`, in that order, before the HELLO deadline starts.
+For the PROXY header and the TLS handshake, the server checks the phase deadline before processing its bytes, including the last bytes needed to finish the phase; the greeting deadline is checked after the bytes that arrived are parsed.
 Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start. An unfinished greeting receives `PROTOCOL reason=hello_timeout` before the connection closes if the server can send a reply.
 After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header. A stalled line closes the connection. A frame that misses its deadline receives `PROTOCOL reason=parameter_timeout` before the connection closes.
 The server checks the frame deadline before decoding buffered or newly readable bytes that could finish the frame.
@@ -59,7 +60,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
 | `limits` | Map of area, transaction, watch, returning, expression and message ceilings. |
-| `replication` | Map holding the local `role` and Boolean `read_only`. |
+| `replication` | Map holding the local `role` and Boolean `read_only`. Managed directories also include `group` with the [replication group status](replication-group.md). |
 
 The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), and `max_message_bytes` (16384), in that order.
 
@@ -72,7 +73,7 @@ Keys are case-insensitive. Duplicates and invalid known values receive INVALID_A
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
-Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larger rectangular GET BLOCKS filters on this connection. It takes a Boolean literal or a one-byte Boolean frame. When supplied, its applied Boolean value appears in `options`. Omitting it or sending false keeps the existing rectangular scan behavior.
+Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larger rectangular GET BLOCKS filters on this connection. It takes a Boolean literal or a one-byte Boolean frame. When supplied, its applied Boolean value appears in `options`. When the option is omitted or false, a rectangle uses the coordinate scan path unless the request includes ALLOW SCAN. See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
 
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.

@@ -34,7 +34,7 @@ A partition count of 1 stores no positions in the partition section; partition f
 CREATE SLOT refuses, with OUT_OF_RANGE, a slot that would take the file past 1024 slots or 1 MiB.
 Slot creation counts 64 bytes of owner space for every ownerless record, including the new one. The reservation covers the owner length byte and a 63-byte user name and occupies no bytes in the file until binding.
 Admission also counts the channel lists, including the zero count for any slot without CHANNEL when the file uses header flag `0x8`.
-A first authenticated attach to an older file returns OUT_OF_RANGE if its owner would exceed 1 MiB. The slot remains unowned.
+A first authenticated attach returns OUT_OF_RANGE if adding the owner would push the file past 1 MiB. The slot remains unowned.
 A partitioned slot's written revision is the lowest partition position and its resync flag is set exactly when a partition's is; every position is at or below the watermark.
 Member names, assignments, ACK generations and timeout reservations are process-local. A handoff uses the partition positions and flags in this record. Reopening starts with an empty group, fresh generation tokens, and the saved partition positions.
 Chunk `(x, y, z)` (z is 0 in a two-dimensional table) is in partition `h % count`, where `h = m(m(m(x) ^ y) ^ z)` over the coordinates as `u64`, and `m(v)` is the SplitMix64 step: `v += 0x9e3779b97f4a7c15`, `v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9`, `v = (v ^ (v >> 27)) * 0x94d049bb133111eb`, `v ^ (v >> 31)`, modulo 2^64.

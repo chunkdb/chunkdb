@@ -98,7 +98,9 @@ Watches without SLOT that have the same AREA and CHANNEL sets, COLUMNS, NO BEFOR
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
 Slot delivery stops at the durable frontier, including in relaxed mode.
+Several ordered slot pushes can arrive together on the stream. Each `change` retains its own revision and becomes ACK-eligible when its complete push is sent.
 ACK persistence is asynchronous; UNWATCH persists that watch's eligible ACK before returning.
+A periodic ACK that fails before the slot record is replaced starts a one-second retry window. During the window, retention defers marking affected slots lost. The table fences writes if the ACKs remain unresolved at the end of the window or immediately if the replacement's durability is uncertain. See [Periodic ACKs](../../durability/slot-handoffs.md#periodic-acks).
 On plain TCP, a client can send its last ACK and UNWATCH, half-close its write side, and read through OK.
 When a manual slot watch ends after losing access or exceeding an ACK or output deadline, its claim is released before the terminal reply or socket closure, so reconnecting can claim it immediately. For member lifecycle rules, see [Member groups](member-groups.md#member-groups).
 After a crash, changes can repeat.
@@ -107,6 +109,7 @@ Store the applied position atomically with your own output to prevent duplicate 
 ## Limits
 
 Defaults are 64 watches, 67108864 live feed bytes per table, and 1073741824 retained bytes per slot.
+Slot watches on a table share another `feed_buffer_bytes` of credit for replay state carried between durable frontiers. Finished replay passes release their pin on archived files.
 Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches.
 A slot change larger than its share waits until the watch has sent its earlier output, then takes its turn, in arrival order, for a separate table pool of `feed_buffer_bytes`.
 While it waits, the watch sends no progress events.

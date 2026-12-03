@@ -75,6 +75,14 @@ void LogTransportTimeout(SocketHandle socket, std::string_view peer, const Conne
 void LogTransportTimeout(const ServerConnection& connection, const ConnectionTermination& termination) {
     LogTransportTimeout(connection.socket, connection.peer_endpoint, termination);
 }
+void LogHandshakeTimeout(const ServerConnection& connection) {
+    LogTransportTimeout(connection, MakePhaseDeadlineTermination("handshake", "handshake deadline exceeded"));
+}
+bool HandshakeExpired(const ServerConnection& connection) {
+    if (std::chrono::steady_clock::now() < connection.handshake_deadline) return false;
+    LogHandshakeTimeout(connection);
+    return true;
+}
 }
 
 IdleIo::IdleIo(ChunkServer& server)
@@ -194,7 +202,8 @@ void IdleIo::RestartPieceDeadline(ServerConnection& connection, std::chrono::ste
 }
 
 void IdleIo::ExpireFrame(ServerConnection& connection) {
-    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded"));
+    const auto progress = connection.frames->Progress(connection.pending.unconsumed_size());
+    LogTransportTimeout(connection, MakePhaseDeadlineTermination("read", "payload deadline exceeded: " + progress.Describe()));
     connection.frames.reset();
     connection.input_deadline.reset();
     ReplyTerminalInputError(connection, Protocol::Error("PROTOCOL", "incomplete parameter frame",
@@ -545,6 +554,13 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         // After authentication each frame header and each frame body (from
         // the end of its header) has the I/O timeout of its own.
         if (connection.session.greeted && connection.frames->pieces() != pieces) RestartPieceDeadline(connection, now());
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire)) {
+            if (complete) hook->ClientFrameProgress(connection.session.connection_id, nullptr);
+            else {
+                const auto progress = connection.frames->Progress(connection.pending.unconsumed_size());
+                hook->ClientFrameProgress(connection.session.connection_id, &progress);
+            }
+        }
         if (!complete) return true;
         if (connection.frames->total_exceeded()) {
             const auto total_limit = discard ? server_.config_.max_unparsed_parameter_bytes : plan.parameter_bytes_limit;
@@ -1078,6 +1094,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
     using Phase = ServerConnection::Phase;
     if (connection.phase == Phase::kStarting && !Initialize(connection)) return false;
     if (connection.phase == Phase::kProxy) {
+        if (HandshakeExpired(connection)) return false;
         std::array<char, proxy_protocol::kPrefixBytes + proxy_protocol::kMaxPayloadBytes> bytes{};
         const auto need = connection.proxy_size - connection.proxy_header.size();
         const auto count = static_cast<int>(recv(connection.socket, bytes.data(), static_cast<int>(need), 0));
@@ -1127,6 +1144,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
                 if (!connection.tls) return false;
                 SSL_set_fd(connection.tls, static_cast<int>(connection.socket));
             }
+            if (HandshakeExpired(connection)) return false;
             ERR_clear_error();
             const auto result = SSL_accept(connection.tls);
             if (result != 1) {
@@ -1196,10 +1214,7 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
     if (alive && !connection->session.greeted && !DelayedLoginReply(*connection) &&
         now >= connection->handshake_deadline) {
         if (connection->phase == Phase::kTls || connection->phase == Phase::kProxy) {
-            LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
-                {"phase", "handshake"}, {"reason", "timeout"}, {"error", "handshake deadline exceeded"},
-                {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
-            });
+            LogHandshakeTimeout(*connection);
             alive = false;
         } else if (connection->phase == Phase::kReply) alive = false;
         else {
@@ -1221,11 +1236,14 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
             // Unread frames follow the line, so the refused request closes.
             LogMessage(LogLevel::kWarn, LogComponent::kServer, "request refused", {
                 {"reason", "input_budget"}, {"error", "payload credit was not granted within the I/O timeout"},
+                {"phase", "input_credit"}, {"requested_bytes", std::to_string(connection->payload_credit_bytes)},
                 {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
             });
             connection->waiting_credit = false;
             connection->credit_deadline.reset();
             connection->session.close_after_reply = true;
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditRefused, connection->session.connection_id);
             Reply(*connection, Protocol::Error("BUSY", "input byte budget is full", {{"reason", "input_budget"}}));
         }
     } else if (alive && ((connection->input_deadline && now >= *connection->input_deadline) ||
@@ -1245,6 +1263,9 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
                 : MakePhaseDeadlineTermination("read", connection->request_line.empty() ?
                     "request line deadline exceeded" : "payload deadline exceeded");
             LogTransportTimeout(*connection, termination);
+            if (!connection->input_deadline && !connection->output_deadline)
+                if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeIdleTimeoutClose, connection->session.connection_id);
             alive = false;
         }
     }
@@ -1418,8 +1439,8 @@ void IdleIo::Run() {
         const auto& connection = *owned.connection;
         const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
         const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
-        poller_.Set(token, connection.socket,
-            static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait));
+        const auto events = static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
+        poller_.Set(token, connection.socket, events);
         auto due = Clock::time_point::max();
         const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
         if (delayed) until(connection.session.reply_not_before);
@@ -1430,8 +1451,12 @@ void IdleIo::Run() {
         else if (connection.phase == Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
         deadlines.Set(owned.deadline, due);
         if (parked) waiting.push_back(token);
-        if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput)
+        if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput) {
             immediate.push_back(token);
+        } else if (connection.phase == Phase::kInput && connection.input_deadline && (events & POLLIN) != 0) {
+            if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kAfterInputReadRegistered, connection.session.connection_id);
+        }
     };
     try {
         while (server_.running_.load()) {
@@ -1516,7 +1541,9 @@ void IdleIo::Run() {
                     const auto found = clients.find(*token);
                     if (found != clients.end()) {
                         const auto& connection = *found->second.connection;
-                        if (connection.phase == Phase::kInput && !connection.read_ready)
+                        if (connection.phase == Phase::kTls || connection.phase == Phase::kProxy)
+                            hook->Run(FeedDeliveryTestHook::Point::kBeforeHandshakeDeadlineService, connection.session.connection_id);
+                        else if (connection.phase == Phase::kInput && !connection.read_ready)
                             hook->Run(FeedDeliveryTestHook::Point::kBeforeInputDeadlineService, connection.session.connection_id);
                     }
                 }

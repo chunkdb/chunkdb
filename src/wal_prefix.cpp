@@ -18,7 +18,8 @@ template <bool CaptureEvidence>
 WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_bytes, const Geometry& geometry,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     ChunkState& state, std::uint64_t schema_version, const ChunkIndexRecord* retained,
-    const CommitGroupWalFrameVisitor& require_group = {}, const CommitWalPrefixCertificate& certified = {}) {
+    const CommitGroupWalFrameVisitor& require_group = {}, const CommitWalPrefixCertificate& certified = {},
+    const CommitGroupWalBoundaryVisitor& visit_boundary = {}) {
     [[maybe_unused]] std::optional<crypto::Sha256> digest;
     [[maybe_unused]] bool certified_checked = certified.bytes == 0U;
     if constexpr (CaptureEvidence) {
@@ -27,7 +28,7 @@ WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_by
         if (certified.bytes > prefix_bytes) throw std::runtime_error("WAL proof ends before its certified prefix");
         digest.emplace();
     }
-    const auto check_certificate = [&]([[maybe_unused]] std::uint64_t current) {
+    const auto check_boundary = [&]([[maybe_unused]] std::uint64_t current) {
         if constexpr (CaptureEvidence) {
             if (!certified_checked && current >= certified.bytes) {
                 if (current != certified.bytes) throw std::runtime_error("certified WAL prefix ends inside a frame or header");
@@ -35,6 +36,7 @@ WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_by
                 if (prefix.Finish() != certified.sha256) throw std::runtime_error("certified WAL prefix digest differs during replay");
                 certified_checked = true;
             }
+            if (visit_boundary) visit_boundary(current, *digest);
         }
     };
     const auto read_exact = [&](std::uint8_t* at, std::size_t count) {
@@ -49,7 +51,7 @@ WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_by
     std::vector<std::uint8_t> header(header_size);
     read_exact(header.data(), header.size());
     ValidateWalHeader(header, coord, table_id, features, geometry.dims());
-    check_certificate(header_size);
+    check_boundary(header_size);
     if (state.presence_bitmap.empty())
         state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);
     const auto base = state.version;
@@ -117,7 +119,7 @@ WalPrefixEvidence ReplayExactPrefix(std::istream& input, std::uint64_t prefix_by
                 (void)ReplayFeedFrame(frame, geometry, &state, features);
         }
         position += frame_bytes;
-        check_certificate(position);
+        check_boundary(position);
     }
     if constexpr (CaptureEvidence) return {state.version, state.commit_time_ms, schema_version, digest->Finish()};
     else return {};
@@ -140,9 +142,10 @@ void ValidateWalPrefix(std::istream& input, std::uint64_t prefix_bytes, const Ge
 
 WalPrefixEvidence ReplayWalPrefixForEvidence(std::istream& input, std::uint64_t prefix_bytes, const Geometry& geometry,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features, ChunkState state, std::uint64_t schema_version,
-    const CommitGroupWalFrameVisitor& require_group, const CommitWalPrefixCertificate& certified) {
+    const CommitGroupWalFrameVisitor& require_group, const CommitWalPrefixCertificate& certified,
+    const CommitGroupWalBoundaryVisitor& visit_boundary) {
     return ReplayExactPrefix<true>(input, prefix_bytes, geometry, coord, table_id, features,
-        state, schema_version, nullptr, require_group, certified);
+        state, schema_version, nullptr, require_group, certified, visit_boundary);
 }
 
 }  // namespace chunkdb

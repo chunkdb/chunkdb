@@ -134,9 +134,6 @@ add_library(chunkdb_core STATIC
     src/feature_flags.cpp
     src/feature_activation_records.cpp
     src/replication_group.cpp
-    src/replication_directory_log.cpp
-    src/replication_genesis.cpp
-    src/replication_catalog_replay.cpp
     src/file_layout.cpp
     src/geometry.cpp
     src/lifecycle_log.cpp
@@ -189,6 +186,7 @@ add_library(chunkdb_core STATIC
     src/wal_stream_pool.cpp
     src/wal_durability_pin.cpp
     src/wal_writer.cpp
+    src/shared_durability_log.cpp
     src/world_read.cpp
     src/world_read_3d.cpp
     src/zrle.cpp
@@ -197,6 +195,9 @@ add_library(chunkdb_core STATIC
     src/wal_archive.cpp
     src/table_indexes.cpp
     src/table_stats.cpp
+    src/replication_directory_log.cpp
+    src/replication_genesis.cpp
+    src/replication_catalog_replay.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -329,7 +330,9 @@ target_compile_definitions(chunkdb_server_bench_lib PRIVATE
 add_executable(chunkdb_chunk_map_bench bench/chunk_map_bench.cpp)
 target_link_libraries(chunkdb_chunk_map_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 add_dependencies(chunkdb_chunk_map_bench chunkdb_bench_metadata)
-target_include_directories(chunkdb_chunk_map_bench PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(chunkdb_chunk_map_bench PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(chunkdb_chunk_map_bench PRIVATE
     CHUNKDB_BENCH_BUILD_TYPE="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>")
 
@@ -999,6 +1002,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_wal_group_commit_test PRIVATE chunkdb_core)
     add_test(NAME wal_group_commit COMMAND chunkdb_wal_group_commit_test)
 
+    add_executable(chunkdb_shared_durability_log_test tests/shared_durability_log_tests.cpp)
+    target_link_libraries(chunkdb_shared_durability_log_test PRIVATE chunkdb_core)
+    add_test(NAME shared_durability_log COMMAND chunkdb_shared_durability_log_test)
+    chunkdb_add_crash_test(shared_durability_log_crash chunkdb_shared_durability_log_test --crash)
+    set_tests_properties(shared_durability_log_crash PROPERTIES TIMEOUT 300)
+
     add_executable(
         chunkdb_security_regression_test
         tests/security_regression_tests.cpp
@@ -1225,6 +1234,15 @@ if(CHUNKDB_BUILD_TESTS)
         target_link_libraries(chunkdb_server_bench_test PRIVATE ws2_32)
     endif()
     add_test(NAME server_bench COMMAND chunkdb_server_bench_test)
+    if(UNIX)
+        find_program(CHUNKDB_BENCH_BASH bash)
+        find_program(CHUNKDB_BENCH_JQ jq)
+        if(CHUNKDB_BENCH_BASH AND CHUNKDB_BENCH_JQ)
+            add_test(NAME watch_lag_gate COMMAND "${CHUNKDB_BENCH_BASH}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/watch_lag_gate_test.sh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/check_watch_lag.sh" "${CHUNKDB_BENCH_JQ}")
+        endif()
+    endif()
 
     add_executable(chunkdb_chunk_map_bench_test tests/chunk_map_bench_tests.cpp)
     target_link_libraries(chunkdb_chunk_map_bench_test PRIVATE chunkdb_bench_data_dir)
@@ -1597,6 +1615,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_server_slots_process_test
         chunkdb_server_slots_protocol_test
         chunkdb_server_socket_test
+        chunkdb_shared_durability_log_test
         chunkdb_shared_file_input_test
         chunkdb_shared_mutex_first_use_test
         chunkdb_snapshot_generation_linger_test
@@ -1782,6 +1801,7 @@ if(CHUNKDB_BUILD_TESTS)
         wal_recovery_scenarios
         wal_checkpoint_cycle
         wal_group_commit
+        shared_durability_log
         world_ops
         world_ops_regression
         version_clock

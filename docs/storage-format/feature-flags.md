@@ -4,7 +4,7 @@ Manifests, images, and WAL headers carry three `u32` feature sets: `incompat`, `
 Unknown `incompat` bits refuse opening; unknown `ro_compat` bits permit only read-only opening; unknown `compat` bits may be ignored.
 The server opens read-write and therefore refuses either of the first two unknown sets; with `--read-only` it refuses only unknown `incompat` bits.
 
-<!-- Next free incompatibility bit is 0x10000. -->
+<!-- Next free incompatibility bit is 0x20000. -->
 
 | Bit mask | Feature | Scope and owned metadata |
 |---|---|---|
@@ -24,9 +24,10 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x2000` | `catalog_apply` | Directory owns `chunkdb.follow`, the durable upstream position for APPLY CATALOG. |
 | `0x4000` | `wal_archive_time` | Directory owns the durable time floor for certified WAL archive bounds. |
 | `0x8000` | `quorum_failover` | Directory owns managed genesis, membership, the checked log and the sealed genesis inventory. Bootstrap activates it explicitly and fences mutations. |
+| `0x10000` | `shared_durability_log` | A table owns its [shared durability log](shared-durability-log.md). Writer admission is limited to explicitly prepared standalone synced tables. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
-Envelopes of 1.x and of development builds of 2.0 are refused before any artifact changes; such a data directory must be recreated.
+The reader requires the envelope tags specified for each file type in this reference.
 
 New directories enable every registered baseline feature before serving requests.
 A directory adds bits through explicit `ENABLE FEATURE` or by starting a writer with WAL archiving or replication bootstrap enabled. Slot creation and migrations never enable missing bits.

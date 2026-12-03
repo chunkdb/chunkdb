@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cassert>
 #include <map>
@@ -136,6 +137,44 @@ void ChunkCaptureLifetime() {
     assert(!unused->chunk_forms_complete && unused->chunk_forms.capacity() == 0U);
 }
 
+void CoalesceWholeChunkNotification() {
+    struct Observer final : FeedTestHook {
+        Pause first_scan{Point::kBeforeMergeDrain};
+        std::atomic<std::uint64_t> whole_revision{0U};
+        std::atomic<bool> notified{false}, prefix_notified{true};
+        void Run(Point point, std::uint64_t revision) override {
+            first_scan.Run(point, revision);
+            if (point == Point::kBeforeDecode && revision == whole_revision.load())
+                prefix_notified.store(notified.load());
+        }
+    } observer;
+    ScopedTempDir dir("chunkdb-watch-prefix-notify");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed({.notify = [&] { observer.notified.store(true); }});
+    struct Release { Pause& scan; ~Release() { scan.Release(); } } release{observer.first_scan};
+    FeedTestAccess::SetHook(*table, &observer);
+    (void)observer.first_scan.Wait();
+    std::uint64_t point_revision = 0U;
+    std::uint64_t whole_revision = 0U;
+    {
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.SetBlockBits(0, 0, Bits(1U));
+        auto state = store.ReadChunkState(0, 0);
+        point_revision = state.version;
+        txn_test::SetCounter(&state, 2U);
+        whole_revision = store.SetChunkStateBytes(0, 0, state.payload, state.presence_bitmap);
+    }
+    assert(point_revision < whole_revision);
+    observer.whole_revision.store(whole_revision);
+    observer.first_scan.Release();
+    assert(Next(*feed)->position.revision == point_revision);
+    assert(Next(*feed)->position.revision == whole_revision);
+    assert(!observer.prefix_notified.load());
+    assert(!feed->Next());
+}
+
 void FailedRollback() {
     ScopedTempDir dir("chunkdb-feed-vars");
     TableCatalog catalog(Config(dir.path()));
@@ -163,5 +202,6 @@ void FailedRollback() {
 int main() {
     ConcurrentModel();
     ChunkCaptureLifetime();
+    CoalesceWholeChunkNotification();
     FailedRollback();
 }

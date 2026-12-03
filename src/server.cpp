@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 #include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
@@ -37,6 +38,7 @@
 #include <climits>
 
 #include "server_socket.hpp"
+#include "server_poller.hpp"
 #include "server_tls.hpp"
 #include "server_feed.hpp"
 #include "server_idle.hpp"
@@ -45,6 +47,22 @@
 namespace chunkdb {
 
 using namespace server_detail;
+
+struct ChunkServer::Listener {
+    explicit Listener(ChunkServer& owner)
+        : server(owner), socket(CreateListenSocket(owner.config_.host, owner.config_.port)) {}
+    ~Listener() {
+        {
+            std::lock_guard lock(server.lifecycle_mutex_);
+            if (server.listener_poller_ == &poller) server.listener_poller_ = nullptr;
+        }
+        CloseSocket(socket);
+    }
+
+    ChunkServer& server;
+    SocketPoller poller{1U};
+    const SocketHandle socket;
+};
 
 void SetServerSocketConfigFailpointForTests(
     std::size_t send_failures,
@@ -65,8 +83,7 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
     std::shared_ptr<ssl_ctx_st> prepared_tls)
     : config_(std::move(config)),
       engine_(std::move(engine)),
-      running_(false),
-      listen_socket_(kInvalidSocket) {
+      running_(false) {
     if (!engine_) {
         throw std::invalid_argument("engine must not be null");
     }
@@ -257,32 +274,30 @@ void ChunkServer::Run() {
 #endif
 
     try {
-        const SocketHandle listen_socket = CreateListenSocket(config_.host, config_.port);
-        try {
-            // Port 0 binds a port the system picks; report that one.
-            bound_port_.store(ListenSocketPort(listen_socket), std::memory_order_release);
-        } catch (...) {
-            CloseSocket(listen_socket);
-            throw;
-        }
+        std::optional<Listener> listener(std::in_place, *this);
+        const auto listen_socket = listener->socket;
+        std::string error;
+        if (!SetSocketNonBlocking(listen_socket, true, &error))
+            throw std::runtime_error("cannot configure nonblocking listener: " + error);
+        // Port 0 binds a port the system picks; report that one.
+        bound_port_.store(ListenSocketPort(listen_socket), std::memory_order_release);
         if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kBeforeListenerPublication, 0U);
-        // The listener and running_ are published together, under the mutex
-        // Stop takes them with: a Stop before this point is seen here, and a
-        // Stop after it clears both.
+        // Publish the listener and running_ together. A prior Stop skips
+        // publication, and a later Stop can reach this listener's wake channel.
         bool stopped = false;
         {
             std::lock_guard lock(lifecycle_mutex_);
             stopped = stop_requested_;
             if (!stopped) {
-                listen_socket_ = static_cast<decltype(listen_socket_)>(listen_socket);
+                listener_poller_ = &listener->poller;
                 backup_stop_ = std::stop_source{};
                 running_.store(true);
             }
         }
         listening_cv_.notify_all();
         if (stopped) {
-            CloseSocket(listen_socket);
+            listener.reset();
             LogMessage(LogLevel::kInfo, LogComponent::kServer, "stopped before accepting connections");
 #ifdef _WIN32
             WSACleanup();
@@ -308,31 +323,52 @@ void ChunkServer::Run() {
         FlushLog();
 
         AcceptBackoff accept_backoff;
+        bool poll_failed = false;
+        const auto wait_listener = [&](std::span<SocketInterest> interests, int timeout) {
+            try {
+                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire)) {
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeListenerPoll, 0U);
+                    if (const auto injected = hook->ListenerPollError()) throw SocketPollError(*injected);
+                }
+                (void)listener->poller.Wait(interests, timeout);
+                poll_failed = false;
+                return true;
+            } catch (const SocketPollError& failure) {
+#ifdef _WIN32
+                if (failure.code() != WSAENOBUFS) throw;
+#else
+                if (failure.code() != ENOMEM && failure.code() != EAGAIN) throw;
+#endif
+                if (!std::exchange(poll_failed, true))
+                    LogMessage(LogLevel::kWarn, LogComponent::kServer, "server listener cannot poll",
+                        {{"error", FormatSocketError(failure.code())}});
+                // A resource failure can also affect a poll of the wake socket alone.
+                std::unique_lock lock(lifecycle_mutex_);
+                listening_cv_.wait_for(lock, AcceptBackoff::kDelay, [this] { return !running_.load(); });
+                return false;
+            }
+        };
 #if defined(CHUNKDB_FAILPOINTS) && defined(__linux__)
         const bool trace_accept_exhaustion = std::getenv("CHUNKDB_TEST_TRACE_ACCEPT_EXHAUSTION") != nullptr;
 #endif
-        while (running_.load()) {
-#ifdef _WIN32
-            WSAPOLLFD poll_fd{};
-            poll_fd.fd = listen_socket;
-            poll_fd.events = POLLRDNORM;
-            const int ready = WSAPoll(&poll_fd, 1, 200);
-#else
-            pollfd poll_fd{};
-            poll_fd.fd = listen_socket;
-            poll_fd.events = POLLIN;
-            const int ready = poll(&poll_fd, 1, 200);
-#endif
-            if (ready == 0) {
-                continue;
-            }
-            if (ready < 0) {
-                if (IsSocketInterruptedError(CurrentSocketErrorCode())) {
+        while (true) {
+            listener->poller.DrainWake();
+            if (!running_.load()) break;
+            if (accept_backoff.until() != AcceptBackoff::Clock::time_point::min()) {
+                const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                    accept_backoff.until() - AcceptBackoff::Clock::now());
+                if (remaining.count() > 0) {
+                    // A continuously readable listener cannot bypass the backoff.
+                    (void)wait_listener({}, static_cast<int>(remaining.count()));
                     continue;
                 }
-                if (!running_.load()) {
-                    break;
-                }
+            }
+            SocketInterest interest{listen_socket, POLLIN, 0};
+            if (!wait_listener(std::span(&interest, 1U), -1)) continue;
+            if (!running_.load()) break;
+            if ((interest.ready & POLLIN) == 0) {
+                if ((interest.ready & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    throw std::runtime_error("server listener readiness failed");
                 continue;
             }
 
@@ -344,7 +380,7 @@ void ChunkServer::Run() {
 #endif
 
             if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeAccept, 0U);
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeAccept, static_cast<std::size_t>(listen_socket));
             SocketHandle client_socket = accept(
                 listen_socket,
                 reinterpret_cast<sockaddr*>(&client_address),
@@ -353,18 +389,15 @@ void ChunkServer::Run() {
             if (client_socket == kInvalidSocket) {
                 const int code = CurrentSocketErrorCode();
                 if (!running_.load()) break;
-                const bool back_off = accept_backoff.OnError(code, "server listener cannot accept");
+                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kAfterAcceptError, static_cast<std::size_t>(code));
+                (void)accept_backoff.OnError(code, "server listener cannot accept");
 #if defined(CHUNKDB_FAILPOINTS) && defined(__linux__)
                 if (trace_accept_exhaustion && code == EMFILE) {
                     LogMessage(LogLevel::kInfo, LogComponent::kServer, "test observed accept EMFILE");
                     FlushLog();
                 }
 #endif
-                if (back_off) {
-                    std::unique_lock lock(lifecycle_mutex_);
-                    if (listening_cv_.wait_until(lock, accept_backoff.until(), [this] { return stop_requested_; }))
-                        break;
-                }
                 continue;
             }
             accept_backoff.OnAccepted();
@@ -432,13 +465,10 @@ void ChunkServer::Run() {
             if (!ParkClient(connection)) CloseClient(*connection);
         }
 
+        listener.reset();
         (void)StopRunning();
         RequestBackupStop();
         (void)ShutdownActiveClients();
-        {
-            std::lock_guard lock(lifecycle_mutex_);
-            listen_socket_ = kInvalidSocket;
-        }
         if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterRunPendingStop, 0U);
         JoinWorkers();
@@ -496,8 +526,8 @@ std::size_t ChunkServer::HandshakesInProgressForTests(const std::string& source)
 bool ChunkServer::WaitListeningForTests(std::chrono::milliseconds timeout) {
     std::unique_lock lock(lifecycle_mutex_);
     (void)listening_cv_.wait_for(
-        lock, timeout, [&] { return run_failed_ || stop_requested_ || listen_socket_ != kInvalidSocket; });
-    return !run_failed_ && listen_socket_ != kInvalidSocket;
+        lock, timeout, [&] { return run_failed_ || stop_requested_ || listener_poller_ != nullptr; });
+    return !run_failed_ && !stop_requested_ && listener_poller_ != nullptr;
 }
 
 void ChunkServer::ReleaseHandshake(const std::string& source) noexcept {
@@ -522,6 +552,13 @@ bool ChunkServer::StopRunning() {
         std::lock_guard lock(pending_clients_mutex_);
         was_running = running_.exchange(false);
     }
+    // The listener can wait indefinitely. Signal before collecting or
+    // cancelling statements, which can allocate or wait for other owners.
+    {
+        std::lock_guard lock(lifecycle_mutex_);
+        if (listener_poller_) listener_poller_->Wake();
+    }
+    listening_cv_.notify_all();
     if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterRunningStopPublication, was_running ? 1U : 0U);
     pending_clients_cv_.notify_all();
@@ -560,17 +597,13 @@ std::size_t ChunkServer::ShutdownActiveClients() {
 void ChunkServer::Stop() {
     if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kBeforePendingShutdown, running_.load() ? 1U : 0U);
-    // Before running_ is cleared: Run publishes its listener and running_
-    // under this mutex, so either it sees stop_requested_ or this takes the
-    // listener it published and StopRunning then clears running_.
-    SocketHandle listen_socket = kInvalidSocket;
+    // Run either sees this request before publishing its listener, or wakes
+    // from the listener poll and closes the sockets itself.
+    bool listener_published;
     {
         std::lock_guard lock(lifecycle_mutex_);
+        listener_published = listener_poller_ != nullptr && !stop_requested_;
         stop_requested_ = true;
-        if (listen_socket_ != kInvalidSocket) {
-            listen_socket = static_cast<SocketHandle>(listen_socket_);
-            listen_socket_ = kInvalidSocket;
-        }
     }
     listening_cv_.notify_all();
     const bool was_running = StopRunning();
@@ -578,11 +611,6 @@ void ChunkServer::Stop() {
 
     std::size_t pending_count = 0;
     std::size_t active_count = 0;
-
-    if (listen_socket != kInvalidSocket) {
-        ShutdownSocket(listen_socket);
-        CloseSocket(listen_socket);
-    }
 
     if (auto io = FeedIoHandle()) io->Wake();
     if (auto io = IdleIoHandle()) io->Wake();
@@ -603,7 +631,7 @@ void ChunkServer::Stop() {
 
     active_count = ShutdownActiveClients();
 
-    if (was_running || listen_socket != kInvalidSocket || pending_count > 0 || active_count > 0) {
+    if (was_running || listener_published || pending_count > 0 || active_count > 0) {
         LogMessage(
             LogLevel::kInfo,
             LogComponent::kServer,
@@ -627,7 +655,7 @@ bool ChunkServer::DispatchIndexBuild(const std::shared_ptr<ServerConnection>& co
     std::lock_guard lock(pending_clients_mutex_);
     if (!running_.load() || pending_index_build_) return false;
     pending_index_build_.emplace(PendingClient{.resumed = connection, .statement = connection->record->statement,
-        .socket = static_cast<decltype(listen_socket_)>(connection->socket)});
+        .socket = connection->socket});
     connection->worker_queued = true;
     index_build_cv_.notify_one();
     return true;
@@ -667,7 +695,7 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
     };
     while (true) {
         trace(FeedDeliveryTestHook::Point::kWorkerReady);
-        decltype(listen_socket_) client_socket = kInvalidSocket;
+        SocketHandle client_socket = kInvalidSocket;
         std::shared_ptr<ServerConnection> connection;
         std::shared_ptr<StatementControl> statement;
 

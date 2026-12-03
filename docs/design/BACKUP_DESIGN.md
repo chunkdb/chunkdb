@@ -55,7 +55,7 @@ Release the metadata gate before copying the pinned files, so subsequent migrati
 Read staged image/WAL bounds and fully validate replay outside writer and maintenance locks.
 A WAL whose accepted frames all lie through S can retain its whole captured crash-consistent bytes; otherwise select the final accepted frame end through S.
 Hard links retain old inodes after normal checkpoint/GC resumes.
-Staged reads use delete sharing on Windows so they do not prevent live-name replacement.
+On Windows, copy readers open the staged hard-link names with delete sharing. Source handles used to capture a table close under its capture hold.
 
 ## Intents and publication
 

@@ -111,6 +111,9 @@ bool WakeChannel::DrainWake() {
     return signaled_.exchange(false, std::memory_order_acq_rel);
 }
 
+SocketPollError::SocketPollError(int code)
+    : std::runtime_error("socket poller wait: " + FormatSocketError(code)), code_(code) {}
+
 SocketPoller::SocketPoller(std::size_t max_sockets) : max_sockets_(CheckedCapacity(max_sockets)) {}
 
 bool SocketPoller::Wait(std::span<SocketInterest> interests, int timeout_ms) {
@@ -132,9 +135,12 @@ bool SocketPoller::Wait(std::span<SocketInterest> interests, int timeout_ms) {
     const int result = poll(descriptors_.data(), descriptors_.size(), timeout_ms);
 #endif
     if (result < 0) {
-        if (IsSocketInterruptedError(CurrentSocketErrorCode())) { wake_.Interrupted(); return false; }
-        throw std::runtime_error("socket poller wait: " + SocketErrorText());
+        const int code = CurrentSocketErrorCode();
+        if (IsSocketInterruptedError(code)) { wake_.Interrupted(); return false; }
+        throw SocketPollError(code);
     }
+    if ((descriptors_[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+        throw std::runtime_error("socket poller wake channel failed");
     wake_.Reported(descriptors_[0].revents != 0);
     for (std::size_t i = 0; i < interests.size(); ++i) {
         interests[i].ready = descriptors_[i + 1U].revents;

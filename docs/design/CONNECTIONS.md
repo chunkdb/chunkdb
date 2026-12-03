@@ -7,6 +7,7 @@ The [concurrency rules](CONCURRENCY.md) and [durability contract](../DURABILITY_
 
 Each connection owns its socket, TLS state, input buffer, session and transaction independently of any worker stack.
 Exactly one owner may access its socket or TLS object at a time.
+The listener thread polls its nonblocking listener and a shutdown wake channel. The listener owns the descriptor through shutdown and uses the wake channel alone during the 250 ms accept-error backoff. A resource error in the poll itself uses a stop-aware 250 ms wait, and publishing the stop state wakes the listener before statement collection.
 An I/O owner handles idle sockets, partial input, TLS handshakes, authentication replies and output readiness.
 The I/O owner keeps socket interest registered with epoll on Linux and kqueue on macOS and FreeBSD, and reuses a poll array elsewhere.
 It serves connections with readiness events, due deadlines, buffered input or a state change, and retries connections waiting for queue space or line credit when it wakes.
@@ -27,9 +28,10 @@ Descriptors stay registered until the closing owner has finished every outstandi
 Queued work is discarded before execution on close; running pre-decision work accepts cancellation, while decision-entered work completes before teardown.
 The final owner releases transaction snapshots, private writes, history registrations, slot claims and authentication tickets exactly once after that completion.
 Shutdown requests closure and wakes owners before joining them.
+The peer can observe a socket shutdown before the closing owner tears down the session and removes it from the connection registry.
 
 HELLO, AUTH and session-control requests have reserved admission independent of occupied statement workers.
-Partial TLS records preserve the required read/write readiness and their absolute transport deadline.
+Partial TLS records preserve the required read/write readiness and their absolute transport deadline. The I/O owner checks the PROXY and TLS phase deadlines before servicing readable handshake bytes.
 A pending TLS write pins both buffer and length across retries.
 Failed-login delays and ban replies use scheduled deadlines and never sleep on a statement worker.
 Per-connection and aggregate input/output bounds stop reading before accepting unbounded pipelines.
@@ -84,6 +86,7 @@ HELLO `statement_timeout_ms` overrides the default, including explicit zero.
 Its checked monotonic interval starts when a complete request is admitted and includes queue wait.
 An unprocessed statement deadline stays in the I/O poll timeout calculation even if it expires after the cancellation scan.
 Handshake, partial-input and output deadlines remain independent transport deadlines.
+Input-credit timeout logs identify the requested byte count. A parameter deadline log names the current frame and whether its header, body or terminator was incomplete. It counts announced and consumed body bytes across the request and reports bytes still buffered outside the decoder.
 Large replies validate their total bound before their first byte and encode bounded continuations after releasing storage locks.
 A reply continuation owns immutable chunk state, schema and projection until its final byte; no borrowed mutable storage spans survive lock release.
 Output progress resets the progress deadline; stalled output closes the connection.
@@ -147,7 +150,9 @@ Regression tests prove both sides of every cancellation boundary and reopen dura
 Raw and TLS tests fill statement workers while new HELLO and control requests complete, exercise partial records and pipelined parameters, and close idle transactions on shutdown.
 Idle handoff tests cover a queued request, cancellation, KILL, shutdown, an already-due idle deadline with readable input, partial lines and returned credit. Buffered statement tests cover timeouts before publication.
 Plain POSIX tests hold the worker just before its bounded receive while a request is queued, the connection is killed or the server stops. They also check socket mode and timeouts before and after handoff. Plain and TLS tests send a framed request byte by byte and limit each reply write to one byte. Handoff tests withhold readiness after a real reply byte and check that a second connection can get its reply before the slow connection's output deadline. The bounded TLS BIO test exercises record backpressure and retry state.
+Listener tests cover stale readiness, stop before statement collection, and recovery from a poll resource failure with an established session. A TLS test holds a valid Finished flight until the handshake deadline is due. Plain and TLS request tests buffer an 8193-byte frame's prefix behind an ordinary worker-owned request, send its body across the 4096-byte receive boundaries, serve another client with the only worker before the final LF, and verify the stored payload and following pipelined reply.
 Large-reply tests check exact framing, bounded encoded buffers, limit refusal before output and progress deadlines.
+The largest conditional chunk write test splits the command line, frame header, body and terminator at confirmed read registrations. Its stall diagnostics pair client byte progress with the latest incomplete frame, credit disposition, parse, execution and first-reply-byte observations. Each pause after renewed upload progress can report a fresh socket snapshot.
 Paused output races concurrent writes and ALTER to prove a fixed reply snapshot and bound.
 KILL and shutdown tests cover idle transactions and each COMMIT decision phase, verifying history and slot release without undoing a committed decision.
 An oversized session listing must explicitly refuse instead of hiding entries.
