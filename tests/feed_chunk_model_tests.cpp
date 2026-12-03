@@ -300,7 +300,8 @@ void MinimumEncodedBytesStayBelowTheFrame() {
         entry.chunk_forms_complete = true;
         const auto empty = EncodeFeedEntry(entry).size();
         entry.chunk_forms.push_back({ChunkCoord{-3, 4, dims == 3U ? 5 : 0}, 0U, form});
-        assert(FeedChunkFormMinimumEncodedBytes(dims, form) <= EncodeFeedEntry(entry).size() - empty);
+        const auto bytes = form ? std::optional{form->size()} : std::nullopt;
+        assert(FeedChunkFormMinimumEncodedBytes(dims, bytes) <= EncodeFeedEntry(entry).size() - empty);
     }
 }
 void ThreeDimensionalBlockCoordinates() {

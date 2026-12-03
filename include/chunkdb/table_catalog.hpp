@@ -404,7 +404,8 @@ class Table : public std::enable_shared_from_this<Table> {
     void SetReplicationCapture(ChunkStore& store, bool enabled);
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
         bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
-    [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim);
+    [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim,
+        SlotWatch* ready_slot = nullptr);
     [[nodiscard]] FeedSlot ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim);
     // Under exclusive admission, after the slot has been dropped.
     void InvalidateFeedSlotClaims(const std::string& name);
@@ -414,10 +415,12 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
         const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
+    bool TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
     // Updates written as soon as the final ACK is published, before retention.
     void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
+    // An empty name captures a table range for watches that validate their own claims.
     [[nodiscard]] FeedArchiveReader ReadFeedArchiveForSlot(std::string_view name, FeedPosition after);
     enum class State { kOpen, kBusy, kFailed, kGone };
 

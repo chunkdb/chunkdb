@@ -1,12 +1,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <functional>
 #include <future>
 #include <map>
 #include <new>
+#include <set>
 #include <system_error>
 #include <thread>
 
@@ -27,7 +29,9 @@
 namespace chunkdb {
 struct SlotAckDeadlineTestAccess {
     static bool Publish(SlotWatch& watch, const std::shared_ptr<const FeedEntry>& entry) { return watch.Publish(entry); }
-    static bool OpenArchive(SlotWatch& watch) { return watch.OpenArchive(); }
+    static auto ProjectArchive(SlotWatch& watch, const std::shared_ptr<const FeedEntry>& entry) {
+        return watch.ProjectArchiveChange({entry});
+    }
     static void Sent(SlotWatch& watch, std::uint64_t revision, std::chrono::steady_clock::time_point now) {
         watch.SentAt(revision, now);
     }
@@ -46,6 +50,25 @@ struct SlotAckDeadlineTestAccess {
     static constexpr std::size_t kReceipt = SlotWatch::kReceiptBytes;
     static std::size_t PreparedSize(const SlotWatch& watch) { return watch.prepared_ ? watch.prepared_->size : 0U; }
     static FeedSubscription& Live(SlotWatch& watch) { return *watch.live_; }
+    static bool WorkBatch(SlotWatch& watch) { return watch.WorkBatch(); }
+    static void ObserveBatches(SlotWatch& watch) { watch.metrics_ = std::make_shared<SlotDeliveryMetrics>(); }
+    static std::uint64_t BatchChanges(const SlotWatch& watch, bool archived) {
+        return watch.metrics_->values[archived ? SlotDeliveryMetrics::kReadyArchiveChanges : SlotDeliveryMetrics::kReadyLiveChanges].load();
+    }
+    static std::vector<std::size_t> CacheArchive(SlotWatch& watch, FeedArchiveReader& reader) {
+        assert(!watch.joined_);
+        watch.archive_history_ = std::make_shared<SlotWatch::ArchiveHistory>();
+        watch.StartSharedPass();
+        std::vector<std::size_t> sizes;
+        while (auto entry = reader.Next()) {
+            assert(entry->protocol_frame);
+            sizes.push_back(entry->protocol_frame->size());
+            const bool stored = watch.archive_history_->Append(watch.archive_pass_, {std::move(entry)}, watch.budget());
+            assert(stored);
+        }
+        watch.archive_pass_->can_lower_start = false;
+        return sizes;
+    }
     // Stands in for other output charged to the table's within-share counter.
     static void ChargeTable(SlotWatch& watch, std::size_t bytes) { watch.table_bytes_->fetch_add(bytes, std::memory_order_acq_rel); }
     static void ReleaseTable(SlotWatch& watch, std::size_t bytes) { watch.table_bytes_->fetch_sub(bytes, std::memory_order_acq_rel); }
@@ -59,6 +82,89 @@ struct SlotAckDeadlineTestAccess {
     static void ProgressDue(SlotWatch& watch) { watch.next_progress_ = {}; }
 };
 struct AckDeadlineIoTestAccess {
+    static void OpenQueuedArchives(FeedIo& io, std::size_t expected = 1U) {
+        assert(io.archive_jobs_.size() == expected);
+        io.archive_stop_ = true;
+        io.OpenSlotArchives(0U);
+        io.archive_stop_ = false;
+    }
+    static void SharedArchiveFailure(ChunkServer& server, const std::shared_ptr<SlotWatch>& older,
+        const std::shared_ptr<SlotWatch>& later, std::uint64_t expected) {
+        const auto io = std::make_shared<FeedIo>(server);
+        for (const auto& state : {older, later}) {
+            auto reservation = io->ReserveSlot();
+            assert(reservation);
+            reservation->Publish(state);
+            assert(state->Activate());
+            assert(!state->WorkStep());
+        }
+        OpenQueuedArchives(*io);
+        // Force the later watch to drive the shared reader into the old WAL.
+        assert(later->WorkStep() && !later->Finished());
+        assert(!later->WorkStep());
+        OpenQueuedArchives(*io);
+        assert(later->WorkStep() && !later->Finished());
+        bool delivered = false;
+        while (auto output = later->Take(4096U)) {
+            assert(!output->close);
+            if (output->revision) {
+                assert(!delivered && output->revision == expected);
+                delivered = true;
+            }
+            later->Consumed(output->bytes->size());
+        }
+        assert(delivered);
+        assert(older->WorkStep() && older->Finished());
+        const auto terminal = older->Take(4096U, true);
+        assert(terminal && terminal->close && terminal->bytes->starts_with("-ERR INTERNAL"));
+        older->Consumed(terminal->bytes->size());
+        later->Cancel();
+        assert(later->WorkStep() && later->Finished());
+    }
+    static void SharedArchiveJoinLead(ChunkServer& server, const std::shared_ptr<SlotWatch>& older,
+        const std::shared_ptr<SlotWatch>& near, const std::shared_ptr<SlotWatch>& far, bool adopt_first, bool descending,
+        std::uint64_t expected) {
+        const auto io = std::make_shared<FeedIo>(server);
+        const auto attach = [&](const std::shared_ptr<SlotWatch>& state) {
+            auto reservation = io->ReserveSlot();
+            assert(reservation);
+            reservation->Publish(state);
+            assert(state->Activate());
+            return state->WorkStep();
+        };
+        if (descending) {
+            assert(!attach(far));
+            assert(!attach(near) && io->archive_jobs_.size() == 1U);
+            // The oldest cursor is within 64 of the lowered start. It
+            // would leave the first watch more than 64 revisions ahead.
+            assert(!attach(older) && io->archive_jobs_.size() == 2U);
+        } else {
+            assert(!attach(older));
+            if (adopt_first) {
+                OpenQueuedArchives(*io);
+                assert(older->WorkStep() && !older->Finished());
+            }
+            assert(attach(near) == adopt_first);
+            assert(io->archive_jobs_.size() == (adopt_first ? 0U : 1U));
+            assert(!attach(far));
+            OpenQueuedArchives(*io, adopt_first ? 1U : 2U);
+            assert(far->WorkStep() && !far->Finished());
+            bool delivered = false;
+            while (auto output = far->Take(4096U)) {
+                assert(!output->close);
+                if (output->revision) {
+                    assert(!delivered && output->revision == expected);
+                    delivered = true;
+                }
+                far->Consumed(output->bytes->size());
+            }
+            assert(delivered);
+        }
+        for (const auto& state : {older, near, far}) {
+            state->Cancel();
+            assert(state->WorkStep() && state->Finished());
+        }
+    }
     static void PartialSlotBatch(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot,
         std::uint64_t first, std::uint64_t second) {
         FeedIo io(server);
@@ -256,9 +362,6 @@ struct AckDeadlineIoTestAccess {
     }
     static void ChannelCatchUpKeepsRunning(ChunkServer& server, const std::shared_ptr<SlotWatch>& state,
         std::uint64_t revision) {
-        // Open through the synchronous API before the isolated worker runs.
-        // Its first attempted wait must follow replay of the filtered backlog.
-        assert(SlotAckDeadlineTestAccess::OpenArchive(*state));
         const auto io = std::make_shared<FeedIo>(server);
         struct WaitObserver final : FeedDeliveryTestHook {
             std::function<void()> before_wait;
@@ -283,7 +386,10 @@ struct AckDeadlineIoTestAccess {
         assert(reservation);
         reservation->Publish(state);
         assert(state->Activate());
-        io->catchup_wake_ = true;
+        // Queue the shared discovery and drain it inline before the isolated
+        // catch-up loop starts. Archive readiness supplies its initial wake.
+        assert(!state->WorkStep());
+        OpenQueuedArchives(*io);
         io->hook_.store(&observer, std::memory_order_release);
         io->CatchUp();
         io->hook_.store(nullptr, std::memory_order_release);
@@ -564,6 +670,11 @@ template <typename F> bool RunGroup(bool tls, std::string_view name, F function)
 
 std::uint64_t Set(Client& writer, unsigned value, int x = 0) {
     return Number(writer.Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = " + std::to_string(value)));
+}
+std::uint64_t SetLabel(Client& writer, unsigned value, std::size_t bytes, char fill) {
+    writer.Line("SET BLOCK 0 0 IN t n = " + std::to_string(value) + ", label = $1");
+    writer.Send("$" + std::to_string(bytes) + "\r\n" + std::string(bytes, fill) + "\r\n");
+    return Number(writer.Read());
 }
 void Create(Client& client, std::string_view filters = {}) {
     client.Ok("CREATE TABLE t (n u8, label text(128)) CHUNK 4 x 4");
@@ -2126,6 +2237,67 @@ void SlotArchiveReadDoesNotHoldReadyPush(bool tls) {
     Unwatch(*watch);
 }
 
+void SlotReadyChangeBatches(bool tls, bool archived) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    const auto table = harness.catalog->Find("t");
+    const auto attach = [&] {
+        auto watch = SlotWatch::Create(table, "consumer", {});
+        assert(watch->Activate());
+        return watch;
+    };
+    auto watch = archived ? std::shared_ptr<SlotWatch>{} : attach();
+    auto witness = table->SubscribeFeed();
+    std::vector<std::uint64_t> revisions;
+    std::vector<std::size_t> sizes;
+    for (unsigned n = 1U; n <= 5U; ++n) {
+        revisions.push_back(Set(*writer, n));
+        const auto entry = feed_test::Next(*witness);
+        assert(entry->position.revision == revisions.back() && entry->protocol_frame);
+        sizes.push_back(entry->protocol_frame->size());
+    }
+    FeedSlotTestAccess::Sync(*table);
+    if (archived) {
+        watch = attach();
+        auto reader = table->ReadFeedArchive(watch->position());
+        sizes = SlotAckDeadlineTestAccess::CacheArchive(*watch, reader);
+        assert(sizes.size() == revisions.size());
+    }
+    const auto future = Set(*writer, 6U);
+    assert(feed_test::Next(*witness)->position.revision == future);
+    assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark < future);
+    SlotAckDeadlineTestAccess::ObserveBatches(*watch);
+    const auto drain = [&] {
+        std::vector<std::uint64_t> sent;
+        while (auto output = watch->Take(kDefaultFeedBufferBytes)) {
+            if (output->revision) {
+                watch->Sent(*output->revision);
+                sent.push_back(*output->revision);
+            }
+            watch->Consumed(output->bytes->size());
+        }
+        return sent;
+    };
+    // The first revision establishes the schema outside the batch path.
+    assert(watch->WorkStep() && drain() == std::vector<std::uint64_t>{revisions[0]});
+    watch->SetQuota(sizes[1] + sizes[2]);
+    (void)SlotAckDeadlineTestAccess::WorkBatch(*watch);
+    assert(SlotAckDeadlineTestAccess::BatchChanges(*watch, archived) == 2U);
+    bool rejected = false;
+    try { (void)watch->Ack(revisions[2]); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected); // Queued changes are not yet eligible for ACK.
+    assert((drain() == std::vector<std::uint64_t>{revisions[1], revisions[2]}));
+    assert(watch->Ack(revisions[2]) == SlotWatch::AckResult::kAccepted);
+
+    watch->SetQuota(kDefaultFeedBufferBytes);
+    (void)SlotAckDeadlineTestAccess::WorkBatch(*watch);
+    assert((drain() == std::vector<std::uint64_t>{revisions[3], revisions[4]}));
+    assert(watch->Ack(revisions[4]) == SlotWatch::AckResult::kAccepted);
+    watch->Unwatch();
+    assert(watch->WorkStep() && watch->Finished());
+    assert(FeedSlotTestAccess::GetStatus(*table, "consumer").position.revision == revisions[4]);
+}
+
 struct PauseSlotDiscovery : FeedWalPrefixTestHook {
     std::mutex mutex;
     std::condition_variable changed;
@@ -2239,8 +2411,14 @@ void SlotArchiveOpensInRequestOrder(bool tls) {
     } order;
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
     auto writer = harness.Connect(); Create(*writer);
-    for (const auto* name : {"block_a", "block_b", "newer"})
-        writer->Ok("CREATE SLOT '" + std::string(name) + "' ON t");
+    // Two opens of the same range now share a request. Use independent
+    // tables to occupy both discovery workers and exercise their queue.
+    for (const std::string name : {"block_a", "block_b", "newer"}) {
+        writer->Ok("CREATE TABLE " + name + " (n u8) CHUNK 4 x 4");
+        writer->Ok("CREATE SLOT 's' ON " + name);
+        (void)Number(writer->Command("SET BLOCK 0 0 IN " + name + " n = 1"));
+        FeedSlotTestAccess::Sync(*harness.catalog->Find(name));
+    }
     const auto table = harness.catalog->Find("t");
     const auto first = Set(*writer, 1U);
     FeedSlotTestAccess::Sync(*table);
@@ -2254,15 +2432,15 @@ void SlotArchiveOpensInRequestOrder(bool tls) {
     (void)Start(older->Command("WATCH t SLOT 'consumer'"));
     assert(Change(NextChange(*older)) == first);
     auto block_a = harness.Connect();
-    (void)Start(block_a->Command("WATCH t SLOT 'block_a'"));
+    (void)Start(block_a->Command("WATCH block_a SLOT 's'"));
     auto block_b = harness.Connect();
-    (void)Start(block_b->Command("WATCH t SLOT 'block_b'"));
+    (void)Start(block_b->Command("WATCH block_b SLOT 's'"));
     {
         std::unique_lock lock(order.mutex);
         assert(order.changed.wait_for(lock, 10s, [&] { return order.opened.size() == 3U; }));
     }
     auto newer = harness.Connect();
-    (void)Start(newer->Command("WATCH t SLOT 'newer'"));
+    (void)Start(newer->Command("WATCH newer SLOT 's'"));
     {
         std::unique_lock lock(order.mutex);
         assert(order.changed.wait_for(lock, 10s, [&] { return order.queued.size() == 4U; }));
@@ -2282,99 +2460,289 @@ void SlotArchiveOpensInRequestOrder(bool tls) {
     for (auto* watch : {older.get(), block_a.get(), block_b.get(), newer.get()}) Unwatch(*watch);
 }
 
-void ManySlotsResumeReplayAndPartialWrites(bool tls) {
+void ManySlotsResumeReplayAndPartialWrites(bool tls, bool descending) {
     constexpr std::size_t watches = 8U;
+    constexpr std::size_t departing = watches - 2U;
+    constexpr std::size_t late = watches - 1U;
     constexpr std::size_t feed_bytes = 4096U;
     struct ReplaySchedule : FeedDeliveryTestHook {
-        explicit ReplaySchedule(std::size_t watches) : watches(watches) {}
-        const std::size_t watches;
+        explicit ReplaySchedule(std::size_t initial) : initial(initial) {}
+        const std::size_t initial;
         std::mutex mutex;
         std::condition_variable changed;
-        bool entered = false, all_polled = false, released = false;
-        std::size_t yields = 0U, partials = 0U, queued = 0U, ready = 0U;
-        std::optional<std::size_t> first_yield{};
-        bool checked_peer = false, interleaved = false;
+        std::set<std::size_t> waiting;
+        bool departed = false, released = false;
+        std::size_t reads = 0U, yields = 0U, partials = 0U, opened = 0U;
         std::size_t PlainSlotWriteLimit(std::size_t limit) const noexcept override {
             assert(limit == 64U * 1024U);
             return 53U;
         }
         void Run(Point point, std::size_t count) override {
             std::unique_lock lock(mutex);
-            if (point == Point::kSlotArchiveQueued) {
-                ++queued;
+            if (point == Point::kBeforeSlotArchiveOpen) {
+                ++opened;
                 changed.notify_all();
-            } else if (point == Point::kBeforeSlotArchiveOpen) {
-                changed.wait(lock, [&] { return queued == watches || released; });
-            } else if (point == Point::kSlotArchiveReady) {
-                ++ready;
-                changed.notify_all();
+                changed.wait(lock, [&] { return waiting.size() >= initial || released; });
             } else if (point == Point::kBeforeSlotArchiveRead) {
-                if (!entered) {
-                    entered = true;
+                if (++reads == 2U) {
                     changed.notify_all();
                     changed.wait(lock, [&] { return released; });
                 }
-                if (first_yield && !checked_peer) {
-                    checked_peer = true;
-                    interleaved = count != *first_yield;
-                }
-            } else if (point == Point::kBeforeIoPoll && count == watches) {
-                all_polled = true;
+            } else if (point == Point::kSlotArchiveWaiting) {
+                waiting.insert(count);
+                changed.notify_all();
+            } else if (point == Point::kAfterSlotCancel) {
+                departed = true;
                 changed.notify_all();
             } else if (point == Point::kSlotReplayYield) {
-                if (!first_yield) first_yield = count;
                 ++yields;
             } else if (point == Point::kAfterPartialFeedWrite) {
                 ++partials;
             }
         }
         void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
-    } schedule(watches);
+    } schedule(late);
+    struct DecodeCount : FeedWalPrefixTestHook {
+        std::atomic<std::size_t> segments{0U}, frames{0U};
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kArchiveSegmentStart) { ++segments; ++frames; }
+            if (point == Point::kArchiveFrameDecoded) ++frames;
+        }
+    } decoded;
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, feed_bytes, {}, 1h);
     auto writer = harness.Connect();
-    writer->Ok("CREATE TABLE t (n u16) CHUNK 4 x 4");
+    writer->Ok("CREATE TABLE t (n u16, label text(128)) CHUNK 4 x 4");
     const auto table = harness.catalog->Find("t");
-    for (std::size_t i = 0U; i < watches; ++i) writer->Ok("CREATE SLOT 's" + std::to_string(i) + "' ON t");
-    std::uint64_t after = 0U;
-    for (unsigned value = 1U; value <= 160U; ++value) after = Set(*writer, value);
+    for (std::size_t i = 0U; i < watches; ++i)
+        writer->Ok("CREATE SLOT 's" + std::to_string(i) + "' ON t" + (i == late ? " COLUMNS n NO BEFORE" : ""));
     std::vector<std::uint64_t> expected;
-    for (unsigned value = 161U; value <= 224U; ++value) expected.push_back(Set(*writer, value));
-    assert(expected.size() * 64U >= feed_bytes); // Each change frame alone exceeds 64 bytes.
+    for (unsigned value = 1U; value <= 224U; ++value) {
+        expected.push_back(Set(*writer, value));
+        if (value == 192U || value == 224U) {
+            auto lease = table->Acquire();
+            lease->store().CheckpointForTests(0, 0);
+        }
+    }
     FeedSlotTestAccess::Sync(*table);
     const auto listed = writer->Command("SHOW SLOTS ON t");
     const auto& epoch = Field(Slot(listed, "t", "s0"), "epoch");
     ExpectType(epoch, '$');
 
-    std::vector<std::unique_ptr<Client>> clients;
+    std::array<std::unique_ptr<Client>, watches> clients;
     FeedDeliveryTestAccess::SetObserverHook(harness.server(), &schedule);
-    Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
-    for (std::size_t i = 0U; i < watches; ++i) {
+    FeedWalPrefixTestAccess::SetHook(&decoded);
+    Cleanup clear([&] {
+        schedule.Release();
+        FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+        FeedWalPrefixTestAccess::SetHook(nullptr);
+    });
+    const auto attach = [&](std::size_t i) {
+        const auto after = expected[159U + i];
         auto watch = harness.Connect();
         const auto start = Start(watch->Command("WATCH t SLOT 's" + std::to_string(i) + "' AFTER " +
             epoch.value + " " + std::to_string(after)));
         assert(start.first == epoch.value && start.second == after);
-        clients.push_back(std::move(watch));
-    }
+        clients[i] = std::move(watch);
+    };
+    const auto order = [&](std::size_t i) { return descending ? late - 1U - i : i; };
+    attach(order(0U));
     {
         std::unique_lock lock(schedule.mutex);
-        assert(schedule.changed.wait_for(lock, 10s, [&] {
-            return schedule.entered && schedule.all_polled && schedule.ready == watches;
-        }));
+        assert(schedule.changed.wait_for(lock, 10s, [&] { return schedule.opened == 1U; }));
+    }
+    for (std::size_t i = 1U; i < late; ++i) attach(order(i));
+    {
+        std::unique_lock lock(schedule.mutex);
+        assert(schedule.changed.wait_for(lock, 10s, [&] { return schedule.reads == 2U; }));
+    }
+    assert(decoded.frames.load() > 0U && decoded.frames.load() < expected.size());
+    attach(late);
+    clients[departing]->Close();
+    {
+        std::unique_lock lock(schedule.mutex);
+        assert(schedule.changed.wait_for(lock, 10s, [&] { return schedule.departed; }));
     }
     schedule.Release();
-    for (auto& watch : clients) assert(Change(NextChange(*watch)) == expected.front());
-    for (std::size_t j = 1U; j < expected.size(); ++j)
-        for (auto& watch : clients) assert(Change(watch->Read()) == expected[j]);
+    for (std::size_t j = 160U; j < expected.size(); ++j) {
+        for (std::size_t i = 0U; i < watches; ++i) {
+            if (i == departing || j < 160U + i) continue;
+            const auto change = j == 160U + i ? NextChange(*clients[i]) : clients[i]->Read();
+            assert(Change(change) == expected[j]);
+            if (i == late) {
+                const auto& block = change.items[6].items.front();
+                assert(block.items[2].type == '_' && block.items[3].items.size() == 1U);
+                assert(Number(block.items[3].items.front()) == j + 1U);
+            }
+        }
+    }
     {
         std::lock_guard lock(schedule.mutex);
-        assert(schedule.yields >= 2U * watches && schedule.checked_peer && schedule.interleaved);
+        assert(schedule.opened == 1U && schedule.yields != 0U);
         if (!tls) assert(schedule.partials >= watches);
     }
-    for (auto& watch : clients) {
-        watch->Line("ACK " + std::to_string(expected.back()));
-        watch->Ok("UNWATCH");
+    assert(decoded.segments.load() == 2U && decoded.frames.load() == expected.size());
+    for (std::size_t i = 0U; i < watches; ++i) {
+        if (i == departing) continue;
+        clients[i]->Line("ACK " + std::to_string(expected.back()));
+        clients[i]->Ok("UNWATCH");
     }
-    for (const auto& slot : table->ListFeedSlots()) assert(slot.position.revision == expected.back());
+    for (const auto& slot : table->ListFeedSlots()) {
+        assert(!slot.attached);
+        if (slot.name != "s" + std::to_string(departing)) assert(slot.position.revision == expected.back());
+    }
+}
+
+void SharedArchiveSlowSlot(bool tls) {
+    constexpr std::size_t budget = 4096U;
+    constexpr unsigned writes = 96U;
+    constexpr std::size_t label_bytes = 1800U;
+    // The unacknowledged receipts hold the slow cursor well before the last
+    // 256 KiB of decoded changes. Each update's two labels are charged in
+    // both the decoded rows and the encoded frame.
+    constexpr auto max_retained = 1U + (256U * 1024U) / (4U * label_bytes);
+    static_assert(writes > (budget / 2U) / SlotAckDeadlineTestAccess::kReceipt + max_retained);
+    struct WaitForWatches : FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        unsigned opened = 0U;
+        std::size_t slow_token = 0U;
+        bool polled = false, released = false, slow_missed = false;
+        void Run(Point point, std::size_t count) override {
+            std::unique_lock lock(mutex);
+            if (point == Point::kBeforeSlotArchiveOpen) {
+                if (++opened == 1U) {
+                    slow_token = count;
+                    changed.notify_all();
+                    changed.wait(lock, [&] { return polled || released; });
+                }
+            }
+            if (point == Point::kBeforeIoPoll && count == 2U) { polled = true; changed.notify_all(); }
+            if (point == Point::kSlotArchiveWindowMiss && count == slow_token) slow_missed = true;
+        }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } schedule;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, budget, {}, 1h);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u8, label text(" + std::to_string(label_bytes) + ")) CHUNK 4 x 4");
+    // Bound the slow watch's wire output while it withholds ACKs. The shared
+    // window still retains the full labels for the fast watch.
+    writer->Ok("CREATE SLOT 'slow' ON t COLUMNS n NO BEFORE");
+    writer->Ok("CREATE SLOT 'fast' ON t");
+    const auto table = harness.catalog->Find("t");
+    std::vector<std::uint64_t> revisions;
+    // Hold durability at the first revision until both watches have read it.
+    for (unsigned i = 1U; i <= writes; ++i) {
+        revisions.push_back(Number(writer->Command("SET BLOCK 0 0 IN t n = " + std::to_string(i) +
+            ", label = '" + std::string(label_bytes, i % 2U == 0U ? 'a' : 'b') + "'")));
+        if (i == 1U) FeedSlotTestAccess::Sync(*table);
+    }
+    auto slow = harness.Connect(), fast = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &schedule);
+    Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
+    const auto start = Start(slow->Command("WATCH t SLOT 'slow' ACK TIMEOUT 3600000"));
+    {
+        std::unique_lock lock(schedule.mutex);
+        assert(schedule.changed.wait_for(lock, 10s, [&] { return schedule.opened == 1U; }));
+    }
+    assert(Start(fast->Command("WATCH t SLOT 'fast'")) == start);
+    assert(Change(NextChange(*slow)) == revisions.front());
+    assert(Change(NextChange(*fast)) == revisions.front());
+    {
+        std::lock_guard lock(schedule.mutex);
+        assert(schedule.opened == 1U);
+    }
+    assert(FeedSlotTestAccess::GetStatus(*table, "fast").durable_watermark == revisions.front());
+    FeedSlotTestAccess::Sync(*table);
+    for (std::size_t i = 1U; i < revisions.size(); ++i) assert(Change(fast->Read()) == revisions[i]);
+    assert(FeedSlotTestAccess::GetStatus(*table, "slow").position.revision == start.second);
+    slow->Line("ACK " + std::to_string(revisions.front()));
+    for (std::size_t i = 1U; i < revisions.size(); ++i) {
+        assert(Change(slow->Read()) == revisions[i]);
+        slow->Line("ACK " + std::to_string(revisions[i]));
+    }
+    slow->Ok("UNWATCH");
+    fast->Line("ACK " + std::to_string(revisions.back()));
+    fast->Ok("UNWATCH");
+    {
+        std::lock_guard lock(schedule.mutex);
+        assert(schedule.slow_missed);
+    }
+    for (const auto& slot : table->ListFeedSlots()) assert(slot.position.revision == revisions.back());
+}
+
+void SharedArchiveRestart(bool tls) {
+    struct StopDuringReplay : FeedDeliveryTestHook {
+        std::mutex mutex;
+        std::condition_variable changed;
+        unsigned opened = 0U, reads = 0U;
+        bool stopping = false, released = false;
+        void Run(Point point, std::size_t) override {
+            std::unique_lock lock(mutex);
+            if (point == Point::kSlotArchiveAdopted) ++opened;
+            if (point == Point::kBeforeSlotArchiveRead && opened == 2U && ++reads == 2U) {
+                changed.notify_all();
+                changed.wait(lock, [&] { return released; });
+            }
+            if (point == Point::kBeforeCatchUpJoin) { stopping = true; changed.notify_all(); }
+        }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } stop;
+    struct Persisted : FeedSlotTestHook {
+        std::promise<void> done;
+        std::once_flag once;
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kAfterAckPersist) std::call_once(once, [&] { done.set_value(); });
+        }
+    } persisted;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    writer->Ok("CREATE SLOT 'peer' ON t");
+    auto table = harness.catalog->Find("t");
+    std::vector<std::uint64_t> revisions{Set(*writer, 1U)};
+    FeedSlotTestAccess::Sync(*table);
+    for (unsigned i = 2U; i <= 5U; ++i) revisions.push_back(Set(*writer, i));
+    auto first = harness.Connect(), peer = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &stop);
+    FeedSlotTestAccess::SetHook(*table, &persisted);
+    Cleanup clear([&] {
+        stop.Release();
+        FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+        if (table) FeedSlotTestAccess::SetHook(*table, nullptr);
+    });
+    const auto initial = Start(first->Command("WATCH t SLOT 'consumer'"));
+    assert(Start(peer->Command("WATCH t SLOT 'peer'")) == initial);
+    assert(Change(NextChange(*first)) == revisions.front());
+    assert(Change(NextChange(*peer)) == revisions.front());
+    first->Line("ACK " + std::to_string(revisions.back()));
+    Error(first->Read(), "INVALID_ARGUMENT");
+    first->Line("ACK " + std::to_string(revisions.front()));
+    assert(persisted.done.get_future().wait_for(10s) == std::future_status::ready);
+    assert(FeedSlotTestAccess::GetStatus(*table, "consumer").position.revision == revisions.front());
+    FeedSlotTestAccess::Sync(*table);
+    {
+        std::unique_lock lock(stop.mutex);
+        assert(stop.changed.wait_for(lock, 10s, [&] { return stop.reads == 2U; }));
+    }
+    harness.server().Stop();
+    {
+        std::unique_lock lock(stop.mutex);
+        assert(stop.changed.wait_for(lock, 10s, [&] { return stop.stopping; }));
+    }
+    stop.Release();
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    table.reset();
+    first.reset(); peer.reset(); writer.reset();
+    harness.Restart(true);
+    first = harness.Connect(); peer = harness.Connect();
+    assert(Start(first->Command("WATCH t SLOT 'consumer'")) == std::make_pair(initial.first, revisions.front()));
+    assert(Start(peer->Command("WATCH t SLOT 'peer'")) == initial);
+    assert(Change(NextChange(*peer)) == revisions.front());
+    for (std::size_t i = 1U; i < revisions.size(); ++i) {
+        assert(Change(NextChange(*first)) == revisions[i]);
+        assert(Change(NextChange(*peer)) == revisions[i]);
+    }
+    first->Ok("UNWATCH");
+    peer->Ok("UNWATCH");
 }
 
 // The first archive pass ends at a durable frontier below the live join
@@ -2431,6 +2799,151 @@ void SlotArchiveContinuesBelowJoinPoint(bool tls) {
     watch->Line("ACK " + std::to_string(expected.back()));
     watch->Ok("UNWATCH");
     assert(table->ListFeedSlots().front().position.revision == expected.back());
+}
+
+void SharedArchiveIsolatesOlderDamage(bool tls) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    writer->Ok("CREATE SLOT 'later' ON t");
+    const auto table = harness.catalog->Find("t");
+    const auto damaged_revision = Set(*writer, 1U);
+    std::filesystem::path archives;
+    {
+        auto lease = table->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+        archives = lease->store().data_dir() / kFeedArchiveDirName;
+    }
+    const auto after = Set(*writer, 2U);
+    const auto intact = Set(*writer, 3U);
+    FeedSlotTestAccess::Sync(*table);
+    std::filesystem::path damaged;
+    for (const auto& file : std::filesystem::directory_iterator(archives)) {
+        const auto name = ParseFeedArchiveWalName(file.path().filename().string(), 2U);
+        if (name && name->last == damaged_revision) damaged = file.path();
+    }
+    assert(!damaged.empty());
+    {
+        std::fstream bytes(damaged, std::ios::in | std::ios::out | std::ios::binary);
+        bytes.seekg(-1, std::ios::end);
+        const auto last = bytes.get();
+        assert(last != std::char_traits<char>::eof());
+        bytes.seekp(-1, std::ios::end);
+        bytes.put(static_cast<char>(last ^ 1));
+        bytes.flush();
+        assert(bytes.good());
+    }
+    auto older = SlotWatch::Create(table, "consumer", {.progress_interval = 1h});
+    auto later = SlotWatch::Create(table, "later", {.after = FeedPosition{table->store_id(), after}, .progress_interval = 1h});
+    AckDeadlineIoTestAccess::SharedArchiveFailure(harness.server(), older, later, intact);
+}
+
+void SharedArchiveBoundsJoinLead(bool tls) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    writer->Ok("CREATE SLOT 'near' ON t");
+    writer->Ok("CREATE SLOT 'far' ON t");
+    const auto table = harness.catalog->Find("t");
+    std::vector<std::uint64_t> revisions;
+    for (unsigned value = 1U; value <= 70U; ++value) revisions.push_back(Set(*writer, value));
+    // Preserve a recent base so the distant cursor can skip the older WAL.
+    {
+        auto lease = table->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+    }
+    const auto expected = Set(*writer, 71U);
+    FeedSlotTestAccess::Sync(*table);
+    for (const auto& [adopt_first, descending] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
+        auto older = SlotWatch::Create(table, "consumer", {});
+        auto near = SlotWatch::Create(table, "near", {.after = FeedPosition{table->store_id(), revisions[63U]}});
+        auto far = SlotWatch::Create(table, "far", {.after = FeedPosition{table->store_id(), revisions.back()}});
+        assert(near->position().revision - older->position().revision == 64U);
+        AckDeadlineIoTestAccess::SharedArchiveJoinLead(harness.server(), older, near, far, adopt_first, descending, expected);
+    }
+}
+
+void SharedArchiveOffersBeforeEviction(bool tls, bool single_entry) {
+    struct WaitForPeers : FeedDeliveryTestHook, FeedWalPrefixTestHook {
+        using DeliveryPoint = FeedDeliveryTestHook::Point;
+        using WalPoint = FeedWalPrefixTestHook::Point;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::set<std::size_t> waiting;
+        unsigned opened = 0U;
+        bool released = false, evicted = false;
+        std::size_t decoded = 0U, max_decoded_after_eviction = 0U;
+        void Run(DeliveryPoint point, std::size_t token) override {
+            std::unique_lock lock(mutex);
+            if (point == DeliveryPoint::kSlotArchiveWaiting) {
+                waiting.insert(token);
+                changed.notify_all();
+            } else if (point == DeliveryPoint::kBeforeSlotArchiveOpen) {
+                if (++opened == 1U)
+                    changed.wait(lock, [&] { return waiting.size() == 2U || released; });
+            } else if (point == DeliveryPoint::kSlotSweep || point == DeliveryPoint::kSlotTargetedWork) {
+                decoded = 0U;
+            } else if (point == DeliveryPoint::kSlotArchiveEvicted) {
+                evicted = true;
+            }
+        }
+        void Run(WalPoint point, ChunkCoord) override {
+            if (point == WalPoint::kArchiveSegmentStart || point == WalPoint::kArchiveFrameDecoded) {
+                std::lock_guard lock(mutex);
+                if (evicted) max_decoded_after_eviction = std::max(max_decoded_after_eviction, ++decoded);
+            }
+        }
+        void Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
+    } schedule;
+    // Before and after labels are charged in both rows and their wire form.
+    // Larger labels fit one revision at a time. Smaller ones fill the same
+    // window while leaving room for a batch once we evict.
+    const std::size_t label_bytes = single_entry ? 38000U : 4000U;
+    const unsigned writes = single_entry ? 2U : 64U;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, 64U * 1024U, {}, 1h);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u8, label text(38000)) CHUNK 4 x 4");
+    const auto initial = SetLabel(*writer, 1U, label_bytes, 'a');
+    for (const auto* slot : {"a", "b"})
+        writer->Ok("CREATE SLOT '" + std::string(slot) + "' ON t COLUMNS n NO BEFORE");
+    std::vector<std::uint64_t> revisions;
+    for (unsigned i = 0U; i < writes; ++i)
+        revisions.push_back(SetLabel(*writer, i + 2U, label_bytes, i % 2U == 0U ? 'b' : 'c'));
+    FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
+    auto a = harness.Connect(), b = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &schedule);
+    FeedWalPrefixTestAccess::SetHook(&schedule);
+    Cleanup clear([&] {
+        schedule.Release();
+        FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+        FeedWalPrefixTestAccess::SetHook(nullptr);
+    });
+    assert(Start(a->Command("WATCH t SLOT 'a'")).second == initial);
+    assert(Start(b->Command("WATCH t SLOT 'b'")).second == initial);
+    for (auto* watch : {a.get(), b.get()}) {
+        assert(Change(NextChange(*watch)) == revisions.front());
+        for (std::size_t i = 1U; i < revisions.size(); ++i) assert(Change(watch->Read()) == revisions[i]);
+        watch->Ok("UNWATCH");
+    }
+    std::lock_guard lock(schedule.mutex);
+    assert(schedule.opened == 1U && schedule.evicted);
+    if (!single_entry) assert(schedule.max_decoded_after_eviction > 1U);
+}
+
+void ArchiveProjectionRetainsSelectedRows(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect(); Create(*writer, " AREA 0 0 TO 0 0");
+    const auto table = harness.catalog->Find("t");
+    const auto watch = SlotWatch::Create(table, "consumer", {});
+    auto entry = std::make_shared<FeedEntry>();
+    entry->position = watch->position();
+    entry->schema_version = table->geometry().layout().schema().version;
+    entry->blocks.push_back({.chunk = {0, 0}, .x = 0, .y = 0, .before = {}, .after = {}});
+    const auto small = SlotAckDeadlineTestAccess::ProjectArchive(*watch, entry);
+    for (std::int64_t x = 1; x <= 1024; ++x)
+        entry->blocks.push_back({.chunk = {x, 0}, .x = x * 4, .y = 0, .before = {}, .after = {}});
+    const auto projected = SlotAckDeadlineTestAccess::ProjectArchive(*watch, entry);
+    assert(projected && small && projected->blocks.size() == 1U);
+    assert(projected->blocks.capacity() == small->blocks.capacity());
+    assert(*projected->protocol_frame == *small->protocol_frame);
 }
 
 void LostAndDrop(bool tls) {
@@ -4331,25 +4844,71 @@ void FilteredArchiveChunks(bool tls) {
 }
 
 void FilteredArchivePartitions(bool tls) {
+    struct DecodeCount : FeedWalPrefixTestHook {
+        std::atomic<std::size_t> frames{0U};
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kArchiveSegmentStart || point == Point::kArchiveFrameDecoded) ++frames;
+        }
+    } decoded;
     constexpr std::size_t budget = 4096U;
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, budget);
     auto writer = harness.Connect();
-    writer->Ok("CREATE TABLE t (n u8, label text(8192)) CHUNK 4 x 4");
-    writer->Ok("CREATE SLOT 'consumer' ON t AREA 0 0 TO 0 0, AREA 7 0 TO 7 0 PARTITIONS 2");
+    writer->Ok("CREATE TABLE t (n u8, label text(300000)) CHUNK 4 x 4");
+    writer->Ok("CREATE SLOT 'consumer' ON t AREA 0 0 TO 0 0, AREA 7 0 TO 7 0 PARTITIONS 2 COLUMNS n NO BEFORE");
     writer->Ok("BEGIN");
-    // Each excluded row alone exceeds the watch's entire buffer: chunk 7
-    // belongs to partition 0, and chunk 9 is outside the two areas.
-    for (const auto x : {28, 36})
-        ExpectType(writer->Command("SET BLOCK " + std::to_string(x) + " 0 IN t n = 2, label = '" + std::string(5000U, 'x') + "'"), '_');
+    // Chunk 7 belongs to partition 0, and chunk 9 is outside both areas.
+    // One excluded row also exceeds the shared capture window. Replay
+    // projects that revision before applying the watch's output budget.
+    writer->Line("SET BLOCK 28 0 IN t n = 2, label = $1");
+    writer->Send("$300000\r\n" + std::string(300000U, 'x') + "\r\n");
+    ExpectType(writer->Read(), '_');
+    ExpectType(writer->Command("SET BLOCK 36 0 IN t n = 2, label = '" + std::string(5000U, 'x') + "'"), '_');
     ExpectType(writer->Command("SET BLOCK 0 0 IN t n = 1"), '_');
     const auto transaction = Number(writer->Command("COMMIT"));
+    std::vector<std::uint64_t> revisions;
+    for (unsigned value = 2U; value <= 5U; ++value)
+        revisions.push_back(SetLabel(*writer, value, 300000U, value % 2U == 0U ? 'a' : 'b'));
     FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
 
+    FeedWalPrefixTestAccess::SetHook(&decoded);
+    Cleanup clear([] { FeedWalPrefixTestAccess::SetHook(nullptr); });
     auto watch = harness.Connect();
     (void)Start(watch->Command("WATCH t SLOT 'consumer' PARTITION 1"));
     const auto change = NextChange(*watch);
     assert(Change(change) == transaction && Number(change.items[6].items[0].items[0]) == 0U);
+    for (const auto revision : revisions) {
+        const auto push = watch->Read();
+        assert(Change(push) == revision && push.items[6].items[0].items[3].items.size() == 1U);
+    }
+    // Three WAL frames in the transaction and one per later update, each
+    // decoded by the shared reader and the same projection-first reader.
+    assert(decoded.frames.load() == 2U * (3U + revisions.size()));
     Unwatch(*watch);
+}
+
+void SharedArchiveSkipsOversizedFormEncoding(bool tls) {
+    struct EncodeCount : FeedWalPrefixTestHook {
+        std::atomic<std::size_t> forms{0U};
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kBeforeArchiveChunkFormEncode) ++forms;
+        }
+    } encoded;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, 4096U);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u8, label text(300000)) CHUNK 4 x 4");
+    writer->Ok("CREATE SLOT 'forms' ON t CHUNKS COLUMNS n");
+    const auto revision = SetLabel(*writer, 2U, 300000U, 'a');
+    const auto expected = writer->Command("GET CHUNK 0 0 FROM t COLUMNS n");
+    FeedSlotTestAccess::Sync(*harness.catalog->Find("t"));
+    FeedWalPrefixTestAccess::SetHook(&encoded);
+    Cleanup clear([] { FeedWalPrefixTestAccess::SetHook(nullptr); });
+    auto watch = harness.Connect();
+    (void)Start(watch->Command("WATCH t SLOT 'forms'"));
+    const auto change = NextChunks(*watch);
+    assert(Number(change.items[2]) == revision && change.items[6].items.size() == 1U);
+    assert(change.items[6].items[0].items[3].value == expected.value);
+    assert(encoded.forms.load() == 1U);
+    watch->Ok("UNWATCH");
 }
 
 void ExcessPoolBound(bool tls) {
@@ -5203,6 +5762,68 @@ class AckPersistCount : public FeedSlotTestHook {
   private:
     std::atomic<std::size_t> writes_{0U};
 };
+void SlotDeliveryDuringAckPersistence(bool tls) {
+    struct PausePersistence : FeedSlotTestHook {
+        std::promise<void> entered;
+        std::promise<void> release;
+        std::shared_future<void> resumed = release.get_future().share();
+        std::once_flag first;
+        std::once_flag released;
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kAfterAckPersist) std::call_once(first, [&] {
+                entered.set_value();
+                resumed.wait();
+            });
+        }
+        void Release() { std::call_once(released, [&] { release.set_value(); }); }
+    } pause;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    writer->Ok("CREATE SLOT 'second' ON t");
+    const auto table = harness.catalog->Find("t");
+    const auto epoch = table->Info().store_id;
+    auto peer = SlotWatch::Create(table, "second", {});
+    assert(peer->Activate());
+    auto witness = table->SubscribeFeed();
+    const auto first = Set(*writer, 1U);
+    assert(feed_test::Next(*witness)->position.revision == first);
+    FeedSlotTestAccess::Sync(*table);
+    const auto take_change = [&] {
+        while (auto output = peer->Take(kDefaultFeedBufferBytes)) {
+            peer->Consumed(output->bytes->size());
+            if (output->revision) return *output->revision;
+        }
+        throw std::runtime_error("no mutation ready to send");
+    };
+    assert(peer->WorkStep() && take_change() == first);
+    peer->Sent(first);
+    assert(peer->Ack(first) == SlotWatch::AckResult::kAccepted);
+
+    const auto second = Set(*writer, 2U);
+    assert(feed_test::Next(*witness)->position.revision == second);
+    FeedSlotTestAccess::Sync(*table);
+    FeedSlotTestAccess::SetHook(*table, &pause);
+    Cleanup clear([&] { pause.Release(); FeedSlotTestAccess::SetHook(*table, nullptr); });
+    FeedSlotTestAccess::StageAck(*table, "consumer", {epoch, first});
+    auto flush = std::async(std::launch::async, [&] {
+        FeedSlotTestAccess::FlushAcks(*table, true, std::chrono::steady_clock::now());
+    });
+    Cleanup release([&] { pause.Release(); });
+    auto entered = pause.entered.get_future();
+    assert(entered.wait_for(10s) == std::future_status::ready);
+    auto delivered = std::async(std::launch::async, [&] {
+        assert(peer->WorkStep());
+        return take_change();
+    });
+    const bool made_progress = delivered.wait_for(10s) == std::future_status::ready;
+    pause.Release();
+    flush.get();
+    assert(made_progress && delivered.get() == second);
+    assert(FeedSlotTestAccess::GetStatus(*table, "second").position.revision < first);
+    peer->Unwatch();
+    assert(peer->WorkStep() && peer->Finished());
+    assert(FeedSlotTestAccess::GetStatus(*table, "second").position.revision == first);
+}
 void TableAckBatching(bool tls) {
     AckPersistCount count; // Outlives the manager's background callbacks.
     Harness harness(tls, false, kDefaultSlotMaxBytes, 1h);
@@ -5616,6 +6237,7 @@ int main(int argc, char** argv) {
             run("excess-pool-FIFO", ExcessPoolFifo); run("excess-pool-control", ExcessPoolControlFrames);
             run("excess-pool-leave", ExcessPoolLeave);
             run("filtered-archive-partitions", FilteredArchivePartitions);
+            run("shared-archive-skips-oversized-form-encoding", SharedArchiveSkipsOversizedFormEncoding);
             run("filtered-archive-channel", FilteredArchiveChannel);
         }
         if (shares_only) {
@@ -5695,11 +6317,22 @@ int main(int argc, char** argv) {
         run("feed-registration-failure", FeedRegistrationFailure); run("slot-controls-before-half-close", SlotControlsBeforeHalfClose);
         run("ACK-deadline-wakes-worker", AckDeadlineWakesWorker); run("slot-progress-stays-targeted", SlotProgressStaysTargeted);
         run("slot-push-batching", SlotPushBatching);
+        run("slot-batch-ready-live-changes", [](bool tls) { SlotReadyChangeBatches(tls, false); });
+        run("slot-batch-ready-archive-changes", [](bool tls) { SlotReadyChangeBatches(tls, true); });
+        run("slot-delivery-during-ack-persistence", SlotDeliveryDuringAckPersistence);
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
         run("slot-archive-open-keeps-live-delivery", SlotArchiveOpenDoesNotHoldLiveDelivery);
         run("slot-disconnect-during-discovery-keeps-delivery", SlotDisconnectDuringDiscoveryDoesNotHoldDelivery);
         run("slot-archive-opens-in-request-order", SlotArchiveOpensInRequestOrder);
-        run("many-slots-resume-replay-and-partial-writes", ManySlotsResumeReplayAndPartialWrites);
+        run("many-slots-resume-replay-and-partial-writes", [](bool tls) { ManySlotsResumeReplayAndPartialWrites(tls, false); });
+        run("shared-archive-descending-attachments", [](bool tls) { ManySlotsResumeReplayAndPartialWrites(tls, true); });
+        run("shared-archive-isolates-older-damage", SharedArchiveIsolatesOlderDamage);
+        run("shared-archive-bounds-join-lead", SharedArchiveBoundsJoinLead);
+        run("shared-archive-offers-before-eviction", [](bool tls) { SharedArchiveOffersBeforeEviction(tls, true); });
+        run("shared-archive-batches-after-eviction", [](bool tls) { SharedArchiveOffersBeforeEviction(tls, false); });
+        run("archive-projection-retains-selected-rows", ArchiveProjectionRetainsSelectedRows);
+        run("shared-archive-slow-slot", SharedArchiveSlowSlot);
+        run("shared-archive-restart", SharedArchiveRestart);
         run("slot-archive-continues-below-join-point", SlotArchiveContinuesBelowJoinPoint);
         run("snapshot-busy-on-first-write", SnapshotBusyOnFirstWrite);
         run("snapshot-busy-early-writer-reply", SnapshotBusyReportsEarlyWriterReply);

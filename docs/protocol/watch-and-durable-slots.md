@@ -44,6 +44,7 @@ Slot progress cannot pass the durable frontier or changes not yet queued ahead o
 A decreasing ACK or one beyond the last fully sent eligible position receives INVALID_ARGUMENT and leaves the watch open.
 With ACK TIMEOUT, the server attempts `TIMEOUT reason=ack_timeout` at a clean frame boundary before closing. A partial frame or stalled transport can close without an error frame.
 Slot pushes stop at the persisted durable frontier. See [durable slots](../reference/feed/watch-and-slot-statements.md#notes) for ACK persistence and batching.
+Slot watches can share archive catch-up on a table. Each watch sends pushes in revision order using its own filters, partitions, output credit and ACK position.
 SHOW SLOTS reports the saved `acked` revision, the durable `revision`, lag, retained bytes, attachment, peer address, ACK age, loss state, filters, and owner.
 The `partitions` array follows `owner` and contains one `{partition, acked, attached, peer, last_ack_ms}` map per partition, in partition number order.
 Each partition's `peer` and `last_ack_ms` describe its current watch and are null while unattached. Peer visibility follows the top-level rule. ACK age is null before the watch's first accepted ACK.

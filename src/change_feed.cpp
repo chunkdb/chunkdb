@@ -1160,6 +1160,30 @@ std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
     }
     return batch;
 }
+bool FeedSubscription::SlotFrames::Append(const FeedEntry& entry) {
+    if (count == frames.size() || entry.kind != FeedEntry::Kind::kChange || entry.schema_version != schema ||
+        entry.position.revision > through || (count != 0U && entry.position.revision <= frames[count - 1U].revision) ||
+        !entry.protocol_frame || entry.protocol_frame->size() > room)
+        return false;
+    const auto size = entry.protocol_frame->size();
+    frames[count++] = {entry.protocol_frame, entry.position.revision, size};
+    room -= size;
+    return true;
+}
+void FeedSubscription::CopySlotChanges(std::uint64_t after, SlotFrames& batch) const {
+    std::lock_guard lock(feed_->mutex_);
+    const auto& history = feed_->ordinary_;
+    if (!slot_ || replication_ || chunks_ || group_ || feed_->error_ || feed_->closed_ || ended_ || invalid_ || reset_ != history.reset ||
+        position_.revision < history.floor || feed_->lost_until_.load(std::memory_order_seq_cst) != 0U)
+        return;
+    const auto start = std::max(after, position_.revision);
+    if (history.entries.size() < 2U || history.entries.back().entry->position.revision <= start) return;
+    const auto first = std::upper_bound(history.entries.begin(), history.entries.end(), start,
+        [](std::uint64_t revision, const ChangeFeed::Retained& retained) {
+            return revision < retained.entry->position.revision;
+        });
+    for (auto it = first; it != history.entries.end() && batch.Append(*it->entry); ++it) {}
+}
 std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
     std::vector<std::string> channels, bool slot) {
     auto result = std::unique_ptr<FeedSubscription>(new FeedSubscription(shared_from_this(), options, std::move(channels)));

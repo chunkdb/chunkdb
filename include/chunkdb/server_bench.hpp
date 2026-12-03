@@ -149,6 +149,8 @@ struct WatcherResult {
     std::optional<WatchWriteDelivery> write_delivery{};
     // CREATE SLOT reply time; 0 without a slot.
     double slot_create_ms = 0.0;
+    // Opt-in delivery counters, in both human and JSON reports.
+    std::vector<std::pair<std::string, std::uint64_t>> delivery_stats{};
 };
 
 struct ReceiveSpinReport {
@@ -192,6 +194,8 @@ struct ScenarioResult {
     double cpu_s = 0.0;
     double client_cpu_s = 0.0;
     double watch_cpu_s = 0.0;
+    // Process CPU from the end of the timed scenario until the watches drain.
+    std::optional<double> watch_drain_cpu_s{};
     std::uint64_t context_switches = 0;
     double latency_avg_ms = 0.0;
     double latency_min_ms = 0.0;

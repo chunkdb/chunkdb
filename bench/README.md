@@ -75,7 +75,9 @@ On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover 
 The process window covers measured worker launch through join, or the timed ownership cycles in takeover.
 `client_cpu_s` covers measured workers through validation of their final replies, or the benchmark thread during takeover cycles.
 `watch_cpu_s` covers watch-reader threads from their start after WATCH acceptance through UNWATCH completion, including any drain after the timed scenario.
-Unavailable counter samples contribute zero, including `context_switches` on Windows.
+`watch_drain_process_s` measures process CPU from measured worker join through the watch drain. In spawn mode, both process CPU windows include the server and benchmark threads.
+Slot runs with `--system-stats --watch-delivery measure` report per-watch reader readiness, parsing and ACK timings. Spawned runs also report the server's replay, credit, scheduling and socket counters for each slot. Server counters prefixed with `drain_` start at the end of the timed write or read phase and continue through UNWATCH.
+Unavailable counter samples contribute zero, including `context_switches` on Windows. The drain field appears when the process CPU sampler measured both ends of that window.
 The process total includes benchmark overhead and any failed-login client work during the timed window.
 When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
 
