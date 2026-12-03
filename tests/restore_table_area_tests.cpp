@@ -63,7 +63,9 @@ struct Fixture {
         CatalogConfig config;
         config.data_dir = source;
         auto catalog = std::make_shared<TableCatalog>(config);
-        CommandEngine engine(EngineConfig{.require_auth = false, .backup_dir = backups}, catalog);
+        CommandEngine engine(
+            EngineConfig{.require_auth = false, .backup_dir = backups, .txn_max_duration = txn_test::kTxnDuration},
+            catalog);
         SessionState session;
         const auto run = [&](std::string_view statement) { return engine.Execute(session, std::string(statement) + "\r\n"); };
         assert(run("HELLO 3").starts_with("%"));

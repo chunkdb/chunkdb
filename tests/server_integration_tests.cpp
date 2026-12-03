@@ -1975,7 +1975,7 @@ void TestIdleConnectionsReleaseWorker(bool tls) {
     config.worker_threads = 1U;
     config.tls_enabled = tls;
     ServerHarness harness(tls ? "idle-worker-tls" : "idle-worker-plain", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, config);
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, config);
     std::vector<std::unique_ptr<Client>> clients;
     for (std::size_t i = 0U; i < 8U; ++i) {
         auto client = std::make_unique<Client>("127.0.0.1", harness.port);
@@ -5466,7 +5466,7 @@ void TestPipelinedTransactionBoundary() {
     PipelineIoObserver observer;
     observer.flush_delay = std::chrono::seconds(10);
     ServerHarness harness("pipeline-transaction", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, BaseServerConfig());
     RawClient client("127.0.0.1", harness.port);
     client.SetReadDeadline(std::chrono::seconds(10));
     const auto id = HelloId(client);
@@ -7852,7 +7852,7 @@ template <typename Client>
 void TestKillIdleTransactionReleasesHistory(bool tls) {
     auto config = BaseServerConfig(); config.tls_enabled = tls; config.worker_threads = 1U;
     ServerHarness harness(tls ? "kill-idle-txn-tls" : "kill-idle-txn", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, config);
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, config);
     Client owner("127.0.0.1", harness.port); owner.SendLine("HELLO 3");
     const auto id = std::stoull(ReadHelloReply(owner).at("connection_id"));
     Client controller("127.0.0.1", harness.port); controller.Hello();
@@ -7875,7 +7875,7 @@ template <typename Client>
 void TestKillDecidedCommitPreservesOutcome(bool tls) {
     auto config = BaseServerConfig(); config.tls_enabled = tls; config.worker_threads = 1U;
     ServerHarness harness(tls ? "kill-decided-commit-tls" : "kill-decided-commit", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, config);
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, config);
     Client owner("127.0.0.1", harness.port); owner.SetReadDeadline(std::chrono::seconds(10));
     owner.SendLine("HELLO 3");
     const auto id = std::stoull(ReadHelloReply(owner).at("connection_id"));
@@ -8016,7 +8016,8 @@ void CheckPayloadCreditWait(bool granted) {
     PayloadCreditHook hook;
     constexpr auto io_timeout = std::chrono::milliseconds(1000);
     auto config = BaseServerConfig(); config.client_io_timeout_ms = io_timeout.count(); config.worker_threads = 1U;
-    ServerHarness harness("payload-credit-wait", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    ServerHarness harness("payload-credit-wait", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, config);
     RawClient controller("127.0.0.1", harness.port); controller.Hello();
     controller.SendLine("CREATE TABLE wide (v bits(512)) CHUNK 1024 x 1024");
     assert(controller.ReadLine() == "+OK\r\n");

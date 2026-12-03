@@ -16,6 +16,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "sectioned_chunk_form.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -32,7 +33,8 @@ struct Fixture {
         config.default_options.durability_mode = DurabilityMode::kRelaxed;
         config.query_limits = limits;
         catalog = std::make_shared<TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
         assert(Run("HELLO 3").starts_with("%"));
     }
     std::string Run(std::string_view command) {

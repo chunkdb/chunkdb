@@ -18,6 +18,7 @@
 #include "login_helpers.hpp"
 #include "statement_control.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -81,7 +82,8 @@ struct Fixture {
         engine.reset();
         catalog.reset();
         catalog = std::make_shared<TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
         session = SessionState{};
         assert(engine->Execute(session, "HELLO 3\r\n").starts_with("%"));
     }

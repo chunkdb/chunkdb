@@ -3,6 +3,7 @@
 #include "chunkdb/engine.hpp"
 #include "catalog_test_utils.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -117,7 +118,7 @@ void ChunkModelContinuationsMatchReplies() {
     config.data_dir = dir.path();
     config.background_maintenance = false;
     auto catalog = std::make_shared<TableCatalog>(config);
-    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
     SessionState session;
     assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
     const auto run = [&](const std::string& line, const std::vector<std::optional<std::string>>& parameters = {}) {

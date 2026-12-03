@@ -29,6 +29,7 @@
 #include "statement_control.hpp"
 #include "typed_chunk_form.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 
@@ -46,7 +47,8 @@ struct Fixture {
         config.background_maintenance = false;
         config.query_limits = limits;
         catalog = std::make_shared<TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
         assert(engine->Execute(session, "HELLO 3 WITH block_value_lookup=true\r\n").starts_with("%"));
     }
     std::string Run(std::string_view statement, const Parameters& parameters = {}) {
