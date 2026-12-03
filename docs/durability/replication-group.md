@@ -20,6 +20,18 @@ A member with distinct roster endpoints can serve bounded peer fetches from the 
 
 Startup catch-up completes local replay first and holds both exclusive locks across transfer, append and replay. It checks the source against the configured member and term, compares the pinned term to the last durable local term and verifies prefix continuity through the complete fetched suffix. It validates every catalog before-image and resulting record before replacing the receiver's log. An interrupted transfer publishes no received entries. A crash after the append can leave committed entries awaiting local replay. Restart recovers them under the existing apply decision without contacting the source. A startup that completes catch-up builds its serving view from the resulting durable base and committed end before opening its listener. A source that lacks the requested prefix or has compacted past it causes catch-up startup to fail.
 
+A persisted vote or a persisted term ahead of the local log fences pinned catch-up before it contacts the configured source. Catch-up for such a member requires authenticated current-leader authority.
+
 The transfer deadline covers name resolution, connection and login, requests for the entire suffix, and waits for peer statement credits. Expiring that deadline aborts transfer before the receiver appends. Storage validation, sync and replay run separately under startup admission.
 
 `chunkdb_verify` reports a checked pending bootstrap, unapplied entries or a surviving apply decision as recovery required when the cut and its evidence validate. Invalid evidence or a missing required record is damage. Live table and namespace publication, peer snapshot installation and elections are pending. Group writes and quorum acknowledgements remain fenced.
+
+## Local term and vote durability
+
+Startup publishes or confirms the local term and vote after retiring the bootstrap decision and settling the directory log. It holds the exclusive writer lock and serving lease throughout. A replacement reads the live manifest and checks the admitted directory identity, membership and previous term and vote. It preserves other manifest fields. The update syncs the temporary manifest, atomically replaces the live manifest and syncs its parent directory before updating the caller's admitted state.
+
+If the version 3 upgrade exceeds the manifest size limit, the server confirms and serves the existing version 2 manifest with elections fenced. Other publication and sync failures prevent admission.
+
+The local term can only increase. In a positive term, the first vote fixes the chosen member for that term. Repeating the same vote is idempotent. A different choice or clearing the choice in that term is refused. Advancing to a higher term can record an empty vote or a voter. A successful replacement is durable across restart.
+
+A failure after replacement can leave the new bytes visible while the caller still holds its prior state. Further publication with that stale state is refused. Startup validates the surviving manifest and confirms it with file and directory sync before serving. A process crash before replacement leaves the prior record. A storage crash before directory sync can preserve either complete record. [Term and vote storage format](../storage-format/replication-membership.md#local-term-and-vote)

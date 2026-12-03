@@ -38,6 +38,8 @@ The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax
 
 After membership is published, restart with the data directory, SCRAM authentication, and a `chunks://` listener with a valid certificate and key. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. A crash that leaves an activation bit alone can be resumed with the bootstrap flags. A surviving bootstrap decision resumes without those flags. A managed member always holds the exclusive writer lock and serving lease. An independent read-only server on the same live directory blocks bootstrap, so stop it before starting the managed member. [Replication group bootstrap durability](../../durability/replication-group.md)
 
+Before the first upgrade attempt, back up the stopped member's entire data directory for rollback. Startup can durably write membership version 3 before opening the listener, even if the server later exits with an error. Once version 3 is published, use a binary that supports it or use the pre-upgrade copy for rollback. If the new record cannot fit, the server continues with version 2 and logs that the upgrade was deferred. [Local term and vote](../../storage-format/replication-membership.md#local-term-and-vote)
+
 Keep `chunkdb.replication.log` and `chunkdb.replication.inventory` with the member's data directory. Routine startup checks the sealed file names, lengths and metadata. Reads check the image and WAL contents as they load chunks. A missing or invalid required file prevents startup. Check the directory with `chunkdb_verify` if startup or a read reports damage. An upgraded roster can retain a legacy endpoint alias. Log append stays fenced for such a roster. [Managed directory log durability](../../durability/replication-group.md)
 
 Startup completes any checked catalog replay before serving. A surviving `chunkdb.replication.apply` file binds that recovery to the committed entry. Keep it with the directory if startup is interrupted. Preserve `chunkdb.replication.applied` with the log once the member has applied entries. The member can compact the applied prefix into the local log at startup. Use a binary that supports the compacted log format when reopening that directory. [Managed catalog replay and compaction](../../storage-format/replication-membership.md#compacted-catalog-snapshot-base)
@@ -45,6 +47,8 @@ Startup completes any checked catalog replay before serving. A surviving `chunkd
 ## Catch up before serving reads
 
 Choose a trusted source from the persisted roster. On that server, use `SHOW REPLICATION GROUP` to get the term of its committed end. Use that positive term and the source's member ID when starting the receiver. Supply the password for the receiving member's roster user in the first line of a file readable only by its owner on POSIX. The receiver uses the source's roster endpoint and validates its TLS certificate against the given CA file or the system trust store.
+
+Pinned catch-up is available before election participation. A recorded vote or a local term ahead of the last durable log term causes startup with pinned catch-up flags to fail. Those members require catch-up from an authenticated current leader.
 
 At genesis the source reports term and index zero. Start without catch-up flags until the source has a committed entry.
 
@@ -61,4 +65,4 @@ The peer transfer has a single 30-second deadline. Use `--replication-catch-up-t
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. Members that can serve peer fetches report `commit_term` and `commit_index` for the cut they serve. [Replication group protocol](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. Members with version 3 membership report their local persisted `term`. Members that can serve peer fetches report `commit_term` and `commit_index` for the cut they serve. Use `commit_term` for pinned catch-up. [Replication group protocol](../../protocol/replication-group.md)

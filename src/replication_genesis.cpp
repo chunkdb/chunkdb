@@ -119,6 +119,7 @@ std::vector<std::uint8_t> GenesisManifest(const DataDirManifest& manifest) {
     baseline.features.incompat &= ~kFeatureQuorumFailover;
     baseline.replication_membership.reset();
     baseline.replication_log_required = false;
+    baseline.replication_term_vote.reset();
     return SerializeDataDirManifest(baseline);
 }
 

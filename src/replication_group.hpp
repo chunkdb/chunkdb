@@ -42,10 +42,16 @@ struct ReplicationMembership {
     friend bool operator==(const ReplicationMembership&, const ReplicationMembership&) = default;
 };
 
+struct ReplicationTermVote {
+    std::uint64_t term = 0U;
+    std::string voted_for{};
+    friend bool operator==(const ReplicationTermVote&, const ReplicationTermVote&) = default;
+};
+
 [[nodiscard]] std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership,
-    bool requires_log = false);
+    bool requires_log = false, const std::optional<ReplicationTermVote>& term_vote = std::nullopt);
 [[nodiscard]] ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes,
-    bool* requires_log = nullptr);
+    bool* requires_log = nullptr, std::optional<ReplicationTermVote>* term_vote = nullptr);
 [[nodiscard]] ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path, std::string member);
 [[nodiscard]] bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership);
 [[nodiscard]] std::string ReplicationDigestHex(const crypto::Sha256Digest& digest);
@@ -62,6 +68,13 @@ void RequireStandaloneMutation(const std::filesystem::path& root);
 // sessions or opening writable table stores.
 void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ProcessLock& lock);
+
+// Requires both exclusive directory locks and serialization with all manifest
+// publishers. The expected term and vote come from checked startup or a
+// successful publication. An uncertain publication requires restart.
+void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManifest& expected,
+    ReplicationTermVote next);
+
 struct AdmittedReplicationMembership {
     std::shared_ptr<const ReplicationGenesis> inventory{};
     std::shared_ptr<const ReplicationLogFetchView> fetch_view{};
@@ -76,10 +89,11 @@ struct AdmittedReplicationMembership {
 class ReplicationGroup {
   public:
     ReplicationGroup(std::optional<ReplicationMembership> membership,
-        std::shared_ptr<const ReplicationLogFetchView> fetch_view);
+        std::shared_ptr<const ReplicationLogFetchView> fetch_view, std::optional<std::uint64_t> term);
     const std::optional<ReplicationMembership> membership;
     const std::string roster_digest;
     const std::shared_ptr<const ReplicationLogFetchView> fetch_view;
+    const std::optional<std::uint64_t> term;
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
