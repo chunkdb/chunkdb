@@ -143,15 +143,25 @@ void IdleIo::Touch(const std::shared_ptr<ServerConnection>& connection) {
     }
     Wake();
 }
+template <bool Measure>
 bool IdleIo::Add(std::shared_ptr<ServerConnection> connection) {
     {
         std::lock_guard lock(mutex_);
         if (!server_.running_.load()) return false;
         incoming_.push_back(std::move(connection));
+        if constexpr (Measure) {
+            const auto& parked = *incoming_.back();
+            if (const auto& timing = parked.request_timing; timing && parked.phase == ServerConnection::Phase::kInput &&
+                !parked.input_deadline && parked.pending.empty() && parked.request_line.empty() && !parked.session.Watching())
+                timing->HandbackPublished();
+        }
     }
     Wake();
     return true;
 }
+
+template bool IdleIo::Add<false>(std::shared_ptr<ServerConnection>);
+template bool IdleIo::Add<true>(std::shared_ptr<ServerConnection>);
 
 void IdleIo::Reply(ServerConnection& connection, std::string response, bool listing) {
     connection.payload.parsed_block.reset();
@@ -341,6 +351,7 @@ bool IdleIo::Initialize(ServerConnection& connection) {
         std::shared_ptr<StatementControl> statement;
         { std::lock_guard lock(target->record->mutex); statement = target->record->statement; }
         if (statement) (void)statement->RequestStop(StatementStopReason::kKilled);
+        server_.WakeWorkerInput(*target);
         Touch(target);
         if (auto feed = server_.FeedIoHandle()) feed->Wake();
         return killed;
@@ -458,7 +469,29 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
     if constexpr (Measure) {
         if (at && !connection.pending.empty()) {
             ClaimTiming(connection);
-            if (connection.request_timing) connection.request_timing->ObserveInput(*at, false);
+            if (connection.request_timing) {
+                connection.request_timing->ObserveInput(*at, false);
+                connection.request_timing->Received(*at);
+            }
+        }
+    }
+    struct FramingTime {
+        RequestTimingConnection* timing = nullptr;
+        RequestTimingClock::time_point started{};
+        void Finish() noexcept {
+            if constexpr (Measure) {
+                if (auto* owner = std::exchange(timing, nullptr))
+                    owner->AddFramingTime(RequestTimingClock::now() - started);
+            }
+        }
+        ~FramingTime() { Finish(); }
+    } framing;
+    if constexpr (Measure) {
+        const auto& timing = connection.request_timing;
+        if (timing && timing->SamplesInput() && !connection.waiting_credit &&
+            (!connection.pending.empty() || !connection.request_line.empty())) {
+            framing.timing = timing.get();
+            framing.started = RequestTimingClock::now();
         }
     }
     const auto now = [&at] {
@@ -540,6 +573,10 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                     connection.input_deadline.reset();
                     connection.credit_deadline = now() +
                         std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+                    if constexpr (Measure) {
+                        framing.Finish();
+                        if (const auto& timing = connection.request_timing) timing->PayloadCreditQueued();
+                    }
                     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
                         hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditQueued, connection.session.connection_id);
                     return true;
@@ -601,6 +638,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
     }
     connection.input_deadline.reset();
     if constexpr (Measure) {
+        framing.Finish();
         if (!connection.control_request && !connection.index_build_request && connection.request_timing)
             connection.request_timing->Parsed();
     }
@@ -731,6 +769,7 @@ std::shared_ptr<ConnectionByteBudget::Credit> IdleIo::TakeLineCredit(const Serve
     return (connection.session.greeted ? line_credit_ : login_line_credit_)->TryAcquire(LineBytes(connection) + 4096U);
 }
 
+template <bool Measure>
 void IdleIo::PumpCredits() {
     const auto pump = [&](auto& waiters, const auto& pool, bool data) {
         while (!waiters.empty()) {
@@ -752,7 +791,11 @@ void IdleIo::PumpCredits() {
             connection->payload_credit = std::move(credit);
             connection->waiting_credit = false;
             connection->credit_deadline.reset();
-            RestartPieceDeadline(*connection, std::chrono::steady_clock::now());
+            const auto now = std::chrono::steady_clock::now();
+            RestartPieceDeadline(*connection, now);
+            if constexpr (Measure) {
+                if (const auto& timing = connection->request_timing) timing->PayloadCreditGranted(now);
+            }
             connection->read_ready = true;
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditGranted, connection->session.connection_id);
@@ -1166,6 +1209,9 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
                 std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
         return true;
     }
+    if constexpr (Measure) {
+        if (const auto& timing = connection.request_timing) timing->ReplyDrained();
+    }
     if (const auto& slot = connection.session.slot_watch;
         slot && !slot->member_generation().empty() && !connection.response.empty() && connection.response.front() == '%') {
         slot->MemberReplySent();
@@ -1343,6 +1389,9 @@ bool IdleIo::Progress(ServerConnection& connection) {
     if (!Parse<Measure>(connection) || connection.phase != Phase::kInput) return true;
     if (!connection.read_ready) return true;
     connection.read_ready = false;
+    if constexpr (Measure) {
+        if (const auto& timing = connection.request_timing) timing->BeforeRead();
+    }
     const auto alive = Read(connection);
     return alive && Parse<Measure>(connection);
 }
@@ -1446,16 +1495,21 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
         connection->waiting_credit = false;
         server_.CloseClient(*connection);
         connection.reset();
-        PumpCredits();
+        PumpCredits<Measure>();
     } else if (connection->phase == Phase::kReady) {
         // Out of this thread's wait before another thread can own or close the socket.
-        poller_.Remove(connection->io_token);
+        if constexpr (Measure) {
+            auto* timing = connection->index_build_request ? nullptr : connection->request_timing.get();
+            if (timing) timing->BeforeUnregister();
+            poller_.Remove<true>(connection->io_token, timing ? timing->HandoffUnregister() : nullptr);
+            if (timing) timing->AfterUnregister();
+        } else poller_.Remove(connection->io_token);
         if (connection->index_build_request) {
             if (server_.DispatchIndexBuild(connection)) connection.reset();
             else if (const auto stop = connection->record->statement->Complete()) ReplyStopped(*connection, *stop);
             else Reply(*connection, Protocol::Error("BUSY", "the index build executor is full",
                 {{"reason", "index_build_capacity"}}));
-        } else if (server_.DispatchClient(connection)) connection.reset();
+        } else server_.DispatchClient<Measure>(connection);
     } else if (connection->phase == Phase::kInput &&
         (connection->session.Watching())) {
         poller_.Remove(connection->io_token);
@@ -1634,7 +1688,12 @@ void IdleIo::Run() {
         const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
         const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
         const auto events = static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
-        poller_.Set(token, connection.socket, events);
+        if constexpr (Measure) {
+            auto* timing = connection.phase == Phase::kInput ? connection.request_timing.get() : nullptr;
+            poller_.Set<true>(token, connection.socket, events,
+                timing ? timing->InputPollerChange(events == 0) : nullptr);
+            if (timing && (events & POLLIN) != 0) timing->InputArmed();
+        } else poller_.Set(token, connection.socket, events);
         auto due = Clock::time_point::max();
         const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
         if (delayed) until(connection.session.reply_not_before);
@@ -1731,7 +1790,7 @@ void IdleIo::Run() {
             clients_returned_.clear();
             for (const auto& connection : touched_) mark(connection, serve);
             touched_.clear();
-            PumpCredits();
+            PumpCredits<Measure>();
             for (const auto& connection : granted_) mark(connection, serve);
             granted_.clear();
             serve.insert(serve.end(), waiting.begin(), waiting.end());
@@ -1800,7 +1859,7 @@ void IdleIo::Run() {
                 clients.erase(found);
             }
             serve.clear();
-            PumpCredits();
+            PumpCredits<Measure>();
             for (const auto& connection : granted_) mark(connection, immediate);
             granted_.clear();
             int timeout = -1;

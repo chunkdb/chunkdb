@@ -339,7 +339,7 @@ void TestRequestTiming() {
     assert(report.request_timing_every == 2U && report.results.size() == 3U);
     for (const auto& result : report.results) {
         assert(result.completed_requests == 11U && result.max_in_flight == 1U);
-        assert(result.request_stages.size() == 15U);
+        assert(result.request_stages.size() == 33U);
         assert(result.storage_phase_totals_us.size() == chunkdb::RequestStorageTiming::kPhases);
         double storage_us = 0.0;
         for (const auto& [phase, value] : result.storage_phase_totals_us) {
@@ -352,14 +352,19 @@ void TestRequestTiming() {
         assert(poll.name == "server_poll_ready_to_parsed" && recv.name == "server_recv_return_to_parsed");
         // The first request of client zero is sampled and follows HELLO on IdleIo.
         assert(poll.samples > 0U && poll.samples + recv.samples == 5U);
-        for (const auto& stage : result.request_stages) {
+        for (std::size_t i = 0; i < result.request_stages.size(); ++i) {
+            const auto& stage = result.request_stages[i];
             assert(std::isfinite(stage.p50_us) && std::isfinite(stage.p99_us) && stage.p99_us >= stage.p50_us);
             assert(std::isfinite(stage.max_us) && stage.max_us >= stage.p99_us);
             if (stage.name != "server_write_return_to_client_first_byte") assert(stage.p50_us >= 0.0);
-            if (stage.name != poll.name && stage.name != recv.name &&
+            if (i < 15U && stage.name != poll.name && stage.name != recv.name &&
                 stage.name != "client_send_to_server_poll_ready" && stage.name != "client_send_to_server_recv_return")
                 assert(stage.samples == 5U); // floor(6 / 2) + floor(5 / 2) paired samples.
         }
+        assert(result.request_stages[15].samples <= poll.samples);
+        assert(result.request_stages[16].samples == result.request_stages[17].samples);
+        assert(result.request_stages[21].samples + result.request_stages[22].samples == result.request_stages[23].samples);
+        assert(result.request_stages[19].samples == result.request_stages[23].samples);
         assert(result.request_stages[6].samples == poll.samples && result.request_stages[7].samples == recv.samples);
         const auto& first_byte = result.request_stages[5];
         const auto& validation = result.request_stages[9];
@@ -396,6 +401,82 @@ void TestRequestTiming() {
     assert(slow_json.find("\"send_return_to_server_input_us\":-1.000") != std::string::npos);
     assert(std::abs(stages[10].p50_us - stages[11].p50_us - stages[12].p50_us) < 1e-6);
     assert(std::abs(stages[4].p50_us - stages[13].p50_us - stages[14].p50_us) < 1e-6);
+    for (std::size_t i = 15U; i < 21U; ++i) assert(stages[i].samples == 1U);
+    assert(stages[21].name == "server_direct_dispatch_to_worker_start");
+    assert(stages[22].name == "server_fifo_dispatch_to_worker_start");
+    assert(stages[21].samples + stages[22].samples == 1U && stages[23].samples == 1U);
+    assert(stages[24].name == "server_framing" && stages[24].samples == 1U);
+    assert(stages[25].name == "server_payload_credit_wait" && stages[25].samples == 0U);
+    assert(stages[27].name == "server_poller_unregister" && stages[27].samples == 1U);
+    assert(stages[28].name == "server_dispatch_to_worker_take" && stages[28].samples == 1U);
+    assert(stages[29].name == "server_worker_take_to_statement_start" && stages[29].samples == 1U);
+    assert(std::abs(stages[21].p50_us + stages[22].p50_us - stages[28].p50_us - stages[29].p50_us) < 1e-6);
+    assert(std::abs(stages[0].p50_us - stages[15].p50_us - stages[16].p50_us - stages[17].p50_us) < 1e-6);
+    assert(std::abs(stages[2].p50_us - stages[18].p50_us - stages[19].p50_us - stages[20].p50_us -
+        stages[21].p50_us - stages[22].p50_us - stages[23].p50_us) < 1e-6);
+}
+
+void TestRequestTimingDispatchRoutes() {
+    using namespace chunkdb::server_bench;
+    struct DispatchSchedule final : chunkdb::FeedDeliveryTestHook {
+        void Run(Point point, std::size_t) override {
+            std::unique_lock lock(mutex);
+            if (point == Point::kBeforePendingWait) parked = true;
+            if (point == Point::kAfterStatementQueued) {
+                parked = false;
+                if (armed) ++queued;
+            }
+            changed.notify_all();
+            if (point == Point::kBeforeStatementStart && armed && !held) {
+                held = true;
+                changed.notify_all();
+                assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return queued == 2U; }));
+            }
+        }
+
+        void ArmWhenParked() {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return parked; }));
+            armed = true;
+        }
+
+        void WaitForHeldWorker() {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return held; }));
+        }
+
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::size_t queued = 0U;
+        bool parked = false, armed = false, held = false;
+    };
+
+    for (const bool fifo : {false, true}) {
+        auto argv = std::vector<std::string>{"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping",
+            "--clients", "2", "--server-workers", "1", "--requests", "2", "--request-timing", "1", "--log-level", "error"};
+        if (fifo) argv.emplace_back("--request-timing-fifo");
+        const auto args = ParseArgs(argv);
+        DispatchSchedule hook;
+        bool first = true;
+        const detail::WorkerLauncher launcher = [&](detail::WorkerGroup group, std::stop_token, std::function<void()> work) {
+            assert(group == detail::WorkerGroup::kMeasured);
+            if (std::exchange(first, false)) {
+                hook.ArmWhenParked();
+                return std::jthread(std::move(work));
+            }
+            return std::jthread([&hook, work = std::move(work)] {
+                hook.WaitForHeldWorker();
+                work();
+            });
+        };
+        const auto report = detail::RunWithWatchClock(args, [](std::size_t) { return std::chrono::steady_clock::now(); },
+            launcher, &hook);
+        assert(report.request_timing_fifo == fifo);
+        assert((RenderJsonReport(report).find("\"request_timing_fifo\":true") != std::string::npos) == fifo);
+        const auto& stages = report.results.front().request_stages;
+        assert(stages[21].name == "server_direct_dispatch_to_worker_start" && stages[21].samples == (fifo ? 0U : 1U));
+        assert(stages[22].name == "server_fifo_dispatch_to_worker_start" && stages[22].samples == (fifo ? 2U : 1U));
+    }
 }
 
 void TestReceiveSpinOptions() {
@@ -520,6 +601,7 @@ void TestRequestTimingArguments() {
     using chunkdb::server_bench::ParseArgs;
     for (const auto& argv : {
         std::vector<std::string>{"bench", "--request-timing", "2"},
+        std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing-fifo"},
         std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing", "0"},
         std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing"},
         std::vector<std::string>{"bench", "--server-mode", "spawn", "--request-timing", "2", "--pipeline", "2"},
@@ -2524,6 +2606,7 @@ int main(int argc, char** argv) {
     TestPipelineBurst();
     TestNestedStorageTiming();
     TestRequestTiming();
+    TestRequestTimingDispatchRoutes();
     TestReceiveSpinOptions();
     TestRequestTimingOnTimeout();
     TestRequestTimingArguments();

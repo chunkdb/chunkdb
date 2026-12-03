@@ -185,7 +185,8 @@ ReadinessPoller::~ReadinessPoller() {
 #endif
 }
 
-void ReadinessPoller::Set(std::uint64_t token, SocketHandle socket, short events) {
+template <bool Measure>
+void ReadinessPoller::Set(std::uint64_t token, SocketHandle socket, short events, ChangeTime* time) {
     if (token == kWakeToken) throw std::invalid_argument("readiness poller token is reserved");
     events = static_cast<short>(events & (POLLIN | POLLOUT));
     auto [found, added] = registered_.try_emplace(token, Registration{socket, 0});
@@ -196,15 +197,36 @@ void ReadinessPoller::Set(std::uint64_t token, SocketHandle socket, short events
     if (!added && found->second.socket != socket)
         throw std::logic_error("readiness poller token names another socket");
     if (found->second.events == events) return;
-    Apply(token, found->second, events);
+    Change<Measure>(token, found->second, events, time);
 }
 
-void ReadinessPoller::Remove(std::uint64_t token) {
+template <bool Measure>
+void ReadinessPoller::Remove(std::uint64_t token, ChangeTime* time) {
     const auto found = registered_.find(token);
     if (found == registered_.end()) return;
-    if (found->second.events != 0) Apply(token, found->second, 0);
+    if (found->second.events != 0) Change<Measure>(token, found->second, 0, time);
     registered_.erase(found);
 }
+
+template <bool Measure>
+void ReadinessPoller::Change(std::uint64_t token, Registration& current, short events, [[maybe_unused]] ChangeTime* time) {
+    if constexpr (Measure) {
+        if (time) {
+            using Clock = std::chrono::steady_clock;
+            const auto begin = Clock::now();
+            Apply(token, current, events);
+            const auto elapsed = Clock::now() - begin;
+            *time = time->value_or(Clock::duration::zero()) + elapsed;
+            return;
+        }
+    }
+    Apply(token, current, events);
+}
+
+template void ReadinessPoller::Set<false>(std::uint64_t, SocketHandle, short, ChangeTime*);
+template void ReadinessPoller::Set<true>(std::uint64_t, SocketHandle, short, ChangeTime*);
+template void ReadinessPoller::Remove<false>(std::uint64_t, ChangeTime*);
+template void ReadinessPoller::Remove<true>(std::uint64_t, ChangeTime*);
 
 void ReadinessPoller::Forget(std::uint64_t token) {
     const auto found = registered_.find(token);

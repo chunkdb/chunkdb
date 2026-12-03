@@ -3,7 +3,9 @@
 #include "server_socket.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -97,6 +99,7 @@ class SocketPoller {
 // every member but Wake.
 class ReadinessPoller {
   public:
+    using ChangeTime = std::optional<std::chrono::steady_clock::duration>;
     struct Ready {
         std::uint64_t token = 0;
         short events = 0;
@@ -112,10 +115,12 @@ class ReadinessPoller {
     bool DrainWake() { return wake_.DrainWake(); }
     // Waits for `events` (POLLIN, POLLOUT) on `socket`, reported as `token`;
     // zero events waits for nothing on it until a later Set.
-    void Set(std::uint64_t token, SocketHandle socket, short events);
+    // With measurement enabled, accumulate only updates to the wait set.
+    template <bool Measure = false>
+    void Set(std::uint64_t token, SocketHandle socket, short events, ChangeTime* time = nullptr);
     // Takes `token` out of the wait while its socket is still open and this
     // owner's, before another thread may close it.
-    void Remove(std::uint64_t token);
+    template <bool Measure = false> void Remove(std::uint64_t token, ChangeTime* time = nullptr);
     // Drops `token` after this owner closed its socket, which close already
     // took out of the kernel set; no call names the closed descriptor.
     void Forget(std::uint64_t token);
@@ -130,6 +135,8 @@ class ReadinessPoller {
         short events = 0;
     };
     void Apply(std::uint64_t token, Registration& current, short events);
+    template <bool Measure>
+    void Change(std::uint64_t token, Registration& current, short events, ChangeTime* time);
     const std::size_t max_sockets_;
     WakeChannel wake_;
     std::unordered_map<std::uint64_t, Registration> registered_;

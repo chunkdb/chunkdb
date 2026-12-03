@@ -55,10 +55,29 @@ If a measured client fails, stderr includes the error, the available stage distr
 | `client_send_to_validation` | Before the first send → that same post-validation timestamp, paired per request. The legacy `latency_ms` uses send completion as its start. |
 | `client_send_to_server_poll_ready` / `client_send_to_server_recv_return` | Client send start → the corresponding server input observation. Captures time before server parsing, including socket delivery and the wait for the server thread to run. |
 | `server_write_return_to_client_first_byte` | Server send return → first successful client recv return. Can be negative when the peer receives before the sending thread returns. |
+| `server_poll_ready_to_read_begin` | Poller result observed → `IdleIo` is about to read, including the service pass before the connection is visited |
+| `server_read_begin_to_recv_return` | Before the first read attempt on `IdleIo` → its first positive receive timestamp, including line-credit acquisition |
+| `server_poll_recv_return_to_parsed` | First positive receive → parsed, including buffer copies and any pauses for frames or credit |
+| `server_framing` | Time spent in the parser through the parsed boundary, summed across visits. Waits between visits are outside this interval. |
+| `server_payload_credit_wait` | Payload admission enqueues the request → the grant gives it credit. Also covers the poller removal while it is parked. |
+| `server_poller_register` | Total time to apply nonzero input-phase interest, including a re-arm before client send if the sampler has already claimed the connection. On Linux this measures the apply path around `epoll_ctl(ADD/MOD)`. |
+| `server_poller_unregister` | Total time to apply zero interest during input framing or at handoff. On Linux this measures the apply path around `epoll_ctl(DEL)`. |
+| `server_parsed_to_unregister_begin` | Parsed → before the handoff `Remove` call, including statement admission and publication |
+| `server_handoff_unregister_call` | Handoff `Remove` call → return, including the registration lookup. When credit parking already removed interest, this measures bookkeeping. |
+| `server_unregister_to_dispatch` | Handoff `Remove` returns → a worker assignment or FIFO entry is published, including any wait for queue space |
+| `server_direct_dispatch_to_worker_start` / `server_fifo_dispatch_to_worker_start` | Dispatch publication → the selected worker has acquired the statement and `StatementControl::Start` succeeds. This includes notification, scheduling, mutex reacquisition and statement start. |
+| `server_worker_start_to_execution` | Successful statement start → engine entry, including running-state publication and the reply reservation |
+| `server_dispatch_to_worker_take` | Dispatch publication → job taken and pending mutex released. This includes notification and scheduler delay. |
+| `server_worker_take_to_statement_start` | Job taken → `StatementControl::Start` succeeds |
+| `server_first_write_to_reply_drained` | First positive reply send return → all reply bytes sent |
+| `server_reply_drained_to_handback` | All reply bytes sent → the worker publishes the quiet connection back to `IdleIo`. Includes the bounded receive when attempted and the release of retained credit. |
+| `server_handback_to_input_armed` | Quiet handoff published → `IdleIo` has armed input interest |
 
 A blocked worker's kernel socket-ready instant is invisible to this userspace trace. Its recv-return timestamp reuses the input-deadline clock. The reactor timestamp is after the poller has decoded the readiness batch. Those paired endpoints bracket the total input delay. A separate Linux socket and scheduler trace can partition TCP time, wake-to-run time and syscall work. On Linux a syscall trace can include `sendto,recvfrom,epoll_wait,epoll_ctl,futex,fcntl,setsockopt,write,fdatasync,fsync`. Count application and wake sockets separately and exclude setup and cleanup. Scheduler wake/switch events are needed to quantify runnable delay. Keep those traces out of the throughput runs.
 
 The server selects its timing variant once per owner thread at startup. With timing enabled, each measured connection has a preallocated sample buffer. The poll path samples the clock on ready batches. Sampled requests publish timestamps as stages finish and signal completion after the first positive write. These probes can influence the next request. With timing disabled, the request path performs zero extra timing checks, locking, heap allocations, syscalls or clock reads. Each connection carries a timing pointer and flag.
+
+The hand-back stages belong to the reply that precedes the idle gap. They occur after the reply begins reaching the client. A worker that keeps a connection has no hand-back interval. The last sampled reply can be reported before the worker parks or the client closes it. Use the counts when comparing those stages. `server_dispatch_to_worker_take` begins at publication, so use scheduler events to isolate wake-to-run time.
 
 Start the ordinary before/after budget comparison with timing disabled, identical world/canvas/simulation workloads, and the supplied 10-run settings. Use separate sampled runs to explain the result. For #144 pair ordinary and slow windows with the existing CPU, context-switch, machine I/O-wait/dirty/writeback, engine WAL/checkpoint and version-clock counters. Compare the raw run totals and the sampled stage tails. Quiet runs can help establish the cost of parking. Attribution depends on the Linux measurements.
 
@@ -111,6 +130,35 @@ Slot sync can hold the publication mutex during its first artifact sweep and, on
 Repeat the short profile on the same host after the scheduling follow-up with `--request-timing 1 --system-stats --output json` to capture every slow request. For each slow reply, read its operation and its time before, during and after execution, then check the exclusive storage phases. File-write time identifies time elapsed in the write call, while chunk, checkpoint and WAL stream lock times identify waits for other work. Compare `engine_background_checkpoint_attempts` with completions to see whether any attempts started in the window.
 
 For the throughput attribution, alternate default and `--foreground-relaxed-checkpoints` on the same build and seeds. First use `--report-cpu` with request timing and system stats off to compare throughput and process CPU. In separate pairs, enable system stats and compare Linux `maintenance_threads_cpu_s`, checkpoint attempts and completions, and WAL drain time. Use equal request sampling in further diagnostic pairs and divide `storage_phase_totals_us` by the execution sample count to compare typical chunk-lock, checkpoint-ownership and publication-lock waits. Keep the outlier trace separate from the throughput baseline. The post-scheduling measurement and causal attribution are pending. [Benchmark commands](../../bench/README.md#relaxed-world-latency-budget)
+
+## Paced handoff pairs
+
+The existing external 50-client pairs show a world median increase from about 103 µs to 159–161 µs after the readiness change. Those reports contain end-to-end latency and throughput. The stage trace below is needed to attribute the increase.
+
+Use the [external depth-one pairs](REQUEST_IO.md#depth-one-handoff-pairs) for the historical end-to-end comparison and matching checkpoint settings. For dispatch attribution, alternate direct dispatch and the shared FIFO control using the same candidate Release binary and the same sampling. Set `LABEL` to the pair number. The FIFO control parks workers on the shared condition variable and queues every dispatch. Both runs use the same probes for framing, poller updates, credit and worker start.
+
+```bash
+trace=(--server-mode spawn --port 0 --tests world,canvas,simulation
+       --clients 50 --server-workers 50 --requests 200000 --pipeline 1
+       --keyspace 512 --seed 1337 --request-gap-ms 10 --durability-mode relaxed
+       --io-timeout-ms 5000 --log-level error --request-timing 64
+       --system-stats --report-cpu --output json)
+"$BENCH" "${trace[@]}" --request-timing-fifo > "${LABEL}-fifo-paced-stages.json"
+"$BENCH" "${trace[@]}" > "${LABEL}-direct-paced-stages.json"
+
+jq -r '.results[] | .test as $test | .request_stages | to_entries[] |
+       [input_filename, $test, .key, .value.samples, .value.p50_us, .value.p99_us, .value.max_us] | @tsv' \
+  "${LABEL}-fifo-paced-stages.json" "${LABEL}-direct-paced-stages.json"
+```
+
+Check the direct and FIFO sample counts first. Compare active framing, credit wait, poller updates and dispatch-to-worker-start across the pair. The credit-wait interval and the actual poller removal can overlap. A registered socket that sends a complete buffered frame before the credit grant normally incurs the removal during credit parking. The final `Remove` then retires the entry. Compare percentiles for the same interval across runs. The sum of stage percentiles can differ from the percentile of the whole request. Repeat without `--request-gap-ms 10` to see how often continuously cycling clients avoid dispatch. A parent spawn run can compare the aggregate stages with `2c2fc5ee`. The matched FIFO control isolates the dispatch change on the candidate code.
+
+On Linux, use a separate, shorter trace to confirm whether `EPOLL_CTL_ADD` finishes during the gap, and to see whether `EPOLL_CTL_DEL` is followed by a condition-variable wake. For this diagnostic, replace `--requests 200000` in `trace` with `--requests 5000` and run the following command with and without `--request-timing-fifo`.
+
+```bash
+strace -f -ttt -T -yy -e trace=epoll_wait,epoll_ctl,recvfrom,sendto,futex \
+  -o "${LABEL}-paced-sockets.log" "$BENCH" "${trace[@]}"
+```
 
 ## First change and remaining waits
 
