@@ -51,6 +51,7 @@ using CommitOwnerDecisionVisitor = std::function<void(const CommitGroupDecision&
 // The optional entry requests the additional retained-ID decision proof.
 using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&, const CommitIdEntry*,
     const CommitOwnerDecisionVisitor&)>;
+using CommitOwnerHistoricalRootVisitor = std::function<void(const CommitOwnerObjectRef&)>;
 struct CommitOwnerCheckpointVisitors {
     std::function<void(const CommitOwnerGroupValue&, const CommitGroupDecision&)> group{};
     std::function<void(const CommitOwnerMemberKey&)> checkpoint{};
@@ -110,7 +111,8 @@ class CommitGroupJournalFile {
     friend class CommitGroupCoordinator;
     [[nodiscard]] crypto::Sha256Digest ReadBinding(const CommitJournalScan* scan = nullptr) const;
     [[nodiscard]] CommitJournalScan ScanForRecovery(const CommitJournalInventory& certified,
-        std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit, bool use_scratch) const;
+        std::span<const std::uint64_t> cursors, const CommitJournalVisitor& visit, bool use_scratch,
+        bool certified_only = false) const;
     [[nodiscard]] CommitGroupDecision ReadRecoveryDecision(const CommitJournalRecord& admitted) const;
     struct Impl;
     explicit CommitGroupJournalFile(std::unique_ptr<Impl> impl) noexcept;
@@ -192,8 +194,11 @@ class CommitOwnerArtifactIo {
         CommitOwnerProofBindings* bindings) const;
     void ScanObservationWalGroups(std::string_view table, const CommitOwnerObservation& capsule,
         const CommitGroupWalFrameVisitor& visit) const;
-    void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
-        const CommitGroupWalFrameVisitor& require_group, CommitOwnerProofBindings* bindings = nullptr) const;
+    bool VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,
+        const CommitGroupWalFrameVisitor& require_group, CommitOwnerProofBindings* bindings = nullptr,
+        bool admit_short_wal = false) const;
+    [[nodiscard]] std::optional<CommitOwnerObservation> ReadSuffixRecoveryObservation(const CommitOwnerRoot& root,
+        const CommitOwnerMemberValue& member, CommitOwnerProofBindings* bindings) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
     [[nodiscard]] CommitOwnerObservation ReadRecoveryObservation(const CommitOwnerRoot& root,
@@ -212,7 +217,8 @@ class CommitOwnerArtifactIo {
     void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision,
         const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> id_bytes,
         const CommitOwnerCheckpointVisitors& visits = {}, crypto::Sha256Digest* admitted_tables = nullptr,
-        CommitOwnerProofBindings* bindings = nullptr) const;
+        CommitOwnerProofBindings* bindings = nullptr, const CommitOwnerHistoricalRootVisitor& historical_root = {},
+        bool historical = false) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

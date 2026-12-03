@@ -171,13 +171,15 @@ class CommitGroupCoordinator {
         const std::function<void(const CommitOwnerDecisionProof&)>& verify,
         const CommitIdInventoryHeader* checkpoint_ids = nullptr,
         const CommitJournalVisitor& visit = {}, CommitGroupRecoveryInputs* inputs = nullptr,
-        CommitOwnerProofBindings* bindings = nullptr) const;
+        CommitOwnerProofBindings* bindings = nullptr, bool historical = false) const;
+    void WithHistoricalRecoveryRoots(CommitOwnerProofBindings* bindings,
+        const std::function<void(const CommitOwnerHistoricalRootVisitor&)>& verify) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;
     [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding,
-        const CommitIdInventoryHeader* checkpoint_ids = nullptr) const;
+        const CommitIdInventoryHeader* checkpoint_ids = nullptr, bool historical = false) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     CommitOwnerScope scope_;

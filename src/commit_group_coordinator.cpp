@@ -145,7 +145,8 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
 }
 
 CommitGroupSelection CommitGroupCoordinator::AdmitJournalSelection(const CommitOwnerRoot& root,
-    const CommitJournalVisitor& visit, crypto::Sha256Digest* binding, const CommitIdInventoryHeader* checkpoint_ids) const {
+    const CommitJournalVisitor& visit, crypto::Sha256Digest* binding, const CommitIdInventoryHeader* checkpoint_ids,
+    bool historical) const {
     CommitGroupSelection selection{io_.ReadJournalInventory(root.journal_inventory), {}, {}};
     selection.counter = io_.ReadCounter(root);
     const auto& context = selection.journal.value.context;
@@ -162,8 +163,9 @@ CommitGroupSelection CommitGroupCoordinator::AdmitJournalSelection(const CommitO
             if (const auto* decision = std::get_if<CommitGroupDecision>(&value))
                 RequireReservedTransaction(decision->txn, selection.counter);
             if (visit) visit(record, certified, value);
-        }, binding != nullptr);
-    if (binding && journal.ReadBinding(&selection.scan) != *binding) Fail("native journal changed during admission");
+        }, binding != nullptr, historical);
+    if (binding && journal.ReadBinding(historical ? nullptr : &selection.scan) != *binding)
+        Fail("native journal changed during admission");
     ValidateCommitOwnerSelections(root, {selection.journal.reference, selection.journal.value, selection.scan.certified,
         root.id_inventory, selection.ids, selection.scan.cursors[0], selection.scan.cursors[1]});
     RecheckCounter(root, selection.counter);
@@ -248,7 +250,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
 void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
     const std::function<void(const CommitOwnerDecisionProof&)>& verify,
     const CommitIdInventoryHeader* checkpoint_ids, const CommitJournalVisitor& visit, CommitGroupRecoveryInputs* inputs,
-    CommitOwnerProofBindings* bindings) const {
+    CommitOwnerProofBindings* bindings, bool historical) const {
     const auto scratch = io_.NewRecoveryScratch();
     CoverageJournalRecords records(scratch);
     std::optional<CommitGroupJournalFile> journal;
@@ -265,7 +267,7 @@ void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
                         if (const auto* decision = std::get_if<CommitGroupDecision>(&value); decision && decision->request)
                             records.AddRequest(*decision->request, decision->id);
                     }
-                }, &binding, checkpoint_ids);
+                }, &binding, checkpoint_ids, historical);
             journal.emplace(io_.OpenJournalReadOnly(admitted.journal.value.context));
             counter = admitted.counter;
             if (inputs) {
@@ -351,15 +353,46 @@ void CommitGroupCoordinator::VerifyRecoveryCheckpointCoverage() const {
     if (!owner || owner->value.state != CommitOwnerState::kActive)
         Fail("recovery checkpoint coverage requires an ACTIVE owner");
     const auto bindings = io_.NewRecoveryProofBindings();
-    io_.WithRecoveryIdInventory(owner->value, [&](const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> bytes) {
-        WithCoverageDecisions(owner->value, [&](const CommitOwnerDecisionProof& with_decision) {
-            io_.VerifyCheckpointCoverage(owner->value, with_decision, ids, bytes, {}, nullptr, bindings.get());
-        }, &ids, {}, nullptr, bindings.get());
-    }, bindings.get());
+    WithHistoricalRecoveryRoots(bindings.get(), [&](const CommitOwnerHistoricalRootVisitor& historical) {
+        io_.WithRecoveryIdInventory(owner->value, [&](const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> bytes) {
+            WithCoverageDecisions(owner->value, [&](const CommitOwnerDecisionProof& with_decision) {
+                io_.VerifyCheckpointCoverage(owner->value, with_decision, ids, bytes, {}, nullptr, bindings.get(), historical);
+            }, &ids, {}, nullptr, bindings.get());
+        }, bindings.get());
+    });
     io_.ValidateRecoveryProofBindings(*bindings);
     const auto current = ReadOwner();
     if (!current || current->reference != owner->reference)
         Fail("canonical owner changed during recovery checkpoint coverage");
+}
+
+void CommitGroupCoordinator::WithHistoricalRecoveryRoots(CommitOwnerProofBindings* bindings,
+    const std::function<void(const CommitOwnerHistoricalRootVisitor&)>& verify) const {
+    const auto scratch = io_.NewRecoveryScratch();
+    group_scratch::Records records(scratch);
+    group_scratch::Index<32U, 1U> seen(records);
+    std::uint64_t pending = 0U;
+    const CommitOwnerHistoricalRootVisitor enqueue = [&](const CommitOwnerObjectRef& ref) {
+        if (seen.Find(ref.sha256)) return;
+        seen.Put(ref.sha256, {1U});
+        std::array<std::uint8_t, 40U> entry{};
+        std::copy(ref.sha256.begin(), ref.sha256.end(), entry.begin());
+        group_scratch::Store(entry, 32U, pending);
+        pending = records.Append(entry);
+    };
+    verify(enqueue);
+    while (pending != 0U) {
+        const auto entry = records.Read<40U>(pending);
+        pending = group_scratch::Load<std::uint64_t>(entry, 32U);
+        CommitOwnerObjectRef ref{CommitOwnerObjectKind::kRoot, kCommitOwnerRootBytes, {}};
+        std::copy_n(entry.begin(), ref.sha256.size(), ref.sha256.begin());
+        const auto selected = io_.ReadRoot(ref).value;
+        io_.WithRecoveryIdInventory(selected, [&](const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> bytes) {
+            WithCoverageDecisions(selected, [&](const CommitOwnerDecisionProof& with_decision) {
+                io_.VerifyCheckpointCoverage(selected, with_decision, ids, bytes, {}, nullptr, bindings, enqueue, true);
+            }, &ids, {}, nullptr, bindings, true);
+        }, bindings);
+    }
 }
 
 void CommitGroupCoordinator::VerifyRecoveryCoverageOwnership() const {

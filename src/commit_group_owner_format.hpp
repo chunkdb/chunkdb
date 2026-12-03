@@ -24,7 +24,7 @@ enum class CommitOwnerRole : std::uint8_t { kStandalone = 1U, kCatalog = 2U };
 enum class CommitOwnerObjectKind : std::uint8_t {
     kNone = 0U, kRoot = 1U, kPage = 2U, kCoverageValue = 3U, kGroupValue = 4U,
     kMemberValue = 5U, kObservation = 6U, kReplacementPlan = 7U, kRestoreProvenance = 8U,
-    kJournalInventory = 9U, kIdInventory = 10U, kOwnerEdge = 11U, kRecoveryInventory = 12U
+    kJournalInventory = 9U, kIdInventory = 10U, kOwnerEdge = 11U, kRecoveryInventory = 12U, kRestoreWitnessPage = 13U
 };
 enum class CommitOwnerState : std::uint8_t { kInactive = 0U, kActive = 1U, kPending = 2U };
 enum class CommitOwnerTreeKind : std::uint8_t {

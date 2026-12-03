@@ -11,7 +11,7 @@ ALTER TABLE and MIGRATE return `INVALID_ARGUMENT` when asked to set a marked tab
 
 For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of retained committed directory log entries. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and startup catalog replay belong to local storage.
 
-Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.md) continues to refuse unresolved GROUP WAL frames, and internal commit-group plans add no protocol capabilities or replies.
+Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.md) continues to refuse unresolved GROUP WAL frames. Checked observation and restore witnesses belong to internal recovery and add no protocol capabilities or replies.
 
 ## Contents
 

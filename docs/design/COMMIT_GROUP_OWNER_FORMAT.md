@@ -16,7 +16,7 @@ The scope codec does not acquire a catalog gate, initialize an owner or grant wr
 
 An object reference is exactly 48 bytes: kind u8, seven zero bytes, complete raw bytes u64 and raw SHA-256 bytes 32.
 The absent reference has every byte zero; a present reference has a known nonzero kind, nonzero length and nonzero digest.
-Kinds are owner root 1, tree page 2, coverage value 3, retained-group value 4, covered-member value 5, observation capsule 6, replacement plan 7, restore provenance 8, certified journal inventory 9, retained-ID inventory 10, owner edge 11 and recovery inventory 12.
+Kinds are owner root 1, tree page 2, coverage value 3, retained-group value 4, covered-member value 5, observation capsule 6, replacement plan 7, restore provenance 8, certified journal inventory 9, retained-ID inventory 10, owner edge 11, recovery inventory 12 and restore witness page 13.
 A reference's allowed kind depends on its field and is checked before object admission.
 Owner-root references are exactly 512 bytes, page references are between 92 bytes and 64 KiB, certified journal inventories are exactly 128 bytes, and retained-ID inventories are between 164 bytes and 256 MiB.
 Typed value, observation, plan and provenance root references are between 68 bytes and 64 KiB; larger collections use their checked pages rather than an unbounded root object.

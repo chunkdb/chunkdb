@@ -48,9 +48,11 @@ A selected feed edge requires checked `chunkdb.slots` bytes for the exact epoch 
 
 ## Recovery inventory and transitions
 
-An internal ACTIVE root can select a [tag-2 recovery inventory](../design/COMMIT_GROUP_OWNER_FORMAT.md#selected-owner-root). The inventory selects completed replacement plans and restore provenance by exact length and SHA-256. Each transition participant matches an owner edge in its local group and each selected transition edge matches a checked participant. A replacement plan references its old and final owner roots, exact changed coverage leaves, and immutable native image or retained-record witnesses. A restore capsule references the native backup marker and source seal and binds the rewritten local decision. See [Recovery sources](../design/COMMIT_OWNER_VALUES.md#recovery-sources).
+An internal ACTIVE root can select a [tag-2 recovery inventory](../design/COMMIT_GROUP_OWNER_FORMAT.md#selected-owner-root). The inventory selects completed replacement plans and restore provenance by exact length and SHA-256. Each transition participant matches an owner edge in its local group and each selected transition edge matches a checked participant. A replacement plan references its old and final owner roots, exact changed coverage leaves, and immutable native image or retained-record witnesses. Admission checks each root's ownership separately. Metadata-only replacements bind both journal and ID selections with unchanged coverage. Restore provenance binds the checked backup marker and source seal to the rewritten local decision and uses CKGO kind 13 pages to select the original schema and native artifact witnesses for each source member, including omitted members. See [Recovery sources](../design/COMMIT_OWNER_VALUES.md#recovery-sources).
 
 The inventory can also select history-only catalog epochs at `chunkdb.groups.history/<32 lower-case hex epoch>`. Each entry binds the complete native table manifest and its schema history. Selected coverage, archived feeds and transitions use that epoch's checked artifacts. A historical WAL may contain exact frames backed by selected checkpoint links. History-only WALs supply no replay or repair entries.
+
+For a decision above the reference replay cut, a nonzero observed member can use the checked capsule at `chunkdb.groups.objects/<64 lower-case hex decision digest>-<decimal ordinal>.observation`. Its bytes and native source are checked before the member contributes to a plan.
 
 ## Retained-ID ownership
 

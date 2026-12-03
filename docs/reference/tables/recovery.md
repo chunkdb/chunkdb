@@ -14,6 +14,6 @@ Watches of a table that leaves service end with INTERNAL; watch it again after R
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
 
-RECOVER TABLE and startup refuse unresolved GROUP WAL frames. Commit-group owners stay INACTIVE, so the internal recovery planner does not remove those frames.
+RECOVER TABLE and startup refuse unresolved GROUP WAL frames. Commit-group owners stay INACTIVE. The internal planner checks complete groups and their witnesses before producing a repair plan for later startup integration.
 
 [Table reference index](../TABLES.md)

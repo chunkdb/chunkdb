@@ -8,6 +8,8 @@ ALTER TABLE and MIGRATE refuse to set a marked table to `relaxed`. If startup en
 
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
+The internal commit-group planner distinguishes an incomplete relaxed observation from damage or loss required by certified durability. [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
+
 ## Contents
 
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)

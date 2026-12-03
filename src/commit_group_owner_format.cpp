@@ -77,7 +77,7 @@ void Ref(const CommitOwnerObjectRef& ref) {
         if (ref.bytes != 0U || !Zero(ref.sha256)) Bad("absent reference");
         return;
     }
-    if (kind > 12U || Zero(ref.sha256)) Bad("reference kind or digest");
+    if (kind > 13U || Zero(ref.sha256)) Bad("reference kind or digest");
     std::uint64_t low = 68U, high = kMaxCommitOwnerPageBytes;
     switch (ref.kind) {
         case CommitOwnerObjectKind::kRoot: low = high = kCommitOwnerRootBytes; break;
@@ -295,7 +295,7 @@ CommitOwnerHeader InspectCommitOwnerHeader(Bytes bytes, const CommitOwnerScope& 
     } else if (header.kind == CommitOwnerObjectKind::kCoverageValue || header.kind == CommitOwnerObjectKind::kGroupValue ||
         header.kind == CommitOwnerObjectKind::kObservation || header.kind == CommitOwnerObjectKind::kOwnerEdge ||
         header.kind == CommitOwnerObjectKind::kReplacementPlan || header.kind == CommitOwnerObjectKind::kRestoreProvenance ||
-        header.kind == CommitOwnerObjectKind::kRecoveryInventory) {
+        header.kind == CommitOwnerObjectKind::kRecoveryInventory || header.kind == CommitOwnerObjectKind::kRestoreWitnessPage) {
         if (header.bytes < 68U || header.bytes > kMaxCommitOwnerPageBytes) Bad("owner value extent");
     } else Bad("unsupported owner envelope kind");
     return header;
