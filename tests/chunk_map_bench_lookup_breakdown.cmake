@@ -174,3 +174,17 @@ foreach(variant IN ITEMS current flat)
         require_line("lookup_registry seed=0 map=large variant=${variant} entries=3 fixture=controlled metric=lookup depth=${depth} ${key_time}")
     endforeach()
 endforeach()
+
+execute_process(
+    COMMAND "${CHUNK_MAP_BENCH}" --mixed-3d --chunks 2 --ops 1024 --runs 1
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE stderr TIMEOUT 30)
+if(NOT status STREQUAL "0")
+    message(FATAL_ERROR "Mixed 3D benchmark failed (${status})\n${stderr}\n${output}")
+endif()
+require_line("profile geometry=8x3x4x16x16x1x15 chunks=2 large_chunks=1 [^\r\n]+ one_chunk=9,-4,-5 one_large_chunk=1,-2,-2")
+require_line("mixed_3d_engine_chunk=9,-4,-5")
+foreach(metric IN ITEMS read write lookup)
+    foreach(side IN ITEMS one many)
+        require_line("summary metric=${metric} side=${side} runs=1 ${timing}")
+    endforeach()
+endforeach()

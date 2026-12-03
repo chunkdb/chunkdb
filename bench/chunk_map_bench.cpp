@@ -110,10 +110,23 @@ constexpr chunkdb::GeometryConfig kBenchGeometry{
     .chunk_height_blocks = static_cast<std::uint32_t>(kChunkSide),
     .block_bits = kBlockBits,
 };
+// Keep one z plane and the same number of blocks per chunk as the 2D profile.
+constexpr chunkdb::GeometryConfig kMixed3DGeometry{
+    .large_chunk_width_chunks = 8,
+    .large_chunk_height_chunks = 3,
+    .chunk_width_blocks = static_cast<std::uint32_t>(kChunkSide),
+    .chunk_height_blocks = static_cast<std::uint32_t>(kChunkSide),
+    .block_bits = kBlockBits,
+    .dims = 3,
+    .chunk_depth_blocks = 1,
+    .large_chunk_depth_chunks = 4,
+};
+constexpr chunkdb::ChunkCoord kMixed3DOrigin{9, -4, -5};
 
-chunkdb::StoreConfig BuildStoreConfig(const std::filesystem::path& data_dir, std::size_t chunks) {
+chunkdb::StoreConfig BuildStoreConfig(const std::filesystem::path& data_dir, std::size_t chunks,
+    const chunkdb::GeometryConfig& geometry) {
     return chunkdb::StoreConfig{
-        .geometry = kBenchGeometry,
+        .geometry = geometry,
         .data_dir = data_dir,
         .durability_mode = chunkdb::DurabilityMode::kRelaxed,
         .checkpoint_update_interval = kNoThreshold,
@@ -125,8 +138,11 @@ chunkdb::StoreConfig BuildStoreConfig(const std::filesystem::path& data_dir, std
     };
 }
 
-chunkdb::ChunkCoord ChunkOf(std::uint32_t index) {
-    return {static_cast<std::int64_t>(index) % kGridWidthChunks, static_cast<std::int64_t>(index) / kGridWidthChunks};
+chunkdb::ChunkCoord ChunkOf(std::uint32_t index, bool mixed_3d = false) {
+    const auto x = static_cast<std::int64_t>(index) % kGridWidthChunks;
+    const auto y = static_cast<std::int64_t>(index) / kGridWidthChunks;
+    if (mixed_3d) return {x + kMixed3DOrigin.x, y + kMixed3DOrigin.y, kMixed3DOrigin.z};
+    return {x, y};
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +221,8 @@ struct Sequence {
     std::vector<chunkdb::ChunkCoord> chunk_coord;
 };
 
-Sequence BuildSequence(const std::vector<std::uint32_t>& chunks, const std::vector<std::uint16_t>& locals) {
+Sequence BuildSequence(const std::vector<std::uint32_t>& chunks, const std::vector<std::uint16_t>& locals,
+    bool mixed_3d) {
     Sequence sequence;
     sequence.chunk = chunks;
     sequence.local = locals;
@@ -213,7 +230,7 @@ Sequence BuildSequence(const std::vector<std::uint32_t>& chunks, const std::vect
     sequence.block_y.reserve(chunks.size());
     sequence.chunk_coord.reserve(chunks.size());
     for (std::size_t i = 0; i < chunks.size(); ++i) {
-        const auto coord = ChunkOf(chunks[i]);
+        const auto coord = ChunkOf(chunks[i], mixed_3d);
         sequence.chunk_coord.push_back(coord);
         sequence.block_x.push_back(coord.x * kChunkSide + static_cast<std::int64_t>(locals[i] % kChunkSide));
         sequence.block_y.push_back(coord.y * kChunkSide + static_cast<std::int64_t>(locals[i] / kChunkSide));
@@ -532,11 +549,18 @@ struct World {
     FlatReplicaMaps replica;
 };
 
+template <bool Mixed3D>
 void ReadWindow(World& world, const Sequence& sequence, bool timed, WindowTiming* timing) {
     const std::vector<std::uint8_t> expected = world.shadow.Values(sequence);
     std::uint64_t mismatches = 0;
     auto op = [&](std::size_t i) {
-        const std::string bits = world.store->GetBlockBits(sequence.block_x[i], sequence.block_y[i]);
+        const std::string bits = [&] {
+            if constexpr (Mixed3D) {
+                return world.store->GetBlockBits3D(sequence.block_x[i], sequence.block_y[i], kMixed3DOrigin.z);
+            } else {
+                return world.store->GetBlockBits(sequence.block_x[i], sequence.block_y[i]);
+            }
+        }();
         mismatches += bits == kBits[expected[i]] ? 0U : 1U;
     };
     if (timed) {
@@ -551,10 +575,15 @@ void ReadWindow(World& world, const Sequence& sequence, bool timed, WindowTiming
     }
 }
 
+template <bool Mixed3D>
 void WriteWindow(World& world, const Sequence& sequence, bool timed, WindowTiming* timing) {
     const std::vector<std::uint8_t> values = world.shadow.ApplyWrites(sequence);
     auto op = [&](std::size_t i) {
-        world.store->SetBlockBits(sequence.block_x[i], sequence.block_y[i], kBits[values[i]]);
+        if constexpr (Mixed3D) {
+            world.store->SetBlockBits3D(sequence.block_x[i], sequence.block_y[i], kMixed3DOrigin.z, kBits[values[i]]);
+        } else {
+            world.store->SetBlockBits(sequence.block_x[i], sequence.block_y[i], kBits[values[i]]);
+        }
     };
     if (timed) {
         *timing = TimeWindow(sequence.chunk.size(), op);
@@ -807,6 +836,7 @@ void RequireUnchanged(const chunkdb::StoreRuntimeStats& before, const chunkdb::S
     }
 }
 
+template <bool Mixed3D>
 RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std::size_t run,
     const Sequence (&sequences)[kSideCount], std::uint64_t replica_hash_seed) {
     // Declared before the store, so the store is closed before its
@@ -814,7 +844,8 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     const OwnedDataDir dir(workspace / ("run-" + std::to_string(run)), args.keep_data);
 
     World world{
-        .store = std::make_unique<chunkdb::ChunkStore>(BuildStoreConfig(dir.path(), args.chunks)),
+        .store = std::make_unique<chunkdb::ChunkStore>(
+            BuildStoreConfig(dir.path(), args.chunks, Mixed3D ? kMixed3DGeometry : kBenchGeometry)),
         .shadow = Shadow(args.chunks),
         .replica = {chunkdb::ChunkCoordHash(replica_hash_seed), chunkdb::LargeChunkCoordHash(replica_hash_seed)},
     };
@@ -822,23 +853,45 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
 
     // Every block present with value 0, chunks loaded in index order.
     std::string chunk_bits;
-    for (std::size_t block = 0; block < kBlocksPerChunk; ++block) {
-        chunk_bits += kBits[0];
+    if constexpr (!Mixed3D) {
+        for (std::size_t block = 0; block < kBlocksPerChunk; ++block) {
+            chunk_bits += kBits[0];
+        }
     }
     for (std::uint32_t index = 0; index < args.chunks; ++index) {
-        const auto coord = ChunkOf(index);
-        world.store->SetChunkBits(coord.x, coord.y, chunk_bits);
+        const auto coord = ChunkOf(index, Mixed3D);
+        if constexpr (Mixed3D) {
+            for (std::int64_t y = 0; y < kChunkSide; ++y) {
+                for (std::int64_t x = 0; x < kChunkSide; ++x) {
+                    world.store->SetBlockBits3D(coord.x * kChunkSide + x, coord.y * kChunkSide + y, coord.z, kBits[0]);
+                }
+            }
+        } else {
+            world.store->SetChunkBits(coord.x, coord.y, chunk_bits);
+        }
         world.replica.Insert(geometry, coord, index);
+    }
+    if constexpr (Mixed3D) {
+        const auto state = world.store->ReadChunkState(kMixed3DOrigin);
+        if (!state.written || state.presence_bitmap.size() != kBlocksPerChunk / 8U ||
+            !std::all_of(state.presence_bitmap.begin(), state.presence_bitmap.end(),
+                [](std::uint8_t byte) { return byte == 0xff; })) {
+            throw std::runtime_error("mixed 3D point writes did not populate the expected chunk");
+        }
+        if (run == 0U) {
+            std::cout << "mixed_3d_engine_chunk=" << kMixed3DOrigin.x << ',' << kMixed3DOrigin.y << ','
+                      << kMixed3DOrigin.z << '\n';
+        }
     }
 
     // Untimed passes of every window; the barrier empties the WAL batches
     // and keeps their capacity.
     for (int side = 0; side < kSideCount; ++side) {
-        WriteWindow(world, sequences[side], false, nullptr);
+        WriteWindow<Mixed3D>(world, sequences[side], false, nullptr);
     }
     world.store->WalBarrier();
     for (int side = 0; side < kSideCount; ++side) {
-        ReadWindow(world, sequences[side], false, nullptr);
+        ReadWindow<Mixed3D>(world, sequences[side], false, nullptr);
         LookupWindow(world.replica, geometry, sequences[side], nullptr);
     }
 
@@ -848,17 +901,23 @@ RunResult RunOnce(const Args& args, const std::filesystem::path& workspace, std:
     const bool many_first = run % 2 == 0;
     for (int order = 0; order < kSideCount; ++order) {
         const int side = (order == 0) == many_first ? kMany : kOne;
-        ReadWindow(world, sequences[side], true, &timings[kRead][side]);
+        ReadWindow<Mixed3D>(world, sequences[side], true, &timings[kRead][side]);
     }
     for (int order = 0; order < kSideCount; ++order) {
         const int side = (order == 0) == many_first ? kMany : kOne;
-        WriteWindow(world, sequences[side], true, &timings[kWrite][side]);
+        WriteWindow<Mixed3D>(world, sequences[side], true, &timings[kWrite][side]);
     }
     TimeLookupWindows(world.replica, geometry, sequences, run, timings[kLookup]);
+    if constexpr (Mixed3D) {
+        // Check the timed writes as well as the warm-up writes.
+        for (const auto& sequence : sequences) ReadWindow<Mixed3D>(world, sequence, false, nullptr);
+    }
     RequireUnchanged(before, world.store->RuntimeStats());
 
-    if (args.lookup_breakdown) {
-        result.lookup = MeasureLookupBreakdown(world, sequences[kOne], args, replica_hash_seed, run);
+    if constexpr (!Mixed3D) {
+        if (args.lookup_breakdown) {
+            result.lookup = MeasureLookupBreakdown(world, sequences[kOne], args, replica_hash_seed, run);
+        }
     }
     return result;
 }
@@ -1491,8 +1550,8 @@ int main(int argc, char** argv) {
             locals[i] = static_cast<std::uint16_t>(rng() % kBlocksPerChunk);
         }
         const Sequence sequences[kSideCount] = {
-            BuildSequence(many_chunks, locals),
-            BuildSequence(std::vector<std::uint32_t>(args.ops, 0U), locals),
+            BuildSequence(many_chunks, locals, args.mixed_3d),
+            BuildSequence(std::vector<std::uint32_t>(args.ops, 0U), locals, args.mixed_3d),
         };
 
         std::cout << "machine os=" << OsName() << " arch=" << ArchName() << " cpu=\"" << CpuName() << "\""
@@ -1515,24 +1574,38 @@ int main(int argc, char** argv) {
         std::array<std::array<std::vector<double>, kLookupStageCount>, kMapVariantCount> lookup_values;
         std::array<std::vector<double>, kHashWindowCount> hash_values;
         QuerySamples query_samples;
-        std::set<std::pair<std::int64_t, std::int64_t>> large_chunks;
+        const chunkdb::Geometry geometry(args.mixed_3d ? kMixed3DGeometry : kBenchGeometry);
+        std::set<chunkdb::LargeChunkCoord> large_chunks;
         for (std::uint32_t index = 0; index < args.chunks; ++index) {
-            const auto coord = ChunkOf(index);
-            large_chunks.emplace(coord.x / 8, coord.y / 8);
+            large_chunks.insert(geometry.ChunkToLarge(ChunkOf(index, args.mixed_3d)));
         }
-        std::cout << "profile geometry=8x8x" << kChunkSide << "x" << kChunkSide << "x" << kBlockBits << " chunks=" << args.chunks
+        const auto& shape = geometry.config();
+        std::cout << "profile geometry=" << shape.large_chunk_width_chunks << 'x' << shape.large_chunk_height_chunks;
+        if (args.mixed_3d) std::cout << 'x' << shape.large_chunk_depth_chunks;
+        std::cout << 'x' << kChunkSide << 'x' << kChunkSide;
+        if (args.mixed_3d) std::cout << 'x' << shape.chunk_depth_blocks;
+        std::cout << 'x' << kBlockBits << " chunks=" << args.chunks
                   << " large_chunks=" << large_chunks.size() << " grid_width_chunks=" << kGridWidthChunks
                   << " ops=" << args.ops << " segment_ops=" << kSegmentOps << " runs=" << args.runs
                   << " seed=" << kSeed << " durability=relaxed max_loaded_chunks=" << args.chunks * 2
                   << " wal_group_commit_updates=" << kNoThreshold << " checkpoints=off"
                   << " chunk_lock_mode=" << chunkdb::ChunkLockModeName()
-                  << " failpoints=" << kFailpoints << '\n';
+                  << " failpoints=" << kFailpoints;
+        if (args.mixed_3d) {
+            const auto& key = sequences[kOne].chunk_coord.front();
+            const auto large = geometry.ChunkToLarge(key);
+            std::cout << " one_chunk=" << key.x << ',' << key.y << ',' << key.z
+                      << " one_large_chunk=" << large.x << ',' << large.y << ',' << large.z;
+        }
+        std::cout << '\n';
         const OwnedDataDir workspace(
             chunkdb::bench::WorkspacePath(args.data_dir, "chunkdb-chunk-map-bench"), args.keep_data,
             chunkdb::bench::DataDirCleanup::kEmpty);
         if (args.keep_data) std::cerr << "benchmark data kept in " << workspace.path() << '\n';
         for (std::size_t run = 0; run < args.runs; ++run) {
-            const auto result = RunOnce(args, workspace.path(), run, sequences, replica_hash_seed);
+            const auto result = args.mixed_3d
+                ? RunOnce<true>(args, workspace.path(), run, sequences, replica_hash_seed)
+                : RunOnce<false>(args, workspace.path(), run, sequences, replica_hash_seed);
             const auto& timings = result.timings;
             for (int metric = 0; metric < kMetricCount; ++metric) {
                 for (int side = 0; side < kSideCount; ++side) {

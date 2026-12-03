@@ -67,93 +67,81 @@ inline constexpr const char* kChunkLockModeName = "shared-mutex";
 
 class RegularChunkMutex {
   public:
-    void lock() { (void)lock(std::stop_token{}); }
+    void lock() { if (!try_lock()) (void)WaitForLock(false, {}, {}); }
     [[nodiscard]] bool lock(std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        WriterWaiter waiter(*this);
-        const auto ready = [this] { return !exclusive_ && readers_ == 0U; };
-        if (!ready() && !Wait(lock, cancelled, ready)) return false;
-        if (cancelled.stop_requested()) return false;
-        exclusive_ = true;
-        return true;
+        return WaitForLock(false, {}, cancelled);
     }
     [[nodiscard]] bool lock_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        WriterWaiter waiter(*this);
-        const auto ready = [this] { return !exclusive_ && readers_ == 0U; };
-        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
-        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
-        exclusive_ = true;
-        return true;
+        return WaitForLock(false, deadline, cancelled);
     }
     bool try_lock() {
-        std::lock_guard lock(mutex_);
-        if (exclusive_ || readers_ != 0U) return false;
-        exclusive_ = true;
-        return true;
+        auto state = state_.load(std::memory_order_relaxed);
+        while ((state & (kExclusive | kReaderMask)) == 0U) {
+            if (state_.compare_exchange_weak(state, state | kExclusive,
+                    std::memory_order_acquire, std::memory_order_relaxed)) return true;
+        }
+        return false;
     }
     void unlock() {
-        std::lock_guard lock(mutex_);
-        exclusive_ = false;
-        Notify();
+        if ((state_.fetch_sub(kExclusive, std::memory_order_release) & kWaiters) != 0U) WakeWaiters();
     }
-    void lock_shared() { (void)lock_shared(std::stop_token{}); }
+    void lock_shared() { if (!try_lock_shared()) (void)WaitForLock(true, {}, {}); }
     [[nodiscard]] bool lock_shared(std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        const auto ready = [this] { return CanRead(); };
-        if (!ready() && !Wait(lock, cancelled, ready)) return false;
-        if (cancelled.stop_requested()) return false;
-        ++readers_;
-        return true;
+        return WaitForLock(true, {}, cancelled);
     }
     [[nodiscard]] bool lock_shared_until(std::chrono::steady_clock::time_point deadline, std::stop_token cancelled) {
-        std::unique_lock lock(mutex_);
-        const auto ready = [this] { return CanRead(); };
-        if (!ready() && !WaitUntil(lock, deadline, cancelled, ready)) return false;
-        if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
-        ++readers_;
-        return true;
+        return WaitForLock(true, deadline, cancelled);
     }
     bool try_lock_shared() {
-        std::lock_guard lock(mutex_);
-        if (!CanRead()) return false;
-        ++readers_;
-        return true;
+        constexpr auto blocked = kExclusive | kWaitingWriter | (kSerialChunkReaders ? kReaderMask : 0U);
+        auto state = state_.load(std::memory_order_relaxed);
+        while ((state & blocked) == 0U && (state & kReaderMask) != kReaderMask) {
+            if (state_.compare_exchange_weak(state, state + kReader,
+                    std::memory_order_acquire, std::memory_order_relaxed)) return true;
+        }
+        return false;
     }
     void unlock_shared() {
-        std::lock_guard lock(mutex_);
-        --readers_;
-        if (readers_ == 0U) Notify();
+        const auto previous = state_.fetch_sub(kReader, std::memory_order_release);
+        if ((previous & kWaiters) != 0U) {
+            const auto readers = previous & kReaderMask;
+            if (readers == kReader || readers == kReaderMask) WakeWaiters();
+        }
     }
   private:
     friend struct StatementChunkLockTestAccess;
-    struct WriterWaiter {
-        explicit WriterWaiter(RegularChunkMutex& mutex) : owner(mutex) {
-            ++owner.writers_;
-            owner.Notify();
-        }
-        ~WriterWaiter() { --owner.writers_; owner.Notify(); }
+    static constexpr std::size_t kExclusive = 1U;
+    static constexpr std::size_t kWaitingWriter = 2U;
+    static constexpr std::size_t kWaiters = 4U;
+    static constexpr std::size_t kReader = 8U;
+    static constexpr std::size_t kReaderMask = ~(kReader - 1U);
+
+    // Wait registration and notification use mutex_. Lock ownership and
+    // waiting-writer priority are updated together in state_. All updates
+    // are RMWs so a lock acquire observes preceding releases of the payload.
+    struct Waiter {
+        explicit Waiter(RegularChunkMutex& mutex);
+        Waiter(const Waiter&) = delete;
+        Waiter& operator=(const Waiter&) = delete;
+        ~Waiter();
         RegularChunkMutex& owner;
     };
-    // Every state change and every wait happen under mutex_, so a change with
-    // no thread inside a wait has no one to wake.
-    void Notify() { if (waiters_ != 0U) changed_.notify_all(); }
-    template <typename Ready> bool Wait(std::unique_lock<std::mutex>& lock, std::stop_token cancelled, Ready ready) {
-        ++waiters_;
-        struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
-        return changed_.wait(lock, std::move(cancelled), ready);
-    }
-    template <typename Ready> bool WaitUntil(std::unique_lock<std::mutex>& lock,
-        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled, Ready ready) {
-        ++waiters_;
-        struct Leave { std::size_t& count; ~Leave() { --count; } } leave{waiters_};
-        return changed_.wait_until(lock, std::move(cancelled), deadline, ready);
-    }
-    bool CanRead() const { return !exclusive_ && writers_ == 0U && (!kSerialChunkReaders || readers_ == 0U); }
+    struct WriterWaiter {
+        explicit WriterWaiter(RegularChunkMutex& mutex);
+        WriterWaiter(const WriterWaiter&) = delete;
+        WriterWaiter& operator=(const WriterWaiter&) = delete;
+        ~WriterWaiter();
+        RegularChunkMutex& owner;
+    };
+    bool WaitForLock(bool shared, std::optional<std::chrono::steady_clock::time_point> deadline,
+        const std::stop_token& cancelled);
+    void NotifyLocked() { if (waiters_ != 0U) changed_.notify_all(); }
+    void WakeWaiters();
+
+    std::atomic<std::size_t> state_{0U};
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::size_t readers_ = 0U, writers_ = 0U, waiters_ = 0U;
-    bool exclusive_ = false;
+    std::size_t writers_ = 0U, waiters_ = 0U;
 };
 
 [[nodiscard]] inline constexpr const char* ChunkLockModeName() noexcept {

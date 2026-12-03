@@ -26,6 +26,19 @@ void ParameterFrameDecoder::FinishFrame() {
     phase_ = Phase::kHeader;
 }
 
+std::string ParameterFrameProgress::Describe() const {
+    return "frame=" + std::to_string(frame) + " frame_phase=" + std::string(phase) +
+        " body_bytes_received=" + std::to_string(body_bytes_received) +
+        " body_bytes_declared=" + std::to_string(body_bytes_declared) +
+        " buffered_bytes=" + std::to_string(buffered_bytes);
+}
+
+ParameterFrameProgress ParameterFrameDecoder::Progress(std::size_t buffered_bytes) const noexcept {
+    return {.frame = frame_ + 1U,
+        .phase = phase_ == Phase::kHeader ? "header" : phase_ == Phase::kBody ? "body" : "terminator",
+        .body_bytes_received = total_ - remaining_, .body_bytes_declared = total_, .buffered_bytes = buffered_bytes};
+}
+
 bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_line_bytes, std::size_t charged) {
     while (!complete()) {
         if (phase_ == Phase::kHeader) {

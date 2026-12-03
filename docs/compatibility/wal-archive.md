@@ -6,4 +6,4 @@ Enable `wal_archive_time` explicitly and restart with the same archive configura
 
 Archive restore by exact seal accepts formats 3, 4, and 5. Revision restore needs a format 4 or 5 anchor. Time restore needs a fresh directory backup taken after a format-5 seal. A tool that lacks `wal_archive_time` cannot open directories or backups that record it.
 
-Before shipping its first covered seal, the writer durably upgrades the local archive session. A format-3 writer refuses to resume that session with either archive option. Starting without archiving ends the chain and allows an older writer if it supports all recorded directory features.
+Resuming a covered-seal session with either archive option requires a writer that supports covered seals. Starting without archiving ends the chain. The writer still needs support for the directory's recorded features.

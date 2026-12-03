@@ -133,6 +133,7 @@ add_library(chunkdb_core STATIC
     src/chunk_vars.cpp
     src/feature_flags.cpp
     src/feature_activation_records.cpp
+    src/replication_group.cpp
     src/file_layout.cpp
     src/geometry.cpp
     src/lifecycle_log.cpp
@@ -833,6 +834,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feature_activation_records COMMAND chunkdb_feature_activation_records_test)
     set_tests_properties(feature_activation_records PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_group_test tests/replication_group_tests.cpp)
+    target_link_libraries(chunkdb_replication_group_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_group_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_group COMMAND chunkdb_replication_group_test)
+    chunkdb_add_crash_test(replication_group_crash chunkdb_replication_group_test --crash)
+    set_tests_properties(replication_group replication_group_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1532,6 +1540,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_expiry_test
         chunkdb_expr_test
         chunkdb_feature_activation_records_test
+        chunkdb_replication_group_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1689,6 +1698,7 @@ if(CHUNKDB_BUILD_TESTS)
         feed_migrations_fence
         migrations_records
         feature_activation_records
+        replication_group
         migrations_engine
         feed_slot_records
         feed_archive_reader

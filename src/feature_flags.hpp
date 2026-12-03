@@ -51,6 +51,8 @@ inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
 inline constexpr std::uint32_t kFeatureWriteTags = 1024U;
 // Directory-only. The upstream catalog position in chunkdb.follow.
 inline constexpr std::uint32_t kFeatureCatalogApply = 0x2000U;
+// Directory-only. A member with this bit must never serve standalone writes.
+inline constexpr std::uint32_t kFeatureQuorumFailover = 0x8000U;
 // Table-local redo records for ordinary writes acknowledged by a shared sync.
 inline constexpr std::uint32_t kFeatureSharedDurabilityLog = 0x10000U;
 
@@ -61,7 +63,7 @@ struct FeatureDefinition {
     std::string_view ownership;
     bool enabled_by_default = true;
 };
-// 0x8000 is allocated to replication membership. Next free bit is 0x20000.
+// Next free incompatibility bit is 0x20000.
 inline constexpr auto kFeatureRegistry = [] {
     auto features = std::to_array<FeatureDefinition>({
         {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
@@ -79,6 +81,7 @@ inline constexpr auto kFeatureRegistry = [] {
         {"wal_archive_time", kFeatureWalArchiveTime, false, "persisted WAL archive time bounds", false},
         {"write_tags", kFeatureWriteTags, true, "WRITE_TAG WAL metadata of data commits"},
         {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position in chunkdb.follow"},
+        {"quorum_failover", kFeatureQuorumFailover, false, "fenced replication group membership", false},
         {"shared_durability_log", kFeatureSharedDurabilityLog, true, "table-local shared durability segments", false},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.

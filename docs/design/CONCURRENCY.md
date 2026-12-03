@@ -6,6 +6,10 @@ The public contracts are [transactions](../TRANSACTIONS.md), [durability](../DUR
 One writer process owns a data directory; the opt-out flag is not shared-writer support.
 Catalog leases keep table stores alive through statements; DDL drains leases before replacement.
 Plain mutations hold one chunk payload lock; transaction commits take all required locks in coordinate order.
+The payload lock records ownership, waiting writers and registered waiters in one atomic word.
+An acquire observes earlier releases through atomic read-modify-write operations on that word.
+Queued writers close shared admission. A waiter registers before rechecking the state, and a release that sees registered waiters synchronizes with the wait mutex before notifying them.
+Stop-aware waits and deadlines use that mutex and the condition variable. They check for a stop or expiration before registration and before each acquisition attempt. An acquire that races with a stop or deadline releases ownership and notifies before returning failure.
 The history mutex is innermost and never causes chunk loading or locking while held.
 WAL stream-pool closure skips chunks already locked by the calling commit.
 Shared cache eviction does not hold a victim chunk's lock while waiting for metadata maintenance admission.
