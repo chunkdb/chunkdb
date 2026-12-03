@@ -1,1 +1,1 @@
-- Let a TLS worker receive a prompt follow-on request, wake it when queued work needs it, and drain buffered TLS records without waiting for socket readiness (#138)
+- Restore depth-one TLS performance by letting the same worker handle prompt follow-on requests, with a bounded wait that yields to queued work (#138)
