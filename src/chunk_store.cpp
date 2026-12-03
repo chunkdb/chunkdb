@@ -557,6 +557,8 @@ ChunkStore::ChunkStore(StoreConfig config)
         const auto manifest = InitializeStoreManifest(bootstrap_owner, config);
         const bool marked = (features_.incompat & kFeatureSharedDurabilityLog) != 0U;
         const bool recover_shared_log = marked && access_mode_ == AccessMode::kReadWrite;
+        if (!marked && access_mode_ == AccessMode::kReadWrite && !allow_multiple_processes_ && bootstrap_owner)
+            RemoveSharedDurabilityPreparation(data_dir_, manifest.store_id, manifest.geometry.dims);
         if (access_mode_ == AccessMode::kReadWrite && allow_multiple_processes_ && !manifest.indexes.empty())
             throw std::invalid_argument("secondary indexes require a single writer");
         if (owner_admission_) {
@@ -598,7 +600,7 @@ ChunkStore::ChunkStore(StoreConfig config)
                 data_dir_, geometry_, store_id_, features_, durability_poisoned_,
                 stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot,
                 [this] { RequestSharedLogReclamation(); }, wal_durability_timing_.get(),
-                !DecodeTableOptions(manifest.options).max_disk_bytes);
+                !DecodeTableOptions(manifest.options).max_disk_bytes, config.shared_durability_segment_bytes);
             prepare_native_recovery();
         }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {

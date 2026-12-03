@@ -280,6 +280,7 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
         c.emplace_back("engine_wal_shared_queue_wait_s", static_cast<double>(timing->shared_queue_wait_ns) / 1e9);
         c.emplace_back("engine_wal_shared_log_bytes", static_cast<double>(timing->shared_log_bytes));
         c.emplace_back("engine_wal_shared_native_frame_bytes", static_cast<double>(timing->shared_native_frame_bytes));
+        c.emplace_back("engine_wal_shared_rotations", static_cast<double>(timing->shared_rotations));
     }
     c.emplace_back("engine_wal_barriers", static_cast<double>(e.wal_barriers));
     c.emplace_back("engine_version_clock_extensions", static_cast<double>(e.version_clock_extensions));

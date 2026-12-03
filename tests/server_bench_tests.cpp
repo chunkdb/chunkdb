@@ -934,12 +934,20 @@ void TestSpawnReportsActualWalPath() {
     }
     const std::vector<std::string> flags{"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping",
         "--clients", "1", "--requests", "1", "--durability-mode", "fsync-wal", "--log-level", "error"};
+    for (const auto* invalid : {"1048575", "67108865"}) {
+        auto argv = flags;
+        argv.insert(argv.end(), {"--shared-durability-segment-bytes", invalid});
+        bool refused = false;
+        try { (void)ParseArgs(argv); }
+        catch (const std::invalid_argument&) { refused = true; }
+        assert(refused);
+    }
     auto disabled = flags;
     disabled.insert(disabled.end(), {"--shared-durability-log", "--no-shared-durability-log"});
     assert(!ParseArgs(disabled).shared_durability_log_for_new_tables);
     for (const bool shared : {true, false}) {
         auto argv = flags;
-        if (shared) argv.push_back("--shared-durability-log");
+        if (shared) argv.insert(argv.end(), {"--shared-durability-log", "--shared-durability-segment-bytes", "1048576"});
         const auto report = Run(ParseArgs(argv));
         const std::string expected = shared ? "shared-durability-log" : "native-wal";
         assert(report.wal_durability_path == expected);

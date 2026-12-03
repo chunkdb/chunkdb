@@ -140,7 +140,9 @@ void PrintUsage() {
         << "      A live directory requires a shared serving lease.\n"
         << "  --shared-durability-log | --no-shared-durability-log\n"
         << "      Choose shared durability or native WAL for eligible new fsync-wal tables.\n"
-        << "      Native WAL is the default.\n"
+        << "      Shared durability is the default for eligible tables.\n"
+        << "  --shared-durability-segment-bytes <n>\n"
+        << "      Shared log rotation target and reservation per segment (default 16777216).\n"
         << "  --backup-dir <path>\n"
         << "      BACKUP destinations must be relative to this directory; unset disables BACKUP.\n"
         << "  --archive-dir <path>\n"
@@ -183,7 +185,7 @@ int main(int argc, char** argv) {
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
         bool print_replication_genesis = false;
-        bool shared_durability_log_for_new_tables = false;
+        bool shared_durability_log_for_new_tables = true;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -345,6 +347,9 @@ int main(int argc, char** argv) {
                 shared_durability_log_for_new_tables = true;
             } else if (arg == "--no-shared-durability-log") {
                 shared_durability_log_for_new_tables = false;
+            } else if (arg == "--shared-durability-segment-bytes") {
+                store_config.shared_durability_segment_bytes = number(chunkdb::kMinSharedDurabilitySegmentBytes,
+                    chunkdb::kMaxSharedDurabilitySegmentBytes);
             } else if (arg == "--archive-dir") {
                 wal_archive.directory = require_value("--archive-dir");
                 if (wal_archive.directory.empty()) throw std::invalid_argument("--archive-dir must not be empty");

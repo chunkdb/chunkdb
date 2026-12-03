@@ -42,6 +42,16 @@
 
 namespace chunkdb {
 
+bool IsDiskSpaceExhausted(const std::error_code& error) {
+    if (error == std::errc::no_space_on_device) return true;
+#ifdef _WIN32
+    return error == std::error_code(ERROR_DISK_QUOTA_EXCEEDED, std::system_category());
+#else
+    return error == std::error_code(EDQUOT, std::generic_category()) ||
+        error == std::error_code(EDQUOT, std::system_category());
+#endif
+}
+
 namespace {
 thread_local DurabilitySyncState* current_sync_state = nullptr;
 }  // namespace

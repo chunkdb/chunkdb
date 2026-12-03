@@ -19,6 +19,8 @@
 
 #include "checkpoint.hpp"
 #include "decimal.hpp"
+#include "feature_activation_records.hpp"
+#include "feature_flags.hpp"
 #include "file_permissions.hpp"
 #include "chunkdb/logging.hpp"
 #include "shared_file_input.hpp"
@@ -717,7 +719,12 @@ void ChunkStore::AcquireProcessLock(bool allow_multiple_processes) {
     const auto root = data_dir_of(resolved);
     if (root) lock_dir = *root;
     process_lock_ = AcquireWriterLock(lock_dir, access_mode_, allow_multiple_processes);
-    if (root && access_mode_ == AccessMode::kReadWrite) RequireStandaloneMutation(*root);
+    if (root && access_mode_ == AccessMode::kReadWrite) {
+        RequireStandaloneMutation(*root);
+        const auto decision = ReadFeatureActivationJournal(*root);
+        if (decision && decision->feature == kFeatureSharedDurabilityLog)
+            throw std::runtime_error("shared durability feature activation recovery requires a catalog writer open");
+    }
 }
 
 void ChunkStore::ReleaseProcessLock() noexcept {

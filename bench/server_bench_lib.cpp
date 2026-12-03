@@ -2777,6 +2777,13 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
         const auto flag = shared_durability_flag.empty() ? "--shared-durability-log" : shared_durability_flag;
         throw std::invalid_argument(std::string(flag) + " requires --server-mode spawn");
     }
+    if (args.shared_durability_segment_bytes) {
+        if (args.server_mode != ServerMode::kSpawn)
+            throw std::invalid_argument("--shared-durability-segment-bytes requires --server-mode spawn");
+        if (*args.shared_durability_segment_bytes < kMinSharedDurabilitySegmentBytes ||
+            *args.shared_durability_segment_bytes > kMaxSharedDurabilitySegmentBytes)
+            throw std::invalid_argument("--shared-durability-segment-bytes must be 1048576..67108864");
+    }
     if (args.wal_durability_timing && (args.server_mode != ServerMode::kSpawn || !args.system_stats))
         throw std::invalid_argument("--wal-durability-timing requires --server-mode spawn and --system-stats");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
@@ -2957,6 +2964,7 @@ std::string UsageText() {
         << "                                   and close time in spawn mode\n"
         << "  --shared-durability-log          opt into shared durability for fsync-wal in spawn mode\n"
         << "  --no-shared-durability-log       use native WAL for fsync-wal in spawn mode (default)\n"
+        << "  --shared-durability-segment-bytes <N> shared segment target in spawn mode (default 16777216)\n"
         << "  --wal-durability-timing          time WAL syncs and shared-group queueing with --system-stats\n"
         << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
@@ -3162,6 +3170,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         if (arg == "--shared-durability-log" || arg == "--no-shared-durability-log") {
             shared_durability_flag = arg;
             args.shared_durability_log_for_new_tables = arg == "--shared-durability-log";
+            continue;
+        }
+        if (arg == "--shared-durability-segment-bytes") {
+            args.shared_durability_segment_bytes = ParseSize<std::uint64_t>(require_value(arg.c_str()), arg.c_str());
             continue;
         }
         if (arg == "--wal-durability-timing") {
@@ -3371,6 +3383,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             .max_open_wal_streams = 1024,
             .allow_multiple_processes = false,
             .measure_wal_durability = args.wal_durability_timing,
+            .shared_durability_segment_bytes = args.shared_durability_segment_bytes.value_or(kDefaultSharedDurabilitySegmentBytes),
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
         catalog_config.shared_durability_log_for_new_tables = args.shared_durability_log_for_new_tables;

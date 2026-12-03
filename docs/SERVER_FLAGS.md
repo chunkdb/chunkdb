@@ -148,8 +148,9 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--data-dir` | `data` | Directory containing manifests, users and `tables/`; a fresh directory starts with no tables. |
 | `--backup-dir` | unset | Enables BACKUP TO and RESTORE TABLE. Supply a directory path with safe relative destinations and sources below its resolved root. |
 | `--read-only` | off | Boolean switch serving a live data directory or a completed backup without accepting changes; see [Read-only](#read-only). |
-| `--shared-durability-log` | off | Opt eligible new single-process `fsync-wal` primary tables into shared durability when WAL archiving is off. |
-| `--no-shared-durability-log` | (default behaviour) | Use native WAL for new `fsync-wal` tables. Tables that already carry the bit keep using the log. ENABLE FEATURE can still mark eligible tables. |
+| `--shared-durability-log` | on | Use shared durability for new single-process `fsync-wal` primary tables when WAL archiving is off. Existing tables retain their recorded durability path. |
+| `--no-shared-durability-log` | off | Use native WAL for new `fsync-wal` tables. Tables that already carry the bit keep using the log. ENABLE FEATURE can still mark eligible tables. |
+| `--shared-durability-segment-bytes` | `16777216` | Per-segment rotation target in bytes, `1048576`–`67108864`. Tables using shared durability without `max_disk_bytes` reserve this much disk per newly prepared segment. A new table normally reserves 16 MiB, and rotation can hold two reservations at once. Quota-limited tables grow segments from header size. Changing the flag applies the target on the next writer open and affects the size of subsequent reservations. |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
 | `--background-maintenance` | off | Boolean switch running checkpoint and eviction work on shared workers; acknowledgement durability is unchanged. |

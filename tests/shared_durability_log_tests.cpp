@@ -67,6 +67,9 @@ constexpr std::string_view kThirdSegment = "segment-0000000000000003";
 constexpr const char* kCrashAfterActivation = "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_SYNCED_ONCE";
 constexpr const char* kCrashAfterRetirement = "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_SYNCED_ONCE";
 constexpr const char* kCrashBeforeSuccessorRename = "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE";
+constexpr const char* kCrashDuringSuccessorPadding = "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_PADDING_ONCE";
+constexpr const char* kCrashDuringInitialPadding = "CHUNKDB_FAILPOINT_CRASH_SHARED_INITIAL_PADDING_ONCE";
+constexpr const char* kBeforeActivationDecision = "CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE";
 constexpr const char* kActivationAcknowledged = "catalog-activation-acknowledged";
 constexpr const char* kBeforeFirstActivationManifest = "CHUNKDB_FAILPOINT_FEATURE_TABLE_0_BEFORE_PUBLISH_ONCE";
 constexpr const char* kBeforeActivationJournalRemoval = "CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE";
@@ -763,15 +766,16 @@ void TestSuccessorHeaderNoSpaceKeepsActiveSegment() {
     assert(reopened.GetBlockBits(4, 0) == kAfter);
 }
 
-void TestSuccessorPaddingNoSpaceRetiresWithGrowingSegment() {
+void TestSuccessorPaddingSpaceErrorRetiresWithGrowingSegment(const char* fault_name) {
     test::ScopedTempDir dir("chunkdb-shared-log-padding-no-space");
-    const auto config = Config(dir.path());
+    auto config = Config(dir.path());
+    config.measure_wal_durability = true;
     PrepareMarkedStore(config);
     {
         SmallSegments small(kSegmentHeader + 2U);
         ChunkStore store(config);
         MaintenanceTurn turn;
-        txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_PADDING_ENOSPC_ONCE", "1");
+        txn_test::ScopedEnv fault(fault_name, "1");
         store.SetBlockBits(0, 0, kBefore);
         turn.Wait();
         // The first maintenance turn retires the old segment despite the
@@ -781,6 +785,7 @@ void TestSuccessorPaddingNoSpaceRetiresWithGrowingSegment() {
         assert(LegacySegmentHeaderMatches(config, kSecondSegment, 2U));
         assert(ReadLe64(LoadFile(Settled(config)), 24U) == 2U);
         assert(store.RuntimeStats().wal_barriers == 1U);
+        assert(store.RuntimeStats().wal_durability_timing->shared_rotations == 1U);
         assert(store.GetBlockBits(0, 0) == kBefore);
     }
     ChunkStore reopened(config);
@@ -876,6 +881,14 @@ struct ReclamationProducerWait final : FeedTestHook {
 };
 
 int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
+    if (scenario == kCrashDuringInitialPadding || scenario == kBeforeActivationDecision) {
+        SmallSegments small(kPaddedSegmentTarget);
+        TableCatalog catalog(CatalogConfigFromStoreConfig(Config(table)));
+        const std::string point(scenario);
+        txn_test::ScopedEnv armed(point.c_str(), "1");
+        (void)catalog.EnableFeature("shared_durability_log");
+        return 3;
+    }
     if (scenario == kActivationAcknowledged || scenario == kBeforeFirstActivationManifest ||
         scenario == kBeforeActivationJournalRemoval) {
         auto config = CatalogConfigFromStoreConfig(Config(table));
@@ -904,7 +917,7 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
         ExitAbruptly(86);
     }
     if (scenario.starts_with("CHUNKDB_FAILPOINT_CRASH_SHARED_")) {
-        SmallSegments small;
+        SmallSegments small(scenario == kCrashDuringSuccessorPadding ? kSmallSegmentTarget + 1U : kSmallSegmentTarget);
         ChunkStore store(Config(table));
         const std::string name(scenario);
         txn_test::ScopedEnv armed(name.c_str(), "1");
@@ -1169,10 +1182,11 @@ void TestCatalogQuotaTrimsPadding() {
     assert(std::filesystem::file_size(segment) > log.size());
 }
 
-void TestActivationRetryTrimsPreparedQuotaSegment() {
+void TestActivationFailureDiscardsPreparation() {
     test::ScopedTempDir dir("chunkdb-shared-log-activation-quota");
     const auto config = Config(dir.path());
     auto catalog_config = CatalogConfigFromStoreConfig(config);
+    catalog_config.shared_durability_log_for_new_tables = false;
     catalog_config.disk_check_interval = std::chrono::hours(1);
     constexpr std::uint64_t reservation = 2U * 1024U * 1024U;
     SmallSegments small(reservation);
@@ -1189,13 +1203,14 @@ void TestActivationRetryTrimsPreparedQuotaSegment() {
     }
     Refuses([&] { (void)catalog.EnableFeature("shared_durability_log"); }, kSharedDurabilityDirectory);
     assert(!ReadFeatureActivationJournal(dir.path()));
-    assert(std::filesystem::file_size(segment) == reservation);
+    assert(!std::filesystem::exists(segment.parent_path()));
     assert((alpha->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
     TableOptionsUpdate update;
     update.max_disk_bytes = 1024U * 1024U;
     catalog.SetOptions("alpha", update);
     catalog.SampleDisk();
-    Refuses([&] { catalog.RequireDiskRoom(alpha.get()); }, "max_disk_bytes");
+    catalog.RequireDiskRoom(alpha.get());
+    alpha->Acquire()->store().SetBlockBits(4, 0, kAfter);
     assert(std::filesystem::remove(obstruction));
 
     assert(catalog.EnableFeature("shared_durability_log"));
@@ -1207,6 +1222,37 @@ void TestActivationRetryTrimsPreparedQuotaSegment() {
     assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
     lease->store().SetBlockBits(0, 0, kBefore);
     assert(lease->store().GetBlockBits(0, 0) == kBefore);
+    assert(lease->store().GetBlockBits(4, 0) == kAfter);
+}
+
+void TestCatalogDefaultReservationAndOptOut() {
+    test::ScopedTempDir dir("chunkdb-shared-log-default-reservation");
+    const auto config = Config(dir.path());
+    auto catalog_config = CatalogConfigFromStoreConfig(config);
+    const auto check = [&](TableCatalog& catalog, std::string_view name, std::uint64_t expected_size) {
+        const auto lease = catalog.Require(name)->Acquire();
+        const auto log = lease->store().data_dir() / kSharedDurabilityDirectory;
+        assert(((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U) == (expected_size != 0U));
+        if (expected_size != 0U) assert(std::filesystem::file_size(log / kSharedDurabilitySegment) == expected_size);
+        else assert(!std::filesystem::exists(log));
+    };
+    {
+        TableCatalog catalog(catalog_config);
+        (void)catalog.Create("default_size", config.geometry, catalog.default_options());
+        check(catalog, "default_size", kDefaultSharedDurabilitySegmentBytes);
+    }
+    catalog_config.shared_durability_segment_bytes = kMinSharedDurabilitySegmentBytes;
+    {
+        TableCatalog catalog(catalog_config);
+        (void)catalog.Create("custom_size", config.geometry, catalog.default_options());
+        check(catalog, "custom_size", kMinSharedDurabilitySegmentBytes);
+        check(catalog, "default_size", kDefaultSharedDurabilitySegmentBytes);
+    }
+    catalog_config.shared_durability_log_for_new_tables = false;
+    TableCatalog catalog(catalog_config);
+    (void)catalog.Create("native", config.geometry, catalog.default_options());
+    check(catalog, "native", 0U);
+    check(catalog, "default_size", kDefaultSharedDurabilitySegmentBytes);
 }
 
 std::uint32_t FirstFrameBytes(const std::vector<std::uint8_t>& log, std::uint64_t group) {
@@ -1563,6 +1609,7 @@ void TestOnlineActivationCrash(const std::string& executable) {
     for (std::string_view point : {kBeforeFirstActivationManifest, kBeforeActivationJournalRemoval, kActivationAcknowledged}) {
         test::ScopedTempDir dir("chunkdb-shared-log-online-activation-crash");
         auto config = CatalogConfigFromStoreConfig(Config(dir.path()));
+        config.shared_durability_log_for_new_tables = false;
         const auto table_config = Config(dir.path() / "tables" / "alpha");
         const auto wal = Wal(table_config, 0);
         {
@@ -1593,6 +1640,11 @@ void TestOnlineActivationCrash(const std::string& executable) {
                 assert(manifest && ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U) ==
                     (point == kBeforeActivationJournalRemoval));
             }
+            if (point == kBeforeFirstActivationManifest) {
+                // Owner admission runs before the constructor takes a writer lock.
+                Refuses([&] { ChunkStore standalone(table_config); }, "catalog-owned table requires its checked directory admission");
+                assert(std::filesystem::exists(Segment(table_config)));
+            }
         }
         TableCatalog recovered(config);
         assert(!ReadFeatureActivationJournal(dir.path()));
@@ -1606,11 +1658,55 @@ void TestOnlineActivationCrash(const std::string& executable) {
     }
 }
 
+void TestCrashDuringInitialPreparation(const std::string& executable, std::string_view point) {
+    test::ScopedTempDir dir("chunkdb-shared-log-initial-padding-crash");
+    const auto config = Config(dir.path());
+    auto catalog_config = CatalogConfigFromStoreConfig(config);
+    catalog_config.shared_durability_log_for_new_tables = false;
+    const auto table_config = Config(dir.path() / "tables" / "alpha");
+    {
+        TableCatalog catalog(catalog_config);
+        const auto table = catalog.Create("alpha", config.geometry, catalog.default_options());
+        table->Acquire()->store().SetBlockBits(0, 0, kBefore);
+    }
+    assert(RunCrashChild(executable, dir.path(), point) == 86);
+    assert(!ReadFeatureActivationJournal(dir.path()));
+    const auto segment = Segment(table_config);
+    if (point == kCrashDuringInitialPadding) {
+        assert(!std::filesystem::exists(segment));
+        const auto prefix = std::string(kSharedDurabilitySegment) + ".tmp.";
+        unsigned temporaries = 0U;
+        for (const auto& entry : std::filesystem::directory_iterator(segment.parent_path())) {
+            assert(entry.path().filename().string().starts_with(prefix));
+            assert(std::filesystem::file_size(entry.path()) == kSegmentHeader + (kPaddedSegmentTarget - kSegmentHeader) / 2U);
+            ++temporaries;
+        }
+        assert(temporaries == 1U);
+    } else {
+        assert(std::filesystem::file_size(segment) == kPaddedSegmentTarget);
+    }
+    TableCatalog recovered(catalog_config);
+    assert(!std::filesystem::exists(segment.parent_path()));
+    const auto table = recovered.Require("alpha");
+    {
+        const auto lease = table->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+        assert(lease->store().GetBlockBits(0, 0) == kBefore);
+    }
+    SmallSegments small(kPaddedSegmentTarget);
+    assert(recovered.EnableFeature("shared_durability_log"));
+    assert(std::filesystem::file_size(segment) == kPaddedSegmentTarget);
+}
+
 void TestReclamationCrash(const std::string& executable, const char* point,
-    bool native_durable, bool first_retired, bool first_unlinked, bool lose_successor_rename = false) {
+    bool native_durable, bool first_retired, bool first_unlinked, bool lose_successor_rename = false, bool trim_sealed = false) {
     test::ScopedTempDir dir("chunkdb-shared-log-retire-crash");
     const auto config = Config(dir.path());
-    PrepareMarkedStore(config);
+    if (trim_sealed) {
+        SmallSegments small(kPaddedSegmentTarget);
+        PrepareMarkedStore(config, true);
+        assert(std::filesystem::file_size(Segment(config)) == kPaddedSegmentTarget);
+    } else PrepareMarkedStore(config);
     assert(RunCrashChild(executable, config.data_dir, point) == 86);
     const auto has_temporary = [&] {
         const auto prefix = std::string(kSecondSegment) + ".tmp.";
@@ -1622,7 +1718,8 @@ void TestReclamationCrash(const std::string& executable, const char* point,
         }
         return false;
     };
-    const bool crashed_before_rename = std::string_view(point) == kCrashBeforeSuccessorRename;
+    const bool crashed_before_rename = std::string_view(point) == kCrashBeforeSuccessorRename ||
+        std::string_view(point) == kCrashDuringSuccessorPadding;
     assert(has_temporary() == crashed_before_rename);
     const auto marker = LoadFile(Settled(config));
     assert(ReadLe64(marker, 24U) == (first_retired ? 2U : 1U));
@@ -1632,7 +1729,11 @@ void TestReclamationCrash(const std::string& executable, const char* point,
         assert(ReadLe16(LoadFile(Segment(config, kSecondSegment)), 4U) == 3U);
         assert(!LegacySegmentHeaderMatches(config, kSecondSegment, 2U));
     }
-    if (std::filesystem::exists(Segment(config)))
+    if (trim_sealed) {
+        const auto extent = std::filesystem::file_size(Segment(config));
+        assert(extent > kSegmentHeader && extent < kPaddedSegmentTarget && extent == ReadLe64(marker, 64U));
+        assert(ReadLe16(LoadFile(Segment(config)), 4U) == 3U);
+    } else if (std::filesystem::exists(Segment(config)))
         assert(LegacySegmentHeaderMatches(config, kSharedDurabilitySegment, 1U));
     if (lose_successor_rename) assert(std::filesystem::remove(Segment(config, kSecondSegment)));
     if (!native_durable) assert(std::filesystem::remove(Wal(config, 0)));
@@ -1730,6 +1831,8 @@ int main(int argc, char** argv) {
         for (const auto scenario : {"synced", "torn", "coverage"}) TestCrash(argv[0], scenario);
         TestCatalogCrash(argv[0]);
         TestOnlineActivationCrash(argv[0]);
+        for (const auto* point : {kCrashDuringInitialPadding, kBeforeActivationDecision})
+            TestCrashDuringInitialPreparation(argv[0], point);
         TestSurvivingOrphan(argv[0]);
         TestPendingNativeRollback(argv[0]);
         TestRollbackCrash(argv[0]);
@@ -1737,13 +1840,14 @@ int main(int argc, char** argv) {
         TestSettledPrefix(argv[0]);
         for (const bool tear_header : {false, true}) TestFullLengthTornGroup(argv[0], tear_header);
         for (const bool linked : {false, true}) TestCoalescedRedo(argv[0], linked);
-        for (const auto* point : {kCrashBeforeSuccessorRename,
+        for (const auto* point : {kCrashBeforeSuccessorRename, kCrashDuringSuccessorPadding,
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE",
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE",
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_ROTATION_CUT_ONCE",
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_BEFORE_SYNC_ONCE", kCrashAfterActivation})
             TestReclamationCrash(argv[0], point, false, false, false);
         TestReclamationCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false, false, false, true);
+        TestReclamationCrash(argv[0], kCrashAfterActivation, false, false, false, false, true);
         for (const auto* point : {"CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_AFTER_NATIVE_SYNC_ONCE",
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_RETIREMENT_CUT_ONCE"})
             TestReclamationCrash(argv[0], point, true, false, false);
@@ -1767,13 +1871,16 @@ int main(int argc, char** argv) {
         TestCatalogRotationRetry();
         TestCatalogDiskPressureRetiresSmallSegment();
         TestCatalogQuotaTrimsPadding();
-        TestActivationRetryTrimsPreparedQuotaSegment();
+        TestActivationFailureDiscardsPreparation();
+        TestCatalogDefaultReservationAndOptOut();
         TestForegroundEviction();
         TestOfflineVerifier();
         TestInvalidSettledPrefix();
         TestSegmentRetirement();
         TestSuccessorHeaderNoSpaceKeepsActiveSegment();
-        TestSuccessorPaddingNoSpaceRetiresWithGrowingSegment();
+        for (const auto* fault : {"CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_PADDING_ENOSPC_ONCE",
+                 "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_PADDING_EDQUOT_ONCE"})
+            TestSuccessorPaddingSpaceErrorRetiresWithGrowingSegment(fault);
         TestStaleReclamationSkipsNativeBarrier();
         TestWritersAndBarrierContinueDuringSuccessorPreparation();
         TestPaddedSegment();

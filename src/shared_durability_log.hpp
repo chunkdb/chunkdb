@@ -29,7 +29,11 @@ inline constexpr std::string_view kSharedDurabilitySettled = "settled";
 // exclusive table ownership. May resume a matching empty segment left by
 // interrupted preparation. A marked table requires its segment at open.
 void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims,
-    bool preallocate);
+    bool preallocate, std::uint64_t segment_bytes = kDefaultSharedDurabilitySegmentBytes);
+// An exclusive writer may discard a checked, unclaimed initial preparation
+// after confirming that no feature decision can claim it.
+void RemoveSharedDurabilityPreparation(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+void RequireValidSharedDurabilitySegmentBytes(std::uint64_t segment_bytes);
 
 struct MaterializedDurabilityCut {
     std::string segment_name{};
@@ -77,7 +81,7 @@ class SharedDurabilityLog {
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
         std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation,
-        WalDurabilityTiming* timing, bool preallocate);
+        WalDurabilityTiming* timing, bool preallocate, std::uint64_t segment_bytes);
 
     // Called with exclusive table ownership and no active writers.
     void PublishRecovered(std::uint64_t revision);

@@ -332,7 +332,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                                    .chunk_schema = geometry.chunk_schema(), .commit_owner = root->commit_owner};
             if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
                 InitializeSharedDurabilityLog(staging, manifest.store_id, manifest.geometry.dims,
-                    !definition.options.max_disk_bytes);
+                    !definition.options.max_disk_bytes, config_.shared_durability_segment_bytes);
             if (!ChunkCoordinateIndex::InitializeEmpty(staging, geometry, journal.table_id))
                 throw std::runtime_error("coordinate inventory appeared in migration staging");
             const auto bytes = SerializeStoreManifest(manifest);
@@ -790,7 +790,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     staging_owned = true;
                     if ((staged_manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
                         InitializeSharedDurabilityLog(staging, staged_manifest.store_id, staged_manifest.geometry.dims,
-                            !next_options.max_disk_bytes);
+                            !next_options.max_disk_bytes, config_.shared_durability_segment_bytes);
                     const Geometry final_geometry(staged_manifest.geometry, staged_manifest.schema, *staged_manifest.chunk_schema);
                     if (!ChunkCoordinateIndex::InitializeEmpty(staging, final_geometry, prepared_create.table_id))
                         throw std::runtime_error("coordinate inventory appeared in migration staging");
