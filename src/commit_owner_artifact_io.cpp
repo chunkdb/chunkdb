@@ -1362,10 +1362,11 @@ void CheckFeedOwner(const Native& table, const std::filesystem::path& label, con
         (records.partition_format && (manifest.features.incompat & kFeatureSlotPartitions) == 0U))
         Damage("feed owner slot format differs from the table features");
     const std::string_view slot_name(source.slot_name.data(), source.slot_name_bytes);
-    const auto slot = std::find_if(records.slots.begin(), records.slots.end(),
-        [&](const FeedSlotRecord& candidate) { return candidate.name == slot_name; });
-    if (slot == records.slots.end() || slot->lost || member.revision <= slot->written ||
-        member.revision > records.durable_watermark)
+    if (source.source_ordinal >= records.slots.size())
+        Damage("feed owner slot ordinal is outside the native slot file");
+    const auto& slot = records.slots[static_cast<std::size_t>(source.source_ordinal)];
+    if (slot.name != slot_name) Damage("feed owner slot name differs at the selected ordinal");
+    if (slot.lost || member.revision <= slot.written || member.revision > records.durable_watermark)
         Damage("feed owner slot does not retain the member revision");
 
     RequireNoRecoveryWalIntents(table, label, geometry, key.coord, bindings);
