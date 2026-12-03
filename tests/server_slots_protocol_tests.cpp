@@ -1187,12 +1187,15 @@ void WatchRevoke(bool tls) {
     Error(slot.Read(), "NO_TABLE"); Closed(slot);
 }
 
-// Hold the only catch-up worker before cleanup, then hold it again after
-// cleanup. Socket close and immediate reattach must fall between those cuts.
+// Pause the worker before cleanup and again after it publishes Finished().
+// The close hook runs on feed I/O, independently of the finish observation.
 class ReconnectSchedule : public FeedDeliveryTestHook {
   public:
-    explicit ReconnectSchedule(bool pause_admission, bool pause_cancel, std::size_t minimum = 0U)
-        : pause_admission_(pause_admission), pause_cancel_(pause_cancel), minimum_(minimum) {}
+    enum class FinishObservation { kImmediate, kAfterClose };
+    explicit ReconnectSchedule(bool pause_admission, bool pause_cancel, std::size_t minimum = 0U,
+                               FinishObservation finish_observation = FinishObservation::kImmediate)
+        : pause_admission_(pause_admission), pause_cancel_(pause_cancel), minimum_(minimum),
+          finish_observation_(finish_observation) {}
     void Run(Point point, std::size_t bytes) override {
         std::unique_lock lock(mutex_);
         if (point == Point::kAfterAdmission && pause_admission_ && bytes >= minimum_ && !admitted_) {
@@ -1209,15 +1212,19 @@ class ReconnectSchedule : public FeedDeliveryTestHook {
             changed_.wait(lock, [&] { return io_released_; });
         } else if (point == Point::kBeforeIoPoll && scanned_ && !polled_) {
             polled_ = true; polled_sockets_ = bytes; changed_.notify_all();
-        } else if (point == Point::kAfterSlotFinish && !finished_) {
-            finished_ = true; changed_.notify_all();
+        } else if (point == Point::kAfterSlotFinish && !cleanup_reached_) {
+            cleanup_reached_ = true; changed_.notify_all();
+            // I/O can see Finished() while this callback is still pending.
+            if (finish_observation_ == FinishObservation::kAfterClose)
+                changed_.wait(lock, [&] { return closed_ || finish_released_; });
+            finish_observed_ = true; changed_.notify_all();
             changed_.wait(lock, [&] { return finish_released_; });
         } else if (point == Point::kAfterSlotSocketClose && !closed_) {
-            closed_ = true; closed_before_finish_ = !finished_; changed_.notify_all();
+            closed_ = true; close_observed_first_ = !finish_observed_; changed_.notify_all();
         }
     }
     void WaitAdmission() { Wait(admitted_, "slot admission"); }
-    void WaitFinish() { Wait(finished_, "slot cleanup"); }
+    void WaitCleanup() { Wait(cleanup_reached_, "slot cleanup"); }
     void WaitDeferredClose() {
         Wait(scanned_, "scan after slot cancellation");
         std::lock_guard lock(mutex_);
@@ -1235,10 +1242,11 @@ class ReconnectSchedule : public FeedDeliveryTestHook {
         std::lock_guard lock(mutex_);
         if (!stalled_before_cancel_) throw std::runtime_error("slot cancelled before its output stalled");
     }
-    void WaitClose() {
-        Wait(closed_, "slot socket close");
+    void WaitClose() { Wait(closed_, "slot socket close"); }
+    void RequireCloseObservedFirst() {
+        Wait(finish_observed_, "slot finish observation");
         std::lock_guard lock(mutex_);
-        if (closed_before_finish_) throw std::runtime_error("slot socket closed before slot cleanup");
+        if (!close_observed_first_) throw std::runtime_error("slot finish was observed before socket close");
     }
     void ReleaseAdmission() { std::lock_guard lock(mutex_); admission_released_ = true; changed_.notify_all(); }
     void ReleaseIo() { std::lock_guard lock(mutex_); io_released_ = true; changed_.notify_all(); }
@@ -1256,16 +1264,18 @@ class ReconnectSchedule : public FeedDeliveryTestHook {
     }
     const bool pause_admission_, pause_cancel_;
     const std::size_t minimum_;
+    const FinishObservation finish_observation_;
     std::mutex mutex_;
     std::condition_variable changed_;
-    bool admitted_ = false, cancelled_ = false, scanned_ = false, finished_ = false, closed_ = false;
-    bool admission_released_ = false, io_released_ = false, finish_released_ = false, closed_before_finish_ = false;
+    bool admitted_ = false, cancelled_ = false, scanned_ = false, cleanup_reached_ = false, closed_ = false;
+    bool admission_released_ = false, io_released_ = false, finish_released_ = false;
+    bool finish_observed_ = false, close_observed_first_ = false;
     bool stalled_ = false, stalled_before_cancel_ = false, polled_ = false;
     std::size_t polled_sockets_ = 0U;
 };
 
-void ReconnectAfterRevoke(bool tls) {
-    ReconnectSchedule schedule(true, true);
+void ReconnectAfterRevoke(bool tls, ReconnectSchedule::FinishObservation finish_observation) {
+    ReconnectSchedule schedule(true, true, 0U, finish_observation);
     Harness harness(tls, true);
     auto admin = harness.Connect(); Create(*admin, " OWNER reader");
     const std::array<std::uint8_t, 16> salt{};
@@ -1289,13 +1299,15 @@ void ReconnectAfterRevoke(bool tls) {
     // A closing socket waits for the worker's wake; polling it could only spin.
     schedule.RequirePolled(1U);
     Unwatch(*ordinary); // Other feed connections run while the slot worker is held.
-    schedule.ReleaseAdmission(); schedule.WaitFinish();
+    schedule.ReleaseAdmission(); schedule.WaitCleanup();
     // The held worker has not sent its completion wake yet; wake I/O here.
     FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
     Error(watch.Read(), "NO_TABLE");
     // No takeover, retries or worker progress: cleanup still holds the worker.
     assert(Start(replacement->Command("WATCH t SLOT 'consumer'")) == initial);
     schedule.WaitClose(); Closed(watch);
+    if (finish_observation == ReconnectSchedule::FinishObservation::kAfterClose)
+        schedule.RequireCloseObservedFirst();
     schedule.Release();
     assert(Change(NextChange(*replacement)) == revision);
     Unwatch(*replacement);
@@ -1312,7 +1324,7 @@ void ReconnectAfterAckTimeout(bool tls) {
     Cleanup clear([&] { schedule.Release(); FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr); });
     const auto revision = Set(*writer, 7);
     assert(Change(NextChange(*watch)) == revision);
-    schedule.WaitFinish(); // ACK timeout already releases its claim before the terminal frame.
+    schedule.WaitCleanup(); // ACK timeout already releases its claim before the terminal frame.
     FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
     const auto error = watch->Read(); Error(error, "TIMEOUT");
     assert(error.value.find("reason=ack_timeout") != std::string::npos);
@@ -1463,7 +1475,7 @@ void ReconnectAfterWriteDeadline(bool tls) {
     schedule.WaitAdmission(); FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
     schedule.WaitDeferredClose();
     schedule.RequireStallBeforeCancel();
-    schedule.ReleaseAdmission(); schedule.WaitFinish();
+    schedule.ReleaseAdmission(); schedule.WaitCleanup();
     schedule.ReleaseIo(); FeedDeliveryTestAccess::SetHook(harness.server(), &schedule);
     schedule.WaitClose(); // The close hook observes the actual socket close, even with a partial frame.
     assert(Start(replacement->Command("WATCH t SLOT 'consumer'")) == initial);
@@ -5623,7 +5635,11 @@ int main(int argc, char** argv) {
         run("takeover-fence", TakeoverFence); run("takeover", Takeover); run("takeover-rights", TakeoverRights); run("takeover-UNWATCH-return", TakeoverUnwatchReturn); run("takeover-stalled-socket", TakeoverStalledSocket);
         run("takeover-cancellation", TakeoverCancellation);
         run("lifecycle", Lifecycle); run("rights", Rights); run("watch-revoke", WatchRevoke); run("watch-revoke-dimensional", WatchRevokeDimensional); run("watch-ACK-revoke", WatchAckRevoke); run("watch-dropped-user", WatchDroppedUser); run("slot-owners", SlotOwners); run("first-attach-owner", FirstAttachOwner); run("archive-handover", ArchiveHandover);
-        run("reconnect-revoke", ReconnectAfterRevoke); run("reconnect-ACK-timeout", ReconnectAfterAckTimeout); run("reconnect-write-deadline", ReconnectAfterWriteDeadline);
+        run("reconnect-revoke", [](bool tls) { ReconnectAfterRevoke(tls, ReconnectSchedule::FinishObservation::kImmediate); });
+        run("reconnect-revoke-close-before-finish-observation", [](bool tls) {
+            ReconnectAfterRevoke(tls, ReconnectSchedule::FinishObservation::kAfterClose);
+        });
+        run("reconnect-ACK-timeout", ReconnectAfterAckTimeout); run("reconnect-write-deadline", ReconnectAfterWriteDeadline);
         run("durable-gate", DurableGate); run("lost-and-drop", LostAndDrop); run("replacement", ReplacementClaim);
         run("terminal-ACK", TerminalErrorBeforeAck);
         run("drop-user-during-slot-attach", DropUserDuringSlotAttach);
