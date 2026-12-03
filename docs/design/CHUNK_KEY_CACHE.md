@@ -436,9 +436,9 @@ The engine `read` and `write` rows also perform block-to-chunk and local-index a
 
 #### Measured read regression and lookup changes
 
-Both comparisons used eight alternating process pairs, 15 runs per process, one pinned CPU, Release GCC 15.2 on Linux and a Ryzen 5 4600H. All ran the default 16,384-chunk fixture with 204,800 operations per window. Each build column is the median of the eight `median_ns_per_op` values from that metric and side's `summary` rows. Each paired column is the median of the eight branch-minus-baseline differences matched by process file number. All eight pairs are included.
+Both comparisons used eight alternating process pairs, 15 runs per process, one pinned CPU, Release GCC 15.2 on Linux and a Ryzen 5 4600H. All ran the default 16,384-chunk fixture with 204,800 operations per window. Each build column is the median of the eight `median_ns_per_op` values from that metric and side's `summary` rows. Each paired column is the median of the eight per-pair differences.
 
-| Window (ns/op) | Main `a298ced2` (wsec66) | Division branch `b1bef5f4` | Paired change (wsec66) | Pre-seeding `ddf7673` (wsec67) | Main `a298ced2` (wsec67) | Paired change (wsec67) |
+| Window (ns/op) | Main `a298ced2` (division comparison) | Division branch `b1bef5f4` | Division branch minus main | Pre-seeding `ddf7673` | Main `a298ced2` (pre-seeding comparison) | Main minus pre-seeding |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Lookup one | 53.40 | 54.50 | +0.70 | 51.60 | 53.45 | +1.85 |
 | Lookup many | 174.90 | 170.60 | -4.05 | 262.45 | 173.55 | -89.50 |
@@ -447,7 +447,7 @@ Both comparisons used eight alternating process pairs, 15 runs per process, one 
 | Write one | 1927.20 | 1919.75 | -5.05 | 1910.80 | 1936.05 | +22.80 |
 | Write many | 2502.65 | 2503.30 | +1.30 | 2661.05 | 2514.35 | -143.55 |
 
-The second window shows a paired 41.00 ns/op one-chunk read increase and a 1.85 ns/op lookup increase. The read and lookup rows time different code. Their difference motivates tracing the engine hit and supplies no per-stage timing. The division branch combines the geometry specialization and benchmark changes. Its one-chunk results led to dropping the specialization, with its individual effect still unmeasured.
+The comparison from `ddf7673` to `a298ced2` shows a paired 41.00 ns/op one-chunk read increase and a 1.85 ns/op lookup increase. The read and lookup rows time different code. Their difference motivates tracing the engine hit and supplies no per-stage timing. The division branch combines the geometry specialization and benchmark changes. Its one-chunk results led to dropping the specialization, with its individual effect still unmeasured.
 
 | Engine step on a warm writable hit | Source change since `ddf7673` and expected cost |
 | --- | --- |
@@ -483,7 +483,7 @@ taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --mixed-3d --chunks 256 
 
 #### Warm point reads after #426
 
-The 167.0 ns/op read includes #426's atomic payload lock. The earlier mutex-at-entry-and-exit description applies to the engine in wsec67. The 52.3 ns/op lookup is the two-registry replica, and the two medians cover different work. The read path uses `GetBlockBits`, then checks the returned string against the expected value inside the benchmark window. [Read window](../../bench/chunk_map_bench.cpp), [point operations](../../src/block_ops.cpp).
+The 167.0 ns/op read includes #426's atomic payload lock. At `a298ced2`, an uncontended read took the internal mutex at entry and exit. The 52.3 ns/op lookup is the two-registry replica, and the two medians cover different work. The read path uses `GetBlockBits`, then checks the returned string against the expected value inside the benchmark window. [Read window](../../bench/chunk_map_bench.cpp), [point operations](../../src/block_ops.cpp).
 
 | Step | Source-level cost and change |
 | --- | --- |
@@ -511,7 +511,7 @@ taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204
 
 #### Paired point-read and write results
 
-Window wsec72 compared main `35239ab0` with `8216a8c0` in eight alternating process pairs, Release GCC 15.2 on Linux, pinned to one CPU, with failpoints enabled. Each side used its own benchmark. The entries are medians of the per-process medians in ns/op.
+The paired benchmark compared main `35239ab0` with `8216a8c0` in eight alternating process pairs, Release GCC 15.2 on Linux, pinned to one CPU, with failpoints enabled. Each side used its own benchmark. The entries are medians of the per-process medians in ns/op.
 
 | Window | Main | #442 at `8216a8c0` |
 | --- | ---: | ---: |
