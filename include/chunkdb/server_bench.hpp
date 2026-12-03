@@ -134,6 +134,7 @@ struct SlowRequestStorage {
     std::size_t request = 0U;
     double latency_us = 0.0;
     double execution_us = 0.0;
+    std::string kind{};
     std::vector<std::pair<std::string, double>> phases{};
 };
 
@@ -187,6 +188,7 @@ struct ScenarioResult {
     double latency_max_ms = 0.0;
     std::vector<std::pair<double, double>> percentiles_ms;
     std::vector<RequestStageResult> request_stages{};
+    std::vector<std::pair<std::string, double>> storage_phase_totals_us{};
     std::vector<SlowRequestStorage> slow_request_storage{};
     std::optional<ReceiveSpinReport> client_recv_spin{};
     std::size_t payload_bytes = 0;

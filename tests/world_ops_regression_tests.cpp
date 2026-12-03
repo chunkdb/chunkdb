@@ -2120,6 +2120,8 @@ void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
         auto trigger = std::async(std::launch::async, [&] { store.SetBlockBits(0, 0, "10101"); });
         const bool checkpoint_started = store.WaitForCheckpointBeforeWalRemovalForTests();
         const bool trigger_returned = trigger.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        const auto checkpoint_stats = store.RuntimeStats();
+        assert(checkpoint_stats.background_checkpoint_attempts == 1U && checkpoint_stats.background_checkpoints == 0U);
         auto other = std::async(std::launch::async, [&] {
             store.SetBlockBits(1, 0, "11111");  // The active checkpoint's suffix fits in the backlog.
             for (std::int64_t x = 1; x <= queued_chunks; ++x)

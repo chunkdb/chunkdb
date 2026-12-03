@@ -821,6 +821,7 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
         .version_clock_wait_us = stats_version_clock_wait_us_.load(std::memory_order_relaxed),
         .inline_checkpoint_us = stats_inline_checkpoint_us_.load(std::memory_order_relaxed),
         .background_checkpoint_us = stats_background_checkpoint_us_.load(std::memory_order_relaxed),
+        .background_checkpoint_attempts = stats_background_checkpoint_attempts_.load(std::memory_order_relaxed),
         .checkpoint_publish_wait_us = stats_checkpoint_publish_wait_us_.load(std::memory_order_relaxed),
         .wal_batch_flush_us = stats_wal_batch_flush_us_.load(std::memory_order_relaxed),
         .wal_batch_append_us = stats_wal_batch_append_us_.load(std::memory_order_relaxed),

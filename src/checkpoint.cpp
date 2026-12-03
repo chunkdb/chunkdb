@@ -280,6 +280,8 @@ bool ChunkStore::CheckpointChunk(
     std::unique_lock<RegularChunkMutex>* release,
     CheckpointFailureLog failure_log,
     IndexCheckpoint flush_indexes) {
+    if (measure_io_phases_ && release != nullptr)
+        stats_background_checkpoint_attempts_.fetch_add(1, std::memory_order_relaxed);
     const ScopedIoPhaseTimer timing(measure_io_phases_
         ? (release ? &stats_background_checkpoint_us_ : &stats_inline_checkpoint_us_) : nullptr);
     if (out_image_committed != nullptr) {

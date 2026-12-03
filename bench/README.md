@@ -42,10 +42,11 @@ A spawned run also reports `server_close_s`, the time from stopping the server u
 If a measured client fails, the benchmark prints the collected system counters with the error on stderr and exits with status 1.
 `process_*` comes from `getrusage` on POSIX and includes byte counters from `/proc/self/io` on Linux.
 On Linux, `threads_*` sums the benchmark process's threads alive at both snapshots, with off-CPU time including idle waits and `threads_blkio_s` requiring `kernel.task_delayacct=1`.
+The `maintenance_threads_*` subset reports the count, CPU and runnable wait time of named shared maintenance workers observed at both snapshots.
 Process and thread counters include the server in spawn mode and cover the benchmark client process in external mode.
 On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover the host running the benchmark, with disk counters reported for devices with activity in the window.
 `engine_*` covers the spawned store's checkpoints, evictions, WAL batch flushes and barriers, completed foreground and background version clock ceiling writes and their time, and the time each writer spent obtaining a ceiling at the limit, including failed attempts.
-Spawned runs with `--system-stats` time checkpoint attempts using `engine_inline_checkpoint_s` and `engine_background_checkpoint_s`. The latter counts work using the maintenance checkpoint path. `engine_checkpoint_publish_wait_s` is the time those attempts spent acquiring the publication lock.
+Spawned runs with `--system-stats` time checkpoint attempts using `engine_inline_checkpoint_s` and `engine_background_checkpoint_s`. The latter counts work using the maintenance checkpoint path. `engine_background_checkpoint_attempts` counts attempts when they start and `engine_background_checkpoints` counts successful completions. `engine_checkpoint_publish_wait_s` is the time those attempts spent acquiring the publication lock.
 `engine_wal_batch_flush_s` measures nonempty batch drains and includes `engine_wal_batch_append_s`, which covers writing and flushing bytes through stdio or the Windows file stream before any requested durability sync. Times sum across threads, include failed attempts and are charged when each phase ends.
 `requests_over_100ms` counts requests of 100 ms or more, and `requests_over_100ms_s` sums their latencies.
 `sampler_max_gap_ms` is the longest interval between wakes of a 10 ms timer thread, including the intervals from the initial snapshot to its first wake and from its last wake to the end of sampling.
@@ -76,13 +77,15 @@ build/chunkdb_budget_compare before/build after/build --noise-reference noise.js
 
 The spawned server uses background checkpoints by default for relaxed tables. On the world workload, check that `engine_inline_checkpoint_s` is near zero, and use `engine_background_checkpoint_s` and `engine_background_checkpoints` to track moved work. Repeat the same command with `--foreground-relaxed-checkpoints` on the same build to isolate scheduling. The report records the selected policy as `background_relaxed_checkpoints`.
 
-For diagnosis, append `--request-timing 1 --output json` to the command below. `slow_request_storage` reports sampled requests of at least 100 ms with separate wall times for file writes, syncs, checkpoint publication, clock waits, storage lock waits, other WAL drain work, and unmeasured execution. The counters charge nested phases only once. Keep full sampling out of the uninstrumented throughput comparison.
+For diagnosis, capture every request with the command below. `slow_request_storage` reports the operation and the pre-execution, execution and reply phases for sampled requests of at least 100 ms. The execution breakdown charges nested storage phases only once. A server stage can begin before the client's send returns, so that cross-thread interval is signed. `storage_phase_totals_us` sums each storage phase across all execution samples, including requests under 100 ms.
 
 ```bash
 build/chunkdb_server_bench --server-mode spawn --port 0 --tests world --keyspace 2048 \
   --clients 16 --server-workers 16 --pipeline 1 --durability-mode relaxed \
-  --requests 200000 --system-stats --report-cpu
+  --requests 200000 --system-stats --report-cpu --request-timing 1 --output json
 ```
+
+To isolate scheduling cost, alternate the same binary with and without `--foreground-relaxed-checkpoints`. Use the same seeds and omit `--request-timing` and `--system-stats` for the throughput pairs. Repeat separately with system stats for worker CPU, then with identical request sampling for storage lock waits.
 
 ## WAL archive
 

@@ -5,6 +5,10 @@
 #include <stdexcept>
 #include <system_error>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 namespace chunkdb {
 #ifdef CHUNKDB_FAILPOINTS
 namespace {
@@ -91,6 +95,9 @@ std::exception_ptr MaintenancePool::CancelAndWait(const std::shared_ptr<Maintena
 }
 
 void MaintenancePool::Run() {
+#ifdef __linux__
+    (void)prctl(PR_SET_NAME, kMaintenanceThreadName, 0UL, 0UL, 0UL);
+#endif
     for (;;) {
         std::shared_ptr<MaintenanceTask> task;
         {

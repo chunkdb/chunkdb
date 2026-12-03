@@ -1714,6 +1714,7 @@ struct PendingRequest {
 
 struct ClientRequestSample {
     std::size_t request = 0U;
+    RequestKind kind = RequestKind::kPing;
     std::optional<Clock::time_point> sent{}, send_return{}, first_byte{}, validated{};
 };
 
@@ -1748,8 +1749,7 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
 // A failure snapshot includes every available interval and each incomplete
 // sampled request. Successful runs wait for the last send return publication.
 std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientRequestTiming>& clients,
-    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr,
-    std::vector<SlowRequestStorage>* slow_storage = nullptr) {
+    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr, ScenarioResult* report = nullptr) {
     constexpr std::array names{
         "server_poll_ready_to_parsed", "server_recv_return_to_parsed", "server_parsed_to_execution",
         "server_execution", "server_reply_built_to_write_return", "client_send_to_first_byte",
@@ -1758,7 +1758,12 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
         "server_successful_send_syscall",
     };
+    constexpr std::array<std::string_view, RequestStorageTiming::kPhases> storage_names{
+        "file_write", "sync", "checkpoint_publish", "clock_wait", "chunk_lock_wait",
+        "checkpoint_ownership_wait", "checkpoint_publish_wait", "wal_stream_wait", "wal_drain_other",
+    };
     std::array<std::vector<double>, names.size()> stages;
+    std::array<double, storage_names.size()> storage_totals{};
     const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
         std::optional<Clock::time_point> end) {
         if (start && end) stages[stage].push_back(TimingUs(*start, *end));
@@ -1783,27 +1788,43 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
             add(12, c.send_return, c.validated);
             add(13, s.built, s.send_started);
             add(14, s.write_attempt, s.written);
-            if (slow_storage && c.send_return && c.validated && s.executing && s.built &&
-                *c.validated - *c.send_return >= std::chrono::milliseconds(100)) {
-                constexpr std::array<std::string_view, RequestStorageTiming::kPhases> phase_names{
-                    "file_write_us", "sync_us", "checkpoint_publish_us", "clock_wait_us", "chunk_lock_wait_us",
-                    "checkpoint_ownership_wait_us", "checkpoint_publish_wait_us", "wal_stream_wait_us", "wal_drain_other_us",
-                };
-                SlowRequestStorage row{.client = id, .request = c.request,
-                    .latency_us = TimingUs(*c.send_return, *c.validated),
-                    .execution_us = TimingUs(*s.executing, *s.built)};
+            if (report && s.executing && s.built) {
+                SlowRequestStorage* row = nullptr;
+                if (c.send_return && c.validated && *c.validated - *c.send_return >= std::chrono::milliseconds(100)) {
+                    row = &report->slow_request_storage.emplace_back(SlowRequestStorage{
+                        .client = id, .request = c.request,
+                        .latency_us = TimingUs(*c.send_return, *c.validated),
+                        .execution_us = TimingUs(*s.executing, *s.built),
+                        .kind = kRequestNames[static_cast<std::size_t>(c.kind)],
+                    });
+                    if (s.input) {
+                        row->phases.emplace_back("send_return_to_server_input_us", TimingUs(*c.send_return, *s.input));
+                        row->phases.emplace_back("server_input_to_execution_us", TimingUs(*s.input, *s.executing));
+                    } else {
+                        row->phases.emplace_back("send_return_to_execution_us", TimingUs(*c.send_return, *s.executing));
+                    }
+                    if (c.first_byte) {
+                        row->phases.emplace_back("reply_built_to_first_byte_us", TimingUs(*s.built, *c.first_byte));
+                        row->phases.emplace_back("first_byte_to_validation_us", TimingUs(*c.first_byte, *c.validated));
+                    } else {
+                        row->phases.emplace_back("reply_built_to_validation_us", TimingUs(*s.built, *c.validated));
+                    }
+                }
                 double measured = 0.0;
-                for (std::size_t phase = 0; phase < phase_names.size(); ++phase) {
+                for (std::size_t phase = 0; phase < storage_names.size(); ++phase) {
                     const double elapsed = std::chrono::duration<double, std::micro>(s.storage.elapsed[phase]).count();
-                    row.phases.emplace_back(phase_names[phase], elapsed);
+                    storage_totals[phase] += elapsed;
+                    if (row) row->phases.emplace_back(std::string(storage_names[phase]) + "_us", elapsed);
                     measured += elapsed;
                 }
-                row.phases.emplace_back("unmeasured_execution_us", std::max(0.0, row.execution_us - measured));
-                slow_storage->push_back(std::move(row));
+                if (row) row->phases.emplace_back("unmeasured_execution_us", std::max(0.0, row->execution_us - measured));
             }
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }
+    if (report)
+        for (std::size_t phase = 0; phase < storage_names.size(); ++phase)
+            report->storage_phase_totals_us.emplace_back(storage_names[phase], storage_totals[phase]);
     std::vector<RequestStageResult> result;
     for (std::size_t i = 0; i < stages.size(); ++i) {
         auto& stage = stages[i];
@@ -2025,7 +2046,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                         if constexpr (Measure) {
                             auto& trace = client_timings[work.client_id];
                             if (trace.server->Samples(i)) {
-                                auto& sample = trace.samples.emplace_back(ClientRequestSample{.request = i});
+                                auto& sample = trace.samples.emplace_back(ClientRequestSample{.request = i, .kind = plan.kind});
                                 send_request.template operator()<true>(plan, &sample.sent);
                                 sample.send_return = Clock::now();
                                 read_first(*sample.send_return, sample.first_byte);
@@ -2257,7 +2278,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.request_bursts = request_bursts;
     if (args.client_recv_spin_us) result.client_recv_spin = SpinReport(client_spin);
     if (timing) result.request_stages = SummarizeRequestTiming(client_timings,
-        std::chrono::milliseconds(args.io_timeout_ms), nullptr, &result.slow_request_storage);
+        std::chrono::milliseconds(args.io_timeout_ms), nullptr, &result);
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     for (const auto& watch : watches) watch->Unwatch();
@@ -3241,9 +3262,14 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             << "\n";
         if (result.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *result.client_recv_spin, false);
         WriteRequestStages(out, result.request_stages);
+        if (!result.storage_phase_totals_us.empty()) {
+            out << "Sampled storage totals (us):";
+            for (const auto& [phase, time] : result.storage_phase_totals_us) out << ' ' << phase << '=' << time;
+            out << '\n';
+        }
         for (const auto& slow : result.slow_request_storage) {
             out << "Slow request client=" << slow.client << " request=" << slow.request
-                << " latency_us=" << slow.latency_us << " execution_us=" << slow.execution_us;
+                << " kind=" << slow.kind << " latency_us=" << slow.latency_us << " execution_us=" << slow.execution_us;
             for (const auto& [phase, time] : slow.phases) out << ' ' << phase << '=' << time;
             out << '\n';
         }
@@ -3373,13 +3399,18 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                     << ",\"max_us\":" << stage.max_us;
                 out << "}";
             }
-            out << "},";
-            out << "\"slow_request_storage\":[";
+            out << "},\"storage_phase_totals_us\":{";
+            for (std::size_t j = 0; j < r.storage_phase_totals_us.size(); ++j) {
+                const auto& [phase, time] = r.storage_phase_totals_us[j];
+                out << (j ? "," : "") << "\"" << phase << "\":" << time;
+            }
+            out << "},\"slow_request_storage\":[";
             for (std::size_t j = 0; j < r.slow_request_storage.size(); ++j) {
                 const auto& slow = r.slow_request_storage[j];
                 if (j) out << ',';
                 out << "{\"client\":" << slow.client << ",\"request\":" << slow.request
-                    << ",\"latency_us\":" << slow.latency_us << ",\"execution_us\":" << slow.execution_us;
+                    << ",\"kind\":\"" << JsonEscape(slow.kind)
+                    << "\",\"latency_us\":" << slow.latency_us << ",\"execution_us\":" << slow.execution_us;
                 for (const auto& [phase, time] : slow.phases) out << ",\"" << phase << "\":" << time;
                 out << '}';
             }

@@ -12,6 +12,7 @@
 
 namespace chunkdb {
 class MaintenancePool;
+inline constexpr char kMaintenanceThreadName[] = "chunkdb-maint";
 
 class MaintenanceTask {
   private:

@@ -236,6 +236,7 @@ struct StoreRuntimeStats {
     std::uint64_t version_clock_wait_us = 0;
     std::uint64_t inline_checkpoint_us = 0;
     std::uint64_t background_checkpoint_us = 0;
+    std::uint64_t background_checkpoint_attempts = 0;
     std::uint64_t checkpoint_publish_wait_us = 0;
     std::uint64_t wal_batch_flush_us = 0;
     std::uint64_t wal_batch_append_us = 0;
@@ -2675,6 +2676,7 @@ class ChunkStore {
     const bool measure_io_phases_ = false;
     std::atomic<std::uint64_t> stats_inline_checkpoint_us_{0};
     std::atomic<std::uint64_t> stats_background_checkpoint_us_{0};
+    std::atomic<std::uint64_t> stats_background_checkpoint_attempts_{0};
     std::atomic<std::uint64_t> stats_checkpoint_publish_wait_us_{0};
     std::atomic<std::uint64_t> stats_wal_batch_flush_us_{0};
     std::atomic<std::uint64_t> stats_wal_batch_append_us_{0};

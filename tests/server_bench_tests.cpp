@@ -330,6 +330,13 @@ void TestRequestTiming() {
     for (const auto& result : report.results) {
         assert(result.completed_requests == 11U && result.max_in_flight == 1U);
         assert(result.request_stages.size() == 15U);
+        assert(result.storage_phase_totals_us.size() == chunkdb::RequestStorageTiming::kPhases);
+        double storage_us = 0.0;
+        for (const auto& [phase, value] : result.storage_phase_totals_us) {
+            assert(!phase.empty() && std::isfinite(value) && value >= 0.0);
+            storage_us += value;
+        }
+        assert(storage_us <= result.request_stages[3].max_us * 5.0 + 1e-6);
         const auto& poll = result.request_stages[0];
         const auto& recv = result.request_stages[1];
         assert(poll.name == "server_poll_ready_to_parsed" && recv.name == "server_recv_return_to_parsed");
@@ -354,6 +361,7 @@ void TestRequestTiming() {
     assert(RenderJsonReport(report).find("\"client_send_to_first_byte\":{\"samples\":5,\"p50_us\":") != std::string::npos);
     assert(RenderJsonReport(report).find("\"max_us\":") != std::string::npos);
     assert(RenderJsonReport(report).find("\"slow_request_storage\":[") != std::string::npos);
+    assert(RenderJsonReport(report).find("\"storage_phase_totals_us\":{\"file_write\":") != std::string::npos);
     assert(RenderHumanReport(report).find("server_execution samples=5 p50_us=") != std::string::npos);
 
     auto single = args;
@@ -361,12 +369,21 @@ void TestRequestTiming() {
     single.requests = 1U;
     single.request_timing_every = 1U;
     single.tests = {Scenario::kPing};
-    const auto paired = Run(single);
+    auto paired = Run(single);
     const auto& result = paired.results.front();
     const auto& stages = result.request_stages;
     assert(stages[11].name == "client_send_syscalls" && stages[12].name == "client_send_return_to_validation");
     assert(stages[13].name == "server_reply_built_to_first_send" && stages[14].name == "server_successful_send_syscall");
     assert(std::abs(stages[12].p50_us - result.latency_p50_ms * 1000.0) < 1e-6);
+    // A server can receive input before the client's send returns. Preserve
+    // the sign and operation in the per-request JSON breakdown.
+    paired.results.front().slow_request_storage.push_back({
+        .client = 0U, .request = 0U, .latency_us = 174080.0, .execution_us = 174000.0,
+        .kind = "set_block", .phases = {{"send_return_to_server_input_us", -1.0}, {"file_write_us", 170000.0}},
+    });
+    const auto slow_json = RenderJsonReport(paired);
+    assert(slow_json.find("\"kind\":\"set_block\"") != std::string::npos);
+    assert(slow_json.find("\"send_return_to_server_input_us\":-1.000") != std::string::npos);
     assert(std::abs(stages[10].p50_us - stages[11].p50_us - stages[12].p50_us) < 1e-6);
     assert(std::abs(stages[4].p50_us - stages[13].p50_us - stages[14].p50_us) < 1e-6);
 }
@@ -1311,18 +1328,22 @@ void TestSystemStatsMatchThreadLifetimes() {
     chunkdb::server_bench::SystemSample end;
     end.at = start.at + std::chrono::seconds(2);
     start.threads = {
-        {"41", {.cpu_s = 4.0, .runqueue_s = 2.0, .blkio_s = 1.0, .start_ticks = 100U}},
-        {"42", {.cpu_s = 2.0, .runqueue_s = 1.0, .blkio_s = 1.0, .start_ticks = 110U}},
+        {"41", {.cpu_s = 4.0, .runqueue_s = 2.0, .blkio_s = 1.0, .start_ticks = 100U, .maintenance = true}},
+        {"42", {.cpu_s = 2.0, .runqueue_s = 1.0, .blkio_s = 1.0, .start_ticks = 110U, .maintenance = true}},
+        {"44", {.cpu_s = 1.0, .runqueue_s = 0.0, .blkio_s = 0.0, .start_ticks = 120U}},
     };
     end.threads = {
-        {"41", {.cpu_s = 0.1, .start_ticks = 200U}},
-        {"42", {.cpu_s = 2.5, .runqueue_s = 1.25, .blkio_s = 1.25, .start_ticks = 110U}},
+        {"41", {.cpu_s = 0.1, .start_ticks = 200U, .maintenance = true}},
+        {"42", {.cpu_s = 2.5, .runqueue_s = 1.25, .blkio_s = 1.25, .start_ticks = 110U, .maintenance = true}},
         {"43", {.cpu_s = 0.1, .start_ticks = 200U}},
+        {"44", {.cpu_s = 2.0, .runqueue_s = 0.0, .blkio_s = 0.0, .start_ticks = 120U}},
     };
     const auto stats = chunkdb::server_bench::SystemStatsBetween(start, end);
     const std::vector<std::pair<std::string, std::string>> expected{
-        {"window_s", "2.000000"}, {"threads_measured", "1"}, {"threads_cpu_s", "0.500000"},
-        {"threads_runqueue_s", "0.250000"}, {"threads_off_cpu_s", "1.250000"}, {"threads_blkio_s", "0.250000"},
+        {"window_s", "2.000000"}, {"threads_measured", "2"}, {"threads_cpu_s", "1.500000"},
+        {"threads_runqueue_s", "0.250000"}, {"threads_off_cpu_s", "2.250000"}, {"threads_blkio_s", "0.250000"},
+        {"maintenance_threads_measured", "1"}, {"maintenance_threads_cpu_s", "0.500000"},
+        {"maintenance_threads_runqueue_s", "0.250000"},
     };
     assert(stats == expected);
 }
@@ -1357,6 +1378,7 @@ void TestSystemStats() {
     };
     for (const char* name : {"window_s", "engine_checkpoints", "engine_version_clock_extensions",
                              "engine_version_clock_wait_s", "engine_inline_checkpoint_s",
+                             "engine_background_checkpoint_attempts",
                              "engine_background_checkpoint_s", "engine_checkpoint_publish_wait_s", "engine_wal_batch_flush_s",
                              "engine_wal_batch_append_s", "sampler_max_gap_ms", "requests_over_100ms",
                              "requests_over_100ms_s"})
@@ -1366,6 +1388,7 @@ void TestSystemStats() {
 #endif
 #ifdef __linux__
     assert(value("machine_cpu_iowait_s") && value("threads_cpu_s") && value("threads_off_cpu_s"));
+    assert(value("maintenance_threads_measured") && value("maintenance_threads_cpu_s"));
 #endif
     for (const auto& [key, number] : stats) assert(!key.empty() && !number.empty() && number.find_first_not_of("-0123456789.") == std::string::npos);
     const auto json = chunkdb::server_bench::RenderJsonReport(report);

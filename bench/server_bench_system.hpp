@@ -25,6 +25,7 @@ struct SystemSample {
         double runqueue_s = 0.0;
         double blkio_s = 0.0;
         std::uint64_t start_ticks = 0U;
+        bool maintenance = false;
     };
     std::chrono::steady_clock::time_point at{};
     // Cumulative counters in their reported units, in report order.
