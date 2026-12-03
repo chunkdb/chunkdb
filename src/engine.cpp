@@ -488,10 +488,38 @@ std::string CommandEngine::ExecutePlanned(
         response = ExecuteStatement(session, line, parameters, command_class, logged ? &info : nullptr,
             continuation, reserve_reply, backup_stream, planned);
     }
+    if (response.empty() && backup_stream && backup_stream->DeferCompletion(started, std::move(info))) return response;
     ObserveReply(command_class, started, response, std::exchange(session.refused_write, std::string_view{}));
     if (logged && info.verb != nullptr) {
         LogStatement(session, info, started, response);
     }
+    return response;
+}
+
+void CommandEngine::ReportBackupFailure(const std::exception& error) {
+    if (const auto* io = dynamic_cast<const std::system_error*>(&error);
+        io != nullptr && io->code() == std::errc::no_space_on_device)
+        LogMessage(LogLevel::kError, LogComponent::kStore, "backup ran out of space", {{"error", io->what()}});
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(CommandEngineTestHook::Point::kAfterBackupAborted, {});
+}
+
+std::string CommandEngine::FinishBackupStream(SessionState& session, const StatementLogInfo& info,
+    std::chrono::steady_clock::time_point started, const std::exception_ptr& failure) {
+    std::string response;
+    if (failure) {
+        try {
+            try { std::rethrow_exception(failure); }
+            catch (const std::exception& error) {
+                ReportBackupFailure(error);
+                CheckStatementCancellation();
+                throw;
+            }
+        } catch (const std::exception& error) { response = ErrorReply(error); }
+    }
+    ObserveReply(MetricsRegistry::CommandClass::kAdmin, started, response,
+        std::exchange(session.refused_write, std::string_view{}));
+    if (info.verb) LogStatement(session, info, started, response);
     return response;
 }
 

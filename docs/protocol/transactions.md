@@ -1,7 +1,7 @@
 # Transaction protocol
 
 The `read_only_transactions` feature permits BEGIN READ ONLY and SCAN CHUNKS inside it.
-The on-disk `commit_groups` bit records an INACTIVE storage owner in this build. See [Commit group owner](../storage-format/commit-group-owner.md).
+The on-disk `commit_groups` bit records an INACTIVE storage owner in this build. The retained-ID ownership check is internal, and this build exposes no commit-group request-ID lookup. See [Commit group owner](../storage-format/commit-group-owner.md#retained-id-ownership).
 The [transaction commands](../reference/transactions/transaction-statements.md) can read several tables and write one table per transaction.
 Transaction changes use the existing [change pushes](watch-and-durable-slots.md#watch-and-durable-slots).
 

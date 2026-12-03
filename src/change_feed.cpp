@@ -642,7 +642,7 @@ bool ChangeFeed::DrainMaintenance(std::uint64_t through, bool discard) {
     return drained;
 }
 
-ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
+ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook) const {
     auto entry = std::make_shared<FeedEntry>();
     std::optional<std::string> replication;
     entry->position = {epoch_, write.revision};
@@ -859,8 +859,11 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write) const {
         *replication += "_\r\n_\r\n_\r\n"; // tag, txn and txn_tables
         replica = ReplicationEntry(*entry, FeedEntry::Kind::kReplication, std::move(*replication));
     }
-    if (ordinary) entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
-    else entry.reset();
+    if (ordinary) {
+        if (hook) hook->Run(FeedTestHook::Point::kBeforeEncode, write.revision);
+        entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
+        if (hook) hook->Run(FeedTestHook::Point::kAfterEncode, write.revision);
+    } else entry.reset();
     return {std::move(entry), std::move(replica)};
 }
 void ChangeFeed::Merge(std::uint64_t watermark) {
@@ -874,6 +877,7 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     auto lost = lost_until_.load(std::memory_order_seq_cst);
     const bool reset = lost != 0U && watermark >= lost;
     if (lost != 0U && !reset) return;
+    auto* hook = hook_.load(std::memory_order_acquire);
     std::size_t queued_since_notify = 0U;
     for (;;) {
         Producer* selected = nullptr;
@@ -888,13 +892,16 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
         bool notify_batch = false;
         try {
             if (!reset) {
-                auto decoded = Decode(*write);
+                if (hook) hook->Run(FeedTestHook::Point::kBeforeDecode, write->revision);
+                auto decoded = Decode(*write, hook);
                 const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
                 const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
                 std::lock_guard lock(mutex_);
                 DrainMaintenance(write->revision - 1U);
-                if (decoded.entry) Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
-                else ordinary_.floor = std::max(ordinary_.floor, write->revision);
+                if (decoded.entry) {
+                    Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
+                    if (hook) hook->Run(FeedTestHook::Point::kAfterRingAppend, write->revision);
+                } else ordinary_.floor = std::max(ordinary_.floor, write->revision);
                 if (decoded.replication) Append(replication_, std::move(decoded.replication), replication_bytes, write);
                 else if (capturing_replication()) replication_.floor = std::max(replication_.floor, write->revision);
                 // A reader can start its next write as soon as mutex_ is
@@ -944,6 +951,13 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     Notify();
 }
 void ChangeFeed::Send() {
+    const auto fail = [&] {
+        std::lock_guard lock(mutex_);
+        error_ = std::current_exception();
+        closed_ = true;
+        cv_.notify_all();
+        Notify();
+    };
     try {
         for (;;) {
             // Consume the signal before sampling the clock and queues. Writes
@@ -962,19 +976,8 @@ void ChangeFeed::Send() {
             }
             wake_.wait(false, std::memory_order_acquire);
         }
-    } catch (const std::logic_error&) {
-        std::lock_guard lock(mutex_);
-        error_ = std::current_exception();
-        closed_ = true;
-        cv_.notify_all();
-        Notify();
-    } catch (const std::runtime_error&) {
-        std::lock_guard lock(mutex_);
-        error_ = std::current_exception();
-        closed_ = true;
-        cv_.notify_all();
-        Notify();
-    }
+    } catch (const std::logic_error&) { fail(); }
+      catch (const std::runtime_error&) { fail(); }
 }
 
 void ChangeFeed::NotifyDurableWatermark() {
@@ -1128,6 +1131,34 @@ std::shared_ptr<const FeedEntry> FeedSubscription::Next(std::chrono::millisecond
 }
 std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& scan_budget) {
     return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
+}
+std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
+    std::span<WireFrame> frames, std::size_t available_bytes) {
+    if (group_ || slot_ || replication_) return std::nullopt;
+    std::lock_guard lock(feed_->mutex_);
+    const auto& history = feed_->ordinary_;
+    if (ended_ || feed_->error_ || feed_->closed_ || invalid_ || reset_ != history.reset ||
+        position_.revision < history.floor) return std::nullopt;
+    FrameBatch batch;
+    if (history.entries.empty() || history.entries.back().entry->position.revision <= position_.revision ||
+        feed_->lost_until_.load(std::memory_order_seq_cst) != 0U) return batch;
+    // Snapshot the ordered prefix with one search and one lock. Only pin wire
+    // bytes that fit in the output share. Queueing and socket I/O run unlocked.
+    auto next = std::upper_bound(history.entries.begin(), history.entries.end(), position_.revision,
+        [](std::uint64_t revision, const ChangeFeed::Retained& retained) {
+            return revision < retained.entry->position.revision;
+        });
+    for (; next != history.entries.end() && batch.count < frames.size(); ++next) {
+        const auto& entry = *next->entry;
+        // Ordinary history contains pre-encoded change and schema frames.
+        const auto size = entry.protocol_frame->size();
+        batch.changed |= entry.kind == FeedEntry::Kind::kChange;
+        if (size > available_bytes) { batch.overflow = true; break; }
+        available_bytes -= size;
+        frames[batch.count++] = {entry.protocol_frame, entry.position.revision};
+        position_ = entry.position;
+    }
+    return batch;
 }
 std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
     std::vector<std::string> channels, bool slot) {
@@ -1499,7 +1530,10 @@ void FeedWriteGuard::Finish() noexcept {
 
 void FeedTestAccess::SetWriteHook(Table& table, FeedTestHook* hook) {
     std::lock_guard lock(table.mutex_);
-    auto& registry = *table.store_->write_producers_;
+    SetWriteHook(*table.store_, hook);
+}
+void FeedTestAccess::SetWriteHook(ChunkStore& store, FeedTestHook* hook) {
+    auto& registry = *store.write_producers_;
     registry.hook_.store(hook, std::memory_order_release);
     for (auto* producer = registry.head_.load(std::memory_order_seq_cst); producer != nullptr; producer = producer->next)
         producer->hook = hook;

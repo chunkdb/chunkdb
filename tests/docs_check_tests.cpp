@@ -3,6 +3,7 @@
 // Usage: chunkdb_docs_check_test SOURCE_DIR
 
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -462,6 +463,72 @@ void ResetPasswordComesFromPage(const fs::path& source) {
 }
 
 #ifndef _WIN32
+void ReplicationCaptureExample(const fs::path& source) {
+    const auto examples = Examples(ReadText(source / "docs/REPLICATION_CAPTURE.md"));
+    assert(examples.size() == 1 && examples.front().kind == "shell");
+    const std::string& example = examples.front().code;
+    // Run the setup and parser from the checked example with controlled input.
+    const auto first_statement = example.find("\ncql \"$primary\" ");
+    const auto last_helper = example.rfind("\n}\n", first_statement);
+    assert(first_statement != std::string::npos && last_helper != std::string::npos);
+    const std::string checks = R"BASH(
+set -euo pipefail
+if (( BASH_VERSINFO[0] < 5 )); then exit 0; fi
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+export TMPDIR="$scratch/examples" EXAMPLE_SERVER="$scratch/server"
+mkdir "$TMPDIR"
+mkfifo "$scratch/hold"
+exec 8<>"$scratch/hold"
+cat >"$EXAMPLE_SERVER" <<'SERVER'
+#!/usr/bin/env bash
+set -eu
+while [[ $1 != --data-dir ]]; do shift; done
+name=${2##*/}
+if [[ $name == primary ]]; then port=41231; else port=41232; fi
+case $CAPTURE_TEST_MODE:$name in
+    exit:primary) IFS= read -r -u 8 ;;
+    exit:follower) printf 'stub follower startup failure\n'; exit 17 ;;
+    delay:*) sleep 6 ;;
+esac
+printf 'INFO ready to accept connections protocol=tcp host=127.0.0.1 port=%s tls=off\n' "$port"
+IFS= read -r -u 8
+SERVER
+chmod +x "$EXAMPLE_SERVER"
+
+startup="$1"$'\n''[[ $primary == 41231 && $follower == 41232 ]]'
+log_checks='[[ $(<"$root/primary.log") == *"port=41231 "* && $(<"$root/follower.log") == *"port=41232 "* ]]'
+CAPTURE_TEST_MODE=log bash -c "$startup"$'\n'"$log_checks"$'\n)' || fail 'missing on-disk server readiness logs'
+CAPTURE_TEST_MODE=delay bash -c "$startup"$'\n)' || fail 'quiet startup did not reach readiness'
+SECONDS=0
+if output=$(CAPTURE_TEST_MODE=exit bash -c "$startup"$'\n)' 2>&1) ||
+   [[ $output != *'follower exited during startup.'* || $output != *'stub follower startup failure'* ]] ||
+   (( SECONDS >= 10 )); then
+    fail "expected immediate follower startup failure, got: $output"
+fi
+
+copy="$2"$'\n''exec 3<"$1"; copy_value "*"'$'\n)'
+printf '*2\r\n$5\r\n\000\001\r\n\000\r\n_\r\n' >"$scratch/frame"
+bash -c "$copy" bash "$scratch/frame" >"$scratch/copy"
+cmp "$scratch/frame" "$scratch/copy"
+for type in '*' '%' '$'; do
+    printf '*1\r\n%s18446744073709551616\r\n' "$type" >"$scratch/frame"
+    if output=$(bash -c "$copy" bash "$scratch/frame" 2>&1) ||
+       [[ $output != *"Invalid RESP3 length: ${type}18446744073709551616"* ]]; then
+        fail "expected oversized RESP3 header to be rejected, got: $output"
+    fi
+done
+shopt -s nullglob
+leftovers=("$TMPDIR"/*)
+(( ${#leftovers[@]} == 0 )) || fail 'the capture example left temporary directories behind'
+)BASH";
+    const std::string command = "bash -c " + ShellQuote(checks) + " bash " +
+        ShellQuote(example.substr(0, first_statement)) + " " + ShellQuote(example.substr(0, last_helper + 3));
+    const int status = std::system(command.c_str());
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 std::set<int> OpenDescriptors() {
     std::set<int> open;
     for (int fd = 0; fd < 256; ++fd) {
@@ -564,6 +631,7 @@ int main(int argc, char** argv) {
     ResetPasswordComesFromPage(source);
 #ifndef _WIN32
     if (ProcessChecksSupported()) {
+        ReplicationCaptureExample(source);
         InitialPromptFailureReapsChild();
         ForkFailureNamesProcessLimit();
     }

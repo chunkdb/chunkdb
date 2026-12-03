@@ -223,7 +223,7 @@ void SetUnixMillisClockForTests(std::uint64_t (*clock)()) noexcept;
 // never consulted.
 #ifdef CHUNKDB_FAILPOINTS
 inline constexpr bool kFailpointsCompiled = true;
-enum class BarrierTestPoint { kLockContended, kBeforeSyncPause };
+enum class BarrierTestPoint { kBeforeLock, kLockContended, kBeforeSyncPause };
 // Each barrier takes the current callback at entry. Keep it alive until that barrier finishes.
 void SetBarrierHookForTests(const std::function<void(BarrierTestPoint)>* hook) noexcept;
 #else

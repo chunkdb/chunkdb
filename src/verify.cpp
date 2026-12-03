@@ -35,6 +35,9 @@
 #include "feed_prefix.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
+#include "replication_catalog_replay.hpp"
+#include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
@@ -698,12 +701,13 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
 
     std::optional<chunkdb::SharedDurabilityRecovery> shared_redo;
     if (store_manifest && (store_manifest->features.incompat & chunkdb::kFeatureSharedDurabilityLog) != 0U) {
-        const auto path = data_dir / chunkdb::kSharedDurabilityDirectory / chunkdb::kSharedDurabilitySegment;
+        const auto path = data_dir / chunkdb::kSharedDurabilityDirectory;
         ++counters->checked;
         try {
             shared_redo.emplace(data_dir, *store_geometry, store_manifest->store_id, store_manifest->features);
             if (shared_redo->has_torn_group())
-                Report(counters, false, "shared_durability_group_torn", path, "writer recovery will remove the last group");
+                Report(counters, false, "shared_durability_group_torn", shared_redo->active_path(),
+                    "writer recovery will remove the last group");
         } catch (const std::runtime_error& error) {
             Report(counters, true, "shared_durability_log_invalid", path, error.what());
             return;
@@ -1319,26 +1323,61 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (owner_scope) return;
     }
 
+    const auto replication_pending_path = data_dir / chunkdb::kReplicationGenesisFileName;
+    std::optional<chunkdb::ReplicationMembership> replication_pending;
+    if (Present(replication_pending_path)) {
+        ++counters->checked;
+        try {
+            if (!manifest) throw std::runtime_error("bootstrap decision has no valid data-directory manifest");
+            replication_pending = chunkdb::ReadReplicationDecision(data_dir, *manifest);
+            if (!replication_pending)
+                throw std::runtime_error("bootstrap decision disappeared during verification");
+            if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
+                throw std::runtime_error("bootstrap cut differs from the decided genesis");
+            Report(counters, false, "replication_recovery_pending", replication_pending_path,
+                "genesis decision requires a managed server start to finish bootstrap");
+        } catch (const std::exception& error) {
+            Report(counters, true, "replication_pending_invalid", replication_pending_path, error.what());
+        }
+    }
+    const auto replication_log_path = data_dir / chunkdb::kReplicationDirectoryLogName;
+    const auto replication_inventory_path = data_dir / chunkdb::kReplicationInventoryName;
+    const auto replication_apply_path = data_dir / chunkdb::kReplicationApplyName;
+    const auto replication_applied_path = data_dir / chunkdb::kReplicationAppliedName;
+    if ((manifest && manifest->replication_log_required) || Present(replication_log_path) ||
+            Present(replication_inventory_path) || Present(replication_apply_path) || Present(replication_applied_path)) {
+        ++counters->checked;
+        try {
+            if (!manifest) throw std::runtime_error("directory log has no valid data-directory manifest");
+            const auto log = chunkdb::ReplicationDirectoryLog::Read(data_dir, *manifest, replication_pending);
+            if (!log && Present(replication_apply_path))
+                throw std::runtime_error("apply decision requires a committed directory log");
+            if (!log && !manifest->replication_membership && !replication_pending)
+                throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
+            if (log)
+                chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
+            else
+                Report(counters, false, "replication_inventory_pending", replication_inventory_path,
+                    "genesis inventory requires a managed server start to finish publication");
+            if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
+                Report(counters, false, "replication_apply_pending", replication_log_path,
+                    "managed server startup must finish committed catalog replay");
+            }
+        } catch (const std::exception& error) {
+            Report(counters, true, "replication_log_invalid", replication_log_path, error.what());
+        }
+    }
+
     for (const auto& entry : chunkdb::backup_detail::DirectoryEntries(data_dir)) {
         const auto name = entry.path().filename().string();
         if (name == chunkdb::kDataDirManifestFileName || name == chunkdb::kBackupMarkerName || name == "tables" ||
             name == chunkdb::kMigrationsFileName || name == chunkdb::kMigrationPendingFileName || name == chunkdb::kFeaturePendingFileName ||
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
-            name == chunkdb::kTableSwapPendingFileName ||
+            name == chunkdb::kTableSwapPendingFileName || name == chunkdb::kReplicationGenesisFileName ||
+            name == chunkdb::kReplicationDirectoryLogName ||
+            name == chunkdb::kReplicationInventoryName || name == chunkdb::kReplicationApplyName ||
+            name == chunkdb::kReplicationAppliedName ||
             name.rfind(".chunkdb.lock", 0) == 0) {
-            continue;
-        }
-        if (name == chunkdb::kReplicationGenesisFileName) {
-            ++counters->checked;
-            try {
-                if (!manifest) throw std::runtime_error("bootstrap decision has no valid data-directory manifest");
-                if (!chunkdb::ReadReplicationDecision(data_dir, *manifest))
-                    throw std::runtime_error("bootstrap decision disappeared during verification");
-                Report(counters, false, "replication_recovery_pending", entry.path(),
-                    "genesis decision requires a managed server start to finish bootstrap");
-            } catch (const std::exception& error) {
-                Report(counters, true, "replication_pending_invalid", entry.path(), error.what());
-            }
             continue;
         }
         if (name == chunkdb::kCatalogRevisionFileName) {

@@ -35,6 +35,7 @@
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
 #include "server_bench_watch_clock.hpp"
+#include "server_bench_watch_delivery.hpp"
 #include "slot_watch.hpp"
 
 #ifdef _WIN32
@@ -52,6 +53,8 @@ constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
 using SocketHandle = int;
 constexpr SocketHandle kInvalidSocket = -1;
 #endif
+
+#include "tls_test_utils.hpp"
 
 namespace {
 
@@ -104,7 +107,7 @@ struct ExternalServerHarness {
             .block_bits = 16,
         },
         // Not empty: logins need user `bench` with this password.
-        const std::string& bench_password = "") {
+        const std::string& bench_password = "", bool tls = false) {
         data_dir = TempDataDir(suffix);
 
         catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(chunkdb::StoreConfig{
@@ -128,6 +131,12 @@ struct ExternalServerHarness {
             },
             catalog);
 
+        // The catalog creates the data directory during initialization.
+        const auto cert = data_dir / "server-cert.pem";
+        const auto key = data_dir / "server-key.pem";
+#ifdef CHUNKDB_WITH_OPENSSL
+        if (tls) chunkdb::test::WriteTestTlsFiles(cert, key);
+#endif
         server = std::make_unique<chunkdb::ChunkServer>(
             chunkdb::ServerConfig{
                 .host = "127.0.0.1",
@@ -137,9 +146,9 @@ struct ExternalServerHarness {
                 // Give SCRAM proof work a fixed budget in every build.
                 .client_io_timeout_ms = bench_password.empty() ? std::size_t{5000} : std::size_t{30000},
                 .max_pending_clients = 1024,
-                .tls_enabled = false,
-                .tls_cert_path = "",
-                .tls_key_path = "",
+                .tls_enabled = tls,
+                .tls_cert_path = tls ? cert.string() : "",
+                .tls_key_path = tls ? key.string() : "",
             },
             engine);
 
@@ -753,20 +762,62 @@ void TestPasswordPermissionsFollowOpenedFile() {
 }
 #endif
 
-void TestParseArgsChunksUriRejected() {
-    bool threw = false;
-    std::string message;
-    try {
-        (void)chunkdb::server_bench::ParseArgs({
-            "chunkdb_server_bench",
-            "--uri", "chunks://bench:secret@127.0.0.1:4242/",
-        });
-    } catch (const std::invalid_argument& e) {
-        threw = true;
-        message = e.what();
+void TestDepthOneHandoffOptions() {
+    using namespace chunkdb::server_bench;
+    for (const auto& flags : {
+        std::vector<std::string>{"bench", "--request-gap-ms", "10", "--pipeline", "2"},
+        std::vector<std::string>{"bench", "--request-gap-ms", "10", "--pipeline-burst"},
+        std::vector<std::string>{"bench", "--create-default", "--server-mode", "spawn"},
+        std::vector<std::string>{"bench", "--uri", "chunks://127.0.0.1:4242/"},
+        std::vector<std::string>{"bench", "--uri", "chunks://127.0.0.1:4242/", "--tls-ca-file", "ca.pem", "--pipeline", "2"},
+        std::vector<std::string>{"bench", "--tls-ca-file", "ca.pem"},
+    }) {
+        bool rejected = false;
+        try { (void)ParseArgs(flags); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
     }
-    assert(threw);
-    assert(message.find("chunks:// is not supported by chunkdb_server_bench yet") != std::string::npos);
+#ifndef CHUNKDB_WITH_OPENSSL
+    bool refused = false;
+    try { (void)ParseArgs({"bench", "--uri", "chunks://127.0.0.1:4242/", "--tls-ca-file", "ca.pem"}); }
+    catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()) == "chunks:// requires a build with OpenSSL support";
+    }
+    assert(refused);
+#endif
+}
+
+void TestDepthOneHandoffWorkloads() {
+    using namespace chunkdb::server_bench;
+    for (const bool tls : {false, true}) {
+#ifndef CHUNKDB_WITH_OPENSSL
+        if (tls) continue;
+#endif
+        ExternalServerHarness harness("handoff", chunkdb::GeometryConfig{
+            .large_chunk_width_chunks = 8, .large_chunk_height_chunks = 8,
+            .chunk_width_blocks = 16, .chunk_height_blocks = 16, .block_bits = 16,
+        }, "", tls);
+        harness.catalog->Drop("default");
+        const std::string uri = std::string(tls ? "chunks://" : "chunk://") +
+            "127.0.0.1:" + std::to_string(harness.port) + "/";
+        std::vector<std::string> flags{"bench", "--uri", uri, "--create-default", "--clients", "1",
+            "--requests", "8", "--keyspace", "32", "--tests", "world,canvas,simulation"};
+        if (tls) {
+            flags.push_back("--tls-ca-file");
+            flags.push_back((harness.data_dir / "server-cert.pem").string());
+        } else {
+            flags.push_back("--request-gap-ms");
+            flags.push_back("10");
+        }
+        const auto report = Run(ParseArgs(flags));
+        assert(report.tls == tls && report.request_gap_ms == (tls ? 0U : 10U));
+        assert(report.results.size() == 3U);
+        for (const auto& result : report.results) {
+            assert(result.completed_requests == 8U && result.completed_blocks > 0U && result.max_in_flight == 1U);
+            if (!tls) assert(result.duration_s >= 0.070);
+        }
+        const auto json = RenderJsonReport(report);
+        assert(json.find(tls ? "\"tls_version\":\"1.3\"" : "\"request_gap_ms\":10") != std::string::npos);
+    }
 }
 
 void TestExternalModeDoesNotSpawn() {
@@ -1525,6 +1576,7 @@ void TestWatchDeliveryMeasure() {
         assert(json.find("\"watch_delivery\":\"measure\"") != std::string::npos);
         assert(json.find("\"watchers\":[{\"index\":0,\"slot\":" + std::string(slots ? "true" : "false")) != std::string::npos);
         assert(json.find("\"lag_revisions_at_end\":") != std::string::npos);
+        assert(json.find("\"commit_lag_p99_ms\":") != std::string::npos);
         for (const auto& result : report.results) {
             assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s >= 0.0);
 #ifdef __linux__
@@ -1677,6 +1729,12 @@ void TestEnabledBenchmarkOptions() {
     assert(ordinary.find("ownership_cycles") == std::string::npos);
     for (const auto& flags : {std::vector<std::string>{"bench", "--with", "wrong"},
                             {"bench", "--watch-mode", "wrong"}, {"bench", "--watch-mode", "chunks"},
+                            {"bench", "--track-write-delivery", "--pipeline", "2"},
+                            {"bench", "--track-write-delivery", "--watch", "default:2", "--watch-delivery", "measure"},
+                            {"bench", "--server-mode", "spawn", "--watch-stage-timing", "--track-write-delivery"},
+                            {"bench", "--server-mode", "spawn", "--watch-stage-timing", "--track-write-delivery",
+                                "--watch", "default:1:slots", "--watch-delivery", "measure"},
+                            {"bench", "--watch-stage-timing", "--track-write-delivery", "--watch", "default", "--watch-delivery", "measure"},
                             {"bench", "--tests", "takeover"}}) {
         bool failed = false;
         try { (void)chunkdb::server_bench::ParseArgs(flags); }
@@ -1996,6 +2054,90 @@ void TestWatchCompletedWriteCut() {
     assert(quiet.results.front().completed_requests == 1U && quiet.results.front().watch_changes == 0U);
 }
 
+void TestWatchWriteAuditDetectsMissingBatch() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::detail::DeliveryClock;
+    using chunkdb::server_bench::detail::WatchWriteAudit;
+    WatchWriteAudit audit(67U);
+    const DeliveryClock::time_point sent{};
+    audit.Write(0U, 7U, sent); // No-op returning a version from the fill.
+    for (std::size_t i = 1U; i <= 65U; ++i) audit.Write(i, 8U + i, sent);
+    audit.Write(66U, 73U, sent + 30ms); // A no-op returns the final mutation's version.
+    audit.Receive(65U, 73U, sent + 31ms); // The watch missed 64 revisions but reached the frontier.
+    const auto report = audit.Summarize(7U);
+    assert(report.expected_changes == 65U && report.matched_changes == 1U);
+    assert(report.send_lag_samples == 1U && std::abs(report.send_lag_p50_ms - 31.0) < 0.001);
+}
+
+void TestWatchCatchUpLatchesFirstArrival() {
+    using namespace std::chrono_literals;
+    using chunkdb::server_bench::detail::DeliveryClock;
+    using chunkdb::server_bench::detail::WatchFrontierLag;
+    WatchFrontierLag lag;
+    const DeliveryClock::time_point writes_end{};
+    lag.Sample(3U, 7U, writes_end);
+    lag.Advance(5U, writes_end + 100ms);
+    lag.Advance(8U, writes_end + 200ms); // Progress or an unrelated revision may cross the target.
+    lag.Advance(9U, writes_end + 1200ms);
+    assert(lag.revisions() == 4U && std::abs(lag.catch_up_s() - 0.2) < 0.0001);
+}
+
+void TestExactWatchCommitLag() {
+    using namespace chunkdb::server_bench;
+    detail::CommitLagSamples lag(4U);
+    WatcherResult result;
+    lag.Summarize(result);
+    assert(result.commit_lag_samples == 0U && result.commit_lag_percentile_samples == 0U);
+    assert(result.commit_lag_p50_ms == 0.0 && result.commit_lag_p99_ms == 0.0);
+    for (const double sample : {781.75, 415.25, 476.5, 431.25}) lag.Add(sample);
+    lag.Add(2300.0); // Beyond the fixed sample budget.
+    lag.Summarize(result);
+    assert(result.commit_lag_samples == 5U && result.commit_lag_percentile_samples == 4U);
+    assert(std::abs(result.commit_lag_p50_ms - 453.875) < 0.0001);
+    assert(std::abs(result.commit_lag_p99_ms - 772.5925) < 0.0001);
+}
+
+void TestTrackedWatchDelivery() {
+    using namespace chunkdb::server_bench;
+    auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--clients", "2", "--requests", "2",
+        "--tests", "set", "--keyspace", "1", "--watch", "default", "--watch-delivery", "measure", "--track-write-delivery"});
+    args.log_level = chunkdb::LogLevel::kWarn;
+    const auto check_delivery = [](const BenchmarkReport& report) {
+        const auto& watch = report.results.front().watchers.at(0);
+        assert(report.track_write_delivery && watch.resyncs == 0U && watch.changes > 0U && watch.write_delivery);
+        const auto& delivery = *watch.write_delivery;
+        assert(delivery.expected_changes == watch.changes && delivery.matched_changes == watch.changes);
+        assert(delivery.send_lag_samples == watch.changes);
+    };
+    const auto set = Run(args);
+    check_delivery(set);
+    // Both clients send the same block value. Only one creates a revision.
+    assert(set.results.front().completed_requests == 2U && set.results.front().watchers.front().changes == 1U);
+    const auto json = RenderJsonReport(set);
+    assert(json.find("\"write_delivery\":{\"expected_changes\":1,\"matched_changes\":1") != std::string::npos);
+    assert(!set.watch_stage_timing && set.results.front().watchers.front().write_delivery->stages.empty());
+
+    args.tests = {Scenario::kWorld};
+    args.keyspace = 32U;
+    args.requests = 120U;
+    args.watch_stage_timing = true;
+    const auto world = Run(args);
+    check_delivery(world); // Exercises TAG after the SET CHUNK payload parameter.
+    const auto& watch = world.results.front().watchers.front();
+    assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 12U);
+    for (const auto& stage : watch.write_delivery->stages) assert(stage.samples == watch.changes);
+    assert(RenderJsonReport(world).find("\"write_reply_to_cut\":{\"samples\":") != std::string::npos);
+    const auto& mix = world.results.front().request_mix;
+    assert(std::any_of(mix.begin(), mix.end(), [](const auto& entry) { return entry.first == "set_chunk" && entry.second > 0U; }));
+
+    args.watch_stage_timing = false;
+    args.watch_slots = true;
+    args.durability_mode = "fsync-wal";
+    const auto slot = Run(args);
+    check_delivery(slot);
+    assert(slot.results.front().watchers.front().slot);
+}
+
 void TestCompatibleWatchReplies() {
     const std::string epoch(32, 'a');
     const std::string map = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:0\r\n";
@@ -2027,7 +2169,11 @@ void TestCompatibleWatchReplies() {
     const auto& watchers = measured->results.front().watchers;
     assert(watchers.size() == 1U && !watchers.front().slot && watchers.front().resyncs == 1U);
     assert(watchers.front().changes == 1U && watchers.front().other == 1U && watchers.front().events == 3U);
-    assert(chunkdb::server_bench::RenderJsonReport(*measured).find("\"resyncs\":1,") != std::string::npos);
+    assert(watchers.front().commit_lag_samples == 1U && watchers.front().commit_lag_percentile_samples == 1U);
+    assert(watchers.front().commit_lag_p50_ms > 0.0 && watchers.front().commit_lag_p50_ms == watchers.front().commit_lag_p99_ms);
+    const auto measured_json = chunkdb::server_bench::RenderJsonReport(*measured);
+    assert(measured_json.find("\"resyncs\":1,") != std::string::npos);
+    assert(measured_json.find("\"commit_lag_percentile_samples\":1,") != std::string::npos);
     TestScriptedWatch(map + later_change + resync, false, true, false, "", "", "resync went backwards", "", "measure");
     TestScriptedWatch(map + ">5\r\n$6\r\nresync\r\n$32\r\n" + std::string(32, 'b') + "\r\n:1\r\n_\r\n_\r\n",
         false, true, false, "", "", "invalid watch resync", "", "measure");
@@ -2052,6 +2198,14 @@ void TestCompatibleWatchReplies() {
     TestScriptedWatch(map + ">4\r\n$8\r\nprogress\r\n$32\r\n" + epoch + "\r\n:0\r\n(184467440737095516160000\r\n", false, false);
     TestScriptedWatch(map + ">2\r\n$7\r\nunknown\r\n%1\r\n$6\r\nfuture\r\n*2\r\n"
         "(184467440737095516160000\r\n*-1\r\n", false, false);
+    // A bulk spans receive buffers and is followed by another complete push.
+    // Place newlines and NULs in the bulk to exercise byte-counted parsing.
+    auto payload = std::string(20000U, '\0');
+    payload.replace(16380U, 2U, "\r\n");
+    const auto batched = TestScriptedWatch(map + ">2\r\n$7\r\nunknown\r\n$20000\r\n" + payload +
+        "\r\n" + later_change, false, false, false, "", "", "", "", "measure");
+    assert(batched && batched->results.front().watchers.front().changes == 1U);
+    assert(batched->results.front().watchers.front().other == 1U);
     TestScriptedWatch("%3\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551615\r\n"
         "$7\r\nunknown\r\n*2\r\n*-1\r\n$-1\r\n", false, false);
     TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n",
@@ -2261,7 +2415,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     TestPasswordPermissionsFollowOpenedFile();
 #endif
-    TestParseArgsChunksUriRejected();
+    TestDepthOneHandoffOptions();
+    TestDepthOneHandoffWorkloads();
     TestExternalModeDoesNotSpawn();
     TestExternalModeLogsIn();
     TestSpawnModeWithUser();
@@ -2298,6 +2453,10 @@ int main(int argc, char** argv) {
     TestRetargetedTableDoesNotLoseItsSlot();
     TestWorkerLaunchFailureCleansSlots();
     TestWatchCompletedWriteCut();
+    TestWatchWriteAuditDetectsMissingBatch();
+    TestWatchCatchUpLatchesFirstArrival();
+    TestExactWatchCommitLag();
+    TestTrackedWatchDelivery();
     TestWatchCountAndSlots();
     TestCpuCounterDeltas();
     TestWatchDeliveryMeasure();

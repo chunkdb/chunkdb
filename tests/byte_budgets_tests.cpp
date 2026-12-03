@@ -31,7 +31,9 @@
 #include "chunk_store_internal.hpp"
 #include "feed_protocol.hpp"
 #include "maintenance_pool.hpp"
+#include "shared_durability_log.hpp"
 #include "store_manifest.hpp"
+#include "table_stats.hpp"
 #include "txn_test_utils.hpp"
 
 namespace {
@@ -845,6 +847,36 @@ void IncompleteDiskScanKeepsRefusal() {
 #endif
 }
 
+void SharedLogBytesCountAgainstTableLimit() {
+    Fixture f;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4 WITH max_disk_bytes = 1048576") == "+OK\r\n");
+    const auto table = f.catalog->Require("t");
+    const auto table_dir = table->Acquire()->store().data_dir();
+    f.catalog->SampleDisk();
+    Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
+    const auto usage = [&] {
+        const auto lease = table->Acquire();
+        const auto& store = lease->store();
+        return ReadTableFileUsage(table_dir, "t", store.geometry(), store.store_id(), /*include_totals=*/true);
+    };
+    const auto before = usage();
+    // Catalog admission comes separately. Exercise the sampler on the exact
+    // nested path a marked table will use.
+    const auto log_dir = table_dir / kSharedDurabilityDirectory;
+    assert(std::filesystem::create_directory(log_dir));
+    const auto segment = log_dir / kSharedDurabilitySegment;
+    std::ofstream(segment, std::ios::binary).close();
+    std::filesystem::resize_file(segment, 1048576U);
+    const auto after = usage();
+    assert(after.files == before.files + 1U && after.bytes == before.bytes + 1048576U);
+    f.catalog->SampleDisk();
+    Expect(f.Run("SET BLOCK 0 0 IN t n=2"), "-ERR DISK_FULL reason=max_disk_bytes table=t used=");
+    assert(std::filesystem::remove(segment));
+    f.catalog->SampleDisk();
+    Expect(f.Run("SET BLOCK 0 0 IN t n=2"), ":");
+}
+
 // ENOSPC appending a WAL batch: the write that hit it answers DISK_FULL and
 // is not applied, the WAL keeps no part of it, and earlier acknowledged
 // writes stay (in relaxed mode in the batch, which a later flush retries).
@@ -933,7 +965,6 @@ int main() {
     CheckpointGrowthQueuesEviction(true);
     BarrierSyncFailureFailsClosed();
     QueuedBarrierObservesSyncFailure();
-    BarrierFailureBeforePauseKeepsAcknowledgedWrite();
     BarrierBatchSyncFailureFailsClosed();
     MultiTableBarrierFailures("FLUSH WAL", false);
     MultiTableBarrierFailures("FLUSH WAL", true);
@@ -958,6 +989,8 @@ int main() {
     DiskFloor();
     TableMaxDiskBytes();
     IncompleteDiskScanKeepsRefusal();
+    SharedLogBytesCountAgainstTableLimit();
+    BarrierFailureBeforePauseKeepsAcknowledgedWrite();
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) {
         WalAppendNoSpace(mode);
         CheckpointNoSpace(mode);

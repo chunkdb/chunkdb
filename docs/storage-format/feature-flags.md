@@ -23,7 +23,7 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x1000` | `secondary_indexes` | Directory records explicit index activation. Tables with index definitions record option 17 or 18. |
 | `0x2000` | `catalog_apply` | Directory owns `chunkdb.follow`, the durable upstream position for APPLY CATALOG. |
 | `0x4000` | `wal_archive_time` | Directory owns the durable time floor for certified WAL archive bounds. |
-| `0x8000` | `quorum_failover` | Directory owns managed genesis and membership. Bootstrap activates it explicitly and fences mutations. |
+| `0x8000` | `quorum_failover` | Directory owns managed genesis, membership, the checked log and the sealed genesis inventory. Bootstrap activates it explicitly and fences mutations. |
 | `0x10000` | `shared_durability_log` | A table owns its [shared durability log](shared-durability-log.md). Writer admission is limited to explicitly prepared standalone synced tables. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.

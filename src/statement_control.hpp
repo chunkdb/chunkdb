@@ -100,6 +100,10 @@ class ScopedStatementControl {
     StatementControl* previous_;
 };
 
+namespace detail {
+extern thread_local constinit StatementControl* current_statement;
+}
+
 void CheckStatementCancellation();
 void EnterStatementDecision();
 // Reports the current statement's progress; does nothing outside a statement.
@@ -108,4 +112,6 @@ void ReportStatementProgress(const StatementProgress& progress);
 [[nodiscard]] std::stop_token StatementStopToken();
 [[nodiscard]] std::unique_lock<RegularChunkMutex> LockStatementChunk(RegularChunkMutex& mutex);
 [[nodiscard]] std::shared_lock<RegularChunkMutex> LockStatementChunkShared(RegularChunkMutex& mutex);
+// Enter the statement-aware wait after a failed try_lock_shared().
+[[nodiscard]] std::shared_lock<RegularChunkMutex> WaitStatementChunkShared(RegularChunkMutex& mutex);
 }  // namespace chunkdb

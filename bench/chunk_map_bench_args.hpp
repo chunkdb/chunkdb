@@ -39,7 +39,7 @@ inline constexpr char kUsage[] =
     "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
     "  --keep-data      keep the benchmark workspace\n"
     "  --mixed-3d       run the warm windows with 8x3x4 large chunks and nonzero z\n"
-    "  --lookup-breakdown     time the one-chunk map hits and coordinate hashers\n"
+    "  --lookup-breakdown     time one-chunk read stages, map hits and coordinate hashers\n"
     "  --lookup-query-hash    time query hashes and bucket probes with --lookup-breakdown\n"
     "  --replica-hash-seed N  replay a replica map seed with --lookup-breakdown\n"
     "  --lookup-seed N       compare in-memory registry layouts on this seed (repeat for a fixed list)\n";

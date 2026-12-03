@@ -25,6 +25,10 @@ class CommitOwnerStoreAdmission;
 struct CommitOwnerBootstrapDecision;
 struct CommitGroupRecoveryNativeProofs;
 
+#ifdef CHUNKDB_FAILPOINTS
+void SetRecoveryIdInventoryRecheckObserverForTests(std::function<void()> observer);
+#endif
+
 struct CommitOwnerRootArtifact {
     CommitOwnerObjectRef reference;
     CommitOwnerRoot value;
@@ -38,8 +42,11 @@ struct CommitOwnerSelectedObservation {
     CommitOwnerMemberValue member{};
     std::optional<CommitOwnerObservation> capsule{};
 };
-using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&,
-    const std::function<void(const CommitGroupDecision&)>&)>;
+// A retired decision comes from a seal without a certified journal decision.
+using CommitOwnerDecisionVisitor = std::function<void(const CommitGroupDecision&, bool retired)>;
+// The optional entry requests the additional retained-ID decision proof.
+using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&, const CommitIdEntry*,
+    const CommitOwnerDecisionVisitor&)>;
 // A zero ceiling denotes an owner without a selected counter. Otherwise the
 // witness binds the native file generation, extent and complete record bytes.
 struct CommitOwnerCounterProof {
@@ -171,7 +178,10 @@ class CommitOwnerArtifactIo {
         const CommitOwnerRoot& root, std::string_view table, const CommitOwnerCoverageKey& key,
         const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerMemberValue&)>& verify_decision) const;
     void VerifyCoverageOwnership(const CommitOwnerRoot& root) const;
-    void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision) const;
+    void WithRecoveryIdInventory(const CommitOwnerRoot& root,
+        const std::function<void(const CommitIdInventoryHeader&, std::span<const std::uint8_t>)>& verify) const;
+    void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision,
+        const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> id_bytes) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,
