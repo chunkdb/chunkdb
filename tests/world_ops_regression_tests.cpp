@@ -2264,6 +2264,7 @@ void TestReportsPersistentRelaxedCheckpointError(bool background) {
     config.background_maintenance = !background;
     config.background_relaxed_checkpoints = background;
     config.checkpoint_update_interval = 1U;
+    config.measure_io_phases = true;
     chunkdb::ChunkStore store(config);
     constexpr const char* failpoint = "CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE";
     for (const auto bits : {"11111", "00001", "10001", "01010"}) {
@@ -2272,22 +2273,54 @@ void TestReportsPersistentRelaxedCheckpointError(bool background) {
         if (background) chunkdb::BackupTestAccess::WaitForMaintenance(store);
     }
     const auto version = store.GetChunkVersion(0, 0);
-    const auto expect_disk_error = [&] {
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal_bytes = ReadFileBytes(wal);
+    assert(!wal_bytes.empty());
+    const auto expect_disk_error = [&](const auto& mutate) {
         bool refused = false;
         try {
-            store.SetBlockBits(0, 0, "10011");
+            mutate();
         } catch (const std::system_error& error) {
             refused = error.code() == std::errc::no_space_on_device;
         }
         assert(refused && store.GetChunkVersion(0, 0) == version && store.GetBlockBits(0, 0) == "01010");
         if (background) chunkdb::BackupTestAccess::WaitForMaintenance(store);
     };
-    {
+    const auto expect_persistent_error = [&](const auto& mutate) {
         ScopedEnv fail(failpoint, "1");
-        expect_disk_error();
+        const auto before = store.RuntimeStats();
+        expect_disk_error(mutate);
+        assert(ReadFileBytes(wal) == wal_bytes);
+        if (background) {
+            const auto after = store.RuntimeStats();
+            assert(after.background_checkpoint_attempts == before.background_checkpoint_attempts + 1U);
+            assert(after.background_checkpoint_failures == before.background_checkpoint_failures + 1U);
+            assert(after.inline_checkpoint_us == 0U);
+        }
+    };
+    const auto ordinary_write = [&] { store.SetBlockBits(0, 0, "10011"); };
+    expect_persistent_error(ordinary_write);
+    if (background) {
+        const auto change = [](chunkdb::ChunkState& state) { chunkdb::BitCodec::WriteBits(state.payload, 0, "10011"); };
+        auto changed = store.ReadChunkState(0, 0);
+        change(changed);
+        expect_persistent_error([&] {
+            (void)store.CasChunkStateBytes(0, 0, version, changed.payload, changed.presence_bitmap);
+        });
+        expect_persistent_error([&] {
+            (void)store.ApplyChunkBatch(0, 0, true, version, {{.set = true, .x = 0, .y = 0, .bits = "10011"}});
+        });
+        expect_persistent_error([&] { (void)store.WriteChunkState({0, 0}, changed, version); });
+        expect_persistent_error([&] { (void)store.TransformChunkState({0, 0}, version, false, change); });
+        expect_persistent_error([&] {
+            auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+            auto state = store.ReadChunkStateAt(*snapshot, {0, 0});
+            change(state);
+            (void)store.CommitTransaction(*snapshot, {{0, 0}}, {{.coord = {0, 0}, .state = std::move(state)}});
+        });
+        expect_disk_error(ordinary_write);  // This request schedules a successful retry.
     }
-    if (background) expect_disk_error();  // This request schedules a successful retry.
-    store.SetBlockBits(0, 0, "10011");
+    ordinary_write();
     assert(store.GetBlockBits(0, 0) == "10011");
 }
 

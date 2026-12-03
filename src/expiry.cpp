@@ -92,7 +92,7 @@ std::size_t ChunkStore::ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLa
 #ifdef CHUNKDB_FAILPOINTS
     if (auto* hook = expiry_decide_hook_for_tests.load(std::memory_order_acquire)) hook();
 #endif
-    return WithSecondaryIndexMutation([&]<bool Indexed>() -> std::size_t {
+    const auto expire = [&]<bool Indexed>() -> std::size_t {
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);
         // The sweep shares the pool with queued checkpoints. Leave the
@@ -109,7 +109,16 @@ std::size_t ChunkStore::ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLa
         auto var_update = VarUpdateForState(chunk->vars, presence);
         (void)ApplyChunkStateLocked<Indexed>(coord, chunk, std::move(payload), std::move(presence), std::move(var_update));
         return expired.size();
-    });
+    };
+    if (auto* indexes = secondary_indexes_.get()) {
+        // A writer holding staging may be waiting for a checkpoint queued
+        // behind this expiry turn. Leave the chunk for the next sweep.
+        const std::unique_lock admission(indexes->staging, std::try_to_lock);
+        if (!admission.owns_lock()) return 0U;
+        if (SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+        return expire.template operator()<true>();
+    }
+    return expire.template operator()<false>();
 }
 
 }  // namespace chunkdb

@@ -212,6 +212,13 @@ void StatementMutex::lock() {
     catch (const StatementStoppedError&) { changed_.notify_all(); throw; }
     locked_ = true;
 }
+bool StatementMutex::try_lock() {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || locked_) return false;
+    CheckStatementCancellation();
+    locked_ = true;
+    return true;
+}
 void StatementMutex::unlock() noexcept {
     { std::lock_guard lock(mutex_); locked_ = false; }
     changed_.notify_all();
