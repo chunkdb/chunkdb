@@ -440,7 +440,7 @@ void TestRetirementRetriesWithoutWrites(const char* fault, std::uint64_t native_
     PrepareMarkedStore(config);
     SmallSegments small;
     ChunkStore store(config);
-    const auto log_dir = Segment(config).parent_path();
+    const auto log_dir = store.data_dir() / kSharedDurabilityDirectory;
     unsigned directory_syncs = 0U;
     SetDirectorySyncObserverForTests([&](const auto& path) {
         if (path == log_dir) ++directory_syncs;
@@ -461,6 +461,48 @@ void TestRetirementRetriesWithoutWrites(const char* fault, std::uint64_t native_
     assert(directory_syncs == 4U);
     assert(store.RuntimeStats().wal_barriers == native_barriers);
     assert(store.GetBlockBits(0, 0) == kBefore);
+}
+
+void TestSuccessorHeaderNoSpaceKeepsActiveSegment() {
+    test::ScopedTempDir dir("chunkdb-shared-log-successor-no-space");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        SmallSegments small;
+        std::atomic<unsigned> attempts{0U};
+        std::promise<void> retry_entered, release_retry;
+        auto retry = retry_entered.get_future();
+        auto resume = release_retry.get_future();
+        const std::function<void()> pause_retry = [&] {
+            if (attempts.fetch_add(1U) != 1U) return;
+            retry_entered.set_value();
+            resume.wait();
+        };
+        ChunkStore store(config);
+        const auto original_cut = LoadFile(Settled(config));
+        txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_HEADER_ENOSPC_ONCE", "1");
+        MaintenanceTurn turns(2U);
+        SetBarrierBeforeLockHookForTests(&pause_retry);
+        store.SetBlockBits(0, 0, kBefore);
+        // Stop the retry before it can publish, so this write must use the
+        // original segment after the partial temporary header was removed.
+        assert(retry.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        assert(LoadFile(Settled(config)) == original_cut);
+        for (const auto& entry : std::filesystem::directory_iterator(Segment(config).parent_path()))
+            assert(!entry.path().filename().string().starts_with(kSecondSegment));
+        const auto old_size = std::filesystem::file_size(Segment(config));
+        store.SetBlockBits(4, 0, kAfter);
+        assert(std::filesystem::file_size(Segment(config)) > old_size);
+        assert(store.GetBlockBits(4, 0) == kAfter);
+        release_retry.set_value();
+        turns.Wait();
+        SetBarrierBeforeLockHookForTests(nullptr);
+        assert(!std::filesystem::exists(Segment(config)));
+        assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSegmentHeader);
+    }
+    ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == kBefore);
+    assert(reopened.GetBlockBits(4, 0) == kAfter);
 }
 
 void TestStaleReclamationSkipsNativeBarrier() {
@@ -498,11 +540,11 @@ void TestSmallLogCloseSyncsNativeWal() {
     const auto config = Config(dir.path());
     PrepareMarkedStore(config);
     unsigned synced = 0U;
-    const auto wal = Wal(config, 0);
     {
         ChunkStore store(config);
         store.SetBlockBits(0, 0, kBefore);
-        SetFileSyncObserverForTests([&](const auto& path) { if (path == wal) ++synced; });
+        const auto wal = ChunkWalPath(store.data_dir(), store.geometry(), store.geometry().BlockToChunk(0, 0));
+        SetFileSyncObserverForTests([&synced, wal](const auto& path) { if (path == wal) ++synced; });
     }
     SetFileSyncObserverForTests({});
     assert(synced == 1U);
@@ -1140,6 +1182,7 @@ int main(int argc, char** argv) {
         TestOfflineVerifier();
         TestInvalidSettledPrefix();
         TestSegmentRetirement();
+        TestSuccessorHeaderNoSpaceKeepsActiveSegment();
         TestStaleReclamationSkipsNativeBarrier();
         TestSmallLogCloseSyncsNativeWal();
         for (const auto* fault : {"CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE",

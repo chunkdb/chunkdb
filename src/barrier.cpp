@@ -915,7 +915,10 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode) {
                 return std::nullopt;
             }
         } catch (const SyncFailedError& error) {
-            fail_sync(error);
+            // Syncing the unpublished successor's temporary file can fail
+            // without compromising the active stream or its durable prefix.
+            if (durability_poisoned_.load(std::memory_order_acquire)) fail_sync(error);
+            throw;
         }
     }
 

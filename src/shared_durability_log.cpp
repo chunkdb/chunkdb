@@ -897,20 +897,32 @@ bool SharedDurabilityLog::BeginReclamation() {
 
     std::unique_lock lock(mutex_);
     rotation_waiting_ = true;
+    std::filesystem::path successor;
+    bool rename_attempted = false;
+    bool successor_published = false;
     bool rotated = false;
+    std::exception_ptr rotation_failure;
     try {
         completed_.wait(lock, [this] { return !leader_active_; });
         if (failure_) std::rethrow_exception(failure_);
         if (end_ >= segment_target_) {
             if (segment_ == std::numeric_limits<std::uint64_t>::max()) BadLog(path_, "segment numbers exhausted");
             const auto next = segment_ + 1U;
-            auto successor = SegmentPath(directory_, next);
+            successor = SegmentPath(directory_, next);
             (void)CleanupAtomicTmpArtifacts(successor);
             // Exclusive ownership and recovery admission guarantee the name
             // is free. Publish a checked header before the active segment id.
-            AtomicWrite(successor, SegmentHeader(epoch_, dims_, next), true, true, nullptr,
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE", false, [] {
+            const auto header = SegmentHeader(epoch_, dims_, next);
+            AtomicWriteStream(successor, [&](const AtomicFileSink& sink) {
+                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_HEADER_ENOSPC_ONCE")) {
+                    sink(std::span(header).first(header.size() / 2U));
+                    throw BuildErrnoError("write shared durability successor header to", successor, ENOSPC);
+                }
+                sink(header);
+            }, true, true, &successor_published,
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE", false, [&] {
                     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE");
+                    rename_attempted = true;
                 }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false,
                 "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE");
@@ -932,16 +944,25 @@ bool SharedDurabilityLog::BeginReclamation() {
             rotated = true;
         }
     } catch (const std::exception&) {
-        // Publication may already name the successor. Never append to the
-        // old stream after a failed rotation or let a queued writer do so.
-        fenced_.store(true, std::memory_order_release);
-        failure_ = std::current_exception();
-        pending_ = nullptr;
-        pending_end_ = &pending_;
+        rotation_failure = std::current_exception();
+        if (rename_attempted && !successor_published) {
+            // In particular, Windows can report a close error after renaming.
+            // Only a confirmed absent name permits further appends to the old segment.
+            std::error_code error;
+            const auto status = std::filesystem::symlink_status(successor, error);
+            successor_published = error ? error != std::errc::no_such_file_or_directory
+                                        : status.type() != std::filesystem::file_type::not_found;
+        }
+        if (successor_published) {
+            fenced_.store(true, std::memory_order_release);
+            failure_ = rotation_failure;
+            pending_ = nullptr;
+            pending_end_ = &pending_;
+        }
     }
     rotation_waiting_ = false;
     completed_.notify_all();
-    if (failure_) std::rethrow_exception(failure_);
+    if (rotation_failure) std::rethrow_exception(rotation_failure);
     return rotated;
 }
 
