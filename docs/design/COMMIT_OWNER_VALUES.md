@@ -131,8 +131,8 @@ Internal recovery reads the selected name through the pinned native owner direct
 
 ## Remaining native admission and tests
 
-The native closure still needs pinned complete source reads, streamed journal/seal/ID admission, complete tree traversal and both-direction owner joins.
-Its original table/schema inventory, full WAL discovery, rollback planning, pending replacement and restore provenance remain separate prerequisites.
+The [joined recovery pass](COMMIT_GROUP_COORDINATOR.md#recovery-inputs) consumes these values for managed checkpoints, rollback and feed edges, retained IDs and observations.
+Native transition participants and history-only epoch inventories still need checked payloads and artifact readers. Whole-group rollback planning and crash-safe replacement also remain separate prerequisites.
 No constructor ticket, writer permit or recovery capability can be constructed from these codec results.
 
 Tests cover golden layouts, both dimensions and negative coordinates, every truncation cut, appended bytes, reserved fields, unknown kinds, checksums and wrong scope/generation/key bindings.

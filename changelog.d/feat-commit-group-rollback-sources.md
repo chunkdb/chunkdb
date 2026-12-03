@@ -1,0 +1,1 @@
+- Join private commit-group recovery evidence across managed tables, including selected rollback and feed owners, retained IDs, checkpointed dependencies and sealed decisions. (#136)

@@ -11,7 +11,7 @@ To save a [backup stream](durability/backup-and-name-changes.md), the receiver n
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
 - [Message durability](durability/messages.md)
 - [Write tag durability](durability/write-tags.md)
-- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery) · [Retained-ID ownership](durability/transaction-inputs.md#retained-id-ownership)
+- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery) · [Retained-ID ownership](durability/transaction-inputs.md#retained-id-ownership) · [Joined recovery evidence](durability/transaction-inputs.md#joined-recovery-evidence)
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
 - [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)

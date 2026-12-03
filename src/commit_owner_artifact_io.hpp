@@ -47,6 +47,11 @@ using CommitOwnerDecisionVisitor = std::function<void(const CommitGroupDecision&
 // The optional entry requests the additional retained-ID decision proof.
 using CommitOwnerDecisionProof = std::function<void(const CommitOwnerGroupValue&, const CommitIdEntry*,
     const CommitOwnerDecisionVisitor&)>;
+struct CommitOwnerCheckpointVisitors {
+    std::function<void(const CommitOwnerGroupValue&, const CommitGroupDecision&)> group{};
+    std::function<void(const CommitOwnerMemberKey&)> checkpoint{};
+    std::function<void(const CommitOwnerMemberKey&, const CommitOwnerObjectRef&)> observation{};
+};
 // A zero ceiling denotes an owner without a selected counter. Otherwise the
 // witness binds the native file generation, extent and complete record bytes.
 struct CommitOwnerCounterProof {
@@ -157,6 +162,7 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] CommitOwnerCounterProof ReadCounter(const CommitOwnerRoot& root) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
         const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
+    [[nodiscard]] crypto::Sha256Digest ReadRecoveryTableBinding() const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member) const;
     // Replay one coordinate through its last required changed member in
@@ -170,6 +176,8 @@ class CommitOwnerArtifactIo {
         const CommitGroupWalFrameVisitor& require_group) const;
     [[nodiscard]] std::optional<CommitOwnerSelectedObservation> ReadSelectedObservation(
         const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const;
+    [[nodiscard]] CommitOwnerObservation ReadRecoveryObservation(const CommitOwnerRoot& root,
+        const CommitOwnerMemberKey& key, const CommitOwnerObjectRef& admitted_ref) const;
     // Check a required certified decision against any explicit selection.
     // An absent selection leaves the checked journal as the dependency source.
     void VerifySelectedRecoveryDependency(const CommitOwnerRoot& root, const CommitGroupJournalFile& journal,
@@ -181,7 +189,8 @@ class CommitOwnerArtifactIo {
     void WithRecoveryIdInventory(const CommitOwnerRoot& root,
         const std::function<void(const CommitIdInventoryHeader&, std::span<const std::uint8_t>)>& verify) const;
     void VerifyCheckpointCoverage(const CommitOwnerRoot& root, const CommitOwnerDecisionProof& with_decision,
-        const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> id_bytes) const;
+        const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> id_bytes,
+        const CommitOwnerCheckpointVisitors& visits = {}, crypto::Sha256Digest* admitted_tables = nullptr) const;
     // Keep the selected native generation pinned through the proof and check
     // both its name and exact bytes again before returning.
     void WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

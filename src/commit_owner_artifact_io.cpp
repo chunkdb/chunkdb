@@ -16,12 +16,14 @@
 #include <system_error>
 #include <utility>
 
+#include "archive_base_format.hpp"
 #include "durability_io.hpp"
 #include "commit_owner_artifact_identity.hpp"
 #include "commit_group_recovery.hpp"
 #include "commit_group_scratch.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunk_store_internal.hpp"
+#include "feed_slot_records.hpp"
 #include "file_permissions.hpp"
 #include "process_lock.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -1124,6 +1126,126 @@ void CheckObservationSource(const Native& table, const std::filesystem::path& la
         std::get<CommitOwnerObservationWal>(capsule.source), require_group);
 }
 
+void CheckFeedOwnerBase(const Native& archive, const std::filesystem::path& path, const StoreManifest& manifest,
+    const Geometry& geometry, const CommitGroupMember& member, std::uint64_t first) {
+    const auto name = ArchiveBaseFileName(member.coord, member.dims, first);
+    const auto file = OpenChild(archive, name, false, false, false, true, path / name);
+    if (!file) Damage("feed owner archive base descriptor is missing");
+    std::array<std::uint8_t, ArchiveBaseDescriptorBytes(3U)> storage{};
+    const auto bytes = std::span(storage).first(ArchiveBaseDescriptorBytes(member.dims));
+    if (Extent(file) != bytes.size()) Damage("feed owner archive base descriptor extent differs");
+    ReadAt(file, 0U, bytes);
+    const auto descriptor = ParseArchiveBaseDescriptor(bytes, member.dims, member.table_epoch, member.coord,
+        first, kMaxChunkImageFileBytes);
+    const auto& anchor = member.rollback_base;
+    const auto kind = descriptor.kind == ArchiveBaseKind::kImage ? CommitRollbackBaseKind::kImage :
+        descriptor.kind == ArchiveBaseKind::kRetainedEmpty ? CommitRollbackBaseKind::kRetainedEmpty :
+        CommitRollbackBaseKind::kNeverWritten;
+    if (kind != anchor.kind || descriptor.base_revision != anchor.revision || descriptor.base_time_ms != anchor.commit_time_ms ||
+        descriptor.image_length != anchor.image_bytes || descriptor.image_sha256 != anchor.image_sha256 ||
+        (kind != CommitRollbackBaseKind::kNeverWritten && descriptor.base_schema != anchor.schema_version) ||
+        descriptor.base_schema > member.schema_version)
+        Damage("feed owner archive base differs from the decision anchor");
+    (void)geometry.LayoutAt(descriptor.base_schema);
+    if (geometry.has_chunk_column_history()) (void)geometry.ChunkColumnsLayoutAt(descriptor.base_schema);
+
+    const auto image_name = ChunkFileStem(member.coord, member.dims) + "." + std::to_string(first) + ".chk";
+    const auto image = OpenChild(archive, image_name, false, false, false, true, path / image_name);
+    if (kind == CommitRollbackBaseKind::kImage) {
+        (void)ReadImageProof(image, path / image_name, geometry, {member.table_epoch, member.dims, member.coord},
+            manifest.features, {{anchor.revision, anchor.commit_time_ms, anchor.schema_version},
+                {CommitOwnerNativeKind::kImage, anchor.image_bytes, anchor.image_sha256}}, "feed owner archive base image");
+        RequireChildBinding(archive, image, image_name, false, path / image_name);
+        RequireProofBytes(image, anchor.image_bytes, anchor.image_bytes, anchor.image_sha256);
+    } else if (image) {
+        Damage("feed owner empty archive base has a pinned image");
+    }
+    RequireChildBinding(archive, file, name, false, path / name);
+    RequireProofBytes(file, bytes.size(), bytes.size(), crypto::Sha256Of(bytes));
+}
+
+void CheckFeedOwner(const Native& table, const std::filesystem::path& label, const StoreManifest& manifest,
+    const Geometry& geometry, const CommitOwnerFeedEdge& source, const CommitGroupDecision& decision,
+    const CommitGroupMember& member) {
+    if ((manifest.features.incompat & kFeatureFeedSlots) == 0U) Damage("feed owner table has no feed slots feature");
+    const auto& key = source.coverage;
+    const auto slots_name = std::string(kFeedSlotsFileName);
+    const auto slots_path = label / slots_name;
+    const auto slots = OpenChild(table, slots_name, false, false, false, false, slots_path);
+    const auto slots_bytes = Extent(slots);
+    if (slots_bytes != source.slots.bytes || slots_bytes > kMaxFeedSlotRecordsBytes)
+        Damage("feed owner slot file extent differs");
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(slots_bytes));
+    ReadAt(slots, 0U, bytes);
+    if (crypto::Sha256Of(bytes) != source.slots.sha256) Damage("feed owner slot file digest differs");
+    const auto records = ParseFeedSlotRecords(bytes, key.table_epoch, key.dims);
+    const bool filtered = records.filter_format || std::any_of(records.slots.begin(), records.slots.end(),
+        [](const FeedSlotRecord& slot) { return !slot.filters.empty() || slot.schema_filter_lost; });
+    if ((filtered && (manifest.features.incompat & kFeatureSlotFilters) == 0U) ||
+        (records.partition_format && (manifest.features.incompat & kFeatureSlotPartitions) == 0U))
+        Damage("feed owner slot format differs from the table features");
+    const std::string_view slot_name(source.slot_name.data(), source.slot_name_bytes);
+    const auto slot = std::find_if(records.slots.begin(), records.slots.end(),
+        [&](const FeedSlotRecord& candidate) { return candidate.name == slot_name; });
+    if (slot == records.slots.end() || slot->lost || member.revision <= slot->written ||
+        member.revision > records.durable_watermark)
+        Damage("feed owner slot does not retain the member revision");
+
+    RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
+    const auto archive_name = std::string(kFeedArchiveDirName);
+    const auto archive_path = label / archive_name;
+    const auto archive = OpenChild(table, archive_name, true, false, false, false, archive_path);
+    std::string leaf;
+    WalArchiveSegmentName range;
+    VisitNativeChildren(archive, [](std::string_view name) { return HasWalSuffix(name); },
+        [&](const std::string& name, bool directory, bool redirected) {
+            const auto parsed = ParseFeedArchiveWalName(name, key.dims);
+            if (!parsed || parsed->coord != key.coord || parsed->first > member.revision || parsed->last < member.revision)
+                return;
+            if (directory || redirected || !leaf.empty()) Damage("ambiguous or redirected feed owner archive");
+            leaf = name;
+            range = *parsed;
+        });
+    if (leaf.empty()) Damage("missing feed owner archive");
+    const auto path = archive_path / leaf;
+    const auto wal = OpenChild(archive, leaf, false, false, false, false, path);
+    const auto extent = Extent(wal);
+    if (extent != source.archive.bytes) Damage("feed owner archive extent differs");
+    NativeFileInput buffer(wal, extent);
+    std::istream input(&buffer);
+    input.exceptions(std::ios_base::badbit);
+    std::uint64_t first = 0U, last = 0U;
+    bool matched = false;
+    const auto& prefix = member.certified_prefix;
+    bool at_certified_boundary = prefix.bytes == 0U || prefix.bytes == ChunkWalHeaderBytes(key.dims);
+    CommitGroupWalSchema schema(geometry);
+    const auto scan = ScanCommitGroupWal(input, extent, schema, key.coord, key.table_epoch, manifest.features,
+        [&](const CommitGroupWalFrame& frame) {
+            if (frame.offset != source.frame_offset) return;
+            if (frame.bytes != source.frame_bytes || frame.sha256 != source.frame_sha256)
+                Damage("feed owner archive frame differs from the selected edge");
+            ValidateCommitGroupWalMember(decision, frame);
+            matched = true;
+        }, [&](std::uint64_t offset, std::uint64_t revision, std::uint16_t) {
+            if (first == 0U) first = revision;
+            last = revision;
+            if (offset == prefix.bytes) at_certified_boundary = true;
+        });
+    if (scan.end != CommitGroupWalEnd::kComplete || scan.complete_bytes != extent ||
+        scan.complete_sha256 != source.archive.sha256 || first != range.first || last != range.last)
+        Damage("feed owner archive bytes or revision range differ");
+    if (!matched) Damage("feed owner archive lacks the exact group frame");
+    if (!at_certified_boundary) Damage("feed owner certified prefix ends outside a complete boundary");
+    if (prefix.bytes != 0U) RequireProofBytes(wal, extent, prefix.bytes, prefix.sha256);
+    CheckFeedOwnerBase(archive, archive_path, manifest, geometry, member, first);
+    RequireChildBinding(archive, wal, leaf, false, path);
+    RequireProofBytes(wal, extent, extent, source.archive.sha256);
+    RequireChildBinding(table, archive, archive_name, true, archive_path);
+    RequireChildBinding(table, slots, slots_name, false, slots_path);
+    RequireProofBytes(slots, slots_bytes, slots_bytes, source.slots.sha256);
+    RequireNoRecoveryWalIntents(table, label, geometry, key.coord);
+}
+
 void CheckCoverageEmpty(const Geometry& geometry, FeatureFlags features, const CommitOwnerCoverageValue& coverage,
     const CommittedCoordinateEvidence& index, const Native& image, const std::filesystem::path& path) {
     const auto& boundary = index.boundary;
@@ -1312,7 +1434,8 @@ class RecoveryOwnerTrees {
     void VerifyCoverageOwnership(const CommitOwnerRoot& root, const CommitGroupScratchIo& scratch,
         const std::function<void(const CommitOwnerCoverageValue&)>& verify_native = {},
         const CommitOwnerDecisionProof& with_decision = {},
-        const std::function<void(const CommitOwnerEdge&)>& verify_other_edge = {}) const {
+        const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerEdge&)>& verify_other_edge = {},
+        const CommitOwnerCheckpointVisitors& visits = {}) const {
         CoverageOwnerLinks links(scratch);
         VisitRootTree(root, CommitOwnerTreeKind::kCoverage,
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
@@ -1330,7 +1453,8 @@ class RecoveryOwnerTrees {
                     scope_, root.generation, DecodeCommitOwnerGroupKey(key));
                 const bool retained_by_id = VerifyGroupCoverageLinks(group, links, verify_other_edge);
                 if (with_decision) with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool retired) {
-                    VerifyCheckpointMembers(group, decision, links, retired && retained_by_id);
+                    VerifyCheckpointMembers(group, decision, links, retired && retained_by_id, visits);
+                    if (visits.group) visits.group(group, decision);
                 });
             });
         links.RequireComplete();
@@ -1385,10 +1509,12 @@ class RecoveryOwnerTrees {
         return CommitOwnerSelectedObservation{std::move(group), std::move(member), std::move(capsule)};
     }
 
-    std::optional<CommitOwnerGroupValue> SelectGroup(const CommitOwnerRoot& root, const CommitGroupId& key) const {
+    std::optional<CommitOwnerGroupValue> SelectGroup(const CommitOwnerRoot& root, const CommitGroupId& key,
+        const CommitOwnerObjectRef* expected = nullptr) const {
         auto page = ReadPage(root.group_tree, CommitOwnerTreeKind::kGroups, root.generation);
         ValidateCommitOwnerRootPage(root, CommitOwnerTreeKind::kGroups, page, root.group_tree);
         const auto ref = FindLeaf(std::move(page), root.generation, EncodeCommitOwnerGroupKey(key));
+        if (expected && ref != *expected) Damage("rollback owner names a different selected source group value");
         if (!ref) return {};
         return ParseCommitOwnerGroup(Read(*ref, CommitOwnerObjectKind::kGroupValue, root.generation),
             scope_, root.generation, key);
@@ -1419,7 +1545,7 @@ class RecoveryOwnerTrees {
     }
 
     bool VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links,
-        const std::function<void(const CommitOwnerEdge&)>& verify_other_edge) const {
+        const std::function<void(const CommitOwnerGroupValue&, const CommitOwnerEdge&)>& verify_other_edge) const {
         VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
                 const auto key = DecodeCommitOwnerMemberKey(encoded);
@@ -1441,7 +1567,7 @@ class RecoveryOwnerTrees {
                 else if (const auto* covered = std::get_if<CommitOwnerCoveredEdge>(&edge.source))
                     links.MatchEdge(edge, *covered, CommitOwnerEdgeClass::kCovered);
                 else if (verify_other_edge) {
-                    verify_other_edge(edge);
+                    verify_other_edge(group, edge);
                     if (std::holds_alternative<CommitOwnerIdEdge>(edge.source)) retained_by_id = true;
                 }
             });
@@ -1449,7 +1575,7 @@ class RecoveryOwnerTrees {
     }
 
     void VerifyCheckpointMembers(const CommitOwnerGroupValue& group, const CommitGroupDecision& decision,
-        const CoverageOwnerLinks& links, bool retired_id) const {
+        const CoverageOwnerLinks& links, bool retired_id, const CommitOwnerCheckpointVisitors& visits) const {
         const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& member) {
             return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
         });
@@ -1463,8 +1589,10 @@ class RecoveryOwnerTrees {
                 const auto key = DecodeCommitOwnerMemberKey(encoded);
                 const auto member = ReadMember(ref, group.generation);
                 ValidateCommitOwnerMemberBinding(member, key, member.coverage, decision, group.decision_sha256);
-                if (require_checkpoint && member.revision != 0U && !links.HasCheckpoint(key))
+                const bool covered = links.HasCheckpoint(key);
+                if (require_checkpoint && member.revision != 0U && !covered)
                     Damage("complete checkpoint coverage is missing a member proof");
+                if (covered && visits.checkpoint) visits.checkpoint(key);
             });
         VisitSet(group.observations, CommitOwnerTreeKind::kObservations, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
@@ -1472,6 +1600,7 @@ class RecoveryOwnerTrees {
                 const auto capsule = ParseCommitOwnerObservation(Read(ref, CommitOwnerObjectKind::kObservation, group.generation),
                     scope_, group.generation, key);
                 ValidateCommitOwnerMemberBinding(capsule.member, key, capsule.member.coverage, decision, group.decision_sha256);
+                if (visits.observation && !links.HasCheckpoint(key)) visits.observation(key, ref);
             });
     }
 
@@ -2253,7 +2382,9 @@ CommitGroupRecoveryNativeProofs CommitOwnerArtifactIo::ReadRecoveryNativeProofs(
     CommitGroupRecoveryNativeProofs proofs;
     impl_->WithRecoveryProofTable(table, {member.table_epoch, member.dims, member.coord},
         [&](const Native& native_table, const std::filesystem::path& label, const StoreManifest& manifest, const Geometry& geometry) {
+            RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
             proofs = CheckRollbackProofs(native_table, label, manifest, geometry, member);
+            RequireNoRecoveryWalIntents(native_table, label, geometry, member.coord);
         });
     return proofs;
 }
@@ -2314,6 +2445,22 @@ std::optional<CommitOwnerSelectedObservation> CommitOwnerArtifactIo::ReadSelecte
     RequireChildBinding(impl_->root, objects, kObjects, true, label);
     RequireNoPendingMetadata();
     return selected;
+}
+
+CommitOwnerObservation CommitOwnerArtifactIo::ReadRecoveryObservation(const CommitOwnerRoot& root,
+    const CommitOwnerMemberKey& key, const CommitOwnerObjectRef& admitted_ref) const {
+    CheckReference(admitted_ref, CommitOwnerObjectKind::kObservation);
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    const auto leaf = Hex(admitted_ref.sha256);
+    const auto path = label / leaf;
+    const auto file = OpenChild(objects, leaf, false, false, false, false, path);
+    auto capsule = ParseCommitOwnerObservation(
+        ReadChecked(file, impl_->scope, CommitOwnerObjectKind::kObservation, admitted_ref, root.generation),
+        impl_->scope, root.generation, key);
+    RequireChildBinding(objects, file, leaf, false, path);
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    return capsule;
 }
 
 void CommitOwnerArtifactIo::VerifySelectedRecoveryDependency(const CommitOwnerRoot& root, const CommitGroupJournalFile& journal,
@@ -2395,7 +2542,8 @@ void CommitOwnerArtifactIo::WithRecoveryIdInventory(const CommitOwnerRoot& root,
 
 void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root,
     const CommitOwnerDecisionProof& with_decision, const CommitIdInventoryHeader& ids,
-    std::span<const std::uint8_t> id_bytes) const {
+    std::span<const std::uint8_t> id_bytes, const CommitOwnerCheckpointVisitors& visits,
+    crypto::Sha256Digest* admitted_tables) const {
     if (!with_decision) throw std::invalid_argument("checkpoint coverage requires a checked decision reader");
     RequireNoPendingMetadata();
     const auto objects = impl_->ObjectDirectory();
@@ -2412,15 +2560,74 @@ void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root
         trees.VerifyRetainedId(root, ids, offset, bytes, entry, with_decision);
     });
     std::uint64_t remaining_ids = ids.entry_count;
+    const auto with_table = [&](const CommitOwnerCoverageKey& key, const auto& verify) {
+        const auto table = tables.find(key.table_epoch);
+        if (table == tables.end()) Damage("checkpoint coverage epoch has no admitted managed table");
+        impl_->WithRecoveryProofTable(table->second, key, verify);
+    };
     trees.VerifyCoverageOwnership(root, scratch,
         [&](const CommitOwnerCoverageValue& coverage) {
-            const auto table = tables.find(coverage.key.table_epoch);
-            if (table == tables.end()) Damage("checkpoint coverage epoch has no admitted managed table");
-            impl_->WithRecoveryProofTable(table->second, coverage.key, [&](const Native& native_table,
+            with_table(coverage.key, [&](const Native& native_table,
                 const std::filesystem::path& table_path, const StoreManifest& manifest, const Geometry& geometry) {
                 CheckCoverageSource(native_table, table_path, manifest, geometry, coverage);
             });
-        }, with_decision, [&](const CommitOwnerEdge& edge) {
+        }, with_decision, [&](const CommitOwnerGroupValue& group, const CommitOwnerEdge& edge) {
+            if (const auto* feed = std::get_if<CommitOwnerFeedEdge>(&edge.source)) {
+                with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool) {
+                    const auto member = std::lower_bound(decision.members.begin(), decision.members.end(), feed->coverage,
+                        [](const CommitGroupMember& candidate, const CommitOwnerCoverageKey& key) {
+                            return candidate.table_epoch < key.table_epoch ||
+                                (candidate.table_epoch == key.table_epoch && candidate.coord < key.coord);
+                        });
+                    if (member == decision.members.end() || member->kind != CommitGroupMemberKind::kChanged ||
+                        feed->coverage != CommitOwnerCoverageKey{member->table_epoch, member->dims, member->coord})
+                        Damage("feed owner coordinate or member kind differs");
+                    with_table(feed->coverage, [&](const Native& table, const std::filesystem::path& path,
+                        const StoreManifest& manifest, const Geometry& geometry) {
+                        CheckFeedOwner(table, path, manifest, geometry, *feed, decision, *member);
+                    });
+                });
+                return;
+            }
+            if (const auto* rollback = std::get_if<CommitOwnerRollbackEdge>(&edge.source)) {
+                const auto source = trees.SelectGroup(root, rollback->source_group, &rollback->source_value);
+                if (!source || source->generation > edge.generation ||
+                    source->decision_sha256 != rollback->source_decision_sha256)
+                    Damage("rollback owner source incarnation differs");
+                const auto* source_record = std::get_if<CommitOwnerJournalRecord>(&source->source);
+                const auto* target_record = std::get_if<CommitOwnerJournalRecord>(&group.source);
+                if (source_record && target_record && target_record->offset >= source_record->offset)
+                    Damage("rollback owner target is not earlier than its source");
+                const auto coverage = trees.SelectCoverage(root, rollback->coverage);
+                if (!coverage || !coverage->producer || coverage->producer->group_id != group.group_id ||
+                    coverage->producer->decision_sha256 != group.decision_sha256 ||
+                    coverage->producer->ordinal != rollback->target_ordinal)
+                    Damage("rollback owner target lacks a matching checkpoint producer");
+                with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool) {
+                    if (rollback->target_ordinal >= decision.members.size()) Damage("rollback owner target ordinal differs");
+                    const auto& member = decision.members[static_cast<std::size_t>(rollback->target_ordinal)];
+                    if (member.kind != CommitGroupMemberKind::kChanged ||
+                        rollback->coverage != CommitOwnerCoverageKey{member.table_epoch, member.dims, member.coord} ||
+                        rollback->anchor != CommitOwnerIdentity{member.revision, member.commit_time_ms, member.schema_version})
+                        Damage("rollback owner target identity differs");
+                });
+                with_decision(*source, nullptr, [&](const CommitGroupDecision& decision, bool) {
+                    if (rollback->source_ordinal >= decision.members.size()) Damage("rollback owner source ordinal differs");
+                    const auto& member = decision.members[static_cast<std::size_t>(rollback->source_ordinal)];
+                    const auto& anchor = member.rollback_base;
+                    if (member.kind != CommitGroupMemberKind::kChanged ||
+                        rollback->coverage != CommitOwnerCoverageKey{member.table_epoch, member.dims, member.coord} ||
+                        rollback->anchor != CommitOwnerIdentity{anchor.revision, anchor.commit_time_ms, anchor.schema_version})
+                        Damage("rollback owner source anchor differs");
+                    with_table(rollback->coverage, [&](const Native& table, const std::filesystem::path& path,
+                        const StoreManifest& manifest, const Geometry& geometry) {
+                        RequireNoRecoveryWalIntents(table, path, geometry, member.coord);
+                        (void)CheckRollbackProofs(table, path, manifest, geometry, member);
+                        RequireNoRecoveryWalIntents(table, path, geometry, member.coord);
+                    });
+                });
+                return;
+            }
             if (!std::holds_alternative<CommitOwnerIdEdge>(edge.source))
                 Damage("selected checkpoint group has an owner edge requiring separate native admission");
             // Every native entry already matched a distinct selected edge:
@@ -2428,12 +2635,17 @@ void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root
             // A complete walk must encounter exactly those edges.
             if (remaining_ids == 0U) Damage("selected retained ID owner edge has no inventory entry");
             --remaining_ids;
-        });
+        }, visits);
     if (remaining_ids != 0U) Damage("selected retained ID owner edges differ from the inventory");
-    if (impl_->ReadRecoveryTableBindings([](const auto&, const auto&, const auto&, const auto&, const auto&) {}) != table_binding)
+    if (ReadRecoveryTableBinding() != table_binding)
         Damage("managed table bindings changed during checkpoint coverage");
     RequireChildBinding(impl_->root, objects, kObjects, true, label);
     RequireNoPendingMetadata();
+    if (admitted_tables) *admitted_tables = table_binding;
+}
+
+crypto::Sha256Digest CommitOwnerArtifactIo::ReadRecoveryTableBinding() const {
+    return impl_->ReadRecoveryTableBindings([](const auto&, const auto&, const auto&, const auto&, const auto&) {});
 }
 
 void CommitOwnerArtifactIo::WithRecoverySeal(const CommitOwnerSealSource& source, const CommitGroupId& group,

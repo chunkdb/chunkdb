@@ -97,6 +97,11 @@ class CommitGroupCoordinator {
     // retains exclusive quiescence and revalidates the inputs before admission.
     [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryMembership(const CommitGroupRecoveryVisitors& visits) const;
 
+    // Join selected native ownership and observation evidence to the exact
+    // journal and live WAL facts under exclusive quiescence. All delivered
+    // facts are provisional until the enclosing admission returns.
+    [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryEvidence(const CommitGroupRecoveryVisitors& visits) const;
+
     // Under the same exclusive quiescence as discovery, verify the selected
     // changed member's canonical rollback anchor and any certified WAL prefix.
     // The caller supplies a managed table name from the native inventory (or
@@ -156,7 +161,8 @@ class CommitGroupCoordinator {
     void RecheckCounter(const CommitOwnerRoot& root, const CommitOwnerCounterProof& expected) const;
     void WithCoverageDecisions(const CommitOwnerRoot& root,
         const std::function<void(const CommitOwnerDecisionProof&)>& verify,
-        const CommitIdInventoryHeader* checkpoint_ids = nullptr) const;
+        const CommitIdInventoryHeader* checkpoint_ids = nullptr,
+        const CommitJournalVisitor& visit = {}, CommitGroupRecoveryInputs* inputs = nullptr) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;

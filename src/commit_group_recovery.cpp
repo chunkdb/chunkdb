@@ -19,8 +19,9 @@ using group_scratch::Store;
 constexpr std::size_t kIdBytes = CommitGroupId{}.size();
 constexpr std::size_t kMemberBytes = kCommitGroupMemberBytes + kIdBytes + 1U;
 constexpr auto kCoverageKeyBytes = decltype(EncodeCommitOwnerCoverageKey(CommitOwnerCoverageKey{})){}.size();
-using GroupIndex = group_scratch::Index<kIdBytes, 124U>;
+using GroupIndex = group_scratch::Index<kIdBytes, 125U>;
 using OrdinalIndex = group_scratch::Index<kIdBytes + 8U, 1U>;
+using ObservationRefs = group_scratch::Index<kIdBytes + 8U, 8U + crypto::Sha256Digest{}.size()>;
 using CoordinateIndex = group_scratch::Index<2U * kIdBytes + 24U, 1U>;
 using DecisionOrder = group_scratch::Index<8U, kIdBytes>;
 using ReplayCoordinates = group_scratch::Index<kCoverageKeyBytes, 32U>;
@@ -36,6 +37,7 @@ struct Group {
     bool live_mismatch = false;
     std::uint64_t decision_bytes = 0U;
     crypto::Sha256Digest receipt_sha256{};
+    bool selected = false;
 };
 
 GroupIndex::Value EncodeGroup(const Group& group) {
@@ -54,6 +56,8 @@ GroupIndex::Value EncodeGroup(const Group& group) {
     bytes[83] = group.live_mismatch ? 1U : 0U;
     Store(bytes, 84U, group.decision_bytes);
     std::copy(group.receipt_sha256.begin(), group.receipt_sha256.end(), bytes.begin() + 92U);
+    bytes[124] = static_cast<std::uint8_t>((group.selected ? 1U : 0U) |
+        (value.selected_seal ? 2U : 0U) | (value.complete_checkpoint ? 4U : 0U));
     return bytes;
 }
 
@@ -74,6 +78,9 @@ Group DecodeGroup(const CommitGroupId& id, const GroupIndex::Value& bytes) {
     group.live_mismatch = bytes[83] != 0U;
     group.decision_bytes = Load<std::uint64_t>(bytes, 84U);
     std::copy_n(bytes.begin() + 92U, group.receipt_sha256.size(), group.receipt_sha256.begin());
+    group.selected = (bytes[124] & 1U) != 0U;
+    value.selected_seal = (bytes[124] & 2U) != 0U;
+    value.complete_checkpoint = (bytes[124] & 4U) != 0U;
     return group;
 }
 
@@ -88,10 +95,14 @@ std::uint64_t DurableBy(const CommitGroupRecoveryGroup& group) {
     return group.receipt_certified ? group.receipt_offset : 0U;
 }
 
-OrdinalIndex::Key OrdinalKey(const WalGroupRef& ref) {
+bool HistoricalCheckpoint(const CommitGroupRecoveryGroup& group) {
+    return group.selected_seal && !group.decision_certified && group.complete_checkpoint;
+}
+
+OrdinalIndex::Key OrdinalKey(const CommitGroupId& id, std::uint64_t ordinal) {
     OrdinalIndex::Key key{};
-    std::copy(ref.id.begin(), ref.id.end(), key.begin());
-    Store(key, kIdBytes, ref.member_ordinal);
+    std::copy(id.begin(), id.end(), key.begin());
+    Store(key, kIdBytes, ordinal);
     return key;
 }
 
@@ -116,9 +127,9 @@ ReplayCuts::Key CutKey(const ReplayCoordinates::Key& coordinate, std::uint64_t o
 
 class Membership {
   public:
-    explicit Membership(const CommitGroupScratchIo& io)
+    explicit Membership(const CommitGroupScratchIo& io, bool joined = false)
         : records_(io), groups_(records_), ordinals_(records_), coords_(records_), required_(records_),
-          replay_coordinates_(records_), replay_cuts_(records_) {}
+          replay_coordinates_(records_), replay_cuts_(records_), proofs_(records_), observation_refs_(records_), joined_(joined) {}
 
     void Journal(const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
         Group group;
@@ -126,19 +137,8 @@ class Membership {
             group.evidence.decision_offset = record.offset;
             group.evidence.decision_sha256 = record.sha256;
             group.evidence.decision_certified = certified;
-            group.evidence.durability = decision->durability;
-            group.evidence.member_count = decision->members.size();
             group.decision_bytes = record.bytes;
-            // Fixed extents let a WAL ordinal go directly to its member.
-            std::uint64_t ordinal = 0U;
-            for (const auto& member : decision->members) {
-                const auto encoded = EncodeCommitGroupMember(member, ordinal++);
-                std::array<std::uint8_t, kMemberBytes> bytes{};
-                std::copy(encoded.begin(), encoded.end(), bytes.begin());
-                const auto address = records_.Append(bytes);
-                if (group.first_member == 0U) group.first_member = address;
-                if (member.kind == CommitGroupMemberKind::kChanged) ++group.evidence.changed_count;
-            }
+            StoreDecisionMembers(group, *decision);
         } else {
             const auto existing = groups_.Find(record.group);
             if (!existing) Bad("receipt is missing its indexed decision");
@@ -150,7 +150,56 @@ class Membership {
         groups_.Put(record.group, EncodeGroup(group));
     }
 
-    void Wal(const CommitGroupWalFrame& frame, const CommitGroupWalFrameVisitor& visit_undecided) {
+    void Selected(const CommitOwnerGroupValue& selected, const CommitGroupDecision& decision) {
+        Group group;
+        if (const auto existing = groups_.Find(selected.group_id)) {
+            group = DecodeGroup(selected.group_id, *existing);
+            if (group.evidence.decision_sha256 != selected.decision_sha256)
+                Bad("selected group decision differs from the discovered decision");
+        } else {
+            if (!std::holds_alternative<CommitOwnerSealSource>(selected.source))
+                Bad("selected group has no discovered decision");
+            group.evidence.decision_sha256 = selected.decision_sha256;
+            StoreDecisionMembers(group, decision);
+        }
+        group.selected = true;
+        group.evidence.selected_seal = std::holds_alternative<CommitOwnerSealSource>(selected.source);
+        group.evidence.complete_checkpoint = selected.durability == CommitOwnerDurabilityProof::kCompleteCoverage;
+        groups_.Put(selected.group_id, EncodeGroup(group));
+    }
+
+    void Checkpoint(const CommitOwnerMemberKey& member) { AddProof(member, kCheckpoint); }
+
+    void SelectObservation(const CommitOwnerMemberKey& member, const CommitOwnerObjectRef& ref) {
+        ObservationRefs::Value value{};
+        Store(value, 0U, ref.bytes);
+        std::copy(ref.sha256.begin(), ref.sha256.end(), value.begin() + 8U);
+        observation_refs_.Put(OrdinalKey(member.group_id, member.ordinal), value);
+    }
+
+    template <typename Verify>
+    void VerifyRollbackAnchors(const Verify& verify) {
+        EachDecisionMember([&](const Group&, const CommitOwnerMemberKey& key, const CommitGroupMember& member, bool) {
+            if (verify(member, (Proofs(key) & kCheckpoint) != 0U)) AddProof(key, kNativeRollback);
+        });
+    }
+
+    template <typename Visit>
+    void VisitRequiredObservations(const Visit& visit) const {
+        EachDecisionMember([&](const Group& group, const CommitOwnerMemberKey& key, const CommitGroupMember& member, bool) {
+            if (!group.selected || member.kind != CommitGroupMemberKind::kObserved || member.revision == 0U ||
+                (Proofs(key) & kCheckpoint) != 0U) return;
+            const auto ref = observation_refs_.Find(OrdinalKey(key.group_id, key.ordinal));
+            if (!ref) Bad("native observation has no selected capsule");
+            CommitOwnerObjectRef capsule{CommitOwnerObjectKind::kObservation, Load<std::uint64_t>(*ref, 0U), {}};
+            std::copy_n(ref->begin() + 8U, capsule.sha256.size(), capsule.sha256.begin());
+            visit(group.evidence, key, member, capsule);
+        });
+    }
+
+    void Observation(const CommitOwnerMemberKey& member) { AddProof(member, kNativeObservation); }
+
+    void Wal(const CommitGroupWalFrame& frame, const CommitGroupWalFrameVisitor& visit_undecided, const CommitGroupId& prior = {}) {
         const auto& ref = frame.group;
         const auto existing = groups_.Find(ref.id);
         Group group;
@@ -161,12 +210,12 @@ class Membership {
         }
         if (ref.member_count != group.evidence.member_count || ref.member_ordinal >= group.evidence.member_count)
             Bad("WAL member count or ordinal differs within the group");
-        if (group.evidence.decision_offset != 0U) {
-            if (const auto* reason = AddLive(group, frame, {})) Bad(reason);
+        if (group.first_member != 0U) {
+            if (const auto* reason = AddLive(group, frame, prior)) Bad(reason);
         } else {
             // An unchecked count can be enormous. Index only extant ordinals
             // and coordinates, and never synthesize unseen members.
-            const auto ordinal = OrdinalKey(ref);
+            const auto ordinal = OrdinalKey(ref.id, ref.member_ordinal);
             const auto coord = CoordinateKey(frame);
             if (ordinals_.Find(ordinal)) Bad("duplicate undecided WAL member ordinal");
             if (coords_.Find(coord)) Bad("duplicate undecided WAL member coordinate");
@@ -194,6 +243,20 @@ class Membership {
         Schedule(group);
     }
 
+    void RequireObservationDependency(const CommitGroupWalFrame& frame, const CommitGroupRecoveryGroup& observation,
+        bool replayed) {
+        if (frame.group.id == observation.id) Bad("observation WAL contains a member of its own group");
+        if (observation.selected_seal && !observation.decision_certified) {
+            const auto group = FindGroup(frame.group.id);
+            if (!group.evidence.complete_checkpoint) Bad("sealed observation dependency lacks complete checkpoint coverage");
+            MatchFrame(group, frame);
+        } else if (replayed) {
+            RequireReplayed(frame, observation.decision_offset, DurableBy(observation));
+        } else {
+            RequireObservedFrame(frame, observation.decision_offset, DurableBy(observation));
+        }
+    }
+
     // Prove the complete ordered dependency graph before replaying any peer
     // WAL. Replay is local to each coordinate and all its results stay private
     // until every required member and prefix cut passes.
@@ -205,18 +268,31 @@ class Membership {
             std::copy_n(link.begin() + 8U, kIdBytes, id.begin());
             const auto group = FindGroup(id);
             const auto& evidence = group.evidence;
-            if (evidence.member_count != evidence.changed_count)
+            if (!joined_ && evidence.member_count != evidence.changed_count)
                 Bad("observation WAL dependency needs proof for its observed members");
             if (group.live_mismatch) Bad("observation WAL group live member exact frame differs from decision");
-            if (evidence.live_frames != evidence.member_count) Bad("observation WAL group has missing live members");
+            if (!joined_ && evidence.live_frames != evidence.member_count) Bad("observation WAL group has missing live members");
             check_selection(group);
             for (std::uint64_t ordinal = 0U; ordinal < evidence.member_count; ++ordinal) {
                 const auto bytes = records_.Read<kMemberBytes>(MemberAddress(group, ordinal));
+                const auto member = Member(bytes, ordinal);
+                const bool checkpoint = (Proofs({id, ordinal}) & kCheckpoint) != 0U;
+                if (member.kind == CommitGroupMemberKind::kObserved) {
+                    if (member.revision != 0U && !checkpoint && !group.selected)
+                        Bad("observation WAL dependency has no selected proof for its observed member");
+                    continue;
+                }
+                if (bytes.back() == 0U) {
+                    if (!checkpoint) Bad("observation WAL group has missing live members or checkpoint proof");
+                    continue;
+                }
                 CommitGroupId prior{};
                 std::copy_n(bytes.begin() + kCommitGroupMemberBytes, kIdBytes, prior.begin());
                 // Every earlier frame is reached through its immediate
                 // successor. Decision order and required durability are transitive.
-                if (prior != CommitGroupId{}) Schedule(Earlier(prior, evidence.decision_offset, DurableBy(evidence)));
+                if (prior != CommitGroupId{}) {
+                    Schedule(Earlier(prior, evidence.decision_offset, DurableBy(evidence)));
+                }
             }
         }
 
@@ -224,7 +300,9 @@ class Membership {
             const auto group = FindGroup(id);
             for (std::uint64_t ordinal = 0U; ordinal < group.evidence.member_count; ++ordinal) {
                 const auto address = MemberAddress(group, ordinal);
-                ScheduleReplay(address, ordinal, Member(records_.Read<kMemberBytes>(address), ordinal));
+                const auto bytes = records_.Read<kMemberBytes>(address);
+                if (bytes.back() != 0U && (Proofs({id, ordinal}) & kCheckpoint) == 0U)
+                    ScheduleReplay(address, ordinal, Member(bytes, ordinal));
             }
         });
 
@@ -234,11 +312,17 @@ class Membership {
             auto cuts_left = Load<std::uint64_t>(value, kReplayCuts);
             replay(last, [&](const CommitGroupWalFrame& frame) {
                 const auto group = FindGroup(frame.group.id);
-                if (frames_left == 0U || !required_.Find(OrderKey(group.evidence.decision_offset)))
+                if (HistoricalCheckpoint(group.evidence)) {
+                    MatchFrame(group, frame);
+                    return;
+                }
+                if (!required_.Find(OrderKey(group.evidence.decision_offset)))
                     Bad("unexpected GROUP frame in dependency replay");
                 // Matching the exact offset prevents counting a member
                 // twice as the cursor advances.
                 MatchFrame(group, frame);
+                if ((Proofs({frame.group.id, frame.group.member_ordinal}) & kCheckpoint) != 0U) return;
+                if (frames_left == 0U) Bad("unexpected GROUP frame in dependency replay");
                 --frames_left;
             }, [&](std::uint64_t offset, const crypto::Sha256& running) {
                 if (cuts_left == 0U) return;
@@ -256,7 +340,7 @@ class Membership {
 
     void RequireReplayed(const CommitGroupWalFrame& frame, std::uint64_t before, std::uint64_t durable_before) const {
         const auto group = Earlier(frame.group.id, before, durable_before);
-        if (!replay_complete_ || !required_.Find(OrderKey(group.evidence.decision_offset)))
+        if (!replay_complete_ || (!HistoricalCheckpoint(group.evidence) && !required_.Find(OrderKey(group.evidence.decision_offset))))
             Bad("WAL group frame requires replayed earlier members");
         MatchFrame(group, frame);
     }
@@ -265,19 +349,60 @@ class Membership {
         groups_.VisitLeaves([&](const CommitGroupId& id, const GroupIndex::Value& bytes) {
             const auto group = DecodeGroup(id, bytes);
             visits.group(group.evidence);
-            if (group.evidence.decision_offset == 0U) return;
+            if (group.first_member == 0U) return;
             for (std::uint64_t ordinal = 0U; ordinal < group.evidence.member_count; ++ordinal) {
                 const auto member = records_.Read<kMemberBytes>(MemberAddress(group, ordinal));
-                visits.member({id, ordinal, Member(member, ordinal), member.back() != 0U});
+                const auto proofs = Proofs({id, ordinal});
+                visits.member({id, ordinal, Member(member, ordinal), member.back() != 0U,
+                    (proofs & kCheckpoint) != 0U, (proofs & kNativeRollback) != 0U, (proofs & kNativeObservation) != 0U});
             }
         });
     }
 
   private:
+    static constexpr std::uint8_t kCheckpoint = 1U;
+    static constexpr std::uint8_t kNativeRollback = 2U;
+    static constexpr std::uint8_t kNativeObservation = 4U;
     static constexpr std::size_t kReplayAddress = 0U;
     static constexpr std::size_t kReplayOrdinal = 8U;
     static constexpr std::size_t kReplayFrames = 16U;
     static constexpr std::size_t kReplayCuts = 24U;
+
+    void StoreDecisionMembers(Group& group, const CommitGroupDecision& decision) {
+        group.evidence.durability = decision.durability;
+        group.evidence.member_count = decision.members.size();
+        // Fixed extents let a WAL ordinal go directly to its member.
+        std::uint64_t ordinal = 0U;
+        for (const auto& member : decision.members) {
+            const auto encoded = EncodeCommitGroupMember(member, ordinal++);
+            std::array<std::uint8_t, kMemberBytes> bytes{};
+            std::copy(encoded.begin(), encoded.end(), bytes.begin());
+            const auto address = records_.Append(bytes);
+            if (group.first_member == 0U) group.first_member = address;
+            if (member.kind == CommitGroupMemberKind::kChanged) ++group.evidence.changed_count;
+        }
+    }
+
+    template <typename Visit>
+    void EachDecisionMember(const Visit& visit) const {
+        groups_.VisitLeaves([&](const CommitGroupId& id, const GroupIndex::Value& bytes) {
+            const auto group = DecodeGroup(id, bytes);
+            if (group.first_member == 0U) return;
+            for (std::uint64_t ordinal = 0U; ordinal < group.evidence.member_count; ++ordinal) {
+                const auto member = records_.Read<kMemberBytes>(MemberAddress(group, ordinal));
+                visit(group, CommitOwnerMemberKey{id, ordinal}, Member(member, ordinal), member.back() != 0U);
+            }
+        });
+    }
+
+    std::uint8_t Proofs(const CommitOwnerMemberKey& member) const {
+        const auto proof = proofs_.Find(OrdinalKey(member.group_id, member.ordinal));
+        return proof ? proof->front() : 0U;
+    }
+
+    void AddProof(const CommitOwnerMemberKey& member, std::uint8_t proof) {
+        proofs_.Put(OrdinalKey(member.group_id, member.ordinal), {static_cast<std::uint8_t>(Proofs(member) | proof)});
+    }
 
     CommitGroupMember ReadReplayMember(const ReplayCoordinates::Value& value) const {
         return Member(records_.Read<kMemberBytes>(Load<std::uint64_t>(value, kReplayAddress)),
@@ -319,6 +444,8 @@ class Membership {
     Group Earlier(const CommitGroupId& id, std::uint64_t before, std::uint64_t durable_before) const {
         auto group = FindGroup(id);
         const auto& evidence = group.evidence;
+        if (HistoricalCheckpoint(evidence) && durable_before == 0U)
+            return group;
         if (evidence.decision_offset >= before) Bad("WAL group decision is not earlier than the observation or dependent group");
         if (!evidence.decision_certified) Bad("observation WAL group needs a certified decision");
         const auto settled = DurableBy(evidence);
@@ -328,6 +455,7 @@ class Membership {
     }
 
     void Schedule(const Group& group) {
+        if (HistoricalCheckpoint(group.evidence)) return;
         const auto key = OrderKey(group.evidence.decision_offset);
         if (required_.Find(key)) return;
         required_.Put(key, group.evidence.id);
@@ -377,8 +505,11 @@ class Membership {
     DecisionOrder required_;
     ReplayCoordinates replay_coordinates_;
     ReplayCuts replay_cuts_;
+    OrdinalIndex proofs_;
+    ObservationRefs observation_refs_;
     std::uint64_t pending_ = 0U;
     bool replay_complete_ = false;
+    bool joined_ = false;
 };
 
 }  // namespace
@@ -456,6 +587,81 @@ CommitGroupRecoveryInputs CommitGroupCoordinator::DiscoverRecoveryMembership(con
             membership.Journal(record, certified, value);
         },
         [&](const CommitGroupWalFrame& frame) { membership.Wal(frame, visits.undecided_frame); }, visits.wal);
+    membership.Visit(visits);
+    return inputs;
+}
+
+CommitGroupRecoveryInputs CommitGroupCoordinator::DiscoverRecoveryEvidence(const CommitGroupRecoveryVisitors& visits) const {
+    if (!writable_) Bad("joined recovery evidence requires the exclusive writer");
+    if (!visits.group || !visits.member || !visits.undecided_frame || !visits.wal)
+        throw std::invalid_argument("joined recovery evidence requires all membership visitors");
+    const auto owner = ReadOwner();
+    if (!owner || owner->value.state != CommitOwnerState::kActive) Bad("joined recovery evidence requires an ACTIVE owner");
+
+    const auto scratch = io_.NewRecoveryScratch();
+    Membership membership(scratch, true);
+    CommitGroupRecoveryInputs inputs;
+    crypto::Sha256Digest table_binding{};
+    io_.WithRecoveryIdInventory(owner->value, [&](const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> bytes) {
+        WithCoverageDecisions(owner->value, [&](const CommitOwnerDecisionProof& with_decision) {
+            io_.VerifyCheckpointCoverage(owner->value, with_decision, ids, bytes, {
+                .group = [&](const CommitOwnerGroupValue& group, const CommitGroupDecision& decision) {
+                    membership.Selected(group, decision);
+                },
+                .checkpoint = [&](const CommitOwnerMemberKey& key) { membership.Checkpoint(key); },
+                .observation = [&](const CommitOwnerMemberKey& key, const CommitOwnerObjectRef& ref) {
+                    membership.SelectObservation(key, ref);
+                },
+            }, &table_binding);
+            std::map<StoreId, std::string> tables;
+            CommitGroupId prior{};
+            inputs.wals = {owner->reference, io_.ReadLiveWalBindings([&](const CommitGroupWalFrame& frame) {
+                membership.Wal(frame, visits.undecided_frame, prior);
+                prior = frame.group.id;
+            }, [&](const CommitGroupLiveWal& wal) {
+                prior = {};
+                visits.wal(wal);
+            }, [&](const StoreId& epoch, std::string_view table) { tables.emplace(epoch, table); })};
+            const auto table_for = [&](const StoreId& epoch) -> const std::string& {
+                const auto table = tables.find(epoch);
+                if (table == tables.end()) Bad("recovery proof epoch has no admitted managed table");
+                return table->second;
+            };
+            membership.VerifyRollbackAnchors([&](const CommitGroupMember& member, bool checkpoint) {
+                const auto& table = table_for(member.table_epoch);
+                if (member.kind != CommitGroupMemberKind::kChanged || checkpoint) return false;
+                (void)io_.ReadRecoveryNativeProofs(table, member);
+                return true;
+            });
+            membership.VisitRequiredObservations([&](const CommitGroupRecoveryGroup& group, const CommitOwnerMemberKey& key,
+                const CommitGroupMember& member, const CommitOwnerObjectRef& ref) {
+                const auto capsule = io_.ReadRecoveryObservation(owner->value, key, ref);
+                if (std::holds_alternative<CommitOwnerObservationWal>(capsule.source)) {
+                    io_.ScanObservationWalGroups(table_for(member.table_epoch), capsule, [&](const CommitGroupWalFrame& frame) {
+                        membership.RequireObservationDependency(frame, group, false);
+                    });
+                }
+            });
+            membership.ReplayRequired([](const Group&) {}, [&](const CommitGroupMember& last,
+                const CommitGroupWalFrameVisitor& require_group, const CommitGroupWalBoundaryVisitor& visit_boundary) {
+                io_.VerifyRecoveryCoordinateReplay(table_for(last.table_epoch), last, require_group, visit_boundary);
+            });
+            membership.VisitRequiredObservations([&](const CommitGroupRecoveryGroup& group, const CommitOwnerMemberKey& key,
+                const CommitGroupMember& member, const CommitOwnerObjectRef& ref) {
+                io_.VerifyObservationSource(table_for(member.table_epoch), io_.ReadRecoveryObservation(owner->value, key, ref),
+                    [&](const CommitGroupWalFrame& frame) { membership.RequireObservationDependency(frame, group, true); });
+                membership.Observation(key);
+            });
+        }, &ids, [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
+            membership.Journal(record, certified, value);
+        }, &inputs);
+        if (visits.retained_id) {
+            VisitCommitIdEntries(bytes, ids.context,
+                [&](std::uint64_t, std::span<const std::uint8_t>, const CommitIdEntry& entry) { visits.retained_id(entry); });
+        }
+    });
+    ValidateRecoveryInputs(inputs);
+    if (io_.ReadRecoveryTableBinding() != table_binding) Bad("managed tables changed during joined recovery evidence");
     membership.Visit(visits);
     return inputs;
 }

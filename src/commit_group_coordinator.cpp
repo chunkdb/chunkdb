@@ -245,7 +245,7 @@ std::optional<CommitOwnerObservation> CommitGroupCoordinator::FindRecoveryObserv
 
 void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
     const std::function<void(const CommitOwnerDecisionProof&)>& verify,
-    const CommitIdInventoryHeader* checkpoint_ids) const {
+    const CommitIdInventoryHeader* checkpoint_ids, const CommitJournalVisitor& visit, CommitGroupRecoveryInputs* inputs) const {
     const auto scratch = io_.NewRecoveryScratch();
     CoverageJournalRecords records(scratch);
     std::optional<CommitGroupJournalFile> journal;
@@ -256,6 +256,7 @@ void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
             const auto admitted = AdmitJournalSelection(root,
                 [&](const CommitJournalRecord& record, bool certified, const CommitJournalValue& value) {
                     records.Add(record, certified);
+                    if (visit) visit(record, certified, value);
                     if (checkpoint_ids && checkpoint_ids->entry_count != 0U && certified &&
                         WithinCut(record, checkpoint_ids->replay.bytes)) {
                         if (const auto* decision = std::get_if<CommitGroupDecision>(&value); decision && decision->request)
@@ -264,6 +265,13 @@ void CommitGroupCoordinator::WithCoverageDecisions(const CommitOwnerRoot& root,
                 }, &binding, checkpoint_ids);
             journal.emplace(io_.OpenJournalReadOnly(admitted.journal.value.context));
             counter = admitted.counter;
+            if (inputs) {
+                inputs->journal_binding = binding;
+                inputs->journal_certified = admitted.scan.certified.cut;
+                inputs->journal_complete_bytes = admitted.scan.complete_bytes;
+                inputs->journal_measured_bytes = admitted.scan.measured_bytes;
+                inputs->counter = admitted.counter;
+            }
         }
     };
     // A directory preflight must check the certified cursors even when the
