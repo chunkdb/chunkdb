@@ -386,7 +386,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
         // The next eligible write resubmits a relaxed server checkpoint.
         // Inline-capable paths can also try again in the caller.
-        chunk->checkpoint_error = std::current_exception();
+        chunk->checkpoint_error.Capture(&e);
         LogBestEffort([&]() {
             LogMessage(
                 LogLevel::kError,
@@ -401,7 +401,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
-        chunk->checkpoint_error = std::current_exception();
+        chunk->checkpoint_error.Capture(nullptr);
         LogBestEffort([&]() {
             LogMessage(
                 LogLevel::kError,

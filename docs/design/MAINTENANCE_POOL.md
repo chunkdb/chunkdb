@@ -36,7 +36,7 @@ Its group-commit flush and checkpoint check wait for the checkpoint, which runs 
 A write waits for the worker when the queued backlog reaches the hard bound of four checkpoint intervals or four WAL thresholds. While an image is publishing with the chunk lock released, only the updates and bytes after the captured image count toward the bound. A multi-chunk transaction releases its earlier chunk locks before waiting for queued work, then acquires its locks again in order before validation. An expiry sweep leaves a queued chunk at its bound for a later sweep so the checkpoint can use the same pool.
 Expiry also skips a chunk when index write admission is busy. An indexed writer may hold that admission while waiting for a checkpoint that the same worker must run.
 At the bound after a checkpoint failure, the relaxed path can report that error and schedule another worker attempt before applying a new mutation. A pending or active exclusive backup admission wakes queued writers so they can continue through the WAL.
-The chunk lock protects the stored failure through recording, reporting and clearing it. A writer reporting a stored I/O error throws its own exception object so the retry can replace the stored one while the caller handles the error.
+The chunk lock protects the stored failure details through recording, reporting and clearing them. Each rejected writer constructs an exception with its own message storage, so the retry can replace the recorded failure while the caller handles the error.
 Transactions, conditional writes, barriers, eviction, reopen and shutdown flushes, feed-slot syncs and the checkpoints of tombstone compaction wait for the mark before they touch the chunk's files.
 A statement waiting for the mark before its decision stops when it is cancelled, killed or times out, also while it retakes the chunk lock, and reports that it did not apply; background and cleanup paths wait without a stop.
 Exclusive table admission does not stop maintenance, so compaction waits like any other path.
@@ -70,7 +70,7 @@ A catalog test with one worker drops a table during its barrier and closes the c
 Existing checkpoint, eviction, backup, migration, feature-activation and crash suites cover the store lifecycle boundaries.
 Measurements use 1, 100 and 1,000 tables and record process threads, memory, barrier latency and write throughput on the benchmark server.
 A store regression test pauses a background checkpoint before its WAL removal and requires writes to that chunk to return, up to the hard bound, and to survive a reopen.
-A store regression test overlaps a writer handling a disk-full error with a retry that fails before removing its WAL. It checks the error code, revision, block value and WAL bytes.
+A store regression test overlaps a writer reporting a checkpoint failure with a failing retry. It tests disk-full and WAL-removal failures in both orders, checking the reported error type and message, disk-full code, revision, block value and WAL bytes.
 Chunk-model tests pause it the same way and run every SET CHUNK form and a transaction in two and three dimensions, an emptying write, tombstone compaction, backup and feed-slot creation against it.
 
 ## Measurements

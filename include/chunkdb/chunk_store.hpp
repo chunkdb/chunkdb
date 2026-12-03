@@ -729,6 +729,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
         return "write_publication";
     }
   private:
+    friend class ChunkStore;
     Stage stage_;
     // Copies of a prepared outcome error after publication must never allocate.
     std::shared_ptr<const std::string> table_{};
@@ -1583,6 +1584,32 @@ class ChunkStore {
         bool finished_ = false;
     };
 
+    struct CheckpointError {
+        explicit operator bool() const noexcept { return kind != Kind::kNone; }
+        void Capture(const std::exception* error) noexcept;
+        [[noreturn]] void Raise() const;
+
+      private:
+        enum class Kind {
+            kNone, kUnknown, kBadAlloc, kBadArrayNewLength, kRuntime, kLogic, kInvalidArgument,
+            kLength, kOutOfRange, kOverflow, kSystem, kFilesystem, kSync, kStream, kIndexRunRead,
+            kIndexRecoveryRequired, kWriteOutcomeUnknown
+        };
+
+        struct Details {
+            std::string message{};
+            std::error_code code{};
+            std::filesystem::path path1{};
+            std::filesystem::path path2{};
+            bool fenced_table = false;
+            WriteOutcomeUnknownError::Stage outcome_stage = WriteOutcomeUnknownError::Stage::kPublication;
+            std::string table{};
+        };
+
+        Kind kind = Kind::kNone;
+        std::unique_ptr<const Details> details{};
+    };
+
     struct RegularChunk {
         explicit RegularChunk(
             std::vector<std::uint8_t> payload_bytes,
@@ -1611,7 +1638,7 @@ class ChunkStore {
         // when unknown.
         std::uint64_t commit_time_ms = 0;
         // Checkpoint failure state is read and updated with mutex held.
-        std::exception_ptr checkpoint_error{};
+        CheckpointError checkpoint_error{};
         bool ordinary_checkpoint_queued = false;
         // The worker advances this under both the chunk and admission gate
         // locks. A reader can use either lock to see checkpoint progress.
