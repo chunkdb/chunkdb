@@ -4,9 +4,14 @@
 #include <functional>
 #include <optional>
 
+#include "commit_group_owner_format.hpp"
 #include "commit_group_wal.hpp"
 
 namespace chunkdb {
+
+enum class CommitGroupRecoveryOutcome : std::uint8_t {
+    kUnclassified, kComplete, kIncomplete, kSuperseded, kConflicting
+};
 
 // Evidence from the selected journal and managed live WALs. A missing frame
 // still needs anchor, prefix and coverage admission before classifying the
@@ -25,6 +30,7 @@ struct CommitGroupRecoveryGroup {
     std::uint64_t live_frames = 0U;
     bool selected_seal = false;
     bool complete_checkpoint = false;
+    CommitGroupRecoveryOutcome outcome = CommitGroupRecoveryOutcome::kUnclassified;
 };
 
 struct CommitGroupRecoveryMember {
@@ -35,6 +41,16 @@ struct CommitGroupRecoveryMember {
     bool checkpoint = false;
     bool native_rollback = false;
     bool native_observation = false;
+    bool replay = false;  // set only by whole-directory plan admission
+    bool implicit_feed_owner = false;
+    CommitGroupId implicit_rollback_owner{};
+};
+
+struct CommitGroupRecoveryCut {
+    CommitOwnerCoverageKey coordinate{};
+    std::uint64_t measured_bytes = 0U;
+    std::uint64_t keep_bytes = 0U;
+    bool remove = false;  // interrupted creation, with no checked header
 };
 
 // Native facts for a changed decision member. These facts do not resolve
@@ -56,6 +72,8 @@ struct CommitGroupRecoveryVisitors {
     // Optional, for DiscoverRecoveryEvidence. These are the selected CKID
     // entries at the admitted cut, before processing the journal suffix.
     std::function<void(const CommitIdEntry&)> retained_id{};
+    // Only AdmitRecoveryPlan delivers cuts, after closure and revalidation.
+    std::function<void(const CommitGroupRecoveryCut&)> cut{};
 };
 
 }  // namespace chunkdb

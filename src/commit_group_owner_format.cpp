@@ -77,7 +77,7 @@ void Ref(const CommitOwnerObjectRef& ref) {
         if (ref.bytes != 0U || !Zero(ref.sha256)) Bad("absent reference");
         return;
     }
-    if (kind > 11U || Zero(ref.sha256)) Bad("reference kind or digest");
+    if (kind > 12U || Zero(ref.sha256)) Bad("reference kind or digest");
     std::uint64_t low = 68U, high = kMaxCommitOwnerPageBytes;
     switch (ref.kind) {
         case CommitOwnerObjectKind::kRoot: low = high = kCommitOwnerRootBytes; break;
@@ -105,13 +105,15 @@ void Cursor(const CommitJournalContext& context, const CommitJournalCut& cut) {
     CommitJournalInventory inventory{context, 1U, cut};
     (void)SerializeCommitJournalInventory(inventory);
 }
-void WriteCursor(Writer& writer, const CommitJournalContext& context, const CommitJournalCut& cut) {
-    writer.Put(context.directory_id); writer.Put(context.journal_id); writer.UInt(context.generation, 8U);
+void WriteCursor(Writer& writer, const CommitJournalContext& context, const CommitJournalCut& cut, bool extended) {
+    if (!extended) writer.Put(context.directory_id);
+    writer.Put(context.journal_id); writer.UInt(context.generation, 8U);
     writer.UInt(cut.bytes, 8U); writer.Put(cut.last_group); writer.UInt(static_cast<std::uint8_t>(cut.last_kind), 1U);
     writer.Zeros(7U); writer.Put(cut.sha256);
 }
-void ReadCursor(Reader& reader, CommitJournalContext& context, CommitJournalCut& cut) {
-    context.directory_id = reader.Array<16U>(); context.journal_id = reader.Array<16U>(); context.generation = reader.UInt(8U);
+void ReadCursor(Reader& reader, CommitJournalContext& context, CommitJournalCut& cut, const CommitGroupId& directory, bool extended) {
+    context.directory_id = extended ? directory : reader.Array<16U>();
+    context.journal_id = reader.Array<16U>(); context.generation = reader.UInt(8U);
     cut.bytes = reader.UInt(8U); cut.last_group = reader.Array<16U>(); cut.last_kind = static_cast<CommitRecordKind>(reader.UInt(1U));
     reader.Zeros(7U); cut.sha256 = reader.Array<32U>();
 }
@@ -125,6 +127,8 @@ void Root(const CommitOwnerRoot& root) {
     if (root.state != CommitOwnerState::kActive && root.state != CommitOwnerState::kPending) Bad("root state");
     Kind(root.coverage_tree, CommitOwnerObjectKind::kPage); Kind(root.group_tree, CommitOwnerObjectKind::kPage);
     Kind(root.journal_inventory, CommitOwnerObjectKind::kJournalInventory); Kind(root.id_inventory, CommitOwnerObjectKind::kIdInventory);
+    Kind(root.recovery_inventory, root.recovery_inventory.kind == CommitOwnerObjectKind::kNone ?
+        CommitOwnerObjectKind::kNone : CommitOwnerObjectKind::kRecoveryInventory);
     Cursor(root.reference_context, root.reference_replay);
     if (root.reference_context.directory_id != root.scope.directory_id) Bad("replay directory");
     if (Zero(root.counter_owner) && root.counter_ceiling != 0U) Bad("counter binding");
@@ -135,9 +139,9 @@ void Root(const CommitOwnerRoot& root) {
     }
 }
 void Header(Writer& writer, CommitOwnerObjectKind kind, const CommitOwnerScope& scope,
-    std::uint64_t generation, std::size_t bytes) {
+    std::uint64_t generation, std::size_t bytes, std::uint16_t version = 1U) {
     static constexpr std::array<std::uint8_t, 4U> magic{'C', 'K', 'G', 'O'};
-    writer.Put(magic); writer.UInt(1U, 2U); writer.UInt(static_cast<std::uint8_t>(kind), 1U);
+    writer.Put(magic); writer.UInt(version, 2U); writer.UInt(static_cast<std::uint8_t>(kind), 1U);
     writer.UInt(static_cast<std::uint8_t>(scope.role), 1U); writer.UInt(bytes, 8U);
     writer.Put(scope.directory_id); writer.Put(scope.owner_id); writer.UInt(generation, 8U); writer.Zeros(8U);
 }
@@ -272,8 +276,11 @@ CommitOwnerHeader InspectCommitOwnerHeader(Bytes bytes, const CommitOwnerScope& 
     CommitOwnerObjectKind expected_kind, std::optional<std::uint64_t> maximum_generation) {
     Scope(expected); if (bytes.size() != kCommitOwnerHeaderBytes) Bad("header extent"); CheckCrc(bytes, 60U);
     Reader reader(bytes); const auto magic = reader.Array<4U>();
-    if (magic != std::array<std::uint8_t, 4U>{'C', 'K', 'G', 'O'} || reader.UInt(2U) != 1U) Bad("header magic or tag");
+    const auto version = reader.UInt(2U);
+    if (magic != std::array<std::uint8_t, 4U>{'C', 'K', 'G', 'O'} ||
+        (version != 1U && (version != 2U || expected_kind != CommitOwnerObjectKind::kRoot))) Bad("header magic or tag");
     CommitOwnerHeader header; header.kind = static_cast<CommitOwnerObjectKind>(reader.UInt(1U));
+    header.version = static_cast<std::uint16_t>(version);
     header.scope.role = static_cast<CommitOwnerRole>(reader.UInt(1U)); header.bytes = reader.UInt(8U);
     header.scope.directory_id = reader.Array<16U>(); header.scope.owner_id = reader.Array<16U>();
     header.generation = reader.UInt(8U); reader.Zeros(4U);
@@ -286,18 +293,26 @@ CommitOwnerHeader InspectCommitOwnerHeader(Bytes bytes, const CommitOwnerScope& 
     } else if (header.kind == CommitOwnerObjectKind::kMemberValue) {
         if (header.bytes != kCommitOwnerMemberBytes) Bad("covered member extent");
     } else if (header.kind == CommitOwnerObjectKind::kCoverageValue || header.kind == CommitOwnerObjectKind::kGroupValue ||
-        header.kind == CommitOwnerObjectKind::kObservation || header.kind == CommitOwnerObjectKind::kOwnerEdge) {
+        header.kind == CommitOwnerObjectKind::kObservation || header.kind == CommitOwnerObjectKind::kOwnerEdge ||
+        header.kind == CommitOwnerObjectKind::kReplacementPlan || header.kind == CommitOwnerObjectKind::kRestoreProvenance ||
+        header.kind == CommitOwnerObjectKind::kRecoveryInventory) {
         if (header.bytes < 68U || header.bytes > kMaxCommitOwnerPageBytes) Bad("owner value extent");
     } else Bad("unsupported owner envelope kind");
     return header;
 }
 std::array<std::uint8_t, kCommitOwnerRootBytes> SerializeCommitOwnerRoot(const CommitOwnerRoot& root) {
     Root(root); std::array<std::uint8_t, kCommitOwnerRootBytes> bytes{}; Writer writer(bytes);
-    Header(writer, CommitOwnerObjectKind::kRoot, root.scope, root.generation, bytes.size());
+    const bool extended = root.recovery_inventory.kind != CommitOwnerObjectKind::kNone;
+    Header(writer, CommitOwnerObjectKind::kRoot, root.scope, root.generation, bytes.size(), extended ? 2U : 1U);
     writer.UInt(static_cast<std::uint8_t>(root.state), 1U); writer.Zeros(7U);
     WriteRef(writer, root.coverage_tree); WriteRef(writer, root.group_tree); WriteRef(writer, root.journal_inventory); WriteRef(writer, root.id_inventory);
-    WriteCursor(writer, root.reference_context, root.reference_replay); writer.Put(root.counter_owner); writer.UInt(root.counter_ceiling, 8U);
-    WriteRef(writer, root.replacement_plan); WriteRef(writer, root.previous_root); writer.Zeros(24U);
+    WriteCursor(writer, root.reference_context, root.reference_replay, extended); writer.Put(root.counter_owner); writer.UInt(root.counter_ceiling, 8U);
+    WriteRef(writer, root.replacement_plan); WriteRef(writer, root.previous_root);
+    if (extended) {
+        writer.UInt(root.recovery_inventory.bytes, 4U);
+        writer.Put(root.recovery_inventory.sha256);
+        writer.Zeros(4U);
+    } else writer.Zeros(24U);
     Crc(bytes, 60U); Crc(bytes, bytes.size() - 4U); return bytes;
 }
 CommitOwnerRoot ParseCommitOwnerRoot(Bytes bytes, const CommitOwnerScope& expected,
@@ -309,8 +324,13 @@ CommitOwnerRoot ParseCommitOwnerRoot(Bytes bytes, const CommitOwnerScope& expect
     CommitOwnerRoot root; root.scope = header.scope; root.generation = header.generation;
     root.state = static_cast<CommitOwnerState>(reader.UInt(1U)); reader.Zeros(7U);
     root.coverage_tree = ReadRef(reader); root.group_tree = ReadRef(reader); root.journal_inventory = ReadRef(reader); root.id_inventory = ReadRef(reader);
-    ReadCursor(reader, root.reference_context, root.reference_replay); root.counter_owner = reader.Array<16U>(); root.counter_ceiling = reader.UInt(8U);
-    root.replacement_plan = ReadRef(reader); root.previous_root = ReadRef(reader); reader.Zeros(20U); Root(root); return root;
+    const bool extended = header.version == 2U;
+    ReadCursor(reader, root.reference_context, root.reference_replay, root.scope.directory_id, extended);
+    root.counter_owner = reader.Array<16U>(); root.counter_ceiling = reader.UInt(8U);
+    root.replacement_plan = ReadRef(reader); root.previous_root = ReadRef(reader);
+    if (extended) root.recovery_inventory = {CommitOwnerObjectKind::kRecoveryInventory, reader.UInt(4U), reader.Array<32U>()};
+    else reader.Zeros(20U);
+    Root(root); return root;
 }
 void ValidateCommitOwnerRootSuccessor(const CommitOwnerRoot& previous, const CommitOwnerRoot& next,
     const std::optional<CommitOwnerPlanProof>& plan) {

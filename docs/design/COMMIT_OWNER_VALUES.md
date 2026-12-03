@@ -89,6 +89,16 @@ Classes are distinct even when they retain the same group and coordinate.
 | Retained ID, 5 | Length-delimited principal/ID key SHA 32, 16 zero bytes | Exact selected CKID generation, entry extent and raw binding |
 | Recovery transition, 6 | Plan/provenance SHA 32, participant ordinal u64, eight zero bytes | Exact checked replacement-plan or restore-provenance context |
 
+## Recovery sources
+
+Recovery inventory, replacement plan and restore provenance each use the 64-byte tag-1 CKGO envelope and the complete-record CRC32. Each complete object is at most 64 KiB. Counts are checked against measured payload bytes before reading entries.
+
+- **Recovery inventory (12)** contains a u32 epoch count, then entries of epoch 16, native manifest length u64 and manifest SHA-256 32. Epochs are strictly increasing. A u32 transition count follows, then 48-byte references to replacement plans or restore provenance in strictly increasing digest order. At least one entry is required. History epochs require catalog scope. The tag-2 root supplies length and digest for the whole inventory.
+- **Replacement plan (7)** contains previous and final root references, participant count u32 and four zero bytes. Each 193-byte participant binds group 16, decision SHA-256 32, original ordinal u64, 41-byte coverage key, and before and after coverage references, with a zero reference for an absent leaf. Participants are strictly ordered by group and ordinal. The envelope generation is the intervening PENDING generation. A completed selected plan binds all changed coverage keys and the exact old and final contexts. A participant's original member must be linked to at least one of its leaves.
+- **Restore provenance (8)** contains backup marker length u64 and SHA-256 32, source directory, source group and destination group identities of 16 bytes each, source seal length u64 and SHA-256 32, destination decision SHA-256 32, source and destination transactions u64, member count u32 and four zero bytes. The following u64s give original ordinals in destination-member order. The complement in the source seal gives the omitted set. The native source marker and original seal are stored by their raw digest. The backup inventory binds that seal's digest-derived name, length and CRC32. The checked destination decision supplies the rewritten member order, the table-epoch mapping and the rewritten transaction.
+
+Each transition participant ordinal requires one exact reverse edge in the selected local group. The selected edge must also match the source reference, generation and participant. A history-only epoch opens through its lower-case hex epoch in the history namespace. Its manifest supplies the checked geometry and schema, and exact artifact references are admitted through coverage and the native owner sources that name that epoch.
+
 Each edge binds its complete target group identity and decision SHA, derived key and class-specific typed source incarnation.
 Source locators and full target bindings are checked separately from the key hash.
 A duplicate key or a colliding key with a different typed source is damage, never an overwrite or merged owner.

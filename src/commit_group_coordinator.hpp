@@ -35,6 +35,7 @@ struct CommitGroupSelection {
 struct CommitGroupLiveWalInventory {
     CommitOwnerObjectRef owner{};
     crypto::Sha256Digest bindings{};
+    bool includes_history = false;
 };
 
 struct CommitGroupRecoveryInputs {
@@ -103,6 +104,11 @@ class CommitGroupCoordinator {
     // facts are provisional until the enclosing admission returns.
     [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryEvidence(const CommitGroupRecoveryVisitors& visits) const;
 
+    // Admit replay membership and rollback cuts as one private observation.
+    // The exclusive writer and its quiescence must extend through use, and
+    // the returned native bindings must be checked again before use.
+    [[nodiscard]] CommitGroupRecoveryInputs AdmitRecoveryPlan(const CommitGroupRecoveryVisitors& visits) const;
+
     // Under the same exclusive quiescence as discovery, verify the selected
     // changed member's canonical rollback anchor and any certified WAL prefix.
     // The caller supplies a managed table name from the native inventory (or
@@ -156,6 +162,7 @@ class CommitGroupCoordinator {
     void ValidateActivation(const CommitGroupActivation& candidate) const;
 
   private:
+    [[nodiscard]] CommitGroupRecoveryInputs JoinRecovery(const CommitGroupRecoveryVisitors& visits, bool classify) const;
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
         const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
     void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;

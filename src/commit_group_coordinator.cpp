@@ -133,6 +133,7 @@ CommitGroupSelection CommitGroupCoordinator::AdmitSelection(const CommitOwnerRoo
     if (root.scope != scope_) Fail("owner root names another scope");
     if (root.state == CommitOwnerState::kPending) Fail("pending owner replacement is not admitted by this build");
     if (root.state != CommitOwnerState::kActive) Fail("owner root has no selections");
+    if (root.recovery_inventory != CommitOwnerObjectRef{}) Fail("recovery inventory requires joined admission");
     // Point proofs cannot admit the complete coverage and owner reference closure.
     for (const auto tree : {CommitOwnerTreeKind::kCoverage, CommitOwnerTreeKind::kGroups}) {
         const auto& reference = tree == CommitOwnerTreeKind::kCoverage ? root.coverage_tree : root.group_tree;
@@ -189,7 +190,7 @@ void CommitGroupCoordinator::ValidateLiveWalInventory(const CommitGroupLiveWalIn
     const auto owner = ReadOwner();
     if (!owner || owner->value.state != CommitOwnerState::kActive || owner->reference != inventory.owner)
         Fail("canonical owner changed during live WAL discovery");
-    if (io_.ReadLiveWalBindings({}, {}) != inventory.bindings)
+    if (io_.ReadLiveWalBindings({}, {}, {}, {}, inventory.includes_history ? &owner->value : nullptr) != inventory.bindings)
         Fail("native bindings or extents changed during live WAL discovery");
     const auto current = ReadOwner();
     if (!current || current->reference != inventory.owner) Fail("canonical owner changed during live WAL discovery");
@@ -349,11 +350,13 @@ void CommitGroupCoordinator::VerifyRecoveryCheckpointCoverage() const {
     const auto owner = ReadOwner();
     if (!owner || owner->value.state != CommitOwnerState::kActive)
         Fail("recovery checkpoint coverage requires an ACTIVE owner");
+    const auto bindings = io_.NewRecoveryProofBindings();
     io_.WithRecoveryIdInventory(owner->value, [&](const CommitIdInventoryHeader& ids, std::span<const std::uint8_t> bytes) {
         WithCoverageDecisions(owner->value, [&](const CommitOwnerDecisionProof& with_decision) {
-            io_.VerifyCheckpointCoverage(owner->value, with_decision, ids, bytes);
-        }, &ids);
-    });
+            io_.VerifyCheckpointCoverage(owner->value, with_decision, ids, bytes, {}, nullptr, bindings.get());
+        }, &ids, {}, nullptr, bindings.get());
+    }, bindings.get());
+    io_.ValidateRecoveryProofBindings(*bindings);
     const auto current = ReadOwner();
     if (!current || current->reference != owner->reference)
         Fail("canonical owner changed during recovery checkpoint coverage");

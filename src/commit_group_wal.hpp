@@ -62,6 +62,7 @@ struct CommitGroupLiveWal {
     std::uint8_t dims = 0U;
     std::uint64_t measured_bytes = 0U;
     CommitGroupWalScan scan{};
+    bool history_only = false;
 };
 
 using CommitGroupWalFrameVisitor = std::function<void(const CommitGroupWalFrame&)>;

@@ -25,6 +25,7 @@ class CommitOwnerStoreAdmission;
 class CommitOwnerProofBindings;
 struct CommitOwnerBootstrapDecision;
 struct CommitGroupRecoveryNativeProofs;
+struct CommitGroupRecoveryCut;
 
 #ifdef CHUNKDB_FAILPOINTS
 void SetRecoveryIdInventoryRecheckObserverForTests(std::function<void()> observer);
@@ -55,6 +56,8 @@ struct CommitOwnerCheckpointVisitors {
     std::function<void(const CommitOwnerMemberKey&)> checkpoint{};
     std::function<void(const CommitOwnerMemberKey&, const CommitOwnerObjectRef&)> observation{};
     std::function<void(const CommitOwnerMemberKey&)> rollback{};
+    std::function<void(const CommitGroupId&)> retained{};
+    CommitGroupWalFrameVisitor suffix_feed_frame{};
 };
 using CommitGroupLiveBoundaryVisitor = std::function<void(const CommitOwnerCoverageKey&,
     std::uint64_t, const crypto::Sha256&)>;
@@ -170,7 +173,8 @@ class CommitOwnerArtifactIo {
     [[nodiscard]] CommitOwnerCounterProof ReadCounter(const CommitOwnerRoot& root) const;
     [[nodiscard]] crypto::Sha256Digest ReadLiveWalBindings(const CommitGroupWalFrameVisitor& visit_frame,
         const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {},
-        const CommitGroupLiveBoundaryVisitor& visit_boundary = {}) const;
+        const CommitGroupLiveBoundaryVisitor& visit_boundary = {}, const CommitOwnerRoot* recovery_root = nullptr,
+        const CommitGroupLiveTableVisitor& visit_history = {}) const;
     [[nodiscard]] crypto::Sha256Digest ReadRecoveryTableBinding() const;
     [[nodiscard]] CommitGroupRecoveryNativeProofs ReadRecoveryNativeProofs(
         std::string_view table, const CommitGroupMember& member, CommitOwnerProofBindings* bindings = nullptr) const;
@@ -180,6 +184,12 @@ class CommitOwnerArtifactIo {
     void VerifyRecoveryCoordinateReplay(std::string_view table, const CommitGroupMember& last,
         const CommitGroupWalFrameVisitor& require_group, const CommitGroupWalBoundaryVisitor& visit_boundary,
         CommitOwnerProofBindings* bindings = nullptr) const;
+    void VerifyRecoveryCut(std::string_view table, const CommitGroupRecoveryCut& cut,
+        const CommitGroupWalFrameVisitor& require_group, CommitOwnerProofBindings* bindings) const;
+    void VerifyImplicitRecoveryOwners(const CommitOwnerRoot& root, std::string_view table,
+        const CommitGroupMember& member, bool live, const CommitGroupWalFrameVisitor& require_group,
+        const std::function<void(const CommitGroupId&)>& rollback_owner, const std::function<void()>& feed_owner,
+        CommitOwnerProofBindings* bindings) const;
     void ScanObservationWalGroups(std::string_view table, const CommitOwnerObservation& capsule,
         const CommitGroupWalFrameVisitor& visit) const;
     void VerifyObservationSource(std::string_view table, const CommitOwnerObservation& capsule,

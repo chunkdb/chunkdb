@@ -24,7 +24,7 @@ enum class CommitOwnerRole : std::uint8_t { kStandalone = 1U, kCatalog = 2U };
 enum class CommitOwnerObjectKind : std::uint8_t {
     kNone = 0U, kRoot = 1U, kPage = 2U, kCoverageValue = 3U, kGroupValue = 4U,
     kMemberValue = 5U, kObservation = 6U, kReplacementPlan = 7U, kRestoreProvenance = 8U,
-    kJournalInventory = 9U, kIdInventory = 10U, kOwnerEdge = 11U
+    kJournalInventory = 9U, kIdInventory = 10U, kOwnerEdge = 11U, kRecoveryInventory = 12U
 };
 enum class CommitOwnerState : std::uint8_t { kInactive = 0U, kActive = 1U, kPending = 2U };
 enum class CommitOwnerTreeKind : std::uint8_t {
@@ -60,6 +60,7 @@ struct CommitOwnerRoot {
     std::uint64_t counter_ceiling = 0U;
     CommitOwnerObjectRef replacement_plan;
     CommitOwnerObjectRef previous_root;
+    CommitOwnerObjectRef recovery_inventory{};
     friend bool operator==(const CommitOwnerRoot&, const CommitOwnerRoot&) = default;
 };
 
@@ -68,6 +69,7 @@ struct CommitOwnerHeader {
     CommitOwnerScope scope;
     std::uint64_t generation = 0U;
     std::uint64_t bytes = 0U;
+    std::uint16_t version = 1U;
     friend bool operator==(const CommitOwnerHeader&, const CommitOwnerHeader&) = default;
 };
 

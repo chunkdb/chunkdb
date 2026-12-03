@@ -1,0 +1,1 @@
+- Admit commit-group transition and history witnesses and classify whole-group replay and rollback cuts under the internal recovery owner (#136)
