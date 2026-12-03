@@ -1,0 +1,1 @@
+- Persist the managed member's local term and vote in the checked manifest and report the term in `SHOW REPLICATION GROUP` (#155)

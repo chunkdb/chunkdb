@@ -939,6 +939,7 @@ void TestReplicationTransport(const std::string& binary) {
     baseline.features.incompat &= ~kFeatureQuorumFailover;
     baseline.replication_membership.reset();
     baseline.replication_log_required = false;
+    baseline.replication_term_vote.reset();
     const auto normalized = SerializeDataDirManifest(baseline);
     assert(std::string(normalized.begin(), normalized.end()) == seed_manifest);
     {
@@ -1382,6 +1383,7 @@ struct ReplicationCatchUpFixture {
         const auto status = admin.Command("SHOW REPLICATION GROUP");
         assert(Number(Field(status, "commit_index")) == position.index);
         assert(Number(Field(status, "commit_term")) == position.term);
+        assert(Number(Field(status, "term")) == position.term);
         assert(Boolean(Field(status, "writes_fenced")) && Boolean(Field(status, "elections_fenced")));
         const auto fenced = admin.Command("SET BLOCK 0 0 IN blocks n = 43");
         assert(fenced.type == '-' && fenced.value.find("replication_fenced") != std::string::npos);

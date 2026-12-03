@@ -6,9 +6,11 @@
 |---|---|
 | `standalone` | `state` only |
 | `bootstrap_required` | `state`, `writes_fenced` and `elections_fenced` both true, and an empty `voters` array |
-| `bootstrapped` | `state`, both fence booleans true, `group_id`, `member_id`, `genesis`, `roster_digest`, `voters`, and when fetch is available, unsigned `commit_term` and `commit_index` |
+| `bootstrapped` | `state`, both fence booleans true, `group_id`, `member_id`, `genesis`, `roster_digest`, unsigned `term`, `voters`, and when fetch is available, unsigned `commit_term` and `commit_index` |
 
 `state` and the identity fields are bulk strings. `group_id` is 32 lowercase hexadecimal digits. `genesis` and `roster_digest` are 64 lowercase hexadecimal digits. Each entry in `voters` is a map with bulk strings `member_id`, `endpoint` and `peer_user`, in ascending member-ID order. The roster digest is SHA-256 over the encoded voter count and entries from the [membership record](../storage-format/replication-membership.md).
+
+`term` is the local term confirmed in the manifest at startup. It can be ahead of `commit_term`, which identifies the last committed log entry. Elections remain fenced.
 
 A managed server appends `quorum_failover` to its final HELLO `features` array and adds `replication.group` with the state, fences and available identity fields from SHOW. Its `replication.role` is `unknown` and `replication.read_only` is true. The feature announces membership and peer admission with writes and elections fenced. Disallowed statements receive `INVALID_ARGUMENT reason=replication_fenced`.
 

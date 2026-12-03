@@ -256,10 +256,11 @@ void BootstrapAndPeerAdmission() {
         assert(hello.find("quorum_failover") != std::string::npos);
         assert(hello.find("bootstrapped") != std::string::npos && hello.find("log_fetch") == std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
-        assert(show.starts_with("%10\r\n") && show.find(fixture.genesis) != std::string::npos &&
+        assert(show.starts_with("%11\r\n") && show.find(fixture.genesis) != std::string::npos &&
             show.find(group->roster_digest) != std::string::npos && show.find("chunks://b.example:4242/") != std::string::npos);
         assert(show.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
         assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
+        assert(show.find("$4\r\nterm\r\n:0\r\n") != std::string::npos);
         assert(show.find("$11\r\ncommit_term\r\n:0\r\n") != std::string::npos);
         assert(show.find("$12\r\ncommit_index\r\n:0\r\n") != std::string::npos);
         assert(show.find("log_fetch") == std::string::npos);
@@ -647,6 +648,7 @@ void InterruptedUpgradeFencesAppend() {
     { TableCatalog member(fixture.Config(fixture.root, "a")); }
     auto legacy = *ReadDataDirManifest(fixture.root);
     legacy.replication_log_required = false;
+    legacy.replication_term_vote.reset();
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(legacy), true, true);
     AssertAppendFenced(fixture.root, legacy, std::nullopt);
     TableCatalog member(fixture.Config(fixture.root));
@@ -1041,6 +1043,7 @@ void StartupRefusesApplyDecisionWithoutLog() {
     auto manifest = *ReadDataDirManifest(fixture.root);
     // Version 1 membership permits a missing directory log during upgrade.
     manifest.replication_log_required = false;
+    manifest.replication_term_vote.reset();
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
     assert(std::filesystem::remove(fixture.root / kReplicationDirectoryLogName));
     AtomicWrite(fixture.root / kReplicationApplyName, {1U}, true, true);
@@ -1058,6 +1061,117 @@ int Child(const std::string& command) {
 
 std::string Quoted(const std::filesystem::path& path) {
     return '"' + path.string() + '"';
+}
+
+void ReplicationTermVoteStorage() {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto path = DataDirManifestPath(fixture.root);
+    auto legacy = *ReadDataDirManifest(fixture.root);
+    assert(legacy.replication_term_vote == ReplicationTermVote{});
+    legacy.replication_term_vote.reset();
+    {
+        const ProcessLock writer(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        AtomicWrite(path, SerializeDataDirManifest(legacy), true, true);
+        auto log = ReplicationDirectoryLog::Read(fixture.root, legacy, std::nullopt).value();
+        const std::array tail{DirectoryLogEntry{{7U, 1U}, {42U}}};
+        assert(log.Append({}, tail, 0U) == tail.back().position);
+    }
+    {
+        TableCatalog member(fixture.Config(fixture.root));
+        assert(member.replication_group()->term == 7U);
+        assert(member.replication_group()->fetch_view->committed() == DirectoryLogPosition{});
+    }
+    const auto& roster = *legacy.replication_membership;
+    const auto encoded = EncodeReplicationMembership(roster, true, ReplicationTermVote{7U, "b"});
+    bool requires_log = false;
+    Reject([&] { (void)DecodeReplicationMembership(encoded, &requires_log); }, "unknown membership version");
+    std::optional<ReplicationTermVote> decoded;
+    assert(DecodeReplicationMembership(encoded, &requires_log, &decoded) == roster);
+    assert((requires_log && decoded == ReplicationTermVote{7U, "b"}));
+    auto malformed = encoded;
+    malformed.back() = 'x';
+    Reject([&] { (void)DecodeReplicationMembership(malformed, &requires_log, &decoded); }, "invalid persisted replication vote");
+    malformed.pop_back();
+    Reject([&] { (void)DecodeReplicationMembership(malformed, &requires_log, &decoded); }, "truncated membership");
+    Reject([&] { (void)EncodeReplicationMembership(roster, true, ReplicationTermVote{0U, "b"}); },
+        "invalid persisted replication vote");
+    {
+        const ProcessLock writer(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        auto admitted = *ReadDataDirManifest(fixture.root);
+        assert(admitted.replication_term_vote == ReplicationTermVote{.term = 7U});
+        auto updated = admitted;
+        constexpr std::uint64_t floor = 70U;
+        SetDataDirVersionFloor(&updated, floor);
+        AtomicWrite(path, SerializeDataDirManifest(updated), true, true);
+        PersistReplicationTermVote(fixture.root, admitted, {7U, "b"});
+        assert(DataDirVersionFloor(admitted) == floor);
+        assert(DataDirVersionFloor(*ReadDataDirManifest(fixture.root)) == floor);
+        // Restore the genesis-bound options for the following restart.
+        admitted.options = legacy.options;
+        AtomicWrite(path, SerializeDataDirManifest(admitted), true, true);
+        const auto before = ReadTestFile(path);
+        PersistReplicationTermVote(fixture.root, admitted, {7U, "b"});
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {7U, "c"}); }, "vote already recorded");
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {.term = 7U}); }, "vote already recorded");
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {6U, "b"}); }, "term cannot regress");
+        assert(ReadTestFile(path) == before);
+    }
+    {
+        TableCatalog member(fixture.Config(fixture.root));
+        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{7U, "b"}));
+    }
+    {
+        const ProcessLock writer(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        auto admitted = *ReadDataDirManifest(fixture.root);
+        txn_test::ScopedEnv failpoint("CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE", "1");
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "c"}); }, "after replace before directory sync");
+        assert((admitted.replication_term_vote == ReplicationTermVote{7U, "b"}));
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "b"}); }, "restart required");
+    }
+    {
+        TableCatalog member(fixture.Config(fixture.root));
+        assert(member.replication_group()->term == 8U);
+        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{8U, "c"}));
+    }
+}
+
+void ReplicationTermVoteCrashBoundaries(const std::filesystem::path& executable) {
+    struct Boundary { const char* point; bool replaced; };
+    const Boundary points[]{
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_BEFORE_RENAME_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_RENAME_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_SYNC_ONCE", true},
+    };
+    for (const auto& point : points) {
+        Fixture fixture;
+        { TableCatalog member(fixture.Config(fixture.root, "a")); }
+        const auto child = Quoted(executable) + " --term-vote-child " + Quoted(fixture.root) + ' ' + point.point;
+        assert(Child(child) == 86);
+        {
+            TableCatalog restarted(fixture.Config(fixture.root));
+            assert(restarted.replication_group()->term == (point.replaced ? 8U : 0U));
+        }
+        const ProcessLock writer(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        auto admitted = *ReadDataDirManifest(fixture.root);
+        if (point.replaced) {
+            assert((admitted.replication_term_vote == ReplicationTermVote{8U, "b"}));
+            PersistReplicationTermVote(fixture.root, admitted, {8U, "b"});
+            Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "c"}); }, "vote already recorded");
+        } else {
+            assert(admitted.replication_term_vote == ReplicationTermVote{});
+            PersistReplicationTermVote(fixture.root, admitted, {8U, "c"});
+            assert((admitted.replication_term_vote == ReplicationTermVote{8U, "c"}));
+        }
+        PersistReplicationTermVote(fixture.root, admitted, {.term = 9U});
+        assert(admitted.replication_term_vote == ReplicationTermVote{.term = 9U});
+        PersistReplicationTermVote(fixture.root, admitted, {9U, "a"});
+        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{9U, "a"}));
+    }
 }
 
 void LegacyDirectOpen(const std::filesystem::path& root, bool allowed) {
@@ -1135,6 +1249,7 @@ void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manife
     auto unowned = manifest;
     unowned.replication_membership.reset();
     unowned.replication_log_required = false;
+    unowned.replication_term_vote.reset();
     unowned.features.incompat &= ~kFeatureQuorumFailover;
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(unowned), true, true);
     verify("replication_pending_invalid", "requires quorum_failover", true);
@@ -1596,6 +1711,15 @@ int main(int argc, char** argv) {
         (void)log.Append({1U, 1U}, replacement, 2U);
         return 3;
     }
+    if (argc == 4 && std::string_view(argv[1]) == "--term-vote-child") {
+        const std::filesystem::path root(argv[2]);
+        const ProcessLock writer(root);
+        const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+        auto admitted = *ReadDataDirManifest(root);
+        txn_test::ScopedEnv failpoint(argv[3], "1");
+        PersistReplicationTermVote(root, admitted, {8U, "b"});
+        return 3;
+    }
     if (argc == 5 && std::string_view(argv[1]) == "--child") {
         txn_test::ScopedEnv failpoint(argv[4], "1");
         CatalogConfig config;
@@ -1608,6 +1732,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         BootstrapRefusesUngrouped();
         CrashBoundaries(argv[0]);
+        ReplicationTermVoteCrashBoundaries(argv[0]);
         LogCrashBoundaries(argv[0]);
         CatalogCompactionAndSuffixReplay(argv[0]);
         CatalogApplyCrashBoundaries(argv[0]);
@@ -1615,6 +1740,7 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     BootstrapAndPeerAdmission();
+    ReplicationTermVoteStorage();
     BootstrapRefusals();
     BootstrapComments();
     RestartRejectsOlderWal();

@@ -12,7 +12,7 @@ data_dir/
   chunkdb.groups.counter              commit group transaction reservation, not created by this build
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  chunkdb.replication.log             checked managed directory log, required by membership version 2
+  chunkdb.replication.log             checked managed directory log, required by membership versions 2 and 3
   chunkdb.replication.inventory       sealed genesis artifact inventory, bound by directory log version 2
   chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
   chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log

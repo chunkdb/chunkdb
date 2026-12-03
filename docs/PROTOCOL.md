@@ -12,6 +12,8 @@ In relaxed mode, a successful write reply can arrive before the server's backgro
 
 For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of retained committed directory log entries. The startup receiver uses those fetches to check the source's committed term and prove continuity from its local applied position. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and catalog replay belong to local storage.
 
+`SHOW REPLICATION GROUP` reports the local persisted `term` for a bootstrapped member. Use `commit_term` when configuring pinned startup catch-up. [Replication group protocol](protocol/replication-group.md)
+
 ## Contents
 
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)

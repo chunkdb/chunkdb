@@ -182,6 +182,7 @@ struct DataDirManifest {
     std::optional<CommitOwnerScope> commit_owner{};
     std::optional<ReplicationMembership> replication_membership{};
     bool replication_log_required = false;
+    std::optional<ReplicationTermVote> replication_term_vote{};
 };
 
 // Every version token a table that gave up its name issued is below the

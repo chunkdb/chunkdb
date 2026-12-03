@@ -6,18 +6,26 @@ The data-directory manifest stores the published membership as option type 3. It
 
 | Field | Encoding |
 |---|---|
-| Version | `u8` equal to 1 for legacy membership, or 2 for membership requiring the directory log |
+| Version | `u8` equal to 1 for legacy membership, 2 for membership requiring the directory log, or 3 for membership requiring the log and carrying the local term and vote |
 | Group ID | 16 bytes, nonzero |
 | Genesis | 32-byte SHA-256, nonzero |
 | Local member ID | Length `u8` followed by that many bytes |
 | Voter count | `u8` from 1 through 64 |
 | Voters | Member ID, endpoint and SCRAM user, each encoded as a `u8` length followed by that many bytes |
+| Current term (version 3) | `u64` |
+| Voted-for member (version 3) | Length `u8` followed by that many member ID bytes. Zero length means no vote in the current term. |
 
 Voters are sorted by member ID. Member IDs, endpoint host and port pairs, and SCRAM users are unique. Endpoint comparison uses the binary form of numeric IPv4 and IPv6 addresses, or ASCII lowercase host names with a trailing dot removed. Ports compare as integers. New bootstrap files compare IPv4-mapped IPv6 addresses as IPv4. Persisted rosters retain their original endpoint spellings and digest through upgrade. A legacy roster containing an IPv4 alias can serve its checked genesis while writes, elections and log append remain fenced. The receiving member ID appears once in the voter list. The root manifest CRC32 covers the option. An absent option with the bit set means bootstrap is incomplete. The option requires the bit and appears at most once.
 
 The server seals genesis by syncing the selected files and directories before writing `chunkdb.replication.pending`. This decision contains `CKRG`, a version `u16` equal to 1, a reserved zero `u16`, the 16-byte data-directory ID, a version 1 membership value, and CRC32 over the preceding bytes. Startup verifies the decision against the live directory ID and cut. It publishes and syncs the genesis inventory, then the empty directory log, before the manifest acquires version 2 membership. Once the replacement manifest and its parent are synced, the server removes the decision and syncs the parent again.
 
 The genesis digest is SHA-256 over the ASCII domain `chunkdb replication genesis v1`, then the length and serialized root manifest with the group bit cleared and option 3 removed. The next field is the number of inventory entries. Each entry is its relative path length and path bytes with forward slashes, followed by the ASCII type byte `D` for directory or `F` for file. A file adds its length and full contents. All digest lengths and the entry count are little-endian `u64`. Entries are sorted by path. The inventory excludes the root manifest, the root bootstrap decision, the directory log and the genesis inventory. It also excludes root `chunkdb.manifest.tmp.*`, `chunkdb.feature.pending.tmp.*`, `chunkdb.replication.pending.tmp.*`, `chunkdb.replication.log.tmp.*` and `chunkdb.replication.inventory.tmp.*` files, `.chunkdb.lock` entries, and non-root `chunkdb.snapshot.live` and `chunkdb.snapshot.changes` entries. Other entries must be regular files or directories.
+
+## Local term and vote
+
+Version 3 records the current term and vote in the same checked root manifest as the local member and its roster. Term zero requires an empty vote. A nonempty vote must name a voter in the stored roster and requires distinct roster endpoints. The record cannot coexist with a pending bootstrap decision. A reader that supports only membership versions 1 and 2 refuses version 3.
+
+Startup upgrades the option after membership admission, local replay and any configured startup catch-up. It initializes the term to the last durable directory-log term, or zero at genesis. A pre-election import that leaves a higher durable log term raises the local term and leaves the vote empty in that higher term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
 
 ## Sealed genesis inventory
 
@@ -44,7 +52,7 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 
 Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed the entry count. The log stores payloads as bytes. Startup recognizes the managed catalog payload below.
 
-Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published version 2 membership requires a valid log, including at genesis. Appends require completed version 2 membership, a valid log, no pending bootstrap decision and distinct normalized peer endpoints.
+Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published membership versions 2 and 3 require a valid log, including at genesis. Appends require membership version 2 or 3, a valid log, a retired bootstrap decision and distinct normalized peer endpoints.
 
 ### Compacted catalog snapshot base
 
