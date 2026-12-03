@@ -106,7 +106,7 @@ std::shared_ptr<chunkdb::TableCatalog> OpenSparseCatalog(const std::filesystem::
 
 int RunSparseCommitChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value) {
     const auto catalog = OpenSparseCatalog(dir, mode);
-    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = kTxnDuration}, catalog);
     chunkdb::SessionState txn;
     chunkdb::SessionState other;
     assert(engine.Execute(txn, "HELLO 3\r\n").starts_with("%"));
@@ -171,7 +171,7 @@ void TestSparseCommitCrash(const std::string& executable) {
 void TestSparseCommitAppendFailure() {
     ScopedTempDir dir("chunkdb-txn-sparse-append-failure");
     const auto catalog = OpenSparseCatalog(dir.path(), DurabilityMode::kFsyncWal);
-    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = kTxnDuration}, catalog);
     chunkdb::SessionState writer;
     chunkdb::SessionState reader;
     chunkdb::SessionState observer;
@@ -632,7 +632,7 @@ void TestUnconditionalWholeStateCrash(const std::string& executable) {
 void RunRelaxedInputChild(const std::filesystem::path& dir, bool flush) {
     const auto config = CrashConfig(dir, DurabilityMode::kRelaxed);
     auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
-    chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+    chunkdb::CommandEngine engine({.require_auth = false, .txn_max_duration = kTxnDuration}, catalog);
     chunkdb::SessionState session;
     assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%15\r\n"));
     assert(engine.Execute(session, "CREATE TABLE input (n u16 REQUIRED) CHUNK 4 x 4\r\n") == "+OK\r\n");

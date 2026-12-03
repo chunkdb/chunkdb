@@ -96,7 +96,9 @@ struct Fixture {
         config.data_dir = dir.path();
         config.query_limits = limits;
         catalog = std::make_shared<chunkdb::TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(chunkdb::EngineConfig{.require_auth = false, .server_version = "test"}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            chunkdb::EngineConfig{.require_auth = false, .server_version = "test",
+                                  .txn_max_duration = chunkdb::txn_test::kTxnDuration}, catalog);
         Hello(session);
     }
 

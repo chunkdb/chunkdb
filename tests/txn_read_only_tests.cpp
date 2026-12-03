@@ -101,7 +101,7 @@ struct Fixture {
     SessionState b;
 
     explicit Fixture(chunkdb::QueryLimits limits = {}, std::size_t history_bytes = chunkdb::kDefaultTxnHistoryBytes,
-        std::chrono::milliseconds duration = chunkdb::EngineConfig{}.txn_max_duration) {
+        std::chrono::milliseconds duration = chunkdb::txn_test::kTxnDuration) {
         chunkdb::CatalogConfig catalog_config;
         catalog_config.data_dir = dir.path();
         catalog_config.background_maintenance = false;
@@ -261,14 +261,15 @@ void TestNoReadSetLimit() {
 // CONFLICT reason=duration and frees the states writers kept for it.
 // The transaction's start is moved back instead of waiting.
 void TestDurationLimit() {
-    Fixture f;
+    constexpr auto duration = chunkdb::txn_test::kTxnDuration;
+    Fixture f({}, chunkdb::kDefaultTxnHistoryBytes, duration);
     const auto version = VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
     ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
     ExpectContains(f.Run(f.a, "SCAN CHUNKS FROM t"), Row(0, 0, version));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 2"));
     assert(f.KeptBytes() > 0U);
 
-    f.a.transaction->started -= chunkdb::EngineConfig{}.txn_max_duration;
+    f.a.transaction->started -= duration;
     ExpectError(f.Run(f.a, "SCAN CHUNKS FROM t"), "CONFLICT reason=duration");
     assert(f.RegisteredSnapshots() == 0U && f.KeptBytes() == 0U);
     ExpectError(f.Run(f.a, "PING"), "CONFLICT reason=duration");
@@ -277,7 +278,7 @@ void TestDurationLimit() {
 
     // The limit counts from BEGIN, also before the first statement.
     ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
-    f.a.transaction->started -= chunkdb::EngineConfig{}.txn_max_duration;
+    f.a.transaction->started -= duration;
     ExpectError(f.Run(f.a, "AGGREGATE CHUNK 0 0 FROM t COUNT(*)"), "CONFLICT reason=duration");
     ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
     assert(f.RegisteredSnapshots() == 0U);

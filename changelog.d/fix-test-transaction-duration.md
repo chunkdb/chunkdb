@@ -1,0 +1,1 @@
+- Give transaction test fixtures an explicit 60-second duration to prevent spurious expiry on slow CI runners (#130)

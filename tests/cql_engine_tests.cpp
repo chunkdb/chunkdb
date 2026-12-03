@@ -154,7 +154,8 @@ struct Fixture {
         (void)catalog->Create("world", kWorldGeometry, chunkdb::TableOptions{}, World());
         (void)catalog->Create("plain", kPlainGeometry, chunkdb::TableOptions{});
         engine = std::make_unique<CommandEngine>(
-            chunkdb::EngineConfig{.require_auth = false, .server_version = "test"},
+            chunkdb::EngineConfig{.require_auth = false, .server_version = "test",
+                                  .txn_max_duration = chunkdb::txn_test::kTxnDuration},
             catalog);
         const std::string hello = engine->Execute(session, "HELLO 3\r\n");
         assert(hello.rfind("%15\r\n", 0) == 0);
