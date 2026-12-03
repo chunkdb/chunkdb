@@ -289,35 +289,48 @@ std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room, bool terminal
     // The I/O loop may have entered its ordinary pull before the fence.
     // Only its handoff path can take the rebalance control after the fence.
     if (member_transport_ && !terminal && Rebalancing()) return std::nullopt;
-    if (output_.empty()) return std::nullopt;
-    if (terminal && !output_.front().terminal) return std::nullopt;
-    if (output_.front().bytes->size() > room) return std::nullopt;
-    auto result = std::move(output_.front());
-    output_.erase(output_.begin());
-    bytes_ -= result.bytes->size();
-    return result;
+    if (output_size_ == 0U) return std::nullopt;
+    const auto& front = output_[output_head_];
+    if (terminal && !front.terminal) return std::nullopt;
+    if (front.bytes->size() > room) return std::nullopt;
+    return PopOutput();
 }
 std::size_t SlotWatch::TakeBatch(std::span<Output> batch, std::size_t quota) {
     std::lock_guard lock(mutex_);
     quota_ = quota;
     if (member_transport_ && Rebalancing()) return 0U;
-    const auto limit = std::min(batch.size(), output_.size());
+    const auto limit = std::min(batch.size(), output_size_);
     std::size_t count = 0U;
     while (count < limit) {
-        auto& output = output_[count];
-        bytes_ -= output.bytes->size();
+        auto& output = batch[count++];
+        output = PopOutput();
         const bool terminal = output.close || output.resume;
-        batch[count++] = std::move(output);
         if (terminal) break;
     }
-    if (count != 0U)
-        output_.erase(output_.begin(), output_.begin() + static_cast<std::ptrdiff_t>(count));
     return count;
 }
 void SlotWatch::ReserveOutput(std::size_t additional) {
-    const auto needed = output_.size() + additional;
-    if (needed > output_.capacity())
-        output_.reserve(std::max(needed, std::min(kReadyBatch, output_.capacity() * 2U)));
+    const auto needed = output_size_ + additional;
+    if (needed <= output_.size()) return;
+    std::vector<Output> next(std::max(needed, std::min(kReadyBatch, output_.size() * 2U)));
+    for (std::size_t i = 0U; i < output_size_; ++i) next[i] = std::move(output_[OutputIndex(i)]);
+    output_.swap(next);
+    output_head_ = 0U;
+}
+std::size_t SlotWatch::OutputIndex(std::size_t offset) const noexcept {
+    const auto index = output_head_ + offset;
+    return index < output_.size() ? index : index - output_.size();
+}
+void SlotWatch::PushOutput(Output&& output) noexcept {
+    output_[OutputIndex(output_size_)] = std::move(output);
+    ++output_size_;
+}
+SlotWatch::Output SlotWatch::PopOutput() noexcept {
+    auto result = std::move(output_[output_head_]);
+    output_head_ = OutputIndex(1U);
+    --output_size_;
+    bytes_ -= result.bytes->size();
+    return result;
 }
 void SlotWatch::Sent(std::uint64_t revision) {
     SentAt(revision, options_.ack_timeout_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
@@ -555,14 +568,15 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
             unsent_ -= bytes_;
             excess_ -= excess;
             Release(bytes_ - excess, excess);
-            output_.clear(); bytes_ = 0U;
+            for (std::size_t i = 0U; i < output_size_; ++i) output_[OutputIndex(i)] = {};
+            output_head_ = output_size_ = bytes_ = 0U;
         }
         if (!cancelled_ && !takeover_ && control) {
             const auto size = control->bytes->size();
             bytes_ += size;
             unsent_ += size;
             table_bytes_->fetch_add(size, std::memory_order_acq_rel);
-            output_.push_back(std::move(*control));
+            PushOutput(std::move(*control));
         }
         ClearReceipts();
         if (!member_generation_.empty() && ack_expired_) end = FeedSlotGroup::End::kLeave;
@@ -740,8 +754,8 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
         for (auto& output : prepared.next) output.excess = true;
     }
     receipts_.splice(receipts_.end(), prepared.receipt);
-    wake_socket = output_.empty();
-    for (auto& output : prepared.next) output_.push_back(std::move(output));
+    wake_socket = output_size_ == 0U;
+    for (auto& output : prepared.next) PushOutput(std::move(output));
     bytes_ += size;
     unsent_ += size;
     return Admission::kAdmitted;
@@ -750,7 +764,7 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     {
         std::lock_guard lock(mutex_);
         const auto limit = batching_ ? kDeliveryBatch : 1U;
-        if (output_.size() >= limit) {
+        if (output_size_ >= limit) {
             CountWait(SlotDeliveryMetrics::kQueueFull, SlotDeliveryMetrics::kCreditWaitNs);
             return false;
         }
@@ -1257,7 +1271,7 @@ std::size_t SlotWatch::WorkReadyChanges(std::uint64_t durable) {
     const auto used = table_bytes_->load(std::memory_order_acquire);
     const auto room = std::min(quota_ - std::min(quota_, unsent_), table_budget - std::min(table_budget, used));
     const auto queue_limit = joined_ ? kDeliveryBatch : kReadyBatch;
-    const auto queue_room = queue_limit - std::min(queue_limit, output_.size());
+    const auto queue_room = queue_limit - std::min(queue_limit, output_size_);
     if (room == 0U || queue_room < 2U) return 0U;
     std::size_t count = 0U;
     std::size_t bytes = 0U;
@@ -1284,9 +1298,9 @@ std::size_t SlotWatch::WorkReadyChanges(std::uint64_t durable) {
     if (count < 2U) return 0U;
     ReserveOutput(count);
     if (!Charge(*table_bytes_, bytes, table_budget)) return 0U;
-    if (output_.empty()) socket_wake_pending_ = true;
+    if (output_size_ == 0U) socket_wake_pending_ = true;
     for (std::size_t i = 0U; i < count; ++i)
-        output_.push_back({std::move(frames[i].bytes), frames[i].revision});
+        PushOutput({std::move(frames[i].bytes), frames[i].revision});
     bytes_ += bytes;
     unsent_ += bytes;
     lock.unlock();

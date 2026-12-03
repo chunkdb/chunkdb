@@ -292,6 +292,9 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     void AdvanceOutput(std::size_t bytes, std::optional<std::uint64_t> sent);
     // Reserve before charging credit, while holding the queue mutex.
     void ReserveOutput(std::size_t additional);
+    [[nodiscard]] std::size_t OutputIndex(std::size_t offset) const noexcept;
+    void PushOutput(Output&& output) noexcept;
+    [[nodiscard]] Output PopOutput() noexcept;
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
     struct RetiredFeed {
         std::shared_ptr<Table> table{};
@@ -509,9 +512,10 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool member_finishing_ = false;
     FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
     std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};
-    // Only the catch-up worker appends. Reuse storage for the bounded
-    // admission queue across socket pulls.
+    // Only the catch-up worker appends. The ring uses output_.size() as its
+    // storage capacity, and pulls leave the queued suffix in place.
     std::vector<Output> output_;
+    std::size_t output_head_ = 0U, output_size_ = 0U;
     std::size_t bytes_ = 0, unsent_ = 0;
     // The front of the unsent output charged to the pool: one frame above
     // the share, admitted only when nothing else was unsent.
