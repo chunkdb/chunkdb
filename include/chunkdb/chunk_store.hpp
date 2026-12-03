@@ -839,6 +839,11 @@ enum class CachePausePoint {
     kCount,
 };
 
+#ifdef CHUNKDB_FAILPOINTS
+enum class CacheLockTestPoint { kBeforeWait, kBeforeWake, kPointReadContainerBusy };
+using CacheLockTestHook = std::function<void(CacheLockTestPoint)>;
+#endif
+
 class ChunkStore {
   public:
     explicit ChunkStore(StoreConfig config);
@@ -1639,8 +1644,10 @@ class ChunkStore {
         std::condition_variable changed;
         void Wake() noexcept;
 #ifdef CHUNKDB_FAILPOINTS
-        std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
-        std::atomic<const std::function<void()>*> before_wake_for_tests{nullptr};
+        void RunTestHook(CacheLockTestPoint point) const {
+            if (const auto* hook = test_hook.load(std::memory_order_acquire)) (*hook)(point);
+        }
+        std::atomic<const CacheLockTestHook*> test_hook{nullptr};
 #endif
     };
     class CacheMutex {

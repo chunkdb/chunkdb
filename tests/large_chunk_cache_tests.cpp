@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
-#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -64,10 +63,8 @@ struct LargeChunkCacheTestAccess {
 
     static auto HoldWakeMutex(ChunkStore& store) { return std::unique_lock(store.cache_lock_wait_.mutex); }
 
-    static void SetWaitHooks(ChunkStore& store, const std::function<void()>* before_wait,
-        const std::function<void()>* before_wake) {
-        store.cache_lock_wait_.before_wait_for_tests.store(before_wait, std::memory_order_release);
-        store.cache_lock_wait_.before_wake_for_tests.store(before_wake, std::memory_order_release);
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
     }
 };
 }  // namespace chunkdb
@@ -124,13 +121,15 @@ void PointReadNotificationLeavesRegistryAvailable() {
         assert(signal.get_future().wait_for(5s) == std::future_status::ready);
     };
     std::atomic<unsigned> wake_calls{0U};
-    const std::function<void()> before_wait = [&] { waiter_registered.set_value(); };
-    const std::function<void()> before_wake = [&] {
-        const auto call = wake_calls.fetch_add(1U);
-        if (call == 0U) owner_waking.set_value();
-        if (call == 1U) reader_waking.set_value();
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiter_registered.set_value();
+        if (point == CacheLockTestPoint::kBeforeWake) {
+            const auto call = wake_calls.fetch_add(1U);
+            if (call == 0U) owner_waking.set_value();
+            if (call == 1U) reader_waking.set_value();
+        }
     };
-    LargeChunkCacheTestAccess::SetWaitHooks(store, &before_wait, &before_wake);
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, &hook);
     auto registration = LargeChunkCacheTestAccess::HoldWakeMutex(store);
 
     auto owner = std::async(std::launch::async, [&] {
@@ -161,8 +160,45 @@ void PointReadNotificationLeavesRegistryAvailable() {
     assert(waiter.get());
     assert(reader.get() == "10000000");
     assert(neighbor.get() == "01000000");
-    LargeChunkCacheTestAccess::SetWaitHooks(store, nullptr, nullptr);
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, nullptr);
     assert(neighbor_ready);
+}
+
+void WarmPointReadFallsBackOnBusyContainer() {
+    using namespace std::chrono_literals;
+    test::ScopedTempDir temporary("point-read-container-busy");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 2U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10000000");
+    store.SetBlockBits(1, 0, "01000000");
+    const auto initial = LargeChunkCacheTestAccess::Pin(store, {0, 0});
+    const auto before = store.RuntimeStats();
+    const auto probes = store.ChunkFileProbeCountForTests();
+    const auto container = LargeChunkCacheTestAccess::PinContainer(store, {0, 0});
+    std::promise<void> failed_try_lock;
+    auto fallback = failed_try_lock.get_future();
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kPointReadContainerBusy) failed_try_lock.set_value();
+    };
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, &hook);
+
+    std::unique_lock hold(container->mutex);
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    assert(fallback.wait_for(5s) == std::future_status::ready);
+    auto neighbor = std::async(std::launch::async, [&] { return store.GetBlockBits(1, 0); });
+    const bool neighbor_ready = neighbor.wait_for(5s) == std::future_status::ready;
+    assert(reader.wait_for(0s) != std::future_status::ready);
+    hold.unlock();
+
+    assert(reader.get() == "10000000");
+    assert(neighbor.get() == "01000000");
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, nullptr);
+    assert(neighbor_ready);
+    const auto after = LargeChunkCacheTestAccess::Pin(store, {0, 0});
+    assert(after.regular == initial.regular && after.large == initial.large);
+    assert(store.RuntimeStats().unique_loaded_chunks == before.unique_loaded_chunks);
+    assert(store.ChunkFileProbeCountForTests() == probes);
 }
 
 void RegistriesGrowUnderCacheLocks() {
@@ -524,6 +560,7 @@ void DropReleasesOwnership() {
 
 int main() {
     PointReadNotificationLeavesRegistryAvailable();
+    WarmPointReadFallsBackOnBusyContainer();
     RegistriesGrowUnderCacheLocks();
     SharedConstructionAndReply();
     RetiredOwnerKeepsCredit();

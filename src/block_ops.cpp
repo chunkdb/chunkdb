@@ -250,15 +250,13 @@ void ChunkStore::FinishOrdinaryMutationLocked(
 }
 
 void ChunkStore::SetBlockBits(std::int64_t block_x, std::int64_t block_y, std::string_view bits) {
-    const auto coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    SetBlockBitsAtAddress(coord, geometry_.LocalBlockIndex(local_x, local_y), bits);
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
+    SetBlockBitsAtAddress(coord, index, bits);
 }
 
 void ChunkStore::SetBlockBits3D(std::int64_t x, std::int64_t y, std::int64_t z, std::string_view bits) {
-    const auto coord = geometry_.BlockToChunk(x, y, z);
-    const auto local = geometry_.BlockToLocal(x, y, z);
-    SetBlockBitsAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]), bits);
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(x, y, z);
+    SetBlockBitsAtAddress(coord, index, bits);
 }
 
 void ChunkStore::SetBlockBitsAtAddress(const ChunkCoord& chunk_coord, std::size_t block_index, std::string_view bits) {
@@ -312,7 +310,9 @@ void ChunkStore::WriteBlockBitsLocked(
     // grown.
     thread_local std::vector<std::uint8_t> next_bytes;
     next_bytes = previous_bytes;
-    BitCodec::WriteBits(next_bytes, bit_offset - begin_byte * 8U, bits);
+    // SET validated the digits before cache admission. UNSET and expiry
+    // supply zeroes.
+    BitCodec::detail::WriteValidatedBits(next_bytes, bit_offset % 8U, bits);
     const std::uint8_t previous_presence_byte = regular_chunk->presence_bitmap[presence_byte_index];
     const auto presence_mask = static_cast<std::uint8_t>(1U << (block_index % 8U));
     const auto next_presence_byte = present ? static_cast<std::uint8_t>(previous_presence_byte | presence_mask)

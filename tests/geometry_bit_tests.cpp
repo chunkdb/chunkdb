@@ -340,6 +340,33 @@ int main() {
     }
 
     {
+        const std::vector<std::uint8_t> original{0x5a, 0xa5};
+        const std::string ones(16U, '1');
+        const std::string zeroes(16U, '0');
+        const auto word = [](const std::vector<std::uint8_t>& bytes) {
+            return static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U);
+        };
+        for (std::size_t offset = 0; offset <= 16U; ++offset) {
+            for (std::size_t count = 0; count <= 16U - offset; ++count) {
+                const auto mask = ((std::uint32_t{1U} << count) - 1U) << offset;
+                auto set = original;
+                auto clear = original;
+                chunkdb::BitCodec::WriteBits(set, offset, std::string_view(ones).substr(0, count));
+                chunkdb::BitCodec::WriteBits(clear, offset, std::string_view(zeroes).substr(0, count));
+                assert(word(set) == (word(original) | mask));
+                assert(word(clear) == (word(original) & ~mask));
+            }
+        }
+        auto bytes = original;
+        ExpectThrows<std::invalid_argument>([&] { chunkdb::BitCodec::WriteBits(bytes, 1U, "101x"); });
+        ExpectThrows<std::out_of_range>([&] { chunkdb::BitCodec::WriteBits(bytes, 15U, "11"); });
+        ExpectThrows<std::out_of_range>([&] {
+            chunkdb::BitCodec::WriteBits(bytes, std::numeric_limits<std::size_t>::max(), "11");
+        });
+        assert(bytes == original);
+    }
+
+    {
         std::mt19937_64 rng(1234567);
         std::vector<std::uint8_t> bytes(256, 0U);
         std::vector<std::uint8_t> mirror(bytes.size(), 0U);

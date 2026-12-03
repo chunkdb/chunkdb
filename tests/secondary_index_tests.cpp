@@ -76,8 +76,8 @@ struct TableIndexTestAccess {
         std::lock_guard lock(large->mutex);
         action();
     }
-    static void BeforeCacheWait(ChunkStore& store, const std::function<void()>* hook) {
-        store.cache_lock_wait_.before_wait_for_tests.store(hook, std::memory_order_release);
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
     }
     static void WithEvictionRegistry(ChunkStore& store, const std::function<void()>& action) {
         std::shared_lock registry(store.resources_->stores_mutex_);
@@ -2340,8 +2340,10 @@ void DropCancelsColdIndexLoad() {
     locked.wait();
     std::promise<void> waiting;
     auto registered = waiting.get_future();
-    const std::function<void()> hook = [&] { waiting.set_value(); };
-    TableIndexTestAccess::BeforeCacheWait(*store, &hook);
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiting.set_value();
+    };
+    TableIndexTestAccess::SetCacheLockHook(*store, &hook);
     SessionState builder;
     assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
     auto create = std::async(std::launch::async,
@@ -2353,7 +2355,7 @@ void DropCancelsColdIndexLoad() {
     blocker.join();
     assert(drop.get() == "+OK\r\n");
     assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
-    TableIndexTestAccess::BeforeCacheWait(*store, nullptr);
+    TableIndexTestAccess::SetCacheLockHook(*store, nullptr);
     assert(contended && cancelled_while_locked);
     assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
 }

@@ -508,3 +508,22 @@ Run the breakdown separately with a common recorded replica seed. Compare `point
 taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
 taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
 ```
+
+#### Paired point-read and write results
+
+Window wsec72 compared main `35239ab0` with `8216a8c0` in eight alternating process pairs, Release GCC 15.2 on Linux, pinned to one CPU, with failpoints enabled. Each side used its own benchmark. The entries are medians of the per-process medians in ns/op.
+
+| Window | Main | #442 at `8216a8c0` |
+| --- | ---: | ---: |
+| Lookup one | 52.2 | 45.5 |
+| Lookup many | 169.3 | 165.4 |
+| Read one | 163.5 | 93.5 |
+| Read many | 404.7 | 349.5 |
+| Write one | 1,898.1 | 1,970.6 |
+| Write many | 2,467.9 | 2,484.9 |
+
+The timed write calls `SetBlockBits` and uses the ordinary two-owner loader, exclusive payload guard and packed-bit writer. The point-read cache handoff, shared payload guard and `ExtractBits` are outside that call path. The two measured revisions forked from `437d0b76`. Main includes intervening changes such as #433's WAL statistics members. The additional wake-test pointer in #442 also displaced the cache registry and mutex in the failpoints-enabled store layout. The paired timings leave the contribution of those layout changes unresolved. [Write window](../../bench/chunk_map_bench.cpp), [point writes](../../src/block_ops.cpp), [cache locks](../../include/chunkdb/chunk_store.hpp).
+
+The follow-up consolidates cache test events into one pointer and reuses the combined coordinate calculation in the two bit-write entry points. The packed-bit writer checks the destination range and updates each partial byte with one masked store. Plain SET validates the digits before cache admission and carries that result into packing. The loader, exclusive payload guard, WAL append and commit sequence continue to apply. A test holds a populated container across the read's try-lock and verifies the fallback returns the same resident chunk while another container stays available.
+
+Repeat the same six-window command with a main baseline and the revised branch based on that same main revision. A matched-base comparison against the earlier #442 code can isolate the effect of the follow-up. Check the read and lookup targets and compare both write windows and every many-side window against main. The table records the earlier #442 run.
