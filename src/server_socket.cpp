@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -78,19 +79,15 @@ bool IsSocketPeerCloseError(int code) {
 #endif
 }
 
-void LogConnectionTermination(const ConnectionTermination& termination) {
-    if (!termination.should_log) {
-        return;
-    }
-    LogMessage(
-        LogLevel::kWarn,
-        LogComponent::kServer,
-        "connection terminated",
-        {
-            {"phase", termination.phase},
-            {"reason", termination.reason},
-            {"error", termination.error.empty() ? "unknown" : termination.error},
+void DeferWriteDeadlineTermination(std::size_t written, std::size_t size) noexcept {
+    try {
+        const auto termination = MakeWriteDeadlineTermination(written, size);
+        DeferLogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
+            {"phase", termination.phase}, {"reason", termination.reason}, {"error", termination.error},
         });
+    } catch (const std::bad_alloc&) {
+        // A diagnostic must not interfere with cleanup already queued.
+    }
 }
 
 ConnectionTermination MakePhaseDeadlineTermination(

@@ -19,6 +19,9 @@ Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for com
 
 - With `--server-mode spawn`, `--chunk-blocks N` (1–1024, default 16) sets both chunk dimensions of `default`, and `--block-bits M` (1–65535, default 16) sets the width of its single `bits(M)` column.
 - The fixed chunk payload, `ceil(N * N * M / 8)` bytes, must fit in 64 MiB.
+- `--create-default` creates a `bits(16)` table with 16 × 16 chunks on a fresh external server before the timed workloads.
+- `--request-gap-ms N` puts a gap of at least N milliseconds between each client's validated reply and next depth-one request. The gap counts toward wall time and falls outside the latency sample.
+- An external `chunks://` URI uses TLS 1.3 and requires `--tls-ca-file PEM` to verify the certificate and endpoint name. Use depth one without burst, receive spin, watches or takeover.
 - In spawn mode, a `SET BLOCK` write uses a packed binary parameter when the inline bits literal would exceed the request-line limit.
 - `--with none|version|schema|both` defaults to `none`; GET BLOCK gets selected metadata, GET AREA gets schema metadata with `schema` or `both`, and GET CHUNK stays unchanged.
 - `--watch <table>[:N][:slots]` starts N subscriptions (default 1) after each untimed grid fill and consumes pushes through UNWATCH completion. With `slots`, each subscription creates a uniquely named durable slot, acknowledges what it reads, and counts its initial schema push in `watch_other`. A fresh connection drops the slots after the watchers close.

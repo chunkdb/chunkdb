@@ -57,7 +57,10 @@ struct FeedDeliveryTestHook {
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
         kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted,
-        kAfterOrdinaryFeedBatch }; // Passes the number of queued frames.
+        kAfterOrdinaryFeedBatch, // Passes the number of queued frames.
+        kAfterBackupFailure, kAfterBackupPeerInput,
+        kBeforeBackupTerminalDecision, // Passes the socket handle.
+    };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     enum class OrdinaryFrameStage { kQueued, kSent };

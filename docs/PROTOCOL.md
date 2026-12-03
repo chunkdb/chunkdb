@@ -4,7 +4,7 @@ A chunkdb 2.0 connection starts with HELLO 3 and sends one CQL statement per lin
 One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
 WATCH changes the connection into a push stream, where a successful ACK has no reply. [Periodic slot ACK persistence](durability/slot-handoffs.md#periodic-acks) happens asynchronously. Retention defers a slot's loss decision during the bounded retry window for an ACK batch that failed before replacement.
 Slot watches send changes and progress through the table's persisted [durable frontier](durability/slot-handoffs.md#durable-slot-frontier).
-BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
+BACKUP STREAM is a single reply with a sequence of bounded bulk frames. Send the next request after receiving the final empty bulk.
 [CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 
 For managed groups, [peer admission](protocol/replication-group.md) and PING are the control protocol. The directory log, sealed genesis inventory and startup catalog replay are [local storage](storage-format/replication-membership.md#managed-directory-log).

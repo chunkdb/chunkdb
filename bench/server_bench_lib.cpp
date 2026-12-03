@@ -73,6 +73,12 @@
 #include <unistd.h>
 #endif
 
+#ifdef CHUNKDB_WITH_OPENSSL
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#endif
+
 namespace chunkdb::server_bench {
 
 using bench::ParseSize;
@@ -337,13 +343,24 @@ class WireServerError : public std::runtime_error {
 
 class Client {
   public:
-    Client(std::string host, std::uint16_t port, std::size_t io_timeout_ms)
-        : host_(std::move(host)),
-          port_(port),
-          io_timeout_ms_(io_timeout_ms),
-          socket_(Connect(host_, port_, io_timeout_ms)) {}
+    explicit Client(const Args& args)
+        : io_timeout_ms_(args.io_timeout_ms), socket_(Connect(args.host, args.port, io_timeout_ms_)) {
+#ifdef CHUNKDB_WITH_OPENSSL
+        if (args.tls) {
+            try { StartTls(args); }
+            catch (const std::exception&) {
+                tls_.reset();
+                CloseSocket(socket_);
+                throw;
+            }
+        }
+#endif
+    }
 
     ~Client() {
+#ifdef CHUNKDB_WITH_OPENSSL
+        tls_.reset();
+#endif
         if (socket_ != kInvalidSocket) {
             CloseSocket(socket_);
             socket_ = kInvalidSocket;
@@ -536,8 +553,6 @@ class Client {
     }
 
   private:
-    std::string host_;
-    std::uint16_t port_;
     std::size_t io_timeout_ms_;
     const std::atomic<Clock::duration::rep>* stop_deadline_ = nullptr;
     SocketHandle socket_ = kInvalidSocket;
@@ -547,7 +562,53 @@ class Client {
     bool observe_reads_ = false;
     Clock::time_point last_socket_read_{};
 
+#ifdef CHUNKDB_WITH_OPENSSL
+    std::unique_ptr<SSL, decltype(&SSL_free)> tls_{nullptr, SSL_free};
+
+    [[noreturn]] static void TlsFailure(const char* operation) {
+        const auto code = ERR_get_error();
+        if (code == 0UL) throw IoFailure(operation, true);
+        char detail[256];
+        ERR_error_string_n(code, detail, sizeof(detail));
+        throw std::runtime_error(std::string(operation) + ": " + detail);
+    }
+
+    void StartTls(const Args& args) {
+        ERR_clear_error();
+        const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+        if (!context || SSL_CTX_set_min_proto_version(context.get(), TLS1_3_VERSION) != 1 ||
+            SSL_CTX_set_max_proto_version(context.get(), TLS1_3_VERSION) != 1)
+            TlsFailure("configure TLS 1.3");
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+        if (SSL_CTX_load_verify_locations(context.get(), args.tls_ca_file.c_str(), nullptr) != 1)
+            TlsFailure("load benchmark TLS CA file");
+        tls_.reset(SSL_new(context.get()));
+        if (!tls_ || SSL_set_fd(tls_.get(), static_cast<int>(socket_)) != 1) TlsFailure("attach benchmark TLS socket");
+        unsigned char ip[16];
+        const char* host = args.host.c_str();
+        auto* verify = SSL_get0_param(tls_.get());
+        if (inet_pton(AF_INET, host, ip) == 1 || inet_pton(AF_INET6, host, ip) == 1) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(verify, host) != 1)
+                TlsFailure("set benchmark TLS IP address");
+        } else if (X509_VERIFY_PARAM_set1_host(verify, host, args.host.size()) != 1 ||
+            SSL_set_tlsext_host_name(tls_.get(), host) != 1) {
+            TlsFailure("set benchmark TLS host name");
+        }
+        ERR_clear_error();
+        if (SSL_connect(tls_.get()) != 1) TlsFailure("benchmark TLS handshake");
+    }
+#endif
+
     [[nodiscard]] std::ptrdiff_t ReadIncoming(char* buffer, std::size_t capacity, bool ready) {
+#ifdef CHUNKDB_WITH_OPENSSL
+        if (tls_) {
+            ERR_clear_error();
+            const auto read = SSL_read(tls_.get(), buffer, static_cast<int>(capacity));
+            if (read > 0) return read;
+            if (SSL_get_error(tls_.get(), read) == SSL_ERROR_ZERO_RETURN) return 0;
+            TlsFailure("benchmark TLS read");
+        }
+#endif
         if (stop_deadline_ && !ready) {
             const auto read_deadline = Clock::now() + std::chrono::milliseconds(io_timeout_ms_);
             for (;;) {
@@ -625,6 +686,16 @@ class Client {
         std::size_t off = 0;
         if constexpr (Measure) *started = Clock::now();
         while (off < bytes.size()) {
+#ifdef CHUNKDB_WITH_OPENSSL
+            if (tls_) {
+                ERR_clear_error();
+                const auto size = static_cast<int>(std::min<std::size_t>(bytes.size() - off, 1U << 20U));
+                const auto written = SSL_write(tls_.get(), bytes.data() + off, size);
+                if (written <= 0) TlsFailure("benchmark TLS write");
+                off += static_cast<std::size_t>(written);
+                continue;
+            }
+#endif
 #ifdef _WIN32
             const int written = send(
                 socket_,
@@ -899,7 +970,7 @@ void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) 
         if (slot.creation != SlotCreation::kConfirmed) continue;
         try {
             if (!admin) {
-                admin = std::make_unique<Client>(args.host, args.port, args.io_timeout_ms);
+                admin = std::make_unique<Client>(args);
                 Hello(*admin, args);
             }
             admin->SendLine("DROP SLOT IF EXISTS '" + slot.name + "' ON " + args.watch_table +
@@ -959,7 +1030,7 @@ class WatchingClient {
   public:
     WatchingClient(const Args& args, std::size_t index, OwnedWatchSlot* slot, const detail::WatchClock& watch_now,
         detail::WatchWriteAudit* audit, WatchStageObserver* observer)
-        : client_(args.host, args.port, args.io_timeout_ms), timeout_(args.io_timeout_ms), args_(args),
+        : client_(args), timeout_(args.io_timeout_ms), args_(args),
           slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure"), audit_(audit),
           trace_(observer ? &observer->stages() : nullptr),
           commit_lag_(measure_ && !slot && args.watch_mode == "ordinary"
@@ -1058,7 +1129,7 @@ class WatchingClient {
     // Waits until the watch has read what the scenario wrote.
     void Drain(std::optional<std::uint64_t> write_frontier) {
         if (args_.watch_mode == "progress") {
-            Client metadata(args_.host, args_.port, timeout_);
+            Client metadata(args_);
             Hello(metadata, args_);
             metadata.SendLine("DESCRIBE " + args_.watch_table);
             const auto describe = ReadValue(metadata);
@@ -1237,8 +1308,13 @@ class WatchingClient {
 // The geometry of table `default`, from DESCRIBE: one bits(N) column and the
 // chunk size.
 [[nodiscard]] GeometryInfo LoadGeometryInfo(const Args& args) {
-    Client client(args.host, args.port, args.io_timeout_ms);
+    Client client(args);
     Hello(client, args);
+    if (args.create_default) {
+        client.SendLine("CREATE TABLE default (bits bits(16)) CHUNK 16 x 16");
+        const auto reply = ReadValue(client);
+        if (reply.type != '+' || reply.text != "OK") throw std::runtime_error("unexpected CREATE TABLE reply");
+    }
     client.SendLine("DESCRIBE default");
     std::vector<std::string> scalars;
     ReadReplyScalars(client, &scalars);
@@ -1749,7 +1825,7 @@ std::size_t ValidateResponse(
 // block reads find data; not timed.
 void FillRegion(const Args& args, const GeometryInfo& geometry) {
     const ScenarioRegion region = RegionFor(args, geometry);
-    Client client(args.host, args.port, args.io_timeout_ms);
+    Client client(args);
     Hello(client, args);
     constexpr std::size_t kWindow = 64;
     std::size_t in_flight = 0;
@@ -1772,7 +1848,7 @@ void FillRegion(const Args& args, const GeometryInfo& geometry) {
 // One login as the bench user with a wrong password; returns the refusal, a
 // failed login or, once the address is banned, the ban.
 std::string FailedLogin(const Args& args) {
-    Client client(args.host, args.port, args.io_timeout_ms);
+    Client client(args);
     const auto login = chunkdb::scram::StartClientLogin(args.user, chunkdb::scram::NewNonce());
     client.SendLineWithPayload("HELLO 3 USER " + args.user + " $1", "$" + std::to_string(login.first.size()) + "\r\n" + login.first);
     std::string reply = TrimCrLf(client.ReadReplyLine());
@@ -1792,7 +1868,7 @@ std::string FailedLogin(const Args& args) {
 // retry_after_ms until it ends. Waits for that, outside any timed window.
 void AwaitLoginAfterBan(const Args& args) {
     for (int attempt = 0; attempt < 100; ++attempt) {
-        Client client(args.host, args.port, args.io_timeout_ms);
+        Client client(args);
         try {
             Hello(client, args);
             return;
@@ -1989,7 +2065,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     std::vector<std::unique_ptr<Client>> idle;
     idle.reserve(args.idle_connections);
     for (std::size_t i = 0; i < args.idle_connections; ++i) {
-        idle.push_back(std::make_unique<Client>(args.host, args.port, args.io_timeout_ms));
+        idle.push_back(std::make_unique<Client>(args));
         Hello(*idle.back(), args);
     }
 
@@ -2040,7 +2116,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
             if (stop.stop_requested()) return;
             const auto cpu_start = args.report_cpu ? ThreadCpuSeconds() : std::nullopt;
             try {
-                Client client(args.host, args.port, args.io_timeout_ms);
+                Client client(args);
                 std::uint64_t connection_id = 0U;
                 Hello(client, args, timing ? &connection_id : nullptr);
                 if (timing) {
@@ -2113,6 +2189,11 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                     else client.SendLineWithPayload<Measure>(plan.command, plan.payload, started);
                 };
                 const auto run_sequential = [&]<bool Measure, bool Spin>() {
+                    const auto gap = std::chrono::milliseconds(args.request_gap_ms);
+                    std::optional<std::condition_variable_any> pace;
+                    std::mutex pace_mutex;
+                    Clock::time_point next_send{};
+                    if (args.request_gap_ms != 0U) pace.emplace();
                     [[maybe_unused]] std::size_t quick_replies = 0U;
                     [[maybe_unused]] const auto read_first = [&]([[maybe_unused]] Clock::time_point sent_at,
                         std::optional<Clock::time_point>& first_byte) {
@@ -2131,6 +2212,11 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                         const bool tagged = args.track_write_delivery && IsWriteRequest(plan.kind);
                         if (tagged) TagWrite(plan, request);
                         const bool track = tagged && audit.has_value();
+                        if (pace && i != 0U) {
+                            std::unique_lock lock(pace_mutex);
+                            (void)pace->wait_until(lock, stop, next_send, [] { return false; });
+                            if (stop.stop_requested()) return false;
+                        }
                         if constexpr (Measure) {
                             auto& trace = client_timings[work.client_id];
                             if (trace.server->Samples(i)) {
@@ -2138,8 +2224,10 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                                 send_request.template operator()<true>(plan, &sample.sent);
                                 sample.send_return = Clock::now();
                                 read_first(*sample.send_return, sample.first_byte);
-                                sample.validated = consume(*sample.send_return, plan.expected, plan.kind,
+                                const auto completed = consume(*sample.send_return, plan.expected, plan.kind,
                                     request, track ? sample.sent : std::nullopt);
+                                sample.validated = completed;
+                                if (pace) next_send = completed + gap;
                                 continue;
                             }
                         }
@@ -2151,7 +2239,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                             std::optional<Clock::time_point> first_byte;
                             read_first(sent_at, first_byte);
                         }
-                        consume(sent_at, plan.expected, plan.kind, request, write_started);
+                        const auto completed = consume(sent_at, plan.expected, plan.kind, request, write_started);
+                        if (pace) next_send = completed + gap;
                     }
                     local_max_in_flight = 1U;
                     return true;
@@ -2389,7 +2478,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     const std::shared_ptr<ServerRequestTiming>& timing, WatchStageObserver* observer) {
     std::vector<OwnedWatchSlot> slots;
     if (args.watch_slots && !args.watch_table.empty()) {
-        Client metadata(args.host, args.port, args.io_timeout_ms);
+        Client metadata(args);
         Hello(metadata, args);
         const auto epoch = DescribeEpoch(metadata, args.watch_table);
         const auto prefix = "bench_" + StoreIdHex(NewStoreId()) + "_";
@@ -2451,12 +2540,12 @@ bool TakeoverTerminal(std::string_view line) {
 // Idle takeover measures an accepted new owner plus the old peer's closure.
 // There are no delivered mutations and no ACKs; no unsent revision is ACKed.
 [[nodiscard]] ScenarioResult RunTakeover(const Args& args) {
-    Client admin(args.host, args.port, args.io_timeout_ms);
+    Client admin(args);
     Hello(admin, args);
     const std::string slot = "bench_" + std::to_string(Clock::now().time_since_epoch().count());
     admin.SendLine("CREATE SLOT '" + slot + "' ON default");
     if (TrimCrLf(admin.ReadSimpleLine()) != "+OK") throw std::runtime_error("takeover CREATE SLOT failed");
-    auto owner = std::make_unique<Client>(args.host, args.port, args.io_timeout_ms);
+    auto owner = std::make_unique<Client>(args);
     Hello(*owner, args);
     owner->SendLine("WATCH default SLOT '" + slot + "'");
     const auto baseline = WatchStart(*owner);
@@ -2481,7 +2570,7 @@ bool TakeoverTerminal(std::string_view line) {
     const auto start = Clock::now();
     for (std::size_t i = 0; i < args.requests; ++i) {
         const auto cycle_start = Clock::now();
-        auto next = std::make_unique<Client>(args.host, args.port, args.io_timeout_ms);
+        auto next = std::make_unique<Client>(args);
         Hello(*next, args);
         next->SendLine("WATCH default SLOT '" + slot + "' TAKEOVER");
         const auto position = WatchStart(*next);
@@ -2557,6 +2646,23 @@ bool TakeoverTerminal(std::string_view line) {
 void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
+    const bool takeover = std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end();
+    if (args.request_gap_ms > 86400000U)
+        throw std::invalid_argument("--request-gap-ms must be between 0 and 86400000");
+    if (args.request_gap_ms && (args.pipeline != 1U || args.pipeline_burst || takeover))
+        throw std::invalid_argument("--request-gap-ms requires pipeline depth 1, no --pipeline-burst and no takeover");
+    if (args.create_default && args.server_mode != ServerMode::kExternal)
+        throw std::invalid_argument("--create-default requires --server-mode external");
+    if (args.tls) {
+#ifndef CHUNKDB_WITH_OPENSSL
+        throw std::invalid_argument("chunks:// requires a build with OpenSSL support");
+#else
+        if (args.tls_ca_file.empty()) throw std::invalid_argument("chunks:// requires --tls-ca-file");
+        if (args.server_mode != ServerMode::kExternal || args.pipeline != 1U || args.pipeline_burst ||
+            args.client_recv_spin_us || !args.watch_table.empty() || takeover)
+            throw std::invalid_argument("chunks:// requires an external server, pipeline depth 1 and no burst, receive spin, watches or takeover");
+#endif
+    } else if (!args.tls_ca_file.empty()) throw std::invalid_argument("--tls-ca-file requires a chunks:// URI");
     if (args.request_timing_every != 0U &&
         (args.server_mode != ServerMode::kSpawn || args.pipeline != 1U || args.pipeline_burst ||
          std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
@@ -2615,7 +2721,7 @@ void WaitForServerReady(const Args& args) {
     std::string last_error = "unknown";
     for (int attempt = 0; attempt < 100; ++attempt) {
         try {
-            Client client(args.host, args.port, args.io_timeout_ms);
+            Client client(args);
             Hello(client, args);
             client.SendLine("PING");
             const std::string pong = TrimCrLf(client.ReadSimpleLine());
@@ -2708,12 +2814,16 @@ std::string UsageText() {
     out
         << "Usage: chunkdb_server_bench [options]\n"
         << "  --server-mode <external|spawn>   default: external\n"
-        << "  --uri <chunk://token@host:port/> optional endpoint URI\n"
+        << "  --uri <chunk[s]://host:port/>    optional endpoint URI\n"
+        << "  --tls-ca-file <PEM>             verify an external chunks:// endpoint with TLS 1.3\n"
+        << "                                   requires depth 1, no burst, spin, watch or takeover\n"
+        << "  --create-default                create the benchmark table on a fresh external server\n"
         << "  --host <host>                    default: 127.0.0.1\n"
         << "  --port <port>                    default: 4242; 0 with --server-mode spawn\n"
         << "                                   listens on a free port\n"
         << "  --clients <N>                    default: 50\n"
         << "  --pipeline <N>                   default: 1\n"
+        << "  --request-gap-ms <N>            pause after each depth-one reply before the next request\n"
         << "  --request-timing <N>             sample one in N requests (spawn, depth 1)\n"
         << "  --pipeline-burst                 send up to N requests in one batch, then read replies\n"
         << "                                   batches up to 4096 bytes; larger requests are sent alone\n"
@@ -2799,12 +2909,15 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--uri") {
-            const auto uri = ParseConnectionUri(require_value("--uri"));
-            if (uri.secure) {
-                throw std::invalid_argument(
-                    "chunks:// is not supported by chunkdb_server_bench yet; use chunk:// or add TLS benchmark transport support.");
-            }
-            parsed_uri = uri;
+            parsed_uri = ParseConnectionUri(require_value("--uri"));
+            continue;
+        }
+        if (arg == "--tls-ca-file") {
+            args.tls_ca_file = require_value("--tls-ca-file");
+            continue;
+        }
+        if (arg == "--create-default") {
+            args.create_default = true;
             continue;
         }
         if (arg == "--host") {
@@ -2824,6 +2937,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--pipeline") {
             args.pipeline = ParseSize(require_value("--pipeline"), "--pipeline");
+            continue;
+        }
+        if (arg == "--request-gap-ms") {
+            args.request_gap_ms = ParseSize(require_value("--request-gap-ms"), "--request-gap-ms", 0U);
             continue;
         }
         if (arg == "--request-timing") {
@@ -2989,6 +3106,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     }
 
     if (parsed_uri.has_value()) {
+        args.tls = parsed_uri->secure;
         if (!host_overridden) {
             args.host = parsed_uri->host;
         }
@@ -3073,6 +3191,8 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.failed_login_clients = args.failed_logins;
     report.report_cpu = args.report_cpu;
     report.idle_connections = args.idle_connections;
+    report.request_gap_ms = args.request_gap_ms;
+    report.tls = args.tls;
     if (!args.watch_table.empty()) {
         report.watch = args.watch_table;
         if (args.watch_count != 1U || args.watch_slots) report.watch += ":" + std::to_string(args.watch_count);
@@ -3281,6 +3401,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     }
     out << " spawned=" << (report.spawned_server ? "yes" : "no") << "\n";
     out << "endpoint=" << report.host << ":" << report.port
+        << (report.tls ? " tls=1.3" : "")
         << " chunk_lock_mode=" << report.chunk_lock_mode
         << " failpoints=" << (report.failpoints ? (*report.failpoints ? "on" : "off") : "unknown")
         << " commit_time_mode=" << report.commit_time_mode << "\n";
@@ -3293,6 +3414,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
         << " keyspace=" << report.keyspace
         << " seed=" << report.seed
         << " keepalive=on\n";
+    if (report.request_gap_ms) out << "request_gap_ms=" << report.request_gap_ms << "\n";
     if (!report.durability_mode.empty()) {
         out << "durability_mode=" << report.durability_mode << "\n";
     }
@@ -3401,6 +3523,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"requested_clients\":" << report.requested_clients << ",";
     out << "\"active_clients\":" << report.active_clients << ",";
     out << "\"pipeline\":" << report.pipeline << ",";
+    if (report.request_gap_ms) out << "\"request_gap_ms\":" << report.request_gap_ms << ",";
+    if (report.tls) out << "\"tls_version\":\"1.3\",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
     if (report.server_recv_spin_us || report.client_recv_spin_us)

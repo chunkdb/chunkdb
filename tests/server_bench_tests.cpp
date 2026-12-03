@@ -54,6 +54,8 @@ using SocketHandle = int;
 constexpr SocketHandle kInvalidSocket = -1;
 #endif
 
+#include "tls_test_utils.hpp"
+
 namespace {
 
 void CloseSocket(SocketHandle s) {
@@ -105,7 +107,7 @@ struct ExternalServerHarness {
             .block_bits = 16,
         },
         // Not empty: logins need user `bench` with this password.
-        const std::string& bench_password = "") {
+        const std::string& bench_password = "", bool tls = false) {
         data_dir = TempDataDir(suffix);
 
         catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(chunkdb::StoreConfig{
@@ -129,6 +131,12 @@ struct ExternalServerHarness {
             },
             catalog);
 
+        // The catalog creates the data directory during initialization.
+        const auto cert = data_dir / "server-cert.pem";
+        const auto key = data_dir / "server-key.pem";
+#ifdef CHUNKDB_WITH_OPENSSL
+        if (tls) chunkdb::test::WriteTestTlsFiles(cert, key);
+#endif
         server = std::make_unique<chunkdb::ChunkServer>(
             chunkdb::ServerConfig{
                 .host = "127.0.0.1",
@@ -138,9 +146,9 @@ struct ExternalServerHarness {
                 // Give SCRAM proof work a fixed budget in every build.
                 .client_io_timeout_ms = bench_password.empty() ? std::size_t{5000} : std::size_t{30000},
                 .max_pending_clients = 1024,
-                .tls_enabled = false,
-                .tls_cert_path = "",
-                .tls_key_path = "",
+                .tls_enabled = tls,
+                .tls_cert_path = tls ? cert.string() : "",
+                .tls_key_path = tls ? key.string() : "",
             },
             engine);
 
@@ -754,20 +762,62 @@ void TestPasswordPermissionsFollowOpenedFile() {
 }
 #endif
 
-void TestParseArgsChunksUriRejected() {
-    bool threw = false;
-    std::string message;
-    try {
-        (void)chunkdb::server_bench::ParseArgs({
-            "chunkdb_server_bench",
-            "--uri", "chunks://bench:secret@127.0.0.1:4242/",
-        });
-    } catch (const std::invalid_argument& e) {
-        threw = true;
-        message = e.what();
+void TestDepthOneHandoffOptions() {
+    using namespace chunkdb::server_bench;
+    for (const auto& flags : {
+        std::vector<std::string>{"bench", "--request-gap-ms", "10", "--pipeline", "2"},
+        std::vector<std::string>{"bench", "--request-gap-ms", "10", "--pipeline-burst"},
+        std::vector<std::string>{"bench", "--create-default", "--server-mode", "spawn"},
+        std::vector<std::string>{"bench", "--uri", "chunks://127.0.0.1:4242/"},
+        std::vector<std::string>{"bench", "--uri", "chunks://127.0.0.1:4242/", "--tls-ca-file", "ca.pem", "--pipeline", "2"},
+        std::vector<std::string>{"bench", "--tls-ca-file", "ca.pem"},
+    }) {
+        bool rejected = false;
+        try { (void)ParseArgs(flags); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
     }
-    assert(threw);
-    assert(message.find("chunks:// is not supported by chunkdb_server_bench yet") != std::string::npos);
+#ifndef CHUNKDB_WITH_OPENSSL
+    bool refused = false;
+    try { (void)ParseArgs({"bench", "--uri", "chunks://127.0.0.1:4242/", "--tls-ca-file", "ca.pem"}); }
+    catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()) == "chunks:// requires a build with OpenSSL support";
+    }
+    assert(refused);
+#endif
+}
+
+void TestDepthOneHandoffWorkloads() {
+    using namespace chunkdb::server_bench;
+    for (const bool tls : {false, true}) {
+#ifndef CHUNKDB_WITH_OPENSSL
+        if (tls) continue;
+#endif
+        ExternalServerHarness harness("handoff", chunkdb::GeometryConfig{
+            .large_chunk_width_chunks = 8, .large_chunk_height_chunks = 8,
+            .chunk_width_blocks = 16, .chunk_height_blocks = 16, .block_bits = 16,
+        }, "", tls);
+        harness.catalog->Drop("default");
+        const std::string uri = std::string(tls ? "chunks://" : "chunk://") +
+            "127.0.0.1:" + std::to_string(harness.port) + "/";
+        std::vector<std::string> flags{"bench", "--uri", uri, "--create-default", "--clients", "1",
+            "--requests", "8", "--keyspace", "32", "--tests", "world,canvas,simulation"};
+        if (tls) {
+            flags.push_back("--tls-ca-file");
+            flags.push_back((harness.data_dir / "server-cert.pem").string());
+        } else {
+            flags.push_back("--request-gap-ms");
+            flags.push_back("10");
+        }
+        const auto report = Run(ParseArgs(flags));
+        assert(report.tls == tls && report.request_gap_ms == (tls ? 0U : 10U));
+        assert(report.results.size() == 3U);
+        for (const auto& result : report.results) {
+            assert(result.completed_requests == 8U && result.completed_blocks > 0U && result.max_in_flight == 1U);
+            if (!tls) assert(result.duration_s >= 0.070);
+        }
+        const auto json = RenderJsonReport(report);
+        assert(json.find(tls ? "\"tls_version\":\"1.3\"" : "\"request_gap_ms\":10") != std::string::npos);
+    }
 }
 
 void TestExternalModeDoesNotSpawn() {
@@ -2365,7 +2415,8 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     TestPasswordPermissionsFollowOpenedFile();
 #endif
-    TestParseArgsChunksUriRejected();
+    TestDepthOneHandoffOptions();
+    TestDepthOneHandoffWorkloads();
     TestExternalModeDoesNotSpawn();
     TestExternalModeLogsIn();
     TestSpawnModeWithUser();

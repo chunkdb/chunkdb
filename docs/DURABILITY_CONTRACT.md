@@ -4,6 +4,8 @@ In chunkdb 2.0, a durable acknowledgement means the change survives a process cr
 
 An explicitly prepared standalone synced writer with `shared_durability_log` can acknowledge an ordinary write once its complete redo group is synced. Writer startup restores missing native frames and discards unmatched tentative native frames before serving. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
 
+To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
+
 ## Contents
 
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
