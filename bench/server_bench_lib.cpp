@@ -963,7 +963,7 @@ class WatchingClient {
           slot_(slot ? slot->name : std::string{}), index_(index), measure_(args.watch_delivery == "measure"), audit_(audit),
           trace_(observer ? &observer->stages() : nullptr),
           commit_lag_(measure_ && !slot && args.watch_mode == "ordinary"
-              ? std::max(std::size_t{1U}, args.requests / args.watch_count) : 0U) {
+              ? std::max(std::size_t{1U}, args.requests) : 0U) {
         Hello(client_, args);
         std::string filters;
         if (args.watch_mode == "progress") filters = " AREA -1 -1 TO -1 -1";

@@ -37,7 +37,7 @@ The full-speed runs place the long delay beyond request handling or inside the s
 
 ## Early-wake experiment at `b98700b7`
 
-The same workload produced these stage ranges across the two full-speed runs (`wsec71/pr434-watch-3.txt` and `pr434-watch-4.txt`). All 144,805 and 144,827 expected mutations matched, with zero resyncs. The reader used 1.25–1.26 CPU seconds.
+The same workload produced these stage ranges across two full-speed runs. All 144,805 and 144,827 expected mutations matched, with zero resyncs. The reader used 1.25–1.26 CPU seconds.
 
 | Interval | p50 (ms) | p99 (ms) |
 | --- | ---: | ---: |
@@ -85,7 +85,7 @@ tracked=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16
 jq '.results[0].watchers[0].write_delivery.stages' watch-relaxed.stages.json
 ```
 
-The `630b39cf` commit-lag histogram returned the run maximum for every percentile above 100 ms. At `b98700b7`, bucket widths were 50 ms in the 400–800 ms range, giving medians of 450, 500, 650 and 800 ms in these runs. Commit lag now uses the same interpolation over sorted values as send lag. The report gives both the total observed count and the count used for the percentiles, since the latter is bounded by the benchmark request budget.
+The `630b39cf` commit-lag histogram returned the run maximum for every percentile above 100 ms. At `b98700b7`, bucket widths were 50 ms in the 400–800 ms range, giving medians of 450, 500, 650 and 800 ms in these runs. Commit lag now uses the same interpolation over sorted values as send lag. The report gives both the total observed count and the count used for the percentiles, since the latter is bounded by the benchmark request budget for each watch.
 
 ## Reproduce
 
