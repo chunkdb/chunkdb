@@ -132,6 +132,7 @@ void PrintUsage() {
         << "      (also CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD).\n"
         << "  --data-dir <path>\n"
         << "  --print-replication-genesis\n"
+        << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
         << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
@@ -185,6 +186,7 @@ int main(int argc, char** argv) {
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
         bool print_replication_genesis = false;
+        bool convert_shared_logs = false;
         bool shared_durability_log_for_new_tables = true;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
@@ -335,6 +337,8 @@ int main(int argc, char** argv) {
                 store_config.data_dir = require_value("--data-dir");
             } else if (arg == "--print-replication-genesis") {
                 print_replication_genesis = true;
+            } else if (arg == "--convert-shared-durability-log") {
+                convert_shared_logs = true;
             } else if (arg == "--replication-bootstrap") {
                 replication_bootstrap = require_value("--replication-bootstrap");
                 if (replication_bootstrap.empty()) throw std::invalid_argument("--replication-bootstrap must not be empty");
@@ -420,11 +424,15 @@ int main(int argc, char** argv) {
         chunkdb::SetLogLevel(log_level);
 
         engine_config.require_auth = auth_mode == "scram";
+        if (convert_shared_logs && !print_replication_genesis)
+            throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");
+        if (convert_shared_logs && store_config.access_mode == chunkdb::AccessMode::kReadOnly)
+            throw std::invalid_argument("--convert-shared-durability-log requires write access");
         if (print_replication_genesis) {
             if (!replication_bootstrap.empty() || !replication_member.empty())
                 throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
             chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
-            const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir);
+            const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir, convert_shared_logs);
             std::cout << digest << '\n';
             return 0;
         }

@@ -4,8 +4,8 @@ Managed replication currently supports bootstrap, startup replay of committed ca
 
 ## Bootstrap a group
 
-1. Start a standalone directory and create a dedicated SCRAM user for each voter. Use a different credential for each member. Peer users need no CQL grants. Enable `feature_activation` if the directory lacks it. If the directory contains tables, run `ENABLE FEATURE 'commit_groups'` to establish checked catalog ownership. Enable `catalog_revision` if the directory lacks it. Finish any pending recovery, run `FLUSH WAL`, and stop the writer and all independent read-only servers on the seed.
-2. Compute the genesis digest on the stopped directory. This creates a settled `chunkdb.catalog` baseline if the existing record is absent, interrupted or out of revisions. Copy the seed after this command succeeds.
+1. Start a standalone directory and create a dedicated SCRAM user for each voter. Use a different credential for each member. Peer users need no CQL grants. Enable `feature_activation` if the directory lacks it. If the directory contains tables, run `ENABLE FEATURE 'commit_groups'` to establish checked catalog ownership. Enable `catalog_revision` if the directory lacks it. Finish any pending recovery, run `FLUSH WAL`, and stop the writer and all independent read-only servers on the seed. Managed replication requires native WAL tables. Use `--no-shared-durability-log` when creating new `fsync-wal` tables for a seed, or convert existing shared-log tables on the stopped seed with `chunkdb_server --data-dir ./seed --print-replication-genesis --convert-shared-durability-log`. The conversion checkpoints the tables and preserves their durability modes and retained feed history. Rerun the same command if it is interrupted.
+2. Use the genesis digest printed by the conversion, or compute it on the stopped directory with the following command. Genesis printing creates a settled `chunkdb.catalog` baseline if the record is absent, interrupted or out of revisions. Copy the seed after the command succeeds.
 
    ```sh
    chunkdb_server --data-dir ./seed --print-replication-genesis
@@ -33,8 +33,6 @@ Managed replication currently supports bootstrap, startup replay of committed ca
    chunkdb_server --data-dir /srv/chunkdb/member-a --replication-bootstrap ./voters.txt --replication-member a \
      --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key
    ```
-
-Managed replication genesis requires tables with native WAL durability. Use `--no-shared-durability-log` when creating new `fsync-wal` tables for genesis. [Server flags](../../SERVER_FLAGS.md#directory-and-shared-resources)
 
 The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each voter. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Voter lines can appear in any order. Each server stores them in member-ID order.
 

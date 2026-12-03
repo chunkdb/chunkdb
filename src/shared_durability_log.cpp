@@ -871,6 +871,32 @@ void RequireValidSharedDurabilitySegmentBytes(std::uint64_t segment_bytes) {
         throw std::invalid_argument("shared durability segment size must be 1048576..67108864 bytes");
 }
 
+void RetireConvertedSharedDurabilityLog(const std::filesystem::path& table) {
+    const auto directory = table / kSharedDurabilityDirectory;
+    if (std::filesystem::symlink_status(directory).type() == std::filesystem::file_type::not_found) return;
+    RequirePlainPath(directory, true);
+    const auto settled_temporary = std::string(kSharedDurabilitySettled) + ".tmp.";
+    constexpr auto segment_name_bytes = kSegmentPrefix.size() + kSegmentDigits;
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        RequirePlainPath(entry.path());
+        const auto name = entry.path().filename().string();
+        const std::string_view leaf(name);
+        if (leaf != kSharedDurabilitySettled && !leaf.starts_with(settled_temporary) && !SegmentNumber(leaf) &&
+            !(leaf.size() > segment_name_bytes && leaf.substr(segment_name_bytes).starts_with(".tmp.") &&
+                SegmentNumber(leaf.substr(0U, segment_name_bytes))))
+            BadLog(entry.path(), "unexpected retired segment entry");
+        files.push_back(entry.path());
+    }
+    for (const auto& path : files) {
+        std::filesystem::remove(path);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_DURING_RETIRE_ONCE");
+    }
+    SyncDirectoryPath(directory);
+    std::filesystem::remove(directory);
+    SyncDirectoryPath(table);
+}
+
 void RemoveSharedDurabilityPreparation(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims) {
     const auto directory = table / kSharedDurabilityDirectory;
     if (std::filesystem::symlink_status(directory).type() != std::filesystem::file_type::directory) return;

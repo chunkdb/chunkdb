@@ -1929,6 +1929,7 @@ void TableCatalog::OpenExistingTables() {
 }
 
 TableCatalog::FoundTable TableCatalog::ReadTableToOpen(const std::string& name, const std::filesystem::path& dir) {
+    RequireNoPendingNativeWalConversion(dir);
     auto manifest = ReadOpenableManifest(dir);
     const TableOptions options = DecodeTableOptions(manifest.options);
     bool dropped_pending = false;

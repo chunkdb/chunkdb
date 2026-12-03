@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -30,14 +31,17 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/feed_slots.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feed_completion_test_access.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/backup.hpp"
 #include "../src/checkpoint.hpp"
 #include "../src/feature_activation_records.hpp"
+#include "../src/feed_slots.hpp"
 #include "../src/maintenance_pool.hpp"
 #include "../src/process_lock.hpp"
+#include "../src/replication_group.hpp"
 #include "../src/shared_durability_log.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/verify.hpp"
@@ -881,6 +885,13 @@ struct ReclamationProducerWait final : FeedTestHook {
 };
 
 int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
+    if (scenario.starts_with("CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_")) {
+        SmallSegments small(kPaddedSegmentTarget);
+        const std::string point(scenario);
+        txn_test::ScopedEnv armed(point.c_str(), "1");
+        (void)PrintReplicationGenesis(table, true);
+        return 3;
+    }
     if (scenario == kCrashDuringInitialPadding || scenario == kBeforeActivationDecision) {
         SmallSegments small(kPaddedSegmentTarget);
         TableCatalog catalog(CatalogConfigFromStoreConfig(Config(table)));
@@ -1605,6 +1616,97 @@ void TestCatalogCrash(const std::string& executable) {
     assert(recovered.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kBefore);
 }
 
+void TestNativeConversionCrash(const std::string& executable, std::string_view point, bool decided, bool native) {
+    test::ScopedTempDir dir("chunkdb-shared-log-native-conversion");
+    SmallSegments small(kPaddedSegmentTarget);
+    auto config = SharedCatalogConfig(Config(dir.path()));
+    config.slot_sync_interval = std::chrono::hours(1);
+    config.slot_sync_interval_explicit = true;
+    const auto path = dir.path() / "tables/world";
+    const auto pending = path / kNativeWalConversionFileName;
+    StoreId epoch{};
+    FeedPosition start{};
+    FeedPosition through{};
+    std::array<std::uint64_t, 4U> revisions{};
+    const auto check_history = [&](Table& table) {
+        auto history = table.ReadFeedArchive(start);
+        assert(history.through() == through);
+        const auto expect_bits = [](const auto& row, std::string_view expected) {
+            assert(row.has_value() == !expected.empty());
+            if (row) assert(row->size() == 1U && std::get<BitsValue>(row->front()).digits == expected);
+        };
+        const auto expect_change = [&](std::uint64_t revision, std::int64_t x, std::string_view before, std::string_view after) {
+            const auto entry = history.Next();
+            assert(entry && entry->kind == FeedEntry::Kind::kChange);
+            assert((entry->position == FeedPosition{epoch, revision}));
+            assert(entry->blocks.size() == 1U);
+            const auto& block = entry->blocks.front();
+            assert(block.x == x && block.y == 0);
+            expect_bits(block.before, before);
+            expect_bits(block.after, after);
+        };
+        expect_change(revisions[0], 0, {}, kBefore);
+        expect_change(revisions[1], 0, kBefore, kAfter);
+        expect_change(revisions[2], 4, {}, kBefore);
+        expect_change(revisions[3], 4, kBefore, {});
+        assert(!history.Next());
+    };
+    {
+        TableCatalog catalog(config);
+        (void)catalog.EnableFeature("feature_activation");
+        (void)catalog.EnableFeature("catalog_revision");
+        const auto table = catalog.Create("world", Config(path).geometry, config.default_options);
+        epoch = table->store_id();
+        start = table->CreateFeedSlot("consumer").position;
+        {
+            auto lease = table->Acquire();
+            auto& store = lease->store();
+            store.SetBlockBits(0, 0, kBefore);
+            revisions[0] = store.GetChunkVersion(0, 0);
+            store.CheckpointForTests(0, 0);  // Keep an archive from before conversion.
+            store.SetBlockBits(0, 0, kAfter);
+            revisions[1] = store.GetChunkVersion(0, 0);
+            store.SetBlockBits(4, 0, kBefore);
+            revisions[2] = store.GetChunkVersion(1, 0);
+            store.UnsetBlock(4, 0);
+            revisions[3] = store.GetChunkVersion(1, 0);
+        }
+        // Archive readers stop at the persisted slot frontier, even for
+        // writes already acknowledged by fsync-wal.
+        FeedSlotTestAccess::Sync(*table);
+        through = {epoch, FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark};
+        assert(through.revision >= revisions.back());
+        check_history(*table);
+    }
+    Refuses([&] { (void)PrintReplicationGenesis(dir.path()); }, "requires native WAL tables");
+    assert(RunCrashChild(executable, dir.path(), point) == 86);
+    assert(std::filesystem::exists(pending) == decided);
+    assert(((ReadStoreManifest(path)->features.incompat & kFeatureSharedDurabilityLog) == 0U) == native);
+    assert(std::filesystem::is_directory(path / kSharedDurabilityDirectory));
+    if (decided) {
+        Refuses([&] { (void)PrintReplicationGenesis(dir.path()); }, "--convert-shared-durability-log");
+        Refuses([&] { const TableCatalog refused(config); }, "native WAL conversion is pending");
+    }
+    const auto genesis = PrintReplicationGenesis(dir.path(), true);
+    assert(genesis.size() == 64U && PrintReplicationGenesis(dir.path()) == genesis);
+    assert(PrintReplicationGenesis(dir.path(), true) == genesis);
+    assert(!std::filesystem::exists(pending) && !std::filesystem::exists(path / kSharedDurabilityDirectory));
+    assert(!std::filesystem::exists(Wal(Config(path), 0)) && !std::filesystem::exists(Wal(Config(path), 4)));
+    TableCatalog reopened(config);
+    const auto table = reopened.Require("world");
+    assert(table->store_id() == epoch && table->Info().options.durability_mode == DurabilityMode::kFsyncWal);
+    {
+        auto lease = table->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+        assert(lease->store().GetBlockBits(0, 0) == kAfter && lease->store().GetBlockBits(4, 0) == kAbsent);
+        assert(lease->store().RetainedTombstoneCount() == 1U);
+    }
+    const auto slots = table->ListFeedSlots();
+    assert(slots.size() == 1U && slots.front().name == "consumer" && slots.front().position == start);
+    assert(slots.front().durable_watermark == through.revision);
+    check_history(*table);
+}
+
 void TestOnlineActivationCrash(const std::string& executable) {
     for (std::string_view point : {kBeforeFirstActivationManifest, kBeforeActivationJournalRemoval, kActivationAcknowledged}) {
         test::ScopedTempDir dir("chunkdb-shared-log-online-activation-crash");
@@ -1830,6 +1932,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         for (const auto scenario : {"synced", "torn", "coverage"}) TestCrash(argv[0], scenario);
         TestCatalogCrash(argv[0]);
+        TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_CHECKPOINT_ONCE", false, false);
+        TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_DECISION_ONCE", true, false);
+        TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_MANIFEST_RENAME_ONCE", true, true);
+        TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_DURING_RETIRE_ONCE", true, true);
         TestOnlineActivationCrash(argv[0]);
         for (const auto* point : {kCrashDuringInitialPadding, kBeforeActivationDecision})
             TestCrashDuringInitialPreparation(argv[0], point);

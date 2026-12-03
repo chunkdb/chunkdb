@@ -1483,6 +1483,7 @@ class ChunkStore {
   private:
     friend class StoreResources;
     friend class TableCatalog;
+    friend class ReplicationGenesis;
     friend struct TableIndexBuild;
     friend class Table;
     friend class CommandEngine;

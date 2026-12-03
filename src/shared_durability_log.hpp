@@ -33,6 +33,8 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
 // An exclusive writer may discard a checked, unclaimed initial preparation
 // after confirming that no feature decision can claim it.
 void RemoveSharedDurabilityPreparation(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+// The caller has durably published a native manifest and still owns the table.
+void RetireConvertedSharedDurabilityLog(const std::filesystem::path& table);
 void RequireValidSharedDurabilitySegmentBytes(std::uint64_t segment_bytes);
 
 struct MaterializedDurabilityCut {

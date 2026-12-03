@@ -16,6 +16,7 @@
 #include "../src/feed_slots.hpp"
 #include "../src/feature_flags.hpp"
 #include "../src/scram.hpp"
+#include "../src/shared_durability_log.hpp"
 #include "../src/store_manifest.hpp"
 
 namespace {
@@ -76,14 +77,11 @@ void SharedDurabilityOptionsRefuseRelaxedMigration() {
     for (const auto* statement : {
              "ALTER TABLE realm SET durability_mode = 'relaxed'",
              "MIGRATE 'alter' ALTER TABLE realm SET durability_mode = 'relaxed'",
-             "MIGRATE 'unit' ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE realm SET durability_mode = 'relaxed'",
-             "MIGRATE 'create' CREATE TABLE fresh (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'; "
-             "ALTER TABLE fresh SET durability_mode = 'relaxed'"}) {
+             "MIGRATE 'unit' ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE realm SET durability_mode = 'relaxed'"}) {
         const auto reply = run(statement);
         Error(reply, "INVALID_ARGUMENT");
         assert(reply.find("shared_durability_log requires synced table durability") != std::string::npos);
         assert(!ReadMigrationJournal(dir.path()) && catalog->Migrations().empty());
-        assert(!std::filesystem::exists(dir.path() / "tables/fresh"));
         assert(LoadFile(manifest) == original);
         assert(catalog->Find("realm") == table && !catalog->Fence("realm"));
     }
@@ -91,6 +89,28 @@ void SharedDurabilityOptionsRefuseRelaxedMigration() {
     Reply(run("MIGRATE 'alter' ALTER TABLE realm SET durability_mode = 'fsync-checkpoint'"), "+applied\r\n");
     assert(table->Info().options.durability_mode == DurabilityMode::kFsyncCheckpoint);
     Reply(run("GET BLOCK 0 0 FROM realm"), "*1\r\n:7\r\n");
+}
+
+void MigrationCreateUsesFinalDurability() {
+    for (const bool shared_log : {false, true}) {
+        test::ScopedTempDir dir("chunkdb-migrations-final-durability");
+        Engine e(dir.path(), false, shared_log);
+        Reply(e.Run("MIGRATE 'to_relaxed' CREATE TABLE relaxed (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'; "
+                    "ALTER TABLE relaxed SET durability_mode = 'relaxed'"), "+applied\r\n");
+        Reply(e.Run("MIGRATE 'to_synced' CREATE TABLE synced (v u8) CHUNK 2 x 2 WITH durability_mode = 'relaxed'; "
+                    "ALTER TABLE synced SET durability_mode = 'fsync-wal'"), "+applied\r\n");
+        for (const auto* name : {"relaxed", "synced"}) {
+            const bool synced = std::string_view(name) == "synced";
+            const bool marked = synced && shared_log;
+            const auto path = dir.path() / "tables" / name;
+            assert(e.catalog->Require(name)->Info().options.durability_mode ==
+                (synced ? DurabilityMode::kFsyncWal : DurabilityMode::kRelaxed));
+            const auto manifest = ReadStoreManifest(path);
+            assert(manifest && ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U) == marked);
+            assert(std::filesystem::exists(path / kSharedDurabilityDirectory) == marked);
+            assert(e.Run(std::string("SET BLOCK 0 0 IN ") + name + " v=7").front() == ':');
+        }
+    }
 }
 
 void IncompatibleStoredOptionsFenceOnlyTheirTable() {
@@ -203,13 +223,14 @@ void ConditionalDdl() {
     assert(!e.catalog->Find("realm"));
 }
 
-void ConditionalColumnsRefusePoisonedStore() {
+void ConditionalColumnsRefusePoisonedStore(bool shared_log) {
     test::ScopedTempDir dir("chunkdb-migrations-conditional-poison");
-    Engine e(dir.path());
+    Engine e(dir.path(), false, shared_log);
     Reply(e.Run(std::string(kCreate) + " WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
     assert(e.Run("SET BLOCK 0 0 IN realm v=1").front() == ':');
     {
-        txn_test::ScopedEnv sync_failure("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync_failure(shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+            "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv rollback_failure("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN");
     }
@@ -1307,9 +1328,11 @@ void GrantOnlyUnitsUseOneTarget() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-records") { LedgerLimit(false); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-bytes") { LedgerLimit(true); return 0; }
-    ConditionalDdl(); ConditionalColumnsRefusePoisonedStore(); ConditionalJournalValidationAndRecovery();
+    ConditionalDdl(); ConditionalColumnsRefusePoisonedStore(false); ConditionalColumnsRefusePoisonedStore(true);
+    ConditionalJournalValidationAndRecovery();
     UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing();
-    SharedDurabilityOptionsRefuseRelaxedMigration(); IncompatibleStoredOptionsFenceOnlyTheirTable();
+    SharedDurabilityOptionsRefuseRelaxedMigration(); MigrationCreateUsesFinalDurability();
+    IncompatibleStoredOptionsFenceOnlyTheirTable();
     RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
     ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
     LedgerLimit(false); LedgerLimit(true);

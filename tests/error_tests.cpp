@@ -334,7 +334,7 @@ int main() {
 
     // A write whose failed append cannot be repaired may be replayed after a
     // restart: the reply says the outcome is unknown, not just "internal".
-    {
+    for (const bool shared_log : {false, true}) {
         const auto dir = TempDataDir();
         chunkdb::StoreConfig config{
             .geometry = {
@@ -348,26 +348,30 @@ int main() {
             .durability_mode = chunkdb::DurabilityMode::kFsyncWal,
         };
         {
-            auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
+            auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
+            catalog_config.shared_durability_log_for_new_tables = shared_log;
+            auto catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
             (void)chunkdb::test::CreateBitsTable(*catalog, config.geometry);
             chunkdb::CommandEngine engine(
                 chunkdb::EngineConfig{.require_auth = false, .max_auth_failures = 3}, catalog);
             chunkdb::SessionState session;
             assert(engine.Execute(session, "HELLO 3\r\n").rfind("%15\r\n", 0) == 0);
             assert(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'0001'\r\n").rfind(":", 0) == 0);
+            const auto* sync_failure = shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+                "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE";
 #ifdef _WIN32
-            _putenv_s("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
+            _putenv_s(sync_failure, "1");
             _putenv_s("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
 #else
-            setenv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1", 1);
+            setenv(sync_failure, "1", 1);
             setenv("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1", 1);
 #endif
             const auto reply = engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'0010'\r\n");
 #ifdef _WIN32
-            _putenv_s("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "");
+            _putenv_s(sync_failure, "");
             _putenv_s("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "");
 #else
-            unsetenv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+            unsetenv(sync_failure);
             unsetenv("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
 #endif
             assert(reply.rfind("-ERR OUTCOME_UNKNOWN stage=wal_append_repair reason=outcome_unknown write outcome unknown", 0) == 0);

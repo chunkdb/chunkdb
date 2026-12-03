@@ -395,6 +395,12 @@ std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir) {
     return data_dir / std::string(kStoreManifestFileName);
 }
 
+void RequireNoPendingNativeWalConversion(const std::filesystem::path& data_dir) {
+    if (std::filesystem::symlink_status(data_dir / kNativeWalConversionFileName).type() != std::filesystem::file_type::not_found)
+        throw std::runtime_error("native WAL conversion is pending for " + data_dir.string() +
+            "; resume it with --print-replication-genesis --convert-shared-durability-log");
+}
+
 void AlignManifestSchemaDomains(
     StoreManifest* manifest, const TableSchema& previous_blocks, const TableSchema& previous_chunks) {
     if (!manifest->chunk_schema) throw std::invalid_argument("chunk schema domain is missing");

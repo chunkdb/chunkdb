@@ -1324,17 +1324,21 @@ void TestReopenKeepsAcknowledgedWrites() {
 
 // TABLESET refuses a table that failed closed: its memory holds state its
 // files lack, which a reopened store would not have. TABLEDROP still works.
-void TestSetOptionsRefusesFailClosedTable() {
+void TestSetOptionsRefusesFailClosedTable(bool shared_log) {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-fail-closed");
-    TableCatalog catalog(Config(dir.path()));
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = shared_log;
+    TableCatalog catalog(config);
     TableOptions options;
     options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     (void)catalog.Create("p", kDefaultGeometry, options);
     WriteBits(catalog, "p", 0, 0, "0001");
-    SetFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    const auto* sync_failure = shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+        "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE";
+    SetFailpoint(sync_failure);
     SetFailpoint("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
     assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
-    ClearFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    ClearFailpoint(sync_failure);
     ClearFailpoint("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
     chunkdb::TableOptionsUpdate interval;
     interval.checkpoint_update_interval = 50;
@@ -1352,16 +1356,20 @@ void TestSetOptionsRefusesFailClosedTable() {
     assert(catalog.Find("p") == nullptr);
 }
 
-void TestFailedDropCannotReopenAfterSyncError() {
+void TestFailedDropCannotReopenAfterSyncError(bool shared_log) {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-fenced-drop");
-    TableCatalog catalog(Config(dir.path()));
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = shared_log;
+    TableCatalog catalog(config);
     TableOptions options;
     options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     (void)catalog.Create("p", kDefaultGeometry, options);
     WriteBits(catalog, "p", 0, 0, "0001");
-    SetFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    const auto* sync_failure = shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+        "CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE";
+    SetFailpoint(sync_failure);
     assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
-    ClearFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    ClearFailpoint(sync_failure);
     SetFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
     assert(!ErrorOf([&] { catalog.Drop("p"); }).empty());
     ClearFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
@@ -1556,8 +1564,10 @@ int main(int argc, char** argv) {
     TestParallelBarrierFailureStillFlushesOtherTables();
     TestWalBarrierLeavesNoDroppedTableOnWorker();
     TestReopenKeepsAcknowledgedWrites();
-    TestSetOptionsRefusesFailClosedTable();
-    TestFailedDropCannotReopenAfterSyncError();
+    for (const bool shared_log : {false, true}) {
+        TestSetOptionsRefusesFailClosedTable(shared_log);
+        TestFailedDropCannotReopenAfterSyncError(shared_log);
+    }
     TestSnapshotCloseSyncFailureFencesManifestReopen();
     TestRecreatedTableNeverReusesVersionTokens();
     TestOpenRaisesClockToVersionFloor();

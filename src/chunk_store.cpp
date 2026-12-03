@@ -531,6 +531,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         }
     }
     AcquireProcessLock(config.allow_multiple_processes);
+    RequireNoPendingNativeWalConversion(data_dir_);
     std::unique_ptr<ProcessLock> bootstrap_lock;
     const auto* bootstrap_owner = process_lock_ ? process_lock_.get() : config.bootstrap_process_lock;
     if (access_mode_ == AccessMode::kReadWrite && !owner_admission_ && !bootstrap_owner &&

@@ -266,7 +266,7 @@ std::string ReplicationDigestHex(const crypto::Sha256Digest& digest) {
     return hex;
 }
 
-std::string PrintReplicationGenesis(const std::filesystem::path& root) {
+std::string PrintReplicationGenesis(const std::filesystem::path& root, bool convert_shared_logs) {
     RequireNotBackupDirectory(root, AccessMode::kReadWrite);
     if (!ReadDataDirManifest(root)) Bad("genesis needs an initialized directory");
     const ProcessLock lock(root);
@@ -279,8 +279,11 @@ std::string PrintReplicationGenesis(const std::filesystem::path& root) {
     if ((manifest->features.incompat & kFeatureCatalogRevision) == 0U)
         Bad("new replication seeds require catalog_revision");
     const auto before = ReadCatalogRevision(root);
+    std::optional<ProcessLock> serving;
+    if (convert_shared_logs || !before || before->in_progress || before->revision == std::numeric_limits<std::uint64_t>::max())
+        serving.emplace(root, ProcessLock::Mode::kServingManaged);
+    if (convert_shared_logs) ReplicationGenesis::ConvertSharedLogs(root, lock);
     if (!before || before->in_progress || before->revision == std::numeric_limits<std::uint64_t>::max()) {
-        const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
         const auto baseline = before && before->revision < std::numeric_limits<std::uint64_t>::max()
             ? CatalogRevisionRecord{.epoch = before->epoch, .revision = before->revision + 1U, .digest = before->digest}
             : CatalogRevisionRecord{.epoch = NewStoreId()};

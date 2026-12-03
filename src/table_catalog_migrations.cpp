@@ -770,7 +770,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     const auto geometry = definition.chunk_schema ? Geometry(definition.geometry, block_schema, *definition.chunk_schema)
                                                                  : Geometry(definition.geometry, block_schema);
                     prepared_create.table_id = NewStoreId();
-                    staged_manifest = StoreManifest{.features = NewTableFeatures(initial_root->features, definition.options),
+                    staged_manifest = StoreManifest{.features = TableScopedFeatures(initial_root->features),
                         .geometry = definition.geometry,
                         .store_id = prepared_create.table_id, .options = EncodeTableOptions(definition.options),
                         .schema = block_schema, .chunk_schema = geometry.chunk_schema(), .commit_owner = initial_root->commit_owner};
@@ -785,6 +785,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                         if (step.kind == Kind::kCreateSlot || step.kind == Kind::kDropSlot)
                             throw std::invalid_argument("CREATE SLOT and DROP SLOT on a table that the same migration creates run in a later migration");
                     }
+                    staged_manifest.features = NewTableFeatures(initial_root->features, next_options);
                     EnsureDirectoryPathExists(StagingDir(), true);
                     if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("migration stage already exists");
                     staging_owned = true;

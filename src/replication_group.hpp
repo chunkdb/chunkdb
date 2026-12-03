@@ -46,7 +46,7 @@ struct ReplicationMembership {
 [[nodiscard]] ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path, std::string member);
 [[nodiscard]] bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership);
 [[nodiscard]] std::string ReplicationDigestHex(const crypto::Sha256Digest& digest);
-[[nodiscard]] std::string PrintReplicationGenesis(const std::filesystem::path& root);
+[[nodiscard]] std::string PrintReplicationGenesis(const std::filesystem::path& root, bool convert_shared_logs = false);
 void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReplicationMembership& requested);
 
