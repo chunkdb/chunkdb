@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed replication currently supports bootstrap, startup replay of committed catalog metadata, and bounded log fetch on authenticated peer connections. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
+Managed replication currently supports bootstrap, startup replay of committed catalog metadata, and authenticated peer admission. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
 
 ## Bootstrap a group
 
@@ -45,5 +45,3 @@ Startup completes any checked catalog replay before serving. A surviving `chunkd
 ## Inspect membership
 
 Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. [Replication group protocol](../../protocol/replication-group.md)
-
-An authenticated roster peer can fetch retained committed entry bytes from members that advertise `log_fetch` in the peer greeting. A requested cut below the source's compacted base requires a snapshot. Receiving-side catch-up and snapshot installation are pending. [Peer log fetch](../../protocol/replication-group.md#fetch-committed-log-entries)
