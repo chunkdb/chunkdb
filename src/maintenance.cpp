@@ -98,8 +98,9 @@ bool ChunkStore::EnqueueBackgroundEviction(bool defer_while_stopped) {
     return false;
 }
 
-void ChunkStore::RequestSharedLogReclamation() noexcept {
+void ChunkStore::RequestSharedLogReclamation(bool under_pressure) noexcept {
     std::lock_guard lock(maintenance_mutex_);
+    maintenance_shared_log_under_pressure_ |= under_pressure;
     if (maintenance_shared_log_due_) return;
     maintenance_shared_log_due_ = kReclaimImmediately;
     if (maintenance_task_ && !maintenance_stop_.load(std::memory_order_relaxed) &&
@@ -119,12 +120,14 @@ bool ChunkStore::MaintenanceStep() {
     bool have_checkpoint = false;
     bool run_eviction = false;
     bool reclaim_shared_log = false;
+    bool shared_log_under_pressure = false;
     {
         std::lock_guard lock(maintenance_mutex_);
         if (!maintenance_stop_.load(std::memory_order_relaxed) && SharedLogReclamationReady()) {
             if (*maintenance_shared_log_due_ != kReclaimImmediately) maintenance_pool_->CancelDelayed(maintenance_task_);
             maintenance_shared_log_due_.reset();
             reclaim_shared_log = true;
+            shared_log_under_pressure = std::exchange(maintenance_shared_log_under_pressure_, false);
         } else if (!maintenance_checkpoint_queue_.empty()) {
             chunk_coord = maintenance_checkpoint_queue_.front();
             maintenance_checkpoint_queue_.erase(maintenance_checkpoint_queue_.begin());
@@ -140,7 +143,7 @@ bool ChunkStore::MaintenanceStep() {
 
     if (reclaim_shared_log) {
         try {
-            ReclaimSharedLog(WalBarrierMode::kReclamation);
+            ReclaimSharedLog(WalBarrierMode::kReclamation, shared_log_under_pressure);
         } catch (const std::exception& error) {
             LogBestEffort([&] {
                 LogMessage(LogLevel::kError, LogComponent::kStore,
@@ -150,6 +153,7 @@ bool ChunkStore::MaintenanceStep() {
             // finish failed housekeeping on a later turn even when idle.
             if (!durability_poisoned_.load(std::memory_order_acquire) && !SnapshotGenerationFailed()) {
                 std::lock_guard lock(maintenance_mutex_);
+                maintenance_shared_log_under_pressure_ |= shared_log_under_pressure;
                 maintenance_shared_log_due_ = std::chrono::steady_clock::now() + kSharedLogReclamationRetryDelay;
                 if (!maintenance_stop_.load(std::memory_order_relaxed))
                     (void)maintenance_pool_->NotifyAt(maintenance_task_, *maintenance_shared_log_due_);

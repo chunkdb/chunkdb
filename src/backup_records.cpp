@@ -36,6 +36,7 @@
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "wal_replay.hpp"
@@ -586,7 +587,10 @@ StoreManifest ReadBackupTableManifest(const std::filesystem::path& dir, const Ba
     auto manifest = ReadStoreManifest(dir);
     if (!manifest || manifest->store_id != cut.epoch) throw std::runtime_error("backup table epoch mismatch: " + cut.name);
     if (manifest->commit_owner != owner) throw std::runtime_error("backup table owner scope mismatch: " + cut.name);
-    RequireOpenableFeatures(manifest->features, AccessMode::kReadOnly);
+    RequireOpenableFeatures(manifest->features, AccessMode::kReadOnly, kKnownFeatures);
+    if ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U &&
+        (manifest->follower || DecodeTableOptions(manifest->options).durability_mode == DurabilityMode::kRelaxed))
+        throw std::runtime_error("backup shared_durability_log requires a synced primary table");
     return std::move(*manifest);
 }
 
@@ -615,6 +619,18 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
     }
     const auto prefix = "tables/" + cut.name + "/";
     std::set<std::string> allowed{"table.manifest", "chunkdb.version", "chunkdb.snapshot", ".chunkdb.initialized", "chunkdb.slots", "chunkdb.index"};
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
+        const auto log = BuildMaterializedDurabilityCut(cut.epoch, geometry.dims(), cut.revision, generation);
+        const auto segment = std::filesystem::path(kSharedDurabilityDirectory) / log.segment_name;
+        const auto settled = std::filesystem::path(kSharedDurabilityDirectory) / kSharedDurabilitySettled;
+        if (generation == 0U || std::find(files.begin(), files.end(), segment) == files.end() ||
+            std::find(files.begin(), files.end(), settled) == files.end() ||
+            LoadFile(dir / segment, log.segment.size()) != log.segment ||
+            LoadFile(dir / settled, log.settled.size()) != log.settled)
+            throw std::runtime_error("backup shared durability log does not certify its materialized cut");
+        allowed.insert(segment.generic_string());
+        allowed.insert(settled.generic_string());
+    }
     ChunkCoordinateIndex retained(dir, geometry, cut.epoch, true);
     if (retained.maximum_recovered_revision() > cut.revision || retained.retained_deletion_floor() > cut.revision)
         throw std::runtime_error("backup retained identity exceeds cut");
@@ -1161,7 +1177,7 @@ BackupFileRecord InspectBackupFile(const std::filesystem::path& root, const std:
 namespace {
 BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesystem::path& root,
     const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled,
-    bool exact_size = false) {
+    bool exact_size = false, const BackupFileProducer& produce = {}) {
     const auto changed = [&] {
         return std::runtime_error("backup inventory checksum or length mismatch: " + relative.generic_string());
     };
@@ -1175,7 +1191,15 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
     directory.Open(target.parent_path(), true);
     ExclusiveOutput output(directory, target.filename());
     std::array<std::uint8_t, 65536U> buffer{}; auto remaining = size; std::uint32_t crc = 0;
-    while (remaining != 0U) {
+    const auto write = [&](std::span<const std::uint8_t> bytes) {
+        Cancelled(cancelled);
+        if (bytes.size() > remaining) throw changed();
+        output.Write(bytes.data(), bytes.size());
+        remaining -= bytes.size();
+        crc = Crc32Extend(crc, bytes.data(), bytes.size());
+    };
+    if (produce) produce(input, write);
+    while (!produce && remaining != 0U) {
         Cancelled(cancelled); const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
         std::size_t read = 0U;
         while (read < count) {
@@ -1183,9 +1207,9 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
             if (n == 0U) throw std::runtime_error("backup required prefix was shortened");
             read += n;
         }
-        output.Write(buffer.data(), count);
-        remaining -= count; crc = Crc32Extend(crc, buffer.data(), count);
+        write(std::span(buffer).first(count));
     }
+    if (remaining != 0U) throw changed();
     if (exact_size && input.Read({buffer.data(), 1U}) != 0U) throw changed();
     output.Finish();
     directory.Sync();
@@ -1194,12 +1218,13 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
 }  // namespace
 
 BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
-    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook,
+    const BackupFileProducer& produce) {
     RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
     if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
     SharedFileHandle input(source, /*sequential=*/true);
     if (hook) hook->Run(BackupTestHook::Point::kAfterCopySourceOpen, relative.generic_string(), 0U);
-    return CopyOpenedBackupFile(input, root, relative, size, cancelled);
+    return CopyOpenedBackupFile(input, root, relative, size, cancelled, false, produce);
 }
 std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source, std::uint64_t size, const BackupCancel& cancelled) {
     RequirePath(source); RequireRegular(source);
@@ -1498,6 +1523,9 @@ std::filesystem::path StreamInventoryPath(const std::string& spelling, const std
                 part == ".chunkdb.initialized" || part == kFeedSlotsFileName || part == kChunkIndexFileName) return path;
         } else if (std::next(it) == path.end()) {
             const auto& name = *it;
+            if (part == kSharedDurabilityDirectory &&
+                (name == kSharedDurabilitySettled || name == kSharedDurabilitySegment ||
+                 name == "segment-0000000000000002")) return path;
             for (const std::uint8_t dims : {std::uint8_t{2}, std::uint8_t{3}}) {
                 LargeChunkCoord large;
                 if (!ParseLargeChunkName(part.string(), dims, &large) || LargeChunkDirectory({}, large, dims) != part)

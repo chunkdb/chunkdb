@@ -153,6 +153,8 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--data-dir` | `data` | Directory containing manifests, users and `tables/`; a fresh directory starts with no tables. |
 | `--backup-dir` | unset | Enables BACKUP TO and RESTORE TABLE. Supply a directory path with safe relative destinations and sources below its resolved root. |
 | `--read-only` | off | Boolean switch serving a live data directory or a completed backup without accepting changes; see [Read-only](#read-only). |
+| `--shared-durability-log` | off | Opt eligible new single-process `fsync-wal` primary tables into shared durability when WAL archiving is off. |
+| `--no-shared-durability-log` | (default behaviour) | Use native WAL for new `fsync-wal` tables. Tables that already carry the bit keep using the log. ENABLE FEATURE can still mark eligible tables. |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
 | `--background-maintenance` | off | Boolean switch running checkpoint and eviction work on shared workers; acknowledgement durability is unchanged. |
@@ -204,6 +206,7 @@ Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transact
 The table option `max_disk_bytes` is a sampled threshold for one table. When its latest sample finds at least that many bytes in the table's files, SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes, CREATE INDEX, PROMOTE TABLE and APPLY that advances the table can answer `DISK_FULL reason=max_disk_bytes`. See [Table options](reference/tables/options.md#options).
 The server samples at startup and every `--disk-check-ms` on a background thread. Writes between samples can cross either threshold or exhaust the file system's free space.
 A sample lists the regular files of each table with `max_disk_bytes`, including any shared durability log files under the table directory. Raise `--disk-check-ms` for tables with many chunks.
+At the sampled table limit, maintenance can rotate a nonempty shared log below its normal target and retire it after the native WAL barrier. Maintenance can consume filesystem space for the successor and cut while user writes are refused. The next sample lifts the table's refusal if its files fit again.
 Refusals end when a successful sample shows sufficient free space or table use below its limit.
 ALTER TABLE ... SET max_disk_bytes requests a sample immediately.
 If free space cannot be queried, the last result stands and the server log reports it.
@@ -221,6 +224,7 @@ See [Durability](durability/disk-full.md#disk-full) for writes that meet a full 
 | `--archive-retention-ms` | `0` | 0–9223372036854775807 ms. With `--archive-dir`, the newest seal in the current chain older than this age is the pruning boundary. Earlier seals are eligible for pruning, and a segment stays while any retained seal lists it. Zero disables pruning. A positive value is refused with `--archive-command`. |
 
 The two archive flags exclude each other, and `--read-only` refuses them.
+A server with either archive flag creates tables without `shared_durability_log` and refuses to open or restore a marked table. WAL archive seals require native WAL ranges and do not carry shared-log redo.
 A pass also runs when the server starts and at clean shutdown; see [WAL archive](durability/wal-archive.md#wal-archive) for what a seal record guarantees.
 Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
 `--archive-command` must succeed again for a file it already archived with the same bytes.
@@ -237,6 +241,7 @@ An archive command gets up to 30 seconds per invocation, and a clean shutdown gi
 
 `--read-only` serves a live directory or a completed [backup](BACKUP.md#3-inspect-a-backup). A live reader holds a shared serving lease under `.chunkdb.lock` and creates its lock file if needed. To open an older live directory on a read-only mount, open it first on a writable mount to create the lease. A completed backup opens without a lease and retains its files unchanged.
 A live reader can run alongside a standalone writer. Managed replication requires the exclusive serving lease.
+For tables with `shared_durability_log`, a live reader uses the writer's stable native WAL snapshots. With the writer stopped, the table requires a certified clean close or a completed directory backup. Start a writer to recover an interrupted session before opening it read-only.
 It runs no recovery, checkpoints or maintenance, and reserves no revisions.
 It leaves the users file and its permissions as they are, and logs a warning when the file is not owner-only.
 GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. [GET BLOCKS WHERE](reference/blocks/block-value-lookups.md) can use a secondary index whose persisted coverage matches the readable chunk state. A writer checkpoint can refresh that coverage while the reader stays open. ALLOW SCAN permits a scan from the first page if valid coverage or a usable index is unavailable.
@@ -302,7 +307,7 @@ An explicit table limit persists; change it with ALTER TABLE SET.
 | `--checkpoint-compression` | `none` | `checkpoint_compression`: none or zrle for new images. |
 
 These defaults apply to newly created tables.
-An explicitly supplied option flag must also match every existing table's stored option; a mismatch refuses startup without changing data.
+An explicitly supplied option flag must match the stored options of each table eligible to open. A flag mismatch refuses startup without changing data. A table whose own stored options conflict with its enabled features is fenced and reported by SHOW STATUS.
 Omit flags to use different stored options, or change a table with `ALTER TABLE ... SET`.
 The var_max_chunk_bytes option has no flag; its default is 1048576 bytes.
 Set it through CQL, from 13 through 67108864 bytes.

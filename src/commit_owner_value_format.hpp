@@ -149,6 +149,7 @@ struct CommitOwnerFeedEdge {
     CommitOwnerNativeRef slots{CommitOwnerNativeKind::kFeedSlots};
     std::array<char, 63U> slot_name{};
     std::uint8_t slot_name_bytes = 0U;
+    // Zero-based slot index in the exact CKSL file bound by slots.
     std::uint64_t source_ordinal = 0U, frame_offset = 0U, frame_bytes = 0U;
     CommitOwnerNativeRef archive{CommitOwnerNativeKind::kWalPrefix};
     crypto::Sha256Digest frame_sha256{};

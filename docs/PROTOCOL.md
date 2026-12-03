@@ -5,6 +5,8 @@ One TCP read or TLS read can contain several replies or part of a reply. Parse e
 WATCH changes the connection into a push stream, where a successful ACK has no reply. [Periodic slot ACK persistence](durability/slot-handoffs.md#periodic-acks) happens asynchronously. Retention defers a slot's loss decision during the bounded retry window for an ACK batch that failed before replacement.
 Slot watches send changes and progress through the table's persisted [durable frontier](durability/slot-handoffs.md#durable-slot-frontier).
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames. Send the next request after receiving the final empty bulk.
+In `fsync-wal`, new tables use native WAL by default. An ordinary write on a table that has opted into `shared_durability_log` can share one synced redo group with other writes. Success still means the write is durable. SHOW STATUS lists the feature per table and HELLO stays unchanged. BACKUP STREAM sends a native WAL copy of each marked table in the existing stream inventory. [Durability contract](DURABILITY_CONTRACT.md) · [Feature activation](reference/tables/feature-activation.md) · [Backup stream](protocol/backup-stream.md)
+ALTER TABLE and MIGRATE return `INVALID_ARGUMENT` when asked to set a marked table to `relaxed`. SHOW STATUS lists any table fenced at startup for that stored combination. [Migration statements](reference/migrations/migrate.md) · [Feature activation](reference/tables/feature-activation.md)
 [CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 
 For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of retained committed directory log entries. The startup receiver uses those fetches to check the source's committed term and prove continuity from its local applied position. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and catalog replay belong to local storage.
@@ -14,7 +16,7 @@ For managed groups, the [control protocol](protocol/replication-group.md) suppor
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)
 - [HELLO capabilities](protocol/hello-features.md)
 - [Statement and reply deadlines](protocol/deadlines.md)
-- [Transaction protocol, write-table limit and commit-group availability](protocol/transactions.md)
+- [Transaction protocol and write-table limit](protocol/transactions.md) · [RECOVER TABLE](reference/tables/recovery.md)
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)

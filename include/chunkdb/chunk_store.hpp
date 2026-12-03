@@ -57,6 +57,7 @@ struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
 class SharedDurabilityLog;
+struct WalDurabilityTiming;
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -207,6 +208,17 @@ struct StoreCoordinateStats {
     std::uint64_t retained_deletion_floor = 0U;
 };
 
+struct WalDurabilityTimingStats {
+    std::uint64_t sync_calls = 0U;
+    std::uint64_t sync_ns = 0U;
+    std::uint64_t shared_groups = 0U;
+    std::uint64_t shared_writes = 0U;
+    std::uint64_t shared_append_ns = 0U;
+    std::uint64_t shared_queue_wait_ns = 0U;
+    std::uint64_t shared_log_bytes = 0U;
+    std::uint64_t shared_native_frame_bytes = 0U;
+};
+
 struct StoreRuntimeStats {
     std::uint64_t evictions = 0;
     std::uint64_t checkpoints = 0;
@@ -242,6 +254,7 @@ struct StoreRuntimeStats {
     // one sync per shared-log group that includes an ordinary append.
     std::uint64_t wal_batch_syncs = 0;
     std::uint64_t wal_batch_synced_updates = 0;
+    std::optional<WalDurabilityTimingStats> wal_durability_timing{};
 };
 
 // Random identity of a data directory, recorded in its manifest.
@@ -448,8 +461,9 @@ struct StoreConfig {
     QueryLimits query_limits{};
     // Opaque catalog admission; never a caller-supplied scope value.
     std::shared_ptr<const CommitOwnerContext> commit_owner_context{};
-    // Borrowed only during fresh standalone initialization when locking is
-    // delegated. Without it, a store opened with acquire_process_lock=false or
+    // Borrowed during open when locking is delegated. A catalog passes its
+    // exclusive writer lock to admit shared durability for an existing table.
+    // Without it, a store opened with acquire_process_lock=false or
     // allow_multiple_processes takes a short exclusive lock to create a new
     // directory; when another holder has that lock, the store opens what the
     // holder has published, and refuses while its creation is unfinished, so a
@@ -458,6 +472,7 @@ struct StoreConfig {
     // Honor even a default-valued interval as an override. Other values are
     // always explicit. Otherwise the worker chooses a default for the mode.
     bool slot_sync_interval_explicit = false;
+    bool measure_wal_durability = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -1836,7 +1851,9 @@ class ChunkStore {
     // preserved for the error surfaced to callers.
     std::atomic<bool> durability_poisoned_{false};
     std::unique_ptr<DurabilitySyncState> durability_sync_state_;
+    std::unique_ptr<WalDurabilityTiming> wal_durability_timing_{};
     std::unique_ptr<SharedDurabilityLog> shared_durability_log_;
+    bool shared_log_close_certified_ = false;
     mutable std::mutex poison_mutex_;
     std::string poison_reason_;
 
@@ -1957,6 +1974,7 @@ class ChunkStore {
     std::unordered_set<ChunkCoord, ChunkCoordHash> maintenance_checkpoint_queued_keys_;
     bool maintenance_eviction_requested_ = false;
     std::optional<std::chrono::steady_clock::time_point> maintenance_shared_log_due_{};
+    bool maintenance_shared_log_under_pressure_ = false;
     // Also sampled by a worker choosing victims across stores.
     std::atomic<bool> maintenance_stop_{false};
     std::shared_ptr<MaintenancePool> maintenance_pool_;
@@ -2317,10 +2335,10 @@ class ChunkStore {
     void StopMaintenanceThread() noexcept;
     bool MaintenanceStep();
     [[nodiscard]] bool SharedLogReclamationReady() const;
-    void RequestSharedLogReclamation() noexcept;
+    void RequestSharedLogReclamation(bool under_pressure = false) noexcept;
     enum class WalBarrierMode { kExplicit, kReclamation, kClose };
-    void ReclaimSharedLog(WalBarrierMode mode);
-    [[nodiscard]] std::optional<std::uint64_t> RunWalBarrier(WalBarrierMode mode);
+    void ReclaimSharedLog(WalBarrierMode mode, bool under_pressure = false);
+    [[nodiscard]] std::optional<std::uint64_t> RunWalBarrier(WalBarrierMode mode, bool under_pressure = false);
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
     [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord);

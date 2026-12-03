@@ -4,6 +4,7 @@ This reference describes the files chunkdb 2.0 writes and reads. Format tags ide
 All integers are little-endian; `uN` and `iN` denote unsigned and signed N-bit integers, and byte lengths count bytes rather than characters.
 CRC32 uses the reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, and final XOR `0xFFFFFFFF`; checksums are stored as `u32`.
 The [backup stream file](storage-format/backup-stream-file.md) is assembled from the nonempty payloads of a complete stream, from the `CKST` header through the `CKBE` trailer.
+A table that opts into `shared_durability_log` owns checked redo segments under `.chunkdb.durability/` and requires a synced durability mode. Its directory backup inventory lists an empty segment and a settled record that certifies the copied native WAL cut. The stream inventory uses native WAL files. [Shared durability log](storage-format/shared-durability-log.md)
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.
 
 ## Contents
@@ -28,7 +29,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="coordinate-index-and-tombstones"></a>[Coordinate index and tombstones](storage-format/coordinate-index.md)
 - <a name="secondary-indexes"></a>[Secondary index definitions, run encoding and read-only admission](storage-format/secondary-indexes.md)
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
-- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage) · [Retained-ID ownership](storage-format/commit-group-owner.md#retained-id-ownership)
+- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage) · [Rollback proofs](storage-format/commit-group-owner.md#native-rollback-proofs) · [Rollback and feed ownership](storage-format/commit-group-owner.md#additional-owner-sources) · [Retained-ID ownership](storage-format/commit-group-owner.md#retained-id-ownership)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)
 - [Durable slot frontier publication](storage-format/feed-slots.md#durable-frontier-publication)
 - [Slot record publication, deferred ACK retention and recovery](durability/slot-handoffs.md#periodic-acks)

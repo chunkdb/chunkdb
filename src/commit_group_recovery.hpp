@@ -14,7 +14,7 @@ namespace chunkdb {
 // bytes, and an observed member has independent proof requirements.
 struct CommitGroupRecoveryGroup {
     CommitGroupId id{};
-    std::uint64_t decision_offset = 0U;  // zero for an undecided group
+    std::uint64_t decision_offset = 0U;  // zero for an undecided or seal-only group
     crypto::Sha256Digest decision_sha256{};
     CommitGroupDurability durability = CommitGroupDurability::kRelaxed;
     bool decision_certified = false;
@@ -23,6 +23,8 @@ struct CommitGroupRecoveryGroup {
     std::uint64_t member_count = 0U;  // only a WAL header claim if undecided
     std::uint64_t changed_count = 0U;  // meaningful only with a decision
     std::uint64_t live_frames = 0U;
+    bool selected_seal = false;
+    bool complete_checkpoint = false;
 };
 
 struct CommitGroupRecoveryMember {
@@ -30,6 +32,9 @@ struct CommitGroupRecoveryMember {
     std::uint64_t ordinal = 0U;
     CommitGroupMember expected{};
     bool live_frame = false;
+    bool checkpoint = false;
+    bool native_rollback = false;
+    bool native_observation = false;
 };
 
 // Native facts for a changed decision member. These facts do not resolve
@@ -48,6 +53,9 @@ struct CommitGroupRecoveryVisitors {
     // with no decision. All visits are private and provisional on refusal.
     CommitGroupWalFrameVisitor undecided_frame{};
     CommitGroupLiveWalVisitor wal{};
+    // Optional, for DiscoverRecoveryEvidence. These are the selected CKID
+    // entries at the admitted cut, before processing the journal suffix.
+    std::function<void(const CommitIdEntry&)> retained_id{};
 };
 
 }  // namespace chunkdb

@@ -862,8 +862,8 @@ void ChunkStore::WalBarrier() {
     (void)RunWalBarrier(WalBarrierMode::kExplicit);
 }
 
-void ChunkStore::ReclaimSharedLog(WalBarrierMode mode) {
-    const auto revision = RunWalBarrier(mode);
+void ChunkStore::ReclaimSharedLog(WalBarrierMode mode, bool under_pressure) {
+    const auto revision = RunWalBarrier(mode, under_pressure);
     // The worker (or exclusive close) still owns reclamation. Explicit
     // barriers and slot passes can proceed after the native proof.
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
@@ -871,7 +871,7 @@ void ChunkStore::ReclaimSharedLog(WalBarrierMode mode) {
     else shared_durability_log_->FinishRetiredUnlinks();
 }
 
-std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode) {
+std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool under_pressure) {
     if (access_mode_ == AccessMode::kReadOnly) {
         return std::nullopt;
     }
@@ -905,8 +905,10 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode) {
     std::optional<std::uint64_t> retirement_revision;
     if (mode != WalBarrierMode::kExplicit && shared_durability_log_) {
         try {
-            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
-            if (shared_durability_log_->BeginReclamation()) {
+            // Rotation fences itself once the successor can be visible.
+            // Leave preparation outside the live WAL's durability domain.
+            const ScopedDurabilitySync rotation_sync(nullptr);
+            if (shared_durability_log_->BeginReclamation(under_pressure)) {
                 // The sealed segment can contain no newer revision. Wait for
                 // every lower producer before draining: a writer can have
                 // staged a native frame, but submitted to the successor or

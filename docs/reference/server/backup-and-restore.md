@@ -17,6 +17,7 @@
 ## Notes
 
 A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
+For a table with `shared_durability_log`, BACKUP TO and BACKUP STREAM wait for the cut's writers, then pin, copy and sync the native files. BACKUP TO installs an empty log segment and settled record, which certify the cut for read-only inspection. Restoring a directory backup preserves the feature and binds the cut to the restored epoch. RESTORE TABLE requires a single-process destination with archiving off for marked tables. Revision and time archive restores reject a marked backup before claiming a fresh destination. BACKUP STREAM uses the same file inventory as native WAL tables, so current Go clients and the CLI can save it. Restoring that stream produces a table that uses native WAL. [Shared durability log](../../storage-format/shared-durability-log.md)
 DROP TABLE, ALTER TABLE ... RENAME TO, SWAP TABLES, MIGRATE, RECOVER TABLE, PROMOTE TABLE, and WAL archive catalog capture can wait for backup to finish capturing the source. Bulk file copying and stream delivery run outside backup metadata admission on every platform.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](../tables/table-names.md) to put the restored table under the live name.

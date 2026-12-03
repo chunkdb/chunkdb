@@ -635,8 +635,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 (manifest->features.incompat & chunkdb::kFeatureMigrations) != 0U)
                 Report(counters, true, "table_directory_feature", manifest_path, "directory-only feature on table");
             const bool supports_shared_redo = (manifest->features.incompat & chunkdb::kFeatureSharedDurabilityLog) != 0U &&
-                context == TableVerifyContext::kStandalone && owner_scope &&
-                owner_scope->role == chunkdb::CommitOwnerRole::kStandalone && !manifest->follower &&
+                !manifest->follower &&
                 chunkdb::DecodeTableOptions(manifest->options).durability_mode != chunkdb::DurabilityMode::kRelaxed;
             const auto unknown = chunkdb::UnknownFeatures(manifest->features,
                 supports_shared_redo ? chunkdb::kKnownFeatures : chunkdb::kCommonOpenFeatures);

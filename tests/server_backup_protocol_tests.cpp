@@ -9,6 +9,8 @@
 #include "backup.hpp"
 #include "backup_metadata_test_access.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "feature_flags.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
@@ -111,7 +113,14 @@ void StreamRoundTrip(bool tls) {
     CopyPause pause(BackupTestHook::Point::kAfterCut, "other");
     Harness harness(tls, false);
     auto writer = harness.Connect();
-    writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2");
+    writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'");
+    writer->Ok("ENABLE FEATURE 'shared_durability_log'");
+    (void)Number(writer->Command("SET BLOCK 4 0 IN t n = 9"));
+    {
+        const auto lease = harness.catalog->Require("t")->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+        lease->store().CheckpointForTests(2, 0);
+    }
     const std::string payload(131072U, '\xA1');
     writer->Send("SET BLOCK 0 0 IN t n = 7, data = $1\r\n$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
     const auto cut = Number(writer->Read());
@@ -128,6 +137,33 @@ void StreamRoundTrip(bool tls) {
     assert(after > cut && other_after > other_cut);
     pause.Release();
     const auto fragments = ReadBackupStream(*reader);
+    const auto bytes = [](const std::string& fragment) {
+        return std::vector<std::uint8_t>(fragment.begin(), fragment.end());
+    };
+    const auto header = bytes(fragments.front());
+    std::size_t descriptor_index = 1U + ReadLe32(header, 16U);
+    bool marked_image = false, marked_wal = false;
+    for (std::uint32_t i = 0U; i < ReadLe32(header, 20U); ++i) {
+        const auto& fragment = fragments.at(descriptor_index++);
+        const auto descriptor = bytes(fragment);
+        const auto length = ReadLe32(descriptor, 0U);
+        assert(descriptor.size() == 16U + length);
+        const std::filesystem::path path(fragment.substr(4U, length));
+        const auto components = std::distance(path.begin(), path.end());
+        assert(components == 1 || components == 3 || components == 4);
+        if (components == 4) {
+            // Both released stream readers only admit large-chunk directories here.
+            LargeChunkCoord coord;
+            assert(ParseLargeChunkName(path.parent_path().filename().string(), 2U, &coord));
+            if (path.parent_path().parent_path().filename() == "t") {
+                marked_image |= path.extension() == ".chk";
+                marked_wal |= path.extension() == ".wal";
+            }
+        }
+        const auto size = ReadLe64(descriptor, 4U + length);
+        descriptor_index += static_cast<std::size_t>(size / kBackupStreamBlockBytes + (size % kBackupStreamBlockBytes != 0U));
+    }
+    assert(descriptor_index + 1U == fragments.size() && marked_image && marked_wal);
     assert(reader->Command("PING").value == "PONG");
     harness.catalog->SetBackupHookForTests(nullptr);
     assert(std::any_of(fragments.begin(), fragments.end(), [](const auto& frame) {
@@ -151,6 +187,8 @@ void StreamRoundTrip(bool tls) {
         auto table = catalog.Find("t");
         assert(table->lineage() && table->lineage()->fork_revision >= cut && table->lineage()->fork_revision < after);
         auto lease = table->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+        assert(std::get<std::uint64_t>(lease->store().GetBlock(4, 0)->front()) == 9U);
         std::vector<ColumnValue> expected;
         expected.reserve(2U);
         expected.emplace_back(std::uint64_t{7U});

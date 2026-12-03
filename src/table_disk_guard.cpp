@@ -91,6 +91,7 @@ void TableCatalog::SampleDisk() {
         if (disk_floor_reached_.load(std::memory_order_relaxed)) ++refusals;
     }
     std::vector<std::shared_ptr<Table>> tables;
+    std::vector<std::shared_ptr<Table>> over_limit;
     {
         std::shared_lock lock(tables_mutex_);
         tables.reserve(tables_.size());
@@ -120,10 +121,18 @@ void TableCatalog::SampleDisk() {
                 table->disk_limit_reached_.store(reached, std::memory_order_relaxed);
             }
         }
-        if (table->disk_limit_reached_.load(std::memory_order_relaxed)) ++refusals;
+        if (table->disk_limit_reached_.load(std::memory_order_relaxed)) {
+            ++refusals;
+            over_limit.push_back(table);
+        }
     }
     if (disk_refusals_.load(std::memory_order_relaxed) != refusals)
         disk_refusals_.store(refusals, std::memory_order_relaxed);
+    for (const auto& table : over_limit) {
+        const auto lease = table->TryAcquire();
+        if (lease && lease->store().shared_durability_log_)
+            lease->store().RequestSharedLogReclamation(true);
+    }
 }
 
 void TableCatalog::RefuseDiskWrite(const Table* table) const {
