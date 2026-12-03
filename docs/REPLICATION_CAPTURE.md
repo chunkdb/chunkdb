@@ -1,8 +1,8 @@
 # Capture and apply one replication push
 
-Run this block in Bash 5 with `/dev/tcp` support and `chunkdb_server` and `chunk-cli` on your PATH. It starts two disposable, unauthenticated servers on loopback and removes their temporary directories on exit. For a running service, use authenticated connections as described in [Operate a follower table](REPLICATION.md).
+Run this block in Bash 5 with `/dev/tcp` support and `chunkdb_server` and `chunk-cli` on your PATH. It starts two disposable, unauthenticated servers on loopback and removes their temporary directories on exit. For authenticated connections, see [Operate a follower table](REPLICATION.md).
 
-The example reads the complete HELLO and WATCH replies before writing on a separate connection. It saves the first replication push to a temporary `push.resp`, preserving its RESP3 headers, binary payloads and CRLF line endings.
+The example reads both HELLO and WATCH replies before writing on a separate connection. It saves one complete push to `push.resp`, including binary payloads and CRLF line endings.
 
 ```sh docs-check-shell
 (
@@ -19,36 +19,43 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-start_server() {
-    local name=$1 log line startup=
-    exec {log}< <(exec "${EXAMPLE_SERVER:-chunkdb_server}" --host 127.0.0.1 --port 0 \
-        --auth none --data-dir "$root/$name" --workers 2 --feed-progress-ms 60000 2>&1)
-    pids+=("$!")
-    while IFS= read -r -t 5 -u "$log" line; do
-        if [[ $line =~ ' ready to accept connections '.*' port='([0-9]+)' ' ]]; then
-            port=${BASH_REMATCH[1]}
-            return
-        fi
-        startup+="$line"$'\n'
+start_servers() {
+    local name log i names=(primary follower) ports=() deadline=$((SECONDS + 12))
+    for name in "${names[@]}"; do
+        "${EXAMPLE_SERVER:-chunkdb_server}" --host 127.0.0.1 --port 0 --auth none \
+            --data-dir "$root/$name" --workers 2 --feed-progress-ms 60000 >"$root/$name.log" 2>&1 &
+        pids+=("$!")
     done
-    fail "$name did not report a listening port."$'\n'"$startup"
+    while (( SECONDS < deadline )); do
+        for i in "${!names[@]}"; do
+            name=${names[i]}; log=$root/$name.log
+            kill -0 "${pids[i]}" 2>/dev/null || fail "$name exited during startup."$'\n'"$(<"$log")"
+            if [[ -f $log && $(<"$log") =~ ' ready to accept connections protocol=tcp host=127.0.0.1 port='([0-9]+)' ' ]]; then
+                ports[i]=${BASH_REMATCH[1]}
+            fi
+        done
+        if [[ -n ${ports[0]-} && -n ${ports[1]-} ]]; then primary=${ports[0]}; follower=${ports[1]}; return; fi
+        sleep 0.05 # Poll the startup log for readiness.
+    done
+    fail "Servers did not report listening ports."$'\n'"$(<"$root/primary.log")"$'\n'"$(<"$root/follower.log")"
 }
 cql() { local port=$1; shift; chunk-cli --uri "chunk://127.0.0.1:$port/" "$@"; }
 read_resp_line() {
     IFS= read -r -t 5 -u 3 && [[ $REPLY == *$'\r' ]] || fail 'Incomplete RESP3 line'
     REPLY=${REPLY%$'\r'}
+    [[ $# == 0 || $REPLY == "$1" ]] || fail "Unexpected RESP3 reply: $REPLY"
+    printf '%s\r\n' "$REPLY"
 }
 copy_value() {
     local count part i
     read_resp_line
     [[ $REPLY == "${1-}"* ]] || fail "Unexpected RESP3 reply: $REPLY"
-    printf '%s\r\n' "$REPLY"
     case ${REPLY:0:1} in
         :|'('|_|'#') return 0 ;;
         '$'|%|'*') count=${REPLY:1} ;;
         *) fail "Unexpected RESP3 header: $REPLY" ;;
     esac
-    [[ $count =~ ^(0|[1-9][0-9]*)$ ]] || fail "Invalid RESP3 length: $REPLY"
+    [[ $count =~ ^(0|[1-9][0-9]{0,7})$ ]] || fail "Invalid RESP3 length: $REPLY"
     case $REPLY in
         '$'*)
             # Read up to the byte count or a NUL. Write any consumed NUL directly.
@@ -60,16 +67,13 @@ copy_value() {
                 printf '\000'
                 count=$((count - 1))
             done
-            read_resp_line
-            [[ -z $REPLY ]] || fail 'Missing RESP3 bulk string terminator'
-            printf '\r\n' ;;
+            read_resp_line '' ;;
         '%'*) for ((i = 0; i < count; ++i)); do copy_value; copy_value; done ;;
         '*'*) for ((i = 0; i < count; ++i)); do copy_value; done ;;
     esac
 }
 
-start_server primary; primary=$port
-start_server follower; follower=$port
+start_servers
 cql "$primary" "CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'" >/dev/null
 description=$(cql "$primary" 'DESCRIBE world')
 [[ $description =~ $'\nepoch = '([0-9a-f]{32})$'\n' ]] || fail 'Missing primary epoch'
@@ -80,11 +84,7 @@ printf 'HELLO 3\r\n' >&3; copy_value '%' >/dev/null
 printf 'WATCH world REPLICATION\r\n' >&3; copy_value '%' >/dev/null
 cql "$primary" 'SET BLOCK 0 0 IN world kind = 1' >/dev/null
 {
-    for expected in '>10' '$11' replication; do
-        read_resp_line
-        [[ $REPLY == "$expected" ]] || fail "Expected a replication push, got: $REPLY"
-        printf '%s\r\n' "$REPLY"
-    done
+    for expected in '>10' '$11' replication; do read_resp_line "$expected"; done
     for ((i = 1; i < 10; ++i)); do copy_value; done
 } >"$root/push.resp"
 exec 3>&-

@@ -1,1 +1,1 @@
-- Use Bash and chunk-cli in the loopback replication capture example. (#151)
+- Use Bash and chunk-cli in the loopback replication capture example, with a startup deadline and RESP3 length checks. (#151)
