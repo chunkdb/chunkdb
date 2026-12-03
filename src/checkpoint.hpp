@@ -7,6 +7,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "durability_io.hpp"
+#include "native_file_path.hpp"
 
 namespace chunkdb {
 
@@ -16,6 +17,7 @@ bool EnsureDirectoryPathExists(
     const std::filesystem::path& path,
     bool durable_sync);
 void SyncFilePath(const std::filesystem::path& path);
+void SyncNativeFilePath(NativeFilePath path, bool inject_failure = false);
 void SyncDirectoryPath(const std::filesystem::path& path);
 // As above, but return false instead of failing when `path` does not exist.
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path);

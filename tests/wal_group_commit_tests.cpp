@@ -6,7 +6,9 @@
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -274,6 +276,8 @@ void TestWalStreamPoolClosesLeastRecentlyUsed() {
         store.SetBlockBits(chunk_x(0), 0, MakeBits(1));  // A
         store.SetBlockBits(chunk_x(1), 0, MakeBits(2));  // B
         store.SetBlockBits(chunk_x(2), 0, MakeBits(3));  // C
+        const auto wal_b = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {1, 0});
+        const auto first_size = std::filesystem::file_size(wal_b);
         assert(store.OpenWalStreamCountForTests() == 3);
         const auto opens = store.WalOpenCountForTests();
         store.SetBlockBits(chunk_x(0), 0, MakeBits(4));  // A again: no open
@@ -285,9 +289,24 @@ void TestWalStreamPoolClosesLeastRecentlyUsed() {
         store.SetBlockBits(chunk_x(0), 0, MakeBits(6));  // A is still open
         store.SetBlockBits(chunk_x(2), 0, MakeBits(7));  // and C
         assert(store.WalOpenCountForTests() == opens + 1U);
-        store.SetBlockBits(chunk_x(1), 0, MakeBits(8));  // B reopens
+        store.SetBlockBits(chunk_x(1) + 1, 0, MakeBits(8));  // B reopens
         assert(store.WalOpenCountForTests() == opens + 2U);
         assert(store.OpenWalStreamCountForTests() == 3);
+
+        assert(std::filesystem::file_size(wal_b) > first_size);
+        store.CheckpointForTests(1, 0);
+        assert(!std::filesystem::exists(wal_b));
+        assert(store.OpenWalStreamCountForTests() == 2);
+        store.SetBlockBits(chunk_x(1) + 2, 0, MakeBits(9));
+        assert(store.WalOpenCountForTests() == opens + 3U);
+        assert(std::filesystem::exists(wal_b));
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        const auto x = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+        assert(recovered.GetBlockBits(x, 0) == MakeBits(2));
+        assert(recovered.GetBlockBits(x + 1, 0) == MakeBits(8));
+        assert(recovered.GetBlockBits(x + 2, 0) == MakeBits(9));
     }
 
     RemoveAllWithRetry(data_dir);
@@ -406,6 +425,47 @@ void TestRelaxedFlushesTakeTheWalSizeFromTheStream() {
     {
         chunkdb::ChunkStore recovered(config);
         assert(recovered.GetBlockBits(0, 0) == MakeBits(17));
+    }
+
+    RemoveAllWithRetry(data_dir);
+}
+
+void TestFailedWalReopenPreservesAcknowledgedPrefix() {
+    const auto data_dir = TempDataDir("failed-reopen-prefix");
+    auto config = BaseConfig(data_dir);
+    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+    config.max_open_wal_streams = 1;
+    const auto other_chunk = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+
+    {
+        chunkdb::ChunkStore store(config);
+        const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {-1, 0});
+        const auto read_wal = [&] {
+            std::ifstream input(wal, std::ios::binary);
+            assert(input.is_open());
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        };
+        store.SetBlockBits(-1, 0, MakeBits(1));
+        const auto prefix = read_wal();
+        assert(!prefix.empty());
+        store.SetBlockBits(other_chunk, 0, MakeBits(2));  // Retires the negative chunk's stream.
+        const auto opens = store.WalOpenCountForTests();
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE");
+        bool rejected = false;
+        try {
+            store.SetBlockBits(-2, 0, MakeBits(3));
+        } catch (const std::system_error& error) {
+            rejected = error.code() == std::errc::no_space_on_device;
+        }
+        assert(rejected);
+        assert(store.WalOpenCountForTests() == opens + 1U);
+        assert(read_wal() == prefix);
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(-1, 0) == MakeBits(1));
+        assert(!recovered.GetBlock(-2, 0).has_value());
+        assert(recovered.GetBlockBits(other_chunk, 0) == MakeBits(2));
     }
 
     RemoveAllWithRetry(data_dir);
@@ -788,6 +848,7 @@ int main() {
     TestWalStreamPoolClosesLeastRecentlyUsed();
     TestWalOpenDoesNotBlockOtherChunks();
     TestRelaxedFlushesTakeTheWalSizeFromTheStream();
+    TestFailedWalReopenPreservesAcknowledgedPrefix();
     TestFailedWalOpenReleasesItsPlace();
     TestConcurrentWalOpensKeepTheCap(chunkdb::DurabilityMode::kRelaxed, 128);
     TestConcurrentWalOpensKeepTheCap(chunkdb::DurabilityMode::kFsyncWal, 32);

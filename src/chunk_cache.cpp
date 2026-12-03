@@ -352,7 +352,7 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
             selected->checkpoint_due_armed = loaded.wal_bytes >= checkpoint_wal_bytes_;
             selected->deferred_wal_compaction = loaded.deferred_wal_compaction;
             selected->wal_header_written = loaded.wal_header_written;
-            selected->wal_path = loaded.wal_path;
+            selected->wal_size_needs_probe = loaded.wal_header_written;
             selected->read_only_generation = loaded.read_only_generation;
             selected->cache_owned = true;
             RechargeCacheLocked(*selected);
@@ -460,7 +460,7 @@ void ChunkStore::RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChun
     chunk.commit_time_ms = loaded.commit_time_ms;
     chunk.wal_bytes = loaded.wal_bytes;
     chunk.wal_header_written = loaded.wal_header_written;
-    chunk.wal_path = loaded.wal_path;
+    chunk.wal_size_needs_probe = loaded.wal_header_written;
     chunk.read_only_generation = loaded.read_only_generation;
     RechargeCacheLocked(chunk);
 }
@@ -498,7 +498,6 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
         .wal_bytes = 0,
         .deferred_wal_compaction = false,
         .wal_header_written = false,
-        .wal_path = {},
     };
     auto retained_index = recovery_index ? recovery_index : (writable ? coordinate_index_ : nullptr);
     std::optional<ChunkIndexRecord> retained_boundary;
@@ -836,7 +835,6 @@ ChunkStore::LoadedChunkPayload ChunkStore::LoadChunkPayload(const ChunkCoord& ch
             loaded.deferred_wal_compaction = true;
             loaded.wal_bytes = replay.valid_end;
             loaded.wal_header_written = true;
-            loaded.wal_path = wal_path;
         }
     }
 

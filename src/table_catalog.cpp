@@ -715,7 +715,7 @@ void Table::PrepareFeedSlotBaseline(ChunkStore& store) {
                 chunk->commit_time_ms = loaded.commit_time_ms;
                 chunk->wal_bytes = loaded.wal_bytes;
                 chunk->wal_header_written = loaded.wal_header_written;
-                chunk->wal_path = loaded.wal_path;
+                chunk->wal_size_needs_probe = loaded.wal_header_written;
                 if (loaded.revision != 0U) store.RaiseVersionClockAbove(loaded.revision);
             }
             std::unique_lock chunk_lock(chunk->mutex);

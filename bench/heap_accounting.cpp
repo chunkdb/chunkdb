@@ -11,16 +11,19 @@
 
 namespace {
 
+using chunkdb::bench::HeapTag;
+
 struct Allocation {
     void* base = nullptr;
     std::size_t requested_bytes = 0;
-    bool counted = false;
+    HeapTag tag = HeapTag::kCount;
 };
 
 // The replacement can be called before main and during static destruction.
-constinit chunkdb::bench::HeapCounters counters{};
+constinit std::array<chunkdb::bench::HeapCounters, chunkdb::bench::kHeapTagNames.size()> counters_by_tag{};
 constinit std::atomic_flag counters_locked{};
 constinit thread_local bool record_allocations = false;
+constinit thread_local HeapTag current_tag = HeapTag::kOther;
 
 class CounterGuard {
 public:
@@ -48,10 +51,11 @@ void* TryAllocate(std::size_t bytes, std::size_t alignment) noexcept {
     void* buffer = static_cast<Allocation*>(base) + 1;
     std::size_t space = size + overhead - sizeof(Allocation);
     void* const result = std::align(alignment, size, buffer, space);
-    const bool counted = record_allocations;
-    ::new (static_cast<Allocation*>(result) - 1) Allocation{base, bytes, counted};
-    if (counted) {
+    const auto tag = record_allocations ? current_tag : HeapTag::kCount;
+    ::new (static_cast<Allocation*>(result) - 1) Allocation{base, bytes, tag};
+    if (tag != HeapTag::kCount) {
         const CounterGuard guard;
+        auto& counters = counters_by_tag[static_cast<std::size_t>(tag)];
         counters.live_bytes += bytes;
         ++counters.live_allocations;
         ++counters.total_allocations;
@@ -71,8 +75,9 @@ void* Allocate(std::size_t bytes, std::size_t alignment) {
 void Deallocate(void* ptr) noexcept {
     if (ptr == nullptr) return;
     const auto* allocation = std::launder(static_cast<const Allocation*>(ptr) - 1);
-    if (allocation->counted) {
+    if (allocation->tag != HeapTag::kCount) {
         const CounterGuard guard;
+        auto& counters = counters_by_tag[static_cast<std::size_t>(allocation->tag)];
         counters.live_bytes -= allocation->requested_bytes;
         --counters.live_allocations;
     }
@@ -83,14 +88,25 @@ void Deallocate(void* ptr) noexcept {
 
 namespace chunkdb::bench {
 
+HeapTagScope::HeapTagScope(HeapTag tag) noexcept
+    : previous_(std::exchange(current_tag, tag)) {}
+
+HeapTagScope::~HeapTagScope() { current_tag = previous_; }
+
 HeapAccountingScope::HeapAccountingScope() noexcept
     : previously_recording_(std::exchange(record_allocations, true)) {}
 
 HeapAccountingScope::~HeapAccountingScope() { record_allocations = previously_recording_; }
 
-HeapCounters ReadHeapCounters() noexcept {
+HeapSnapshot ReadHeapSnapshot() noexcept {
     const CounterGuard guard;
-    return counters;
+    HeapSnapshot snapshot{.by_tag = counters_by_tag};
+    for (const auto& counters : snapshot.by_tag) {
+        snapshot.total.live_bytes += counters.live_bytes;
+        snapshot.total.live_allocations += counters.live_allocations;
+        snapshot.total.total_allocations += counters.total_allocations;
+    }
+    return snapshot;
 }
 
 }  // namespace chunkdb::bench
