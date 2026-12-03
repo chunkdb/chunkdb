@@ -451,6 +451,9 @@ struct StoreConfig {
     // holder has published, and refuses while its creation is unfinished, so a
     // caller that holds its own lock passes it here.
     const ProcessLock* bootstrap_process_lock = nullptr;
+    // Honor even a default-valued interval as an override. Other values are
+    // always explicit. Otherwise the worker chooses a default for the mode.
+    bool slot_sync_interval_explicit = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.

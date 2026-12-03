@@ -2699,12 +2699,13 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         if (args.pipeline != 1U || args.pipeline_burst ||
             std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end())
             throw std::invalid_argument("--track-write-delivery requires pipeline depth 1, no --pipeline-burst and no takeover");
-        if (!args.watch_table.empty() && (args.watch_table != "default" || args.watch_count != 1U || args.watch_slots ||
+        if (!args.watch_table.empty() && (args.watch_table != "default" || args.watch_count != 1U ||
             args.watch_mode != "ordinary" || args.watch_delivery != "measure"))
-            throw std::invalid_argument("--track-write-delivery requires one ordinary --watch default in measure mode or no watch");
+            throw std::invalid_argument("--track-write-delivery requires one unfiltered --watch default in measure mode or no watch");
     }
-    if (args.watch_stage_timing && (args.server_mode != ServerMode::kSpawn || !args.track_write_delivery || args.watch_table.empty()))
-        throw std::invalid_argument("--watch-stage-timing requires spawn mode, --track-write-delivery and one watch");
+    if (args.watch_stage_timing &&
+        (args.server_mode != ServerMode::kSpawn || !args.track_write_delivery || args.watch_table.empty() || args.watch_slots))
+        throw std::invalid_argument("--watch-stage-timing requires spawn mode, --track-write-delivery and one ordinary watch without a slot");
     if (std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end() &&
         (args.clients != 1U || args.pipeline != 1U || !args.watch_table.empty() || args.with_metadata != "none"))
         throw std::invalid_argument("takeover requires clients=1, pipeline=1, no --watch or --with");

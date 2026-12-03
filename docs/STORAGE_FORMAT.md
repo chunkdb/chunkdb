@@ -30,6 +30,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
 - <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)
+- [Durable slot frontier publication](storage-format/feed-slots.md#durable-frontier-publication)
 - [Slot record publication, deferred ACK retention and recovery](durability/slot-handoffs.md#periodic-acks)
 - [Feed archives](storage-format/feed-archives.md)
 - <a name="wal-archive"></a>[WAL archive](storage-format/wal-archive.md)

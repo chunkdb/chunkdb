@@ -1732,6 +1732,8 @@ void TestEnabledBenchmarkOptions() {
                             {"bench", "--track-write-delivery", "--pipeline", "2"},
                             {"bench", "--track-write-delivery", "--watch", "default:2", "--watch-delivery", "measure"},
                             {"bench", "--server-mode", "spawn", "--watch-stage-timing", "--track-write-delivery"},
+                            {"bench", "--server-mode", "spawn", "--watch-stage-timing", "--track-write-delivery",
+                                "--watch", "default:1:slots", "--watch-delivery", "measure"},
                             {"bench", "--watch-stage-timing", "--track-write-delivery", "--watch", "default", "--watch-delivery", "measure"},
                             {"bench", "--tests", "takeover"}}) {
         bool failed = false;
@@ -2127,6 +2129,13 @@ void TestTrackedWatchDelivery() {
     assert(RenderJsonReport(world).find("\"write_reply_to_cut\":{\"samples\":") != std::string::npos);
     const auto& mix = world.results.front().request_mix;
     assert(std::any_of(mix.begin(), mix.end(), [](const auto& entry) { return entry.first == "set_chunk" && entry.second > 0U; }));
+
+    args.watch_stage_timing = false;
+    args.watch_slots = true;
+    args.durability_mode = "fsync-wal";
+    const auto slot = Run(args);
+    check_delivery(slot);
+    assert(slot.results.front().watchers.front().slot);
 }
 
 void TestCompatibleWatchReplies() {

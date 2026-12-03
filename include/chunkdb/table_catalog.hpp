@@ -151,6 +151,7 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    bool slot_sync_interval_explicit = false;
 };
 
 // A catalog configuration whose new-table options and shared budgets come
