@@ -900,7 +900,9 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode) {
     std::optional<std::uint64_t> retirement_revision;
     if (mode != WalBarrierMode::kExplicit && shared_durability_log_) {
         try {
-            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            // Rotation fences itself once the successor can be visible.
+            // Leave preparation outside the live WAL's durability domain.
+            const ScopedDurabilitySync rotation_sync(nullptr);
             if (shared_durability_log_->BeginReclamation()) {
                 // The sealed segment can contain no newer revision. Wait for
                 // every lower producer before draining: a writer can have

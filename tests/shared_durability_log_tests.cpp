@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -27,8 +28,10 @@
 #endif
 
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/table_catalog.hpp"
 #include "feed_completion_test_access.hpp"
 #include "txn_test_utils.hpp"
+#include "../src/backup.hpp"
 #include "../src/checkpoint.hpp"
 #include "../src/maintenance_pool.hpp"
 #include "../src/process_lock.hpp"
@@ -96,8 +99,11 @@ template <typename Function>
 void Refuses(const Function& run, std::string_view reason) {
     try {
         run();
-    } catch (const std::runtime_error& error) {
-        assert(std::string_view(error.what()).find(reason) != std::string_view::npos);
+    } catch (const std::exception& error) {
+        const bool matched = std::string_view(error.what()).find(reason) != std::string_view::npos;
+        if (!matched) std::fprintf(stderr, "expected refusal %.*s, got %s\n",
+            static_cast<int>(reason.size()), reason.data(), error.what());
+        assert(matched);
         return;
     }
     assert(false);
@@ -290,8 +296,15 @@ void TestAdmission() {
     test::ScopedTempDir dir("chunkdb-shared-log-admission");
     auto config = Config(dir.path());
     PrepareMarkedStore(config);
+    {
+        ChunkStore writer(config);
+        writer.SetBlockBits(0, 0, kBefore);
+    }
     config.access_mode = AccessMode::kReadOnly;
-    Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
+    {
+        ChunkStore reader(config);
+        assert(reader.GetBlockBits(0, 0) == kBefore);
+    }
     config.access_mode = AccessMode::kReadWrite;
     config.durability_mode = DurabilityMode::kRelaxed;
     Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
@@ -300,13 +313,81 @@ void TestAdmission() {
     Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
     config.allow_multiple_processes = false;
     config.wal_archive = true;
-    Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
+    Refuses([&] { ChunkStore store(config); }, "archive seals require native WAL ranges");
     config.wal_archive = false;
     config.acquire_process_lock = false;
     Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
     config.acquire_process_lock = true;
     assert(std::filesystem::remove(Segment(config)));
+    config.access_mode = AccessMode::kReadOnly;
     Refuses([&] { ChunkStore store(config); }, "missing or non-plain path");
+    config.access_mode = AccessMode::kReadWrite;
+    Refuses([&] { ChunkStore store(config); }, "missing or non-plain path");
+    // Writer startup publishes its recovery generation before opening the log.
+    config.access_mode = AccessMode::kReadOnly;
+    Refuses([&] { ChunkStore store(config); }, "last writer stopped without closing it");
+}
+
+void TestCatalogBackupAndRestore() {
+    test::ScopedTempDir dir("chunkdb-shared-log-catalog");
+    const auto root = std::filesystem::canonical(dir.path());
+    const auto source = root / "source";
+    const auto backup = root / "backup";
+    const auto target = root / "restored";
+    auto config = CatalogConfigFromStoreConfig(Config(source));
+    StoreId epoch{};
+    {
+        TableCatalog writer(config);
+        const auto table = writer.Create("world", Config(source).geometry, config.default_options);
+        epoch = table->store_id();
+        const auto store = table->Acquire();
+        assert((store->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+        auto read_config = config;
+        read_config.access_mode = AccessMode::kReadOnly;
+        TableCatalog reader(read_config);
+        assert(reader.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kAbsent);
+        store->store().SetBlockBits(0, 0, kBefore);
+        assert(reader.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kBefore);
+        const auto unsynced = store->store().UnsyncedTrackedCountForTests();
+        assert(unsynced > 0U);
+        const auto saved = writer.BackupTo(backup, {});
+        assert(saved.tables.size() == 1U && saved.tables.front().epoch == epoch);
+        assert(store->store().UnsyncedTrackedCountForTests() == unsynced);
+        store->store().SetBlockBits(0, 0, kAfter);
+    }
+    std::ostringstream findings;
+    for (const auto& path : {source, backup}) assert(VerifyDataDirectory(path, findings).errors == 0U);
+    auto archive_config = config;
+    archive_config.wal_archive.directory = root / "archive";
+    Refuses([&] { TableCatalog writer(archive_config); }, "archive seals require native WAL ranges");
+    assert((ReadDataDirManifest(source)->features.incompat & kFeatureWalArchive) == 0U);
+    std::filesystem::create_directory(archive_config.wal_archive.directory);
+    Refuses([&] { (void)RestoreArchiveSeal(backup, target, archive_config.wal_archive.directory, 1U); },
+        "WAL archive restore requires a backup without shared_durability_log");
+
+    config.data_dir = backup;
+    config.access_mode = AccessMode::kReadOnly;
+    {
+        TableCatalog inspection(config);
+        assert(inspection.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kBefore);
+    }
+
+    RestoreBackup(backup, target);
+    config.data_dir = target;
+    config.access_mode = AccessMode::kReadWrite;
+    {
+        TableCatalog restored(config);
+        const auto table = restored.Require("world");
+        assert(table->store_id() != epoch);
+        const auto store = table->Acquire();
+        assert(store->store().GetBlockBits(0, 0) == kBefore);
+        store->store().SetBlockBits(4, 0, kAfter);
+        const auto copied = restored.RestoreTable({.backup = backup, .table = "world", .name = "copy"});
+        assert(copied.epoch != epoch && copied.epoch != table->store_id());
+        const auto copy = restored.Require("copy")->Acquire();
+        assert(copy->store().GetBlockBits(0, 0) == kBefore && copy->store().GetBlockBits(4, 0) == kAbsent);
+    }
+    assert(VerifyDataDirectory(target, findings).errors == 0U);
 }
 
 void TestForegroundEviction() {
@@ -379,6 +460,30 @@ class MaintenanceTurn {
     std::promise<void> done_;
     std::future<void> completed_ = done_.get_future();
 };
+
+void TestCatalogRotationRetry() {
+    test::ScopedTempDir dir("chunkdb-shared-log-catalog-rotation");
+    const auto config = Config(dir.path());
+    const auto catalog_config = CatalogConfigFromStoreConfig(config);
+    {
+        SmallSegments small;
+        TableCatalog catalog(catalog_config);
+        const auto table = catalog.Create("world", config.geometry, catalog_config.default_options);
+        const auto lease = table->Acquire();
+        {
+            MaintenanceTurn turns(2U);
+            txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_HEADER_ENOSPC_ONCE", "1");
+            lease->store().SetBlockBits(0, 0, kBefore);
+            turns.Wait();
+        }
+        assert(!catalog.Fence("world"));
+        assert(!std::filesystem::exists(lease->store().data_dir() / kSharedDurabilityDirectory / kSharedDurabilitySegment));
+        lease->store().SetBlockBits(4, 0, kAfter);
+    }
+    TableCatalog reopened(catalog_config);
+    const auto lease = reopened.Require("world")->Acquire();
+    assert(lease->store().GetBlockBits(0, 0) == kBefore && lease->store().GetBlockBits(4, 0) == kAfter);
+}
 
 void TestSegmentRetirement() {
     test::ScopedTempDir dir("chunkdb-shared-log-retire");
@@ -560,6 +665,13 @@ struct ReclamationProducerWait final : FeedTestHook {
 };
 
 int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
+    if (scenario == "catalog-acknowledged") {
+        const auto config = Config(table);
+        TableCatalog catalog(CatalogConfigFromStoreConfig(config));
+        const auto created = catalog.Create("world", config.geometry, catalog.default_options());
+        created->Acquire()->store().SetBlockBits(0, 0, kBefore);
+        ExitAbruptly(86);
+    }
     if (scenario.starts_with("CHUNKDB_FAILPOINT_CRASH_SHARED_")) {
         SmallSegments small;
         ChunkStore store(Config(table));
@@ -1026,6 +1138,9 @@ void TestCrash(const std::string& executable, std::string_view scenario) {
     const auto config = Config(dir.path());
     PrepareMarkedStore(config);
     assert(RunCrashChild(executable, config.data_dir, scenario) == 86);
+    auto read_only = config;
+    read_only.access_mode = AccessMode::kReadOnly;
+    Refuses([&] { ChunkStore reader(read_only); }, "last writer stopped without closing it");
     const auto segment_size = std::filesystem::file_size(Segment(config));
     if (scenario != "coverage") {
         // Model loss of writes to the unsynced native WAL. The child has
@@ -1056,6 +1171,19 @@ void TestCrash(const std::string& executable, std::string_view scenario) {
     assert(reopened.GetBlockBits(1, 0) == kAfter);
     assert(reopened.GetBlockBits(4, 0) == third_value);
     assert(std::filesystem::file_size(Wal(config, 0)) == recovered_size);
+}
+
+void TestCatalogCrash(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-shared-log-catalog-crash");
+    assert(RunCrashChild(executable, dir.path(), "catalog-acknowledged") == 86);
+    const auto config = Config(dir.path() / "tables" / "world");
+    assert(std::filesystem::remove(Wal(config, 0)));
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+    assert(findings.str().find("shared_durability_wal_repair_pending") != std::string::npos);
+    assert(!std::filesystem::exists(Wal(config, 0)));
+    TableCatalog recovered(CatalogConfigFromStoreConfig(Config(dir.path())));
+    assert(recovered.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kBefore);
 }
 
 void TestReclamationCrash(const std::string& executable, const char* point,
@@ -1147,6 +1275,7 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--child") return CrashChild(argv[2], argv[3]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         for (const auto scenario : {"synced", "torn", "coverage"}) TestCrash(argv[0], scenario);
+        TestCatalogCrash(argv[0]);
         TestSurvivingOrphan(argv[0]);
         TestPendingNativeRollback(argv[0]);
         TestRollbackCrash(argv[0]);
@@ -1178,6 +1307,8 @@ int main(int argc, char** argv) {
         TestLogSyncFailure();
         for (const bool rollback_failure : {false, true}) TestQueuedLogSyncFailure(rollback_failure);
         TestAdmission();
+        TestCatalogBackupAndRestore();
+        TestCatalogRotationRetry();
         TestForegroundEviction();
         TestOfflineVerifier();
         TestInvalidSettledPrefix();

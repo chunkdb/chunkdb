@@ -111,7 +111,7 @@ void StreamRoundTrip(bool tls) {
     CopyPause pause(BackupTestHook::Point::kAfterCut, "other");
     Harness harness(tls, false);
     auto writer = harness.Connect();
-    writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2");
+    writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'");
     const std::string payload(131072U, '\xA1');
     writer->Send("SET BLOCK 0 0 IN t n = 7, data = $1\r\n$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
     const auto cut = Number(writer->Read());

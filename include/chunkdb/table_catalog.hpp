@@ -152,6 +152,8 @@ struct CatalogConfig {
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
     bool slot_sync_interval_explicit = false;
+    // Creation default for eligible fsync-wal primary tables.
+    bool shared_durability_log_for_new_tables = true;
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -896,6 +898,8 @@ class TableCatalog {
     [[nodiscard]] std::shared_ptr<Table> OpenFoundTable(FoundTable& table);
     // Throws as opening does for a table directory without its manifest.
     [[nodiscard]] StoreManifest ReadOpenableManifest(const std::filesystem::path& dir) const;
+    [[nodiscard]] FeatureFlags NewTableFeatures(FeatureFlags directory_features,
+        const TableOptions& options, bool follower = false) const;
     // Throws std::invalid_argument when opening would refuse the stored options.
     void RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const;
     void RequireRecoverableOptions(const std::string& name, const TableOptions& options) const;

@@ -1,0 +1,2 @@
+- Enable shared durability logs by default on eligible new fsync-wal primary tables, with journalled activation, read-only inspection, and materialized backup and restore support (#430)
+- Gate the 16-connection fsync-wal world benchmark on changed writes per durability sync, throughput, and p99 latency (#430)

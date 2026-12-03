@@ -21,6 +21,7 @@ Malformed bounds, reserved fields, ownership, identities, inventory, or checksum
 
 Recovery validates every target before changing a manifest, then unions the recorded bit into its registered owners.
 Directory-only features such as migrations and `quorum_failover` do not copy their bit into table manifests.
+For `shared_durability_log` the targets still cover the whole inventory. Recovery prepares and syncs an empty log for each unmarked `fsync-wal` primary and publishes the bit only in that table's manifest. An already marked table keeps its log.
 It preserves current schema, options, lineage, and other feature masks.
 Every replacement and affected directory is synced before the journal is removed and its parent directory is synced.
 

@@ -444,8 +444,9 @@ struct StoreConfig {
     QueryLimits query_limits{};
     // Opaque catalog admission; never a caller-supplied scope value.
     std::shared_ptr<const CommitOwnerContext> commit_owner_context{};
-    // Borrowed only during fresh standalone initialization when locking is
-    // delegated. Without it, a store opened with acquire_process_lock=false or
+    // Borrowed during open when locking is delegated. A catalog passes its
+    // exclusive writer lock to admit shared durability for an existing table.
+    // Without it, a store opened with acquire_process_lock=false or
     // allow_multiple_processes takes a short exclusive lock to create a new
     // directory; when another holder has that lock, the store opens what the
     // holder has published, and refuses while its creation is unfinished, so a
@@ -1834,6 +1835,7 @@ class ChunkStore {
     std::atomic<bool> durability_poisoned_{false};
     std::unique_ptr<DurabilitySyncState> durability_sync_state_;
     std::unique_ptr<SharedDurabilityLog> shared_durability_log_;
+    bool shared_log_close_certified_ = false;
     mutable std::mutex poison_mutex_;
     std::string poison_reason_;
 

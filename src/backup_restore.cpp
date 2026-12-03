@@ -26,6 +26,8 @@
 #include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "shared_durability_log.hpp"
+#include "snapshot_generation.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "commit_owner_artifact_identity.hpp"
 #include "chunkdb/crc32.hpp"
@@ -251,7 +253,7 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     const auto copied_manifest = ReadStoreManifest(directory);
     if (!copied_manifest) throw std::runtime_error("restore copy is missing its table manifest: " + directory.string());
     auto manifest = *copied_manifest;
-    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite, kKnownFeatures);
     if (cut.revision == std::numeric_limits<std::uint64_t>::max())
         throw std::overflow_error("restore fork revision has no successor");
     Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
@@ -315,6 +317,13 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     // or below this cut. Reservations above it belonged to the old
     // epoch, so publish its checked successor before the new identity.
     AtomicWrite(directory / "chunkdb.version", SerializeVersionClockRecord(cut.revision + 1U), true, true);
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
+        const auto log = BuildMaterializedDurabilityCut(new_epoch, geometry.dims(), cut.revision, 2U);
+        const auto log_dir = directory / kSharedDurabilityDirectory;
+        AtomicWrite(log_dir / log.segment_name, log.segment, true, true);
+        AtomicWrite(log_dir / kSharedDurabilitySettled, log.settled, true, true);
+        AtomicWrite(directory / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(2U), true, true);
+    }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_FORK_CLOCK_ONCE");
     // A narrowing or DROP NULL check running when the backup was taken
     // belongs to the backed-up table, not to this one.
@@ -1591,6 +1600,13 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     }
     std::uint64_t snapshot_time_ms = 0U;
     ValidateBackupInventory(backup, source_record, point.until_ms ? &snapshot_time_ms : nullptr);
+    if (!archive.empty()) {
+        for (const auto& cut : source_record.tables) {
+            const auto table = ReadStoreManifest(backup / "tables" / cut.name);
+            if (table && (table->features.incompat & kFeatureSharedDurabilityLog) != 0U)
+                throw std::invalid_argument("WAL archive restore requires a backup without shared_durability_log");
+        }
+    }
     auto record = source_record;
     std::optional<ArchiveRestorePlan> archive_plan;
     if (!archive.empty()) {

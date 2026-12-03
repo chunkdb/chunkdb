@@ -106,7 +106,8 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                          {"throughput_blocks_s", F(static_cast<double>(blocks) * r / static_cast<double>(requests))},
                          {"latency_ms", Obj({{"p50", F(0.25)}, {"p99", F(0.75)}})}}));
         if (profile == "fsync-wal-world") {
-            rows.Items().back().Set("system", Obj({{"engine_wal_batch_flushes", I(requests)}}));
+            rows.Items().back().Set("system", Obj({{"engine_wal_batch_flushes", I(requests)},
+                {"engine_wal_batch_syncs", I(requests)}, {"engine_wal_batch_synced_updates", I(requests)}}));
         }
     }
     Value report = Obj({{"server_mode", S("spawn")},
@@ -255,7 +256,8 @@ bc::Hooks FakeHooks(MainResult& result, const Value& after_rate) {
 
 // run_main of the earlier suite: a matching control, then the comparison.
 MainResult RunMain(const std::vector<std::string>& arguments, const Value& after_rate = I(100),
-                   std::string_view constant_side = {}, bool matching_source = false) {
+                   std::string_view constant_side = {}, bool matching_source = false,
+                   const std::function<void(const bc::RunRequest&, Value&)>& adjust = {}) {
     const std::int64_t runs = std::stoll(Option(arguments, "--runs", "15"));
     std::vector<std::string> wanted;
     const std::string profiles = Option(arguments, "--profiles", "relaxed,fsync-wal");
@@ -289,10 +291,11 @@ MainResult RunMain(const std::vector<std::string>& arguments, const Value& after
     std::ostringstream out;
     std::ostringstream err;
     auto hooks = FakeHooks(result, after_rate);
-    hooks.run_once = [run = hooks.run_once, constant_side, matching_source](const bc::RunRequest& request) {
+    hooks.run_once = [run = hooks.run_once, constant_side, matching_source, &adjust](const bc::RunRequest& request) {
         auto sample = run(request);
         if (request.build_dir == constant_side) At(sample, "report").Set("commit_time_mode", S("constant"));
         if (matching_source) At(sample, "report").Set("source_commit", S(std::string(40, 'a')));
+        if (adjust) adjust(request, At(sample, "report"));
         return sample;
     };
     result.status = bc::Main(args, hooks, out, err);
@@ -465,6 +468,28 @@ void TestWalWorldProfileGatesThroughput() {
     const auto& rows = At(profile, "results").Items();
     assert(rows.size() == 1U && At(rows.front(), "scenario").AsString() == "world");
     assert(At(rows.front(), "verdict").AsString() == "OVER BUDGET");
+
+    const auto check = [](int rate, int syncs, double p99, bool passes) {
+        const auto result = RunMain({"--runs", "2", "--profiles", "fsync-wal-world", "--json", "-"},
+            I(rate), {}, false, [=](const bc::RunRequest& request, Value& report) {
+                if (request.build_dir != "after") return;
+                auto& row = Row(report, 0);
+                At(row, "system").Set("engine_wal_batch_syncs", I(syncs));
+                At(row, "latency_ms").Set("p99", F(p99));
+            });
+        assert(result.status == (passes ? 0 : 1));
+        const auto report = bc::ParseJson(result.out);
+        const auto& profile = At(report, "profiles").Items().front();
+        const auto& targets = At(At(profile, "results").Items().front(), "shared_durability_targets");
+        assert(At(targets, "native_baseline").AsBool());
+        assert(At(targets, "at_least_four_writes_per_sync").AsBool() == (syncs <= 1250));
+        assert(At(targets, "at_least_double_throughput").AsBool() == (rate >= 200));
+        assert(At(targets, "p99_no_worse").AsBool() == (p99 <= 0.75));
+    };
+    check(200, 1250, 0.75, true);
+    check(199, 1250, 0.75, false);
+    check(200, 1251, 0.75, false);
+    check(200, 1250, 0.76, false);
 }
 
 void TestDefaultFifteenAlternatingPairsAndWatch() {
@@ -890,6 +915,12 @@ void TestRunOnceWalWorldCommandAndValidation() {
     for (const auto& flushes : {I(0), I(-1), F(1.5), S("42"), Value::Bool(true)}) {
         At(Row(invalid, 0), "system").Set("engine_wal_batch_flushes", flushes);
         reject_stats(invalid);
+    }
+    for (const auto metric : {"engine_wal_batch_syncs", "engine_wal_batch_synced_updates"}) {
+        invalid = report;
+        At(Row(invalid, 0), "system").Erase(metric);
+        run->stdout_text = bc::DumpJson(invalid);
+        assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(), metric));
     }
 
     run->stdout_text = bc::DumpJson(At(Sample("before", "fsync-wal", 5000, 16, 2048), "report"));

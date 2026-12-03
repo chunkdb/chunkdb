@@ -17,6 +17,7 @@
 ## Notes
 
 A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
+For a table with `shared_durability_log`, BACKUP TO and BACKUP STREAM wait for the cut's writers, then pin and copy the native files. They sync the copied files and directories before installing the empty log segment and settled record that certify the materialized cut. Read-only inspection reads that cut. Both forms of restore preserve the table feature and bind the materialized cut to the restored epoch. WAL archive restore requires a backup without marked tables. [Shared durability log](../../storage-format/shared-durability-log.md)
 DROP TABLE, ALTER TABLE ... RENAME TO, SWAP TABLES, MIGRATE, RECOVER TABLE, PROMOTE TABLE, and WAL archive catalog capture can wait for backup to finish capturing the source. Bulk file copying and stream delivery run outside backup metadata admission on every platform.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](../tables/table-names.md) to put the restored table under the live name.

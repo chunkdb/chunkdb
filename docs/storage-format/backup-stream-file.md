@@ -9,3 +9,4 @@ The file begins only after a successful BACKUP STREAM start reply. A [connection
 4. Trailer `CKBE` and a CRC32 `u32` over the header and all table and file descriptors in stream order. File contents have their own CRC32 and are omitted from the trailer digest. EOF follows the trailer.
 
 The table cuts and inventory use the same rules and 1 GiB equivalent marker limit as a directory backup. This includes the canonical INACTIVE `chunkdb.groups.owner` when the source manifest claims it. Restore validates the checksums, trailer, EOF, exact inventory and storage against the cuts before publishing the new catalog.
+For a marked table, the allowed paths under `tables/<table>/.chunkdb.durability/` are `settled` and one of `segment-0000000000000001` or `segment-0000000000000002`. Restore checks that the exact pair matches the table's materialized cut. [Materialized backup cut](shared-durability-log.md#materialized-backup-cut)

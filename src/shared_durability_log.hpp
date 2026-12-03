@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -27,6 +28,17 @@ inline constexpr std::string_view kSharedDurabilitySettled = "settled";
 // exclusive table ownership. May resume a matching empty segment left by
 // interrupted preparation. A marked table requires its segment at open.
 void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+
+struct MaterializedDurabilityCut {
+    std::string segment_name{};
+    std::vector<std::uint8_t> segment{};
+    std::vector<std::uint8_t> settled{};
+};
+
+// A private copy whose native files already cover the cut starts with an
+// empty log, a settled native frontier and a clean-close certificate.
+[[nodiscard]] MaterializedDurabilityCut BuildMaterializedDurabilityCut(const StoreId& epoch,
+    std::uint8_t dims, std::uint64_t revision, std::uint64_t snapshot);
 
 struct SharedDurabilityWal {
     std::unique_ptr<std::istream> input{};
@@ -57,11 +69,12 @@ class SharedDurabilityRecovery {
 
 class SharedDurabilityLog {
   public:
-    // Recovers native WALs before making the segment available for append.
+    // Recovers native WALs before admitting appends. With no previous snapshot,
+    // the caller has just activated an empty log under exclusive admission.
     SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-        std::uint64_t previous_snapshot, std::function<void()> request_reclamation);
+        std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation);
 
     // Called with exclusive table ownership and no active writers.
     void PublishRecovered(std::uint64_t revision);

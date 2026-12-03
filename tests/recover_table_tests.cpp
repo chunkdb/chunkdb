@@ -102,7 +102,7 @@ void Fence(Engine& e, const std::string& state) {
         txn_test::ScopedEnv undo("CHUNKDB_FAILPOINT_TABLE_CREATE_UNDO_FAIL_ONCE", "1");
         Error(e.Run("CREATE TABLE realm (v u16) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "INTERNAL");
     } else if (state == "durability") {
-        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv rollback("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN stage=wal_append_repair");
     } else if (state == "snapshot") {
@@ -170,8 +170,7 @@ void WhileFenced(Engine& e, const std::string& state) {
     // Feature activation takes every table: a fenced one refuses it.
     if (Retired(state)) {
         assert(e.Run("ENABLE FEATURE 'slot_filters'").rfind(fenced, 0U) == 0U);
-        assert(e.Run("ENABLE FEATURE 'shared_durability_log'").starts_with(
-            "-ERR INVALID_ARGUMENT reason=feature_unavailable feature=shared_durability_log "));
+        assert(e.Run("ENABLE FEATURE 'shared_durability_log'").rfind(fenced, 0U) == 0U);
     }
     const auto read = e.Run("GET BLOCK 0 0 FROM realm");
     if (Retired(state)) {
@@ -340,7 +339,7 @@ void OptionMismatchKeepsStore() {
     Reply(run("CREATE TABLE realm (v u16) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
     assert(run("SET BLOCK 0 0 IN realm v=7").front() == ':');
     {
-        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv rollback("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN stage=wal_append_repair");
     }
@@ -494,7 +493,7 @@ void FrozenSlotFrontier() {
     // the WAL, whose failure fails the store closed.
     assert(e.Run("SET BLOCK 1 1 IN realm v=9").front() == ':');
     {
-        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv rollback("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN stage=wal_append_repair");
     }

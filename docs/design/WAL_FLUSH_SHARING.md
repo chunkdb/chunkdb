@@ -2,11 +2,11 @@
 
 Issue [#430](https://github.com/chunkdb/chunkdb/issues/430) recorded three `world` runs at `f1bdea20` on Linux/ext4 and a SATA SSD with write-back caching. With 16 connections and pipeline depth 1, throughput was 7,425–7,516 requests/s, p50 was 2.29–2.30 ms and p99 was 5.61–5.68 ms. Each run completed 3,784 `SET BLOCK` and 96 `SET CHUNK` requests and flushed 3,591–3,603 WAL batches (about 1.08 write requests per batch flush). The device reported 1,083–1,100 cache flushes in about 0.67 s. The same relaxed workload reached 122,469–124,170 requests/s.
 
-Every regular chunk has its own WAL. Both synced modes currently sync that file on each changed ordinary write, even with other chunks ready to commit. The per-chunk batching threshold applies to relaxed writes. The stream pool limits open files and does not combine their durability operations. The benchmark's request count includes no-ops. Device cache flushes are a separate measurement. [Ordinary writes](../../src/block_ops.cpp) · [WAL append](../../src/wal_writer.cpp) · [Stream pool](../../src/wal_stream_pool.cpp)
+Every regular chunk has its own WAL. Before shared durability, both synced modes synced that file on each changed ordinary write, even with other chunks ready to commit. The per-chunk batching threshold applies to relaxed writes. The stream pool limits open files and does not combine their durability operations. The benchmark's request count includes no-ops. Device cache flushes are a separate measurement. [Ordinary writes](../../src/block_ops.cpp) · [WAL append](../../src/wal_writer.cpp) · [Stream pool](../../src/wal_stream_pool.cpp)
 
 ## Scope and rollout
 
-One log belongs to one table data directory and its epoch. The format is owned by table incompat bit `0x10000`, `shared_durability_log`. Part 1 provided the writer, recovery and checkpoint coverage under the bit. Segments now rotate and retire in explicitly prepared standalone writer stores. Directory activation, catalog admission, online read-only and mutating maintenance tools need support before rollout. A marked writer uses the log in both `fsync-wal` and `fsync-checkpoint`, which have the same per-write durability rule. Relaxed, follower and multiple-process opens of marked stores are refused. Default creation will first opt in new `fsync-wal` directories only, after reader admission is ready.
+One log belongs to one table data directory and its epoch. Table incompat bit `0x10000`, `shared_durability_log`, owns the format. New single-process `fsync-wal` primary catalog tables use it by default with archiving off. The catalog can activate existing eligible tables under the feature journal. A marked writer uses the log in both `fsync-wal` and `fsync-checkpoint`, which have the same per-write durability rule. Relaxed, follower and multiple-process writers refuse marked tables. [Feature activation](../reference/tables/feature-activation.md)
 
 ## Format
 
@@ -44,7 +44,7 @@ A crash can leave a tentative native frame with no log record at all. Crash reco
 
 At the 64 MiB target, the maintenance worker waits for the current group, syncs the successor header, and publishes an updated `settled` record naming the successor. The old segment is sealed and the next group can proceed on the successor. Only one sealed segment can await retirement. The worker samples the table revision after sealing, waits for producers through it and drains the table with the native WAL barrier. The unsynced set and checkpoint publication rules cover the correct WAL generation and its directory entries. The worker records the retirement cut before unlinking, then syncs the segment directory. Recovery tolerates retired files surviving and refuses holes through the recorded active segment. It permits an unpublished, header-only successor which writer recovery removes. FLUSH WAL and the slot barrier still use the unsynced set. They can complete independently of physical log deletion.
 
-The existing recursive disk sampler and table totals include segment bytes. Catalog admission needs a disk-pressure request that can reclaim below the normal target, with publication space for the successor and cut. Its integration test needs to show a sampled write refusal clearing after actual segment retirement. The crash suite interrupts successor and cut publication, native durability and the unlink sequence. See [Shared durability log format](../storage-format/shared-durability-log.md) for the record layout and exact recovery rules.
+The recursive disk sampler and table totals include segment bytes. Rotation uses the normal segment target, so a low disk limit can refuse writes before a rotation is due. The crash suite interrupts successor and cut publication, native durability and the unlink sequence. A failure preparing the successor leaves the catalog table serving on the current segment. See [Shared durability log format](../storage-format/shared-durability-log.md) for the record layout and exact recovery rules.
 
 ## Other paths
 
@@ -54,15 +54,15 @@ The existing recursive disk sampler and table totals include segment bytes. Cata
 | Explicit transactions | Keep their native WAL syncs and decisions. Rollback preserves the durable prefix. Recovery restores shared frames before resolving native intents. |
 | Commit groups | Keep their own journal and native WAL certificates. Any owner recovery that scans member WALs before table open must first reconcile shared-log records. |
 | Slots | Keep using materialized per-chunk WAL bytes and the existing publication and checkpoint boundaries. Verify restart catch-up and archive watermark advancement after materialization. |
-| WAL archive | Keep archiving native WAL ranges. Before catalog rollout, verify sealing and staging run after redo and never publish a cut that omits a committed frame. |
-| Backup | Keep the native WAL cut. Capture after producers for that cut have completed, and write a backup manifest that either includes appropriate log state or can be opened without the bit because the cut is materialized. Offline verification uses the same merge plan. Restore and quarantine need compatible admission. |
-| Read-only | Needs a clean materialized cut or coordinated read-only recovery. It must never serve a crashed cut with missing shared frames. |
+| WAL archive | Refuses marked tables because its seals carry only native WAL ranges. Managed replication genesis also requires native WAL tables. |
+| Backup | Waits for cut producers and pins the native cut under maintenance and chunk admission. Backup syncs the copied native files and directories before installing the empty segment and settled record that certify the copy. Restore rebinds both files to the new epoch. Offline quarantine still refuses marked tables. |
+| Read-only | Uses the live snapshot bracket through the shared sync. A stopped writer needs a matching clean-close certificate before its native files can be read. |
 
 Expiry uses the ordinary whole-chunk mutation path and shares its durability decision on a marked writer.
 
 ## Remeasurement
 
-After default enablement, use a before build that includes the #433 counters (at least `5fdbb4e9`). Both builds must pay the two table-wide atomic increments per successful ordinary native WAL batch sync. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both builds. On Linux, point `TMPDIR` at an existing directory on the test device. Run the measured workload and its single-writer control on both builds.
+Use a native WAL before build that includes the #433 counters (at least `5fdbb4e9`) and an after build with default shared durability. Successful native syncs and shared groups with ordinary writes each update the two table-wide counters. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both builds. On Linux, point `TMPDIR` at an existing directory on the test device. Run the measured workload and its single-writer control on both builds.
 
 To isolate the counter cost, also compare the raw workload from `f1bdea20` and `5fdbb4e9` under the same conditions. The pre-counter build cannot supply the WAL counters required by the paired profile.
 
@@ -76,7 +76,12 @@ for bench in BEFORE_BUILD_DIR/chunkdb_server_bench AFTER_BUILD_DIR/chunkdb_serve
 done
 ```
 
-Use the current comparator for both sides. The paired profile reports p50 and p99 and gates requests/s against the before build using the existing 5% paired budget. It requires `system.engine_wal_batch_flushes` in each raw result. For a baseline that predates `engine_wal_writes_per_flush`, divide `request_mix.set_block + request_mix.set_chunk` by that count. This reproduces the original request-based figure, which includes no-ops.
+Use the current comparator for both sides. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The A/A control uses the existing 5% paired regression budget. The source comparison also checks the following targets.
+
+- Each before run has at most one changed write per counted sync.
+- The after median has at least four changed writes per counted sync.
+- The median paired after/before requests/s ratio is at least two.
+- The after median p99 is at most the before median p99.
 
 ```sh
 AFTER_BUILD_DIR/chunkdb_budget_compare BEFORE_BUILD_DIR BEFORE_BUILD_DIR \
@@ -87,4 +92,4 @@ AFTER_BUILD_DIR/chunkdb_budget_compare BEFORE_BUILD_DIR AFTER_BUILD_DIR \
   --markdown wal-budget.md --json wal-budget.json
 ```
 
-Record before and after requests/s, p50, p99, completed writes, WAL batch flushes and device cache flushes when available. Assess the sharing target using `system.engine_wal_changed_writes_per_sync`, which counts mutations covered by completed batch durability operations and counts each shared group with an ordinary write once. The 16-client target is at least four changed writes per sync on average, at least twice the baseline requests/s and p99 no worse than baseline. Compare the single-writer latency separately. Add sharing and p99 gates to the budget when the server exercises the log.
+Record before and after requests/s, p50, p99, completed writes, WAL batch flushes and device cache flushes when available. `system.engine_wal_changed_writes_per_sync` displays the sharing ratio. The comparator computes it from the unrounded counters and counts each shared group with an ordinary write once. Compare single-writer latency separately.

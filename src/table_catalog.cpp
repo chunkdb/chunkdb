@@ -28,6 +28,7 @@
 #include "feed_protocol.hpp"
 #include "backup.hpp"
 #include "slot_watch.hpp"
+#include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
 #include "replication_group.hpp"
@@ -1523,6 +1524,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
+    if (activation && activation->feature == kFeatureSharedDurabilityLog && config_.wal_archive.enabled())
+        throw std::runtime_error("finish shared_durability_log activation with WAL archiving off");
     const auto read_directory = [&] {
         auto manifest = ReadDataDirManifest(config_.data_dir);
         if (!manifest) throw std::runtime_error("data directory manifest disappeared during startup");
@@ -1555,11 +1558,13 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         // process lock, but open stores and session admission read-only.
         config_.access_mode = AccessMode::kReadOnly;
     }
-    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode);
+    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, config_.wal_archive.enabled());
     RecoverMigrations(config_.data_dir, config_.access_mode);
     if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
+        // Migration recovery can have just published a staged table.
+        CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, true);
         auto manifest = read_directory();
         if ((manifest.features.incompat & kFeatureWalArchiveTime) != 0U)
             archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir, manifest.data_dir_id, true),
@@ -1973,6 +1978,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.wal_archive = config_.wal_archive.enabled();
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
+    store_config.bootstrap_process_lock = process_lock_.get();
     store_config.initial_version_floor = admitted_version_floor ? *admitted_version_floor : version_floor_;
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
@@ -2393,6 +2399,15 @@ StoreManifest TableCatalog::ReadOpenableManifest(const std::filesystem::path& di
     return std::move(*manifest);
 }
 
+FeatureFlags TableCatalog::NewTableFeatures(FeatureFlags directory_features, const TableOptions& options,
+    bool follower) const {
+    auto features = TableScopedFeatures(directory_features);
+    if (config_.shared_durability_log_for_new_tables && !follower && !config_.wal_archive.enabled() &&
+        !config_.allow_multiple_processes && options.durability_mode == DurabilityMode::kFsyncWal)
+        features.incompat |= kFeatureSharedDurabilityLog;
+    return features;
+}
+
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const {
     RequireRecoverableOptions(name, DecodeTableOptions(manifest.options));
 }
@@ -2453,7 +2468,7 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     RequireUnusedEpoch(epoch);
     const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
     if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
-    const auto features = TableScopedFeatures(directory_manifest->features);
+    const auto features = NewTableFeatures(directory_manifest->features, options, prepared.follower_epoch.has_value());
     if (prepared.follower_epoch) RequireFeature(features, *FindFeature("feed_slots"));
     const auto target = TablesDir() / table_name;
     // Made now, so that neither serving the table nor fencing it after a
@@ -2480,6 +2495,8 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     };
     std::shared_ptr<const CommitOwnerContext> owner_admission;
     try {
+        if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
+            InitializeSharedDurabilityLog(staging, epoch, geometry.dims);
         if (!ChunkCoordinateIndex::InitializeEmpty(staging, table_geometry, manifest.store_id))
             throw std::runtime_error("coordinate inventory appeared in table staging");
         if (!PublishNewFile(StoreManifestPath(staging), SerializeStoreManifest(manifest))) {
@@ -2903,8 +2920,12 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& u
     const auto info = table->Info();
     const TableOptions options = update.ApplyTo(info.options, &info.schema);
     RequireValidTableOptions(options);
-    RewriteManifest(
-        *table, options, [&](StoreManifest* manifest) { ReplaceTableOptions(manifest, options); },
+    RewriteManifest(*table, options, [&](StoreManifest* manifest) {
+        if (options.durability_mode == DurabilityMode::kRelaxed &&
+            (manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U)
+            throw std::invalid_argument("shared_durability_log requires synced table durability");
+        ReplaceTableOptions(manifest, options);
+    },
         "CHUNKDB_FAILPOINT_TABLESET_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
     if (update.max_disk_bytes) WakeDiskSampler();
     LogMessage(
@@ -3675,8 +3696,9 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
-    if (feature->incompat == kFeatureSharedDurabilityLog)
-        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log activation is unavailable");
+    const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
+    if (shared_log && config_.wal_archive.enabled())
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log requires WAL archiving off");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);
@@ -3693,14 +3715,17 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     }
     std::vector<FeatureActivationTarget> targets;
     targets.reserve(tables.size());
-    bool already_enabled = (directory->features.incompat & feature->incompat) != 0U;
+    const auto eligible = [shared_log](const ChunkStore& store) {
+        return !shared_log || (!store.follower() && store.durability_mode() == DurabilityMode::kFsyncWal);
+    };
+    bool already_enabled = shared_log || (directory->features.incompat & feature->incompat) != 0U;
     for (const auto& table : tables) {
         targets.push_back({table->name(), table->store_id()});
         const auto lease = table->Acquire();
         if (!lease) throw TableNotFoundError("table disappeared during feature activation");
         lease->store().ThrowIfDurabilityPoisoned();
         if (lease->store().SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
-        if (feature->table_scoped)
+        if (feature->table_scoped && eligible(lease->store()))
             already_enabled = already_enabled && (lease->store().features().incompat & feature->incompat) != 0U;
     }
     ValidateFeatureInventory(config_.data_dir, directory->data_dir_id, targets);
@@ -3710,6 +3735,10 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             (void)CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
         return false;
     }
+    // A running reader has the old feature mask. Keep out independent
+    // readers until new readers can open with the published table manifest.
+    std::unique_ptr<ProcessLock> serving;
+    if (shared_log) serving = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kServingManaged);
     struct Participant { std::shared_ptr<Table> table; TableOptions options; std::shared_ptr<ChunkStore> store; };
     std::vector<Participant> participants;
     participants.reserve(tables.size());
@@ -3740,10 +3769,10 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     FeatureActivationJournal journal{directory->data_dir_id, feature->incompat, {}};
     if (feature->incompat == kFeatureCommitGroups)
         journal.commit_owner = CommitOwnerScope{directory->data_dir_id, NewStoreId(), CommitOwnerRole::kCatalog};
-    bool enabled = (directory->features.incompat & feature->incompat) != 0U;
+    bool enabled = shared_log || (directory->features.incompat & feature->incompat) != 0U;
     for (const auto& participant : participants) {
         journal.tables.push_back({participant.table->name(), participant.table->store_id()});
-        if (feature->table_scoped)
+        if (feature->table_scoped && eligible(*participant.store))
             enabled = enabled && (participant.store->features().incompat & feature->incompat) != 0U;
     }
     ValidateFeatureInventory(config_.data_dir, directory->data_dir_id, journal.tables);
@@ -3767,8 +3796,22 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                 commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
                 for (auto& participant : participants) participant.store->commit_owner_context_ = commit_owner_context_;
             }
-            if (feature->table_scoped)
-                for (auto& participant : participants) participant.store->features_.incompat |= feature->incompat;
+            if (feature->table_scoped) {
+                for (auto& participant : participants) {
+                    auto& store = *participant.store;
+                    if (!eligible(store) || (store.features_.incompat & feature->incompat) != 0U) continue;
+                    auto features = store.features_;
+                    features.incompat |= feature->incompat;
+                    if (shared_log) {
+                        store.shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
+                            store.data_dir_, store.geometry_, store.store_id_, features, store.durability_poisoned_,
+                            store.stats_wal_batch_syncs_, store.stats_wal_batch_synced_updates_, std::nullopt,
+                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); });
+                        store.feed_slots_->UseSharedDurability();
+                    }
+                    store.features_ = features;
+                }
+            }
             if (feature->incompat == kFeatureWriteTags)
                 write_tags_enabled_.store(true, std::memory_order_release);
         }

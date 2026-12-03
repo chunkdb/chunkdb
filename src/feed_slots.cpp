@@ -405,6 +405,12 @@ void FeedSlots::Stop() {
     if (worker_.joinable()) worker_.join();
     feed_.reset();
 }
+void FeedSlots::UseSharedDurability() noexcept {
+    if (!fast_frontier_) return;
+    fast_frontier_ = false;
+    interval_ = kDefaultSlotSyncInterval;
+    next_sync_.reset();
+}
 void FeedSlots::Run() {
     using Clock = std::chrono::steady_clock;
     const auto ack_time = [&](std::chrono::steady_clock::time_point now) {

@@ -212,7 +212,7 @@ void ValidateImage(const MigrationJournal& journal, const std::string& path, con
     } else if (path == "tables/" + journal.table + "/" + std::string(kStoreManifestFileName)) {
         const auto manifest = ParseStoreManifest(image);
         if (manifest.store_id != journal.table_id) Bad("table participant identity");
-        RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+        RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite, kKnownFeatures);
     } else if (path == "tables/" + journal.table + "/" + std::string(kFeedSlotsFileName)) {
         const auto records = ParseFeedSlotRecords(image, journal.table_id);
         const auto manifest_path = "tables/" + journal.table + "/" + std::string(kStoreManifestFileName);

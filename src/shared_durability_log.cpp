@@ -183,11 +183,7 @@ SettledPrefix ReadSettledPrefix(const std::filesystem::path& path, const StoreId
     return prefix;
 }
 
-void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& epoch, const SettledPrefix& prefix,
-    const char* before_replace_crash = nullptr, const char* after_replace_crash = nullptr,
-    const char* before_dir_sync_failure = nullptr, const char* directory_sync_failure = nullptr) {
-    const auto path = directory / kSharedDurabilitySettled;
-    (void)CleanupAtomicTmpArtifacts(path);
+std::vector<std::uint8_t> EncodeSettledPrefix(const StoreId& epoch, const SettledPrefix& prefix) {
     std::vector<std::uint8_t> bytes(kSettledMagic.begin(), kSettledMagic.end());
     WriteLe16(bytes, prefix.active == 1U ? 1U : 2U);
     WriteLe16(bytes, 0U);
@@ -201,7 +197,15 @@ void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& e
         WriteLe64(bytes, prefix.sealed_end);
     }
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
-    AtomicWrite(path, bytes, true, true, nullptr, before_dir_sync_failure, false,
+    return bytes;
+}
+
+void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& epoch, const SettledPrefix& prefix,
+    const char* before_replace_crash = nullptr, const char* after_replace_crash = nullptr,
+    const char* before_dir_sync_failure = nullptr, const char* directory_sync_failure = nullptr) {
+    const auto path = directory / kSharedDurabilitySettled;
+    (void)CleanupAtomicTmpArtifacts(path);
+    AtomicWrite(path, EncodeSettledPrefix(epoch, prefix), true, true, nullptr, before_dir_sync_failure, false,
         [before_replace_crash] { CrashAtFailpoint(before_replace_crash); }, after_replace_crash, false,
         {}, directory_sync_failure);
 }
@@ -805,14 +809,24 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
     SyncDirectoryPath(directory);
 }
 
+MaterializedDurabilityCut BuildMaterializedDurabilityCut(const StoreId& epoch, std::uint8_t dims,
+    std::uint64_t revision, std::uint64_t snapshot) {
+    // A nonzero cut may already contain marked WAL frames. Use the retired
+    // prefix representation so later clean closes still admit those frames
+    // during offline verification, even after new groups have been appended.
+    const std::uint64_t segment = revision == 0U ? 1U : 2U;
+    return {SegmentPath({}, segment).filename().string(), SegmentHeader(epoch, dims, segment),
+        EncodeSettledPrefix(epoch, {.segment = segment, .revision = revision, .snapshot = snapshot, .active = segment})};
+}
+
 SharedDurabilityLog::SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
     const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
     std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-    std::uint64_t previous_snapshot, std::function<void()> request_reclamation)
+    std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation)
     : directory_(table / kSharedDurabilityDirectory), epoch_(epoch), dims_(geometry.dims()),
       fenced_(fenced), syncs_(syncs), synced_writes_(synced_writes), request_reclamation_(std::move(request_reclamation)),
       segment_target_(SegmentTargetBytes()), next_notice_(segment_target_) {
-    {
+    if (previous_snapshot) {
         SharedDurabilityRecovery recovery(table, geometry, epoch, features, previous_snapshot);
         end_ = recovery.Recover();
         path_ = recovery.active_path();
@@ -823,6 +837,17 @@ SharedDurabilityLog::SharedDurabilityLog(const std::filesystem::path& table, con
         settled_revision_ = settled.revision;
         settled_snapshot_ = settled.snapshot;
         recovery_needs_publication_ = !recovery.has_clean_close();
+    } else {
+        // No marked frame could have been written before activation. Do not
+        // reconcile native WALs behind an already-open store's streams.
+        const SharedDurabilityRecovery recovery(table, geometry, epoch, features);
+        path_ = recovery.active_path();
+        const auto& state = *recovery.state_;
+        if (state.settled.active != 1U || state.size != kSegmentHeaderBytes ||
+            state.settled.revision != 0U || state.settled.snapshot != 0U || !state.prepared.empty())
+            BadLog(path_, "activation requires an empty segment");
+        end_ = settled_end_ = kSegmentHeaderBytes;
+        recovery_needs_publication_ = false;
     }
     stream_.open(path_, std::ios::binary | std::ios::app, true);
     if (!stream_.is_open()) throw BuildWalOpenError(path_, stream_.error());

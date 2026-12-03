@@ -28,6 +28,7 @@
 #include "migrations_records.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
+#include "shared_durability_log.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
@@ -170,11 +171,14 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_OWNER_ONCE");
     const auto capture = stream ? staging.path / "capture" : staging.path;
     std::vector<PinnedFile> files;
+    std::vector<PinnedFile> materialized_cut_files;
     BackupRecord record;
     record.created_at_ms = UnixMillisNow();
-    const auto save = [&](const std::filesystem::path& relative, const std::vector<std::uint8_t>& bytes) {
+    const auto save = [&](const std::filesystem::path& relative, const std::vector<std::uint8_t>& bytes,
+                          bool materialized_cut = false) {
         Save(capture / relative, bytes);
-        files.push_back({relative, bytes.size(), bytes.size()});
+        auto& inventory = materialized_cut ? materialized_cut_files : files;
+        inventory.push_back({relative, bytes.size(), bytes.size()});
     };
     const auto link = [&](const std::filesystem::path& source, const std::filesystem::path& relative,
                           std::uint64_t required, std::uint64_t observed) {
@@ -400,6 +404,11 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             if (ceiling <= cut) throw std::runtime_error("backup clock does not exceed its revision cut");
             save(table_root / "chunkdb.version", SerializeVersionClockRecord(ceiling));
             save(table_root / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(2U));
+            if (store.shared_durability_log_) {
+                const auto log = BuildMaterializedDurabilityCut(store.store_id_, store.geometry_.dims(), cut, 2U);
+                save(table_root / kSharedDurabilityDirectory / log.segment_name, log.segment, /*materialized_cut=*/true);
+                save(table_root / kSharedDurabilityDirectory / kSharedDurabilitySettled, log.settled, /*materialized_cut=*/true);
+            }
             const auto initialized = LoadFile(store.data_dir_ / ".chunkdb.initialized", kInitializedMarkerRecordSize);
             if (!IsValidInitializedStoreMarker(initialized)) throw std::runtime_error("backup initialized marker is damaged");
             save(table_root / ".chunkdb.initialized", initialized);
@@ -483,6 +492,10 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         });
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_SKIP_DAMAGED_ONCE");
     }
+    // Cut producers finished before pinning, and the maintenance hold and
+    // chunk locks protected the captured native prefixes. CopyBackupFile
+    // syncs each copy and its directory. Install the certificates last.
+    for (auto& file : materialized_cut_files) files.push_back(std::move(file));
     for (auto& file : files) {
         CheckCancelled(options.cancelled);
         if (file.relative.extension() == ".wal") {

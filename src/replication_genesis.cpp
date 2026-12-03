@@ -59,6 +59,8 @@ std::vector<CutName> CutNames(const std::filesystem::path& root) {
             it != std::filesystem::recursive_directory_iterator(); ++it) {
         const auto relative = it->path().lexically_relative(root);
         const auto type = it->symlink_status().type();
+        if (relative.filename() == ".chunkdb.durability" && relative.parent_path().parent_path() == "tables")
+            BadCut("managed replication requires native WAL tables without shared_durability_log", it->path());
         if (Excluded(relative)) {
             it.disable_recursion_pending();
             continue;

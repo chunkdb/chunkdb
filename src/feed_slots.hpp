@@ -93,6 +93,9 @@ class FeedSlots {
     ~FeedSlots();
     void Start(std::shared_ptr<ChangeFeed> feed);
     void Stop();
+    // Feature activation calls this with table admission paused and the
+    // slot worker stopped.
+    void UseSharedDurability() noexcept;
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }
     [[nodiscard]] bool ArchiveRequired() const noexcept;
@@ -154,8 +157,8 @@ class FeedSlots {
     [[nodiscard]] std::vector<std::uint64_t> RetainedBytes(const std::vector<std::uint64_t>& positions) const;
     ChunkStore& store_;
     const std::size_t max_bytes_;
-    const bool fast_frontier_;
-    const std::chrono::milliseconds interval_;
+    bool fast_frontier_;
+    std::chrono::milliseconds interval_;
     mutable std::mutex mutex_;
     FeedSlotRecords records_;
     // Indices into records_.slots in name order. Record rewrites preserve

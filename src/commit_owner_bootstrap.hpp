@@ -126,7 +126,7 @@ class CommitOwnerBootstrap {
     static void CompleteFeatureOwner(const std::filesystem::path& directory, const ProcessLock& lock);
     // Read-only facts for metadata preflight; never returns a serving ticket.
     static void ValidateDirectoryScopes(const std::filesystem::path& directory,
-        AccessMode access_mode = AccessMode::kReadOnly);
+        AccessMode access_mode = AccessMode::kReadOnly, bool wal_archive = false);
     static void ValidateManagedDirectories(const std::filesystem::path& directory);
     [[nodiscard]] static std::vector<std::uint8_t> ReadInactiveRoot(const std::filesystem::path& directory,
         const CommitOwnerScope& scope);

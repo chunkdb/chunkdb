@@ -99,7 +99,7 @@ template <typename Include>
     return flags;
 }
 inline constexpr FeatureFlags kKnownFeatures = RegisteredFeatures([](const FeatureDefinition&) { return true; });
-// Only the standalone synced writer admits shared-log recovery in this stage.
+// Common consumers have no shared redo or materialized-cut admission.
 inline constexpr FeatureFlags kCommonOpenFeatures = RegisteredFeatures([](const FeatureDefinition& feature) {
     return feature.incompat != kFeatureSharedDurabilityLog;
 });

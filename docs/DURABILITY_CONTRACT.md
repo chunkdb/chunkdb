@@ -2,7 +2,7 @@
 
 In chunkdb 2.0, a durable acknowledgement means the change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
 
-An explicitly prepared standalone synced writer with `shared_durability_log` can acknowledge an ordinary write once its complete redo group is synced. Writer startup restores missing native frames and discards unmatched tentative native frames before serving. Maintenance retires a segment after a native WAL barrier makes its effects independently durable and a synced cut records that proof. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
+New single-process server tables in `fsync-wal` use a shared durability log by default when WAL archiving is off and the table is a primary. A marked synced table acknowledges an ordinary write after its complete redo group is synced. Writer startup restores missing native frames and discards unmatched tentative native frames before serving. Maintenance retires a segment after a native WAL barrier makes its effects independently durable and a synced cut records that proof. Backups sync copies of the native WALs before publishing a materialized cut that restore rebinds to the new epoch. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
 
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 

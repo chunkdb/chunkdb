@@ -723,8 +723,7 @@ void SharedLogBytesCountAgainstTableLimit() {
         return ReadTableFileUsage(table_dir, "t", store.geometry(), store.store_id(), /*include_totals=*/true);
     };
     const auto before = usage();
-    // Catalog admission comes separately. Exercise the sampler on the exact
-    // nested path a marked table will use.
+    // Change the measured bytes without modifying a live log segment.
     const auto log_dir = table_dir / kSharedDurabilityDirectory;
     assert(std::filesystem::create_directory(log_dir));
     const auto segment = log_dir / kSharedDurabilitySegment;
