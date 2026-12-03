@@ -320,11 +320,10 @@ void ChunkStore::ResumeTxnForTests(TxnPausePoint point) {
 void ChunkStore::AppendTxnFrameLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
+    const std::filesystem::path& wal_path,
     const std::vector<std::uint8_t>& bytes,
     bool new_wal,
     bool& artifact_touched) {
-    // The rollback boundary initialized the path and flushed any older batch.
-    const auto& wal_path = chunk->wal_path;
     std::filesystem::path wal_parent;
     std::span<const std::uint8_t> header;
     if (new_wal) {
@@ -692,6 +691,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         const Target* target;
         TxnChunkWrite* write;
         std::uint64_t boundary = 0;
+        std::filesystem::path wal_path{};
         bool new_wal = false;
         // The WAL header when new, then the frame.
         std::vector<std::uint8_t> bytes{};
@@ -820,9 +820,12 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         // The shared pool may be full of streams of chunks this commit holds.
         MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
         // The commit appends through a stream of its own, and the pool gets
-        // the slot back.
+        // the slot back. Keep its path until this commit's append.
+        change.wal_path = WalAppendStreamOpen(*chunk)
+            ? std::move(chunk->wal_append_stream->path)
+            : ChunkWalPath(data_dir_, geometry_, change.target->coord);
         CloseWalAppendStream(chunk);
-        change.boundary = CurrentWalFileSize(chunk);
+        change.boundary = CurrentWalFileSize(*chunk, change.wal_path);
         change.before_count = chunk->present_blocks;
         change.new_wal = change.boundary == 0U || !chunk->wal_header_written;
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_BOUNDARY_FAIL_ONCE")) {
@@ -968,8 +971,8 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
                 break;
             }
             auto& change = changes[i];
-            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.bytes, change.new_wal,
-                change.append_started);
+            AppendTxnFrameLocked(change.target->coord, change.target->chunk, change.wal_path, change.bytes,
+                change.new_wal, change.append_started);
             if (change.prefix) feed_slots_->prefix_index().Commit(std::move(*change.prefix));
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE");
@@ -1032,7 +1035,8 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
                 continue;
             }
             try {
-                TruncateWalTail(change.target->coord, change.target->chunk, change.boundary, /*force_sync=*/true);
+                TruncateWalTail(change.target->coord, change.target->chunk, change.boundary, /*force_sync=*/true,
+                    &change.wal_path);
             } catch (const std::exception& truncate_error) {
                 repair_error = truncate_error.what();
                 break;

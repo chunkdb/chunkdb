@@ -9,12 +9,17 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include "checkpoint.hpp"
 #include "file_permissions.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "txn_history.hpp"
 #include "wal_writer.hpp"
+
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+#include "heap_accounting.hpp"
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -312,6 +317,9 @@ void ChunkStore::EnsureWalParentDirectoryCached(
         if (!force_refresh && wal_parent_dir_cache_.contains(key)) {
             return;
         }
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+        const bench::HeapTagScope tag(bench::HeapTag::kWalParentCache);
+#endif
         wal_parent_dir_preparing_.insert(key);
     }
     const auto finish = [&](bool prepared) noexcept {
@@ -319,6 +327,9 @@ void ChunkStore::EnsureWalParentDirectoryCached(
             std::lock_guard lock(wal_parent_cache_mutex_);
             wal_parent_dir_preparing_.erase(key);
             if (prepared) {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+                const bench::HeapTagScope tag(bench::HeapTag::kWalParentCache);
+#endif
                 wal_parent_dir_cache_.insert(key);
             }
         }
@@ -400,6 +411,7 @@ void ChunkStore::OpenWalAppendFile(
 void ChunkStore::EnsureWalAppendStream(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
+    std::filesystem::path& path_for_open,
     bool& first_create,
     std::filesystem::path& wal_parent,
     bool& artifact_touched) {
@@ -412,11 +424,8 @@ void ChunkStore::EnsureWalAppendStream(
     // this chunk's stream. Every filesystem call below runs without a lock
     // shared by other chunks: the pool's mutex is held only to reserve a
     // place, and a stream closed to make room is closed after it is released.
-    if (chunk->wal_path.empty()) {
-        chunk->wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
-    }
-    const auto& wal_path = chunk->wal_path;
-    wal_parent = wal_path.parent_path();
+    chunk->wal_size_needs_probe = true;
+    wal_parent = path_for_open.parent_path();
     EnsureWalParentDirectoryCached(
         wal_parent,
         false,
@@ -438,14 +447,15 @@ void ChunkStore::EnsureWalAppendStream(
         }
     } release{this, chunk, registered};
 
-    // The stream object (and the ~4 KiB buffer its filebuf allocates in the
-    // constructor) exists only while the chunk holds an open stream. Every
-    // exit below either leaves it open or releases it again.
-    if (chunk->wal_append_stream == nullptr) {
-        chunk->wal_append_stream = std::make_unique<WalAppendStream>();
+    {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+        const bench::HeapTagScope tag(bench::HeapTag::kWalStreamPool);
+#endif
+        chunk->wal_append_stream = std::make_unique<RegularChunk::PooledWalAppend>();
     }
+    auto& append = *chunk->wal_append_stream;
     first_create = !chunk->wal_header_written;
-    OpenWalAppendFile(chunk_coord, *chunk->wal_append_stream, wal_path, first_create,
+    OpenWalAppendFile(chunk_coord, append.stream, path_for_open, first_create,
         WalAppendKind::kPooledBatch, artifact_touched);
     if (first_create) chunk->wal_header_written = true;
 
@@ -467,6 +477,9 @@ void ChunkStore::EnsureWalAppendStream(
                 --resources_->wal_stream_opening_;
             }
         } else {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+            const bench::HeapTagScope tag(bench::HeapTag::kWalStreamPool);
+#endif
             lru.push_back(chunk.get());
             resources_->open_wal_streams_.emplace(
                 chunk.get(),
@@ -477,6 +490,7 @@ void ChunkStore::EnsureWalAppendStream(
                 });
         }
     }
+    append.path = std::move(path_for_open);
     registered = true;
     if (wake) {
         resources_->wal_stream_cv_.notify_all();
@@ -488,12 +502,11 @@ void ChunkStore::CloseWalAppendStream(const std::shared_ptr<RegularChunk>& chunk
         return;
     }
     if (chunk->wal_append_stream != nullptr) {
-        if (chunk->wal_append_stream->is_open()) {
-            chunk->wal_append_stream->flush();
-            chunk->wal_append_stream->close();
+        auto& stream = chunk->wal_append_stream->stream;
+        if (stream.is_open()) {
+            stream.flush();
+            stream.close();
         }
-        // Release the stream object and its filebuf buffer: an idle resident
-        // chunk must not keep several KiB of stdio buffer alive.
         chunk->wal_append_stream.reset();
     }
     chunk->wal_stream_initialized.store(false, std::memory_order_release);
@@ -596,6 +609,9 @@ void ChunkStore::ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& openi
             }
             return;
         }
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+        const bench::HeapTagScope tag(bench::HeapTag::kWalStreamPool);
+#endif
         lru.push_back(opening_chunk.get());
         open_wal_streams.emplace(
             opening_chunk.get(),

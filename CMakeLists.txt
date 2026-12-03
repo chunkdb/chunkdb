@@ -263,12 +263,16 @@ target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
 target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 
 # Keep the global allocator replacement out of the stock timing benchmark.
+# Compile the tagged WAL allocation sites here so server objects have no probes.
 add_executable(chunkdb_large_world_heap_bench
     bench/large_world_bench.cpp
     bench/heap_accounting.cpp
     bench/server_bench_system.cpp
+    src/file_layout.cpp
+    src/wal_stream_pool.cpp
 )
 target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING=1)
+target_include_directories(chunkdb_large_world_heap_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
 target_link_libraries(chunkdb_large_world_heap_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 if(MINGW)
     # Keep filesystem allocations and frees on the executable's matched new/delete.
@@ -1274,7 +1278,6 @@ if(CHUNKDB_BUILD_TESTS)
 
     target_sources(chunkdb_large_world_heap_bench PRIVATE tests/heap_accounting_tests.cpp)
     target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING_TESTS=1)
-    target_include_directories(chunkdb_large_world_heap_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME heap_accounting COMMAND chunkdb_large_world_heap_bench --check-heap-accounting)
     set_tests_properties(heap_accounting PROPERTIES TIMEOUT 30)
 

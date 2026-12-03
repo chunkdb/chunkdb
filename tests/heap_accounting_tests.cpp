@@ -20,20 +20,22 @@ void CheckAllocationVariant(const char* name, std::size_t alignment, Allocate al
     const volatile Deallocate call_delete = deallocate;
     constexpr std::size_t kBytes = 137;
     const HeapAccountingScope accounting;
-    const auto baseline = ReadHeapCounters();
+    const auto baseline = ReadHeapSnapshot();
     void* const ptr = call_new(kBytes, options...);
     const bool aligned = ptr != nullptr && reinterpret_cast<std::uintptr_t>(ptr) % alignment == 0U;
-    const auto live = ReadHeapCounters();
+    const auto live = ReadHeapSnapshot();
     call_delete(ptr, options...);
-    const auto freed = ReadHeapCounters();
+    const auto freed = ReadHeapSnapshot();
+    constexpr auto other = static_cast<std::size_t>(HeapTag::kOther);
 
     if (!aligned) throw std::runtime_error(std::string(name) + " returned incorrectly aligned storage");
-    if (live.live_bytes != baseline.live_bytes + kBytes ||
-        live.live_allocations != baseline.live_allocations + 1U ||
-        live.total_allocations != baseline.total_allocations + 1U ||
-        freed.live_bytes != baseline.live_bytes ||
-        freed.live_allocations != baseline.live_allocations ||
-        freed.total_allocations != live.total_allocations) {
+    if (live.total.live_bytes != baseline.total.live_bytes + kBytes ||
+        live.total.live_allocations != baseline.total.live_allocations + 1U ||
+        live.total.total_allocations != baseline.total.total_allocations + 1U ||
+        freed.total.live_bytes != baseline.total.live_bytes ||
+        freed.total.live_allocations != baseline.total.live_allocations ||
+        freed.total.total_allocations != live.total.total_allocations ||
+        live.by_tag[other].live_bytes != baseline.by_tag[other].live_bytes + kBytes) {
         throw std::runtime_error(std::string(name) + " reported incorrect allocation or free counters");
     }
 }
@@ -60,39 +62,47 @@ void CheckHeapAccounting() {
         deallocate(workload);
     });
 
-    const HeapCounters baseline = ReadHeapCounters();
-    HeapCounters after_allocate;
-    HeapCounters both_live;
+    const HeapSnapshot baseline = ReadHeapSnapshot();
+    HeapSnapshot after_allocate;
+    HeapSnapshot both_live;
     bool workload_succeeded = false;
     {
         const HeapAccountingScope accounting;
-        workload = allocate(kWorkloadBytes, std::nothrow);
+        {
+            const HeapTagScope tag(HeapTag::kWalPath);
+            workload = allocate(kWorkloadBytes, std::nothrow);
+        }
         workload_succeeded = workload != nullptr;
-        after_allocate = ReadHeapCounters();
+        after_allocate = ReadHeapSnapshot();
         start_background.count_down();
         background_allocated.wait();
-        both_live = ReadHeapCounters();
+        both_live = ReadHeapSnapshot();
     }
     release_background.count_down();
     background.join();
-    const HeapCounters after_free = ReadHeapCounters();
+    const HeapSnapshot after_free = ReadHeapSnapshot();
 
     if (!workload_succeeded || !background_succeeded) {
         throw std::runtime_error("heap accounting test allocation failed");
     }
-    if (after_allocate.live_bytes != baseline.live_bytes + kWorkloadBytes ||
-        after_allocate.live_allocations != baseline.live_allocations + 1U ||
-        after_allocate.total_allocations != baseline.total_allocations + 1U) {
+    constexpr auto wal_path = static_cast<std::size_t>(HeapTag::kWalPath);
+    if (after_allocate.total.live_bytes != baseline.total.live_bytes + kWorkloadBytes ||
+        after_allocate.total.live_allocations != baseline.total.live_allocations + 1U ||
+        after_allocate.total.total_allocations != baseline.total.total_allocations + 1U ||
+        after_allocate.by_tag[wal_path].live_bytes != baseline.by_tag[wal_path].live_bytes + kWorkloadBytes) {
         throw std::runtime_error("heap counters did not record the workload allocation");
     }
-    if (both_live.live_bytes != after_allocate.live_bytes ||
-        both_live.live_allocations != after_allocate.live_allocations ||
-        both_live.total_allocations != after_allocate.total_allocations) {
+    if (both_live.total.live_bytes != after_allocate.total.live_bytes ||
+        both_live.total.live_allocations != after_allocate.total.live_allocations ||
+        both_live.total.total_allocations != after_allocate.total.total_allocations) {
         throw std::runtime_error("heap counters included a background allocation");
     }
-    if (after_free.live_bytes != baseline.live_bytes ||
-        after_free.live_allocations != baseline.live_allocations ||
-        after_free.total_allocations != after_allocate.total_allocations) {
+    if (after_free.total.live_bytes != baseline.total.live_bytes ||
+        after_free.total.live_allocations != baseline.total.live_allocations ||
+        after_free.total.total_allocations != after_allocate.total.total_allocations ||
+        after_free.by_tag[wal_path].live_bytes != baseline.by_tag[wal_path].live_bytes ||
+        after_free.by_tag[wal_path].live_allocations != baseline.by_tag[wal_path].live_allocations ||
+        after_free.by_tag[wal_path].total_allocations != after_allocate.by_tag[wal_path].total_allocations) {
         throw std::runtime_error("heap counters did not retire the workload allocation on free");
     }
 

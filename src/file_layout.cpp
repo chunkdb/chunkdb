@@ -8,6 +8,10 @@
 #include "chunkdb/crc32.hpp"
 #include "wal_replay.hpp"
 
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+#include "heap_accounting.hpp"
+#endif
+
 namespace chunkdb {
 
 namespace {
@@ -109,6 +113,9 @@ std::filesystem::path ChunkWalPath(
     const std::filesystem::path& data_dir,
     const Geometry& geometry,
     const ChunkCoord& chunk_coord) {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+    const bench::HeapTagScope tag(bench::HeapTag::kWalPath);
+#endif
     const LargeChunkCoord large_coord = geometry.ChunkToLarge(chunk_coord);
     return LargeChunkDirectory(data_dir, large_coord, geometry.dims()) /
            (ChunkFileStem(chunk_coord, geometry.dims()) + ".wal");

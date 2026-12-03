@@ -274,6 +274,8 @@ void TestWalStreamPoolClosesLeastRecentlyUsed() {
         store.SetBlockBits(chunk_x(0), 0, MakeBits(1));  // A
         store.SetBlockBits(chunk_x(1), 0, MakeBits(2));  // B
         store.SetBlockBits(chunk_x(2), 0, MakeBits(3));  // C
+        const auto wal_b = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {1, 0});
+        const auto first_size = std::filesystem::file_size(wal_b);
         assert(store.OpenWalStreamCountForTests() == 3);
         const auto opens = store.WalOpenCountForTests();
         store.SetBlockBits(chunk_x(0), 0, MakeBits(4));  // A again: no open
@@ -285,9 +287,24 @@ void TestWalStreamPoolClosesLeastRecentlyUsed() {
         store.SetBlockBits(chunk_x(0), 0, MakeBits(6));  // A is still open
         store.SetBlockBits(chunk_x(2), 0, MakeBits(7));  // and C
         assert(store.WalOpenCountForTests() == opens + 1U);
-        store.SetBlockBits(chunk_x(1), 0, MakeBits(8));  // B reopens
+        store.SetBlockBits(chunk_x(1) + 1, 0, MakeBits(8));  // B reopens
         assert(store.WalOpenCountForTests() == opens + 2U);
         assert(store.OpenWalStreamCountForTests() == 3);
+
+        assert(std::filesystem::file_size(wal_b) > first_size);
+        store.CheckpointForTests(1, 0);
+        assert(!std::filesystem::exists(wal_b));
+        assert(store.OpenWalStreamCountForTests() == 2);
+        store.SetBlockBits(chunk_x(1) + 2, 0, MakeBits(9));
+        assert(store.WalOpenCountForTests() == opens + 3U);
+        assert(std::filesystem::exists(wal_b));
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        const auto x = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+        assert(recovered.GetBlockBits(x, 0) == MakeBits(2));
+        assert(recovered.GetBlockBits(x + 1, 0) == MakeBits(8));
+        assert(recovered.GetBlockBits(x + 2, 0) == MakeBits(9));
     }
 
     RemoveAllWithRetry(data_dir);

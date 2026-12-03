@@ -8,7 +8,7 @@ The RSS benchmark takes its baseline before opening a fresh store and samples ag
 
 Both modes take the cache map, large-chunk, live-instance registry and chunk locks for these cold writes. Both build the image and WAL names and probe the fresh storage, admit the same chunk object and cache entries, and allocate the 512 B payload and 32 B presence buffers. The write retains a two-byte before-image scratch buffer per chunk and uses thread-local after-image scratch. Both modes grow a per-chunk WAL vector for the same two-span frame. A successful fsync-wal flush calls `clear()` and retains the vector's capacity, while relaxed retains the frame in the same capacity. The current `cache_charge_before_bytes` estimate uses the charge computed at admission, before those writes, and excludes dynamic filesystem paths and stdio streams. See [cache admission](../../src/chunk_cache.cpp#L271), [cache charge](../../src/chunk_cache.cpp#L167), [bit write](../../src/block_ops.cpp#L306), and [flush completion](../../src/wal_writer.cpp#L637). The corresponding measured paths are `0645b43:src/chunk_cache.cpp:123–232,300–310,456–486`, `0645b43:src/block_ops.cpp:230–294`, and `0645b43:src/wal_writer.cpp:519–522`.
 
-## Where the modes differ
+## Where the modes differed in the original RSS run
 
 1. **A stored WAL path for each chunk that flushes.** fsync-wal builds and assigns `chunk->wal_path` when it first opens the WAL. Closing a stream on pool replacement releases the stream while keeping the chunk and its path. At the warm boundary this gives one populated path per fsync-wal chunk and zero in relaxed. A path owns native string storage and may also allocate storage for its components. The first open in each large-chunk directory also retains one parent-directory cache key. These costs are visible as live allocations from the path builder and directory cache. A pool-cap change should move the stream allocation stacks while leaving the path stacks close to the same total. See [stream open](../../src/wal_stream_pool.cpp#L400), [stream close](../../src/wal_stream_pool.cpp#L486), and [parent cache](../../src/wal_stream_pool.cpp#L295). At the measured revision, see `0645b43:src/wal_stream_pool.cpp:219–266,275–305,424–444`.
 2. **Open stream storage and pool entries.** Each open WAL has a `WalAppendStream`, a POSIX `FILE` and its stdio write buffer, and a pool map node and LRU node. The default cap is 1,024, subject to the descriptor reserve, and each new open after saturation closes a previous stream. The fsync-wal warm-up should reach the effective cap, while relaxed should report zero. The default cap covers one stream for every 16 resident chunks in the recorded workload. To account for the entire RSS gap this component would have to contribute 16,160 B per open stream. With a cap of one, a run that reached 1,024 should have 1,023 fewer live streams and corresponding pool entries. Compare the reported counts and the live bytes rooted at `fdopen`, `fwrite` and pool reservation. The recorded implementation used the same POSIX stdio and bounded pool in `0645b43:src/wal_stream_pool.cpp:159–215,328–342,521–585`. [POSIX stream I/O](../../src/wal_stream_pool.cpp#L195), [pool reservation](../../src/wal_stream_pool.cpp#L582), [descriptor cap](../../src/store_resources.cpp#L45)
@@ -19,7 +19,7 @@ The fsync-wal success path bypasses the unsynced file and directory tracking use
 
 ## Retained bytes in the sparse-write workload
 
-These estimates use 64-bit types and the 16,384-chunk workload with 256 populated large-chunk directories. Actual container sizes and path capacities depend on the C++ library. The bench-only counter tracks allocations originating on the workload thread so background writer heartbeats do not affect the samples. It samples a fresh empty store, the full cache, and the full cache after one checkpoint per chunk. [Counting benchmark commands and fields](../../bench/README.md#resident-chunk-heap)
+This inventory describes the reference build before paths moved into open streams. The estimates use 64-bit types and the 16,384-chunk workload with 256 populated large-chunk directories. Actual container sizes and path capacities depend on the C++ library. [Counting benchmark commands and fields](../../bench/README.md#resident-chunk-heap)
 
 | State | Difference at the sample boundaries | Estimated bytes and source |
 | --- | --- | --- |
@@ -31,15 +31,50 @@ These estimates use 64-bit types and the 16,384-chunk workload with 256 populate
 | Version and revision state | Both modes keep chunk version and commit time plus the coordinate index's revision and checkpoint count state. Both use one version clock per table. There is no fsync-wal-only revision map in this workload. The optional feed/archive WAL prefix index tracks appended frames in either mode when it is active, so per-write flushes can populate it earlier in fsync-wal. | Zero extra bytes in this benchmark. The chunk stores two 8 B revision/time values, and its common index node stores an 8 B atomic revision and an 8 B checkpoint count revision among its fields. With feed/archive recording active, a prefix entry is roughly 160–185 B for the coordinate tree node and shared entry plus about 48 B per indexed frame on a typical Linux x86-64 library. [Chunk version and time](../../include/chunkdb/chunk_store.hpp#L1563), [coordinate index node](../../src/chunk_coordinate_index.hpp#L46), [table clock](../../include/chunkdb/chunk_store.hpp#L1782), [optional WAL prefix](../../src/wal_writer.cpp#L552), [prefix types](../../src/feed_prefix.hpp#L35), [checkpoint truncation](../../src/feed_prefix.cpp#L203) |
 | Snapshot publication | Both writable modes use the same file-backed coordinate ring. Fsync-wal touches it immediately during every flush, and relaxed also touches it at checkpoint. The caller's snapshot guard stack retains capacity for nesting. | 131,104 B of mapped ring address space per table with up to 32 B per ring entry, excluded from the heap counter. The first bracket on a thread can grow its vector by one 8 B pointer, a fixed cost for this caller unless the stack already has capacity. [Mapping dimensions](../../src/snapshot_generation.cpp#L78), [coordinate writes and guard stack](../../src/snapshot_generation.cpp#L772) |
 
-The path and batch capacity are reused on the next append. Stream objects and their buffers already release on close, and successful flushes already clear the live batch. The parent directory cache records completed preparation, pending-sync sets preserve the next barrier's work, and the revision state and mapped publication ring support recovery and readers. The trace found no unused per-chunk reservation or retained live copy of a synced warm-up batch to remove.
+Successful flushes clear the live batch and keep its capacity for the next append. The parent directory cache records completed preparation, pending-sync sets preserve the next barrier's work, and the revision state and mapped publication ring support recovery and readers.
 
 ## What the counting run isolates
 
 At `98346d78`, the difference between the mode medians was 908.3 B/chunk after load (14.88 MB over 16,384 chunks). After the checkpoints all streams were closed, and the difference was still 898.2 B/chunk (14.72 MB). This leaves about 99% of the gap with the stream objects, list nodes and map nodes gone. Checkpoints also populate the image directory cache in both modes and add pending directory syncs in relaxed, so the net heap change at checkpoint includes those costs. [Measurement settings and ranges](../SERVER_FLAGS.md#wal-streams-and-resident-chunk-memory), [stream close](../../src/checkpoint.cpp#L430), [image directory cache](../../src/checkpoint.cpp#L405), [pending directory sync](../../src/checkpoint.cpp#L474)
 
-The checkpointed fsync-wal runs held 49,154 more live allocations than relaxed, or about three per resident chunk. That is consistent with cached path strings and parsed path components. In both modes the first pooled WAL flush retains a path under the chunk, and the parent cache retains one key per large-chunk directory. A relaxed chunk reaches the same pooled path once its batch fills or a WAL barrier flushes it. The samples report aggregate bytes. Attribution to path strings, parsed components and table containers requires a separate profile. [Path storage](../../include/chunkdb/chunk_store.hpp#L1591), [pooled flush](../../src/wal_writer.cpp#L577), [first flush](../../src/wal_stream_pool.cpp#L415), [parent cache](../../src/wal_stream_pool.cpp#L295), [WAL barrier](../../src/barrier.cpp#L903)
+The checkpointed fsync-wal runs held 49,154 more live allocations than relaxed, or about three per resident chunk. At `98346d78` the first pooled WAL flush cached a path in the chunk and the parent cache kept one key per large-chunk directory. That makes the native path string and parsed components the main candidate. The recorded measurements aggregate all C++ allocations.
 
 The pool keeps the POSIX stdio buffer for reuse by the next `fwrite`. `fflush` drains it on each completed append, and closing the stream frees it. The WAL batch vector is separate and belongs to the chunk in both modes. It grows to encode actual frames and clears on a successful flush or synchronous checkpoint while retaining capacity for the next frame. [Buffered writes and flush](../../src/wal_stream_pool.cpp#L237), [append sequence](../../src/wal_writer.cpp#L703), [batch clear](../../src/wal_writer.cpp#L637), [checkpoint reset](../../src/checkpoint.cpp#L529)
+
+## WAL paths owned by open streams
+
+A pooled append stream owns its path. Closing the stream for pool replacement or checkpoint frees its path, stream object and stdio buffer. Pool close also erases the stream's map and LRU nodes. The shared map retains reusable bucket capacity, and prepared WAL directories retain their keys. With a closed stream, the chunk keeps a flag for whether the rollback baseline needs a WAL size probe. That lets a reopened stream preserve an existing committed prefix even after the path has been freed. [Chunk state](../../include/chunkdb/chunk_store.hpp), [WAL flush and rollback](../../src/wal_writer.cpp), [stream pool](../../src/wal_stream_pool.cpp), [pool erase](../../src/store_resources.cpp)
+
+Flushes with a pooled stream already open use its existing path. Flushes that open or reopen a stream construct one path from the table root and chunk coordinates and move it into the pooled stream object. A workload that exceeds the pool cap pays that construction again on a miss, including transient allocations in the filesystem library. A temporary append uses a local path. The size probe, parent preparation, append and sync use the same canonical WAL name. Reads and writes that only enqueue a batch need no additional path construction.
+
+### Tagged heap comparison
+
+The reference run at `98346d78` used a Ryzen 5 4600H with Linux, GCC and libstdc++ 15.2, a Release build, ext4 and a soft limit of 65,536 descriptors. It interleaved three independent runs per mode with 16,384 chunks, one sparse write per chunk and the default 1,024-stream cap. Bytes are live C++ heap growth from the empty-store baseline, divided by the number of resident chunks.
+
+| Durability | Before, after load (B/chunk) | Before, after checkpoint (B/chunk) |
+| --- | ---: | ---: |
+| `relaxed` | 1,757.8–1,758.1 | 1,762.9–1,763.2 |
+| `fsync-wal` | 2,664.7–2,667.8 | 2,659.7–2,662.8 |
+
+Repeat with the same command, filesystem, data-directory parent and descriptor limit on the reference and current builds. For a tagged reference build, apply the benchmark and build wiring and the same tag scopes in `ChunkWalPath` and the stream pool to the reference sources, keeping the reference path lifetime. The original aggregate run provides the before values above.
+
+```sh
+for mode in relaxed fsync-wal; do
+  ./build-bench/chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
+    --cache 16384 --repeats 1 --durability "$mode" --data-dir "$EXT4_PARENT"
+done
+```
+
+Record `by_tag.<tag>.live_heap_bytes_per_chunk` at load and checkpoint for each mode. Each row's tag values sum to its aggregate `live_heap_bytes_per_chunk`.
+
+| Tag | Expected live bytes in the reference workload | Expected live bytes with stream-owned paths |
+| --- | --- | --- |
+| `wal_path` | One name and its parsed components per fsync-wal chunk at both samples. Zero retained paths in relaxed. | At load, one path per open stream, or 1/16 of a path per resident chunk at the default cap in fsync-wal. At checkpoint, 0 B/chunk in both modes. |
+| `wal_stream_pool` | About 8 B/chunk at load in fsync-wal and up to about 0.5 B/chunk in reusable buckets after checkpoint. Zero in this relaxed run. | About 11 B/chunk at load in fsync-wal using a roughly 40 B inline path in each stream object. The bucket cost is shared and can survive checkpoint. |
+| `wal_parent_cache` | Roughly 2–3 B/chunk in fsync-wal with 64 chunks per directory and a roughly 100 B key, at both samples. | The same directory cache and bucket capacity apply. |
+| `other` | Includes chunk objects, batch capacity and pending-sync tracking. | Includes the smaller chunk object in both modes. |
+
+The tag rows are layout estimates. The tagged reference and current measurements are pending. The heap counter excludes direct C allocations, including POSIX stdio, and process mappings. Repeat fsync-wal with `--max-open-wal-streams 1` to verify that the current live path and stream allocations follow the cap. [Benchmark fields](../../bench/README.md#resident-chunk-heap)
 
 ## Reproduce and attribute
 
@@ -117,4 +152,4 @@ Subtract the baseline live byte total in the raw profile header from the warm to
 
 Compare anonymous and file-backed RSS growth in the profiled and unprofiled tcmalloc runs to see the effect of enabling profiling. The profiler's own arena and allocation tables can contribute to RSS outside the reported live heap, including allocations made while saving the baseline. Use the stock RSS breakdown and trim runs for the file-backed and releasable allocator contributions. [gperftools profiler arena](https://github.com/gperftools/gperftools/blob/master/src/heap-profiler.cc#L107-L149), [gperftools allocation tables](https://github.com/gperftools/gperftools/blob/master/src/heap-profile-table.cc#L75-L89)
 
-Compare the same command, mode and cap across the before and after builds. The POSIX close change should remove the transient close-label stacks while preserving sync counts and live cache contents. Record both modes' first-repeat RSS and live bytes per warm chunk, with the commit, allocator, profiler, host and filesystem. The remaining part of #325 is to measure how much each source contributes to the gap and check the live and RSS results against the capacity target.
+Compare the same command, mode and cap across the before and after builds. Record both modes' first-repeat RSS and live bytes per warm chunk with the revision, hardware, OS, compiler, allocator, profiler and filesystem.

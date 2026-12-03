@@ -99,7 +99,9 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // Snapshot every component needed for a full rollback. CurrentWalFileSize
     // throws on an inspection error rather than reporting an empty WAL, so a
     // failed rollback can never silently drop the truncation baseline.
-    const std::uint64_t committed_wal_size = CurrentWalFileSize(chunk);
+    std::filesystem::path local_wal_path;
+    const std::uint64_t committed_wal_size =
+        CurrentWalFileSize(*chunk, WalPathLocked(chunk_coord, *chunk, local_wal_path));
     const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
     const auto saved_wal_batch = chunk->wal_batch;
     const auto saved_pending_updates = chunk->pending_updates;
@@ -206,7 +208,8 @@ bool ChunkStore::ApplyFullChunkStateLocked(
             ThrowIfDurabilityPoisoned();
             // Synced in every mode before the intent goes: once it is gone,
             // nothing else would cut the rejected frame off after a crash.
-            TruncateWalTail(chunk_coord, chunk, committed_wal_size, /*force_sync=*/true);
+            TruncateWalTail(chunk_coord, chunk, committed_wal_size, /*force_sync=*/true,
+                local_wal_path.empty() ? nullptr : &local_wal_path);
             std::error_code remove_intent_ec;
             std::filesystem::remove(rollback_intent_path, remove_intent_ec);
             if (remove_intent_ec) {

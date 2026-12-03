@@ -97,6 +97,31 @@ function(check_heap_samples durability warm_streams)
             endif()
             set(previous_total "${total_allocations}")
 
+            foreach(field IN ITEMS live_heap_bytes live_allocations total_allocations)
+                set(sum 0)
+                foreach(tag IN ITEMS other wal_path wal_stream_pool wal_parent_cache)
+                    string(JSON value GET "${row}" ${phase} by_tag ${tag} ${field})
+                    math(EXPR sum "${sum} + ${value}")
+                endforeach()
+                if(NOT sum EQUAL ${field})
+                    message(FATAL_ERROR "Heap tags do not sum to ${field} at ${phase}: ${row}")
+                endif()
+            endforeach()
+            string(JSON path_bytes GET "${row}" ${phase} by_tag wal_path live_heap_bytes)
+            string(JSON pool_allocations GET "${row}" ${phase} by_tag wal_stream_pool live_allocations)
+            string(JSON parent_bytes GET "${row}" ${phase} by_tag wal_parent_cache live_heap_bytes)
+            if(open_wal_streams GREATER 0)
+                if(path_bytes LESS_EQUAL 0 OR pool_allocations LESS 3 OR parent_bytes LESS_EQUAL 0)
+                    message(FATAL_ERROR "Expected tagged WAL allocations with an open stream: ${row}")
+                endif()
+                # The stream object, map node and LRU node must all go away.
+                math(EXPR closed_pool_limit "${pool_allocations} - 3")
+            elseif(NOT path_bytes EQUAL 0 OR
+                   (phase STREQUAL "after_checkpoint" AND warm_streams GREATER 0 AND
+                    pool_allocations GREATER closed_pool_limit))
+                message(FATAL_ERROR "Closed streams retained tagged WAL paths or pool nodes: ${row}")
+            endif()
+
             if(phase STREQUAL "baseline")
                 string(JSON per_chunk_type TYPE "${row}" ${phase} live_heap_bytes_per_chunk)
                 if(NOT loaded_chunks EQUAL 0 OR NOT open_wal_streams EQUAL 0
