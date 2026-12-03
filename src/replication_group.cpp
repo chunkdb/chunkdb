@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -44,6 +45,13 @@ namespace {
 constexpr std::size_t kMaxMembershipBytes = 32768U;
 constexpr std::size_t kMaxVoters = 64U;
 constexpr std::array<std::uint8_t, 4> kDecisionMagic{'C', 'K', 'R', 'G'};
+
+#ifdef CHUNKDB_FAILPOINTS
+bool FetchFailpointEnabled(const char* name) {
+    const auto* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0';
+}
+#endif
 
 [[noreturn]] void Bad(std::string_view reason) {
     throw std::invalid_argument("replication group: " + std::string(reason));
@@ -467,7 +475,22 @@ std::string ReplicationRosterDigest(const ReplicationMembership& membership) {
 ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
     std::shared_ptr<const ReplicationLogFetchView> view)
     : membership(std::move(value)), roster_digest(membership ? ReplicationRosterDigest(*membership) : std::string{}),
-      fetch_view(std::move(view)), live_(membership ? membership->voters.size() : 0U) {}
+      fetch_view(std::move(view)), live_(membership ? membership->voters.size() : 0U) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (fetch_view) {
+        // Capture the switches before the group can serve concurrent fetches.
+        fail_fetch_entry_bound_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE"),
+            std::memory_order_relaxed);
+        fail_fetch_first_entry_byte_bound_.store(
+            FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE"),
+            std::memory_order_relaxed);
+        fail_fetch_byte_bound_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE"),
+            std::memory_order_relaxed);
+        fail_fetch_final_prefix_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE"),
+            std::memory_order_relaxed);
+    }
+#endif
+}
 
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
     std::string_view member, std::string_view genesis, std::string_view roster,
@@ -488,8 +511,10 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     return Admission::kAccepted;
 }
 
-std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
-    std::uint64_t index, std::uint64_t offset) {
+std::string ReplicationGroup::FetchLog(std::uint64_t term, std::uint64_t index, std::uint64_t offset) const {
+    if (!fetch_view)
+        return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced", {{"reason", "replication_fenced"}});
+    const auto& view = *fetch_view;
     const auto base = view.base;
     const auto committed = view.committed();
     const DirectoryLogEntry* next = nullptr;
@@ -526,7 +551,7 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     number("base_index", base.index);
     auto commit_index = committed.index;
 #ifdef CHUNKDB_FAILPOINTS
-    if (next && index == 0U && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE"))
+    if (next && index == 0U && offset == 0U && fail_fetch_entry_bound_.exchange(false, std::memory_order_relaxed))
         commit_index = kReplicationLogMaxEntries + 1U;
 #endif
     number("commit_index", commit_index);
@@ -534,7 +559,7 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     if (matched) {
         auto prefix = view.prefixes[static_cast<std::size_t>(index - base.index)];
 #ifdef CHUNKDB_FAILPOINTS
-        if (state == "caught_up" && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE"))
+        if (state == "caught_up" && fail_fetch_final_prefix_.exchange(false, std::memory_order_relaxed))
             prefix.front() ^= 1U;
 #endif
         Protocol::AppendBulk(reply, "preceding_prefix");
@@ -545,9 +570,13 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
         number("entry_index", next->position.index);
         auto entry_size = next->payload.size();
 #ifdef CHUNKDB_FAILPOINTS
-        // Keep the first entry intact so this tests the remaining byte budget.
-        if (index == 1U && offset == 0U && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE"))
-            entry_size = kReplicationLogMaxBytes;
+        if (offset == 0U) {
+            if (index == 0U && fail_fetch_first_entry_byte_bound_.exchange(false, std::memory_order_relaxed))
+                entry_size = kReplicationLogMaxBytes + 1U;
+            // This entry fits by itself but exceeds the remaining byte budget.
+            if (index == 1U && fail_fetch_byte_bound_.exchange(false, std::memory_order_relaxed))
+                entry_size = kReplicationLogMaxBytes;
+        }
 #endif
         number("entry_size", entry_size);
         number("offset", offset);

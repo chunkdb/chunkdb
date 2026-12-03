@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -87,15 +88,21 @@ class ReplicationGroup {
         std::string_view member, std::string_view genesis, std::string_view roster,
         std::shared_ptr<const ReplicationVoter>& ticket) const;
 
+    // Only a connection holding an admitted peer ticket may fetch the log.
+    [[nodiscard]] std::string FetchLog(std::uint64_t term, std::uint64_t index, std::uint64_t offset) const;
+
   private:
     mutable std::mutex mutex_;
     mutable std::vector<std::weak_ptr<const ReplicationVoter>> live_;
+#ifdef CHUNKDB_FAILPOINTS
+    mutable std::atomic<bool> fail_fetch_entry_bound_{false};
+    mutable std::atomic<bool> fail_fetch_first_entry_byte_bound_{false};
+    mutable std::atomic<bool> fail_fetch_byte_bound_{false};
+    mutable std::atomic<bool> fail_fetch_final_prefix_{false};
+#endif
 };
 
 enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
 void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
-// Only a connection holding an admitted peer ticket may fetch the log.
-[[nodiscard]] std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
-    std::uint64_t index, std::uint64_t offset);
 
 }  // namespace chunkdb

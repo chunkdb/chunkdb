@@ -1515,6 +1515,7 @@ void TestReplicationCatchUpBoundsAndSource(const std::string& binary) {
 
     for (const auto& [hook, diagnostic] : std::array{
              std::pair{"CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE", "outside the fetch bound"},
+             std::pair{"CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE", "exceeds the log bound"},
              std::pair{"CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE", "exceeds the log bound"}}) {
         ServerProcess source(binary, fixture.source, fixture.Listen(), {}, 0, hook);
         const RosterRelay relay(fixture.listener, source.port());
