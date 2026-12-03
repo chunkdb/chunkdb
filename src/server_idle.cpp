@@ -1263,6 +1263,9 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
                 : MakePhaseDeadlineTermination("read", connection->request_line.empty() ?
                     "request line deadline exceeded" : "payload deadline exceeded");
             LogTransportTimeout(*connection, termination);
+            if (!connection->input_deadline && !connection->output_deadline)
+                if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeIdleTimeoutClose, connection->session.connection_id);
             alive = false;
         }
     }

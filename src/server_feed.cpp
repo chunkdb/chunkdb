@@ -1037,7 +1037,7 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
         // The idle thread may use or close this socket as soon as it is returned.
         if (!RemoveInterest(watch, token)) return CloseWatch(watch, token);
         if (auto* hook = hook_.load(std::memory_order_acquire))
-            hook->Run(FeedDeliveryTestHook::Point::kBeforeReturnClient, 0U);
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeReturnClient, connection.session.connection_id);
         server_.ReturnClient(std::move(watch.connection));
         return false;
     }
