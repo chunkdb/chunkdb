@@ -231,7 +231,7 @@ class FeedSlotGroup {
 class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
   public:
     struct Output {
-        std::shared_ptr<const std::string> bytes;
+        std::shared_ptr<const std::string> bytes{};
         std::optional<std::uint64_t> revision{};
         bool close = false;
         bool resume = false;
@@ -286,7 +286,12 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     friend class Table;
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
-    [[nodiscard]] std::list<Output> TakeBatch(std::size_t quota);
+    [[nodiscard]] std::size_t TakeBatch(std::span<Output> batch, std::size_t quota);
+    // A non-timed socket write reports the last complete eligible frame
+    // together with the byte credit for both complete and partial frames.
+    void AdvanceOutput(std::size_t bytes, std::optional<std::uint64_t> sent);
+    // Reserve before charging credit, while holding the queue mutex.
+    void ReserveOutput(std::size_t additional);
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
     struct RetiredFeed {
         std::shared_ptr<Table> table{};
@@ -407,6 +412,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
     void ReleaseMember() noexcept;
     static constexpr std::size_t kDeliveryBatch = 64U;
+    static constexpr std::size_t kReadyBatch = 256U;
     static constexpr std::size_t kDeliveryBatchBytes = 64U * 1024U;
     // True when the worker must schedule another turn without an external wake.
     bool WorkBatch();
@@ -414,6 +420,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         std::size_t* batch_steps = nullptr);
     bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
         std::size_t* batch_steps);
+    [[nodiscard]] bool CanBatchReadyChanges() const noexcept;
     std::size_t WorkReadyChanges(std::uint64_t durable);
     [[nodiscard]] bool OpenArchive();
     void StartArchive(std::shared_ptr<ArchiveOpen>& request, std::string name, FeedPosition after,
@@ -502,7 +509,9 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool member_finishing_ = false;
     FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
     std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};
-    std::list<Output> output_;
+    // Only the catch-up worker appends. Reuse storage for the bounded
+    // admission queue across socket pulls.
+    std::vector<Output> output_;
     std::size_t bytes_ = 0, unsent_ = 0;
     // The front of the unsent output charged to the pool: one frame above
     // the share, admitted only when nothing else was unsent.

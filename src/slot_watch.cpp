@@ -293,24 +293,31 @@ std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room, bool terminal
     if (terminal && !output_.front().terminal) return std::nullopt;
     if (output_.front().bytes->size() > room) return std::nullopt;
     auto result = std::move(output_.front());
-    output_.pop_front();
+    output_.erase(output_.begin());
     bytes_ -= result.bytes->size();
     return result;
 }
-std::list<SlotWatch::Output> SlotWatch::TakeBatch(std::size_t quota) {
-    std::list<Output> batch;
+std::size_t SlotWatch::TakeBatch(std::span<Output> batch, std::size_t quota) {
     std::lock_guard lock(mutex_);
     quota_ = quota;
-    if (member_transport_ && Rebalancing()) return batch;
-    auto end = output_.begin();
-    for (std::size_t count = 0U; count < kDeliveryBatch && end != output_.end(); ++count) {
-        bytes_ -= end->bytes->size();
-        const bool terminal = end->close || end->resume;
-        ++end;
+    if (member_transport_ && Rebalancing()) return 0U;
+    const auto limit = std::min(batch.size(), output_.size());
+    std::size_t count = 0U;
+    while (count < limit) {
+        auto& output = output_[count];
+        bytes_ -= output.bytes->size();
+        const bool terminal = output.close || output.resume;
+        batch[count++] = std::move(output);
         if (terminal) break;
     }
-    batch.splice(batch.end(), output_, output_.begin(), end);
-    return batch;
+    if (count != 0U)
+        output_.erase(output_.begin(), output_.begin() + static_cast<std::ptrdiff_t>(count));
+    return count;
+}
+void SlotWatch::ReserveOutput(std::size_t additional) {
+    const auto needed = output_.size() + additional;
+    if (needed > output_.capacity())
+        output_.reserve(std::max(needed, std::min(kReadyBatch, output_.capacity() * 2U)));
 }
 void SlotWatch::Sent(std::uint64_t revision) {
     SentAt(revision, options_.ack_timeout_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
@@ -355,8 +362,12 @@ void SlotWatch::ClearReceipts() noexcept {
     receipts_.clear();
 }
 void SlotWatch::Consumed(std::size_t bytes) {
+    AdvanceOutput(bytes, std::nullopt);
+}
+void SlotWatch::AdvanceOutput(std::size_t bytes, std::optional<std::uint64_t> sent) {
     std::lock_guard lock(mutex_);
     if (bytes > unsent_) throw std::logic_error("slot output charge underflow");
+    if (sent) sent_ = std::max(sent_, *sent);
     // Output is consumed in order, and excess output is its front.
     const auto excess = std::min(bytes, excess_);
     unsent_ -= bytes;
@@ -502,15 +513,14 @@ void SlotWatch::SocketClosed() noexcept {
 bool SlotWatch::Finished() const { std::lock_guard lock(mutex_); return finished_; }
 bool SlotWatch::AckTimedOut() const { std::lock_guard lock(mutex_); return finished_ && ack_expired_; }
 void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
-    // Reserve the node while cancellation can still use the claim. The
-    // queue insertion after teardown is an allocation-free splice.
-    std::optional<std::list<Output>> terminal;
+    // Reserve the terminal frame's place while cancellation can still use
+    // the claim. Only this worker can grow the queue during teardown.
     if (control) {
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotTerminalAllocation, 0U);
-        terminal.emplace();
         control->terminal = true;
-        terminal->push_back(std::move(*control));
+        std::lock_guard lock(mutex_);
+        ReserveOutput(1U);
     }
     if (end == FeedSlotGroup::End::kLeave && claim_)
         if (const auto group = claim_->group.lock()) (void)group->BeginLeave(claim_);
@@ -547,12 +557,12 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
             Release(bytes_ - excess, excess);
             output_.clear(); bytes_ = 0U;
         }
-        if (!cancelled_ && !takeover_ && terminal) {
-            const auto size = terminal->front().bytes->size();
+        if (!cancelled_ && !takeover_ && control) {
+            const auto size = control->bytes->size();
             bytes_ += size;
             unsent_ += size;
             table_bytes_->fetch_add(size, std::memory_order_acq_rel);
-            output_.splice(output_.end(), *terminal);
+            output_.push_back(std::move(*control));
         }
         ClearReceipts();
         if (!member_generation_.empty() && ack_expired_) end = FeedSlotGroup::End::kLeave;
@@ -673,6 +683,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
     if (!excess) {
         if (held > quota_ - charge || unsent_ > quota_ - charge - held) return wait_for_watch_credit();
         if (!prepared.built) return Admission::kBuild;
+        ReserveOutput(prepared.next.size());
         if (!Charge(*table_bytes_, charge, table_budget)) return wait_for_table_credit();
     } else if (!queues) {
         // Progress and resync frames are a few bytes and are rebuilt for each
@@ -682,6 +693,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
             CountWait(SlotDeliveryMetrics::kWatchCreditWaits, SlotDeliveryMetrics::kCreditWaitNs);
             return Admission::kWait;
         }
+        ReserveOutput(prepared.next.size());
         if (!Charge(pool_->bytes, size, table_budget)) return wait_for_table_credit();
         excess_ = size;
         for (auto& output : prepared.next) output.excess = true;
@@ -710,6 +722,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
             return Admission::kWait;
         }
         if (!prepared.built) return Admission::kBuild;
+        ReserveOutput(prepared.next.size());
         // Only the catch-up worker charges, so no admission saw a refund.
         if (!Charge(pool_->bytes, size, table_budget)) return Admission::kWait;
         if (!Charge(*table_bytes_, receipt_bytes, table_budget)) {
@@ -728,7 +741,7 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool&
     }
     receipts_.splice(receipts_.end(), prepared.receipt);
     wake_socket = output_.empty();
-    output_.splice(output_.end(), prepared.next);
+    for (auto& output : prepared.next) output_.push_back(std::move(output));
     bytes_ += size;
     unsent_ += size;
     return Admission::kAdmitted;
@@ -1218,22 +1231,45 @@ bool SlotWatch::WorkArchive(std::uint64_t durable, std::size_t* replay_budget,
     archive_.reset();
     return true;
 }
+bool SlotWatch::CanBatchReadyChanges() const noexcept {
+    return live_ && schema_ != 0U && !pending_ && !prepared_ && !queued_ && !resync_ && !archive_exact_through_ &&
+        !Filtered() && !options_.ack_timeout_ms && member_generation_.empty() &&
+        (joined_ || (archive_pass_ && archive_next_ && !archive_after_live_resync_ && !archive_ && !archive_continuation_));
+}
 std::size_t SlotWatch::WorkReadyChanges(std::uint64_t durable) {
     // A batch uses the same checked status, schema and output credit for a
     // ready prefix. Control frames, projection and WAL reads go through Work.
-    if (Filtered() || options_.ack_timeout_ms || !member_generation_.empty() ||
-        resync_ || !live_ || pending_ || prepared_ || queued_ || archive_exact_through_)
-        return 0U;
     const auto table_budget = budget();
-    std::array<FeedSubscription::SlotFrames::Frame, kDeliveryBatch> frames{};
+    std::array<FeedSubscription::SlotFrames::Frame, kReadyBatch> frames{};
     FeedSubscription::SlotFrames batch{.frames = frames, .room = std::min(table_budget, kDeliveryBatchBytes),
         .through = durable, .schema = schema_};
+    std::unique_lock lock(mutex_, std::defer_lock);
     if (joined_) {
+        batch.frames = batch.frames.first(kDeliveryBatch);
         live_->CopySlotChanges(cursor_.revision, batch);
+        if (batch.count < 2U) return 0U;
+    } else if (!archive_pass_->Covers(cursor_, live_->feed_, false) || *archive_next_ < archive_pass_->first_record) {
+        return 0U;
+    }
+    lock.lock();
+    if (cancelled_ || unwatch_ || takeover_) return 0U;
+    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    const auto used = table_bytes_->load(std::memory_order_acquire);
+    const auto room = std::min(quota_ - std::min(quota_, unsent_), table_budget - std::min(table_budget, used));
+    const auto queue_limit = joined_ ? kDeliveryBatch : kReadyBatch;
+    const auto queue_room = queue_limit - std::min(queue_limit, output_.size());
+    if (room == 0U || queue_room < 2U) return 0U;
+    std::size_t count = 0U;
+    std::size_t bytes = 0U;
+    if (joined_) {
+        const auto limit = std::min(batch.count, queue_room);
+        while (count < limit && frames[count].size <= room - bytes) bytes += frames[count++].size;
     } else {
-        if (!archive_pass_ || !archive_next_ || archive_after_live_resync_ || archive_ || archive_continuation_ ||
-            !archive_pass_->Covers(cursor_, live_->feed_, false) || *archive_next_ < archive_pass_->first_record)
-            return 0U;
+        // The shared replay window belongs to this worker. Limit the copy
+        // to what this watch can queue before taking any frame references.
+        const auto archive_room = std::min(batch.room, room);
+        batch.room = archive_room;
+        batch.frames = batch.frames.first(queue_room);
         const auto first = *archive_next_ - archive_pass_->first_record;
         const auto& records = archive_pass_->records;
         for (std::size_t i = first; i < records.size(); ++i) {
@@ -1242,29 +1278,18 @@ std::size_t SlotWatch::WorkReadyChanges(std::uint64_t durable) {
             if (record.revision <= cursor_.revision || !change.rows_complete || !change.entry || !batch.Append(*change.entry))
                 break;
         }
+        count = batch.count;
+        bytes = archive_room - batch.room;
     }
-    if (batch.count < 2U) return 0U;
-
-    std::size_t count = 0U;
-    {
-        std::lock_guard lock(mutex_);
-        if (cancelled_ || unwatch_ || takeover_) return 0U;
-        if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-        const auto used = table_bytes_->load(std::memory_order_acquire);
-        const auto room = std::min(quota_ - std::min(quota_, unsent_), table_budget - std::min(table_budget, used));
-        const auto limit = std::min(batch.count, kDeliveryBatch - std::min(kDeliveryBatch, output_.size()));
-        std::size_t bytes = 0U;
-        while (count < limit && frames[count].size <= room - bytes) bytes += frames[count++].size;
-        if (count < 2U) return 0U;
-        std::list<Output> ready;
-        for (std::size_t i = 0U; i < count; ++i)
-            ready.push_back({std::move(frames[i].bytes), frames[i].revision});
-        if (!Charge(*table_bytes_, bytes, table_budget)) return 0U;
-        if (output_.empty()) socket_wake_pending_ = true;
-        output_.splice(output_.end(), ready);
-        bytes_ += bytes;
-        unsent_ += bytes;
-    }
+    if (count < 2U) return 0U;
+    ReserveOutput(count);
+    if (!Charge(*table_bytes_, bytes, table_budget)) return 0U;
+    if (output_.empty()) socket_wake_pending_ = true;
+    for (std::size_t i = 0U; i < count; ++i)
+        output_.push_back({std::move(frames[i].bytes), frames[i].revision});
+    bytes_ += bytes;
+    unsent_ += bytes;
+    lock.unlock();
     cursor_.revision = frames[count - 1U].revision;
     if (joined_) {
         live_->position_ = cursor_;
@@ -1337,12 +1362,12 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         // The table's frontier worker persists periodic ACKs. A watch's
         // delivery turn only stages them, so retention and fsync do not run here.
         StageAck(false);
-        if (batch_steps) {
-            const auto ready = WorkReadyChanges(slot.durable_watermark);
-            if (ready != 0U) {
-                *batch_steps = ready;
-                return true;
-            }
+    }
+    if (batch_steps) {
+        const auto ready = WorkReadyChanges(slot.durable_watermark);
+        if (ready != 0U) {
+            *batch_steps = ready;
+            return true;
         }
     }
     if (resync_) {
@@ -1454,22 +1479,27 @@ bool SlotWatch::WorkBatch() {
             start - measured_turn_end_).count()));
     Count(SlotDeliveryMetrics::kTurns);
     bool more = true;
+    bool tried_ready = false;
     std::size_t steps = 0U;
     while (steps < kDeliveryBatch) {
         if (metrics_) measured_wait_ = SlotDeliveryMetrics::kIdleNs;
         std::size_t batch_steps = 1U;
-        more = WorkStep(steps == 0U, &replay_budget, deadline, &batch_steps);
+        // A pending change can clear or a replay cursor can join during the
+        // turn. Try the ready prefix once, as soon as it becomes eligible.
+        const bool try_ready = !tried_ready && CanBatchReadyChanges();
+        more = WorkStep(steps == 0U, &replay_budget, deadline, try_ready ? &batch_steps : nullptr);
+        tried_ready |= try_ready;
         steps += batch_steps;
         if (!more) break;
         if (replay_budget == 0U) {
             Count(SlotDeliveryMetrics::kReplayLimit);
             break;
         }
-        if (steps == kDeliveryBatch) {
+        if (steps >= kDeliveryBatch) {
             Count(SlotDeliveryMetrics::kTurnStepLimit);
             break;
         }
-        if (steps % kClockCheckSteps == 0U && std::chrono::steady_clock::now() >= deadline) {
+        if ((batch_steps > 1U || steps % kClockCheckSteps == 0U) && std::chrono::steady_clock::now() >= deadline) {
             Count(SlotDeliveryMetrics::kTurnTimeLimit);
             break;
         }
