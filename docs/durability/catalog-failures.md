@@ -12,4 +12,4 @@ APPLY CATALOG commits each table creation, rename, swap or drop at its ordinary 
 
 A crash or I/O failure can leave a prefix of the table changes visible at the previous applied position. Resume from that position and replay the event. The receiver matches by epoch, so it preserves tables already created or moved by that event. The receiver refuses further replay if it cannot read a valid position record.
 
-Cross-table data commits through APPLY GROUP depend on an active commit-group owner and grouped WAL recovery. This build refuses APPLY GROUP before modifying any table.
+Chunkdb 2.0 refuses APPLY GROUP before modifying any table.

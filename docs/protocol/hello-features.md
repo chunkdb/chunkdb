@@ -32,3 +32,5 @@ The HELLO reply advertises the following capabilities.
 - `watch_channel`
 - `write_tags`
 - `block_value_lookup`
+
+Managed directories also advertise `quorum_failover` and include a group map in `replication`. [Replication group protocol](replication-group.md)

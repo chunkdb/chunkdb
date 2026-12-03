@@ -62,6 +62,7 @@ struct CatalogState;
 struct User;
 class ReadRightCheck;
 struct PendingLogin;
+struct ReplicationVoter;
 enum class Right : std::uint8_t;
 enum class ServerRight : std::uint8_t;
 
@@ -348,6 +349,8 @@ struct SessionState {
     // The logged-in user; empty when logins need no user.
     std::string user;
     ChannelBindings channel_bindings;
+    bool channel_bound_login = false;
+    std::shared_ptr<const ReplicationVoter> replication_peer{};
     // The incarnation of that user at login, also the incarnation of
     // `user_ticket` (UserRegistry::FindIncarnation).
     std::uint64_t user_incarnation = 0U;

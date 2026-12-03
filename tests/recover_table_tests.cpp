@@ -168,7 +168,11 @@ void WhileFenced(Engine& e, const std::string& state) {
         assert(describe.find("$8\r\nrevision\r\n_\r\n") != std::string::npos);
     }
     // Feature activation takes every table: a fenced one refuses it.
-    if (Retired(state)) assert(e.Run("ENABLE FEATURE 'slot_filters'").rfind(fenced, 0U) == 0U);
+    if (Retired(state)) {
+        assert(e.Run("ENABLE FEATURE 'slot_filters'").rfind(fenced, 0U) == 0U);
+        assert(e.Run("ENABLE FEATURE 'shared_durability_log'").starts_with(
+            "-ERR INVALID_ARGUMENT reason=feature_unavailable feature=shared_durability_log "));
+    }
     const auto read = e.Run("GET BLOCK 0 0 FROM realm");
     if (Retired(state)) {
         assert(read.rfind(fenced, 0U) == 0U && read.find("; run RECOVER TABLE realm\r\n") != std::string::npos);

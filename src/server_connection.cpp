@@ -341,14 +341,14 @@ bool ChunkServer::HandleClient(
     return false;
 }
 
-template bool ChunkServer::HandleClient<false, false>(decltype(ChunkServer::listen_socket_),
+template bool ChunkServer::HandleClient<false, false>(SocketHandle,
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
-template bool ChunkServer::HandleClient<true, false>(decltype(ChunkServer::listen_socket_),
+template bool ChunkServer::HandleClient<true, false>(SocketHandle,
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
 
-template bool ChunkServer::HandleClient<false, true>(decltype(ChunkServer::listen_socket_),
+template bool ChunkServer::HandleClient<false, true>(SocketHandle,
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
-template bool ChunkServer::HandleClient<true, true>(decltype(ChunkServer::listen_socket_),
+template bool ChunkServer::HandleClient<true, true>(SocketHandle,
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
 
 bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection) {
@@ -430,7 +430,7 @@ bool ChunkServer::DispatchClient(const std::shared_ptr<ServerConnection>& connec
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeResumedClientQueue, 0U);
             pending_clients_.push(PendingClient{.resumed = connection,
                 .statement = connection->record->statement,
-                .socket = static_cast<decltype(listen_socket_)>(connection->socket),
+                .socket = connection->socket,
                 .accepted_at = std::chrono::steady_clock::now()});
             connection->worker_queued = true;
             if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))

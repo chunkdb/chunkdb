@@ -1726,6 +1726,14 @@ class Parser {
                 Fail(Peek().column, "expected a feature name");
             return EnableFeature{.name = Take().text};
         }
+        if (Accept("replication")) {
+            Expect("hello");
+            const auto text = [&] {
+                if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted peer identity field");
+                return Take().text;
+            };
+            return ReplicationHello{text(), text(), text(), text()};
+        }
         if (Accept("show")) {
             if (Accept("connections")) return ShowConnections{};
             if (Accept("table")) {
@@ -1733,6 +1741,10 @@ class Parser {
                 return ShowTableStats{.table = Name("a table name")};
             }
             if (Accept("status")) return ShowStatus{};
+            if (Accept("replication")) {
+                Expect("group");
+                return ShowReplicationGroup{};
+            }
             if (Accept("applied")) {
                 Expect("catalog");
                 return ShowAppliedCatalog{};

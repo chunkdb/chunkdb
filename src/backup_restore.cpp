@@ -1654,6 +1654,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         if (!copied_manifest) throw std::runtime_error("restore copy is missing its data-directory manifest");
         auto directory_manifest = *copied_manifest;
         RequireOpenableFeatures(directory_manifest.features, AccessMode::kReadWrite);
+        if ((directory_manifest.features.incompat & kFeatureQuorumFailover) != 0U)
+            throw std::invalid_argument("ordinary restore cannot install managed replication membership");
         const auto old_directory_id = directory_manifest.data_dir_id;
         std::uint32_t archived_directory_features = 0U;
         if (archive_plan) {

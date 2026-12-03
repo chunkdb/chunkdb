@@ -23,6 +23,7 @@
 #include "chunkdb/logging.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
+#include "replication_group.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -676,10 +677,10 @@ void ChunkStore::AcquireProcessLock(bool allow_multiple_processes) {
             "failed to resolve data directory " + data_dir_.string() + ": " + ec.message());
     }
     std::filesystem::path lock_dir = resolved;
-    if (const auto root = data_dir_of(resolved); root.has_value()) {
-        lock_dir = *root;
-    }
+    const auto root = data_dir_of(resolved);
+    if (root) lock_dir = *root;
     process_lock_ = AcquireWriterLock(lock_dir, access_mode_, allow_multiple_processes);
+    if (root && access_mode_ == AccessMode::kReadWrite) RequireStandaloneMutation(*root);
 }
 
 void ChunkStore::ReleaseProcessLock() noexcept {

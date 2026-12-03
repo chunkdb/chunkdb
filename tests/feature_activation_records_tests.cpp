@@ -134,13 +134,19 @@ void RuntimeActivation() {
     auto root = *ReadDataDirManifest(dir.path()); root.features.incompat &= ~kFeatureActivation;
     Save(DataDirManifestPath(dir.path()), SerializeDataDirManifest(root));
     {
-        TableCatalog catalog(config);
-        try { (void)catalog.EnableFeature("table_lineage"); assert(false); }
+        auto catalog = std::make_shared<TableCatalog>(config);
+        try { (void)catalog->EnableFeature("table_lineage"); assert(false); }
         catch (const FeatureAdmissionError& error) {
             assert(error.reason() == "feature_required" && error.feature() == "feature_activation");
         }
-        assert(catalog.EnableFeature("feature_activation"));
-        assert(catalog.EnableFeature("table_lineage"));
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+        SessionState session;
+        (void)engine.Execute(session, "HELLO 3\r\n");
+        assert(engine.Execute(session, "ENABLE FEATURE 'shared_durability_log'\r\n").starts_with(
+            "-ERR INVALID_ARGUMENT reason=feature_unavailable feature=shared_durability_log "));
+        assert(!ReadFeatureActivationJournal(dir.path()));
+        assert(catalog->EnableFeature("feature_activation"));
+        assert(catalog->EnableFeature("table_lineage"));
     }
     test::ScopedTempDir fresh("chunkdb-feature-baseline"); config.data_dir = fresh.path();
     {

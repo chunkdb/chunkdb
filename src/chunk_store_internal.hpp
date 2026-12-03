@@ -41,6 +41,8 @@ struct ChunkIndexRecord;
 // Admit expected ownership and complete streamed shape before allocating bytes.
 [[nodiscard]] std::vector<std::uint8_t> LoadRecoveryTxnIntent(const std::filesystem::path& path,
     std::uint8_t expected_dims, const StoreId& expected_table_id);
+[[nodiscard]] std::map<ChunkCoord, std::uint64_t> ReadWalRollbackCuts(const std::filesystem::path& table,
+    const Geometry& geometry, const StoreId& epoch);
 
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,
     const StoreId& table_id, FeatureFlags features, const ChunkCoord& coord, std::uint64_t boundary,
@@ -105,6 +107,8 @@ inline constexpr std::size_t kWalFrameHeaderCrcSize = 4U;
 inline constexpr std::size_t kWalFrameTrailerSize = 4U;
 // A full-empty recovery frame emitted by collection, not a user mutation.
 inline constexpr std::uint16_t kWalFrameGc = 1U;
+// An ordinary native frame admitted by the table's shared durability log.
+inline constexpr std::uint16_t kWalFrameSharedDurability = 0x2U;
 // Record: type u8, size u32, then `size` body bytes.
 inline constexpr std::size_t kWalRecordHeaderSize = 1U + 4U;
 inline constexpr std::uint8_t kWalRecordSpan = 1U;

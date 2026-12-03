@@ -25,6 +25,9 @@ class StatementControl;
 class FeedSlotGroup;
 struct ConnectionRecord;
 struct ServerConnection;
+namespace server_detail {
+struct ParameterFrameProgress;
+}
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -40,28 +43,36 @@ struct FeedDeliveryTestHook {
         kBeforeQueuedStopScan, kAfterQueuedStopClaim, kBeforeStatementStart, kAfterStatementStartRefused,
         kAfterStatementQueued, kAfterFeedReplyQueue, kFeedInputBackpressure, kAfterRunningStopPublication,
         kBeforeReplyBufferWrite, kAfterReplyBufferWrite, kAfterBlockedReplyWrite, kAfterAuthReplyScheduled,
-        kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterStatementTrackerScan,
+        kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterPayloadCreditRefused, kAfterStatementTrackerScan,
+        kAfterInputReadRegistered,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
         kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
         kAfterSlotCancel, kAfterSlotSocketClose,
-        kBeforeListenerPublication, kAfterListenerPublication,
-        kAfterOrdinaryFeedBatch, // Passes the number of queued frames.
+        kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError, kBeforeListenerPoll,
+        kBeforeHandshakeDeadlineService,
         kBeforeIoPoll, // Passes the number of watch sockets polled.
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
         kAfterPipelineReleaseQueued,
-        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork };
+        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
+        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted,
+        kAfterOrdinaryFeedBatch }; // Passes the number of queued frames.
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     enum class OrdinaryFrameStage { kQueued, kSent };
     virtual bool ObserveOrdinaryFrames() const noexcept { return false; }
     virtual void ObserveOrdinaryFrame(OrdinaryFrameStage, std::uint64_t, std::chrono::steady_clock::time_point) noexcept {}
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
+    // The snapshot is valid for this call. Null marks a normal end of framing; a frame that times out or fails to parse sends no null.
+    virtual void ClientFrameProgress(std::uint64_t, const server_detail::ParameterFrameProgress*) {}
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
+    virtual std::size_t PlainSlotWriteLimit(std::size_t limit) const noexcept { return limit; }
     // Leave this reply pending without socket readiness so the deadline drives its next step.
     virtual bool HoldReplyWrite(std::uint64_t) { return false; }
     // Inject the socket error for this send attempt, or use the real syscall.
     virtual std::optional<int> PlainReplySendError(std::uint64_t, int) { return std::nullopt; }
+    virtual std::optional<int> ListenerPollError() { return std::nullopt; }
     virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
@@ -195,7 +206,7 @@ class FeedSlotGroup {
 
 // Socket operations only touch the bounded queue and control fields. A single
 // catch-up worker owns the archive and subscription, including their cleanup.
-class SlotWatch {
+class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
   public:
     struct Output {
         std::shared_ptr<const std::string> bytes;
@@ -254,12 +265,33 @@ class SlotWatch {
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
+    struct RetiredFeed {
+        std::shared_ptr<Table> table{};
+        std::unique_ptr<FeedSubscription> subscription{};
+    };
+    struct ArchiveOpen {
+        const std::shared_ptr<Table> table{};
+        const std::string name{};
+        const FeedPosition after{};
+        std::atomic<bool> ready{false};
+        std::optional<FeedArchiveReader> reader{};
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation{};
+        std::size_t budget = 0U;
+        std::exception_ptr error{};
+        std::chrono::steady_clock::duration elapsed{};
+        ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after,
+            std::shared_ptr<FeedArchiveReader::Continuation> continuation, std::size_t budget)
+            : table(std::move(table)), name(std::move(name)), after(after), continuation(std::move(continuation)), budget(budget) {}
+        void Read();
+    };
     // The server supplies these wakes at registration. Core-only users still
     // use FeedOptions::notify and need no socket transport.
     struct Notifier {
         virtual ~Notifier() = default;
         virtual void WakeSlotSocket(SlotWatch& slot) noexcept = 0;
         virtual void WakeSlotWork(const SlotWatch& slot, WorkSignal signal) noexcept = 0;
+        virtual void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<ArchiveOpen>& request) = 0;
+        virtual void RetireSlotFeed(std::list<RetiredFeed>& feed) noexcept = 0;
     };
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
     std::atomic<bool> takeover_ready_{false};
@@ -280,8 +312,14 @@ class SlotWatch {
     void Finish(std::optional<Output> control, FeedSlotGroup::End end = FeedSlotGroup::End::kLeave);
     void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
     void ReleaseMember() noexcept;
-    bool Work();
-    bool FlushAck(bool force);
+    static constexpr std::size_t kDeliveryBatch = 64U;
+    // True when the worker must schedule another turn without an external wake.
+    bool WorkBatch();
+    bool WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] bool OpenArchive();
+    void StageAck();
+    bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
     bool Progress(std::uint64_t durable_watermark);
     // Publishes or merges `pending_`, which the archive reader already
@@ -318,14 +356,14 @@ class SlotWatch {
         std::uint64_t schema_version;
         std::size_t size, receipt_bytes;
         std::shared_ptr<const FeedEntry> entry;
-        std::deque<Output> next;
+        std::list<Output> next;
         std::list<MutationReceipt> receipt;
         void Drop() noexcept { built = false; entry.reset(); next.clear(); receipt.clear(); }
     };
     void Build(Prepared& prepared) const;
     enum class Admission { kAdmitted, kWait, kBuild };
     // Sets left_head when this watch gave up the head of the pool queue.
-    Admission Admit(Prepared& prepared, bool& left_head);
+    Admission Admit(Prepared& prepared, bool& left_head, bool& wake_socket);
     // True when this watch was at the head of the pool queue.
     bool LeaveExcessQueue() noexcept;
     const std::shared_ptr<Table> table_;
@@ -353,7 +391,7 @@ class SlotWatch {
     bool member_finishing_ = false;
     FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
     std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};
-    std::deque<Output> output_;
+    std::list<Output> output_;
     std::size_t bytes_ = 0, unsent_ = 0;
     // The front of the unsent output charged to the pool: one frame above
     // the share, admitted only when nothing else was unsent.
@@ -361,10 +399,12 @@ class SlotWatch {
     bool queued_ = false;  // Worker-only; pool_->waiters itself is guarded by pool_->mutex.
     std::size_t quota_;
     std::uint64_t sent_, acknowledged_, written_;
+    std::uint64_t staged_ = 0U;
     std::list<MutationReceipt> receipts_;
     bool ack_expired_ = false;
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;
     // Worker-only fields.
+    bool batching_ = false;
     bool waiting_table_credit_ = false;
     bool waiting_pool_turn_ = false;
     bool resync_, joined_ = false;
@@ -372,7 +412,11 @@ class SlotWatch {
     FeedPosition cursor_;
     std::uint64_t join_ = 0, schema_ = 0;
     std::unique_ptr<FeedSubscription> live_;
+    // Reserve the retirement node at attach, before Finish can need it.
+    std::list<RetiredFeed> retirement_{1U};
     std::optional<FeedArchiveReader> archive_;
+    std::shared_ptr<FeedArchiveReader::Continuation> archive_continuation_{};
+    std::shared_ptr<ArchiveOpen> archive_open_{};
     std::shared_ptr<const FeedEntry> pending_;
     // `pending_` holds the chunks push this watch sends.
     bool projected_ = false;

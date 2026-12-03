@@ -83,9 +83,11 @@ const std::vector<std::string> kKinds = {"ping", "set_block", "get_block", "set_
 // The synthetic sample of the earlier test suite: rates are kept as given, so
 // integer and float rates both appear, as they may in a report.
 Value Sample(const std::string& build = "before", const std::string& mode = "relaxed", std::int64_t requests = 100,
-             std::int64_t clients = 2, std::int64_t keyspace = 64, std::int64_t seed = 1337, const Value& rate = I(100)) {
+             std::int64_t clients = 2, std::int64_t keyspace = 64, std::int64_t seed = 1337, const Value& rate = I(100),
+             std::string_view profile = {}) {
     Value rows = Value::Array();
     for (const std::string& scenario : kScenarios) {
+        if (profile == "fsync-wal-world" && scenario != "world") continue;
         Value mix = Value::Object();
         for (const std::string& kind : kKinds) {
             mix.Set(kind, I(0));
@@ -103,6 +105,9 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                          {"blocks_per_request", F(static_cast<double>(blocks) / static_cast<double>(requests))},
                          {"throughput_blocks_s", F(static_cast<double>(blocks) * r / static_cast<double>(requests))},
                          {"latency_ms", Obj({{"p50", F(0.25)}, {"p99", F(0.75)}})}}));
+        if (profile == "fsync-wal-world") {
+            rows.Items().back().Set("system", Obj({{"engine_wal_batch_flushes", I(requests)}}));
+        }
     }
     Value report = Obj({{"server_mode", S("spawn")},
                         {"requests", I(requests)},
@@ -174,7 +179,8 @@ struct Profile {
     bool gates;
 };
 const std::vector<Profile> kProfiles = {{"relaxed", "relaxed", 200000, 4, 2048, true},
-                                        {"fsync-wal", "fsync-wal", 5000, 16, 256, false}};
+                                        {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
+                                        {"fsync-wal-world", "fsync-wal", 5000, 16, 2048, true}};
 
 Value Samples(const std::vector<Value>& before, const std::vector<Value>& after) {
     return Obj({{"before", Value::Array(before)}, {"after", Value::Array(after)}});
@@ -192,7 +198,8 @@ Value Control(const std::vector<std::string>& wanted, std::int64_t runs, std::in
         Value samples = Obj({{"before", Value::Array()}, {"after", Value::Array()}});
         for (const std::string side : {"before", "after"}) {
             for (std::int64_t i = 0; i < runs; ++i) {
-                Value sample = Sample("before", profile.mode, profile.requests, clients, profile.keyspace, 1337 + i);
+                Value sample = Sample("before", profile.mode, profile.requests, clients, profile.keyspace, 1337 + i,
+                                      I(100), profile.name);
                 sample.Set("order", I(((i + 1) % 2 == 1) == (side == "before") ? 1 : 2));
                 At(samples, side).Append(sample);
             }
@@ -232,7 +239,7 @@ bc::Hooks FakeHooks(MainResult& result, const Value& after_rate) {
     hooks.run_once = [&result, after_rate](const bc::RunRequest& request) {
         result.calls.emplace_back(request.build_dir, request.seed, request.watch.value_or("<none>"));
         auto sample = Sample(request.build_dir, request.mode, request.requests, request.clients, request.keyspace,
-                             request.seed, request.build_dir == "after" ? after_rate : I(100));
+                             request.seed, request.build_dir == "after" ? after_rate : I(100), request.profile);
         At(sample, "report").Set("watch", S(request.watch.value_or("")));
         return sample;
     };
@@ -440,6 +447,24 @@ void TestReportOnlyExitZeroAndRelaxedDropExitOne() {
     result = RunMain({"--runs", "2", "--profiles", "relaxed"}, I(20));
     assert(result.status == 1);
     assert(Contains(result.out, "OVER BUDGET"));
+}
+
+void TestWalWorldProfileGatesThroughput() {
+    const MainResult result = RunMain({"--runs", "2", "--profiles", "fsync-wal-world", "--relaxed-concurrency", "8",
+                                       "--json", "-"}, I(80));
+    assert(result.status == 1 && result.calls.size() == 4U);
+    const Value report = bc::ParseJson(result.out);
+    const auto& profiles = At(report, "profiles").Items();
+    assert(profiles.size() == 1U);
+    const auto& profile = profiles.front();
+    assert(At(profile, "name").AsString() == "fsync-wal-world");
+    assert(At(profile, "durability_mode").AsString() == "fsync-wal");
+    assert(Num(At(profile, "clients")) == 16 && Num(At(profile, "server_workers")) == 16);
+    assert(Num(At(profile, "requests_per_run")) == 5000 && Num(At(profile, "keyspace_blocks_per_axis")) == 2048);
+    assert(Num(At(profile, "pipeline")) == 1);
+    const auto& rows = At(profile, "results").Items();
+    assert(rows.size() == 1U && At(rows.front(), "scenario").AsString() == "world");
+    assert(At(rows.front(), "verdict").AsString() == "OVER BUDGET");
 }
 
 void TestDefaultFifteenAlternatingPairsAndWatch() {
@@ -826,6 +851,53 @@ void TestRunOncePreservesRawOutputAndDetectsBinaryChanges() {
     std::filesystem::remove_all(directory);
 }
 
+void TestRunOnceWalWorldCommandAndValidation() {
+    const auto directory = TempDir();
+    bc::RunRequest request;
+    request.build_dir = "before";
+    request.mode = "fsync-wal";
+    request.requests = 5000;
+    request.clients = 16;
+    request.keyspace = 2048;
+    request.seed = 1337;
+    request.record_prefix = (directory / "fsync-wal-world-pair01-before").string();
+    request.profile = "fsync-wal-world";
+    auto run = std::make_shared<FakeRun>();
+    const Value report = At(Sample("before", "fsync-wal", 5000, 16, 2048, 1337, I(100), request.profile), "report");
+    run->stdout_text = bc::DumpJson(report);
+    const auto environment = [&] { return FakeEnvironment(run, {Hex64('b')}, {}); };
+    const auto sample = bc::RunOnce(request, environment());
+    assert(bc::PyEqual(At(sample, "report"), report));
+    assert(Option(run->command, "--server-mode", "") == "spawn");
+    assert(Option(run->command, "--tests", "") == "world");
+    assert(Option(run->command, "--durability-mode", "") == "fsync-wal");
+    assert(Option(run->command, "--requests", "") == "5000");
+    assert(Option(run->command, "--keyspace", "") == "2048");
+    assert(Option(run->command, "--clients", "") == "16");
+    assert(Option(run->command, "--server-workers", "") == "16");
+    assert(run->command.back() == "--system-stats");
+
+    const auto reject_stats = [&](const Value& invalid) {
+        run->stdout_text = bc::DumpJson(invalid);
+        assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),
+                        "requires a positive integer system.engine_wal_batch_flushes"));
+    };
+    Value invalid = report;
+    Row(invalid, 0).Erase("system");
+    reject_stats(invalid);
+    Row(invalid, 0).Set("system", Value::Object());
+    reject_stats(invalid);
+    for (const auto& flushes : {I(0), I(-1), F(1.5), S("42"), Value::Bool(true)}) {
+        At(Row(invalid, 0), "system").Set("engine_wal_batch_flushes", flushes);
+        reject_stats(invalid);
+    }
+
+    run->stdout_text = bc::DumpJson(At(Sample("before", "fsync-wal", 5000, 16, 2048), "report"));
+    assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),
+                    "Benchmark scenario set is incomplete or duplicated"));
+    std::filesystem::remove_all(directory);
+}
+
 void TestInvalidArgumentsFailBeforeMachineOrMeasurement() {
     for (const auto& options : std::vector<std::vector<std::string>>{{"--runs", "0"},
                                                                     {"--profiles", ""},
@@ -925,6 +997,7 @@ int main() {
     TestBuildMismatchAndBinaryMutationAreRejected();
     TestCommitTimeExperimentRequiresOptInAndDirection();
     TestReportOnlyExitZeroAndRelaxedDropExitOne();
+    TestWalWorldProfileGatesThroughput();
     TestDefaultFifteenAlternatingPairsAndWatch();
     TestSubscriberBudgetUsesMatchedWatchesAndControl();
     TestJsonAndMarkdownUseOneMeasurementSet();
@@ -938,6 +1011,7 @@ int main() {
     TestDamagedRenderMetadataIsRejectedBeforeMeasurement();
     TestNoiseFloorPreflightAndMissingReferenceDoNotMeasure();
     TestRunOncePreservesRawOutputAndDetectsBinaryChanges();
+    TestRunOnceWalWorldCommandAndValidation();
     TestInvalidArgumentsFailBeforeMachineOrMeasurement();
     TestPythonRandomStream();
     TestStatisticsMatchPython();

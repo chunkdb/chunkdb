@@ -1,13 +1,20 @@
 # Performance
 
-Recorded measurements describe their hardware, build, workload, and settings.
-Use them to understand that workload rather than predict another application's throughput.
+Measure throughput, latency, and memory with a workload that matches your chunkdb 2.0 deployment.
 
-## Recorded results
+## Measurement method
 
-[Measurement records](releases/PERFORMANCE_HISTORY.md) contain absolute throughput, latency, host details, and reproduction commands.
-The records distinguish direct storage calls from protocol requests and synced writes from relaxed writes.
-Each record names its date and build, and every record predates the 2.0 release: those marked before 2.0 or with legacy command syntax measure 0.1 and 1.x builds, the others development builds of 2.0.
+| Workload | Measurement |
+| --- | --- |
+| Protocol requests | Requests/s, blocks/s, and p50/p95/p99 latency for point, chunk, and mixed operations. |
+| Receive spinning | Requests/s, p50/p99 latency, and process CPU with and without receive spinning. |
+| Direct storage | Operations/s and latency for point reads and writes, whole chunks, and warm and cold access. |
+| Sparse writes | Writes/s, milliseconds per eviction, and warm-up RSS growth per resident chunk for each durability mode. |
+| Chunk scans | Page latency and elapsed time for warm and cold scans. |
+
+Record the build, hardware, filesystem, workload settings, durability mode, and repeat count. Report direct storage and protocol results separately. Keep concurrency, geometry, data, and cache settings fixed across repeats. For steady-state sparse writes, fill the cache before the timed window and report the actual eviction count with throughput. See [Benchmark commands and counters](../bench/README.md).
+
+Past runs are documented with their builds, settings, and results in the [performance measurement archive](releases/PERFORMANCE_HISTORY.md).
 
 ## Your workload
 
@@ -15,6 +22,7 @@ Cache size, chunk geometry, column widths, variable values, concurrency, and dur
 Test realistic coordinate distributions and data sizes when choosing settings.
 A sparse workload can exercise more filesystem entries and cold reads than a dense one.
 
-Per-table cache accounting adds one relaxed atomic read-modify-write when a cold load admits a chunk, one when a checkpoint or read-only refresh changes its charge, and one when eviction or another release destroys the cached instance. The accounting runs regardless of whether anyone requests stats. The `chunkdb_large_world_bench` scenarios `evict-load` and `sparse-writes` include these paths in their timed windows and report the table's charge before and after the window.
+Per-table cache accounting updates the charge with a relaxed atomic operation on admission, on a charge change during checkpoint or read-only refresh, and on release of the cached instance. The `chunkdb_large_world_bench` scenarios `evict-load` and `sparse-writes` include these paths and report the table's charge before and after the timed window.
+Warm-up process RSS also includes open WAL streams and memory retained by the allocator. Record both when sizing a cache.
 
 See [Server flags](SERVER_FLAGS.md), [Durability](DURABILITY_CONTRACT.md), and [Limitations](KNOWN_LIMITATIONS.md).

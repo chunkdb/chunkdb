@@ -296,7 +296,7 @@ std::optional<SlotWatch::Output> SlotWatch::Take(std::size_t room, bool terminal
     return result;
 }
 void SlotWatch::Sent(std::uint64_t revision) {
-    SentAt(revision, std::chrono::steady_clock::now());
+    SentAt(revision, options_.ack_timeout_ms ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{});
 }
 void SlotWatch::SentAt(std::uint64_t revision, std::chrono::steady_clock::time_point now) {
     std::lock_guard lock(mutex_);
@@ -481,6 +481,16 @@ void SlotWatch::SocketClosed() noexcept {
 bool SlotWatch::Finished() const { std::lock_guard lock(mutex_); return finished_; }
 bool SlotWatch::AckTimedOut() const { std::lock_guard lock(mutex_); return finished_ && ack_expired_; }
 void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
+    // Reserve the node while cancellation can still use the claim. The
+    // queue insertion after teardown is an allocation-free splice.
+    std::optional<std::list<Output>> terminal;
+    if (control) {
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotTerminalAllocation, 0U);
+        terminal.emplace();
+        control->terminal = true;
+        terminal->push_back(std::move(*control));
+    }
     if (end == FeedSlotGroup::End::kLeave && claim_)
         if (const auto group = claim_->group.lock()) (void)group->BeginLeave(claim_);
     // Archive/subscription destruction can enter table control; never do it
@@ -492,7 +502,15 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     prepared_.reset();
     (void)LeaveExcessQueue();  // The credit wake also serves the next waiter.
     archive_.reset();
-    live_.reset();
+    archive_continuation_.reset();
+    archive_open_.reset();
+    if (live_) {
+        if (const auto notifier = notifier_.lock()) {
+            retirement_.front().table = table_;
+            retirement_.front().subscription = std::move(live_);
+            notifier->RetireSlotFeed(retirement_);
+        } else live_.reset();
+    }
     claim_.reset();
     bool release_member;
     {
@@ -506,12 +524,12 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
             Release(bytes_ - excess, excess);
             output_.clear(); bytes_ = 0U;
         }
-        if (!cancelled_ && !takeover_ && control) {
-            control->terminal = true;
-            bytes_ += control->bytes->size();
-            unsent_ += control->bytes->size();
-            table_bytes_->fetch_add(control->bytes->size(), std::memory_order_acq_rel);
-            output_.push_back(std::move(*control));
+        if (!cancelled_ && !takeover_ && terminal) {
+            const auto size = terminal->front().bytes->size();
+            bytes_ += size;
+            unsent_ += size;
+            table_bytes_->fetch_add(size, std::memory_order_acq_rel);
+            output_.splice(output_.end(), *terminal);
         }
         ClearReceipts();
         if (!member_generation_.empty() && ack_expired_) end = FeedSlotGroup::End::kLeave;
@@ -526,17 +544,23 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     NotifyWork(WorkSignal::kCredit);
     NotifySocket();
 }
-bool SlotWatch::FlushAck(bool force) {
+void SlotWatch::StageAck() {
     std::uint64_t acknowledged;
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
-    if (!force && acknowledged <= written_) return true;
-    const bool member_handoff = force && !member_generation_.empty();
+    if (acknowledged <= std::max(written_, staged_)) return;
+    table_->StageClaimedFeedSlotAck(claim_, {start_.epoch, acknowledged});
+    staged_ = acknowledged;
+}
+bool SlotWatch::FlushAck() {
+    std::uint64_t acknowledged;
+    { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
+    const bool member_handoff = !member_generation_.empty();
     const FeedPosition position{start_.epoch, acknowledged};
     if (!member_handoff) table_->StageClaimedFeedSlotAck(claim_, position);
-    if (force && table_->ReadClaimedFeedSlotStatus(claim_).durable_watermark < acknowledged)
+    if (table_->ReadClaimedFeedSlotStatus(claim_).durable_watermark < acknowledged)
         table_->SyncClaimedFeedSlot(claim_);
     if (member_handoff) table_->PersistClaimedMemberAck(claim_, position, written_);
-    else table_->FlushClaimedFeedSlotAcks(claim_, force);
+    else table_->FlushClaimedFeedSlotAcks(claim_, true);
     written_ = table_->ReadClaimedFeedSlotStatus(claim_).position.revision;
     return acknowledged <= written_;
 }
@@ -587,7 +611,7 @@ void SlotWatch::Build(Prepared& prepared) const {
     if (options_.ack_timeout_ms && data) prepared.receipt.push_back({entry->position.revision, {}});
     prepared.receipt_bytes = prepared.receipt.size() * kReceiptBytes;
 }
-SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
+SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head, bool& wake_socket) {
     std::lock_guard lock(mutex_);
     if (cancelled_ || unwatch_ || ack_expired_ || takeover_) return Admission::kWait;
     const auto size = prepared.size, receipt_bytes = prepared.receipt_bytes;
@@ -659,13 +683,18 @@ SlotWatch::Admission SlotWatch::Admit(Prepared& prepared, bool& left_head) {
         for (auto& output : prepared.next) output.excess = true;
     }
     receipts_.splice(receipts_.end(), prepared.receipt);
-    output_.swap(prepared.next);
+    wake_socket = output_.empty();
+    output_.splice(output_.end(), prepared.next);
     bytes_ += size;
     unsent_ += size;
     return Admission::kAdmitted;
 }
 bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool filtered) {
-    { std::lock_guard lock(mutex_); if (!output_.empty()) return false; }
+    {
+        std::lock_guard lock(mutex_);
+        const auto limit = batching_ ? kDeliveryBatch : 1U;
+        if (output_.size() >= limit) return false;
+    }
     if (!prepared_ || prepared_->original != original || prepared_->schema != schema_ || prepared_->filtered != filtered) {
         // A different entry gives up this watch's place in the pool queue.
         if (LeaveExcessQueue()) NotifyWork(WorkSignal::kPoolTurn);
@@ -676,9 +705,10 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
         Build(*prepared_);
     }
     if (!prepared_->send) { prepared_.reset(); return true; }
+    bool wake_socket = false;
     for (;;) {
         bool left_head = false;
-        const auto admission = Admit(*prepared_, left_head);
+        const auto admission = Admit(*prepared_, left_head, wake_socket);
         if (left_head) NotifyWork(WorkSignal::kPoolTurn); // The next waiter may proceed.
         if (admission == Admission::kAdmitted) break;
         if (admission == Admission::kWait) return false;
@@ -698,7 +728,9 @@ bool SlotWatch::Publish(const std::shared_ptr<const FeedEntry>& original, bool f
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kSchema) schema_ = schema_version;
     if (kind == FeedEntry::Kind::kChange || kind == FeedEntry::Kind::kChunks || kind == FeedEntry::Kind::kProgress)
         next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
-    NotifySocket();
+    // Once the queue is ready, I/O can pull it even if the next step waits
+    // for a table lease or a WAL read. Additional ready frames share this wake.
+    if (wake_socket) NotifySocket();
     return true;
 }
 bool SlotWatch::Progress(std::uint64_t durable_watermark) {
@@ -719,7 +751,56 @@ bool SlotWatch::Progress(std::uint64_t durable_watermark) {
     entry->position = position;
     return Publish(entry);
 }
-bool SlotWatch::Work() {
+void SlotWatch::ArchiveOpen::Read() {
+    const auto opening = std::chrono::steady_clock::now();
+    try {
+        reader.emplace(table->ReadFeedArchiveForSlot(name, after));
+        reader->ContinueFrom(std::move(continuation), table->slot_continuation_bytes_, budget);
+    } catch (const std::exception&) { error = std::current_exception(); }
+    continuation.reset();
+    elapsed = std::chrono::steady_clock::now() - opening;
+    ready.store(true, std::memory_order_release);
+}
+bool SlotWatch::OpenArchive() {
+    if (!archive_open_) {
+        // The request has neither a watch nor a claim. A slow open must
+        // not keep a disconnected slot attached to its old owner.
+        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_, std::move(archive_continuation_),
+            std::min(budget(), live_->buffer_bytes()));
+        if (const auto notifier = notifier_.lock()) {
+            notifier->QueueSlotArchive(*this, archive_open_);
+            return false;
+        }
+        archive_open_->Read();
+    }
+    if (!archive_open_->ready.load(std::memory_order_acquire)) return false;
+    auto opened = std::move(archive_open_);
+    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (opened->error) std::rethrow_exception(opened->error);
+    archive_ = std::move(opened->reader);
+    auto elapsed = opened->elapsed;
+    if (auto* hook = hook_.load(std::memory_order_acquire)) {
+        hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveAdopted, static_cast<std::size_t>(work_token_));
+        elapsed = hook->ArchiveOpenElapsed(elapsed);
+    }
+    if (std::exchange(archive_after_live_resync_, false)) {
+        LogFeedSlotDiagnostic([&] {
+            LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
+                {{"slot", claim_->name}, {"cursor", std::to_string(cursor_.revision)},
+                 {"live", std::to_string(join_)}, {"durable", std::to_string(archive_->through().revision)}});
+        });
+    }
+    if (elapsed >= kSlowFeedSlotOperation) {
+        LogFeedSlotDiagnostic([&] {
+            LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot archive reader was slow to open",
+                {{"slot", claim_->name}, {"ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())}});
+        });
+    }
+    if (Filtered())
+        archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
+    return true;
+}
+bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
     bool cancelled, unwatch, takeover, admitted, expired;
     {
         std::lock_guard lock(mutex_);
@@ -727,34 +808,31 @@ bool SlotWatch::Work() {
         admitted = active_ || member_reply_sent_;
     }
     if (takeover) {
-        if (!FlushAck(true)) return false;
+        if (!FlushAck()) return false;
         Finish(std::nullopt);
         return true;
     }
     if (cancelled) {
         if (!member_generation_.empty()) {
-            if (admitted && !FlushAck(true)) return false;
+            if (admitted && !FlushAck()) return false;
             const auto end = !admitted ? FeedSlotGroup::End::kAbandon
                 : (unwatch || expired) ? FeedSlotGroup::End::kLeave
                 : Rebalancing() ? FeedSlotGroup::End::kRejoin : FeedSlotGroup::End::kDisconnect;
             Finish(std::nullopt, end);
             return true;
         }
-        std::uint64_t acknowledged;
-        { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
-        if (acknowledged > written_)
-            table_->StageClaimedFeedSlotAck(claim_, {start_.epoch, acknowledged});
+        StageAck();
         Finish(std::nullopt);
         return true;
     }
     if (unwatch) {
-        if (!FlushAck(true)) return false;
+        if (!FlushAck()) return false;
         Finish(Output{std::make_shared<const std::string>(Protocol::SimpleString("OK")), {}, false, true});
         return true;
     }
     const auto now = std::chrono::steady_clock::now();
     if (ExpireAckDeadline(now)) {
-        if (!FlushAck(true)) return false;
+        if (!FlushAck()) return false;
         Finish(Output{std::make_shared<const std::string>(Protocol::Error("TIMEOUT", "oldest mutation was not acknowledged",
             {{"reason", "ack_timeout"}})), {}, true, false});
         return true;
@@ -762,7 +840,7 @@ bool SlotWatch::Work() {
     if (const auto group = claim_->group.lock()) {
         (void)group->Refresh(now);
         if (Rebalancing()) {
-            if (!FlushAck(true)) return false;
+            if (!FlushAck()) return false;
             std::string push = ">3\r\n";
             Protocol::AppendBulk(push, "rebalance");
             Protocol::AppendBulk(push, StoreIdHex(start_.epoch));
@@ -773,7 +851,12 @@ bool SlotWatch::Work() {
         }
     }
     const auto slot = table_->ReadClaimedFeedSlotStatus(claim_);
-    FlushAck(false);
+    if (stage_ack) {
+        written_ = slot.position.revision;
+        // The table's frontier worker persists periodic ACKs. A watch's
+        // delivery turn only stages them, so retention and fsync do not run here.
+        StageAck();
+    }
     if (resync_) {
         auto entry = std::make_shared<FeedEntry>();
         entry->kind = FeedEntry::Kind::kResync;
@@ -800,39 +883,29 @@ bool SlotWatch::Work() {
     if (!joined_) {
         if (!archive_) {
             if (slot.durable_watermark <= cursor_.revision) return Progress(slot.durable_watermark) || changed;
-            const auto opening = std::chrono::steady_clock::now();
-            archive_.emplace(table_->ReadClaimedFeedArchive(claim_, cursor_));
-            auto elapsed = std::chrono::steady_clock::now() - opening;
-            if (const auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->ArchiveOpenElapsed(elapsed);
-            if (std::exchange(archive_after_live_resync_, false)) {
-                LogFeedSlotDiagnostic([&] {
-                    LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
-                        {{"slot", claim_->name}, {"cursor", std::to_string(cursor_.revision)},
-                         {"live", std::to_string(join_)}, {"durable", std::to_string(archive_->through().revision)}});
-                });
-            }
-            if (elapsed >= kSlowFeedSlotOperation) {
-                LogFeedSlotDiagnostic([&] {
-                    LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot archive reader was slow to open",
-                        {{"slot", claim_->name}, {"ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())}});
-                });
-            }
-            // The reader keeps only what this watch sends, so its budget
-            // counts the frames this watch sends.
-            if (Filtered())
-                archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
+            if (!OpenArchive()) return changed;
             changed = true;
         }
         if (!pending_) {
             // Decoding stops once the frame of an archived change would
             // exceed the table budget Admit applies.
             archive_->SetEntryBudget(budget());
-            pending_ = archive_->Next();
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, static_cast<std::size_t>(work_token_));
+            pending_ = archive_->ScanNext(replay_budget, deadline);
+            if (!pending_ && replay_budget && *replay_budget == 0U) {
+                if (auto* hook = hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kSlotReplayYield, static_cast<std::size_t>(work_token_));
+                return true;
+            }
         }
         if (pending_) return Deliver(Filtered()) || changed;
         cursor_ = archive_->through();
-        archive_.reset();
         joined_ = cursor_.revision >= join_;
+        // Short of the live join point, the next reader starts here and
+        // continues this one: its chunks need not replay their WAL again.
+        if (!joined_) archive_continuation_ = archive_->FinishPass();
+        archive_.reset();
         return true;
     }
     if (!pending_) pending_ = live_->Next();
@@ -853,6 +926,8 @@ bool SlotWatch::Work() {
     if (pending_->position.revision > slot.durable_watermark) {
         // The pending entry is already read from the live ring. Progress
         // may cover the processed prefix, with any merged pushes sent first.
+        if (auto* hook = hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kSlotWaitingForDurable, 0U);
         return Progress(slot.durable_watermark) || changed;
     }
     return Deliver(false) || changed;
@@ -903,7 +978,25 @@ bool SlotWatch::FlushMerge() {
     merged_.reset();
     return true;
 }
-bool SlotWatch::WorkStep() {
+bool SlotWatch::WorkBatch() {
+    // CHUNKS keeps one queued push so its lag-driven merge still observes
+    // the same unsent-output boundary.
+    batching_ = !options_.chunks;
+    std::size_t replay_budget = kDeliveryBatch;
+    constexpr auto kTurnTime = std::chrono::microseconds(250);
+    constexpr std::size_t kClockCheckSteps = 8U;
+    const auto deadline = std::chrono::steady_clock::now() + kTurnTime;
+    bool more = true;
+    for (std::size_t step = 0U; step < kDeliveryBatch; ++step) {
+        more = WorkStep(step == 0U, &replay_budget, deadline);
+        if (!more || replay_budget == 0U ||
+            ((step + 1U) % kClockCheckSteps == 0U && std::chrono::steady_clock::now() >= deadline)) break;
+    }
+    batching_ = false;
+    return more;
+}
+bool SlotWatch::WorkStep() { return WorkStep(true, nullptr, std::chrono::steady_clock::time_point::max()); }
+bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
     progress_wait_.reset();
     waiting_table_credit_ = false;
     waiting_pool_turn_ = false;
@@ -958,7 +1051,7 @@ bool SlotWatch::WorkStep() {
         }
         finish_failure(code, error.what(), error);
     };
-    try { return Work(); }
+    try { return Work(stage_ack, replay_budget, deadline); }
     catch (const FeatureRecoveryRequiredError& error) { finish_failure("INTERNAL", error.what(), error); }
     catch (const MigrationRecoveryRequiredError& error) { finish_failure("INTERNAL", kMigrationRecoveryRequiredMessage, error); }
     catch (const TableNotFoundError& error) { fail("NO_TABLE", error); }

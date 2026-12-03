@@ -133,6 +133,7 @@ add_library(chunkdb_core STATIC
     src/chunk_vars.cpp
     src/feature_flags.cpp
     src/feature_activation_records.cpp
+    src/replication_group.cpp
     src/file_layout.cpp
     src/geometry.cpp
     src/lifecycle_log.cpp
@@ -185,6 +186,7 @@ add_library(chunkdb_core STATIC
     src/wal_stream_pool.cpp
     src/wal_durability_pin.cpp
     src/wal_writer.cpp
+    src/shared_durability_log.cpp
     src/world_read.cpp
     src/world_read_3d.cpp
     src/zrle.cpp
@@ -325,7 +327,9 @@ target_compile_definitions(chunkdb_server_bench_lib PRIVATE
 add_executable(chunkdb_chunk_map_bench bench/chunk_map_bench.cpp)
 target_link_libraries(chunkdb_chunk_map_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 add_dependencies(chunkdb_chunk_map_bench chunkdb_bench_metadata)
-target_include_directories(chunkdb_chunk_map_bench PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(chunkdb_chunk_map_bench PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(chunkdb_chunk_map_bench PRIVATE
     CHUNKDB_BENCH_BUILD_TYPE="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>")
 
@@ -832,6 +836,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feature_activation_records COMMAND chunkdb_feature_activation_records_test)
     set_tests_properties(feature_activation_records PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_group_test tests/replication_group_tests.cpp)
+    target_link_libraries(chunkdb_replication_group_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_group_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_group COMMAND chunkdb_replication_group_test)
+    chunkdb_add_crash_test(replication_group_crash chunkdb_replication_group_test --crash)
+    set_tests_properties(replication_group replication_group_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -987,6 +998,12 @@ if(CHUNKDB_BUILD_TESTS)
     add_executable(chunkdb_wal_group_commit_test tests/wal_group_commit_tests.cpp)
     target_link_libraries(chunkdb_wal_group_commit_test PRIVATE chunkdb_core)
     add_test(NAME wal_group_commit COMMAND chunkdb_wal_group_commit_test)
+
+    add_executable(chunkdb_shared_durability_log_test tests/shared_durability_log_tests.cpp)
+    target_link_libraries(chunkdb_shared_durability_log_test PRIVATE chunkdb_core)
+    add_test(NAME shared_durability_log COMMAND chunkdb_shared_durability_log_test)
+    chunkdb_add_crash_test(shared_durability_log_crash chunkdb_shared_durability_log_test --crash)
+    set_tests_properties(shared_durability_log_crash PROPERTIES TIMEOUT 300)
 
     add_executable(
         chunkdb_security_regression_test
@@ -1534,6 +1551,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_expiry_test
         chunkdb_expr_test
         chunkdb_feature_activation_records_test
+        chunkdb_replication_group_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1594,6 +1612,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_server_slots_process_test
         chunkdb_server_slots_protocol_test
         chunkdb_server_socket_test
+        chunkdb_shared_durability_log_test
         chunkdb_shared_file_input_test
         chunkdb_shared_mutex_first_use_test
         chunkdb_snapshot_generation_linger_test
@@ -1690,6 +1709,7 @@ if(CHUNKDB_BUILD_TESTS)
         feed_migrations_fence
         migrations_records
         feature_activation_records
+        replication_group
         migrations_engine
         feed_slot_records
         feed_archive_reader
@@ -1778,6 +1798,7 @@ if(CHUNKDB_BUILD_TESTS)
         wal_recovery_scenarios
         wal_checkpoint_cycle
         wal_group_commit
+        shared_durability_log
         world_ops
         world_ops_regression
         version_clock

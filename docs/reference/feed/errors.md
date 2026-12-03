@@ -18,7 +18,7 @@
 | INVALID_ARGUMENT reason=slot_generation | The ACK generation is missing or mismatches the member's watch, or an ACK for a manual watch includes a generation. | Use the generation supplied by the current member watch. |
 | NO_TABLE | The table is absent, inaccessible, or dropped, or while watching you lost READ on it, or ADMIN on `*` that your watch of a slot you do not own needs (sent best-effort before the connection closes). | Check the table and access. |
 | OUT_OF_RANGE | A single slot change or schema event, as the slot's filters send it and with its ACK TIMEOUT record when set, is larger than the table's `feed_buffer_bytes`. | Increase feed_buffer_bytes before reconnecting. |
-| OUT_OF_RANGE | An older slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
+| OUT_OF_RANGE | The slot file has insufficient space to record the first authenticated watch's user name. | Free room in the table's slot records before attaching. |
 | PERMISSION_DENIED | A user with table access lacks ADMIN for slot creation or removal, or watching another user's slot or taking over another user's watch requires ADMIN on `*`. | Request access. |
 | PERMISSION_DENIED | WATCH CATALOG lacks both MONITOR and ADMIN on `*`. Losing that access or losing MANAGES USERS on a catalog watch that shows users ends the watch with best-effort `reason=watch_access_lost` before the connection closes. | Check `right` and `table`, then request access. |
 | PROTOCOL | You send another statement while streaming. | Use a separate connection. |

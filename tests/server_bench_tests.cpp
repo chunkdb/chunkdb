@@ -1290,6 +1290,52 @@ void TestSystemStatsMatchThreadLifetimes() {
     assert(stats == expected);
 }
 
+void TestSystemStatsWalWritesPerFlush() {
+    using chunkdb::server_bench::SystemSample;
+    using chunkdb::server_bench::SystemStatsBetween;
+    SystemSample start;
+    SystemSample end;
+    const auto ratio = [&](std::string_view key) {
+        for (const auto& [name, value] : SystemStatsBetween(start, end, 3880U)) {
+            if (name == key) return value;
+        }
+        return std::string{};
+    };
+    assert(ratio("engine_wal_writes_per_flush").empty());
+    assert(ratio("engine_wal_changed_writes_per_sync").empty());
+    start.engine.emplace().wal_batch_flushes = 20000U;
+    end.engine.emplace().wal_batch_flushes = 20000U;
+    assert(ratio("engine_wal_writes_per_flush").empty());
+    end.engine->wal_batch_flushes += 3597U;
+    assert(ratio("engine_wal_writes_per_flush") == "1.079");
+    start.engine->wal_batch_syncs = end.engine->wal_batch_syncs = 12U;
+    start.engine->wal_batch_synced_updates = end.engine->wal_batch_synced_updates = 13U;
+    assert(ratio("engine_wal_changed_writes_per_sync").empty());
+    end.engine->wal_batch_syncs += 2U;
+    end.engine->wal_batch_synced_updates += 9U;
+    assert(ratio("engine_wal_changed_writes_per_sync") == "4.500");
+}
+
+void TestNoOpWritesDoNotInflateWalSharing() {
+    using namespace chunkdb::server_bench;
+    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "world",
+                                 "--durability-mode", "fsync-wal", "--chunk-blocks", "1", "--keyspace", "1",
+                                 "--clients", "16", "--server-workers", "16", "--requests", "48", "--system-stats"});
+    // The fill seeds a zero block. Each client reads twice and then writes the
+    // same nonzero value to that block. Only the first write stages a mutation.
+    const auto report = Run(args);
+    assert(report.results.size() == 1U && report.results.front().completed_requests == 48U);
+    const auto& stats = report.results.front().system_stats;
+    const auto has = [&](std::string name, std::string value) {
+        return std::find(stats.begin(), stats.end(), std::pair{std::move(name), std::move(value)}) != stats.end();
+    };
+    assert(has("engine_wal_batch_flushes", "1"));
+    assert(has("engine_wal_writes_per_flush", "16.000"));
+    assert(has("engine_wal_batch_syncs", "1"));
+    assert(has("engine_wal_batch_synced_updates", "1"));
+    assert(has("engine_wal_changed_writes_per_sync", "1.000"));
+}
+
 // --system-stats adds window counters and server close time alongside the
 // per-scenario --report-cpu fields when both flags are enabled.
 void TestSystemStats() {
@@ -1310,6 +1356,7 @@ void TestSystemStats() {
     };
     args.system_stats = true;
     args.report_cpu = true;
+    args.durability_mode = "fsync-wal";
     const auto report = chunkdb::server_bench::Run(args);
     assert(report.results.size() == 1U && report.server_close_s && *report.server_close_s >= 0.0);
     const auto& stats = report.results[0].system_stats;
@@ -1320,8 +1367,16 @@ void TestSystemStats() {
     };
     for (const char* name : {"window_s", "engine_checkpoints", "engine_version_clock_extensions",
                              "engine_version_clock_wait_s", "sampler_max_gap_ms", "requests_over_100ms",
-                             "requests_over_100ms_s"})
+                             "requests_over_100ms_s", "engine_wal_batch_flushes", "engine_wal_writes_per_flush"})
         assert(value(name));
+    std::size_t completed_writes = 0U;
+    for (const auto& [request, count] : report.results[0].request_mix) {
+        if (request == "set_block" || request == "set_chunk") completed_writes += count;
+    }
+    const auto flushes = std::stod(*value("engine_wal_batch_flushes"));
+    const auto ratio = *value("engine_wal_writes_per_flush");
+    assert(completed_writes > 0U && flushes > 0.0);
+    assert(std::abs(std::stod(ratio) - static_cast<double>(completed_writes) / flushes) < 0.00051);
 #ifndef _WIN32
     assert(value("process_cpu_user_s") && value("process_voluntary_switches") && value("process_max_rss_kib_end"));
 #endif
@@ -1331,10 +1386,12 @@ void TestSystemStats() {
     for (const auto& [key, number] : stats) assert(!key.empty() && !number.empty() && number.find_first_not_of("-0123456789.") == std::string::npos);
     const auto json = chunkdb::server_bench::RenderJsonReport(report);
     assert(json.find("\"system\":{\"window_s\":") != std::string::npos);
+    assert(json.find("\"engine_wal_writes_per_flush\":" + ratio) != std::string::npos);
     assert(json.find("\"server_close_s\":") != std::string::npos);
     assert(json.find("},\"cpu_s\":") != std::string::npos);
     const auto human = chunkdb::server_bench::RenderHumanReport(report);
     assert(human.find("System: window_s=") != std::string::npos);
+    assert(human.find("engine_wal_writes_per_flush=" + ratio) != std::string::npos);
     assert(human.find("report_only server_close_s=") != std::string::npos);
     assert(human.find("CPU: process_s=") != std::string::npos);
 
@@ -2323,6 +2380,8 @@ int main(int argc, char** argv) {
     TestSpawnModeReportsDurability();
     TestSystemSamplerGaps();
     TestSystemStatsMatchThreadLifetimes();
+    TestSystemStatsWalWritesPerFlush();
+    TestNoOpWritesDoNotInflateWalSharing();
     TestSystemStats();
     TestShortGridMixAndClippedAreas();
     TestEveryScenario();

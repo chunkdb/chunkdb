@@ -1,5 +1,7 @@
 # Known limitations
 
+These limits apply to chunkdb 2.0.
+
 ## Queries and transactions
 
 - CQL has no joins. [Lookups by value](RELATED_DATA.md#look-up-blocks-by-value) can use fixed-width or text and bytes prefix indexes. CREATE INDEX pauses table admission when it starts capturing writes and when it publishes the index. Reads and writes can run during the scan.
@@ -9,7 +11,7 @@
 
 ## Filesystem and durability
 
-- One writer process owns a data directory. Keep it on a local filesystem. The writer uses `flock` on Linux and macOS and an exclusive file handle on Windows. A shared filesystem must enforce those locks across hosts. The retained heartbeat identifies the last exclusive writer and its age is diagnostic. See [Writer ownership](durability/writer-ownership.md#writer-ownership).
+- One writer process owns a data directory. Chunkdb does not shard data across servers or coordinate writes across independent writers. Keep the directory on a local filesystem. A shared filesystem must enforce writer locks across hosts. See [Writer ownership](durability/writer-ownership.md#writer-ownership).
 - In relaxed mode, a crash or power loss can lose acknowledged ordinary writes. A successful FLUSH WAL makes earlier acknowledged writes durable, and a successful transaction COMMIT is durable in every mode. The filesystem and device must honor the required sync and atomic publication operations. See [Durability](DURABILITY_CONTRACT.md).
 - A `--read-only` server loads the tables, schemas, and users at startup. Its reads can fail while a writer is changing a table. Restart it to pick up metadata changes. See [Read-only mode](SERVER_FLAGS.md#read-only).
 - SWAP TABLES requires atomic directory exchange on Linux and macOS. On Windows it requires the exclusive writer lock, and a writer restart finishes an interrupted swap before serving either name. See [Tables](reference/tables/table-names.md).
@@ -23,7 +25,8 @@
 
 - Live watches retain bounded history and can require a resync. Durable slots also have a retention limit, 1 GiB per slot by default. A lost slot requires rebuilding consumer state and recreating the slot. See [Change feed](CHANGE_FEED.md).
 - Compacting tombstones forgets retained empty chunk identities and raises the deletion floor. `SCAN CHUNKS SINCE` below that floor returns `RESYNC_REQUIRED`, and the scan consumer must rebuild its view. Resume from a durable slot depends on the slot's retained history, which compaction leaves intact. See [Tombstones](reference/chunks/tombstones.md#tombstones).
-- `WATCH table REPLICATION` streams one table from live history. Applications forward commit and progress pushes to a single follower table with APPLY and handle schema and maintenance events separately. Each server provides its own durability guarantees. See [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication) and [APPLY](reference/feed/apply.md#apply).
+- Replication is asynchronous and per table. A relay forwards commit and progress pushes from WATCH REPLICATION to APPLY in order. Stop on a gap in the stream, a `resync`, an unsupported state-changing push such as schema or maintenance, or any APPLY error. Forwarding a later commit or progress push can advance the follower past missing changes. APPLY CATALOG reconciles follower names and epochs. APPLY GROUP is unavailable. See [Operate a follower table](REPLICATION.md) and [APPLY](reference/feed/apply.md#apply).
+- Chunkdb has no automatic election, synchronous replication, or quorum acknowledgements. Managed replication groups support bootstrap and authenticated peer admission, with writes and elections fenced. On standalone servers, stop and fence the former primary before manually promoting a follower with PROMOTE TABLE. A promoted follower can be missing writes acknowledged by the former primary. See [Replication group membership](reference/server/replication-group.md) and [Replication and loss of a primary](durability/primary-loss.md#replication-and-loss-of-a-primary).
 
 ## Connections and logging
 
@@ -32,4 +35,3 @@
 - Channel binding needs TLS to reach the chunkdb server. If a load balancer terminates TLS, the server cannot require channel binding for those clients. A certificate whose signature has no single hash, such as Ed25519, needs TLS 1.3 and `tls-exporter` for channel binding. See [TLS](SERVER_FLAGS.md#tls).
 - The server accepts the binary PROXY protocol v2 header. See [PROXY protocol](SERVER_FLAGS.md#proxy-protocol).
 - Native Windows builds use MSYS2 UCRT64 on Windows 10 or later. See [Windows native](WINDOWS_NATIVE.md).
-- [APPLY CATALOG](reference/feed/apply.md#apply-catalog) reconciles follower table names and epochs. Cross-table group replay remains unavailable.

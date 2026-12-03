@@ -792,6 +792,7 @@ void TestCatalogReplacesEpochInCoalescedAlter() {
 void TestApplyCatalog() {
     Server primary("chunkdb-catalog-source");
     Server follower("chunkdb-catalog-target");
+    assert(!primary.catalog->replication_group() && !follower.catalog->replication_group());
     const std::string epoch(32U, '7');
     const std::string another(32U, '8');
     const auto create = "CREATE TABLE t (n u8 DEFAULT 3 CHECK (n < 10), at u64 DEFAULT COMMIT_TIME, "

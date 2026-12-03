@@ -156,6 +156,9 @@ void TestRelaxedGroupCommitThreshold() {
         store.SetBlockBits(0, 0, MakeBits(4));
         assert(std::filesystem::exists(wal_path));
         assert(std::filesystem::file_size(wal_path) > 0);
+        const auto stats = store.RuntimeStats();
+        assert(stats.wal_batch_flushes == 1U);
+        assert(stats.wal_batch_syncs == 0U && stats.wal_batch_synced_updates == 0U);
     }
 
     RemoveAllWithRetry(data_dir);

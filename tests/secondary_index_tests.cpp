@@ -76,8 +76,8 @@ struct TableIndexTestAccess {
         std::lock_guard lock(large->mutex);
         action();
     }
-    static void BeforeCacheWait(ChunkStore& store, const std::function<void()>* hook) {
-        store.cache_lock_wait_.before_wait_for_tests.store(hook, std::memory_order_release);
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
     }
     static void WithEvictionRegistry(ChunkStore& store, const std::function<void()>& action) {
         std::shared_lock registry(store.resources_->stores_mutex_);
@@ -1825,12 +1825,19 @@ void IndexedLookupConcurrentPublication() {
     } hook{fixture.engine, writer};
     fixture.engine.SetHookForTests(&hook);
     const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    const std::string rectangle = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
     assert(fixture.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
-    assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7")
-        .starts_with("-ERR BUSY reason=index_changed "));
+    assert(fixture.Run(rectangle).starts_with("-ERR BUSY reason=index_changed "));
+    for (const auto* hello : {"HELLO 3\r\n", "HELLO 3 WITH block_value_lookup=false\r\n"}) {
+        SessionState reader;
+        assert(fixture.engine.Execute(reader, hello).starts_with("%"));
+        assert(fixture.engine.Execute(reader, rectangle + "\r\n").starts_with("*"));
+        assert(fixture.engine.Execute(reader, rectangle + " ALLOW SCAN\r\n")
+            .starts_with("-ERR BUSY reason=index_changed "));
+    }
     fixture.engine.SetHookForTests(nullptr);
-    assert(hook.writes == 2U);
-    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    assert(hook.writes == 4U);
+    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*5\r\n"));
 }
 
 void IndexedLookupChunkReadBound() {
@@ -2340,8 +2347,10 @@ void DropCancelsColdIndexLoad() {
     locked.wait();
     std::promise<void> waiting;
     auto registered = waiting.get_future();
-    const std::function<void()> hook = [&] { waiting.set_value(); };
-    TableIndexTestAccess::BeforeCacheWait(*store, &hook);
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiting.set_value();
+    };
+    TableIndexTestAccess::SetCacheLockHook(*store, &hook);
     SessionState builder;
     assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
     auto create = std::async(std::launch::async,
@@ -2353,7 +2362,7 @@ void DropCancelsColdIndexLoad() {
     blocker.join();
     assert(drop.get() == "+OK\r\n");
     assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
-    TableIndexTestAccess::BeforeCacheWait(*store, nullptr);
+    TableIndexTestAccess::SetCacheLockHook(*store, nullptr);
     assert(contended && cancelled_while_locked);
     assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
 }

@@ -22,6 +22,7 @@ namespace chunkdb {
 using namespace server_detail;
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr std::size_t kSlotWriteBytes = 64U * 1024U;
 
 bool WouldBlock(int error) {
 #ifdef _WIN32
@@ -150,6 +151,8 @@ FeedIo::~FeedIo() {
     Stop();
 }
 void FeedIo::Start() {
+    for (std::size_t i = 0U; i < archive_threads_.size(); ++i)
+        archive_threads_[i] = std::thread([this, i] { OpenSlotArchives(i); });
     catchup_thread_ = std::thread([this] { CatchUp(); });
     thread_ = std::thread([this] { Run(); });
 }
@@ -167,6 +170,13 @@ void FeedIo::Stop() {
     if (catchup_thread_.joinable()) catchup_thread_.join();
     if (auto* hook = hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kAfterCatchUpJoin, 0U);
+    {
+        std::lock_guard lock(archive_mutex_);
+        archive_stop_ = true;
+        archive_jobs_.clear();
+    }
+    archive_cv_.notify_all();
+    for (auto& worker : archive_threads_) if (worker.joinable()) worker.join();
 }
 void FeedIo::WakeCatchUp() noexcept {
     // A skipped signal precedes the worker's clear, so its next scan sees it.
@@ -203,6 +213,67 @@ void FeedIo::WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) n
         signal = !std::exchange(catchup_pending_, true);
     }
     if (signal) catchup_cv_.notify_one();
+}
+void FeedIo::QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<SlotWatch::ArchiveOpen>& request) {
+    {
+        std::lock_guard lock(archive_mutex_);
+        archive_jobs_.push_back({slot.work_token_, slot.table_.get(), slot.weak_from_this(), request});
+    }
+    archive_cv_.notify_one();
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveQueued, static_cast<std::size_t>(slot.work_token_));
+}
+void FeedIo::RetireSlotFeed(std::list<SlotWatch::RetiredFeed>& feed) noexcept {
+    {
+        std::lock_guard lock(archive_mutex_);
+        retired_feeds_.splice(retired_feeds_.end(), feed);
+    }
+    archive_cv_.notify_one();
+}
+void FeedIo::OpenSlotArchives(std::size_t worker) {
+    const auto busy = [&](const Table* table, bool only_retiring) {
+        return std::any_of(active_archives_.begin(), active_archives_.end(), [&](const auto& job) {
+            return job.table == table && (!only_retiring || job.retiring);
+        });
+    };
+    for (;;) {
+        SlotWatch::RetiredFeed feed;
+        ArchiveJob job;
+        std::shared_ptr<SlotWatch::ArchiveOpen> request;
+        {
+            std::unique_lock lock(archive_mutex_);
+            // ReleaseFeed takes exclusive admission. Let same-table discovery
+            // finish before teardown can block its neighbors' status checks.
+            const auto retired = std::find_if(retired_feeds_.begin(), retired_feeds_.end(),
+                [&](const auto& item) { return !busy(item.table.get(), false); });
+            if (retired != retired_feeds_.end()) {
+                feed = std::move(*retired);
+                retired_feeds_.erase(retired);
+                active_archives_[worker] = {feed.table.get(), true};
+            } else if (!archive_jobs_.empty() && !busy(archive_jobs_.front().table, true)) {
+                job = std::move(archive_jobs_.front());
+                archive_jobs_.pop_front();
+                request = job.request.lock();
+                if (!request) continue;
+                active_archives_[worker] = {job.table, false};
+            } else {
+                if (archive_stop_ && retired_feeds_.empty()) return;
+                archive_cv_.wait(lock);
+                continue;
+            }
+        }
+        if (feed.subscription) feed.subscription.reset();
+        else {
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveOpen, static_cast<std::size_t>(job.token));
+            request->Read();
+            if (const auto watch = job.watch.lock()) WakeSlotWork(*watch, SlotWatch::WorkSignal::kLocal);
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveReady, static_cast<std::size_t>(job.token));
+        }
+        { std::lock_guard lock(archive_mutex_); active_archives_[worker] = {}; }
+        archive_cv_.notify_all();
+    }
 }
 bool FeedIo::Add(std::shared_ptr<ServerConnection> connection) {
     { std::lock_guard lock(mutex_);
@@ -277,6 +348,7 @@ void FeedIo::CatchUp() {
     };
     try {
     bool batch_exhausted = false;
+    std::uint64_t last_served = 0U;
     for (;;) {
         bool stop;
         bool sweep;
@@ -318,6 +390,8 @@ void FeedIo::CatchUp() {
                         if (selected)
                             work.emplace_back(token, &slot);
                     }
+                }
+                if (due_count > 1U || catchup_pending_) {
                     std::sort(work.begin(), work.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
                     work.erase(std::unique(work.begin(), work.end()), work.end());
                 }
@@ -333,23 +407,31 @@ void FeedIo::CatchUp() {
             hook->Run(sweep ? Point::kSlotSweep : Point::kSlotTargetedWork, work.size());
         }
         batch_exhausted = false;
+        // A resumed watch goes behind ready peers, including ones that
+        // became ready while its previous turn was running.
+        const auto next = std::upper_bound(work.begin(), work.end(), last_served,
+            [](auto token, const auto& item) { return token < item.first; });
+        std::rotate(work.begin(), next, work.end());
         for (const auto& [token, slot] : work) {
+            last_served = token;
             const auto state = slot->state;
             if (stop) state->Cancel();
             // An idle step waits for the wake of the event it needs, or the sweep.
-            constexpr std::size_t kBatchSize = 64U;
-            std::size_t step = 0U;
-            for (; step < kBatchSize && !state->Finished(); ++step)
-                if (!state->WorkStep()) break;
+            const bool more = state->WorkBatch();
             if (state->Finished()) {
                 deadlines.Remove(*slot->deadline);
+                {
+                    std::lock_guard lock(archive_mutex_);
+                    if (std::erase_if(archive_jobs_, [&](const auto& job) { return job.token == token; }) != 0U)
+                        archive_cv_.notify_all();
+                }
                 std::lock_guard lock(catchup_mutex_);
                 slots_.erase(token);
                 const auto table = slot_tables_.find(state->table_.get());
                 if (--table->second.watches == 0U) slot_tables_.erase(table);
                 slot_count_.store(slots_.size(), std::memory_order_release);
             } else if (!stop) {
-                if (step == kBatchSize) {
+                if (more) {
                     batch_exhausted = true;
                     WakeSlotWork(*state, SlotWatch::WorkSignal::kLocal);
                 }
@@ -392,17 +474,20 @@ bool FeedIo::ExpireStalledWrite(Watch& watch, std::chrono::steady_clock::time_po
 }
 void FeedIo::ReleaseOutput(Watch& watch, const std::shared_ptr<SlotWatch>& slot) {
     // A dropped queue is never written; release its slot charges now.
-    bool released = false;
+    std::size_t released = 0U;
     if (slot) {
         auto offset = watch.offset;
         for (const auto& output : watch.output) {
-            if (output.charged && output.bytes->size() > offset) { slot->Consumed(output.bytes->size() - offset); released = true; }
+            if (output.charged) released += output.bytes->size() - offset;
             offset = 0U;
         }
     }
     watch.output.clear(); watch.bytes = 0U; watch.offset = 0U; watch.excess_frames = 0U;
     watch.write_progress.reset();
-    if (released) WakeSlotWork(*slot, SlotWatch::WorkSignal::kCredit);
+    if (released != 0U) {
+        slot->Consumed(released);
+        WakeSlotWork(*slot, SlotWatch::WorkSignal::kCredit);
+    }
 }
 bool FeedIo::ReadyToEnd(Watch& watch) {
     const auto& slot = watch.connection->session.slot_watch;
@@ -475,7 +560,7 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         // uncharged replies queued beside it.
         slot->SetQuota(share > 128U ? share - 128U : share);
         std::size_t taken = 0U;
-        while (taken < 64U) {
+        while (taken < SlotWatch::kDeliveryBatch) {
             auto entry = slot->Take(std::numeric_limits<std::size_t>::max());
             if (!entry) break;
             ++taken;
@@ -485,7 +570,7 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
             if (watch.close || watch.return_ready) break;
         }
         if (taken != 0U) WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal);
-        watch.pull_again = taken == 64U && !watch.close && !watch.return_ready;
+        watch.pull_again = taken == SlotWatch::kDeliveryBatch && !watch.close && !watch.return_ready;
         return;
     }
     if (watch.unwatch) return;
@@ -740,10 +825,12 @@ void FeedIo::Write(Watch& watch) {
     watch.write_blocked = false;
 #ifdef CHUNKDB_WITH_OPENSSL
     if (!watch.connection->tls) { WritePlain(watch); return; }
-    for (std::size_t i = 0; i < 64U && !watch.output.empty(); ++i) {
+    auto remaining = watch.connection->session.slot_watch ? kSlotWriteBytes : std::numeric_limits<std::size_t>::max();
+    for (std::size_t i = 0; i < 64U && remaining != 0U && !watch.output.empty(); ++i) {
         const auto& bytes = *watch.output.front().bytes;
         // One TLS record per call: every completed call is write progress.
-        if (watch.write_size == 0) watch.write_size = static_cast<int>(std::min<std::size_t>(bytes.size() - watch.offset, 16384U));
+        if (watch.write_size == 0)
+            watch.write_size = static_cast<int>(std::min({bytes.size() - watch.offset, std::size_t{16384U}, remaining}));
         ERR_clear_error();
         const auto result = SSL_write(watch.connection->tls, bytes.data() + watch.offset, watch.write_size);
         if (result <= 0) {
@@ -759,6 +846,7 @@ void FeedIo::Write(Watch& watch) {
             watch.dead = true; return;
         }
         Advance(watch, static_cast<std::size_t>(result));
+        remaining -= static_cast<std::size_t>(result);
         watch.write_size = 0;
         watch.write_wait = POLLOUT;
     }
@@ -767,19 +855,20 @@ void FeedIo::Write(Watch& watch) {
 #endif
 }
 void FeedIo::Advance(Watch& watch, std::size_t bytes) {
-    bool released = false;
+    const auto& slot = watch.connection->session.slot_watch;
+    std::size_t released = 0U;
+    std::optional<std::uint64_t> sent;
     watch.bytes -= bytes;
     while (bytes != 0U) {
         const auto take = std::min(bytes, watch.output.front().bytes->size() - watch.offset);
-        if (watch.output.front().charged && watch.connection->session.slot_watch) {
-            watch.connection->session.slot_watch->Consumed(take);
-            released = true;
-        }
+        if (watch.output.front().charged && slot) released += take;
         watch.offset += take;
         bytes -= take;
         if (watch.offset == watch.output.front().bytes->size()) {
-            if (watch.output.front().revision && watch.connection->session.slot_watch)
-                watch.connection->session.slot_watch->Sent(*watch.output.front().revision);
+            if (const auto revision = watch.output.front().revision; revision && slot) {
+                if (slot->options_.ack_timeout_ms) slot->Sent(*revision);
+                else if (!sent || *sent < *revision) sent = revision;
+            }
             if (watch.output.front().excess) --watch.excess_frames;
             watch.output.pop_front();
             watch.offset = 0U;
@@ -791,7 +880,11 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
         else watch.write_progress.reset();
     }
     // The worker must see the receipt's send time as well as the released bytes.
-    if (released) WakeSlotWork(*watch.connection->session.slot_watch, SlotWatch::WorkSignal::kCredit);
+    if (sent) slot->Sent(*sent);
+    if (released != 0U) {
+        slot->Consumed(released);
+        WakeSlotWork(*slot, SlotWatch::WorkSignal::kCredit);
+    }
     if (watch.offset != 0U)
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterPartialFeedWrite, watch.offset);
@@ -803,21 +896,26 @@ void FeedIo::WritePlain(Watch& watch) {
 #else
     std::array<iovec, 64> buffers{};
 #endif
+    const bool slot = static_cast<bool>(watch.connection->session.slot_watch);
+    auto* hook = slot ? hook_.load(std::memory_order_acquire) : nullptr;
+    auto limit = slot ? kSlotWriteBytes : static_cast<std::size_t>(INT_MAX);
+    if (hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
     std::size_t count = 0U, total = 0U;
     for (const auto& frame : watch.output) {
         const auto offset = count == 0U ? watch.offset : 0U;
-        const auto size = std::min(frame.bytes->size() - offset, static_cast<std::size_t>(INT_MAX) - total);
+        const auto size = std::min(frame.bytes->size() - offset, limit - total);
 #ifdef _WIN32
         buffers[count] = {static_cast<ULONG>(size), const_cast<char*>(frame.bytes->data() + offset)};
 #else
         buffers[count] = {const_cast<char*>(frame.bytes->data() + offset), size};
 #endif
         total += size;
-        if (++count == buffers.size() || total == static_cast<std::size_t>(INT_MAX)) break;
+        if (++count == buffers.size() || total == limit) break;
     }
     // Send shared frames directly, preserving the same fair 64-frame batch.
     // A partial scatter write advances across complete frames and pins only
     // the actually started front frame for subsequent resync.
+    if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforePlainFeedWrite, count);
     for (;;) {
 #ifdef _WIN32
         DWORD written = 0U;

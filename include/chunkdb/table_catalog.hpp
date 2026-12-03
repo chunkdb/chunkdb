@@ -36,6 +36,7 @@ namespace chunkdb {
 class WalArchiver;
 
 struct StoreManifest;
+class ReplicationGroup;
 struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
@@ -144,6 +145,11 @@ struct CatalogConfig {
     std::chrono::milliseconds disk_check_interval{1000};
     // Continuous WAL archiving; a writer only.
     WalArchiveConfig wal_archive{};
+    std::filesystem::path replication_bootstrap{};
+    std::string replication_member{};
+    // Server startup uses this under the directory lock, before activation
+    // recovery or publication can change managed state.
+    std::function<void()> replication_transport_check{};
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -410,7 +416,7 @@ class Table : public std::enable_shared_from_this<Table> {
     void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
-    [[nodiscard]] FeedArchiveReader ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after);
+    [[nodiscard]] FeedArchiveReader ReadFeedArchiveForSlot(std::string_view name, FeedPosition after);
     enum class State { kOpen, kBusy, kFailed, kGone };
 
     Table(
@@ -556,6 +562,7 @@ class Table : public std::enable_shared_from_this<Table> {
     std::uint64_t next_slot_member_generation_ = 1U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
+    std::shared_ptr<std::atomic<std::size_t>> slot_continuation_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;
     // What the catalog's last disk sample found for the max_disk_bytes
     // option (TableCatalog::SampleDisk).
@@ -666,6 +673,7 @@ class TableCatalog {
     [[nodiscard]] std::size_t TableCount() const;
     // Local role summary for HELLO, without inspecting individual stores.
     [[nodiscard]] std::string_view ReplicationRole() const;
+    [[nodiscard]] const ReplicationGroup* replication_group() const noexcept { return replication_group_.get(); }
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -862,6 +870,7 @@ class TableCatalog {
     [[nodiscard]] std::filesystem::path StagingDir() const;
     [[nodiscard]] std::filesystem::path DroppedDir() const;
     void OpenDataDirManifest();
+    std::unique_ptr<ReplicationGroup> replication_group_{};
     // Raises the data directory's version floor (chunkdb.manifest) durably.
     void RaiseVersionFloor(std::uint64_t floor);
     // Records the version floor as the name floor of the ordinary table in `dir`

@@ -146,6 +146,36 @@ void RenameAndReusedPartialLive(bool had_base) {
     }
     assert(weak.expired());
 }
+void RolloverBetweenDescriptorCheckAndOpen() {
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 9U)});
+    Save(fixture.Live(), wal);
+    auto reader = fixture.Reader({{{0, 0}, 2U, 3U, wal.size()}}, 3U);
+    struct Rollover : FeedWalPrefixTestHook {
+        explicit Rollover(Fixture& fixture) : fixture(fixture) {}
+        Fixture& fixture;
+        bool moved = false;
+        void Run(Point point, ChunkCoord coord) override {
+            if (point != Point::kBeforeArchiveLiveOpen) return;
+            assert((coord == ChunkCoord{0, 0}) && !moved);
+            fixture.NeverWritten();
+            std::filesystem::rename(fixture.Live(), fixture.Archive({}, 2U, 3U));
+            Save(fixture.Live(), {0xffU, 0x01U});
+            moved = true;
+        }
+    } rollover(fixture);
+    FeedWalPrefixTestAccess::SetHook(&rollover);
+    const auto first = reader.Next();
+    assert(rollover.moved && first && first->position.revision == 2U);
+    assert(!first->blocks[0].before);
+    Value(first->blocks[0].after, 8U);
+    const auto second = reader.Next();
+    assert(second && second->position.revision == 3U);
+    Value(second->blocks[0].before, 8U);
+    Value(second->blocks[0].after, 9U);
+    assert(!reader.Next() && LoadFile(fixture.Live()) == std::vector<std::uint8_t>({0xffU, 0x01U}));
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+}
 void CurrentOriginalBase() {
     Fixture fixture;
     const auto current = ChunkDataPath(fixture.directory.path(), fixture.geometry, {});
@@ -164,9 +194,182 @@ void TransactionAcrossPrefixes() {
     const auto b = fixture.Wal({1, 0}, {fixture.Frame(2U, 9U)});
     Save(fixture.Live(), a); Save(fixture.Archive({1, 0}, 2U, 2U), b);
     auto reader = fixture.Reader({{{0, 0}, 2U, 2U, a.size()}, {{1, 0}, 2U, 2U, b.size()}}, 2U);
-    const auto entry = reader.Next(); assert(entry && entry->position.revision == 2U && entry->blocks.size() == 2U);
+    std::size_t budget = 1U;
+    const auto entry = FeedSlotTestAccess::Next(reader, budget);
+    assert(budget == 0U && entry && entry->position.revision == 2U && entry->blocks.size() == 2U);
     for (const auto& block : entry->blocks) { assert(!block.before); Value(block.after, block.chunk.x == 0 ? 8U : 9U); }
     assert(!reader.Next());
+}
+void EarlierFramesYieldAndResume() {
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(3U, 9U), fixture.Frame(4U, 10U)});
+    Save(fixture.Live(), wal);
+    auto reader = fixture.Reader({{{0, 0}, 2U, 4U, wal.size()}}, 4U, 3U);
+    for (unsigned frame = 0U; frame < 2U; ++frame) {
+        // The first call yields on the clock with spare frame credit. The
+        // second still has one pre-start frame to reconstruct.
+        std::size_t budget = frame == 0U ? 64U : 1U;
+        const auto deadline = frame == 0U ? std::chrono::steady_clock::time_point::min()
+            : std::chrono::steady_clock::time_point::max();
+        assert(!FeedSlotTestAccess::Next(reader, budget, deadline) && budget == 0U && reader.position().revision == 3U);
+    }
+    std::size_t budget = 1U;
+    const auto entry = FeedSlotTestAccess::Next(reader, budget);
+    assert(budget == 0U && entry && entry->position.revision == 4U && entry->blocks.size() == 1U);
+    Value(entry->blocks[0].before, 9U);
+    Value(entry->blocks[0].after, 10U);
+    budget = 1U;
+    assert(!FeedSlotTestAccess::Next(reader, budget) && budget == 1U);
+}
+void ContinuationSharesCreditAndReleasesPin() {
+    Fixture fixture;
+    fixture.NeverWritten();
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U)});
+    Save(fixture.Live(), wal);
+    const std::vector<FeedWalPrefix> prefixes{{{}, 2U, 2U, wal.size()}};
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    auto pin = std::make_shared<int>(0);
+    const std::weak_ptr<int> witness = pin;
+    auto first = fixture.Reader(prefixes, 2U, 0U, std::move(pin));
+    FeedSlotTestAccess::Continue(first, {}, credit, 1U << 20U);
+    assert(!witness.expired());
+    assert(first.Next()->position.revision == 2U);
+    assert(witness.expired()); // Still retaining state, with no source files left to read.
+    auto saved = FeedSlotTestAccess::FinishPass(first);
+    const auto one = credit->load();
+    assert(one != 0U);
+    auto another = fixture.Reader(prefixes, 2U);
+    FeedSlotTestAccess::Continue(another, {}, credit, one);
+    assert(another.Next()->position.revision == 2U);
+    const auto denied = FeedSlotTestAccess::FinishPass(another);
+    assert(denied);
+    assert(credit->load() == one);
+    saved.reset();
+    assert(credit->load() == 0U); // Second reader did not keep an uncharged state.
+    auto retry = fixture.Reader(prefixes, 2U);
+    FeedSlotTestAccess::Continue(retry, {}, credit, one);
+    assert(retry.Next()->position.revision == 2U);
+    assert(credit->load() == one);
+}
+
+void ContinuationSurvivesQuietPass() {
+    Fixture fixture;
+    const ChunkCoord other{1, 0};
+    fixture.NeverWritten();
+    fixture.NeverWritten(other, 4U);
+    const auto first = fixture.Frame(2U, 8U), second = fixture.Frame(3U, 9U);
+    const auto a = fixture.Wal({}, {first, second, fixture.Frame(5U, 10U)});
+    const auto b = fixture.Wal(other, {fixture.Frame(4U, 11U)});
+    Save(fixture.Live(), a); Save(fixture.Live(other), b);
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    constexpr std::size_t limit = 1U << 20U;
+    auto read_a = fixture.Reader({{{}, 2U, 3U, kWalHeaderSize + first.size() + second.size()}}, 3U);
+    FeedSlotTestAccess::Continue(read_a, {}, credit, limit);
+    assert(read_a.Next()->position.revision == 2U && read_a.Next()->position.revision == 3U);
+    auto saved = FeedSlotTestAccess::FinishPass(read_a);
+    auto read_b = fixture.Reader({{other, 4U, 4U, b.size()}}, 4U, 3U);
+    FeedSlotTestAccess::Continue(read_b, std::move(saved), credit, limit);
+    assert(read_b.Next()->position.revision == 4U);
+    saved = FeedSlotTestAccess::FinishPass(read_b);
+    auto read_a_again = fixture.Reader({{{}, 2U, 5U, a.size()}}, 5U, 4U);
+    const auto before_open = credit->load();
+    FeedSlotTestAccess::Continue(read_a_again, std::move(saved), credit, limit);
+    assert(credit->load() == before_open); // The ready reader has yet to start replay.
+    std::size_t budget = 1U;
+    const auto next = FeedSlotTestAccess::Next(read_a_again, budget);
+    assert(next && next->position.revision == 5U && next->blocks.size() == 1U && budget == 0U);
+    Value(next->blocks[0].before, 9U);
+    Value(next->blocks[0].after, 10U);
+}
+
+void ContinuationResumesSealedGeneration() {
+    Fixture fixture;
+    const auto first = fixture.Frame(2U, 8U), second = fixture.Frame(3U, 9U);
+    const auto wal = fixture.Wal({}, {first, second, fixture.Frame(4U, 10U), fixture.Frame(5U, 11U)});
+    Save(fixture.Live(), wal);
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    constexpr std::size_t limit = 1U << 20U;
+    auto live = fixture.Reader({{{}, 2U, 3U, kWalHeaderSize + first.size() + second.size()}}, 3U);
+    FeedSlotTestAccess::Continue(live, {}, credit, limit);
+    assert(live.Next()->position.revision == 2U && live.Next()->position.revision == 3U);
+    assert(!live.Next() && credit->load() != 0U);
+    auto saved = FeedSlotTestAccess::FinishPass(live);
+
+    // Seal the same WAL with two frames beyond the first pass's durable cut.
+    fixture.NeverWritten();
+    std::filesystem::rename(fixture.Live(), fixture.Archive({}, 2U, 5U));
+    auto fresh = fixture.Reader({}, 5U, 3U);
+    std::size_t budget = 1U;
+    assert(!FeedSlotTestAccess::Next(fresh, budget) && budget == 0U);
+
+    auto sealed = fixture.Reader({}, 5U, 3U);
+    FeedSlotTestAccess::Continue(sealed, std::move(saved), credit, limit);
+    budget = 1U;
+    const auto next = FeedSlotTestAccess::Next(sealed, budget);
+    assert(next && next->position.revision == 4U && next->blocks.size() == 1U && budget == 0U);
+    Value(next->blocks[0].before, 9U);
+    Value(next->blocks[0].after, 10U);
+    const auto last = sealed.Next();
+    assert(last && last->position.revision == 5U && last->blocks.size() == 1U && !sealed.Next());
+    Value(last->blocks[0].before, 10U);
+    Value(last->blocks[0].after, 11U);
+}
+
+void LivePrefixesReplayWithoutArchiveLookups() {
+    struct CountLookups : FeedWalPrefixTestHook {
+        std::size_t lookups = 0U;
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kBeforeArchiveLookup) ++lookups;
+        }
+    } count;
+    Fixture fixture;
+    const ChunkCoord other{1, 0};
+    const auto a = fixture.Wal({}, {fixture.Frame(2U, 8U), fixture.Frame(4U, 10U), fixture.Frame(7U, 12U)});
+    const auto b = fixture.Wal(other, {fixture.Frame(3U, 9U), fixture.Frame(4U, 11U), fixture.Frame(6U, 13U)});
+    Save(fixture.Live(), a);
+    Save(fixture.Live(other), b);
+    fixture.NeverWritten({2, 0});
+    Save(fixture.Archive({2, 0}, 2U, 2U), fixture.Wal({2, 0}, {fixture.Frame(2U, 14U)}));
+    auto reader = fixture.Reader({{{0, 0}, 2U, 7U, a.size()}, {other, 3U, 6U, b.size()}}, 7U, 2U);
+    FeedWalPrefixTestAccess::SetHook(&count);
+    const auto first = reader.Next();
+    assert(first && first->position.revision == 3U && first->blocks.size() == 1U);
+    const auto transaction = reader.Next();
+    assert(transaction && transaction->position.revision == 4U && transaction->blocks.size() == 2U);
+    assert(transaction->blocks[0].chunk == (ChunkCoord{0, 0}) && transaction->blocks[1].chunk == other);
+    Value(transaction->blocks[0].before, 8U);
+    Value(transaction->blocks[1].before, 9U);
+    for (const auto revision : {6U, 7U}) {
+        const auto entry = reader.Next();
+        assert(entry && entry->position.revision == revision && entry->blocks.size() == 1U);
+    }
+    assert(!reader.Next() && count.lookups == 0U);
+    FeedWalPrefixTestAccess::SetHook(nullptr);
+}
+void CompareVarsOnlyForRetainedRows() {
+    struct CountComparisons : FeedWalPrefixTestHook {
+        std::size_t comparisons = 0U;
+        void Run(Point point, ChunkCoord) override {
+            if (point == Point::kBeforeArchiveVarComparison) ++comparisons;
+        }
+    } count;
+    Fixture fixture;
+    const auto wal = fixture.Wal({}, {fixture.Frame(2U, 8U)});
+    Save(fixture.Live(), wal);
+    const auto reader = [&] { return fixture.Reader({{{0, 0}, 2U, 2U, wal.size()}}, 2U); };
+    FeedWalPrefixTestAccess::SetHook(&count);
+    auto excluded = reader();
+    FeedSlotTestAccess::Filter(excluded, {.areas = {{{1, 0}, {1, 0}}}});
+    const auto skipped = excluded.Next();
+    assert(skipped && skipped->blocks.empty() && !skipped->protocol_frame && count.comparisons == 0U);
+    auto chunks = reader();
+    FeedSlotTestAccess::Filter(chunks, {.chunks = true});
+    const auto form = chunks.Next();
+    assert(form && form->kind == FeedEntry::Kind::kChunks && form->chunk_forms.size() == 1U && count.comparisons == 0U);
+    auto rows = reader();
+    const auto row = rows.Next();
+    assert(row && row->blocks.size() == 1U && count.comparisons == 1U);
+    FeedWalPrefixTestAccess::SetHook(nullptr);
 }
 void CompletedPrefixDamageIsTerminal() {
     for (const bool archived : {false, true}) {
@@ -731,7 +934,9 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     MutableTailIsNeverRead(); RenameAndReusedPartialLive(false); RenameAndReusedPartialLive(true);
-    CurrentOriginalBase(); TransactionAcrossPrefixes(); CompletedPrefixDamageIsTerminal();
+    RolloverBetweenDescriptorCheckAndOpen(); CurrentOriginalBase(); TransactionAcrossPrefixes(); EarlierFramesYieldAndResume();
+    ContinuationSharesCreditAndReleasesPin(); ContinuationSurvivesQuietPass(); ContinuationResumesSealedGeneration();
+    LivePrefixesReplayWithoutArchiveLookups(); CompareVarsOnlyForRetainedRows(); CompletedPrefixDamageIsTerminal();
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
     ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
     IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
@@ -741,5 +946,5 @@ int main(int argc, char** argv) {
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "6 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "13 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
 }
