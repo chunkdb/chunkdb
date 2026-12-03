@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <mutex>
@@ -44,11 +45,12 @@ class SharedDurabilityRecovery {
     [[nodiscard]] SharedDurabilityWal OpenWal(const ChunkCoord& coord,
         std::optional<std::uint64_t> rollback_cut = std::nullopt) const;
     [[nodiscard]] bool has_torn_group() const noexcept;
+    [[nodiscard]] const std::filesystem::path& active_path() const noexcept;
     [[nodiscard]] bool has_clean_close() const noexcept;
-    [[nodiscard]] std::uint64_t settled_revision() const noexcept;
     [[nodiscard]] std::uint64_t Recover();
 
   private:
+    friend class SharedDurabilityLog;
     struct State;
     std::unique_ptr<State> state_;
 };
@@ -59,11 +61,16 @@ class SharedDurabilityLog {
     SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-        std::uint64_t previous_snapshot);
+        std::uint64_t previous_snapshot, std::function<void()> request_reclamation);
 
     // Called with exclusive table ownership and no active writers.
     void PublishRecovered(std::uint64_t revision);
     void PublishCleanClose(std::uint64_t revision, std::uint64_t snapshot);
+
+    // One maintenance task, or exclusive close, owns reclamation. Between
+    // these calls it completes producers and syncs their WALs in the barrier.
+    [[nodiscard]] bool BeginReclamation();
+    void RetirePrefix(std::uint64_t revision);
 
     // The caller owns the chunk lock and retains the bytes until return.
     void Append(const ChunkCoord& coord, std::uint64_t boundary, std::span<const std::uint8_t> frame);
@@ -82,19 +89,29 @@ class SharedDurabilityLog {
     };
 
     void Submit(Request& request);
-    void WriteGroup(Request* first);
-    void PublishSettled(std::uint64_t revision, std::uint64_t snapshot);
+    [[nodiscard]] bool WriteGroup(Request* first);
+    void PublishSettled(std::uint64_t end, std::uint64_t revision, std::uint64_t snapshot);
+    void RemoveRetiredSegments(bool sync_cut);
 
-    const std::filesystem::path path_;
+    const std::filesystem::path directory_;
     const StoreId epoch_;
     const std::uint8_t dims_;
     std::atomic<bool>& fenced_;
     std::atomic<std::uint64_t>& syncs_;
     std::atomic<std::uint64_t>& synced_writes_;
-    // Only the leader accesses the stream and end after startup.
+    const std::function<void()> request_reclamation_;
+    const std::uint64_t segment_target_;
+    // Accessed by the leader, or during rotation with the leader excluded.
+    std::filesystem::path path_;
     WalAppendStream stream_;
     std::uint64_t end_ = 0U;
+    std::uint64_t next_notice_ = 0U;
+    // Only the serialized barrier and exclusive open and close use these.
+    std::uint64_t segment_ = 1U;
+    std::uint64_t first_required_ = 1U;
+    std::uint64_t settled_end_ = 0U;
     std::uint64_t settled_revision_ = 0U;
+    std::uint64_t settled_snapshot_ = 0U;
     bool recovery_needs_publication_ = true;
 
     std::mutex mutex_;
@@ -102,6 +119,7 @@ class SharedDurabilityLog {
     Request* pending_ = nullptr;
     Request** pending_end_ = &pending_;
     bool leader_active_ = false;
+    bool rotation_waiting_ = false;
     std::exception_ptr failure_{};
     bool rollback_failed_ = false;
 };
@@ -115,6 +133,7 @@ struct SharedDurabilityLogTestHook {
     virtual void BeforeWalReplace(const std::filesystem::path&) {}
     virtual void RecoveryScan(std::uint64_t) {}
     virtual void RecoveryWal(const ChunkCoord&) {}
+    virtual std::uint64_t SegmentTargetBytes(std::uint64_t target) const noexcept { return target; }
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;
 #endif

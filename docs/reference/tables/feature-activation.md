@@ -15,7 +15,7 @@ A directory keeps its recorded bits. Enable `feature_activation` first to add ot
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 `secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
 `quorum_failover` is activated by [explicit replication bootstrap at startup](../server/replication-group.md#bootstrap-a-group). A writable single-process catalog returns `startup_required` for this name before checking the directory's activation prerequisite or any table fence.
-The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. A writable single-process catalog returns `feature_unavailable` for this name before checking the directory's activation prerequisite or any table fence.
+The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. A writable single-process catalog returns `feature_unavailable` for this name before checking the directory's activation prerequisite or any table fence. See [Shared durability log](../../storage-format/shared-durability-log.md) for its standalone storage behavior.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.

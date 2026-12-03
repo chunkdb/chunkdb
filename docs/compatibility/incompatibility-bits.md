@@ -20,4 +20,4 @@
 | `0x2000` | `catalog_apply` | Directory: `chunkdb.follow`, the upstream catalog position of APPLY CATALOG. | Before the feature was enabled. |
 | `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |
 | `0x8000` | `quorum_failover` | Directory: sealed genesis decision and persisted replication membership. | Before publication of the checked feature activation decision. An older binary refuses a surviving decision or manifest bit. |
-| `0x10000` | `shared_durability_log` | Table: [shared redo segment and settled prefix](../storage-format/shared-durability-log.md). | Before the table manifest claims the feature. |
+| `0x10000` | `shared_durability_log` | Table: [shared redo segments and settled prefix](../storage-format/shared-durability-log.md). A single-segment implementation refuses rotated logs. | Before the table manifest claims the feature. |

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <future>
 #include <latch>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -26,6 +28,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/checkpoint.hpp"
+#include "../src/maintenance_pool.hpp"
 #include "../src/process_lock.hpp"
 #include "../src/shared_durability_log.hpp"
 #include "../src/store_manifest.hpp"
@@ -49,6 +52,10 @@ constexpr std::uint64_t kSegmentHeader = 40U;
 constexpr std::uint64_t kGroupHeader = 24U;
 constexpr std::uint64_t kGroupFooter = 20U;
 constexpr std::uint64_t kRecordHeader = 44U;
+constexpr std::string_view kSecondSegment = "segment-0000000000000002";
+constexpr std::string_view kThirdSegment = "segment-0000000000000003";
+constexpr const char* kCrashAfterActivation = "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_SYNCED_ONCE";
+constexpr const char* kCrashAfterRetirement = "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_SYNCED_ONCE";
 
 StoreConfig Config(const std::filesystem::path& path, DurabilityMode mode = DurabilityMode::kFsyncWal) {
     auto config = txn_test::Config(path, mode, 8U);
@@ -58,8 +65,8 @@ StoreConfig Config(const std::filesystem::path& path, DurabilityMode mode = Dura
     return config;
 }
 
-std::filesystem::path Segment(const StoreConfig& config) {
-    return config.data_dir / kSharedDurabilityDirectory / kSharedDurabilitySegment;
+std::filesystem::path Segment(const StoreConfig& config, std::string_view name = kSharedDurabilitySegment) {
+    return config.data_dir / kSharedDurabilityDirectory / name;
 }
 
 std::filesystem::path Settled(const StoreConfig& config) {
@@ -331,7 +338,150 @@ struct ObserveRecovery final : SharedDurabilityLogTestHook {
     unsigned native_wals = 0U;
 };
 
+struct SmallSegments final : SharedDurabilityLogTestHook {
+    SmallSegments() { SetSharedDurabilityLogTestHook(this); }
+    ~SmallSegments() override { SetSharedDurabilityLogTestHook(nullptr); }
+    void Queued() noexcept override {}
+    void BeforeSync() noexcept override {}
+    std::uint64_t SegmentTargetBytes(std::uint64_t) const noexcept override { return kSegmentHeader + 1U; }
+};
+
+std::mutex maintenance_turn_mutex;
+std::promise<void>* next_maintenance_turn = nullptr;
+
+void ObserveMaintenanceTurn() noexcept {
+    std::lock_guard lock(maintenance_turn_mutex);
+    if (auto* turn = std::exchange(next_maintenance_turn, nullptr)) turn->set_value();
+}
+
+class MaintenanceTurn {
+  public:
+    MaintenanceTurn() {
+        std::lock_guard lock(maintenance_turn_mutex);
+        assert(next_maintenance_turn == nullptr);
+        next_maintenance_turn = &done_;
+        MaintenancePool::SetTurnEndHookForTests(&ObserveMaintenanceTurn);
+    }
+    ~MaintenanceTurn() {
+        // Keep the promise alive until any callback signaling it has finished.
+        std::lock_guard lock(maintenance_turn_mutex);
+        MaintenancePool::SetTurnEndHookForTests(nullptr);
+        next_maintenance_turn = nullptr;
+    }
+    void Wait() { assert(completed_.wait_for(std::chrono::seconds(10)) == std::future_status::ready); }
+
+  private:
+    std::promise<void> done_;
+    std::future<void> completed_ = done_.get_future();
+};
+
+void TestSegmentRetirement() {
+    test::ScopedTempDir dir("chunkdb-shared-log-retire");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        SmallSegments small;
+        ChunkStore store(config);
+        {
+            MaintenanceTurn turn;
+            store.SetBlockBits(0, 0, kBefore);
+            turn.Wait();
+        }
+        assert(!std::filesystem::exists(Segment(config)));
+        assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSegmentHeader);
+        auto marker = LoadFile(Settled(config));
+        assert(marker.size() == 76U && ReadLe16(marker, 4U) == 2U);
+        assert(ReadLe64(marker, 24U) == 2U && ReadLe64(marker, 32U) == kSegmentHeader && ReadLe64(marker, 56U) == 2U);
+        {
+            MaintenanceTurn turn;
+            store.SetBlockBits(4, 0, kAfter);
+            turn.Wait();
+        }
+        assert(!std::filesystem::exists(Segment(config, kSecondSegment)));
+        assert(std::filesystem::file_size(Segment(config, kThirdSegment)) == kSegmentHeader);
+    }
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+    assert(findings.str().find("shared_durability_wal_repair_pending") == std::string::npos);
+    ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == kBefore && reopened.GetBlockBits(4, 0) == kAfter);
+}
+
+void TestReclamationFailure(const char* fault, bool fenced, bool first_unlinked = false) {
+    test::ScopedTempDir dir("chunkdb-shared-log-retire-failure");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        SmallSegments small;
+        ChunkStore store(config);
+        {
+            txn_test::ScopedEnv fail(fault, "1");
+            MaintenanceTurn turn;
+            store.SetBlockBits(0, 0, kBefore);
+            turn.Wait();
+        }
+        assert(std::filesystem::exists(Segment(config)) == !first_unlinked);
+        if (fenced) Refuses([&] { store.SetBlockBits(4, 0, kAfter); }, "fail-closed");
+        else {
+            MaintenanceTurn turn;
+            store.SetBlockBits(4, 0, kAfter);
+            turn.Wait();
+            assert(!std::filesystem::exists(Segment(config)));
+        }
+    }
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == kBefore);
+    assert(recovered.GetBlockBits(4, 0) == (fenced ? kAbsent : kAfter));
+}
+
 int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
+    if (scenario.starts_with("CHUNKDB_FAILPOINT_CRASH_SHARED_")) {
+        SmallSegments small;
+        ChunkStore store(Config(table));
+        const std::string name(scenario);
+        txn_test::ScopedEnv armed(name.c_str(), "1");
+        MaintenanceTurn turn;
+        store.SetBlockBits(0, 0, kBefore);
+        turn.Wait();
+        return 3;
+    }
+    if (scenario == "cross-segment" || scenario == "cross-segment-coverage") {
+        SmallSegments small;
+        ChunkStore store(Config(table));
+        store.ArmBarrierBeforeDrainPauseForTests();
+        store.SetBlockBits(0, 0, kBefore);
+        assert(store.WaitForBarrierBeforeDrainForTests());
+        if (scenario == "cross-segment-coverage") store.CheckpointForTests(0, 0);
+        store.SetBlockBits(1, 0, kAfter);
+        store.SetBlockBits(4, 0, kBefore);
+        ExitAbruptly(86);
+    }
+    if (scenario == "retire-with-writer") {
+        const auto config = Config(table);
+        SmallSegments small;
+        ChunkStore store(config);
+        txn_test::ScopedEnv armed(kCrashAfterRetirement, "1");
+        store.ArmWalOpenPauseForTests(store.geometry().BlockToChunk(4, 0));
+        auto writer = std::async(std::launch::async, [&] { store.SetBlockBits(4, 0, kAfter); });
+        assert(store.WaitForWalOpenPauseForTests());
+        std::promise<void> activated;
+        auto activation = activated.get_future();
+        unsigned directory_syncs = 0U;
+        const auto log_dir = Segment(config).parent_path();
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (path == log_dir && ++directory_syncs == 2U) activated.set_value();
+        });
+        MaintenanceTurn turn;
+        store.SetBlockBits(0, 0, kBefore);
+        // The held producer already took its revision. Release it after the
+        // successor's header and the activation record have both synced.
+        assert(activation.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        SetDirectorySyncObserverForTests({});
+        store.ResumeWalOpenForTests();
+        writer.get();
+        turn.Wait();
+        return 3;
+    }
     if (scenario == "repair-range") {
         txn_test::ScopedEnv armed(kRepairRange, "1");
         ChunkStore store(Config(table));
@@ -787,6 +937,89 @@ void TestCrash(const std::string& executable, std::string_view scenario) {
     assert(std::filesystem::file_size(Wal(config, 0)) == recovered_size);
 }
 
+void TestReclamationCrash(const std::string& executable, const char* point,
+    bool native_durable, bool first_retired, bool first_unlinked, bool lose_successor_rename = false) {
+    test::ScopedTempDir dir("chunkdb-shared-log-retire-crash");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    assert(RunCrashChild(executable, config.data_dir, point) == 86);
+    const auto marker = LoadFile(Settled(config));
+    assert(ReadLe64(marker, 24U) == (first_retired ? 2U : 1U));
+    assert(std::filesystem::exists(Segment(config)) == !first_unlinked);
+    if (lose_successor_rename) assert(std::filesystem::remove(Segment(config, kSecondSegment)));
+    if (!native_durable) assert(std::filesystem::remove(Wal(config, 0)));
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+    assert((findings.str().find("shared_durability_wal_repair_pending") != std::string::npos) == !native_durable);
+    {
+        ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(0, 0) == kBefore);
+        assert(std::filesystem::exists(Wal(config, 0)));
+        if (ReadLe16(marker, 4U) == 2U) assert(!std::filesystem::exists(Segment(config)));
+        else assert(!std::filesystem::exists(Segment(config, kSecondSegment)));
+    }
+    ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == kBefore);
+}
+
+void TestRedoAcrossSegments(const std::string& executable, bool checkpoint) {
+    test::ScopedTempDir dir("chunkdb-shared-log-cross-segment");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    assert(RunCrashChild(executable, dir.path(), checkpoint ? "cross-segment-coverage" : "cross-segment") == 86);
+    assert(std::filesystem::remove(Wal(config, 0)));
+    assert(std::filesystem::remove(Wal(config, 4)));
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+    assert(findings.str().find("shared_durability_wal_repair_pending") != std::string::npos);
+    assert(!std::filesystem::exists(Wal(config, 0)) && !std::filesystem::exists(Wal(config, 4)));
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == kBefore);
+    assert(recovered.GetBlockBits(1, 0) == kAfter);
+    assert(recovered.GetBlockBits(4, 0) == kBefore);
+    assert(!std::filesystem::exists(Segment(config)));
+}
+
+void TestRetirementWaitsForWriter(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-shared-log-retire-producer");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    assert(RunCrashChild(executable, dir.path(), "retire-with-writer") == 86);
+    const auto marker = LoadFile(Settled(config));
+    assert(ReadLe64(marker, 24U) == 2U && ReadLe64(marker, 32U) == kSegmentHeader);
+    assert(std::filesystem::file_size(Segment(config, kSecondSegment)) > kSegmentHeader);
+    assert(std::filesystem::exists(Segment(config)));
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+    assert(findings.str().find("shared_durability_wal_repair_pending") == std::string::npos);
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == kBefore && recovered.GetBlockBits(4, 0) == kAfter);
+    const auto version = recovered.GetBlockWithVersion(4, 0).version;
+    assert(version && *version <= ReadLe64(marker, 40U));
+    assert(!std::filesystem::exists(Segment(config)));
+}
+
+void TestRefusesDamagedSegments(const std::string& executable, std::string_view damage) {
+    test::ScopedTempDir dir("chunkdb-shared-log-segment-damage");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    assert(RunCrashChild(executable, dir.path(), "cross-segment") == 86);
+    auto reason = "missing or non-plain path";
+    if (damage == "active-missing") assert(std::filesystem::remove(Segment(config, kSecondSegment)));
+    else if (damage == "sealed-missing") assert(std::filesystem::remove(Segment(config)));
+    else if (damage == "sealed-short") {
+        std::filesystem::resize_file(Segment(config), kSegmentHeader);
+        reason = "sealed segment length mismatch";
+    } else {
+        ZeroBytes(Segment(config), kSegmentHeader, kGroupHeader);
+        reason = "damaged group in a sealed segment";
+    }
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors != 0U);
+    assert(findings.str().find(reason) != std::string::npos);
+    Refuses([&] { ChunkStore store(config); }, reason);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -800,6 +1033,24 @@ int main(int argc, char** argv) {
         TestSettledPrefix(argv[0]);
         for (const bool tear_header : {false, true}) TestFullLengthTornGroup(argv[0], tear_header);
         for (const bool linked : {false, true}) TestCoalescedRedo(argv[0], linked);
+        for (const auto* point : {"CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE",
+                 "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE",
+                 "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE",
+                 "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_ROTATION_CUT_ONCE",
+                 "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_BEFORE_SYNC_ONCE", kCrashAfterActivation})
+            TestReclamationCrash(argv[0], point, false, false, false);
+        TestReclamationCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false, false, false, true);
+        for (const auto* point : {"CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_AFTER_NATIVE_SYNC_ONCE",
+                 "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_RETIREMENT_CUT_ONCE"})
+            TestReclamationCrash(argv[0], point, true, false, false);
+        for (const auto* point : {"CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_BEFORE_SYNC_ONCE", kCrashAfterRetirement})
+            TestReclamationCrash(argv[0], point, true, true, false);
+        TestReclamationCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_AFTER_UNLINK_ONCE", true, true, true);
+        TestReclamationCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_UNLINK_SYNCED_ONCE", true, true, true);
+        for (const bool checkpoint : {false, true}) TestRedoAcrossSegments(argv[0], checkpoint);
+        TestRetirementWaitsForWriter(argv[0]);
+        for (const auto damage : {"active-missing", "sealed-missing", "sealed-short", "sealed-damaged"})
+            TestRefusesDamagedSegments(argv[0], damage);
     } else {
         TestConcurrentWriters();
         TestSingleWriterAndBarrier();
@@ -809,5 +1060,13 @@ int main(int argc, char** argv) {
         TestForegroundEviction();
         TestOfflineVerifier();
         TestInvalidSettledPrefix();
+        TestSegmentRetirement();
+        for (const auto* fault : {"CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_SYNC_FAIL_ONCE",
+                 "CHUNKDB_FAILPOINT_SHARED_ROTATION_CUT_SYNC_FAIL_ONCE", "CHUNKDB_FAILPOINT_BARRIER_FILE_SYNC_FAIL_ONCE"})
+            TestReclamationFailure(fault, true);
+        for (const auto* fault : {"CHUNKDB_FAILPOINT_SHARED_RETIREMENT_CUT_SYNC_FAIL_ONCE",
+                 "CHUNKDB_FAILPOINT_SHARED_RETIREMENT_UNLINK_FAIL_ONCE"})
+            TestReclamationFailure(fault, false);
+        TestReclamationFailure("CHUNKDB_FAILPOINT_SHARED_RETIREMENT_UNLINK_SYNC_FAIL_ONCE", true, true);
     }
 }

@@ -28,14 +28,17 @@ void LogBestEffort(LogAction&& action) noexcept {
 }  // namespace
 
 void ChunkStore::StartMaintenanceThread() {
-    if (access_mode_ == AccessMode::kReadOnly || (!background_maintenance_ && resources_->max_cache_bytes() == 0U)) return;
+    if (access_mode_ == AccessMode::kReadOnly ||
+        (!background_maintenance_ && resources_->max_cache_bytes() == 0U && !shared_durability_log_)) return;
     std::lock_guard lock(maintenance_mutex_);
     if (maintenance_task_) return;
     maintenance_pool_ = resources_->MaintenanceWorkers();
     maintenance_task_ = maintenance_pool_->MakeTask([this] { return MaintenanceStep(); });
     maintenance_stop_.store(false, std::memory_order_release);
-    if (maintenance_eviction_requested_ && !maintenance_pool_->Notify(maintenance_task_))
+    if ((maintenance_eviction_requested_ || maintenance_shared_log_requested_) && !maintenance_pool_->Notify(maintenance_task_)) {
         maintenance_eviction_requested_ = false;
+        maintenance_shared_log_requested_ = false;
+    }
 }
 
 void ChunkStore::StopMaintenanceThread() noexcept {
@@ -87,13 +90,25 @@ bool ChunkStore::EnqueueBackgroundEviction(bool defer_while_stopped) {
     return false;
 }
 
+void ChunkStore::RequestSharedLogReclamation() noexcept {
+    std::lock_guard lock(maintenance_mutex_);
+    if (maintenance_shared_log_requested_) return;
+    maintenance_shared_log_requested_ = true;
+    if (maintenance_task_ && !maintenance_stop_.load(std::memory_order_relaxed) &&
+        !maintenance_pool_->Notify(maintenance_task_)) maintenance_shared_log_requested_ = false;
+}
+
 bool ChunkStore::MaintenanceStep() {
     ChunkCoord chunk_coord{};
     bool have_checkpoint = false;
     bool run_eviction = false;
+    bool reclaim_shared_log = false;
     {
         std::lock_guard lock(maintenance_mutex_);
-        if (!maintenance_checkpoint_queue_.empty()) {
+        if (maintenance_shared_log_requested_ && !maintenance_stop_.load(std::memory_order_relaxed)) {
+            maintenance_shared_log_requested_ = false;
+            reclaim_shared_log = true;
+        } else if (!maintenance_checkpoint_queue_.empty()) {
             chunk_coord = maintenance_checkpoint_queue_.front();
             maintenance_checkpoint_queue_.erase(maintenance_checkpoint_queue_.begin());
             maintenance_checkpoint_queued_keys_.erase(chunk_coord);
@@ -106,7 +121,16 @@ bool ChunkStore::MaintenanceStep() {
         }
     }
 
-    if (have_checkpoint) {
+    if (reclaim_shared_log) {
+        try {
+            ReclaimSharedLog();
+        } catch (const std::exception& error) {
+            LogBestEffort([&] {
+                LogMessage(LogLevel::kError, LogComponent::kStore,
+                    "shared durability segment reclamation failed", {{"error", error.what()}});
+            });
+        }
+    } else if (have_checkpoint) {
         RunBackgroundCheckpoint(chunk_coord);
     } else if (run_eviction) {
         // MaybeEvictChunks flushes/checkpoints dirty chunks and can throw
@@ -143,7 +167,8 @@ bool ChunkStore::MaintenanceStep() {
     }
     std::lock_guard lock(maintenance_mutex_);
     return !maintenance_checkpoint_queue_.empty() ||
-        (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed));
+        ((maintenance_eviction_requested_ || maintenance_shared_log_requested_) &&
+            !maintenance_stop_.load(std::memory_order_relaxed));
 }
 
 bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord) {

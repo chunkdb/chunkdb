@@ -1,0 +1,1 @@
+- Rotate and retire shared durability log segments for explicitly prepared standalone synced tables, with crash recovery and disk accounting for retained segments. (#430)
