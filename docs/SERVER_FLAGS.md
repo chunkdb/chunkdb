@@ -61,7 +61,7 @@ A successful login from a source address clears the failures of its own user nam
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
-| `--replication-catch-up-from` | unset | Fetch retained committed catalog entries from this roster member before serving reads. Supply with the catch-up term and peer password file. |
+| `--replication-catch-up-from` | unset | Manually recover at startup by fetching retained committed catalog entries from this roster member before serving reads. Supply with the catch-up term and peer password file. |
 | `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |
 | `--replication-catch-up-timeout-ms` | 30000 | One peer transfer deadline in milliseconds, from 1 to 3600000. It covers name resolution, connection setup, login, and committed log fetch. |
 | `--replication-peer-password-file` | unset | First line supplies the receiving roster user's SCRAM password for startup catch-up. POSIX requires an owner-only file. |

@@ -524,7 +524,12 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     Protocol::AppendBulk(reply, state);
     number("base_term", base.term);
     number("base_index", base.index);
-    number("commit_index", committed.index);
+    auto commit_index = committed.index;
+#ifdef CHUNKDB_FAILPOINTS
+    if (next && index == 0U && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE"))
+        commit_index = kReplicationLogMaxEntries + 1U;
+#endif
+    number("commit_index", commit_index);
     number("commit_term", committed.term);
     if (matched) {
         auto prefix = view.prefixes[static_cast<std::size_t>(index - base.index)];
@@ -538,7 +543,13 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     if (next) {
         number("entry_term", next->position.term);
         number("entry_index", next->position.index);
-        number("entry_size", next->payload.size());
+        auto entry_size = next->payload.size();
+#ifdef CHUNKDB_FAILPOINTS
+        // Keep the first entry intact so this tests the remaining byte budget.
+        if (index == 1U && offset == 0U && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE"))
+            entry_size = kReplicationLogMaxBytes;
+#endif
+        number("entry_size", entry_size);
         number("offset", offset);
         Protocol::AppendBulk(reply, "data");
         Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(fragment.data()), fragment.size()});
