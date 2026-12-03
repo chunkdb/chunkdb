@@ -649,7 +649,12 @@ struct FeedArchiveReader::Impl {
         return !filter || filter->channels.empty() || (message && FeedChannelHolds(filter->channels, message->channel));
     }
 
-    bool Apply(Cursor& cursor, const OpenWal& opened, FeedEntry* entry, std::size_t* frame_bytes, std::optional<FeedMessage>& message) {
+    struct SharedCapture {
+        bool rows = true, forms = false, message_on_first = true;
+        std::size_t form_bytes = 0U;
+    };
+    bool Apply(Cursor& cursor, const OpenWal& opened, FeedEntry* entry, std::size_t* frame_bytes,
+        std::optional<FeedMessage>& message, SharedCapture* shared = nullptr) {
         if (!cursor.initialized) {
             Initialize(cursor, *opened.file);
             if (cursor.done) return false;
@@ -671,6 +676,8 @@ struct FeedArchiveReader::Impl {
             throw std::runtime_error("feed archive collection frame would delete present blocks");
         const auto before = entry && !info.gc ? cursor.state : ChunkState{};
         (void)ReplayFeedFrame(bytes, geometry, &cursor.state, features);
+        FeedWalPrefixTestAccess::Run(cursor.previous == 0U ? FeedWalPrefixTestHook::Point::kArchiveSegmentStart
+            : FeedWalPrefixTestHook::Point::kArchiveFrameDecoded, cursor.coord);
         if (entry && !info.gc) {
             const bool first = entry->schema_version == 0U;
             if (!first && (entry->schema_version != info.schema_version ||
@@ -689,6 +696,7 @@ struct FeedArchiveReader::Impl {
                 if (message) throw std::runtime_error("an archived feed change carries more than one message");
                 if (filter && !filter->channels.empty() && !first)
                     throw std::runtime_error("an archived feed message is not on the first frame");
+                if (shared) shared->message_on_first = first;
                 message = std::move(info.message);
                 entry->message_chunk = cursor.coord;
             }
@@ -712,34 +720,45 @@ struct FeedArchiveReader::Impl {
             const bool no_before = filter && filter->no_before;
             std::vector<std::size_t> selected;
             if (filter && filter->column_ids) selected = FeedProjectionIndexes(layout.schema().columns, *filter->column_ids);
-            // Decoding stops once the frame the watch would send is larger
-            // than its budget; each item adds a lower bound of its bytes.
-            const auto count = [&](std::size_t item) {
-                if (item > entry_budget - *frame_bytes) throw std::length_error("archived change exceeds the table feed buffer");
-                *frame_bytes += item;
+            // Each item adds a lower bound of its wire bytes. Shared replay
+            // keeps going after a capture fills so another shape can fit.
+            const auto count = [&](std::size_t item, std::size_t& held, bool* complete) {
+                if (item > entry_budget - held) {
+                    if (!complete) throw std::length_error("archived change exceeds the table feed buffer");
+                    *complete = false;
+                    return false;
+                }
+                held += item;
+                return true;
             };
-            if (kept && !chunk_forms && !chunk_schema.columns.empty()) {
+            const auto count_row = [&](std::size_t item) {
+                if (count(item, *frame_bytes, shared ? &shared->rows : nullptr)) return true;
+                decltype(entry->blocks){}.swap(entry->blocks);
+                decltype(entry->chunk_changes){}.swap(entry->chunk_changes);
+                return false;
+            };
+            if (kept && !chunk_forms && (!shared || shared->rows) && !chunk_schema.columns.empty()) {
                 FeedChunkChange change{.chunk = cursor.coord, .before = {}, .after = {}};
                 if (before.written) change.before = DecodeChunkColumns(chunk_schema, before.chunk_columns->bytes);
                 if (cursor.state.written) change.after = DecodeChunkColumns(chunk_schema, cursor.state.chunk_columns->bytes);
                 if (change.before.has_value() != change.after.has_value() ||
                     (change.before && !SameFeedValues(*change.before, *change.after))) {
                     if (no_before) change.before.reset();
-                    count(FeedChangeItemMinimumEncodedBytes(dims, change.before, change.after));
-                    entry->chunk_changes.push_back(std::move(change));
+                    if (count_row(FeedChangeItemMinimumEncodedBytes(dims, change.before, change.after)))
+                        entry->chunk_changes.push_back(std::move(change));
                 }
             }
-            if (chunk_forms) {
-                entry->chunk_forms_complete = true;
-                if (kept) {
-                    FeedChunkForm chunk{cursor.coord, info.revision, {}};
-                    if (ChunkPopulated(frame_geometry, cursor.state.presence_bitmap, cursor.state.chunk_columns.get())) {
-                        const auto form = EncodeSectionedChunkState(frame_geometry, cursor.state, kVarMaxChunkBytesLimit, selected);
-                        chunk.form = std::make_shared<const std::string>(form.begin(), form.end());
-                    }
-                    count(FeedChunkFormMinimumEncodedBytes(dims, chunk.form));
-                    entry->chunk_forms.push_back(std::move(chunk));
+            if (!shared && chunk_forms) entry->chunk_forms_complete = true;
+            if (kept && (chunk_forms || (shared && shared->forms))) {
+                FeedChunkForm chunk{cursor.coord, info.revision, {}};
+                if (ChunkPopulated(frame_geometry, cursor.state.presence_bitmap, cursor.state.chunk_columns.get())) {
+                    const auto form = EncodeSectionedChunkState(frame_geometry, cursor.state, kVarMaxChunkBytesLimit, selected);
+                    chunk.form = std::make_shared<const std::string>(form.begin(), form.end());
                 }
+                if (count(FeedChunkFormMinimumEncodedBytes(dims, chunk.form),
+                        shared ? shared->form_bytes : *frame_bytes, shared ? &shared->forms : nullptr))
+                    entry->chunk_forms.push_back(std::move(chunk));
+                else decltype(entry->chunk_forms){}.swap(entry->chunk_forms);
             }
             const auto project = [&](std::optional<std::vector<ColumnValue>>& row) {
                 if (!row || selected.empty()) return;
@@ -750,7 +769,7 @@ struct FeedArchiveReader::Impl {
             };
             const auto width = geometry.config().chunk_width_blocks;
             const auto height = geometry.config().chunk_height_blocks;
-            const bool compare_rows = kept && !chunk_forms;
+            const bool compare_rows = kept && !chunk_forms && (!shared || shared->rows);
             const auto same_variable_storage = [&] {
                 FeedWalPrefixTestAccess::Run(FeedWalPrefixTestHook::Point::kBeforeArchiveVarComparison, cursor.coord);
                 return before.vars == cursor.state.vars;
@@ -784,7 +803,7 @@ struct FeedArchiveReader::Impl {
                 if (no_before) old_values.reset();
                 project(old_values);
                 project(new_values);
-                count(FeedChangeItemMinimumEncodedBytes(dims, old_values, new_values));
+                if (!count_row(FeedChangeItemMinimumEncodedBytes(dims, old_values, new_values))) break;
                 const auto local_y = (b / width) % height;
                 const auto local_z = b / (static_cast<std::size_t>(width) * height);
                 entry->blocks.push_back({cursor.coord,
@@ -842,7 +861,8 @@ struct FeedArchiveReader::Impl {
         if (resumed) QueueCursors();
     }
 
-    std::shared_ptr<const FeedEntry> Next(std::size_t* frame_budget, std::chrono::steady_clock::time_point deadline) {
+    std::shared_ptr<const FeedEntry> Next(std::size_t* frame_budget, std::chrono::steady_clock::time_point deadline,
+        SharedChange* shared, bool forms) {
         const auto has_budget = [&] { return frame_budget == nullptr || *frame_budget != 0U; };
         const auto charge = [&] { if (frame_budget && *frame_budget != 0U) --*frame_budget; };
         while (!ready.empty() && has_budget()) {
@@ -868,18 +888,28 @@ struct FeedArchiveReader::Impl {
             bool consumed = false;
             std::size_t frame_bytes = 0U;
             std::optional<FeedMessage> message;
+            SharedCapture capture{.forms = forms};
             do {
                 const auto index = ready.top().second;
                 ready.pop();
                 auto& cursor = cursors[index];
                 const auto opened = Open(cursor);
-                consumed = Apply(cursor, opened, entry.get(), &frame_bytes, message) || consumed;
+                consumed = Apply(cursor, opened, entry.get(), &frame_bytes, message, shared ? &capture : nullptr) || consumed;
                 charge();
                 if (!cursor.done) ready.emplace(cursor.next, index);
             } while (!ready.empty() && ready.top().first == revision);
             if (entry->schema_version == 0U) {
                 if (consumed) position.revision = revision;
                 continue;  // Only the GC maintenance frame.
+            }
+            if (shared) {
+                entry->chunk_forms_complete = capture.forms;
+                if (message) entry->messages.push_back(std::move(*message));
+                if (capture.rows)
+                    entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
+                position.revision = revision;
+                *shared = {entry, capture.rows, capture.message_on_first};
+                return entry;
             }
             if (filter && chunk_forms) entry->kind = FeedEntry::Kind::kChunks;
             // A filtered watch sends nothing of a change that keeps nothing.
@@ -914,14 +944,14 @@ std::shared_ptr<const FeedEntry> FeedArchiveReader::Next() {
     return ScanNext(nullptr);
 }
 std::shared_ptr<const FeedEntry> FeedArchiveReader::ScanNext(std::size_t* frame_budget,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline, SharedChange* shared, bool forms) {
     if (!impl_) return nullptr;
     if (!impl_->usable) throw std::runtime_error("feed archive reader is unusable after a read failure");
     // Several file cursors can advance while merging one transaction. An
     // exception must not permit a later call to emit only the remaining part.
     impl_->started = true;
     impl_->usable = false;
-    auto entry = impl_->Next(frame_budget, deadline);
+    auto entry = impl_->Next(frame_budget, deadline, shared, forms);
     impl_->usable = true;
     if (impl_->continuation && impl_->ready.empty()) impl_->ReleaseFinishedFiles();
     return entry;

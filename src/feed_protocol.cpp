@@ -192,7 +192,7 @@ std::string EncodeChunkForm(
 
 std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     const Geometry& geometry, std::span<const FeedArea> areas,
-    const std::optional<std::vector<std::uint32_t>>& ids) {
+    const std::optional<std::vector<std::uint32_t>>& ids, bool keep_message_only) {
     if (entry->kind != FeedEntry::Kind::kChange && entry->kind != FeedEntry::Kind::kChunks) return entry;
     ValidateArea(entry->dims, areas);
     if (entry->dims != geometry.dims()) throw std::logic_error("feed entry dimensions differ from table");
@@ -234,7 +234,7 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
         }
         result->chunk_forms.push_back(std::move(chunk));
     }
-    if (result->chunk_forms.empty()) return nullptr;
+    if (result->chunk_forms.empty() && !keep_message_only) return nullptr;
     result->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*result));
     return result;
 }

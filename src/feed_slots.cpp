@@ -801,7 +801,9 @@ FeedArchiveReader FeedSlots::ReaderCompletedPrefix(std::string_view slot_name, F
     {
         std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
         std::lock_guard lock(mutex_);
-        RequireLiveSlot(FindSlot(slot_name));
+        // Shared discovery belongs to the table. Every watch checks its own
+        // claim and slot status before consuming the captured range.
+        if (!slot_name.empty()) RequireLiveSlot(FindSlot(slot_name));
         if (after.epoch != records_.epoch || after.revision > records_.durable_watermark)
             throw std::invalid_argument("archive position has wrong epoch or exceeds durable watermark");
         auto earliest = records_.durable_watermark;

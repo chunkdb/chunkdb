@@ -98,6 +98,7 @@ Watches without SLOT that have the same AREA and CHANNEL sets, COLUMNS, NO BEFOR
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
 Slot delivery stops at the durable frontier, including in relaxed mode.
+Slot watches catching up through the same archived range can share WAL replay. Slow watches can fall behind the shared window and continue from their own positions with the usual retention rules.
 Several ordered slot pushes can arrive together on the stream. Each `change` retains its own revision and becomes ACK-eligible when its complete push is sent.
 ACK persistence is asynchronous; UNWATCH persists that watch's eligible ACK before returning.
 A periodic ACK that fails before the slot record is replaced starts a one-second retry window. During the window, retention defers marking affected slots lost. The table fences writes if the ACKs remain unresolved at the end of the window or immediately if the replacement's durability is uncertain. See [Periodic ACKs](../../durability/slot-handoffs.md#periodic-acks).
@@ -109,6 +110,7 @@ Store the applied position atomically with your own output to prevent duplicate 
 ## Limits
 
 Defaults are 64 watches, 67108864 live feed bytes per table, and 1073741824 retained bytes per slot.
+Decoded replay windows on a table share the greater of `feed_buffer_bytes` and 256 KiB of credit. A watch can hold its current pending change while waiting for output credit.
 Slot watches on a table share another `feed_buffer_bytes` of credit for replay state carried between durable frontiers. Finished replay passes release their pin on archived files.
 Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches.
 A slot change larger than its share waits until the watch has sent its earlier output, then takes its turn, in arrival order, for a separate table pool of `feed_buffer_bytes`.

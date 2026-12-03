@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "change_feed.hpp"
 #include "feed_protocol.hpp"
 #include "feed_slot_logging.hpp"
 #include "feed_slot_partitions.hpp"
@@ -504,6 +505,8 @@ void SlotWatch::Finish(std::optional<Output> control, FeedSlotGroup::End end) {
     archive_.reset();
     archive_continuation_.reset();
     archive_open_.reset();
+    archive_pass_.reset();
+    archive_history_.reset();
     if (live_) {
         if (const auto notifier = notifier_.lock()) {
             retirement_.front().table = table_;
@@ -763,41 +766,290 @@ void SlotWatch::ArchiveOpen::Read() {
 }
 bool SlotWatch::OpenArchive() {
     if (!archive_open_) {
-        // The request has neither a watch nor a claim. A slow open must
-        // not keep a disconnected slot attached to its old owner.
-        archive_open_ = std::make_shared<ArchiveOpen>(table_, claim_->name, cursor_, std::move(archive_continuation_),
-            std::min(budget(), live_->buffer_bytes()));
-        if (const auto notifier = notifier_.lock()) {
-            notifier->QueueSlotArchive(*this, archive_open_);
-            return false;
-        }
-        archive_open_->Read();
+        StartArchive(archive_open_, claim_->name, cursor_, std::move(archive_continuation_));
     }
     if (!archive_open_->ready.load(std::memory_order_acquire)) return false;
     auto opened = std::move(archive_open_);
     if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     if (opened->error) std::rethrow_exception(opened->error);
     archive_ = std::move(opened->reader);
-    auto elapsed = opened->elapsed;
+    ArchiveAdopted(*opened, *archive_);
+    if (Filtered())
+        archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
+    return true;
+}
+void SlotWatch::StartArchive(std::shared_ptr<ArchiveOpen>& request, std::string name, FeedPosition after,
+    std::shared_ptr<FeedArchiveReader::Continuation> continuation) {
+    // The open must be able to finish without holding any watch claim.
+    request = std::make_shared<ArchiveOpen>(table_, std::move(name), after, std::move(continuation),
+        std::min(budget(), live_->buffer_bytes()));
+    if (const auto notifier = notifier_.lock()) notifier->QueueSlotArchive(*this, request);
+    else request->Read();
+}
+void SlotWatch::ArchiveAdopted(const ArchiveOpen& opened, const FeedArchiveReader& reader) {
+    auto elapsed = opened.elapsed;
     if (auto* hook = hook_.load(std::memory_order_acquire)) {
         hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveAdopted, static_cast<std::size_t>(work_token_));
         elapsed = hook->ArchiveOpenElapsed(elapsed);
     }
-    if (std::exchange(archive_after_live_resync_, false)) {
-        LogFeedSlotDiagnostic([&] {
-            LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
-                {{"slot", claim_->name}, {"cursor", std::to_string(cursor_.revision)},
-                 {"live", std::to_string(join_)}, {"durable", std::to_string(archive_->through().revision)}});
-        });
-    }
+    LogArchiveResync(reader.through().revision);
     if (elapsed >= kSlowFeedSlotOperation) {
         LogFeedSlotDiagnostic([&] {
             LogMessage(LogLevel::kWarn, LogComponent::kServer, "slot archive reader was slow to open",
                 {{"slot", claim_->name}, {"ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())}});
         });
     }
-    if (Filtered())
-        archive_->Filter({options_.areas, options_.column_ids, options_.no_before, options_.chunks, options_.channels}, partition_floors_);
+}
+void SlotWatch::LogArchiveResync(std::uint64_t through) {
+    if (!std::exchange(archive_after_live_resync_, false)) return;
+    LogFeedSlotDiagnostic([&] {
+        LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch reads the archive",
+            {{"slot", claim_->name}, {"cursor", std::to_string(cursor_.revision)},
+             {"live", std::to_string(join_)}, {"durable", std::to_string(through)}});
+    });
+}
+bool SlotWatch::ArchivePass::Covers(FeedPosition after, const std::shared_ptr<ChangeFeed>& source, bool chunks) const noexcept {
+    if (feed.owner_before(source) || source.owner_before(feed)) return false;
+    if (after.epoch != floor.epoch || after.revision < floor.revision) return false;
+    if (chunks && forms_after && after.revision < *forms_after) return false;
+    if (chunks && !forms_after && after.revision < covered) return false;
+    if (opening) return true;
+    return after.revision <= (reader ? reader->through().revision : covered);
+}
+void SlotWatch::ArchivePass::Evict() noexcept {
+    floor.revision = records.front().revision;
+    bytes -= records.front().bytes;
+    records.pop_front();
+    ++first_record;
+}
+std::shared_ptr<SlotWatch::ArchivePass> SlotWatch::ArchiveHistory::Find(FeedPosition after,
+    const std::shared_ptr<ChangeFeed>& source, bool chunks) {
+    std::erase_if(passes, [](const auto& pass) { return pass.expired(); });
+    std::shared_ptr<ArchivePass> best;
+    for (const auto& weak : passes) {
+        const auto pass = weak.lock();
+        if (!pass || pass->error || !pass->Covers(after, source, chunks)) continue;
+        if (!best || pass->covered > best->covered) best = pass;
+    }
+    return best;
+}
+void SlotWatch::ArchiveHistory::Append(ArchivePass& pass, FeedArchiveReader::SharedChange change, std::size_t limit) {
+    const auto revision = change.entry->position.revision;
+    auto bytes = FeedEntryRetainedBytes(*change.entry);
+    if (bytes > limit - sizeof(ArchivePass::Record)) {
+        change.entry.reset();
+        bytes = 0U;
+    }
+    bytes += sizeof(ArchivePass::Record);
+    std::size_t total = 0U;
+    for (const auto& weak : passes) if (const auto candidate = weak.lock()) total += candidate->bytes;
+    while (total > limit - bytes) {
+        std::shared_ptr<ArchivePass> oldest;
+        for (const auto& weak : passes) if (const auto candidate = weak.lock(); candidate && !candidate->records.empty()) {
+            if (!oldest || candidate->records.front().sequence < oldest->records.front().sequence) oldest = candidate;
+        }
+        total -= oldest->records.front().bytes;
+        oldest->Evict();
+    }
+    pass.records.push_back({++sequence, revision, bytes, std::move(change)});
+    pass.covered = revision;
+    pass.bytes += bytes;
+}
+void SlotWatch::ArchiveReadHook() {
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, static_cast<std::size_t>(work_token_));
+}
+bool SlotWatch::ReplayYield(std::size_t* replay_budget) {
+    if (!replay_budget || *replay_budget != 0U) return false;
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(FeedDeliveryTestHook::Point::kSlotReplayYield, static_cast<std::size_t>(work_token_));
+    return true;
+}
+std::shared_ptr<const FeedEntry> SlotWatch::ProjectArchiveChange(const FeedArchiveReader::SharedChange& change) const {
+    const auto& entry = change.entry;
+    if (!change.message_on_first && !options_.channels.empty())
+        throw std::runtime_error("an archived feed message is not on the first frame");
+    if (!FeedEntryMatchesChannels(*entry, options_.channels)) return nullptr;
+    const auto geometry = table_->geometry();
+    const auto& columns = geometry.LayoutAt(entry->schema_version).schema().columns;
+    const auto keep = [&](const auto& item) {
+        return FeedSlotPartitionIncludes(partition_floors_, item.chunk, entry->position.revision) &&
+            FeedAreaHolds(options_.areas, entry->dims, item.chunk);
+    };
+    const bool owns_message = entry->message_chunk &&
+        FeedSlotPartitionIncludes(partition_floors_, *entry->message_chunk, entry->position.revision);
+    auto selected = std::make_shared<FeedEntry>(*entry);
+    selected->protocol_frame.reset();
+    if (options_.chunks) {
+        selected->blocks.clear();
+        selected->chunk_changes.clear();
+        std::erase_if(selected->chunk_forms, [&](const auto& item) { return !keep(item); });
+        return ChunkFeedEntry(selected, geometry, {}, options_.column_ids, owns_message && options_.areas.empty());
+    }
+    selected->chunk_forms.clear();
+    std::erase_if(selected->blocks, [&](const auto& item) { return !keep(item); });
+    std::erase_if(selected->chunk_changes, [&](const auto& item) { return !keep(item); });
+    if (!FeedEntryKept(*selected, !options_.areas.empty(), owns_message)) {
+        if (options_.column_ids) (void)FeedProjectionIndexes(columns, *options_.column_ids);
+        return nullptr;
+    }
+    auto projected = FilterFeedEntry(selected, {}, options_.column_ids, options_.no_before, columns);
+    if (!projected->protocol_frame) selected->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*selected));
+    return projected;
+}
+bool SlotWatch::DeliverArchiveRecord(const ArchivePass::Record& record, std::uint64_t durable) {
+    if (record.revision > durable) return Progress(durable);
+    if (archive_after_live_resync_) {
+        const auto& pass = *archive_pass_;
+        LogArchiveResync(pass.reader ? pass.reader->through().revision : pass.covered);
+    }
+    const auto& change = record.change;
+    if (!change.entry || (options_.chunks ? !change.entry->chunk_forms_complete : !change.rows_complete)) {
+        // A projection can fit even when the full change does not.
+        archive_exact_through_ = record.revision;
+        return true;
+    }
+    pending_ = Filtered() ? ProjectArchiveChange(change) : change.entry;
+    ++*archive_next_;
+    if (!pending_) { cursor_.revision = record.revision; return true; }
+    if (options_.chunks && pending_->protocol_frame->size() > budget())
+        throw std::length_error("archived change exceeds the table feed buffer");
+    return Deliver(Filtered());
+}
+bool SlotWatch::WorkSharedArchive(std::uint64_t durable, std::size_t* replay_budget,
+    std::chrono::steady_clock::time_point deadline) {
+    if (pending_) return Deliver(Filtered());
+    const auto& source = live_->feed_;
+    if (!archive_pass_ || !archive_pass_->Covers(cursor_, source, options_.chunks)) {
+        if (archive_pass_ && cursor_.revision < archive_pass_->floor.revision)
+            if (auto* hook = hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveWindowMiss, static_cast<std::size_t>(work_token_));
+        archive_next_.reset();
+        archive_pass_ = archive_history_->Find(cursor_, source, options_.chunks);
+        if (!archive_pass_) {
+            if (durable <= cursor_.revision) return Progress(durable);
+            archive_pass_ = std::make_shared<ArchivePass>(cursor_, source);
+            archive_history_->passes.push_back(archive_pass_);
+        }
+    }
+    auto& pass = *archive_pass_;
+    const auto end = pass.first_record + pass.records.size();
+    if (!archive_next_ || *archive_next_ < pass.first_record ||
+        (*archive_next_ < end && pass.records[*archive_next_ - pass.first_record].revision <= cursor_.revision)) {
+        const auto next = std::upper_bound(pass.records.begin(), pass.records.end(), cursor_.revision,
+            [](auto revision, const auto& record) { return revision < record.revision; });
+        archive_next_ = pass.first_record + static_cast<std::size_t>(next - pass.records.begin());
+    }
+    if (*archive_next_ < end) return DeliverArchiveRecord(pass.records[*archive_next_ - pass.first_record], durable);
+    cursor_.revision = std::max(cursor_.revision, std::min(durable, pass.covered));
+    if (pass.error) std::rethrow_exception(pass.error);
+    // A pass started behind this one can join it once it reaches the retained
+    // window, without decoding their common suffix a second time.
+    if (archive_history_->passes.size() > 1U) {
+        auto peer = archive_history_->Find(cursor_, source, options_.chunks);
+        if (peer && peer != archive_pass_) {
+            archive_pass_ = std::move(peer);
+            archive_next_.reset();
+            return true;
+        }
+    }
+    if (!pass.reader && !pass.opening) {
+        if (cursor_.revision >= join_) {
+            joined_ = true;
+            archive_pass_.reset();
+            return true;
+        }
+        if (durable <= cursor_.revision) return Progress(durable);
+        if (archive_history_->last_finished == archive_pass_) archive_history_->last_finished.reset();
+        StartArchive(pass.opening, {}, cursor_, std::move(pass.continuation));
+    }
+    if (pass.opening) {
+        if (!pass.opening->ready.load(std::memory_order_acquire)) {
+            waiting_archive_ = true;
+            return false;
+        }
+        auto opened = std::move(pass.opening);
+        if (opened->error) {
+            pass.error = opened->error;
+            try { std::rethrow_exception(pass.error); }
+            catch (const FeedArchiveExpiredError&) {
+                // The initiating slot may have gone away during discovery.
+                if (cursor_.revision <= opened->after.revision) throw;
+                archive_pass_.reset();
+                archive_next_.reset();
+                return true;
+            }
+        }
+        pass.reader = std::move(opened->reader);
+        ArchiveAdopted(*opened, *pass.reader);
+        if (cursor_.revision > pass.reader->through().revision) {
+            archive_pass_.reset();
+            archive_next_.reset();
+            return true;
+        }
+    }
+    auto& reader = *pass.reader;
+    if (!pass.forms_after && source->has_chunk_watchers()) pass.forms_after = pass.covered;
+    // Leave room for a turn of small changes even with tiny socket queues.
+    // Apply each watch's wire budget after deriving its projection.
+    const auto window_bytes = std::max(table_->FeedBufferBytes(), std::size_t{256U * 1024U});
+    reader.SetEntryBudget(window_bytes);
+    ArchiveReadHook();
+    FeedArchiveReader::SharedChange change;
+    const auto fail = [&] {
+        pass.error = std::current_exception();
+        pass.reader.reset();
+    };
+    try {
+        (void)reader.ScanNext(replay_budget, deadline, &change, pass.forms_after.has_value());
+    } catch (const std::logic_error&) {
+        fail();
+        throw;
+    } catch (const std::runtime_error&) {
+        fail();
+        throw;
+    }
+    if (change.entry) {
+        archive_history_->Append(pass, std::move(change), window_bytes);
+        if (pass.covered <= cursor_.revision) { ++*archive_next_; return true; }
+        return DeliverArchiveRecord(pass.records.back(), durable);
+    }
+    if (ReplayYield(replay_budget)) return true;
+    pass.covered = reader.through().revision;
+    pass.continuation = reader.FinishPass();
+    pass.reader.reset();
+    archive_history_->last_finished = archive_pass_;
+    return true;
+}
+bool SlotWatch::WorkArchive(std::uint64_t durable, std::size_t* replay_budget,
+    std::chrono::steady_clock::time_point deadline) {
+    if (archive_history_ && !archive_exact_through_) return WorkSharedArchive(durable, replay_budget, deadline);
+    bool opened = false;
+    if (!archive_) {
+        if (durable <= cursor_.revision) return Progress(durable);
+        if (!OpenArchive()) return false;
+        opened = true;
+    }
+    if (!pending_) {
+        archive_->SetEntryBudget(budget());
+        ArchiveReadHook();
+        pending_ = archive_->ScanNext(replay_budget, deadline);
+        if (!pending_ && ReplayYield(replay_budget)) return true;
+        if (archive_exact_through_ && (!pending_ || pending_->position.revision > *archive_exact_through_))
+            throw std::runtime_error("shared slot archive revision missing on reread");
+    }
+    if (pending_) {
+        const bool delivered = Deliver(Filtered());
+        if (archive_exact_through_ && cursor_.revision == *archive_exact_through_) {
+            archive_exact_through_.reset();
+            archive_.reset();
+        }
+        return delivered || opened;
+    }
+    cursor_ = archive_->through();
+    joined_ = cursor_.revision >= join_;
+    if (!joined_) archive_continuation_ = archive_->FinishPass();
+    archive_.reset();
     return true;
 }
 bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
@@ -880,34 +1132,7 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         joined_ = cursor_.revision >= join_;
         changed = true;
     }
-    if (!joined_) {
-        if (!archive_) {
-            if (slot.durable_watermark <= cursor_.revision) return Progress(slot.durable_watermark) || changed;
-            if (!OpenArchive()) return changed;
-            changed = true;
-        }
-        if (!pending_) {
-            // Decoding stops once the frame of an archived change would
-            // exceed the table budget Admit applies.
-            archive_->SetEntryBudget(budget());
-            if (auto* hook = hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveRead, static_cast<std::size_t>(work_token_));
-            pending_ = archive_->ScanNext(replay_budget, deadline);
-            if (!pending_ && replay_budget && *replay_budget == 0U) {
-                if (auto* hook = hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kSlotReplayYield, static_cast<std::size_t>(work_token_));
-                return true;
-            }
-        }
-        if (pending_) return Deliver(Filtered()) || changed;
-        cursor_ = archive_->through();
-        joined_ = cursor_.revision >= join_;
-        // Short of the live join point, the next reader starts here and
-        // continues this one: its chunks need not replay their WAL again.
-        if (!joined_) archive_continuation_ = archive_->FinishPass();
-        archive_.reset();
-        return true;
-    }
+    if (!joined_) return WorkArchive(slot.durable_watermark, replay_budget, deadline) || changed;
     if (!pending_) pending_ = live_->Next();
     if (!pending_) return Progress(slot.durable_watermark) || changed;
     if (pending_->kind == FeedEntry::Kind::kEnd) {
@@ -1000,6 +1225,7 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
     progress_wait_.reset();
     waiting_table_credit_ = false;
     waiting_pool_turn_ = false;
+    waiting_archive_ = false;
     { std::lock_guard lock(mutex_); if (finished_ || (!active_ && !cancelled_)) return false; }
     const auto finish_failure = [&](std::string_view code, std::string_view message, const std::exception& error) {
         LogMessage(LogLevel::kError, LogComponent::kServer, "slot watch terminated", {{"error", error.what()}});

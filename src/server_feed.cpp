@@ -262,7 +262,13 @@ void FeedIo::OpenSlotArchives(std::size_t worker) {
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kBeforeSlotArchiveOpen, static_cast<std::size_t>(job.token));
             request->Read();
-            if (const auto watch = job.watch.lock()) WakeSlotWork(*watch, SlotWatch::WorkSignal::kLocal);
+            if (request->name.empty()) {
+                std::lock_guard lock(catchup_mutex_);
+                if (const auto table = slot_tables_.find(job.table); table != slot_tables_.end()) {
+                    table->second.archive_ready = true;
+                    if (!std::exchange(catchup_pending_, true)) catchup_cv_.notify_one();
+                }
+            } else if (const auto watch = job.watch.lock()) WakeSlotWork(*watch, SlotWatch::WorkSignal::kLocal);
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveReady, static_cast<std::size_t>(job.token));
         }
@@ -287,6 +293,7 @@ class FeedIo::ReservedSlot final : public SlotWatchReservation {
         slot_ = slots.extract(slots.try_emplace(0U).first);
         decltype(io_->slot_tables_) tables;
         table_ = tables.extract(tables.try_emplace(nullptr).first);
+        table_.mapped().history = std::make_shared<SlotWatch::ArchiveHistory>();
     }
     ~ReservedSlot() override {
         if (!io_) return;
@@ -306,7 +313,9 @@ class FeedIo::ReservedSlot final : public SlotWatchReservation {
         state->work_token_ = token;
         state->notifier_ = io;
         table_.key() = state->table_.get();
-        ++io->slot_tables_.insert(std::move(table_)).position->second.watches;
+        auto& table = io->slot_tables_.insert(std::move(table_)).position->second;
+        ++table.watches;
+        state->archive_history_ = table.history;
         slot_.key() = token;
         slot_.mapped().state = std::move(state);
         slot_.mapped().deadline.emplace(token);
@@ -377,10 +386,11 @@ void FeedIo::CatchUp() {
                     for (auto& [token, slot] : slots_) {
                         const auto& state = *slot.state;
                         bool selected = std::exchange(slot.pending, false);
-                        if (!selected && (state.waiting_table_credit_ || state.waiting_pool_turn_)) {
+                        if (!selected && (state.waiting_table_credit_ || state.waiting_pool_turn_ || state.waiting_archive_)) {
                             const auto& table = slot_tables_.at(state.table_.get());
                             selected = (state.waiting_table_credit_ && table.credit) ||
-                                (state.waiting_pool_turn_ && table.pool_turn);
+                                (state.waiting_pool_turn_ && table.pool_turn) ||
+                                (state.waiting_archive_ && table.archive_ready);
                         }
                         if (selected)
                             work.emplace_back(token, &slot);
@@ -392,7 +402,8 @@ void FeedIo::CatchUp() {
                 }
             }
             if (std::exchange(catchup_pending_, false))
-                for (auto& entry : slot_tables_) entry.second.credit = entry.second.pool_turn = false;
+                for (auto& entry : slot_tables_)
+                    entry.second.credit = entry.second.pool_turn = entry.second.archive_ready = false;
         }
         if (due_count != 0U)
             if (auto* hook = hook_.load(std::memory_order_acquire))
@@ -417,14 +428,21 @@ void FeedIo::CatchUp() {
                 deadlines.Remove(*slot->deadline);
                 {
                     std::lock_guard lock(archive_mutex_);
-                    if (std::erase_if(archive_jobs_, [&](const auto& job) { return job.token == token; }) != 0U)
+                    // A shared open can outlive its initiating watch.
+                    if (std::erase_if(archive_jobs_, [](const auto& job) { return job.request.expired(); }) != 0U)
                         archive_cv_.notify_all();
                 }
-                std::lock_guard lock(catchup_mutex_);
-                slots_.erase(token);
-                const auto table = slot_tables_.find(state->table_.get());
-                if (--table->second.watches == 0U) slot_tables_.erase(table);
-                slot_count_.store(slots_.size(), std::memory_order_release);
+                std::shared_ptr<SlotWatch::ArchiveHistory> retired_history;
+                {
+                    std::lock_guard lock(catchup_mutex_);
+                    slots_.erase(token);
+                    const auto table = slot_tables_.find(state->table_.get());
+                    if (--table->second.watches == 0U) {
+                        retired_history = std::move(table->second.history);
+                        slot_tables_.erase(table);
+                    }
+                    slot_count_.store(slots_.size(), std::memory_order_release);
+                }
             } else if (!stop) {
                 if (more) {
                     batch_exhausted = true;

@@ -21,6 +21,7 @@ class Table;
 class ChangeFeed;
 class FeedProjectionGroup;
 class FeedIo;
+class SlotWatch;
 inline constexpr std::string_view kFeedRecoveryRequiredMessage = "feed cleanup failed; run RECOVER TABLE or restart server before retrying";
 class FeedRecoveryRequiredError : public std::runtime_error {
   public:
@@ -170,6 +171,7 @@ class FeedSubscription {
   private:
     friend class ChangeFeed;
     friend class FeedIo;
+    friend class SlotWatch;
     FeedSubscription(std::shared_ptr<ChangeFeed> feed, const FeedOptions& options, std::vector<std::string> channels);
     // Nonblocking read for the shared I/O loop. Each ring entry inspected
     // spends one unit of the budget, including entries rejected by filters.

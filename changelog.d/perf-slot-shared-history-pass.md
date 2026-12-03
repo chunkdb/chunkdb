@@ -1,0 +1,1 @@
+- Share durable WAL catch-up across slot watches on the same table and let a slow watch replay from its own position when it falls behind the shared window. (#140)

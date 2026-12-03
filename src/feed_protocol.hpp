@@ -27,7 +27,7 @@ std::string EncodeChunkForm(const ChunkLayout& layout, std::uint64_t version,
     const ChunkVars& vars, const std::vector<std::size_t>& columns);
 std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     const Geometry& geometry, std::span<const FeedArea> areas,
-    const std::optional<std::vector<std::uint32_t>>& ids);
+    const std::optional<std::vector<std::uint32_t>>& ids, bool keep_message_only = false);
 std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     std::span<const FeedArea> areas, const std::optional<std::vector<std::uint32_t>>& ids,
     bool no_before, const std::vector<Column>& columns);

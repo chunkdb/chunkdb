@@ -14,3 +14,4 @@ After restart, members join from the exact positions in the atomic slot record. 
 An IF EPOCH mismatch on CREATE SLOT or DROP SLOT returns INVALID_ARGUMENT before slot publication or removal. A connection loss before the CREATE SLOT reply leaves its outcome unconfirmed. SHOW SLOTS identifies the table epoch and slot name, with no receipt for the specific creation request.
 
 Slot delivery stays within the durable frontier, and saved ACKs govern retention. CHANNEL filters are persisted with the slot and apply to live delivery and replay. Filtered commits still count toward retention. Slot progress can advance through processed revisions while a later commit waits for durability, after any earlier merged CHUNKS frame is sent.
+The shared archive replay window exists only in memory. After a restart, each watch resumes from its own saved positions or its accepted AFTER position.

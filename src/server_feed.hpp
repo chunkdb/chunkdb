@@ -186,6 +186,8 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
         std::size_t watches = 0U;
         bool credit = false;
         bool pool_turn = false;
+        bool archive_ready = false;
+        std::shared_ptr<SlotWatch::ArchiveHistory> history{};
     };
     std::map<std::uint64_t, SlotWork> slots_;
     std::map<const Table*, SlotTableWork> slot_tables_;

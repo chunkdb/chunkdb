@@ -133,6 +133,9 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     [[nodiscard]] bool has_ordinary_watchers() const noexcept {
         return ordinary_watchers_.load(std::memory_order_acquire) != 0U;
     }
+    [[nodiscard]] bool has_chunk_watchers() const noexcept {
+        return chunk_watchers_.load(std::memory_order_acquire) != 0U;
+    }
     // Called under checkpoint publication after the index decision is visible.
     void RecordCollection(ChunkStore& store, const ChunkIndexRecord& record);
     void RecordCompaction(ChunkStore& store, std::uint64_t before);

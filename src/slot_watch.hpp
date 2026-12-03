@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "chunkdb/table_catalog.hpp"
 #include "feed_protocol.hpp"
@@ -56,7 +57,7 @@ struct FeedDeliveryTestHook {
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
-        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted };
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted, kSlotArchiveWindowMiss };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -278,6 +279,38 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
             : table(std::move(table)), name(std::move(name)), after(after), continuation(std::move(continuation)), budget(budget) {}
         void Read();
     };
+    struct ArchivePass {
+        struct Record {
+            std::uint64_t sequence = 0U;
+            std::uint64_t revision = 0U;
+            std::size_t bytes = 0U;
+            FeedArchiveReader::SharedChange change{};
+        };
+        ArchivePass(FeedPosition after, const std::shared_ptr<ChangeFeed>& source)
+            : feed(source), floor(after), covered(after.revision) {}
+        const std::weak_ptr<ChangeFeed> feed{};
+        FeedPosition floor{};
+        std::uint64_t covered = 0U;
+        std::optional<std::uint64_t> forms_after{};
+        std::deque<Record> records{};
+        std::size_t first_record = 0U;
+        std::size_t bytes = 0U;
+        std::shared_ptr<ArchiveOpen> opening{};
+        std::optional<FeedArchiveReader> reader{};
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation{};
+        std::exception_ptr error{};
+        [[nodiscard]] bool Covers(FeedPosition after, const std::shared_ptr<ChangeFeed>& source, bool chunks) const noexcept;
+        void Evict() noexcept;
+    };
+    // Catch-up worker only. The latest completed window can be reused after
+    // its last reader has joined live delivery. It carries no retention pin.
+    struct ArchiveHistory {
+        std::vector<std::weak_ptr<ArchivePass>> passes{};
+        std::shared_ptr<ArchivePass> last_finished{};
+        std::uint64_t sequence = 0U;
+        [[nodiscard]] std::shared_ptr<ArchivePass> Find(FeedPosition after, const std::shared_ptr<ChangeFeed>& source, bool chunks);
+        void Append(ArchivePass& pass, FeedArchiveReader::SharedChange change, std::size_t limit);
+    };
     // The server supplies these wakes at registration. Core-only users still
     // use FeedOptions::notify and need no socket transport.
     struct Notifier {
@@ -312,6 +345,16 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
     bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] bool OpenArchive();
+    void StartArchive(std::shared_ptr<ArchiveOpen>& request, std::string name, FeedPosition after,
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation);
+    void ArchiveAdopted(const ArchiveOpen& opened, const FeedArchiveReader& reader);
+    void LogArchiveResync(std::uint64_t through);
+    bool WorkArchive(std::uint64_t durable, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    bool WorkSharedArchive(std::uint64_t durable, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    bool DeliverArchiveRecord(const ArchivePass::Record& record, std::uint64_t durable);
+    bool ReplayYield(std::size_t* replay_budget);
+    void ArchiveReadHook();
+    std::shared_ptr<const FeedEntry> ProjectArchiveChange(const FeedArchiveReader::SharedChange& change) const;
     void StageAck();
     bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
@@ -401,6 +444,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     bool batching_ = false;
     bool waiting_table_credit_ = false;
     bool waiting_pool_turn_ = false;
+    bool waiting_archive_ = false;
     bool resync_, joined_ = false;
     bool archive_after_live_resync_ = false;
     FeedPosition cursor_;
@@ -411,6 +455,12 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     std::optional<FeedArchiveReader> archive_;
     std::shared_ptr<FeedArchiveReader::Continuation> archive_continuation_{};
     std::shared_ptr<ArchiveOpen> archive_open_{};
+    // A filtered watch may need an exact reread of one revision whose full
+    // representation did not fit in the shared window.
+    std::optional<std::uint64_t> archive_exact_through_{};
+    std::shared_ptr<ArchiveHistory> archive_history_{};
+    std::shared_ptr<ArchivePass> archive_pass_{};
+    std::optional<std::size_t> archive_next_{};
     std::shared_ptr<const FeedEntry> pending_;
     // `pending_` holds the chunks push this watch sends.
     bool projected_ = false;
