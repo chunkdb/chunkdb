@@ -377,6 +377,9 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
     const auto selected = published ? published : pending ? pending : requested;
     if (!selected) return {};
 
+    // Both exclusive locks are held. Reclaim an interrupted log replacement
+    // before replay or compaction needs space for a new temporary.
+    CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
     const bool publish = !published;
     const bool upgrade = !manifest.replication_log_required;
     if (publish) {
@@ -421,7 +424,6 @@ std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE");
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
-    CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName);
     CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
     return inventory;
 }

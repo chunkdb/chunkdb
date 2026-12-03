@@ -1,1 +1,2 @@
-- Compact the applied managed catalog log into a checked local snapshot base and replay retained entries after restart (#155)
+- Compact the applied managed catalog log into a checked local snapshot base, reclaim space during append, and replay retained entries after restart (#155)
+- Reclaim abandoned log temporaries before managed startup compaction and defer compaction if disk space runs out before publication (#155)

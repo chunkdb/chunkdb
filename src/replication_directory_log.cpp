@@ -5,10 +5,13 @@
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/logging.hpp"
+#include "replication_catalog_replay.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 
@@ -46,14 +49,24 @@ crypto::Sha256Digest ExtendPrefix(const crypto::Sha256Digest& prefix, const Dire
     return hash.Finish();
 }
 
+// Saturate above the limit so append can try a smaller retained prefix
+// without treating the initial size estimate as a publication failure.
 std::size_t CountBytes(std::span<const DirectoryLogEntry> entries, std::size_t used) {
-    if (used > kMaxLogBytes) InvalidLog("file size limit exceeded");
+    if (used > kMaxLogBytes) return kMaxLogBytes + 1U;
     for (const auto& entry : entries) {
         if (kEntryHeaderBytes > kMaxLogBytes - used || entry.payload.size() > kMaxLogBytes - used - kEntryHeaderBytes)
-            InvalidLog("file size limit exceeded");
+            return kMaxLogBytes + 1U;
         used += kEntryHeaderBytes + entry.payload.size();
     }
     return used;
+}
+
+const char* AppendLimit(std::size_t header_bytes, std::span<const DirectoryLogEntry> prefix,
+    std::span<const DirectoryLogEntry> suffix) {
+    if (prefix.size() + suffix.size() > kMaxEntries) return "entry limit exceeded";
+    if (CountBytes(suffix, CountBytes(prefix, header_bytes + kCrcBytes)) > kMaxLogBytes)
+        return "file size limit exceeded";
+    return nullptr;
 }
 
 crypto::Sha256Digest TakeDigest(std::span<const std::uint8_t> bytes, std::size_t& offset) {
@@ -226,14 +239,21 @@ void ReplicationDirectoryLog::CompactApplied(const DirectoryLogCatalogGenesis& g
     if (!confirmed_ || applied_ != committed_) InvalidLog("compaction requires a confirmed, applied cut");
     const auto count = static_cast<std::size_t>(applied_ - snapshot_.entry.position.index);
     const auto applied = std::span(entries_).first(count);
-    // The last applied payload stays in the snapshot. Exclude it when
-    // measuring how much space compaction can reclaim.
-    if (count < kCompactEntries && CountBytes(applied.first(count - 1U), 0U) < kCompactBytes) return;
+    // A new base replaces the old base and keeps the last applied payload.
+    if (count < kCompactEntries && CountBytes(applied.first(count - 1U), snapshot_.entry.payload.size()) < kCompactBytes)
+        return;
     const auto suffix = std::span(entries_).subspan(count);
     DirectoryLogSnapshot replacement{
         .entry = applied.back(), .preceding_prefix = prior_applied_prefix_, .genesis = genesis,
     };
-    Publish(replacement, suffix, committed_);
+    try {
+        Publish(replacement, suffix, committed_);
+    } catch (const std::system_error& error) {
+        if (uncertain_ || error.code() != std::errc::no_space_on_device) throw;
+        LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "directory log compaction deferred because the disk is full",
+            {{"path", path_.string()}});
+        return;
+    }
     snapshot_ = std::move(replacement);
     entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(count));
 }
@@ -293,7 +313,7 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
     const auto retained = static_cast<std::size_t>(previous.index - base.index);
     if (previous.term != (retained == 0U ? base.term : entries_[retained - 1U].position.term))
         return std::nullopt;
-    if (entries.size() > kMaxEntries - retained ||
+    if (entries.size() > kMaxEntries ||
         entries.size() > std::numeric_limits<std::uint64_t>::max() - previous.index)
         InvalidLog("entry limit exceeded");
 
@@ -326,15 +346,36 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
         else Confirm();
     } else {
         const auto keep = retained + changed;
-        const auto prefix = std::span(entries_).first(keep);
+        auto prefix = std::span(entries_).first(keep);
         const auto suffix = entries.subspan(changed);
         const auto header_bytes = base.index == 0U ? kHeaderBytes : kSnapshotHeaderBytes + snapshot_.entry.payload.size();
-        (void)CountBytes(suffix, CountBytes(prefix, header_bytes + kCrcBytes));
+        DirectoryLogSnapshot compacted;
+        if (const auto* limit = AppendLimit(header_bytes, prefix, suffix)) {
+            const auto covered = static_cast<std::size_t>(applied_ - base.index);
+            if (covered == 0U) InvalidLog(limit);
+            // Reconciliation already ruled out replacing committed entries.
+            // Only drop the applied part of the matching retained prefix.
+            const auto& boundary = prefix[covered - 1U];
+            prefix = prefix.subspan(covered);
+            if (const auto* compacted_limit = AppendLimit(kSnapshotHeaderBytes + boundary.payload.size(), prefix, suffix))
+                InvalidLog(compacted_limit);
+            const auto root = path_.parent_path();
+            const auto manifest = ReadDataDirManifest(root);
+            if (!manifest || manifest->data_dir_id != directory_ || !manifest->replication_log_required ||
+                    !manifest->replication_membership ||
+                    crypto::Sha256Of(EncodeReplicationMembership(*manifest->replication_membership)) != membership_digest_)
+                InvalidLog("compaction requires the current local membership");
+            const auto genesis = VerifyManagedCatalogCompaction(root, *manifest, *this);
+            Confirm();
+            compacted = {.entry = boundary, .preceding_prefix = prior_applied_prefix_, .genesis = genesis};
+        }
         std::vector<DirectoryLogEntry> replacement;
-        replacement.reserve(keep + suffix.size());
+        replacement.reserve(prefix.size() + suffix.size());
         replacement.insert(replacement.end(), prefix.begin(), prefix.end());
         replacement.insert(replacement.end(), suffix.begin(), suffix.end());
-        Publish(snapshot_, replacement, commit);
+        const bool compacting = compacted.entry.position.index != 0U;
+        Publish(compacting ? compacted : snapshot_, replacement, commit);
+        if (compacting) snapshot_ = std::move(compacted);
         entries_.swap(replacement);
     }
     committed_ = commit;
@@ -345,8 +386,10 @@ void ReplicationDirectoryLog::Publish(const DirectoryLogSnapshot& snapshot, std:
     std::uint64_t committed) {
     const bool compacted = snapshot.entry.position.index != 0U;
     const auto header_bytes = compacted ? kSnapshotHeaderBytes + snapshot.entry.payload.size() : kHeaderBytes;
+    const auto size = CountBytes(entries, header_bytes + kCrcBytes);
+    if (size > kMaxLogBytes) InvalidLog("file size limit exceeded");
     std::vector<std::uint8_t> bytes;
-    bytes.reserve(CountBytes(entries, header_bytes + kCrcBytes));
+    bytes.reserve(size);
     bytes.insert(bytes.end(), kMagic.begin(), kMagic.end());
     WriteLe16(bytes, compacted ? 3U : 2U);
     WriteLe16(bytes, 0U);

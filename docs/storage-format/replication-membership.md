@@ -62,7 +62,7 @@ The snapshot represents the original sealed files with the catalog revision and 
 
 Retained entries start at the base index plus one. The base term and retained terms are nondecreasing. The last durable index is the base index plus the retained count, with at most 65,536 retained entries. The committed index falls between the base and last durable indexes. The 64 MiB file limit includes the base. An append can match the base by term and index, and previous positions below the base return no match.
 
-A compacted log requires the unchanged version 1 applied-position record at or beyond the base. To verify its proof, extend the stored preceding-prefix digest using the base term, index and payload, then extend it through the retained entries up to the applied index. At base index 1 the preceding digest is all zero. The first retained committed entry must name the base after-images as its predecessors. An apply decision must name a retained entry above the base.
+A compacted log requires the version 1 applied-position record at or beyond the base. To verify its proof, extend the stored preceding-prefix digest using the base term, index and payload, then extend it through the retained entries up to the applied index. At base index 1 the preceding digest is all zero. The first retained committed entry must name the base after-images as its predecessors. An apply decision must name a retained entry above the base. If a matching append would exceed the bounds, the same replacement can advance the base through the verified applied index and publish the append.
 
 New members start with log version 2. Previous binaries that only recognize version 2 refuse version 3 logs.
 

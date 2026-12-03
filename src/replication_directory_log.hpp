@@ -68,11 +68,14 @@ class ReplicationDirectoryLog {
 
     // The caller has verified the cut and retired any apply guard. Retire a
     // covered prefix when it reaches the startup compaction threshold.
+    // Disk exhaustion before replacement defers this optional compaction.
     void CompactApplied(const DirectoryLogCatalogGenesis& genesis);
 
     // An absent match leaves the file untouched. On success the returned
     // position identifies the last entry matched by this append, even if a
-    // longer, uncommitted local tail remains on disk.
+    // longer, uncommitted local tail remains on disk. A replacement that
+    // would exceed the log bounds can prune a verified applied prefix in
+    // the same publication. The caller holds managed publication admission.
     [[nodiscard]] std::optional<DirectoryLogPosition> Append(DirectoryLogPosition previous,
         std::span<const DirectoryLogEntry> entries, std::uint64_t leader_commit);
 

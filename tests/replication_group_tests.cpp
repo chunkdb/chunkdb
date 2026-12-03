@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -797,6 +798,66 @@ void StartupCatalogReplay() {
     Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "metadata differs from the applied or guarded cut");
 }
 
+void SnapshotPayloadCountsTowardCompaction() {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto manifest = *ReadDataDirManifest(fixture.root);
+    const ProcessLock lock(fixture.root);
+    auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+    const DirectoryLogPosition initial_base{1U, 64U};
+    std::vector<DirectoryLogEntry> entries;
+    for (std::uint64_t index = 1U; index < initial_base.index; ++index)
+        entries.push_back({{initial_base.term, index}, {42U}});
+    entries.push_back({initial_base, std::vector<std::uint8_t>(32U * 1024U * 1024U, 42U)});
+    assert(log.Append({}, entries, initial_base.index) == initial_base);
+    entries.clear();
+    // Exercise the storage thresholds using opaque payloads. Catalog replay
+    // validation under pressure is covered by AppendCompactsVerifiedCut.
+    for (std::uint64_t index = 1U; index <= initial_base.index; ++index)
+        log.AdvanceApplied({initial_base.term, index});
+    log.CompactApplied({});
+    assert(log.snapshot().entry.position == initial_base && log.entries().empty());
+    const std::array successor{DirectoryLogEntry{{1U, 65U}, {43U}}};
+    assert(log.Append(initial_base, successor, 65U) == successor.front().position);
+    log.AdvanceApplied(successor.front().position);
+    log.CompactApplied({});
+    assert(log.snapshot().entry == successor.front() && log.entries().empty());
+    const auto reopened = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+    assert(reopened.applied() == 65U && reopened.committed() == 65U && reopened.snapshot().entry == successor.front());
+}
+
+void AppendCompactsVerifiedCut() {
+    Fixture fixture;
+    const auto history = CommitCatalogHistory(fixture);
+    CheckReplayedCatalog(fixture, history.back());
+    const auto manifest = *ReadDataDirManifest(fixture.root);
+    const auto log_path = fixture.root / kReplicationDirectoryLogName;
+    const auto applied_path = fixture.root / kReplicationAppliedName;
+    const auto users_path = fixture.root / kUsersFileName;
+    const auto original = ReadTestFile(log_path);
+    const auto applied = ReadTestFile(applied_path);
+    constexpr std::size_t kLogLimit = 64U * 1024U * 1024U;
+    constexpr std::size_t kEntryHeader = 20U;
+    // Keeping both applied entries would exceed the size cap by one byte.
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+        const auto boundary = log.entries().back();
+        const std::array batch{boundary, DirectoryLogEntry{{2U, 3U},
+            std::vector<std::uint8_t>(kLogLimit + 1U - original.size() - kEntryHeader, 44U)}};
+        AtomicWrite(users_path, history.front().after_users, true, true);
+        Reject([&] { (void)log.Append({1U, 1U}, batch, 2U); }, "metadata differs from the applied or guarded cut");
+        assert(ReadTestFile(log_path) == original);
+        AtomicWrite(users_path, history.back().after_users, true, true);
+        assert(log.Append({1U, 1U}, batch, 2U) == batch.back().position);
+        assert(log.snapshot().entry == boundary && log.entries().size() == 1U && log.entries().front() == batch.back());
+        assert(log.committed() == 2U && log.applied() == 2U);
+        assert(ReadTestFile(applied_path) == applied);
+        assert(std::filesystem::file_size(log_path) <= kLogLimit);
+    }
+    CheckReplayedCatalog(fixture, history.back());
+}
+
 void BootstrapSettlesCatalogBaseline() {
     Fixture fixture(false);
     const auto path = fixture.root / kCatalogRevisionFileName;
@@ -1214,6 +1275,11 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
     const auto original_log = ReadTestFile(log_path);
     const auto restart = Quoted(executable) + " --startup-child " + Quoted(fixture.root);
     const auto crash = Quoted(executable) + " --apply-child " + Quoted(fixture.root) + ' ';
+    const auto temporary_count = [&] {
+        return std::ranges::count_if(std::filesystem::directory_iterator(fixture.root), [&](const auto& entry) {
+            return entry.path().filename().string().starts_with("chunkdb.replication.log.tmp.");
+        });
+    };
     struct Boundary { const char* point; bool compacted; };
     const Boundary points[]{
         {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", false},
@@ -1235,6 +1301,49 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
         assert(ReadUsersFileImage(fixture.root) == cut.after_users);
         const auto applied = ReadTestFile(applied_path);
+        if (!point.compacted) {
+            // One replacement fits. Model ENOSPC on the new attempt while
+            // the first process's synced temporary still takes that space.
+            assert(temporary_count() == 1);
+            {
+                const auto canonical_log = std::filesystem::weakly_canonical(log_path);
+                std::optional<txn_test::ScopedEnv> full;
+                bool checked = false;
+                struct ResetObserver {
+                    ~ResetObserver() { SetFileSyncObserverForTests({}); }
+                } reset_observer;
+                SetFileSyncObserverForTests([&](const auto& synced) {
+                    if (synced != canonical_log) return;
+                    checked = true;
+                    if (temporary_count() != 0) full.emplace("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE", "1");
+                });
+                TableCatalog member(fixture.Config(fixture.root));
+                assert(checked && open().snapshot().entry.position == base);
+                assert(temporary_count() == 0);
+            }
+            AtomicWrite(log_path, original_log, true, true);
+            {
+                txn_test::ScopedEnv full("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE", "1");
+                TableCatalog member(fixture.Config(fixture.root));
+                const auto* armed = std::getenv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE");
+                assert(!armed || *armed == '\0');
+                assert(ReadTestFile(log_path) == original_log && ReadTestFile(applied_path) == applied);
+            }
+            {
+                // The same error after rename must prevent admission.
+                const auto root = std::filesystem::weakly_canonical(fixture.root);
+                struct ResetObserver {
+                    ~ResetObserver() { SetDirectorySyncObserverForTests({}); }
+                } reset_observer;
+                SetDirectorySyncObserverForTests([&](const auto& synced) {
+                    if (synced == root && ReadTestFile(log_path) != original_log)
+                        throw std::system_error(std::make_error_code(std::errc::no_space_on_device),
+                            "injected directory log sync error after replacement");
+                });
+                Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "sync error after replacement");
+                assert(open().snapshot().entry.position == base);
+            }
+        }
         assert(Child(restart) == 0);
         assert(ReadTestFile(applied_path) == applied);
         assert(open().snapshot().entry == batch[63U]);
@@ -1264,7 +1373,16 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
     Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "metadata differs from the applied or guarded cut");
     AtomicWrite(fixture.root / kUsersFileName, cut.after_users, true, true);
 
-    const std::array successor{next({2U, 65U})};
+    const auto base_users = cut.after_users;
+    const auto base_catalog = cut.after_catalog;
+    auto users = DecodeUsers(base_users);
+    ApplyGrant(users.users.at("observer"), "blocks", Right::kAdmin, 0U, false);
+    cut.before_users = crypto::Sha256Of(base_users);
+    cut.before_catalog = base_catalog;
+    ++cut.after_catalog.revision;
+    cut.after_users = EncodeUsers(users);
+    assert(cut.after_users != base_users);
+    const std::array successor{DirectoryLogEntry{{2U, 65U}, EncodeManagedCatalogEntry(cut)}};
     {
         const ProcessLock lock(fixture.root);
         auto log = open();
@@ -1277,9 +1395,14 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         assert(log.committed() == base.index && log.entries().front() == speculative);
         assert(log.Append(base, successor, 65U) == successor.front().position);
     }
-    assert(Child(crash + "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_SYNC_ONCE") == 86);
+    assert(Child(crash + "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE") == 86);
     assert(open().applied() == base.index);
+    assert(std::filesystem::exists(fixture.root / kReplicationApplyName));
+    assert(ReadUsersFileImage(fixture.root) == cut.after_users);
+    assert(ReadCatalogRevision(fixture.root) == base_catalog);
     assert(Child(restart) == 0);
+    assert(!std::filesystem::exists(fixture.root / kReplicationApplyName));
+    assert(ReadUsersFileImage(fixture.root) == cut.after_users);
     assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
     const auto after_suffix = ReadTestFile(applied_path);
     {
@@ -1453,6 +1576,8 @@ int main(int argc, char** argv) {
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
     StartupCatalogReplay();
+    SnapshotPayloadCountsTowardCompaction();
+    AppendCompactsVerifiedCut();
     BootstrapSettlesCatalogBaseline();
     ReplayLegacyCatalogBaseline();
     StartupRefusesDiscontinuousCatalogReplay();

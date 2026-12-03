@@ -130,7 +130,7 @@ bool ShouldCleanupTmpArtifactForCurrentProcess(
     return TmpArtifactAgeMs(tmp_path) >= kAtomicTmpCurrentPidCleanupMinAgeMs;
 }
 
-bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
+bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path, bool exclusively_owned) {
     const auto parent = target_path.parent_path();
     std::error_code exists_ec;
     if (!std::filesystem::exists(parent, exists_ec)) {
@@ -143,6 +143,7 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
         return false;
     }
 
+    const auto exclusive_prefix = exclusively_owned ? target_path.filename().string() + ".tmp." : std::string{};
     for (const auto& entry : std::filesystem::directory_iterator(parent)) {
 #ifdef _WIN32
         std::filesystem::path extended;
@@ -156,7 +157,9 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
         if (!regular) {
             continue;
         }
-        if (!ShouldCleanupTmpArtifactForCurrentProcess(target_path, tmp_path)) {
+        const bool abandoned = exclusively_owned ? tmp_path.filename().string().starts_with(exclusive_prefix)
+            : ShouldCleanupTmpArtifactForCurrentProcess(target_path, tmp_path);
+        if (!abandoned) {
             continue;
         }
         std::error_code remove_ec;

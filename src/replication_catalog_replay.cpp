@@ -157,6 +157,10 @@ std::shared_ptr<const ReplicationGenesis> VerifyCut(const std::filesystem::path&
     return ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata);
 }
 
+DirectoryLogCatalogGenesis CatalogGenesis(const ReplayPlan& plan) {
+    return {.users = plan.metadata[0].genesis.value(), .catalog = plan.metadata[1].genesis};
+}
+
 void VerifyAfter(const std::filesystem::path& root, const Change& change) {
     const auto users = ReadUsersFileImage(root);
     const auto catalog = ReadOptionalRegularFile(root / kCatalogRevisionFileName, kCatalogRevisionFileSize, "catalog after-image");
@@ -236,17 +240,21 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
     }
     CleanupAtomicTmpArtifacts(guard);
     CleanupAtomicTmpArtifacts(root / kReplicationAppliedName);
-    if (!plan.committed.empty()) {
-        log.CompactApplied({
-            .users = plan.metadata[0].genesis.value(), .catalog = plan.metadata[1].genesis,
-        });
-    }
+    if (!plan.committed.empty()) log.CompactApplied(CatalogGenesis(plan));
     return inventory;
 }
 
 void VerifyManagedCatalog(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReplicationDirectoryLog& log) {
     (void)VerifyCut(root, manifest, log, Plan(root, manifest, log), true);
+}
+
+DirectoryLogCatalogGenesis VerifyManagedCatalogCompaction(const std::filesystem::path& root,
+    const DataDirManifest& manifest, const ReplicationDirectoryLog& log) {
+    const auto plan = Plan(root, manifest, log);
+    if (plan.pending != 0U) BadReplay("compaction requires retiring the apply decision");
+    (void)VerifyCut(root, manifest, log, plan, false);
+    return CatalogGenesis(plan);
 }
 
 }  // namespace chunkdb
