@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed replication currently supports bootstrap, startup replay of committed catalog metadata and authenticated peer admission. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
+Managed replication currently supports bootstrap, startup replay of committed catalog metadata, and authenticated peer admission. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
 
 ## Bootstrap a group
 

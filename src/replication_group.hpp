@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -17,8 +19,10 @@ namespace chunkdb {
 class ProcessLock;
 class ReplicationGenesis;
 struct DataDirManifest;
+struct ReplicationLogFetchView;
 
 inline constexpr std::string_view kReplicationGenesisFileName = "chunkdb.replication.pending";
+inline constexpr std::size_t kReplicationFetchBytes = 32U * 1024U;
 
 struct ReplicationVoter {
     std::string member;
@@ -54,15 +58,22 @@ void RequireStandaloneMutation(const std::filesystem::path& root);
 // sessions or opening writable table stores.
 void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ProcessLock& lock);
-[[nodiscard]] std::shared_ptr<const ReplicationGenesis> AdmitReplicationMembership(
+struct AdmittedReplicationMembership {
+    std::shared_ptr<const ReplicationGenesis> inventory{};
+    std::shared_ptr<const ReplicationLogFetchView> fetch_view{};
+};
+
+[[nodiscard]] AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending);
 
 class ReplicationGroup {
   public:
-    explicit ReplicationGroup(std::optional<ReplicationMembership> membership);
+    ReplicationGroup(std::optional<ReplicationMembership> membership,
+        std::shared_ptr<const ReplicationLogFetchView> fetch_view);
     const std::optional<ReplicationMembership> membership;
     const std::string roster_digest;
+    const std::shared_ptr<const ReplicationLogFetchView> fetch_view;
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
@@ -75,6 +86,10 @@ class ReplicationGroup {
     mutable std::vector<std::weak_ptr<const ReplicationVoter>> live_;
 };
 
-void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, bool include_voters);
+enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
+void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
+// Only a connection holding an admitted peer ticket may fetch the log.
+[[nodiscard]] std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
+    std::uint64_t index, std::uint64_t offset);
 
 }  // namespace chunkdb
