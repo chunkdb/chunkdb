@@ -362,7 +362,7 @@ void ChunkStore::WriteBlockBitsLocked(
     try {
         // Reserve the version token before any WAL staging so a
         // version-clock failure is a clean pre-WAL error.
-        const std::uint64_t reserved_version = NextChunkVersion();
+        const std::uint64_t reserved_version = NextChunkVersion(&feed);
         feed.Version(reserved_version);
         TxnKeep keep = PrepareTxnKeepLocked(chunk_coord, *regular_chunk, reserved_version);
         std::copy(
@@ -1298,7 +1298,7 @@ void ChunkStore::WriteBlockColumnsLocked(
     feed.BeforeBlock(chunk_coord, chunk->payload, chunk->presence_bitmap, chunk->vars,
         geometry_.layout(), block_index, chunk->chunk_columns.get(), chunk->written);
     try {
-        const std::uint64_t reserved_version = NextChunkVersion();
+        const std::uint64_t reserved_version = NextChunkVersion(&feed);
         feed.Version(reserved_version);
         TxnKeep keep = PrepareTxnKeepLocked(chunk_coord, *chunk, reserved_version);
         for (const auto& range : ranges) {
@@ -1721,7 +1721,7 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
     FeedWriteGuard feed(*this);
     feed.Before(chunk_coord, regular_chunk->payload, regular_chunk->presence_bitmap, regular_chunk->vars,
         regular_chunk->chunk_columns.get(), regular_chunk->written);
-    const std::uint64_t reserved_version = NextChunkVersion();
+    const std::uint64_t reserved_version = NextChunkVersion(&feed);
     feed.Version(reserved_version);
     // Refuses a first write without its REQUIRED chunk columns before the
     // chunk changes.

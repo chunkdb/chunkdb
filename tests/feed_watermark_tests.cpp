@@ -3,6 +3,7 @@
 #include <string_view>
 #include <thread>
 
+#include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
 
 namespace {
@@ -184,6 +185,90 @@ void RelaxedWatchDeliversDuringInlineCheckpoint() {
     assert(second->position.revision == later_revision);
     assert(!second->blocks[0].before && MatchesBitsRow(second->blocks[0].after, 4U));
     assert(!feed->Next());
+}
+
+void WatchDrainsIssuedRevisionsDuringClockWait() {
+    struct Schedule final : FeedTestHook {
+        Pause writer{Point::kBeforeSlot};
+        Pause sender{Point::kBeforeMerge};
+        std::uint64_t waited_revision = 0U;
+        void Run(Point point, std::uint64_t revision) override {
+            writer.Run(point, revision);
+            sender.Run(point, revision);
+        }
+        void ObserveWritePhase(WritePhase phase, std::uint64_t revision, Clock::time_point start, Clock::time_point end) noexcept override {
+            if (phase == WritePhase::kVersionClockWait) {
+                assert(end >= start);
+                waited_revision = revision;
+            }
+        }
+    } schedule;
+    struct ClockWait final : VersionClockWaitTestHook {
+        std::promise<void> entered;
+        void Run(Point point) override { if (point == Point::kBeforeWait) entered.set_value(); }
+    } wait;
+    ScopedTempDir dir("chunkdb-feed-clock-wait");
+    auto config = Config(dir.path());
+    config.default_options.wal_group_commit_updates = 8U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    std::future<std::uint64_t> writer;
+    struct Resume {
+        Schedule& schedule;
+        ChunkStore& store;
+        ~Resume() {
+            schedule.writer.Release();
+            schedule.sender.Release();
+            store.ResumeVersionClockExtensionForTests(false);
+        }
+    } resume{schedule, store};
+    (void)store.ReadChunkState(0, 0);
+    (void)store.ReadChunkState(1, 0);
+    const auto first = store.ReserveChunkVersionForTests();
+    const auto ceiling = store.VersionClockCeilingForTests();
+    assert(first + 1U < ceiling - 1U);
+    store.ArmVersionClockExtensionPauseForTests();
+    for (auto revision = first + 1U; revision < ceiling - 1U; ++revision)
+        assert(store.ReserveChunkVersionForTests() == revision);
+    assert(store.WaitForVersionClockExtensionPauseForTests());
+
+    auto waiting = wait.entered.get_future();
+    store.SetVersionClockWaitHookForTests(&wait);
+    FeedTestAccess::SetWriteHook(*table, &schedule);
+    FeedTestAccess::SetHook(*table, &schedule);
+    (void)schedule.sender.Wait();
+    writer = std::async(std::launch::async, [&] {
+        store.SetBlockBits(0, 0, Bits(1));
+        return store.GetChunkVersion(0, 0);
+    });
+    // The first writer sampled the last token but hasn't published its
+    // bound. Let the other chunk take it before that bound becomes visible.
+    assert(schedule.writer.Wait() == ceiling - 1U);
+    store.SetBlockBits(4, 0, Bits(2));
+    assert(store.GetChunkVersion(1, 0) == ceiling - 1U);
+    schedule.writer.Release();
+    assert(waiting.wait_for(10s) == std::future_status::ready);
+    assert(*store.CompletedRevision() == ceiling - 1U);
+    assert(FeedTestAccess::Watermark(*table) == ceiling - 1U);
+    schedule.sender.Release();
+    const auto preceding = Next(*feed);
+    assert(preceding->kind == FeedEntry::Kind::kChange && preceding->position.revision == ceiling - 1U);
+    assert(MatchesBitsRow(preceding->blocks.at(0).after, 2U));
+    assert(writer.wait_for(0ms) == std::future_status::timeout);
+
+    store.ResumeVersionClockExtensionForTests(false);
+    assert(writer.get() == ceiling);
+    assert(schedule.waited_revision == ceiling);
+    const auto following = Next(*feed);
+    assert(following->kind == FeedEntry::Kind::kChange && following->position.revision == ceiling);
+    assert(MatchesBitsRow(following->blocks.at(0).after, 1U));
+    assert(!feed->Next());
+    FeedTestAccess::SetHook(*table, nullptr);
+    FeedTestAccess::SetWriteHook(*table, nullptr);
+    store.SetVersionClockWaitHookForTests(nullptr);
 }
 
 void RelaxedWatchSkipsRejectedBatchTrigger() {
@@ -460,6 +545,7 @@ int main() {
         HoldWriter(path, true);
     }
     RelaxedWatchDeliversDuringInlineCheckpoint();
+    WatchDrainsIssuedRevisionsDuringClockWait();
     RelaxedWatchSkipsRejectedBatchTrigger();
     ProgressWaitsForSenderAndReader();
     ResumeAtReservationGap();

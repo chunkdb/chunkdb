@@ -848,7 +848,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     // before the intent removal and the inline checkpoints below.
     std::optional<FeedWriteGuard> feed;
     feed.emplace(*this);
-    const std::uint64_t version = replicated != nullptr ? replicated->revision : NextChunkVersion();
+    const std::uint64_t version = replicated != nullptr ? replicated->revision : NextChunkVersion(&*feed);
     feed->Version(version);
     if (replicated == nullptr && !stamp_commit_time) {
         for (const auto& change : changes) {

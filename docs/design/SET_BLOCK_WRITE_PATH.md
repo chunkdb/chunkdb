@@ -78,6 +78,8 @@ The guard checks the producer bound and loads the feed pointer, samples the
 version clock and stores a lower bound before version reservation. It clears
 the bound at scope exit and loads the completion-waiter count. If waiters
 exist, it briefly takes their mutex and notifies them.
+When a reservation reaches the durable ceiling, the producer advances an
+older bound before waiting and signals the sender and completion waiters.
 Sources `src/change_feed.cpp:186–196,221–225,1281–1310`.
 
 With an ordinary or replication feed attached, the guard uses the same

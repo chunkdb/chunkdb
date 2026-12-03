@@ -64,7 +64,7 @@ class CommitLagSamples {
 };
 
 enum class WatchStage : std::size_t { kDecode, kEncode, kEncoded, kPublished, kQueued, kSent, kCut,
-    kWalFlushStart, kWalFlushEnd, kCheckpointStart, kCheckpointEnd, kCount };
+    kWalFlushStart, kWalFlushEnd, kCheckpointStart, kCheckpointEnd, kVersionWaitStart, kVersionWaitEnd, kCount };
 
 // One instrumented subscription on a spawned server. Revision slots are
 // bounded by the request count, and each timestamp has a single producer.
@@ -141,7 +141,7 @@ class WatchWriteAudit {
         std::vector<double> lag_ms;
         constexpr std::array names{"write_reply_to_decode", "decode", "encode", "encode_to_ring", "ring_to_queue",
             "queue_to_socket", "socket_to_recv", "recv_to_observed", "send_to_write_reply", "write_reply_to_observed",
-            "write_reply_to_cut", "cut_to_decode", "wal_batch_flush", "inline_checkpoint"};
+            "write_reply_to_cut", "cut_to_decode", "wal_batch_flush", "inline_checkpoint", "version_clock_wait"};
         std::array<std::vector<double>, names.size()> stages;
         for (std::size_t i = 0U; i < writes_.size(); ++i) {
             const auto& write = writes_[i];
@@ -179,6 +179,7 @@ class WatchWriteAudit {
             record(points.size() + 2U, cut, points[1]);
             record(points.size() + 3U, mark(WatchStage::kWalFlushStart), mark(WatchStage::kWalFlushEnd));
             record(points.size() + 4U, mark(WatchStage::kCheckpointStart), mark(WatchStage::kCheckpointEnd));
+            record(points.size() + 5U, mark(WatchStage::kVersionWaitStart), mark(WatchStage::kVersionWaitEnd));
         }
         std::sort(expected.begin(), expected.end());
         result.expected_changes = static_cast<std::size_t>(std::unique(expected.begin(), expected.end()) - expected.begin());

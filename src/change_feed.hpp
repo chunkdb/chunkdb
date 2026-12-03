@@ -26,7 +26,7 @@ namespace chunkdb {
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
     using Clock = std::chrono::steady_clock;
-    enum class WritePhase { kWalFlush, kInlineCheckpoint };
+    enum class WritePhase { kWalFlush, kInlineCheckpoint, kVersionClockWait };
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
         kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait,
         kBeforeDecode, kBeforeEncode, kAfterEncode, kAfterRingAppend };
@@ -358,7 +358,12 @@ class FeedWriteGuard {
         if (state_ != nullptr && !state_->dropped) CopyBlock(coord, payload, presence, vars, layout, block, chunk_columns, written);
     }
     void Version(std::uint64_t revision) {
-        if (auto* hook = producer_->hook) hook->Run(FeedTestHook::Point::kAfterVersion, revision);
+        if (auto* hook = producer_->hook) {
+            if (version_wait_started_ != FeedTestHook::Clock::time_point{})
+                hook->ObserveWritePhase(FeedTestHook::WritePhase::kVersionClockWait, revision,
+                    version_wait_started_, FeedTestHook::Clock::now());
+            hook->Run(FeedTestHook::Point::kAfterVersion, revision);
+        }
         if (state_ != nullptr) {
             state_->revision = revision;
             state_->feed->RunHook(FeedTestHook::Point::kAfterVersion, revision);
@@ -380,6 +385,9 @@ class FeedWriteGuard {
     }
 
   private:
+    friend class ChunkStore;
+    // Called only before a token has been issued, on entry to the clock's slow path.
+    void BeforeVersionClockWait(std::uint64_t candidate, FeedTestHook::Clock::time_point started) noexcept;
     // Releases a capacity charge if reserve() throws before allocating it.
     struct GrowthReservation {
         FeedWriteGuard& guard;
@@ -410,6 +418,7 @@ class FeedWriteGuard {
     FeedProducerRegistry* registry_ = nullptr;
     ChangeFeed::Producer* producer_ = nullptr;
     ChangeFeed::Producer::WriteContext* state_ = nullptr;
+    FeedTestHook::Clock::time_point version_wait_started_{};
 };
 
 }  // namespace chunkdb

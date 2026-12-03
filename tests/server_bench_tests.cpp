@@ -2189,20 +2189,24 @@ void TestWatchProducerCutAndWritePhases() {
     trace.RecordProducerCut(16U, 15U);
     trace.RecordProducerCut(20U, 10U); // Outside the sample budget.
     const auto start = detail::DeliveryClock::time_point(std::chrono::microseconds(10));
-    trace.Mark(WatchStage::kWalFlushStart, 11U, start);
-    trace.Mark(WatchStage::kWalFlushEnd, 11U, start + std::chrono::microseconds(25));
-    trace.Mark(WatchStage::kCheckpointStart, 11U, start);
-    trace.Mark(WatchStage::kCheckpointEnd, 11U, start + std::chrono::microseconds(50));
+    trace.Mark(WatchStage::kVersionWaitStart, 11U, start);
+    trace.Mark(WatchStage::kVersionWaitEnd, 11U, start + std::chrono::microseconds(75));
+    trace.Mark(WatchStage::kWalFlushStart, 11U, start + std::chrono::microseconds(75));
+    trace.Mark(WatchStage::kWalFlushEnd, 11U, start + std::chrono::microseconds(100));
+    trace.Mark(WatchStage::kCheckpointStart, 11U, start + std::chrono::microseconds(100));
+    trace.Mark(WatchStage::kCheckpointEnd, 11U, start + std::chrono::microseconds(150));
     detail::WatchWriteAudit audit(3U);
     audit.Write(0U, 11U, start);
-    audit.Receive(0U, 11U, start + std::chrono::microseconds(60));
+    audit.Receive(0U, 11U, start + std::chrono::microseconds(160));
     const auto report = audit.Summarize(10U, &trace);
     assert(report.producer_cut && report.producer_cut->samples == 3U && report.producer_cut->limited_samples == 2U);
     assert(report.producer_cut->clock_at_largest_gap == 15U && report.producer_cut->producer_at_largest_gap == 12U);
-    const auto& wal = report.stages.at(report.stages.size() - 2U);
-    const auto& checkpoint = report.stages.back();
+    const auto& wal = report.stages.at(report.stages.size() - 3U);
+    const auto& checkpoint = report.stages.at(report.stages.size() - 2U);
+    const auto& clock = report.stages.back();
     assert(wal.name == "wal_batch_flush" && wal.samples == 1U && wal.p50_us == 25.0);
     assert(checkpoint.name == "inline_checkpoint" && checkpoint.samples == 1U && checkpoint.p99_us == 50.0);
+    assert(clock.name == "version_clock_wait" && clock.samples == 1U && clock.p99_us == 75.0);
 }
 
 void TestTrackedWatchDelivery() {
@@ -2235,10 +2239,10 @@ void TestTrackedWatchDelivery() {
     const auto world = Run(args);
     check_delivery(world); // Exercises TAG after the SET CHUNK payload parameter.
     const auto& watch = world.results.front().watchers.front();
-    assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 14U);
+    assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 15U);
     for (const auto& stage : watch.write_delivery->stages) {
         if (stage.name == "wal_batch_flush") assert(stage.samples > 0U && stage.samples <= watch.changes);
-        else if (stage.name == "inline_checkpoint") assert(stage.samples <= watch.changes);
+        else if (stage.name == "inline_checkpoint" || stage.name == "version_clock_wait") assert(stage.samples <= watch.changes);
         else assert(stage.samples == watch.changes);
     }
     assert(watch.write_delivery->producer_cut && watch.write_delivery->producer_cut->samples > 0U);

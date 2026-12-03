@@ -92,7 +92,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // which is harmless: the clock only has to stay monotonic.
     FeedWriteGuard feed(*this);
     feed.Before(chunk_coord, chunk->payload, chunk->presence_bitmap, chunk->vars, chunk->chunk_columns.get(), chunk->written);
-    const std::uint64_t reserved_version = NextChunkVersion();
+    const std::uint64_t reserved_version = NextChunkVersion(&feed);
     feed.Version(reserved_version);
     const std::uint64_t commit_time_ms = stamped_time ? *stamped_time : NextCommitTimeMs(*chunk);
     // The state this write replaces, while a transaction is open.

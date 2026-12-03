@@ -2232,7 +2232,7 @@ class ChunkStore {
     [[nodiscard]] std::size_t ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLayout::FixedColumn& column,
         std::uint64_t now_ms);
     // Issues the next version token; requires a read-write store.
-    [[nodiscard]] std::uint64_t NextChunkVersion();
+    [[nodiscard]] std::uint64_t NextChunkVersion(FeedWriteGuard* writer = nullptr);
     // Commit time for a mutation of `chunk`: the wall clock in Unix ms, never
     // below a time this store instance already issued or the chunk's own
     // last commit time. Requires the chunk's exclusive lock.

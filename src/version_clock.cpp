@@ -595,7 +595,7 @@ void ChunkStore::ReserveReplicatedRevision(std::uint64_t revision) {
     }
 }
 
-std::uint64_t ChunkStore::NextChunkVersion() {
+std::uint64_t ChunkStore::NextChunkVersion(FeedWriteGuard* writer) {
     if (follower_base_) throw std::invalid_argument("a follower takes its revisions only through APPLY");
     if (access_mode_ == AccessMode::kReadOnly) {
         return NewChunkVersionToken();
@@ -625,10 +625,15 @@ std::uint64_t ChunkStore::NextChunkVersion() {
                 std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
                 ~RecordWait() { total.fetch_add(MicrosecondsSince(started), std::memory_order_relaxed); }
             } waiting{stats_version_clock_wait_us_};
+            const auto announced = candidate;
+            if (writer != nullptr) writer->BeforeVersionClockWait(candidate, waiting.started);
             std::unique_lock lock(version_clock_mutex_);
             ThrowIfDurabilityPoisoned();
             candidate = version_clock_.load(std::memory_order_seq_cst);
             if (candidate >= version_clock_ceiling_.load(std::memory_order_acquire)) {
+                // A later range can be exhausted while taking the mutex.
+                // Publish that higher bound before waiting, outside the mutex.
+                if (writer != nullptr && candidate > announced) continue;
                 AdvanceVersionClockCeilingLocked(lock, candidate);
                 ThrowIfDurabilityPoisoned();
                 candidate = version_clock_.load(std::memory_order_seq_cst);

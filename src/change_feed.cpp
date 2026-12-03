@@ -1434,6 +1434,16 @@ FeedWriteGuard::~FeedWriteGuard() {
     }
 }
 
+void FeedWriteGuard::BeforeVersionClockWait(std::uint64_t candidate, FeedTestHook::Clock::time_point started) noexcept {
+    if (producer_->hook && version_wait_started_ == FeedTestHook::Clock::time_point{}) version_wait_started_ = started;
+    // The clock has already passed any smaller token. A producer that has
+    // not reserved one can only get this candidate or a later revision.
+    if (producer_->bound.load(std::memory_order_seq_cst) >= candidate) return;
+    producer_->bound.store(candidate, std::memory_order_seq_cst);
+    registry_->NotifyCompletionWaiters();
+    if (state_ != nullptr) state_->feed->Wake();
+}
+
 void FeedWriteGuard::Start(ChangeFeed& feed, std::atomic<std::uint64_t>& clock) {
     // ResumeImpl installs the store's registry before publishing the feed.
     auto& producer = *producer_;

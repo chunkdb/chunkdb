@@ -69,6 +69,7 @@ Use `--watch-stage-timing` with `--track-write-delivery` in spawn mode to measur
 | `cut_to_decode` | Start of that merge drain to this write's decode. Includes collection, producer selection, and work on earlier revisions in the same cut. |
 | `wal_batch_flush` | Duration of an ordinary mutation's threshold append or synced WAL batch flush. Samples include only matched writes that ran the flush in the request. |
 | `inline_checkpoint` | Duration of an ordinary mutation's inline checkpoint attempt, including time waiting for publication. Samples include only matched writes that reached the inline checkpoint. |
+| `version_clock_wait` | From a matched writer's entry to the ceiling-extension path until it obtains a token. Other writes contribute no sample. |
 | `decode` and `encode` | Raw WAL replay and change expansion, then ordinary RESP encoding. |
 | `encode_to_ring` | Encoded frame to ring insertion, including the ring lock and eviction. |
 | `ring_to_queue` and `queue_to_socket` | Ring insertion to feed I/O queue admission, then to the write that accepts the complete frame. |
@@ -137,6 +138,32 @@ jq '.results[0] | {throughput_req_s, watch: (.watchers[0] | {changes, resyncs, w
 ```
 
 For directly comparable rates, use the updated `bench/server_bench_lib.cpp`, `bench/server_bench_watch_delivery.hpp` and `include/chunkdb/server_bench.hpp` on the before build. In the stage report, a growing `cut_to_decode` points to work queued behind previously eligible changes. Compare it with `write_reply_to_cut`, the producer cut and the write-phase durations to check whether writes still hold the cut. Compare `encode_to_ring`, `ring_to_queue`, `queue_to_socket`, `socket_to_recv` and `recv_to_observed` to locate downstream delay. The results will determine whether to parallelize change preparation before its ordered publication or address a downstream bottleneck.
+
+## Batched watch and a stalled writer at `924bb2e4`
+
+The same tagged relaxed workload ended zero revisions behind in all three runs.
+
+| Requests/s | Send-to-receipt p50 (ms) | Send-to-receipt p99 (ms) | Revisions behind at end |
+| ---: | ---: | ---: | ---: |
+| 101,877 | 16.1 | 40.7 | 0 |
+| 90,779 | 47.4 | 287.8 | 0 |
+| 40,099 | 230.0 | 370.6 | 0 |
+
+The 40,099 requests/s run had a write stall. Catch-up by the end of the requests can coexist with a long wait earlier in the run. A stage-timed fast run and a stage-timed stall run are pending. The supplied totals cannot distinguish a held producer cut, prior eligible work in the sender, or a stall before the write reply itself.
+
+A writer publishes its producer bound before attempting its reservation. If a concurrent writer takes the remaining token first, the waiting writer can still advertise the older bound while the next durable ceiling is synced. The old bound keeps the completed cut below a revision the concurrent writer may already have committed and replied to. When a reservation reaches the ceiling path, it now advances that producer's bound to the earliest token it can still take, then wakes the sender and completion waiters. The sender samples the clock before the bounds. The waiting producer can only acquire the candidate or a later revision, and the successful reservation still requires a durable ceiling above it. A genuine in-flight revision held during a rejectable WAL append still limits the cut.
+
+Repeat the full-rate command on `924bb2e4` and the updated build. Keep one fast trial and one trial with a write stall when it reproduces. Use the request maximum and `requests_over_100ms` to identify a stall. Compare `send_to_write_reply` and `write_reply_to_cut` with `cut_to_decode`, the producer-cut summary, and the individual write phases. The new `version_clock_wait` phase is available on the updated build. Both builds have the aggregate `engine_version_clock_wait_s` counter.
+
+```bash
+tagged=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16 \
+        --server-workers 16 --pipeline 1 --durability-mode relaxed --requests 200000 \
+        --track-write-delivery --watch default:1 --watch-delivery measure --system-stats --report-cpu --output json)
+"$BASELINE_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch-stage-timing > baseline-stages.json
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch-stage-timing > updated-stages.json
+jq '.results[0] | {throughput_req_s, latency_ms, system, watch: .watchers[0]}' \
+   baseline-stages.json updated-stages.json
+```
 
 ## Fsync-wal slot frontier
 

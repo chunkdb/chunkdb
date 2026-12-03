@@ -1058,9 +1058,15 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
     }
     void ObserveWritePhase(WritePhase phase, std::uint64_t revision, Clock::time_point start, Clock::time_point end) noexcept override {
         using Stage = detail::WatchStage;
-        const bool wal = phase == WritePhase::kWalFlush;
-        stages_.Mark(wal ? Stage::kWalFlushStart : Stage::kCheckpointStart, revision, start);
-        stages_.Mark(wal ? Stage::kWalFlushEnd : Stage::kCheckpointEnd, revision, end);
+        const auto record = [&](Stage first, Stage last) {
+            stages_.Mark(first, revision, start);
+            stages_.Mark(last, revision, end);
+        };
+        switch (phase) {
+            case WritePhase::kWalFlush: record(Stage::kWalFlushStart, Stage::kWalFlushEnd); break;
+            case WritePhase::kInlineCheckpoint: record(Stage::kCheckpointStart, Stage::kCheckpointEnd); break;
+            case WritePhase::kVersionClockWait: record(Stage::kVersionWaitStart, Stage::kVersionWaitEnd); break;
+        }
     }
     bool ObserveOrdinaryFrames() const noexcept override { return true; }
     void ObserveOrdinaryFrame(OrdinaryFrameStage stage, std::uint64_t revision, Clock::time_point time) noexcept override {
