@@ -57,7 +57,7 @@ void MaintenancePool::Enqueue(const std::shared_ptr<MaintenanceTask>& task) {
 bool MaintenancePool::Notify(const std::shared_ptr<MaintenanceTask>& task) {
     {
         std::lock_guard lock(mutex_);
-        if (stopping_ || task->failure_) return false;
+        if (stopping_ || task->failure_ || task->cancelled_) return false;
         if (task->running_) task->again_ = true;
         else if (!task->queued_) Enqueue(task);
     }
@@ -68,6 +68,25 @@ bool MaintenancePool::Notify(const std::shared_ptr<MaintenanceTask>& task) {
 std::exception_ptr MaintenancePool::Wait(const std::shared_ptr<MaintenanceTask>& task) {
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&] { return !task->queued_ && !task->running_; });
+    return task->failure_;
+}
+
+std::exception_ptr MaintenancePool::CancelAndWait(const std::shared_ptr<MaintenanceTask>& task) {
+    std::unique_lock lock(mutex_);
+    task->cancelled_ = true;
+    if (task->queued_) {
+        auto* link = &ready_;
+        MaintenanceTask* previous = nullptr;
+        while (link->get() != task.get()) {
+            previous = link->get();
+            link = &previous->next_;
+        }
+        *link = std::move(task->next_);
+        if (tail_ == task.get()) tail_ = previous;
+        task->queued_ = false;
+        cv_.notify_all();
+    }
+    cv_.wait(lock, [&] { return !task->running_; });
     return task->failure_;
 }
 
@@ -92,7 +111,7 @@ void MaintenancePool::Run() {
         {
             std::lock_guard lock(mutex_);
             task->running_ = false;
-            if (!failure && (more || task->again_)) Enqueue(task);
+            if (!failure && !task->cancelled_ && (more || task->again_)) Enqueue(task);
             // The task owns the failure: a waiter may release its last
             // reference once it sees the turn end, so the worker never
             // destroys the exception the waiter rethrows.

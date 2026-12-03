@@ -751,6 +751,8 @@ ChunkStore::~ChunkStore() {
     resources_->UnregisterStore(this);
     StopMaintenanceThread();
     StopVersionClockExtension();
+    // A clean close persists pending batches. Queued compactions can be
+    // discarded because the next writer can replay their WALs.
     FlushAllPendingWalBatches();
     SyncUnsyncedOnClose();
     // The stream pool is shared with other stores: give its slots back now

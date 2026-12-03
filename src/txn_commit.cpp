@@ -608,24 +608,36 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     locks.held.reserve(targets.size());
     ReserveThreadChunkLocks(targets.size());
     const auto stop = StatementStopToken();
-    for (const auto& target : targets) {
-        const bool exclusive = target.write != kNoWrite || target.sparse_write;
-        auto& mutex = target.chunk->mutex;
-        const bool locked = exclusive ? mutex.lock_until(snapshot.deadline_, stop)
-                                      : mutex.lock_shared_until(snapshot.deadline_, stop);
-        if (!locked) {
-            CheckStatementCancellation();
-            throw TransactionConflictError(TxnConflictReason::kDuration,
-                "the transaction's duration limit passed while waiting for a chunk lock");
+    for (;;) {
+        bool waited_for_queue = false;
+        for (const auto& target : targets) {
+            const bool exclusive = target.write != kNoWrite || target.sparse_write;
+            auto& mutex = target.chunk->mutex;
+            const bool locked = exclusive ? mutex.lock_until(snapshot.deadline_, stop)
+                                          : mutex.lock_shared_until(snapshot.deadline_, stop);
+            if (!locked) {
+                CheckStatementCancellation();
+                throw TransactionConflictError(TxnConflictReason::kDuration,
+                    "the transaction's duration limit passed while waiting for a chunk lock");
+            }
+            if (exclusive) {
+                std::unique_lock files(mutex, std::adopt_lock);
+                // A transaction writes the chunk's WAL itself.
+                AwaitStatementChunkFilesLocked(files, *target.chunk, snapshot.deadline_);
+                if (QueuedCheckpointBlocksLocked(*target.chunk)) {
+                    // The same worker may first need an earlier chunk in
+                    // this lock set. Reacquire in order before validation.
+                    locks.Release();
+                    AwaitQueuedCheckpointLocked(files, target.coord, *target.chunk, snapshot.deadline_);
+                    waited_for_queue = true;
+                    break;
+                }
+                (void)files.release();
+            }
+            locks.held.emplace_back(target.chunk.get(), exclusive);
+            NoteThreadHoldsChunkLock(target.chunk.get());
         }
-        if (exclusive) {
-            std::unique_lock files(mutex, std::adopt_lock);
-            // A transaction writes the chunk's WAL itself.
-            AwaitStatementChunkFilesLocked(files, *target.chunk, snapshot.deadline_);
-            (void)files.release();
-        }
-        locks.held.emplace_back(target.chunk.get(), exclusive);
-        NoteThreadHoldsChunkLock(target.chunk.get());
+        if (!waited_for_queue) break;
     }
 
     ThrowIfDurabilityPoisoned();

@@ -379,7 +379,7 @@ ChunkMutationResult ChunkStore::CasChunkStateBytes(
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        AwaitIntentChunkFilesLocked(lock, chunk_coord, *regular_chunk);
 
         if (ReportedVersion(regular_chunk->version) != expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
@@ -436,7 +436,7 @@ ChunkMutationResult ChunkStore::ApplyChunkBatch(
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        AwaitIntentChunkFilesLocked(lock, chunk_coord, *regular_chunk);
 
         if (has_expected_version && ReportedVersion(regular_chunk->version) != expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
@@ -517,7 +517,7 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
         if (expected_version || if_absent) {
-            AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+            AwaitIntentChunkFilesLocked(lock, chunk_coord, *regular_chunk);
         } else {
             AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
         }
@@ -578,7 +578,7 @@ ChunkMutationResult ChunkStore::TransformChunkStateImpl(const ChunkCoord& coord,
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);
         if (conditional) {
-            AwaitStatementChunkFilesLocked(lock, *chunk);
+            AwaitIntentChunkFilesLocked(lock, coord, *chunk);
         } else {
             AwaitChunkBacklogLocked(lock, coord, chunk);
         }

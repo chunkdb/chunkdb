@@ -2,7 +2,9 @@
 
 #include <condition_variable>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <utility>
 
@@ -37,6 +39,7 @@ class BackupMaintenanceGate {
         std::lock_guard lock(mutex_);
         if (exclusive_ || readers_ != 0U) return false;
         exclusive_ = true;
+        cv_.notify_all();
         return true;
     }
     void unlock() {
@@ -63,6 +66,28 @@ class BackupMaintenanceGate {
         if (exclusive_ || exclusive_waiters_ != 0U) return false;
         ++readers_;
         return true;
+    }
+    bool SharedAdmissionOpen() {
+        std::lock_guard lock(mutex_);
+        return !exclusive_ && exclusive_waiters_ == 0U;
+    }
+    // The caller releases its chunk lock before waiting. An exclusive
+    // waiter also wakes it so it can write through the backup to the WAL.
+    bool WaitForSharedWork(const std::uint64_t& generation, std::uint64_t observed, std::stop_token stop,
+        std::optional<std::chrono::steady_clock::time_point> deadline) {
+        std::unique_lock lock(mutex_);
+        SharedWaiter waiter(*this);
+        const auto ready = [&] {
+            return generation != observed || exclusive_ || exclusive_waiters_ != 0U;
+        };
+        return deadline ? cv_.wait_until(lock, stop, *deadline, ready) : cv_.wait(lock, stop, ready);
+    }
+    // Serialize the queue-to-running transition with WaitForSharedWork's
+    // predicate and sleep. The worker still holds the chunk lock.
+    void StartSharedWork(std::uint64_t& generation) {
+        std::lock_guard lock(mutex_);
+        ++generation;
+        if (shared_waiters_ != 0U) cv_.notify_all();
     }
     // A reusable maintenance job can suspend without occupying a worker.
     // Its one-shot notification runs under the gate mutex when shared

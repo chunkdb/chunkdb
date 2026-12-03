@@ -53,6 +53,17 @@ struct BackupTestAccess {
         std::unique_lock lock(gate.mutex_);
         assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_notify_ != nullptr; }));
     }
+    static void WaitForQueuedWriters(ChunkStore& store, std::size_t count) {
+        auto& gate = store.backup_maintenance_mutex_;
+        std::unique_lock lock(gate.mutex_);
+        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_waiters_ >= count; }));
+    }
+    static std::shared_ptr<MaintenancePool> MaintenanceWorkers(ChunkStore& store) {
+        std::lock_guard lock(store.maintenance_mutex_);
+        return store.maintenance_pool_;
+    }
+    static void StopMaintenance(ChunkStore& store) { store.StopMaintenanceThread(); }
+    static void StartMaintenance(ChunkStore& store) { store.StartMaintenanceThread(); }
     static void WaitForMaintenance(ChunkStore& store) {
         std::shared_ptr<MaintenancePool> pool;
         std::shared_ptr<MaintenanceTask> task;

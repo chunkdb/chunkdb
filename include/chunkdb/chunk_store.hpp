@@ -1577,6 +1577,9 @@ class ChunkStore {
         std::uint64_t commit_time_ms = 0;
         std::exception_ptr checkpoint_error{};
         bool ordinary_checkpoint_queued = false;
+        // The worker advances this under both the chunk and admission gate
+        // locks. A reader can use either lock to see checkpoint progress.
+        std::uint64_t checkpoint_start_generation = 0;
         // A background checkpoint is replacing this chunk's image and WAL
         // without holding `mutex` (CheckpointChunk). Until it ends, ordinary
         // writes change only memory and the batch, and every other change
@@ -2324,11 +2327,17 @@ class ChunkStore {
     // with `lock` released.
     void AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
-    // Waits at the hard bound while a checkpoint owns the chunk's files.
+    [[nodiscard]] bool QueuedCheckpointBlocksLocked(const RegularChunk& chunk);
+    void AwaitQueuedCheckpointLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+        RegularChunk& chunk, std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+    // Waits at the hard bound while a checkpoint is queued or owns the chunk's files.
     // At the bound after a relaxed checkpoint failure, retries or queues
     // the checkpoint and can report its error before a new mutation.
-    void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
-        const std::shared_ptr<RegularChunk>& owner);
+    // Pool sweeps can decline the mutation if it would wait for a queued turn.
+    bool AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+        const std::shared_ptr<RegularChunk>& owner, bool wait_for_queue = true);
+    void AwaitIntentChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+        RegularChunk& chunk);
     void CheckChunkCheckpointFailureLocked(const ChunkCoord& coord, const std::shared_ptr<RegularChunk>& owner);
     template <typename Ready>
     void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,

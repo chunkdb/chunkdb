@@ -847,6 +847,11 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     ThrowIfFenced(to);
     if (Find(to) != nullptr)
         throw TableExistsError("table '" + to + "' already exists; use another name, or DROP TABLE " + to + " first");
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    });
     // Everything acknowledged becomes durable under the old name first.
     try {
         store->WalBarrier();
@@ -912,6 +917,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     // A failure here still serves the table unchanged.
     if (grants) WriteGrantJournal(*grants);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_JOURNAL_ONCE");
+    maintenance.Dismiss();
     serving.Dismiss();
     store->HandOverUnsyncedOnClose(unsynced);
     store.reset();

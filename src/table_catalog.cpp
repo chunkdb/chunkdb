@@ -2781,6 +2781,11 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // acknowledged batched writes go to the WAL first. A failure here does
     // not stop the drop (a full disk is a reason to drop a table); it only
     // matters if the drop then fails too, so it is logged.
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    });
     try {
         store->FlushWalBatchesForReopen();
     } catch (const std::exception& e) {
@@ -2817,6 +2822,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     });
     if (grants) WriteGrantJournal(*grants);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_JOURNAL_ONCE");
+    maintenance.Dismiss();
     admission.Dismiss();
     ScopeExit retire([&] { FenceTable(*table, options, std::move(fence)); });
     store->HandOverUnsyncedOnClose(unsynced);
@@ -3421,6 +3427,11 @@ void TableCatalog::RewriteManifest(
     // crash recovery.
     store->ThrowIfDurabilityPoisoned();
     if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    });
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
@@ -3482,6 +3493,7 @@ void TableCatalog::RewriteManifest(
                 SyncDirectoryPath(table.dir_);
             } catch (const std::exception&) {
                 *index_uncertain = true;
+                maintenance.Dismiss();
                 restore.Dismiss();
                 store.reset();
                 fence.mapped().reason = kFenceIndexManifest;
@@ -3492,6 +3504,7 @@ void TableCatalog::RewriteManifest(
             if (store->durability_poisoned_.load(std::memory_order_acquire)) {
                 // Memory still has the old schema. Keep the new manifest for
                 // explicit recovery and stop serving this table in the meantime.
+                maintenance.Dismiss();
                 restore.Dismiss();
                 FenceTable(table, previous, std::move(fence));
                 throw;
@@ -3502,6 +3515,7 @@ void TableCatalog::RewriteManifest(
         }
     }
     if (index_ddl) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE");
+    maintenance.Dismiss();
     restore.Dismiss();
 
     // The old store closes; if the new one cannot open, the table is fenced.

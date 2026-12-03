@@ -128,19 +128,70 @@ void ChunkStore::AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMut
     AwaitStatementCheckpointIoLocked(lock, [&] { return !chunk.checkpoint_io; }, deadline);
 }
 
-void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
-    const std::shared_ptr<RegularChunk>& owner) {
+bool ChunkStore::QueuedCheckpointBlocksLocked(const RegularChunk& chunk) {
+    return BackgroundRelaxedCheckpoints() && !chunk.checkpoint_io && !chunk.checkpoint_error &&
+        CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes) &&
+        backup_maintenance_mutex_.SharedAdmissionOpen();
+}
+
+void ChunkStore::AwaitQueuedCheckpointLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    RegularChunk& chunk, std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // A large WAL can already be at the bound on its first load. Ensure it
+    // has a worker job before waiting, even if this request has yet to write.
+    QueueRelaxedCheckpointLocked(coord, chunk);
+    if (!chunk.ordinary_checkpoint_queued)
+        throw std::runtime_error("checkpoint maintenance is unavailable");
+    const auto generation = chunk.checkpoint_start_generation;
+    const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointOwnershipWait);
+    const auto stop = StatementStopToken();
+    lock.unlock();
+    if (backup_maintenance_mutex_.WaitForSharedWork(chunk.checkpoint_start_generation, generation, stop, deadline)) {
+        if (!deadline) {
+            lock = LockStatementChunk(chunk.mutex);
+            return;
+        }
+        if (chunk.mutex.lock_until(*deadline, stop)) {
+            lock = std::unique_lock<RegularChunkMutex>(chunk.mutex, std::adopt_lock);
+            return;
+        }
+    }
+    CheckStatementCancellation();
+    if (deadline) throw TransactionConflictError(TxnConflictReason::kDuration,
+        "the transaction's duration limit passed while waiting for a queued checkpoint");
+    throw std::logic_error("a statement left a queued checkpoint wait without a stop");
+}
+
+bool ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    const std::shared_ptr<RegularChunk>& owner, bool wait_for_queue) {
     auto& chunk = *owner;
     // What the running checkpoint absorbs is not backlog; the writes since
     // are, and they wait once they reach the bound an inline checkpoint
     // would enforce.
-    AwaitStatementCheckpointIoLocked(lock, [&] {
-        return !chunk.checkpoint_io ||
-               !CheckpointHardBoundReached(
-                   chunk.pending_updates - chunk.checkpoint_io_updates,
-                   chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
-    });
+    for (;;) {
+        AwaitStatementCheckpointIoLocked(lock, [&] {
+            return !chunk.checkpoint_io ||
+                   !CheckpointHardBoundReached(
+                       chunk.pending_updates - chunk.checkpoint_io_updates,
+                       chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
+        });
+        if (!QueuedCheckpointBlocksLocked(chunk)) break;
+        if (!wait_for_queue) {
+            QueueRelaxedCheckpointLocked(coord, chunk);
+            return false;
+        }
+        AwaitQueuedCheckpointLocked(lock, coord, chunk);
+    }
     CheckChunkCheckpointFailureLocked(coord, owner);
+    return true;
+}
+
+void ChunkStore::AwaitIntentChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    RegularChunk& chunk) {
+    for (;;) {
+        AwaitStatementChunkFilesLocked(lock, chunk);
+        if (!QueuedCheckpointBlocksLocked(chunk)) return;
+        AwaitQueuedCheckpointLocked(lock, coord, chunk);
+    }
 }
 
 void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,

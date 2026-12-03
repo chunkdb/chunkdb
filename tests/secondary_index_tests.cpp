@@ -39,6 +39,7 @@
 #include "backup.hpp"
 #include "checkpoint.hpp"
 #include "catalog_feed.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "catalog_revision.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
@@ -2639,6 +2640,35 @@ void InlineEvictionKeepsIndexedWalForMaintenance() {
     }
 }
 
+void ForegroundRelaxedPolicyStillCompactsEvictedIndexedWal() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-index-foreground-eviction");
+    {
+        TableFixture fixture(directory.path());
+        assert(fixture.Run("CREATE TABLE t (n u16) CHUNK 4 x 4 WITH durability_mode = 'relaxed', checkpoint_wal_bytes = 1") ==
+            "+OK\r\n");
+        assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE", "1");
+        assert(fixture.Run("SET BLOCK 0 0 IN t n = 9").starts_with(":"));
+    }
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    config.background_maintenance = true;
+    config.background_relaxed_checkpoints = false;
+    TableFixture fixture(config);
+    const auto lease = fixture.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const auto image = ChunkDataPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal = ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:9\r\n");
+    assert(!std::filesystem::exists(image) && std::filesystem::exists(wal));
+    BackupTestAccess::Evict(store, {0, 0});
+    BackupTestAccess::WaitForMaintenance(store);
+    assert(store.RuntimeStats().background_checkpoints == 1U);
+    assert(std::filesystem::exists(image) && !std::filesystem::exists(wal));
+    (void)CheckTableRun(store.data_dir(), store, {{0, 0}}, {9U});
+}
+
 void BackupKeepsDefinitionsAndRestoreRebuildsRuns() {
     test::ScopedTempDir directory("chunkdb-secondary-index-backup");
     // Backup opens each path component without following symlinks.
@@ -3228,6 +3258,7 @@ int main(int argc, char** argv) {
         run("IndexDdlReportsCommittedWhenReopenFails", IndexDdlReportsCommittedWhenReopenFails);
         run("TableStatsCountOwnedIndexFiles", TableStatsCountOwnedIndexFiles);
         run("InlineEvictionKeepsIndexedWalForMaintenance", InlineEvictionKeepsIndexedWalForMaintenance);
+        run("ForegroundRelaxedPolicyStillCompactsEvictedIndexedWal", ForegroundRelaxedPolicyStillCompactsEvictedIndexedWal);
         run("BackupKeepsDefinitionsAndRestoreRebuildsRuns", BackupKeepsDefinitionsAndRestoreRebuildsRuns);
     }
     if (all || group == "spill") {

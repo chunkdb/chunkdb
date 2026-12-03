@@ -19,9 +19,9 @@ The queue limit governs synced paths that can fall back to an inline checkpoint 
 Ready-queue publication allocates no memory after job registration.
 
 A store publishes its queue change and scheduling notification under its maintenance mutex.
-Stopping maintenance closes admission under that mutex and waits for the active task to drain. Work suspended by exclusive backup admission stays queued and is picked up if the task restarts.
-The registration is released before its store can close or reopen.
-Feature activation, migrations, backup and table recovery retain their existing stop and restart boundaries.
+Stopping maintenance closes admission under that mutex, removes the pending pool turn and waits for at most the running turn. The store retains its checkpoint queue while maintenance is paused, including any due suffix left by the running checkpoint. Restarting maintenance on that store resubmits the queue.
+A dropped or replaced store discards its queued entries. Clean close flushes pending WAL batches and syncs the existing relaxed artifacts. Reopen replays those files, so shutdown needs no queue drain. Continuous archiving keeps its separate shutdown seal.
+Feature activation, migrations and table recovery use their existing stop and restart boundaries.
 Scheduler locks are never held while a callback takes store, chunk or catalog locks.
 Pool destruction drains accepted jobs and joins its workers.
 
@@ -33,13 +33,13 @@ In relaxed mode a background checkpoint writes and syncs the chunk image and rem
 It takes the image, closes the WAL stream and marks the chunk under the lock, and clears the mark when it has retaken the lock.
 While the mark is set, ordinary block writes, full replacements and unconditional SET CHUNK BLOCKS change memory and the batch. Metadata, projected SET CHUNK and conditional writes that use the rollback intent wait for the mark.
 Its group-commit flush and checkpoint check wait for the checkpoint, which runs both when it ends.
-A write waits for the active checkpoint once the writes since the image reach the hard bound of four checkpoint intervals or four WAL thresholds.
-While a checkpoint is only queued, writes continue with ordinary WAL batching. At the bound after a checkpoint failure, the relaxed path can report that error and start a retry before applying a new mutation. During backup capture it continues writing to the WAL.
+A write waits for the worker when the queued backlog reaches the hard bound of four checkpoint intervals or four WAL thresholds. While an image is publishing with the chunk lock released, only the updates and bytes after the captured image count toward the bound. A multi-chunk transaction releases its earlier chunk locks before waiting for queued work, then acquires its locks again in order before validation. An expiry sweep leaves a queued chunk at its bound for a later sweep so the checkpoint can use the same pool.
+At the bound after a checkpoint failure, the relaxed path can report that error and schedule another worker attempt before applying a new mutation. A pending or active exclusive backup admission wakes queued writers so they can continue through the WAL.
 Transactions, conditional writes, barriers, eviction, reopen and shutdown flushes, feed-slot syncs and the checkpoints of tombstone compaction wait for the mark before they touch the chunk's files.
 A statement waiting for the mark before its decision stops when it is cancelled, killed or times out, also while it retakes the chunk lock, and reports that it did not apply; background and cleanup paths wait without a stop.
 Exclusive table admission does not stop maintenance, so compaction waits like any other path.
 Backup takes exclusive maintenance admission through each table's link step. A worker acquires shared admission before dequeuing and taking the chunk lock. If the gate is closed it leaves the checkpoint queued and can run an eviction pass. The gate notifies the task when exclusive admission releases or the last exclusive waiter cancels.
-Feed-slot creation stops maintenance before it prepares its baseline.
+Feed-slot creation stops maintenance before it prepares its baseline. The first slot's baseline can still require checkpointing the pre-slot WALs to establish an exact archive boundary.
 The checkpoint holds the publish lock from before the image write until the WAL is removed, so barrier drains and the durability floor order with it as before.
 Synced durability modes and tables with a feed archive keep the whole checkpoint under the chunk lock, because their writes need the files.
 A chunk without present blocks or non-default chunk columns is collected under the lock too, so its strict WAL flush and tombstone publication never run without it.

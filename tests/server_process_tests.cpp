@@ -331,8 +331,9 @@ void TestResetPeersDoNotKillTheServer(const std::string& binary) {
 void TestTerminateKeepsAcknowledgedWrites(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-term");
     const auto data = dir.path() / "data";
+    const auto log = dir.path() / "writer.log";
     {
-        ServerProcess server(binary, data);
+        ServerProcess server(binary, data, {"--auth", "none"}, log);
         assert(Command(server.port(), "CREATE TABLE default (bits bits(16))") == "+OK\r\n");
         for (int i = 0; i < 3; ++i) {
             const std::string reply =
@@ -345,6 +346,7 @@ void TestTerminateKeepsAcknowledgedWrites(const std::string& binary) {
         const int status = server.Terminate();
         close(partial);
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(ReadFile(log).find("background_relaxed_checkpoints=on") != std::string::npos);
     }
     ServerProcess restarted(binary, data);
     for (int i = 0; i < 3; ++i) {
@@ -1145,14 +1147,16 @@ void TestReadOnlyOldSchemaImages(const std::string& binary) {
     const auto backups = dir.path() / "backups";
     const auto log = dir.path() / "writer.log";
     {
-        ServerProcess writer(binary, data, {"--auth", "none", "--backup-dir", backups.string()}, log);
+        ServerProcess writer(binary, data,
+            {"--auth", "none", "--backup-dir", backups.string(), "--foreground-relaxed-checkpoints"}, log);
         assert(Command(writer.port(), "CREATE TABLE default (a u8) CHUNK 2 x 2 WITH checkpoint_updates = 1") == "+OK\r\n");
         assert(Command(writer.port(), "SET BLOCK 0 0 IN default a = 7").rfind(":", 0) == 0);
         assert(Command(writer.port(), "SET BLOCK 1 1 IN default a = 9").rfind(":", 0) == 0);
-        // Clean close drains the queued checkpoints before the schema change.
+        // The foreground policy completes the fixture's checkpoint before
+        // the reply, so the image predates the schema change below.
         const int status = writer.Terminate();
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-        assert(ReadFile(log).find("background_relaxed_checkpoints=on") != std::string::npos);
+        assert(ReadFile(log).find("background_relaxed_checkpoints=off") != std::string::npos);
     }
     bool image = false;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(data / "tables" / "default")) {

@@ -1565,6 +1565,72 @@ void DeferredCheckpointResumesAfterBackup() {
     assert(ReadCounter(store, {0, 0}) == 17U);
 }
 
+void BackupAdmissionReleasesQueuedWriter() {
+    ScopedTempDir temp("chunkdb-backup-wakes-queued-writer");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto config = Config(root / "source");
+    config.background_relaxed_checkpoints = true;
+    config.default_options.checkpoint_update_interval = 1U;
+    config.maintenance_workers = 1U;
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    const auto pool = BackupTestAccess::MaintenanceWorkers(store);
+    std::promise<void> entered, release;
+    const auto released = release.get_future();
+    const auto blocker = pool->MakeTask([&] { entered.set_value(); released.wait(); return false; });
+    assert(pool->Notify(blocker));
+    assert(entered.get_future().wait_for(10s) == std::future_status::ready);
+    for (std::uint32_t value = 1U; value <= 4U; ++value) WriteCounter(store, {0, 0}, value);
+    auto writer = std::async(std::launch::async, [&] { WriteCounter(store, {0, 0}, 5U); });
+    BackupTestAccess::WaitForQueuedWriters(store, 1U);
+
+    Pause cut(BackupTestHook::Point::kAfterCut);
+    catalog.SetBackupHookForTests(&cut);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    cut.Wait();
+    const bool writer_returned = writer.wait_for(10s) == std::future_status::ready;
+    cut.Release();
+    release.set_value();
+    (void)backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+    writer.get();
+    assert(writer_returned);
+    BackupTestAccess::WaitForMaintenance(store);
+    assert(ReadCounter(store, {0, 0}) == 5U);
+}
+
+void DropDiscardsQueuedCheckpoints() {
+    ScopedTempDir temp("chunkdb-drop-queued-checkpoints");
+    auto config = Config(temp.path());
+    config.background_relaxed_checkpoints = true;
+    config.default_options.checkpoint_update_interval = 1U;
+    config.maintenance_workers = 1U;
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    std::promise<void> entered, release;
+    const auto released = release.get_future();
+    std::shared_ptr<MaintenancePool> pool;
+    std::shared_ptr<MaintenanceTask> blocker;
+    {
+        auto lease = catalog.Find("default")->Acquire();
+        auto& store = lease->store();
+        pool = BackupTestAccess::MaintenanceWorkers(store);
+        blocker = pool->MakeTask([&] { entered.set_value(); released.wait(); return false; });
+        assert(pool->Notify(blocker));
+        assert(entered.get_future().wait_for(10s) == std::future_status::ready);
+        for (std::int64_t x = 0; x < 8; ++x) WriteCounter(store, {x, 0}, 7U);
+        assert(store.RuntimeStats().background_queue_depth == 8U);
+    }
+    auto drop = std::async(std::launch::async, [&] { catalog.Drop("default"); });
+    const bool dropped_while_queued = drop.wait_for(10s) == std::future_status::ready;
+    release.set_value();
+    drop.get();
+    assert(!pool->Wait(blocker));
+    assert(dropped_while_queued && catalog.Find("default") == nullptr);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -1574,9 +1640,11 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--cancel-wal-replay") { CancelBetweenBoundedWalReplayReads(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--batched-eviction") { BatchedEvictionDuringPin(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--waiting-maintenance") {
-        WaitingBackupDefersCheckpoints(); DeferredCheckpointResumesAfterBackup(); return 0;
+        WaitingBackupDefersCheckpoints(); DeferredCheckpointResumesAfterBackup(); BackupAdmissionReleasesQueuedWriter(); return 0;
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--dropped-table") { DropWaitsForSnapshotPins(); return 0; }
+    if (argc == 2 && std::string_view(argv[1]) == "--dropped-table") {
+        DropWaitsForSnapshotPins(); DropDiscardsQueuedCheckpoints(); return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--cold-registry") { ColdPinAndStagingAlias(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--review-pin-regressions") {
         BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); DropWaitsForSnapshotPins(); ColdPinAndStagingAlias(); return 0;
@@ -1600,6 +1668,8 @@ int main(int argc, char** argv) {
     PlainWriterBounds(true); PlainWriterBounds(false); EndedFeedDoesNotClearNewProducers();
     BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); BackupWaitsForBackgroundCheckpointFiles(); DropWaitsForSnapshotPins();
     DeferredCheckpointResumesAfterBackup();
+    BackupAdmissionReleasesQueuedWriter();
+    DropDiscardsQueuedCheckpoints();
     PerTableDdlProgress(); ColdPinAndStagingAlias(); ColdTailRepairPreservesPinnedInode();
     ConditionalRollbackPreservesPinnedPrefix(); CleanupWarningAndAliasRestart(); OrphanedStagingCleanup(); StagingOwnerValidation(); StagingCleanupAliasReplacement(); StagingCleanupRootReplacement();
     CrcChunks();

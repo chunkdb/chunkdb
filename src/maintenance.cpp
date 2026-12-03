@@ -56,7 +56,7 @@ void ChunkStore::StopMaintenanceThread() noexcept {
         pool = maintenance_pool_;
     }
     if (!task) return;
-    if (auto error = pool->Wait(task)) {
+    if (auto error = pool->CancelAndWait(task)) {
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);
         LogBestEffort([&] {
             try { std::rethrow_exception(error); }
@@ -99,6 +99,7 @@ bool ChunkStore::MaintenanceStep() {
     bool have_checkpoint = false;
     {
         std::lock_guard lock(maintenance_mutex_);
+        if (maintenance_stop_.load(std::memory_order_relaxed)) return false;
         have_checkpoint = !maintenance_checkpoint_queue_.empty();
     }
 
@@ -117,7 +118,7 @@ bool ChunkStore::MaintenanceStep() {
             {
                 std::lock_guard lock(maintenance_mutex_);
                 // Eviction can remove the previously selected entry.
-                if (!maintenance_checkpoint_queue_.empty()) {
+                if (!maintenance_stop_.load(std::memory_order_relaxed) && !maintenance_checkpoint_queue_.empty()) {
                     chunk_coord = maintenance_checkpoint_queue_.front();
                     maintenance_checkpoint_queue_.pop_front();
                     maintenance_checkpoint_queued_keys_.erase(*chunk_coord);
@@ -168,14 +169,15 @@ bool ChunkStore::MaintenanceStep() {
         }
     }
     std::lock_guard lock(maintenance_mutex_);
-    return (!checkpoint_blocked && !maintenance_checkpoint_queue_.empty()) ||
-        (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed));
+    return !maintenance_stop_.load(std::memory_order_relaxed) &&
+        ((!checkpoint_blocked && !maintenance_checkpoint_queue_.empty()) || maintenance_eviction_requested_);
 }
 
 bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, CheckpointQueuePolicy policy) {
     {
         std::lock_guard lock(maintenance_mutex_);
-        if (maintenance_stop_.load(std::memory_order_relaxed) || !maintenance_task_) {
+        const bool stopped = maintenance_stop_.load(std::memory_order_relaxed);
+        if (stopped ? policy != CheckpointQueuePolicy::kRetainResident : !maintenance_task_) {
             return false;
         }
         if (maintenance_checkpoint_queued_keys_.contains(chunk_coord)) {
@@ -194,7 +196,9 @@ bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, Chec
             maintenance_checkpoint_queue_.erase(queued);
             throw;
         }
-        if (!maintenance_pool_->Notify(maintenance_task_)) {
+        // A checkpoint finishing during a pause can leave a due suffix.
+        // Keep its resident entry for the next maintenance registration.
+        if (!stopped && !maintenance_pool_->Notify(maintenance_task_)) {
             maintenance_checkpoint_queue_.erase(queued);
             maintenance_checkpoint_queued_keys_.erase(chunk_coord);
             return false;
@@ -225,9 +229,7 @@ void ChunkStore::WakeBackgroundCheckpoints() {
 }
 
 void ChunkStore::DeferEvictedCheckpoint(const ChunkCoord& chunk_coord) noexcept {
-    const bool enabled =
-        durability_mode_ == DurabilityMode::kRelaxed ? BackgroundRelaxedCheckpoints() : background_maintenance_;
-    if (!enabled) return;
+    if (!BackgroundRelaxedCheckpoints() && !background_maintenance_) return;
     try {
         (void)EnqueueBackgroundCheckpoint(chunk_coord, CheckpointQueuePolicy::kBestEffort);
     } catch (const std::exception& error) {
@@ -286,7 +288,8 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
     }
 
     std::unique_lock lock(chunk->mutex);
-    chunk->ordinary_checkpoint_queued = false;
+    if (std::exchange(chunk->ordinary_checkpoint_queued, false))
+        backup_maintenance_mutex_.StartSharedWork(chunk->checkpoint_start_generation);
     AwaitChunkFilesLocked(lock, *chunk);
     const bool eligible = chunk->pending_updates >= checkpoint_update_interval_ ||
                           chunk->wal_bytes >= checkpoint_wal_bytes_ ||
