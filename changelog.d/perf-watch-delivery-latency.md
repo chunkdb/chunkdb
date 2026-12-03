@@ -1,0 +1,1 @@
+- Use a 5 ms default interval between durable frontier passes on native fsync-wal tables so slot watches can receive synced changes sooner. (#431)

@@ -432,6 +432,52 @@ void AckDeadlineSurvivesRestart() {
     assert(slot->WorkStep());
 }
 
+void FsyncWalFrontierRunsBeforeAckCheck() {
+    class FrontierPause final : public SyncPause {
+      public:
+        using Clock = std::chrono::steady_clock;
+        FrontierPause() : SyncPause(Point::kBeforePersist) {}
+        Clock::time_point AckWorkerTime(Clock::time_point) const noexcept override { return ack_time_; }
+        void Run(Point point, std::uint64_t captured) override {
+            assert(point != Point::kBeforeFlush && "periodic fsync-wal pass swept resident chunks");
+            if (point == Point::kBeforePersist) {
+                entered_ = true;
+                SyncPause::Run(point, captured);
+            }
+            if (point == Point::kBeforeAckWorkerWait && std::exchange(entered_, false))
+                std::call_once(published_once_, [&] { published.set_value(); });
+        }
+        std::promise<void> published;
+      private:
+        const Clock::time_point ack_time_ = Clock::now() - 1h;
+        bool entered_ = false;
+        std::once_flag published_once_;
+    } pause;
+    ScopedTempDir directory("chunkdb-feed-slots-fast-frontier");
+    auto config = Config(directory.path());
+    config.default_options.durability_mode = DurabilityMode::kFsyncWal;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    auto live = table->SubscribeFeed();
+    auto published = pause.published.get_future();
+    FeedSlotTestAccess::SetHook(*table, &pause);
+    SetBlocks(*table, {{0, 0}}, 1U);
+    const auto change = Next(*live);
+    assert(change->kind == FeedEntry::Kind::kChange && change->position.revision > start.revision);
+    const auto cut = pause.Wait();
+    const auto waiting = FeedSlotTestAccess::GetStatus(*table, "consumer");
+    pause.Release();
+    assert(cut == change->position.revision && waiting.durable_watermark == start.revision);
+    assert(published.wait_for(10s) == std::future_status::ready);
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    const auto records = ReadFeedSlotRecords(TablePath(directory.path()), start.epoch);
+    assert(records && records->durable_watermark == cut && records->slots.front().written == start.revision);
+    auto reader = table->ReadFeedArchive(start);
+    const auto replay = reader.Next();
+    assert(replay && replay->position == change->position && !reader.Next());
+}
+
 void BackgroundAckFailure(bool ambiguous) {
     AckWorkerSchedule schedule;
     ScopedTempDir directory("chunkdb-feed-slots-background-ack-failure");
@@ -1088,6 +1134,7 @@ int main() {
     SlowSlotPassWarnsAfterPublishing();
     SlowSlotWorkerWarnsAfterRetention();
     AckDeadlineSurvivesRestart();
+    FsyncWalFrontierRunsBeforeAckCheck();
     BackgroundAckFailure(false);
     BackgroundAckFailure(true);
     DeferredAckProtectsRetention();

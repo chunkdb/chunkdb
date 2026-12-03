@@ -48,6 +48,10 @@ Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revisi
 Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
 Live watch attachments and takeover reservations are held in memory.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
+
+## Durable frontier publication
+
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
+Each later advance writes the durable watermark through the same atomic slot file replacement. Watches can use the new watermark after file and directory sync complete. See [the frontier pass interval](../durability/slot-handoffs.md#durable-slot-frontier).
 
 See [Feed archives](feed-archives.md) for archived checkpoint images and WALs.

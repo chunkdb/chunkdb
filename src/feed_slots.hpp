@@ -86,7 +86,8 @@ class FeedSlots {
   public:
     // With `wal_archive`, every checkpoint archives its WAL and retention
     // removes only segments the WAL archiver has staged.
-    FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval, bool wal_archive = false);
+    FeedSlots(ChunkStore& store, std::size_t max_bytes, std::optional<std::chrono::milliseconds> interval,
+        bool wal_archive = false);
     // Read-only admission before rollback/tail repair or alias removal.
     static void ValidateRecoveryAliases(const ChunkStore& store);
     ~FeedSlots();
@@ -146,12 +147,14 @@ class FeedSlots {
     [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
     bool Persist(FeedSlotRecords next, bool rebuild_index = false, bool defer_unpublished = false);
     void Run();
-    bool SyncImpl(std::uint64_t completed, SyncTiming& timing);
+    void Sync(std::uint64_t completed, bool fast_pass);
+    bool SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_pass);
     void RecoverAliases();
     // Archive bytes retained after each written position, from one listing.
     [[nodiscard]] std::vector<std::uint64_t> RetainedBytes(const std::vector<std::uint64_t>& positions) const;
     ChunkStore& store_;
     const std::size_t max_bytes_;
+    const bool fast_frontier_;
     const std::chrono::milliseconds interval_;
     mutable std::mutex mutex_;
     FeedSlotRecords records_;

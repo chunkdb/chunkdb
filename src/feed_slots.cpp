@@ -33,6 +33,7 @@
 namespace chunkdb {
 namespace {
 constexpr auto kAckPersistenceRetryWindow = std::chrono::seconds(1);
+constexpr auto kFsyncWalSlotSyncInterval = std::chrono::milliseconds(5);
 
 void RequireLiveSlot(const FeedSlotRecord& slot) {
     if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
@@ -251,8 +252,12 @@ void FeedSlotTestAccess::SetHook(Table& table, FeedSlotTestHook* hook) {
     lease->store().feed_slots_->hook_.store(hook, std::memory_order_release);
 }
 
-FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval, bool wal_archive)
-    : store_(store), max_bytes_(max_bytes), interval_(interval),
+FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::optional<std::chrono::milliseconds> interval,
+    bool wal_archive)
+    : store_(store), max_bytes_(max_bytes),
+      fast_frontier_(!interval && store.durability_mode_ == DurabilityMode::kFsyncWal &&
+          !store.follower() && !store.shared_durability_log_),
+      interval_(interval.value_or(fast_frontier_ ? kFsyncWalSlotSyncInterval : kDefaultSlotSyncInterval)),
       records_(ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims()).value_or(
           FeedSlotRecords{store.store_id_, 0U, {}, false, store.geometry_.dims()})),
       slot_index_(BuildSlotIndex(records_)),
@@ -406,14 +411,18 @@ void FeedSlots::Run() {
     };
     std::unique_lock lock(worker_mutex_);
     auto next_sync = std::chrono::steady_clock::now() + interval_;
-    const auto tick = std::min(interval_, std::chrono::milliseconds(100));
+    const auto ack_tick = fast_frontier_ ? kDefaultSlotSyncInterval : std::min(interval_, kDefaultSlotSyncInterval);
     while (!stop_) {
         const auto wall_now = std::chrono::steady_clock::now();
         const auto now = ack_time(wall_now);
-        if (now < acknowledgements_->next_check) {
+        const bool ack_due = now >= acknowledgements_->next_check;
+        const bool fast_sync = fast_frontier_ && active();
+        if (!ack_due && (!fast_sync || wall_now < next_sync)) {
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedSlotTestHook::Point::kBeforeAckWorkerWait, 0U);
-            worker_cv_.wait_until(lock, wall_now + (acknowledgements_->next_check - now), [this] { return stop_; });
+            auto wake_at = wall_now + (acknowledgements_->next_check - now);
+            if (fast_sync) wake_at = std::min(wake_at, next_sync);
+            worker_cv_.wait_until(lock, wake_at, [this] { return stop_; });
             continue;
         }
         lock.unlock();
@@ -422,12 +431,16 @@ void FeedSlots::Run() {
             if (const auto* hook = hook_.load(std::memory_order_acquire)) sync_now = hook->SyncWorkerTime(sync_now);
             const bool sync_due = active() && sync_now >= next_sync;
             if (sync_due) {
-                Sync(feed_->CompletedWatermark());
+                Sync(feed_->CompletedWatermark(), fast_frontier_);
                 next_sync = std::chrono::steady_clock::now() + interval_;
+            }
+            if (!ack_due) {
+                lock.lock();
+                continue;
             }
             const auto acks = std::chrono::steady_clock::now();
             const auto acknowledgements = FlushAcks(false, ack_time(acks), true);
-            if (sync_due || acknowledgements == AckFlush::kPublished || !active()) Retain();
+            if (fast_frontier_ || sync_due || acknowledgements == AckFlush::kPublished || !active()) Retain();
             // The next pass waits for these steps on this thread.
             auto elapsed = std::chrono::steady_clock::now() - acks;
             if (auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->AckRetentionElapsed(elapsed);
@@ -445,7 +458,7 @@ void FeedSlots::Run() {
                     hook->Run(FeedSlotTestHook::Point::kFeedDisabled, 0U);
             }
             if (!WorkerRequired()) return;
-            acknowledgements_->next_check = ack_time(std::chrono::steady_clock::now()) + tick;
+            acknowledgements_->next_check = ack_time(std::chrono::steady_clock::now()) + ack_tick;
         } catch (const std::exception& error) {
             store_.PoisonDurability("feed slot sync failed: " + std::string(error.what()));
             LogMessage(LogLevel::kError, LogComponent::kStore, "feed slot durability frozen", {{"error", error.what()}});
@@ -834,9 +847,12 @@ struct FeedSlots::SyncTiming {
 };
 
 void FeedSlots::Sync(std::uint64_t completed) {
+    Sync(completed, false);
+}
+void FeedSlots::Sync(std::uint64_t completed, bool fast_pass) {
     SyncTiming timing;
     bool advanced;
-    try { advanced = SyncImpl(completed, timing); }
+    try { advanced = SyncImpl(completed, timing, fast_pass); }
     catch (const std::exception& error) {
         store_.PoisonDurability("feed slot synchronization failed: " + std::string(error.what()));
         throw;
@@ -856,7 +872,7 @@ void FeedSlots::Sync(std::uint64_t completed) {
              {"whole_directory", timing.whole_directory ? "true" : "false"}});
     });
 }
-bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
+bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_pass) {
     store_.ThrowIfDurabilityPoisoned();
     const auto now = [hook = hook_.load(std::memory_order_acquire)] {
         const auto time = std::chrono::steady_clock::now();
@@ -865,25 +881,34 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing) {
     const auto began = now();
     std::unique_lock barrier_lock(store_.wal_barrier_mutex_);
     store_.ThrowIfDurabilityPoisoned();
-    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
-    if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforeFlush, completed);
-    std::vector<std::shared_ptr<ChunkStore::LargeChunk>> large_chunks;
-    {
-        std::lock_guard lock(store_.large_chunks_mutex_);
-        for (const auto& [_, large] : store_.large_chunks_) large_chunks.push_back(large);
+    if (fast_pass && synced_) {
+        std::lock_guard lock(mutex_);
+        if (completed <= records_.durable_watermark) return false;
     }
-    for (const auto& large : large_chunks) {
-        std::vector<std::pair<ChunkCoord, std::shared_ptr<ChunkStore::RegularChunk>>> chunks;
+    const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
+    // Native fsync-wal writes flush before clearing their producer bounds.
+    // After the first pass the periodic cut therefore has no buffered WAL
+    // to flush. Keep the artifact drain and the rollback-boundary fence.
+    if (!fast_pass || !synced_) {
+        if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforeFlush, completed);
+        std::vector<std::shared_ptr<ChunkStore::LargeChunk>> large_chunks;
         {
-            std::lock_guard lock(large->mutex);
-            for (const auto& item : large->chunks) chunks.push_back(item);
+            std::lock_guard lock(store_.large_chunks_mutex_);
+            for (const auto& [_, large] : store_.large_chunks_) large_chunks.push_back(large);
         }
-        for (const auto& [coord, chunk] : chunks) {
-            std::unique_lock lock(chunk->mutex);
-            store_.AwaitChunkFilesLocked(lock, *chunk);
-            store_.FlushWalBatch(coord, chunk, false);
+        for (const auto& large : large_chunks) {
+            std::vector<std::pair<ChunkCoord, std::shared_ptr<ChunkStore::RegularChunk>>> chunks;
+            {
+                std::lock_guard lock(large->mutex);
+                for (const auto& item : large->chunks) chunks.push_back(item);
+            }
+            for (const auto& [coord, chunk] : chunks) {
+                std::unique_lock lock(chunk->mutex);
+                store_.AwaitChunkFilesLocked(lock, *chunk);
+                store_.FlushWalBatch(coord, chunk, false);
+            }
+            timing.chunks += chunks.size();
         }
-        timing.chunks += chunks.size();
     }
     const auto flushed = now();
     timing.flush = flushed - began;

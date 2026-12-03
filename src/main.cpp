@@ -94,6 +94,8 @@ void PrintUsage() {
         << "  --max-watches <n>\n"
         << "  --slot-max-bytes <n>\n"
         << "  --slot-sync-ms <ms>\n"
+        << "      Durable slot frontier interval (default 5 for native fsync-wal tables,\n"
+        << "      100 otherwise).\n"
         << "  --txn-history-bytes <n>\n"
         << "      Transactions: how long one stays open (5000), the bytes of the\n"
         << "      chunks one writes (16 MiB) and all open ones write (256 MiB), and\n"
