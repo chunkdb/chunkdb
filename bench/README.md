@@ -75,7 +75,9 @@ On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover 
 The process window covers measured worker launch through join, or the timed ownership cycles in takeover.
 `client_cpu_s` covers measured workers through validation of their final replies, or the benchmark thread during takeover cycles.
 `watch_cpu_s` covers watch-reader threads from their start after WATCH acceptance through UNWATCH completion, including any drain after the timed scenario.
-Unavailable counter samples contribute zero, including `context_switches` on Windows.
+`watch_drain_process_s` measures process CPU from measured worker join through the watch drain. In spawn mode, both process CPU windows include the server and benchmark threads.
+Slot runs with `--system-stats --watch-delivery measure` report per-watch reader readiness, parsing and ACK timings. Spawned runs also report the server's replay, credit, scheduling and socket counters for each slot. Server counters prefixed with `drain_` start at the end of the timed write or read phase and continue through UNWATCH.
+Unavailable counter samples contribute zero, including `context_switches` on Windows. The drain field appears when the process CPU sampler measured both ends of that window.
 The process total includes benchmark overhead and any failed-login client work during the timed window.
 When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
 
@@ -145,6 +147,8 @@ Set `EXT4_PARENT` to the same existing writable directory on the measured filesy
 `live_heap_bytes` sums the requested sizes of live C++ `operator new` allocations originating on the workload thread during the heap runs. `live_allocations` counts those outstanding allocations and `total_allocations` counts successful allocations since the benchmark began counting, across all repeats. A free on any thread removes the tracked allocation from the live counters. Allocations originating on background threads, such as writer heartbeat refreshes, are excluded.
 
 `live_heap_bytes_per_chunk` subtracts the baseline live bytes and divides by the sample's resident chunk count. The baseline ratio is `null` because the cache is empty. Checkpoint ratios still use the empty-store baseline.
+
+Each sample also includes `by_tag` with the same heap counters. `wal_path` covers allocations made by `ChunkWalPath` and overflow storage for long native flush paths. `wal_stream_pool` covers pooled stream objects and their map and LRU storage, and `wal_parent_cache` covers the WAL parent-directory sets. `other` covers all remaining C++ allocations. The per-chunk value for each tag subtracts that tag's own baseline. The tags are compiled into the heap benchmark alone.
 
 The counters exclude allocator bookkeeping, freed heap pages, file mappings and direct C allocations such as POSIX stdio buffers. Use the stock benchmark's RSS and external profiles to account for those costs. [Resident chunk memory inventory](../docs/design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
 

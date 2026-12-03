@@ -392,9 +392,11 @@ class Client {
     [[nodiscard]] bool WaitReply(std::chrono::milliseconds wait) const {
         return Buffered() || WaitSocket(wait);
     }
-    [[nodiscard]] bool ReceiveWatchReply(std::chrono::milliseconds wait) {
+    [[nodiscard]] bool ReceiveWatchReply(std::chrono::milliseconds wait, Clock::time_point* ready_at = nullptr) {
         if (!Buffered()) {
-            if (!WaitSocket(wait)) return false;
+            const bool ready = WaitSocket(wait);
+            if (ready_at) *ready_at = Clock::now();
+            if (!ready) return false;
             ReceiveLineBytes<false>(nullptr, true);
         }
         return true;
@@ -941,7 +943,45 @@ struct OwnedWatchSlot {
     std::string name;
     std::string epoch;
     SlotCreation creation = SlotCreation::kNotSent;
+    std::shared_ptr<SlotDeliveryMetrics> metrics{};
+    std::array<std::uint64_t, SlotDeliveryMetrics::kCount> metrics_at_writes_end{};
 };
+
+class BenchSlotObserver final : public FeedDeliveryTestHook {
+  public:
+    void Expect(const std::vector<OwnedWatchSlot>& slots) {
+        std::lock_guard lock(mutex_);
+        slots_.clear();
+        for (const auto& slot : slots) slots_.emplace_back(slot.name, slot.metrics);
+    }
+    void Run(Point, std::size_t) override {}
+    std::shared_ptr<SlotDeliveryMetrics> ObserveSlot(std::string_view name) noexcept override {
+        std::lock_guard lock(mutex_);
+        for (const auto& [slot, metrics] : slots_)
+            if (slot == name) return metrics;
+        return {};
+    }
+  private:
+    std::mutex mutex_;
+    std::vector<std::pair<std::string, std::shared_ptr<SlotDeliveryMetrics>>> slots_;
+};
+
+void AddSlotStats(WatcherResult& watcher, const OwnedWatchSlot& slot) {
+    constexpr auto names = std::to_array<std::string_view>({
+        "turns", "steps", "turn_step_limit", "turn_time_limit", "replay_limit", "status_ns", "ack_stage_deferred",
+        "durable_waits", "discovery_waits", "discovery_ns", "archive_scan_ns", "queue_full", "watch_credit_waits",
+        "table_credit_waits", "pool_waits", "admissions", "socket_wakes", "pulls", "pulled_frames", "writes",
+        "offered_frames", "write_blocked", "written_bytes", "acks", "window_waits", "progress_waits",
+        "turn_ns", "runnable_ns", "durable_wait_ns", "discovery_wait_ns", "credit_wait_ns", "window_wait_ns", "progress_wait_ns", "idle_ns",
+        "ready_batches", "ready_live_changes", "ready_archive_changes"
+    });
+    static_assert(names.size() == SlotDeliveryMetrics::kCount);
+    for (std::size_t i = 0U; i < names.size(); ++i) {
+        watcher.delivery_stats.emplace_back(names[i], slot.metrics->values[i].load(std::memory_order_relaxed));
+        watcher.delivery_stats.emplace_back("drain_" + std::string(names[i]),
+            watcher.delivery_stats.back().second - slot.metrics_at_writes_end[i]);
+    }
+}
 
 std::string DescribeEpoch(Client& client, const std::string& table) {
     client.SendLine("DESCRIBE " + table);
@@ -1083,15 +1123,33 @@ class WatchingClient {
         start_ = watch_now(index_);
         client_.SetStopDeadline(&stop_deadline_);
         reader_ = std::thread([this, &watch_now] {
+            const bool stats = args_.system_stats && measure_ && !slot_.empty();
+            const auto stamp = [stats] { return stats ? Clock::now() : Clock::time_point{}; };
+            const auto elapsed = [](auto start) {
+                return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now() - start).count());
+            };
             try {
                 // Reuse storage for point writes and the benchmark's default
                 // 16x16 single-column chunk writes. Larger trees use the heap
                 // within the same frame limits.
                 alignas(std::max_align_t) std::array<std::byte, 192U * 1024U> scratch;
                 for (;;) {
-                    if (!client_.ReceiveWatchReply(std::chrono::milliseconds(100))) continue;
+                    const bool wait_for_input = stats && !client_.Buffered();
+                    const auto wait_start = wait_for_input ? stamp() : Clock::time_point{};
+                    auto ready_at = Clock::time_point{};
+                    const bool ready = client_.ReceiveWatchReply(std::chrono::milliseconds(100),
+                        wait_for_input ? &ready_at : nullptr);
+                    if (wait_for_input) {
+                        ++readiness_calls_;
+                        readiness_ns_ += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(ready_at - wait_start).count());
+                    }
+                    if (!ready) continue;
+                    const auto read_start = wait_for_input ? ready_at : stamp();
                     std::pmr::monotonic_buffer_resource storage(scratch.data(), scratch.size());
                     const auto value = ReadValue(client_, &storage);
+                    if (stats) read_ns_ += elapsed(read_start);
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
                             throw std::runtime_error("unsolicited UNWATCH completion");
@@ -1109,7 +1167,14 @@ class WatchingClient {
                     event_cv_.notify_all();
                     if (!slot_.empty() && !client_.Buffered() && read > acknowledged_) {
                         std::lock_guard lock(send_mutex_);
-                        if (!stopping_) client_.SendLine("ACK " + std::to_string(read));
+                        if (!stopping_) {
+                            const auto ack_start = stamp();
+                            client_.SendLine("ACK " + std::to_string(read));
+                            if (stats) {
+                                ++ack_calls_;
+                                ack_ns_ += elapsed(ack_start);
+                            }
+                        }
                         acknowledged_ = read;
                     }
                 }
@@ -1171,7 +1236,11 @@ class WatchingClient {
         commit_lag_.Summarize(watcher);
         if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_, trace_);
         watcher.slot_create_ms = slot_create_ms_;
-        result->watchers.push_back(watcher);
+        if (args_.system_stats && measure_ && watcher.slot) {
+            watcher.delivery_stats = {{"client_readiness_calls", readiness_calls_}, {"client_readiness_ns", readiness_ns_},
+                {"client_read_parse_ns", read_ns_}, {"client_ack_calls", ack_calls_}, {"client_ack_ns", ack_ns_}};
+        }
+        result->watchers.push_back(std::move(watcher));
     }
   private:
     // Strict delivery bounds the whole wait by the I/O timeout. Measurement
@@ -1288,6 +1357,7 @@ class WatchingClient {
     detail::WatchWriteAudit* audit_ = nullptr;
     const detail::WatchStageTrace* trace_ = nullptr;
     std::size_t changes_ = 0, progress_ = 0, chunks_ = 0, other_ = 0, resyncs_ = 0;
+    std::uint64_t readiness_calls_ = 0U, readiness_ns_ = 0U, read_ns_ = 0U, ack_calls_ = 0U, ack_ns_ = 0U;
     bool described_ = false;
     // The last change, chunks or progress revision: what a slot watch may ACK.
     std::uint64_t ackable_ = 0;
@@ -2374,6 +2444,10 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     const auto end = Clock::now();
     for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
     const auto usage_end = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
+    for (auto& slot : slots)
+        if (slot.metrics)
+            for (std::size_t i = 0U; i < slot.metrics_at_writes_end.size(); ++i)
+                slot.metrics_at_writes_end[i] = slot.metrics->values[i].load(std::memory_order_relaxed);
     {
         std::lock_guard lock(login_mutex);
         measured_done = true;
@@ -2465,6 +2539,11 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     if (timing) result.request_stages = SummarizeRequestTiming(client_timings, std::chrono::milliseconds(args.io_timeout_ms));
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
+    if (args.report_cpu && !watches.empty()) {
+        const auto drained = SampleProcessUsage();
+        if (usage_end.cpu_s && drained.cpu_s)
+            result.watch_drain_cpu_s = detail::CpuCounterDelta(usage_end.cpu_s, drained.cpu_s);
+    }
     for (const auto& watch : watches) watch->Unwatch();
     for (const auto& watch : watches) watch->WaitForUnwatch();
     for (const auto& watch : watches) watch->Finish(&result);
@@ -2475,7 +2554,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     Scenario scenario, const Args& args, const GeometryInfo& geometry,
     const SystemWindow::EngineStats& engine_stats, const detail::WatchClock& watch_now,
     const detail::WorkerLauncher& worker_launcher,
-    const std::shared_ptr<ServerRequestTiming>& timing, WatchStageObserver* observer) {
+    const std::shared_ptr<ServerRequestTiming>& timing, WatchStageObserver* observer, BenchSlotObserver* slot_observer) {
     std::vector<OwnedWatchSlot> slots;
     if (args.watch_slots && !args.watch_table.empty()) {
         Client metadata(args);
@@ -2484,6 +2563,10 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
         const auto prefix = "bench_" + StoreIdHex(NewStoreId()) + "_";
         slots.reserve(args.watch_count);
         for (std::size_t i = 0; i < args.watch_count; ++i) slots.push_back({prefix + std::to_string(i), epoch});
+    }
+    if (slot_observer) {
+        for (auto& slot : slots) slot.metrics = std::make_shared<SlotDeliveryMetrics>();
+        slot_observer->Expect(slots);
     }
     ScenarioResult result;
     try {
@@ -2499,6 +2582,9 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
         throw;
     }
     DropWatchSlots(args, slots);
+    if (slot_observer)
+        for (auto& watcher : result.watchers)
+            if (watcher.slot) AddSlotStats(watcher, slots.at(watcher.index));
     return result;
 }
 
@@ -3214,6 +3300,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         ? std::make_shared<server_detail::ReceiveSpinCounter>(ThreadCpuSeconds) : nullptr;
     // Hooks can remain loaded until the spawned transports and feed stop.
     std::vector<std::unique_ptr<WatchStageObserver>> watch_observers;
+    BenchSlotObserver slot_observer;
+    const bool observe_slots = args.system_stats && args.watch_delivery == "measure" &&
+        args.watch_slots && args.server_mode == ServerMode::kSpawn && !spawn_hook;
     auto run_against_endpoint = [&](ChunkServer* server) {
         const GeometryInfo geometry = LoadGeometryInfo(args);
         report.chunk_width_blocks = geometry.chunk_width_blocks;
@@ -3229,7 +3318,8 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
                 FeedDeliveryTestAccess::SetFeedIoObserverHook(*server, observer);
             }
             report.results.push_back(scenario == Scenario::kTakeover
-                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher, timing, observer));
+                ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher, timing, observer,
+                    observe_slots ? &slot_observer : nullptr));
         }
     };
 
@@ -3316,6 +3406,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         report.port = args.port;
         WaitForServerReady(args);
         if (spawn_hook) FeedDeliveryTestAccess::SetObserverHook(*server, spawn_hook);
+        else if (observe_slots) FeedDeliveryTestAccess::SetObserverHook(*server, &slot_observer);
 
         report.spawned_server = true;
         report.chunk_lock_mode = chunkdb::ChunkLockModeName();
@@ -3473,6 +3564,11 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                             << " send_lag_p99_ms=" << d->send_lag_p99_ms;
                     out << '\n';
                     if (const auto& d = w.write_delivery) WriteRequestStages(out, d->stages);
+                    if (!w.delivery_stats.empty()) {
+                        out << "  Delivery:";
+                        for (const auto& [name, value] : w.delivery_stats) out << ' ' << name << '=' << value;
+                        out << "\n";
+                    }
                 }
             if (result.ownership_cycles != 0U)
                 out << "Ownership cycles: " << result.ownership_cycles << " cycles/s="
@@ -3483,9 +3579,12 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             WriteSystemStats(out, result.system_stats);
             out << "\n";
         }
-        if (report.report_cpu)
+        if (report.report_cpu) {
             out << "CPU: process_s=" << result.cpu_s << " clients_s=" << result.client_cpu_s << " watchers_s=" << result.watch_cpu_s
-                << " context_switches=" << result.context_switches << "\n";
+                << " context_switches=" << result.context_switches;
+            if (result.watch_drain_cpu_s) out << " watch_drain_process_s=" << *result.watch_drain_cpu_s;
+            out << "\n";
+        }
         out << "Throughput (req/s): " << std::fixed << std::setprecision(2) << result.throughput_req_s << "\n";
         out << "Blocks: " << result.completed_blocks << "  Blocks/request: " << result.blocks_per_request
             << "  Blocks/s: " << result.throughput_blocks_s << "  Mix:";
@@ -3584,6 +3683,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         if (report.report_cpu)
             out << "\"cpu_s\":" << r.cpu_s << ",\"client_cpu_s\":" << r.client_cpu_s << ",\"watch_cpu_s\":" << r.watch_cpu_s
                 << ",\"context_switches\":" << r.context_switches << ",";
+        if (r.watch_drain_cpu_s) out << "\"watch_drain_process_s\":" << *r.watch_drain_cpu_s << ",";
         if (descriptive || r.ownership_cycles != 0U) {
             out << "\"response_bytes\":" << r.response_bytes << ",\"metadata_envelopes\":" << r.metadata_envelopes
                 << ",\"watch_bytes\":" << r.watch_bytes << ",\"watch_changes\":" << r.watch_changes
@@ -3610,6 +3710,14 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                             out << ",\"stages\":";
                             WriteStagesJson(out, d->stages);
                             out << std::setprecision(6);
+                        }
+                        out << "}";
+                    }
+                    if (!watcher.delivery_stats.empty()) {
+                        out << ",\"delivery\":{";
+                        for (std::size_t i = 0U; i < watcher.delivery_stats.size(); ++i) {
+                            const auto& [name, value] = watcher.delivery_stats[i];
+                            out << (i ? "," : "") << "\"" << JsonEscape(name) << "\":" << value;
                         }
                         out << "}";
                     }

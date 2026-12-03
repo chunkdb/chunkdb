@@ -701,12 +701,13 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
 
     std::optional<chunkdb::SharedDurabilityRecovery> shared_redo;
     if (store_manifest && (store_manifest->features.incompat & chunkdb::kFeatureSharedDurabilityLog) != 0U) {
-        const auto path = data_dir / chunkdb::kSharedDurabilityDirectory / chunkdb::kSharedDurabilitySegment;
+        const auto path = data_dir / chunkdb::kSharedDurabilityDirectory;
         ++counters->checked;
         try {
             shared_redo.emplace(data_dir, *store_geometry, store_manifest->store_id, store_manifest->features);
             if (shared_redo->has_torn_group())
-                Report(counters, false, "shared_durability_group_torn", path, "writer recovery will remove the last group");
+                Report(counters, false, "shared_durability_group_torn", shared_redo->active_path(),
+                    "writer recovery will remove the last group");
         } catch (const std::runtime_error& error) {
             Report(counters, true, "shared_durability_log_invalid", path, error.what());
             return;

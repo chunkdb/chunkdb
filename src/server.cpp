@@ -207,8 +207,13 @@ void ChunkServer::StartWorkers() {
         });
     {
         std::vector<std::shared_ptr<WorkerState>> states;
-        for (std::size_t i = 0; i < config_.worker_threads; ++i) states.push_back(std::make_shared<WorkerState>());
+        for (std::size_t i = 0; i < config_.worker_threads; ++i) {
+            auto worker = std::make_shared<WorkerState>();
+            if (config_.tls_enabled) worker->tls_poller.emplace(1U);
+            states.push_back(std::move(worker));
+        }
         std::lock_guard lock(pending_clients_mutex_);
+        if (config_.tls_enabled) tls_waiters_.reserve(states.size());
         worker_states_ = std::move(states);
         free_workers_ = config_.worker_threads;
         PublishWorkerShortageLocked();
@@ -551,6 +556,7 @@ bool ChunkServer::StopRunning() {
         // worker can miss the notification between a false predicate and wait.
         std::lock_guard lock(pending_clients_mutex_);
         was_running = running_.exchange(false);
+        for (auto* worker : tls_waiters_) worker->tls_poller->Wake();
     }
     // The listener can wait indefinitely. Signal before collecting or
     // cancelling statements, which can allocate or wait for other owners.

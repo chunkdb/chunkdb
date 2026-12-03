@@ -715,7 +715,7 @@ void Table::PrepareFeedSlotBaseline(ChunkStore& store) {
                 chunk->commit_time_ms = loaded.commit_time_ms;
                 chunk->wal_bytes = loaded.wal_bytes;
                 chunk->wal_header_written = loaded.wal_header_written;
-                chunk->wal_path = loaded.wal_path;
+                chunk->wal_size_needs_probe = loaded.wal_header_written;
                 if (loaded.revision != 0U) store.RaiseVersionClockAbove(loaded.revision);
             }
             std::unique_lock chunk_lock(chunk->mutex);
@@ -1043,8 +1043,16 @@ std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>
     return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
-FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim) {
-    auto lease = Acquire();
+FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim, SlotWatch* ready_slot) {
+    auto lease = [&]() -> std::optional<Lease> {
+        if (ready_slot) {
+            CheckStatementCancellation();
+            migration_health_->Check();
+            if (auto ready = TryAcquire()) return ready;
+            ready_slot->FlushSocketWake();
+        }
+        return Acquire();
+    }();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     return lease->store().feed_slots_->GetStatus(claim->name, claim->partitions);
@@ -1083,6 +1091,13 @@ void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim,
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions);
+}
+
+bool Table::TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
+    auto lease = Acquire();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    return lease->store().feed_slots_->TryStageAck(claim->name, position, claim->partitions);
 }
 
 void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {

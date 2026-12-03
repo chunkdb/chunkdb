@@ -38,6 +38,7 @@ struct FeedTestAccess {
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
+    static void SetWriteHook(ChunkStore& store, FeedTestHook* hook);
     static std::uint64_t Watermark(Table& table);
     static std::size_t BufferedBytes(Table& table);
     // The ring mutex, for tests that check whether a free happens under it.
@@ -133,6 +134,9 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     }
     [[nodiscard]] bool has_ordinary_watchers() const noexcept {
         return ordinary_watchers_.load(std::memory_order_acquire) != 0U;
+    }
+    [[nodiscard]] bool has_chunk_watchers() const noexcept {
+        return chunk_watchers_.load(std::memory_order_acquire) != 0U;
     }
     // Called under checkpoint publication after the index decision is visible.
     void RecordCollection(ChunkStore& store, const ChunkIndexRecord& record);

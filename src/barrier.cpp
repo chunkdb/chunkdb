@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -15,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "change_feed.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -29,7 +31,7 @@ namespace chunkdb {
 namespace {
 
 #ifdef CHUNKDB_FAILPOINTS
-std::atomic<const std::function<void()>*> barrier_before_lock_hook_for_tests{nullptr};
+std::atomic<const std::function<void(BarrierTestPoint)>*> barrier_hook_for_tests{nullptr};
 #endif
 
 // A durable sync mostly waits for the device. On Linux a journaling file
@@ -361,7 +363,7 @@ void ChunkStore::InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts) {
     LimitUnsyncedLocked();
 }
 
-void ChunkStore::NoteUnsyncedFile(const std::filesystem::path& path) {
+void ChunkStore::NoteUnsyncedFile(NativeFilePath path) {
     std::lock_guard lock(unsynced_mutex_);
     if (unsynced_overflow_) {
         return;
@@ -851,22 +853,40 @@ void ChunkStore::PauseReadOnlySnapshotForTests(
 }
 
 #ifdef CHUNKDB_FAILPOINTS
-void SetBarrierBeforeLockHookForTests(const std::function<void()>* hook) noexcept {
-    barrier_before_lock_hook_for_tests.store(hook, std::memory_order_release);
+void SetBarrierHookForTests(const std::function<void(BarrierTestPoint)>* hook) noexcept {
+    barrier_hook_for_tests.store(hook, std::memory_order_release);
 }
 #endif
 
 void ChunkStore::WalBarrier() {
+    (void)RunWalBarrier(WalBarrierMode::kExplicit);
+}
+
+void ChunkStore::ReclaimSharedLog(WalBarrierMode mode) {
+    const auto revision = RunWalBarrier(mode);
+    // The worker (or exclusive close) still owns reclamation. Explicit
+    // barriers and slot passes can proceed after the native proof.
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+    if (revision) shared_durability_log_->RetirePrefix(*revision);
+    else shared_durability_log_->FinishRetiredUnlinks();
+}
+
+std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode) {
     if (access_mode_ == AccessMode::kReadOnly) {
-        return;
+        return std::nullopt;
     }
     // Serialize barriers so each caller's success covers everything
     // acknowledged before its own call began. A preceding barrier may have
     // poisoned the store while this one was waiting.
 #ifdef CHUNKDB_FAILPOINTS
-    if (auto* hook = barrier_before_lock_hook_for_tests.load(std::memory_order_acquire)) (*hook)();
-#endif
+    auto* hook = barrier_hook_for_tests.load(std::memory_order_acquire);
+    if (hook) (*hook)(BarrierTestPoint::kBeforeLock);
+    std::unique_lock barrier_lock(wal_barrier_mutex_, std::defer_lock);
+    if (hook && !barrier_lock.try_lock()) (*hook)(BarrierTestPoint::kLockContended);
+    if (!barrier_lock.owns_lock()) barrier_lock.lock();
+#else
     std::lock_guard barrier_lock(wal_barrier_mutex_);
+#endif
     ThrowIfDurabilityPoisoned();
 
     const auto fail_sync = [this](const SyncFailedError& error, UnsyncedArtifacts* drained = nullptr) {
@@ -881,6 +901,31 @@ void ChunkStore::WalBarrier() {
                 "; the store is fail-closed until RECOVER TABLE or a restart",
             WriteOutcomeUnknownError::Stage::kBarrierSync);
     };
+
+    std::optional<std::uint64_t> retirement_revision;
+    if (mode != WalBarrierMode::kExplicit && shared_durability_log_) {
+        try {
+            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            if (shared_durability_log_->BeginReclamation()) {
+                // The sealed segment can contain no newer revision. Wait for
+                // every lower producer before draining: a writer can have
+                // staged a native frame, but submitted to the successor or
+                // be about to roll back. The frontier must admit no orphan.
+                const auto cut = version_clock_.load(std::memory_order_seq_cst) - 1U;
+                if (!write_producers_->Completed(version_clock_, cut))
+                    (void)write_producers_->WaitCompleted(version_clock_, cut, std::nullopt, {});
+                ThrowIfDurabilityPoisoned();
+                retirement_revision = cut;
+            } else if (mode == WalBarrierMode::kReclamation) {
+                return std::nullopt;
+            }
+        } catch (const SyncFailedError& error) {
+            // Syncing the unpublished successor's temporary file can fail
+            // without compromising the active stream or its durable prefix.
+            if (durability_poisoned_.load(std::memory_order_acquire)) fail_sync(error);
+            throw;
+        }
+    }
 
     // Step 1: write every loaded chunk's pending in-memory WAL batch. Any
     // failure aborts the barrier and reaches the caller. A batch is written
@@ -999,13 +1044,15 @@ void ChunkStore::WalBarrier() {
     // has to sync.
     {
         std::unique_lock hook_lock(durability_hook_mutex_);
-        if (barrier_before_sync_armed_) {
+        if (std::exchange(barrier_before_sync_armed_, false)) {
             barrier_before_sync_reached_ = true;
+#ifdef CHUNKDB_FAILPOINTS
+            if (hook) (*hook)(BarrierTestPoint::kBeforeSyncPause);
+#endif
             durability_hook_cv_.notify_all();
             durability_hook_cv_.wait(
                 hook_lock,
                 [this] { return barrier_before_sync_resumed_; });
-            barrier_before_sync_armed_ = false;
         }
     }
 
@@ -1032,6 +1079,7 @@ void ChunkStore::WalBarrier() {
     }
 
     stats_wal_barriers_.fetch_add(1, std::memory_order_relaxed);
+    return retirement_revision;
 }
 
 ChunkStore::UnsyncedArtifacts ChunkStore::TakeUnsynced() {

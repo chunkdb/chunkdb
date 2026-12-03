@@ -263,12 +263,16 @@ target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
 target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 
 # Keep the global allocator replacement out of the stock timing benchmark.
+# Compile the tagged WAL allocation sites here so server objects have no probes.
 add_executable(chunkdb_large_world_heap_bench
     bench/large_world_bench.cpp
     bench/heap_accounting.cpp
     bench/server_bench_system.cpp
+    src/file_layout.cpp
+    src/wal_stream_pool.cpp
 )
 target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING=1)
+target_include_directories(chunkdb_large_world_heap_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
 target_link_libraries(chunkdb_large_world_heap_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 if(MINGW)
     # Keep filesystem allocations and frees on the executable's matched new/delete.
@@ -1018,6 +1022,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_shared_durability_log_test tests/shared_durability_log_tests.cpp)
     target_link_libraries(chunkdb_shared_durability_log_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_shared_durability_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME shared_durability_log COMMAND chunkdb_shared_durability_log_test)
     chunkdb_add_crash_test(shared_durability_log_crash chunkdb_shared_durability_log_test --crash)
     set_tests_properties(shared_durability_log_crash PROPERTIES TIMEOUT 300)
@@ -1277,7 +1282,6 @@ if(CHUNKDB_BUILD_TESTS)
 
     target_sources(chunkdb_large_world_heap_bench PRIVATE tests/heap_accounting_tests.cpp)
     target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING_TESTS=1)
-    target_include_directories(chunkdb_large_world_heap_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     add_test(NAME heap_accounting COMMAND chunkdb_large_world_heap_bench --check-heap-accounting)
     set_tests_properties(heap_accounting PROPERTIES TIMEOUT 30)
 
@@ -1296,6 +1300,7 @@ if(CHUNKDB_BUILD_TESTS)
             "-DCOMPRESSION_BENCH=$<TARGET_FILE:chunkdb_compression_bench>"
             "-DCRC32_BENCH=$<TARGET_FILE:chunkdb_crc32_bench>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_bench_tests.cmake")
+    set_tests_properties(local_bench_cli PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_budget_compare_test tests/budget_compare_tests.cpp)
     target_link_libraries(chunkdb_budget_compare_test PRIVATE chunkdb_budget_compare_lib)

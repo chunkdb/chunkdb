@@ -461,6 +461,9 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
     // The configured root may be an alias; child paths remain symlink-free.
     data_dir_ = std::filesystem::weakly_canonical(data_dir_);
+#ifdef _WIN32
+    data_dir_narrow_ = data_dir_.string();
+#endif
     if (checkpoint_update_interval_ == 0) {
         throw std::invalid_argument("checkpoint_update_interval must be > 0");
     }
@@ -586,7 +589,8 @@ ChunkStore::ChunkStore(StoreConfig config)
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                 data_dir_, geometry_, store_id_, features_, durability_poisoned_,
-                stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot);
+                stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot,
+                [this] { RequestSharedLogReclamation(); });
             prepare_native_recovery();
         }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
@@ -655,7 +659,8 @@ ChunkStore::ChunkStore(StoreConfig config)
 
     owner_admission_.reset();
     resources_->RegisterStore(this);
-    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U) && access_mode_ != AccessMode::kReadOnly) {
+    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U || shared_durability_log_) &&
+        access_mode_ != AccessMode::kReadOnly) {
         try {
             StartMaintenanceThread();
         } catch (...) {
@@ -746,7 +751,12 @@ void ChunkStore::SyncUnsyncedOnClose() noexcept {
         }
     };
     try {
-        WalBarrier();
+        if (shared_durability_log_) {
+            failure_message = "close could not complete the native WAL barrier and shared log reclamation";
+            ReclaimSharedLog(WalBarrierMode::kClose);
+        } else {
+            WalBarrier();
+        }
         if (shared_durability_log_ && !SnapshotGenerationFailed()) {
             failure_message = "close could not publish the settled shared durability prefix";
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
