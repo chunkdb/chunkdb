@@ -237,6 +237,7 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.txn_history_bytes = config.txn_history_bytes;
     catalog.slot_max_bytes = config.slot_max_bytes;
     catalog.slot_sync_interval = config.slot_sync_interval;
+    catalog.slot_sync_interval_explicit = config.slot_sync_interval_explicit;
     catalog.byte_limits = config.byte_limits;
     catalog.query_limits = config.query_limits;
     return catalog;
@@ -714,7 +715,7 @@ void Table::PrepareFeedSlotBaseline(ChunkStore& store) {
                 chunk->commit_time_ms = loaded.commit_time_ms;
                 chunk->wal_bytes = loaded.wal_bytes;
                 chunk->wal_header_written = loaded.wal_header_written;
-                chunk->wal_path = loaded.wal_path;
+                chunk->wal_size_needs_probe = loaded.wal_header_written;
                 if (loaded.revision != 0U) store.RaiseVersionClockAbove(loaded.revision);
             }
             std::unique_lock chunk_lock(chunk->mutex);
@@ -1485,8 +1486,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     // A completed backup is read as it was published: its inventory names
     // every file, so a missing or changed chunk is refused instead of
     // reading as an absent one.
-    if (!writable && std::filesystem::symlink_status(config_.data_dir / kBackupMarkerName).type() !=
-                         std::filesystem::file_type::not_found) {
+    const bool read_only_backup = !writable && std::filesystem::symlink_status(
+        config_.data_dir / kBackupMarkerName).type() != std::filesystem::file_type::not_found;
+    if (read_only_backup) {
         try {
             ValidateBackupInventory(config_.data_dir, ReadBackupRecord(config_.data_dir));
         } catch (const std::exception& e) {
@@ -1506,6 +1508,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
     if (process_lock_) RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
+    if (!writable && !read_only_backup) {
+        if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir))) OpenDataDirManifest();
+        replication_serving_lease_ = std::make_unique<ProcessLock>(
+            config_.data_dir, ProcessLock::Mode::kServingReader);
+    }
 
     const auto publication_generation = writable ? std::optional<StoreId>{}
         : ReadTablePublicationGeneration(config_.data_dir);
@@ -1537,10 +1544,20 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         return std::move(*manifest);
     };
     auto directory = read_directory();
-    if (config_.replication_transport_check && (bootstrap_group ||
-            (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
-            (activation && activation->feature == kFeatureQuorumFailover)))
-        config_.replication_transport_check();
+    const bool needs_managed_lease = bootstrap_group ||
+        (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
+        (activation && activation->feature == kFeatureQuorumFailover);
+    if (needs_managed_lease) {
+        if (!process_lock_ || config_.wal_archive.enabled())
+            throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
+        if (config_.replication_transport_check) config_.replication_transport_check();
+        replication_serving_lease_ = std::make_unique<ProcessLock>(
+            config_.data_dir, ProcessLock::Mode::kServingManaged);
+    } else if (writable) {
+        // Provision the lease even if no independent reader has opened yet,
+        // so an initialized directory can later be mounted read-only.
+        const ProcessLock provision(config_.data_dir, ProcessLock::Mode::kServingReader);
+    }
     config_.replication_transport_check = {};
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
     // Validate conflicting decisions before either recovery can publish files.
@@ -1549,8 +1566,6 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (activation) directory = read_directory();
     const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
     if (managed || bootstrap_group) {
-        if (!process_lock_ || config_.wal_archive.enabled())
-            throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
         // This stage has no group mutation admission. Keep the exclusive
         // process lock, but open stores and session admission read-only.
         config_.access_mode = AccessMode::kReadOnly;
@@ -1600,7 +1615,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         } else if (requested_membership && !group_decision && !directory.replication_membership) {
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
-        AdmitReplicationMembership(config_.data_dir, directory, requested_membership, group_decision);
+        resources_->replication_genesis_ = AdmitReplicationMembership(
+            config_.data_dir, directory, requested_membership, group_decision);
         replication_group_ = std::make_unique<ReplicationGroup>(std::move(directory.replication_membership));
     }
     if (!writable) {
@@ -1968,6 +1984,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.txn_history_bytes = config_.txn_history_bytes;
     store_config.slot_max_bytes = options.slot_max_bytes.value_or(config_.slot_max_bytes);
     store_config.slot_sync_interval = config_.slot_sync_interval;
+    store_config.slot_sync_interval_explicit = config_.slot_sync_interval_explicit;
     store_config.wal_archive = config_.wal_archive.enabled();
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
@@ -3673,6 +3690,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
+    if (feature->incompat == kFeatureSharedDurabilityLog)
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log activation is unavailable");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);

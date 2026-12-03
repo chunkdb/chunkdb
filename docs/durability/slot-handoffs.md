@@ -1,5 +1,13 @@
 # Slot member handoffs
 
+## Durable slot frontier
+
+Every slot emits changes only through a completed prefix whose durability the table worker has verified and whose frontier it has persisted. On a native `fsync-wal` writer table, the worker waits 5 ms after a periodic frontier pass before the next pass is due. After the first pass, native writes through the sampled cut have already flushed their WAL batches. The worker syncs any tracked unsynced artifacts and waits for overlapping WAL boundary syncs before certifying the cut. It releases the WAL-boundary and checkpoint publication locks before persisting the frontier and then signals the watches. The default ACK and retention checks on these tables run at a separate 100 ms interval.
+
+Other tables default to a 100 ms frontier interval. An explicit `--slot-sync-ms` applies to all tables and schedules the full frontier pass directly at the requested interval. A worker restart on the same open table keeps its pending frontier deadline. Storage work, ACK and retention work on the same worker, and scheduling can extend the time between publications.
+
+`fsync-wal` with the shared durability log uses the full frontier pass and the 100 ms default.
+
 ## Periodic ACKs
 
 The table worker keeps pending ACKs and its next check deadline across worker restarts. A definite failure of a periodic slot record write before replacement starts a one-second retry window and defers retention loss for the affected slots. Further failures and worker restarts leave that deadline in effect. The first worker pass at or after the deadline fences the store and preserves history for recovery if it cannot resolve the deferred ACKs. Archived files remain protected by the saved positions. If the replacement is visible but its durability is uncertain, the table fences writes immediately.

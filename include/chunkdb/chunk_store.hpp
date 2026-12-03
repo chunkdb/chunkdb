@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -44,6 +45,9 @@
 
 namespace chunkdb {
 
+class NativeFilePath;
+class WalPathBuffer;
+
 class ChangeFeed;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
@@ -52,6 +56,7 @@ struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
+class SharedDurabilityLog;
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -233,6 +238,10 @@ struct StoreRuntimeStats {
     std::uint64_t version_clock_extensions = 0;
     std::uint64_t version_clock_extension_us = 0;
     std::uint64_t version_clock_wait_us = 0;
+    // Successful WAL batch syncs and the mutations they covered, including
+    // one sync per shared-log group that includes an ordinary append.
+    std::uint64_t wal_batch_syncs = 0;
+    std::uint64_t wal_batch_synced_updates = 0;
 };
 
 // Random identity of a data directory, recorded in its manifest.
@@ -313,6 +322,7 @@ struct TableOptions {
 };
 
 class StoreResources;
+class ReplicationGenesis;
 class MaintenancePool;
 class MaintenanceTask;
 
@@ -445,6 +455,9 @@ struct StoreConfig {
     // holder has published, and refuses while its creation is unfinished, so a
     // caller that holds its own lock passes it here.
     const ProcessLock* bootstrap_process_lock = nullptr;
+    // Honor even a default-valued interval as an override. Other values are
+    // always explicit. Otherwise the worker chooses a default for the mode.
+    bool slot_sync_interval_explicit = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -838,6 +851,11 @@ enum class CachePausePoint {
     kColdChunkBeforeLoad,
     kCount,
 };
+
+#ifdef CHUNKDB_FAILPOINTS
+enum class CacheLockTestPoint { kBeforeWait, kBeforeWake, kPointReadContainerBusy };
+using CacheLockTestHook = std::function<void(CacheLockTestPoint)>;
+#endif
 
 class ChunkStore {
   public:
@@ -1455,6 +1473,7 @@ class ChunkStore {
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;
+    friend struct ChunkMapBenchAccess;
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
@@ -1586,22 +1605,18 @@ class ChunkStore {
         bool wal_boundary_durable = false;
         std::vector<std::uint8_t> wal_batch;
         std::vector<std::uint8_t> scratch_before;
-        std::filesystem::path wal_path;
-        // Held by pointer, not by value: an inline std::ofstream costs 568 B
-        // inside every resident chunk plus the ~4 KiB stream buffer libc++
-        // allocates in the basic_filebuf constructor - before the stream is
-        // ever opened. Sparse workloads keep the overwhelming majority of
-        // resident chunks with no open WAL stream (the pool caps open streams
-        // at max_open_wal_streams anyway), so both costs are paid lazily:
-        // EnsureWalAppendStream creates it, CloseWalAppendStream destroys it.
-        // Created, dereferenced and destroyed only under `mutex`, exactly
-        // like the inline member it replaces.
-        std::unique_ptr<WalAppendStream> wal_append_stream;
+        // Pool retirement and checkpoint close release the stream and its
+        // POSIX stdio buffer. A flush supplies the path independently.
+        std::unique_ptr<WalAppendStream> wal_append_stream{};
+        // A replay or earlier WAL operation can require probing for a
+        // rollback baseline even when the stream is closed or the header
+        // flag is clear. Fresh pooled appends can skip the size probe.
+        bool wal_size_needs_probe = false;
         bool wal_header_written = false;
         // Mirrors WalAppendStreamOpen(*this). Written only under `mutex`;
         // atomic because the shared WAL stream pool reads it for other chunks
         // (of any store) under its own mutex alone, where touching the
-        // ofstream - or the pointer to it - is a race.
+        // stream or the pointer to it is a race.
         std::atomic<bool> wal_stream_initialized{false};
 
         std::atomic<std::uint64_t> last_access_tick{0};
@@ -1638,7 +1653,10 @@ class ChunkStore {
         std::condition_variable changed;
         void Wake() noexcept;
 #ifdef CHUNKDB_FAILPOINTS
-        std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
+        void RunTestHook(CacheLockTestPoint point) const {
+            if (const auto* hook = test_hook.load(std::memory_order_acquire)) (*hook)(point);
+        }
+        std::atomic<const CacheLockTestHook*> test_hook{nullptr};
 #endif
     };
     class CacheMutex {
@@ -1647,8 +1665,13 @@ class ChunkStore {
         void lock() { mutex_.lock(); }
         bool try_lock() { return mutex_.try_lock(); }
         void unlock() noexcept {
+            if (UnlockAndCheckWaiters()) wait_.Wake();
+        }
+        // The caller must keep this mutex alive through the waiter check and
+        // wake the store's wait channel if this returns true.
+        [[nodiscard]] bool UnlockAndCheckWaiters() noexcept {
             mutex_.unlock();
-            if (waiters_.load() != 0U) wait_.Wake();
+            return waiters_.load() != 0U;
         }
         [[nodiscard]] bool lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
 
@@ -1691,6 +1714,9 @@ class ChunkStore {
     bool coordinate_index_complete_ = false;
     std::vector<ChunkCoord> coordinate_startup_candidates_;
     std::filesystem::path data_dir_;
+#ifdef _WIN32
+    std::string data_dir_narrow_{};
+#endif
     DurabilityMode durability_mode_;
     AccessMode access_mode_;
     bool allow_multiple_processes_;
@@ -1737,6 +1763,8 @@ class ChunkStore {
     std::atomic<std::uint64_t> stats_evictions_{0};
     std::atomic<std::uint64_t> stats_checkpoints_{0};
     std::atomic<std::uint64_t> stats_wal_batch_flushes_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_syncs_{0};
+    std::atomic<std::uint64_t> stats_wal_batch_synced_updates_{0};
     std::atomic<std::uint64_t> stats_unique_loaded_chunks_{0};
     std::atomic<std::uint64_t> stats_wal_open_count_{0};
     std::atomic<std::uint64_t> stats_eviction_snapshot_builds_{0};
@@ -1808,6 +1836,7 @@ class ChunkStore {
     // preserved for the error surfaced to callers.
     std::atomic<bool> durability_poisoned_{false};
     std::unique_ptr<DurabilitySyncState> durability_sync_state_;
+    std::unique_ptr<SharedDurabilityLog> shared_durability_log_;
     mutable std::mutex poison_mutex_;
     std::string poison_reason_;
 
@@ -1927,6 +1956,7 @@ class ChunkStore {
     std::vector<ChunkCoord> maintenance_checkpoint_queue_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> maintenance_checkpoint_queued_keys_;
     bool maintenance_eviction_requested_ = false;
+    std::optional<std::chrono::steady_clock::time_point> maintenance_shared_log_due_{};
     // Also sampled by a worker choosing victims across stores.
     std::atomic<bool> maintenance_stop_{false};
     std::shared_ptr<MaintenancePool> maintenance_pool_;
@@ -2000,7 +2030,6 @@ class ChunkStore {
         std::size_t wal_bytes = 0;
         bool deferred_wal_compaction = false;
         bool wal_header_written = false;
-        std::filesystem::path wal_path;
         ChunkVars vars{};
         std::shared_ptr<const ChunkColumnState> chunk_columns{};
         // Read-only stores: the stable snapshot generation the files were
@@ -2018,6 +2047,7 @@ class ChunkStore {
     [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
         const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, std::stop_token stop = {});
+    [[nodiscard]] std::shared_ptr<RegularChunk> GetPointReadChunk(const ChunkCoord& chunk_coord);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
@@ -2240,8 +2270,8 @@ class ChunkStore {
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
-    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner);
-    void InitializeSnapshotGeneration(bool store_preexisting);
+    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config);
+    [[nodiscard]] std::uint64_t InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
     void FinishSnapshotGenerationWrite();
@@ -2275,7 +2305,7 @@ class ChunkStore {
         VarUpdate var_update,
         std::shared_ptr<const ChunkColumnState> chunk_columns = {}, bool force_write = false);
 
-    void NoteUnsyncedFile(const std::filesystem::path& path);
+    void NoteUnsyncedFile(NativeFilePath path);
     void NoteUnsyncedDir(const std::filesystem::path& path);
     // Keeps the unsynced set within unsynced_limit_. Requires unsynced_mutex_.
     void LimitUnsyncedLocked();
@@ -2286,6 +2316,11 @@ class ChunkStore {
     void StartMaintenanceThread();
     void StopMaintenanceThread() noexcept;
     bool MaintenanceStep();
+    [[nodiscard]] bool SharedLogReclamationReady() const;
+    void RequestSharedLogReclamation() noexcept;
+    enum class WalBarrierMode { kExplicit, kReclamation, kClose };
+    void ReclaimSharedLog(WalBarrierMode mode);
+    [[nodiscard]] std::optional<std::uint64_t> RunWalBarrier(WalBarrierMode mode);
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
     [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord);
@@ -2314,15 +2349,17 @@ class ChunkStore {
     // it; a failed preparation is not recorded.
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
-    enum class WalFlushMode { kLive, kConditional, kEviction, kClose };
+    enum class WalFlushMode { kLive, kOrdinary, kConditional, kEviction, kClose };
+    [[nodiscard]] NativeFilePath WalPathName(const WalPathBuffer& buffer) const noexcept;
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool force_sync,
         bool allow_pool = true,
-        WalFlushMode mode = WalFlushMode::kLive);
+        WalFlushMode mode = WalFlushMode::kLive,
+        const NativeFilePath* known_path = nullptr);
     static void SyncRemovedWalDirectory(
-        const std::filesystem::path& wal_path,
+        NativeFilePath wal_path,
         bool inject_failure = false);
     // Before a conditional write or a transaction names the WAL's size as a
     // rollback boundary: writes the chunk's batch with a sync and, unless
@@ -2336,20 +2373,21 @@ class ChunkStore {
     void MakeWalBoundaryDurableLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        bool own_stream);
+        bool own_stream,
+        NativeFilePath wal_path);
     // Removes `files` and `dirs` from the unsynced set for a caller that
     // syncs them itself; returns those that were in it. They stay in flight,
     // and every barrier drain includes them, until FinishForgottenUnsynced.
     [[nodiscard]] UnsyncedArtifacts ForgetUnsynced(
-        const std::vector<std::filesystem::path>& files,
-        const std::vector<std::filesystem::path>& dirs);
+        std::initializer_list<NativeFilePath> files,
+        std::initializer_list<std::reference_wrapper<const std::filesystem::path>> dirs);
     // Ends the caller's own sync of `forgotten`: they are no longer in
     // flight and, if `restore` is set, are tracked again.
     void FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, bool restore);
     // Adds `artifacts` to the unsynced set. Requires unsynced_mutex_.
     void InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts);
     [[nodiscard]] std::uint64_t CurrentWalFileSize(
-        const std::shared_ptr<RegularChunk>& chunk) const;
+        const RegularChunk& chunk, NativeFilePath wal_path) const;
     // Truncates the chunk's WAL file back to `committed_size` bytes (removing
     // records appended by a failed mutation) and re-syncs it in synced modes.
     // A committed_size of zero removes the WAL file entirely.
@@ -2357,7 +2395,8 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         std::uint64_t committed_size,
-        bool force_sync);
+        bool force_sync,
+        NativeFilePath wal_path);
     [[nodiscard]] std::filesystem::path WriteConditionalRollbackIntent(
         const ChunkCoord& chunk_coord,
         RegularChunk& chunk,
@@ -2384,22 +2423,24 @@ class ChunkStore {
     void OpenWalAppendFile(
         const ChunkCoord& chunk_coord,
         WalAppendStream& stream,
-        const std::filesystem::path& path,
+        NativeFilePath path,
         bool first_create,
         WalAppendKind kind,
         bool& artifact_touched,
-        std::span<const std::uint8_t> inline_header = {});
+        std::span<const std::uint8_t> inline_header = {},
+        const std::filesystem::path* known_parent = nullptr);
     void AppendWalRecords(
         WalAppendStream& stream,
-        const std::filesystem::path& path,
+        NativeFilePath path,
         std::span<const std::uint8_t> bytes,
         WalAppendKind kind);
     static void SyncWalAppend(
-        const std::filesystem::path& path,
+        NativeFilePath path,
         const std::filesystem::path* new_wal_parent);
     void EnsureWalAppendStream(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
+        NativeFilePath path,
         bool& first_create,
         std::filesystem::path& wal_parent,
         bool& artifact_touched);
@@ -2692,6 +2733,8 @@ class StoreResources {
     std::shared_ptr<MaintenancePool> maintenance_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
+    // Set during managed catalog admission, before the process serves reads.
+    std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
 
     struct WalStreamState {
         std::weak_ptr<ChunkStore::RegularChunk> chunk;

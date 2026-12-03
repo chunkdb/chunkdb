@@ -41,6 +41,7 @@ struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
 struct BackupStreamRequest;
+class BackupStreamSource;
 struct MigrationRequest;
 struct MigrationRecord;
 class UserRegistry;
@@ -150,6 +151,7 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    bool slot_sync_interval_explicit = false;
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -804,7 +806,8 @@ class TableCatalog {
     // Callers hold no table leases. A multi-table backup drains admitted
     // leases to capture its common cut before linking the pinned files.
     [[nodiscard]] BackupResult BackupTo(const std::filesystem::path& target, const BackupOptions& options);
-    void BackupStream(const BackupStreamRequest& request);
+    // The caller holds the catalog until the prepared stream is destroyed.
+    [[nodiscard]] std::unique_ptr<BackupStreamSource> BackupStream(const BackupStreamRequest& request);
     // Copies one table of a completed backup into a private directory, gives
     // it a new epoch whose lineage is the backup cut, and publishes it under
     // request.name with one rename. Crash-atomic like Create: afterwards the
@@ -864,8 +867,9 @@ class TableCatalog {
     friend struct TableStatsTestAccess;
     friend class WalArchiver;
     [[nodiscard]] std::filesystem::path TablesDir() const;
+    struct StreamPreparation;
     [[nodiscard]] BackupResult CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
-        const BackupStreamRequest* stream);
+        StreamPreparation* stream);
     friend struct WalArchiveTestAccess;
     friend struct BackupTestAccess;
     friend struct CatalogApplyTestAccess;
@@ -1013,6 +1017,7 @@ class TableCatalog {
     std::unique_ptr<ProcessLock> process_lock_;
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
+    std::unique_ptr<ProcessLock> replication_serving_lease_;
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
@@ -1024,7 +1029,8 @@ class TableCatalog {
     std::optional<FeedPosition> applied_catalog_{};
     [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
     [[nodiscard]] std::unique_lock<BackupMaintenanceGate> LockFeatureMetadata();
-    std::mutex backup_mutex_;
+    // The stream's staging lease can finish on a different thread from the cut.
+    std::atomic_flag backup_active_{};
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
     std::atomic<bool> write_tags_enabled_{false};

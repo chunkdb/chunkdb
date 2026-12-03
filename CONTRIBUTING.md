@@ -160,15 +160,18 @@ Format excerpt (synthetic values illustrating columns, not a measurement):
 
 The tool runs the scenarios from both builds in spawn mode, alternating which build goes first, 15 times each. Paired statistics match run identity and seed, independently of execution order. They resample whole after/before req/s ratios100000 times, with the Mersenne Twister draws of Python's random.Random, seed20261011, reset per row, and report median, sample SD and95% percentile intervals using Type7 linear quantiles. Pairs are treated as exchangeable; cross-pair drift is not modeled. The ordinary ratio-of-medians change is retained as a diagnostic, with absolute rate/latency distributions. `--runs 1` remains a smoke check with unavailable CI/SD and no PASS or regression claim; inference needs at least two pairs and small samples remain limited. Exit0 means no gated criterion met, not proof of equivalence.
 
-The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The fsync-wal configuration and reported-only exit policy remain unchanged:
+The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The default profiles are `relaxed,fsync-wal`.
 
 
 | Profile | Durability | Requests | Clients / server workers | Region | Gates |
 | --- | --- | --- | --- | --- | --- |
 | `relaxed` | `relaxed` | 200 000 | 4 / 4 | 2048x2048 blocks | yes, 5% |
 | `fsync-wal` | `fsync-wal` | 5 000 | 16 / 16 | 256x256 blocks | no, reported only |
+| `fsync-wal-world` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | yes, 5% |
 
 Calibrate the same binary at the start of each window and retain every raw sample, absolute metric and paired interval. An inconclusive interval is not evidence of equivalent speed. Verify that durable measurements use the intended persistent storage rather than a temporary-memory filesystem.
+
+Select `--profiles fsync-wal-world` on both the control and comparison commands to run only the `world` case from the WAL flush-sharing measurement. This profile uses pipeline depth 1, gates paired requests/s and requires the WAL batch flush count in each raw `--system-stats` result. See the [WAL flush analysis and remeasurement commands](docs/design/WAL_FLUSH_SHARING.md).
 
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 
@@ -225,6 +228,18 @@ The noise reference must match those settings; an unwatched control is refused.
 The watches run in the benchmark process, so their reading of every push shares the machine with the clients.
 Watches beyond 64 raise the spawned server's watch limit; an external server needs `--max-watches`.
 
+### Single-subscriber lag
+
+Run `world` with 16 clients and workers and pipeline depth 1. The relaxed profile uses one ordinary watch with a 5 ms p50 and 20 ms p99 budget from request send to push receipt. The fsync-wal profile uses one durable slot watch with a p50 budget under 10 ms. The lag check saves the tagged watched and unwatched JSON reports. Both profiles require an absolute requests/s floor, at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. The reports include end lag in revisions and watch CPU time. The ordinary watch also reports commit-to-receipt diagnostics.
+
+Pass the benchmark binary, durability profile, minimum requests/s, and output prefix in that order. Calibrate the minimum rate per machine and profile from repeated baseline runs, then keep it fixed for the paired comparison. The lag targets in milliseconds apply independently of the machine's rate floor.
+
+```bash
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" relaxed "$RELAXED_MIN_REQ_S" watch-relaxed
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" fsync-wal "$FSYNC_WAL_MIN_REQ_S" watch-fsync-wal
+```
+
+Use Release builds and `jq`. The [watch delivery investigation](docs/design/WATCH_DELIVERY_RATE.md) gives the baseline commands and explains the stage report.
 
 ## Issue triage
 

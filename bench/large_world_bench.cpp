@@ -61,6 +61,10 @@
 #include "server_bench_system.hpp"
 #include "warmup_heap_profile.hpp"
 
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+#include "heap_accounting.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -354,6 +358,7 @@ struct Args {
     bool close_store = false;
     bool keep_data = false;
     bool system_stats = false;
+    bool heap_accounting = false;
     std::string heap_profile_prefix{};
     bool warmup_memory_details = false;
     bool trim_warmup = false;
@@ -391,6 +396,9 @@ constexpr char kUsage[] =
     "  --close-store    report the store close time for sparse-writes\n"
     "  --system-stats   report warm-up and measured sparse-writes counters on stderr\n"
     "  --max-open-wal-streams N  override the stream cap for sparse-writes\n"
+    "  --heap-accounting  emit sparse warm-up and checkpoint heap samples as JSON\n"
+    "                     (chunkdb_large_world_heap_bench only)\n"
+    "                     incompatible with --chunks, --threads and --trim-warmup\n"
     "  --profile-warmup dump baseline and warm heap profiles for sparse-writes\n"
     "                   (Linux with gperftools libtcmalloc and HEAPPROFILE)\n"
     "  --warmup-memory-details  report anonymous, file and shared RSS at warm-up boundaries (Linux)\n"
@@ -401,6 +409,8 @@ constexpr char kUsage[] =
 Args ParseArgs(int argc, char** argv) {
     Args args;
     bool profile_warmup = false;
+    bool output_set = false;
+    std::string_view heap_incompatible_option;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -444,11 +454,13 @@ Args ParseArgs(int argc, char** argv) {
                     require_value("--grid-width"), "--grid-width", 1, std::numeric_limits<std::int64_t>::max() / 16));
         } else if (arg == "--chunks") {
             args.chunks = chunkdb::bench::ParseSize<std::size_t>(require_value("--chunks"), "--chunks", 1, kMaxChunkCount);
+            heap_incompatible_option = arg;
         } else if (arg == "--cache") {
             args.cache = chunkdb::bench::ParseSize<std::size_t>(require_value("--cache"), "--cache", 1, kMaxChunkCount);
         } else if (arg == "--threads") {
             args.threads = chunkdb::bench::ParseSize<unsigned>(
                 require_value("--threads"), "--threads", 1U, std::numeric_limits<unsigned>::max() - 1U);
+            heap_incompatible_option = arg;
         } else if (arg == "--repeats") {
             args.repeats = chunkdb::bench::ParseSize<std::size_t>(
                 require_value("--repeats"), "--repeats", 1, std::numeric_limits<std::size_t>::max() - 1);
@@ -469,6 +481,7 @@ Args ParseArgs(int argc, char** argv) {
             args.durability_name = value;
         } else if (arg == "--output") {
             const auto value = require_value("--output");
+            output_set = true;
             if (value == "csv") {
                 args.csv = true;
             } else if (value == "human") {
@@ -487,6 +500,8 @@ Args ParseArgs(int argc, char** argv) {
         } else if (arg == "--max-open-wal-streams") {
             args.max_open_wal_streams = chunkdb::bench::ParseSize(
                 require_value("--max-open-wal-streams"), "--max-open-wal-streams");
+        } else if (arg == "--heap-accounting") {
+            args.heap_accounting = true;
         } else if (arg == "--profile-warmup") {
             profile_warmup = true;
         } else if (arg == "--warmup-memory-details") {
@@ -494,11 +509,34 @@ Args ParseArgs(int argc, char** argv) {
         } else if (arg == "--trim-warmup") {
             args.warmup_memory_details = true;
             args.trim_warmup = true;
+            heap_incompatible_option = arg;
         } else if (arg == "--help" || arg == "-h") {
             std::cout << kUsage;
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
+        }
+    }
+
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+    if (!args.heap_accounting) {
+        throw std::invalid_argument("chunkdb_large_world_heap_bench requires --heap-accounting");
+    }
+#else
+    if (args.heap_accounting) {
+        throw std::invalid_argument("--heap-accounting requires chunkdb_large_world_heap_bench");
+    }
+#endif
+    if (args.heap_accounting) {
+        if (args.scenario != Scenario::kSparseWrites) {
+            throw std::invalid_argument("--heap-accounting requires the sparse-writes scenario");
+        }
+        if (!heap_incompatible_option.empty()) {
+            throw std::invalid_argument("--heap-accounting cannot be combined with " +
+                std::string(heap_incompatible_option));
+        }
+        if (output_set || args.system_stats || args.close_store || profile_warmup || args.warmup_memory_details) {
+            throw std::invalid_argument("--heap-accounting supplies its own JSON output and warm-up diagnostics");
         }
     }
 
@@ -569,6 +607,13 @@ std::pair<std::int64_t, std::int64_t> ChunkOf(std::size_t index, std::int64_t wi
     return {linear % width, linear / width};
 }
 
+void WarmSparseChunks(chunkdb::ChunkStore& store, std::size_t count, const std::string& bits) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto [cx, cy] = ChunkOf(i);
+        store.SetBlockBits(cx * 16, cy * 16, bits);
+    }
+}
+
 struct RepeatResult {
     std::size_t run = 0;
     double seconds = 0.0;
@@ -617,36 +662,7 @@ void ReportSparseStats(std::size_t run, std::string_view phase, chunkdb::server_
         << " eviction_snapshot_builds=" << after.eviction_snapshot_builds - before.eviction_snapshot_builds
         << " eviction_no_progress_cycles=" << after.eviction_no_progress_cycles - before.eviction_no_progress_cycles;
 
-    struct CounterTotal {
-        double seconds = 0.0;
-        bool complete = true;
-
-        void Add(const std::optional<double>& sample) {
-            seconds += sample.value_or(0.0);
-            complete = complete && sample.has_value();
-        }
-    };
-    std::size_t sampled = 0;
-    double cpu_s = 0.0;
-    double sampling_skew_ms = 0.0;
-    CounterTotal runqueue, off_cpu, blkio;
-    for (const auto& writer : writers) {
-        if (!writer) continue;
-        ++sampled;
-        cpu_s += writer->cpu_s;
-        sampling_skew_ms = std::max(sampling_skew_ms, writer->sampling_skew_ms);
-        runqueue.Add(writer->runqueue_s);
-        off_cpu.Add(writer->off_cpu_s);
-        blkio.Add(writer->blkio_s);
-    }
-    out << " writers_measured=" << sampled;
-    if (sampled != 0U) {
-        out << std::fixed << std::setprecision(6)
-            << " writer_cpu_s=" << cpu_s << " writer_sampling_skew_ms=" << sampling_skew_ms;
-        if (runqueue.complete) out << " writer_runqueue_s=" << runqueue.seconds;
-        if (off_cpu.complete) out << " writer_off_cpu_s=" << off_cpu.seconds;
-        if (blkio.complete) out << " writer_blkio_s=" << blkio.seconds;
-    }
+    chunkdb::server_bench::AppendWriterTiming(out, writers);
     std::cerr << out.str() << '\n';
 }
 
@@ -679,12 +695,7 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
     // ---- warm-up: fill the cache to exactly `cache` resident chunks -------
     // Not measured. These writes hit no eviction, so including them is what
     // dilutes an averaged sparse throughput number.
-    const auto warm = [&] {
-        for (std::size_t i = 0; i < args.cache; ++i) {
-            const auto [cx, cy] = ChunkOf(i);
-            store->SetBlockBits(cx * 16, cy * 16, bits);
-        }
-    };
+    const auto warm = [&] { WarmSparseChunks(*store, args.cache, bits); };
     chunkdb::StoreRuntimeStats warmup_before;
     if (args.system_stats) {
         warmup_before = store->RuntimeStats();
@@ -790,6 +801,94 @@ RepeatResult RunRepeat(const Args& args, std::size_t run_index) {
 
     return result;
 }
+
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+struct HeapSample {
+    chunkdb::bench::HeapSnapshot heap{};
+    std::size_t loaded_chunks = 0;
+    std::uint64_t open_wal_streams = 0;
+    std::uint64_t checkpoints = 0;
+};
+
+HeapSample SampleHeap(const chunkdb::ChunkStore& store) {
+    const auto stats = store.RuntimeStats();
+    return {
+        .heap = chunkdb::bench::ReadHeapSnapshot(),
+        .loaded_chunks = store.ApproxLoadedChunkCount(),
+        .open_wal_streams = stats.open_wal_streams,
+        .checkpoints = stats.checkpoints,
+    };
+}
+
+void PrintHeapBytesPerChunk(std::uint64_t bytes, std::uint64_t baseline_bytes, std::size_t chunks) {
+    if (chunks == 0) {
+        std::cout << "null";
+    } else {
+        const double growth = bytes >= baseline_bytes ? static_cast<double>(bytes - baseline_bytes)
+                                                      : -static_cast<double>(baseline_bytes - bytes);
+        std::cout << growth / static_cast<double>(chunks);
+    }
+}
+
+void PrintHeapSample(const HeapSample& sample, const HeapSample& baseline) {
+    const auto& total = sample.heap.total;
+    std::cout << "{\"loaded_chunks\":" << sample.loaded_chunks
+              << ",\"open_wal_streams\":" << sample.open_wal_streams
+              << ",\"checkpoints\":" << sample.checkpoints
+              << ",\"live_heap_bytes\":" << total.live_bytes
+              << ",\"live_allocations\":" << total.live_allocations
+              << ",\"total_allocations\":" << total.total_allocations
+              << ",\"live_heap_bytes_per_chunk\":";
+    PrintHeapBytesPerChunk(total.live_bytes, baseline.heap.total.live_bytes, sample.loaded_chunks);
+    std::cout << ",\"by_tag\":{";
+    for (std::size_t i = 0; i < chunkdb::bench::kHeapTagNames.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        const auto& counters = sample.heap.by_tag[i];
+        std::cout << '"' << chunkdb::bench::kHeapTagNames[i] << "\":{\"live_heap_bytes\":" << counters.live_bytes
+                  << ",\"live_allocations\":" << counters.live_allocations
+                  << ",\"total_allocations\":" << counters.total_allocations
+                  << ",\"live_heap_bytes_per_chunk\":";
+        PrintHeapBytesPerChunk(counters.live_bytes, baseline.heap.by_tag[i].live_bytes, sample.loaded_chunks);
+        std::cout << '}';
+    }
+    std::cout << "}}";
+}
+
+void RunHeapRepeat(const Args& args, std::size_t run) {
+    const chunkdb::bench::OwnedDataDir run_dir(args.data_dir / ("heap-" + std::to_string(run)), args.keep_data);
+    auto config = BuildStoreConfig(run_dir.path(), args.cache, args.durability);
+    if (args.max_open_wal_streams) config.max_open_wal_streams = *args.max_open_wal_streams;
+    chunkdb::ChunkStore store(std::move(config));
+    const std::string bits = "1111000011110000";
+
+    const HeapSample baseline = SampleHeap(store);
+    WarmSparseChunks(store, args.cache, bits);
+    const HeapSample loaded = SampleHeap(store);
+    if (baseline.loaded_chunks != 0 || loaded.loaded_chunks != args.cache ||
+        loaded.checkpoints != baseline.checkpoints) {
+        throw std::runtime_error("heap warm-up did not fill the cache without checkpointing");
+    }
+
+    // Use the normal checkpoint path without a second write to each chunk.
+    for (std::size_t i = 0; i < args.cache; ++i) {
+        const auto [cx, cy] = ChunkOf(i);
+        store.CheckpointForTests(cx, cy);
+    }
+    const HeapSample checkpointed = SampleHeap(store);
+    if (checkpointed.loaded_chunks != args.cache || checkpointed.checkpoints - loaded.checkpoints != args.cache) {
+        throw std::runtime_error("heap checkpoint pass did not checkpoint every loaded chunk");
+    }
+
+    std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
+              << "{\"run\":" << run << ",\"durability\":\"" << args.durability_name << "\",\"baseline\":";
+    PrintHeapSample(baseline, baseline);
+    std::cout << ",\"after_load\":";
+    PrintHeapSample(loaded, baseline);
+    std::cout << ",\"after_checkpoint\":";
+    PrintHeapSample(checkpointed, baseline);
+    std::cout << "}\n";
+}
+#endif
 
 
 // ---------------------------------------------------------------------------
@@ -1290,9 +1389,15 @@ double StdDev(const std::vector<double>& values) {
 
 int main(int argc, char** argv) {
     try {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING_TESTS
+        if (argc == 2 && std::string_view(argv[1]) == "--check-heap-accounting") {
+            chunkdb::bench::CheckHeapAccounting();
+            return 0;
+        }
+#endif
         Args args = ParseArgs(argc, argv);
         chunkdb::SetLogLevel(args.log_level);
-        if (args.csv) {
+        if (args.csv || args.heap_accounting) {
             chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
         }
 
@@ -1301,6 +1406,16 @@ int main(int argc, char** argv) {
             chunkdb::bench::DataDirCleanup::kEmpty);
         args.data_dir = workspace.path();
         if (args.keep_data) std::cerr << "benchmark data kept in " << workspace.path() << '\n';
+
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+        if (args.heap_accounting) {
+            const chunkdb::bench::HeapAccountingScope accounting;
+            for (std::size_t run = 1; run <= args.repeats; ++run) {
+                RunHeapRepeat(args, run);
+            }
+            return 0;
+        }
+#endif
 
         const std::string fs_name = FilesystemName(args.data_dir);
         const SyncProbe sync_probe = ProbeDurableSync(args.data_dir);

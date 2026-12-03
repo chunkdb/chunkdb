@@ -269,6 +269,8 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
     c.emplace_back("engine_background_checkpoints", static_cast<double>(e.background_checkpoints));
     c.emplace_back("engine_evictions", static_cast<double>(e.evictions));
     c.emplace_back("engine_wal_batch_flushes", static_cast<double>(e.wal_batch_flushes));
+    c.emplace_back("engine_wal_batch_syncs", static_cast<double>(e.wal_batch_syncs));
+    c.emplace_back("engine_wal_batch_synced_updates", static_cast<double>(e.wal_batch_synced_updates));
     c.emplace_back("engine_wal_barriers", static_cast<double>(e.wal_barriers));
     c.emplace_back("engine_version_clock_extensions", static_cast<double>(e.version_clock_extensions));
     c.emplace_back("engine_version_clock_extension_s", static_cast<double>(e.version_clock_extension_us) / 1e6);
@@ -342,6 +344,39 @@ WriterThreadTiming WriterTimingBetween(const WriterThreadSample& start, const Wr
     return result;
 }
 
+void AppendWriterTiming(std::ostream& out, std::span<const std::optional<WriterThreadTiming>> writers) {
+    struct CounterTotal {
+        double seconds = 0.0;
+        bool complete = true;
+
+        void Add(const std::optional<double>& sample) {
+            seconds += sample.value_or(0.0);
+            complete = complete && sample.has_value();
+        }
+    };
+    std::size_t sampled = 0;
+    double cpu_s = 0.0;
+    double sampling_skew_ms = 0.0;
+    CounterTotal runqueue, off_cpu, blkio;
+    for (const auto& writer : writers) {
+        if (!writer) continue;
+        ++sampled;
+        cpu_s += writer->cpu_s;
+        sampling_skew_ms = std::max(sampling_skew_ms, writer->sampling_skew_ms);
+        runqueue.Add(writer->runqueue_s);
+        off_cpu.Add(writer->off_cpu_s);
+        blkio.Add(writer->blkio_s);
+    }
+    out << " writers_measured=" << sampled;
+    if (sampled != 0U) {
+        out << std::fixed << std::setprecision(6)
+            << " writer_cpu_s=" << cpu_s << " writer_sampling_skew_ms=" << sampling_skew_ms;
+        if (runqueue.complete) out << " writer_runqueue_s=" << runqueue.seconds;
+        if (off_cpu.complete) out << " writer_off_cpu_s=" << off_cpu.seconds;
+        if (blkio.complete) out << " writer_blkio_s=" << blkio.seconds;
+    }
+}
+
 void SystemSamplerGaps::Observe(Clock::time_point at) {
     const double gap_ms = std::chrono::duration<double, std::milli>(at - last_).count();
     last_ = at;
@@ -371,16 +406,17 @@ void SystemWindow::StopSampler() {
     stop_changed_.notify_one();
 }
 
-std::vector<std::pair<std::string, std::string>> SystemWindow::Finish() {
+std::vector<std::pair<std::string, std::string>> SystemWindow::Finish(std::optional<std::size_t> completed_writes) {
     // StopSampler freezes the gap totals before the final snapshot.
     StopSampler();
-    auto out = SystemStatsBetween(start_, Read(engine_));
+    auto out = SystemStatsBetween(start_, Read(engine_), completed_writes);
     out.emplace_back("sampler_max_gap_ms", Format("sampler_max_gap_ms", gaps_.max_gap_ms()));
     out.emplace_back("sampler_gaps_over_100ms", Format("sampler_gaps_over_100ms", static_cast<double>(gaps_.gaps_over_100ms())));
     return out;
 }
 
-std::vector<std::pair<std::string, std::string>> SystemStatsBetween(const SystemSample& start, const SystemSample& end) {
+std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
+    const SystemSample& start, const SystemSample& end, std::optional<std::size_t> completed_writes) {
     const double window_s = std::chrono::duration<double>(end.at - start.at).count();
     std::vector<std::pair<std::string, std::string>> out;
     auto add = [&](const std::string& name, double value) { out.emplace_back(name, Format(name, value)); };
@@ -401,6 +437,25 @@ std::vector<std::pair<std::string, std::string>> SystemStatsBetween(const System
         if (before == nullptr) continue;
         if (name.starts_with("disk_") && !disk_moved(name)) continue;
         add(name, value - *before);
+    }
+    if (start.engine && end.engine) {
+        const auto& before = *start.engine;
+        const auto& after = *end.engine;
+        const auto add_ratio = [&](const char* name, double writes, std::uint64_t operations) {
+            std::ostringstream ratio;
+            ratio << std::fixed << std::setprecision(3) << writes / static_cast<double>(operations);
+            out.emplace_back(name, ratio.str());
+        };
+        if (completed_writes && after.wal_batch_flushes > before.wal_batch_flushes) {
+            add_ratio("engine_wal_writes_per_flush", static_cast<double>(*completed_writes),
+                after.wal_batch_flushes - before.wal_batch_flushes);
+        }
+        if (after.wal_batch_syncs > before.wal_batch_syncs &&
+            after.wal_batch_synced_updates >= before.wal_batch_synced_updates) {
+            add_ratio("engine_wal_changed_writes_per_sync",
+                static_cast<double>(after.wal_batch_synced_updates - before.wal_batch_synced_updates),
+                after.wal_batch_syncs - before.wal_batch_syncs);
+        }
     }
     for (const auto& [name, value] : end.levels) {
         if (const auto* before = Find(start.levels, name)) add(name + "_start", *before);

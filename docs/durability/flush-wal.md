@@ -14,6 +14,8 @@ OK
 
 A successful barrier protects its state through later checkpoints. Changing a table's durability mode flushes pending WAL batches before reopening it. Clean shutdown attempts barrier work on writable tables and logs failures. A barrier after restart cannot recover writes already lost in a crash. A successful slot TAKEOVER durably saves the previous watch's accepted ACK and closes its connection before replying.
 
+For a standalone writer with a shared durability log, a native WAL barrier supplies the durability proof that maintenance records before retiring a segment. Explicit `FLUSH WAL` completes independently of physical segment deletion.
+
 On a fenced table, orderly close, including RECOVER TABLE, attempts to append pending relaxed batches whose WALs can still accept them. It leaves unresolved WALs to recovery. A successful FLUSH WAL reply confirms that the barrier completed.
 
 Barrier time grows with the files and directories written without sync since the preceding barrier. The server uses up to 16 sync threads per table and schedules table barriers on the shared maintenance pool. Above 65,536 tracked entries a table syncs the affected large-chunk directories and their files. Above 65,536 such directories it syncs the entire table. On Windows, checkpoint publication and WAL rollback that need the publication lock wait for the barrier's syncs.

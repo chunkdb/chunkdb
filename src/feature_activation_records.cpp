@@ -31,6 +31,7 @@ void ValidateStructure(const FeatureActivationJournal& journal) {
     const auto known = std::find_if(kFeatureRegistry.begin(), kFeatureRegistry.end(),
         [&](const auto& entry) { return entry.incompat == journal.feature && entry.incompat != kFeatureActivation; });
     if (known == kFeatureRegistry.end()) Bad("unknown or directory-only feature");
+    if (journal.feature == kFeatureSharedDurabilityLog) Bad("shared durability log activation is unavailable");
     if (journal.feature == kFeatureCommitGroups) {
         if (!journal.commit_owner || journal.commit_owner->role != CommitOwnerRole::kCatalog ||
             journal.commit_owner->directory_id != journal.data_dir_id) Bad("missing or incompatible group owner scope");
@@ -236,7 +237,7 @@ void CompleteFeatureActivationJournal(const std::filesystem::path& root, const F
     AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(participants.directory), true, true,
         nullptr, "CHUNKDB_FAILPOINT_FEATURE_ROOT_SYNC_FAIL_ONCE", false);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE");
-    const bool table_scoped = (journal.feature & kTableBaselineFeatures.incompat) != 0U;
+    const bool table_scoped = (journal.feature & kTableScopedFeatures.incompat) != 0U;
     for (std::size_t i = 0; table_scoped && i < journal.tables.size(); ++i) {
         participants.tables[i].features.incompat |= journal.feature;
         if (journal.feature == kFeatureCommitGroups) participants.tables[i].commit_owner = journal.commit_owner;

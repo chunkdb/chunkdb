@@ -25,3 +25,5 @@ An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=
 An accepted cancellation or timeout with `applied=false` leaves the member unreserved by that statement. Once admission enters its decision, cancellation cannot replace the admission reply.
 
 Duplicate-session rejection is local to each receiving server. Copies using the same credentials can authenticate to different receivers. Voting stays fenced until group-wide instance fencing is available.
+
+The managed directory log and genesis inventory are checked locally at startup. Committed catalog metadata is replayed before connections are admitted. A member can compact its applied catalog prefix into a local snapshot base. Bootstrap and managed startup require exclusive serving access to the live directory. The authenticated control session supports peer admission and PING. Log and snapshot transfer are pending. [Managed directory log durability](../durability/replication-group.md)

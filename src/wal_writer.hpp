@@ -11,6 +11,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "commit_group_identity.hpp"
+#include "native_file_path.hpp"
 
 namespace chunkdb {
 
@@ -22,7 +23,7 @@ struct FeedMessage;
 [[nodiscard]] bool ResizeWalPreservingLinks(const std::filesystem::path& path, std::uint64_t size, bool durable);
 
 [[nodiscard]] std::system_error BuildWalOpenError(
-    const std::filesystem::path& path,
+    NativeFilePath path,
     int err);
 // Stages one mutation as a WAL frame at the end of `batch`. Construct (with
 // the mutation's tag, if any), append every changed span, then Finish() with

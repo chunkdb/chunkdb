@@ -12,7 +12,12 @@ data_dir/
   chunkdb.groups.counter              commit group transaction reservation, not created by this build
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  .chunkdb.lock/                      writer-process lock
+  chunkdb.replication.log             checked managed directory log, required by membership version 2
+  chunkdb.replication.inventory       sealed genesis artifact inventory, bound by directory log version 2
+  chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
+  chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
+  .chunkdb.lock/                      process locks and writer diagnostics
+  .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog
@@ -32,6 +37,9 @@ data_dir/
     .chunkdb.lock/snapshot.owner      lock that excludes a second writer
     .chunkdb.initialized              checked revision-clock initialization marker
     .chunkdb.intents/                  conditional and transaction recovery intents
+    .chunkdb.durability/               table-local shared durability log, when marked
+      segment-0000000000000001         checked append-only segment
+      settled                         checked recovery position and close certificate, when published
     chunkdb.slots                     persisted feed slots, when present
     chunkdb.index                     checked shard inventory and deletion floor
     .chunkdb.feed/                     archived WALs and base images
@@ -81,4 +89,4 @@ It never completes a decided migration; a pending decision fences the catalog un
 A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
-Writers discover and replay table artifacts during admission. Resident chunks load lazily.
+Writers discover and replay table artifacts during admission. A marked standalone synced writer recovers its shared durability log before discovering the native WALs. Resident chunks load lazily. See [Shared durability log](shared-durability-log.md).

@@ -56,6 +56,10 @@ constexpr const char* kJournalTemporary = ".journal-stage-";
 constexpr const char* kJournals = "chunkdb.groups.journal";
 static_assert(std::string_view(kJournals) == kCommitJournalDirectoryName);
 
+#ifdef CHUNKDB_FAILPOINTS
+thread_local std::function<void()> id_inventory_recheck_observer;
+#endif
+
 [[noreturn]] void Damage(std::string_view reason) {
     std::string message("commit owner artifact: ");
     message.append(reason);
@@ -1307,7 +1311,8 @@ class RecoveryOwnerTrees {
 
     void VerifyCoverageOwnership(const CommitOwnerRoot& root, const CommitGroupScratchIo& scratch,
         const std::function<void(const CommitOwnerCoverageValue&)>& verify_native = {},
-        const CommitOwnerDecisionProof& with_decision = {}) const {
+        const CommitOwnerDecisionProof& with_decision = {},
+        const std::function<void(const CommitOwnerEdge&)>& verify_other_edge = {}) const {
         CoverageOwnerLinks links(scratch);
         VisitRootTree(root, CommitOwnerTreeKind::kCoverage,
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
@@ -1323,12 +1328,38 @@ class RecoveryOwnerTrees {
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
                 const auto group = ParseCommitOwnerGroup(Read(ref, CommitOwnerObjectKind::kGroupValue, root.generation),
                     scope_, root.generation, DecodeCommitOwnerGroupKey(key));
-                VerifyGroupCoverageLinks(group, links, static_cast<bool>(with_decision));
-                if (with_decision) with_decision(group, [&](const CommitGroupDecision& decision) {
-                    VerifyCheckpointMembers(group, decision, links);
+                const bool retained_by_id = VerifyGroupCoverageLinks(group, links, verify_other_edge);
+                if (with_decision) with_decision(group, nullptr, [&](const CommitGroupDecision& decision, bool retired) {
+                    VerifyCheckpointMembers(group, decision, links, retired && retained_by_id);
                 });
             });
         links.RequireComplete();
+    }
+
+    void VerifyRetainedId(const CommitOwnerRoot& root, const CommitIdInventoryHeader& ids, std::uint64_t offset,
+        std::span<const std::uint8_t> bytes, const CommitIdEntry& entry, const CommitOwnerDecisionProof& with_decision) const {
+        const auto group = SelectGroup(root, entry.group_id);
+        if (!group) Damage("retained ID has no selected group");
+        CommitOwnerIdEdge key_source{};
+        key_source.key_sha256 = CommitOwnerIdKey(entry.user, entry.id);
+        const auto key = EncodeCommitOwnerEdgeKey(key_source);
+        // The directory walk checks the complete owner set commitment. Read
+        // only this path when matching the native entry.
+        auto page = ReadPage(group->owners.root, CommitOwnerTreeKind::kOwnerEdges, group->generation);
+        ValidateCommitOwnerSetRoot(group->owners, CommitOwnerTreeKind::kOwnerEdges, scope_, page, group->owners.root,
+            group->generation);
+        const auto ref = FindLeaf(std::move(page), group->generation, key);
+        if (!ref) Damage("retained ID has no selected owner edge");
+        const auto edge = ParseCommitOwnerEdge(Read(*ref, CommitOwnerObjectKind::kOwnerEdge, group->generation),
+            scope_, group->generation, key);
+        ValidateCommitOwnerEdgeBinding(edge, *group);
+        const auto& source = std::get<CommitOwnerIdEdge>(edge.source);
+        if (source.entry_offset != offset || source.entry_bytes != bytes.size())
+            Damage("retained ID edge names a different entry boundary");
+        ValidateCommitOwnerIdSource(edge, entry, root.id_inventory, ids.generation, crypto::Sha256Of(bytes));
+        with_decision(*group, &entry, [&](const CommitGroupDecision& decision, bool) {
+            ValidateCommitIdEntry(entry, scope_.directory_id, decision, group->decision_sha256);
+        });
     }
 
     std::optional<CommitOwnerSelectedObservation> SelectObservation(const CommitOwnerRoot& root, const CommitOwnerMemberKey& key) const {
@@ -1387,7 +1418,8 @@ class RecoveryOwnerTrees {
             });
     }
 
-    void VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links, bool verify_native_sources) const {
+    bool VerifyGroupCoverageLinks(const CommitOwnerGroupValue& group, CoverageOwnerLinks& links,
+        const std::function<void(const CommitOwnerEdge&)>& verify_other_edge) const {
         VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
                 const auto key = DecodeCommitOwnerMemberKey(encoded);
@@ -1397,6 +1429,7 @@ class RecoveryOwnerTrees {
                     Damage("selected group membership differs from its group or key");
                 links.MatchMember(key, member);
             });
+        bool retained_by_id = false;
         VisitSet(group.owners, CommitOwnerTreeKind::kOwnerEdges, group.generation,
             [&](std::span<const std::uint8_t> key, const CommitOwnerObjectRef& ref) {
                 // VisitSet checks the exact key width before delivering each leaf.
@@ -1407,25 +1440,30 @@ class RecoveryOwnerTrees {
                     links.MatchEdge(edge, *producer, CommitOwnerEdgeClass::kProducer);
                 else if (const auto* covered = std::get_if<CommitOwnerCoveredEdge>(&edge.source))
                     links.MatchEdge(edge, *covered, CommitOwnerEdgeClass::kCovered);
-                else if (verify_native_sources)
-                    Damage("selected checkpoint group has an owner edge requiring separate native admission");
+                else if (verify_other_edge) {
+                    verify_other_edge(edge);
+                    if (std::holds_alternative<CommitOwnerIdEdge>(edge.source)) retained_by_id = true;
+                }
             });
+        return retained_by_id;
     }
 
     void VerifyCheckpointMembers(const CommitOwnerGroupValue& group, const CommitGroupDecision& decision,
-        const CoverageOwnerLinks& links) const {
+        const CoverageOwnerLinks& links, bool retired_id) const {
         const auto observed = std::count_if(decision.members.begin(), decision.members.end(), [](const auto& member) {
             return member.kind == CommitGroupMemberKind::kObserved && member.revision != 0U;
         });
         ValidateCommitOwnerGroupBinding(group, {decision.directory_id, decision.id, group.decision_sha256,
             decision.durability, decision.members.size(), static_cast<std::uint64_t>(observed)});
+        // A retired ID also needs proof when the group value names a different
+        // durability mode. An observation capsule alone is not admitted here.
+        const bool require_checkpoint = retired_id || group.durability == CommitOwnerDurabilityProof::kCompleteCoverage;
         VisitSet(group.members, CommitOwnerTreeKind::kMembers, group.generation,
             [&](std::span<const std::uint8_t> encoded, const CommitOwnerObjectRef& ref) {
                 const auto key = DecodeCommitOwnerMemberKey(encoded);
                 const auto member = ReadMember(ref, group.generation);
                 ValidateCommitOwnerMemberBinding(member, key, member.coverage, decision, group.decision_sha256);
-                if (group.durability == CommitOwnerDurabilityProof::kCompleteCoverage && member.revision != 0U &&
-                        !links.HasCheckpoint(key))
+                if (require_checkpoint && member.revision != 0U && !links.HasCheckpoint(key))
                     Damage("complete checkpoint coverage is missing a member proof");
             });
         VisitSet(group.observations, CommitOwnerTreeKind::kObservations, group.generation,
@@ -1540,6 +1578,12 @@ class RecoveryOwnerTrees {
     const CommitOwnerScope& scope_;
 };
 }  // namespace
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetRecoveryIdInventoryRecheckObserverForTests(std::function<void()> observer) {
+    id_inventory_recheck_observer = std::move(observer);
+}
+#endif
 
 struct CommitGroupJournalFile::Impl {
     CommitJournalContext context;
@@ -2329,8 +2373,29 @@ void CommitOwnerArtifactIo::VerifyCoverageOwnership(const CommitOwnerRoot& root)
     RequireNoPendingMetadata();
 }
 
+void CommitOwnerArtifactIo::WithRecoveryIdInventory(const CommitOwnerRoot& root,
+    const std::function<void(const CommitIdInventoryHeader&, std::span<const std::uint8_t>)>& verify) const {
+    RequireNoPendingMetadata();
+    CheckReference(root.id_inventory, CommitOwnerObjectKind::kIdInventory);
+    const auto objects = impl_->ObjectDirectory();
+    const auto label = impl_->directory / kObjects;
+    const auto leaf = Hex(root.id_inventory.sha256);
+    const auto file = OpenChild(objects, leaf, false, false, false, false, label / leaf);
+    const auto bytes = ReadAdmitted(file, impl_->scope, root.id_inventory, root.reference_context);
+    const auto ids = InspectCommitIdInventoryHeader(std::span(bytes).first(kCommitIdInventoryHeaderBytes), root.reference_context);
+    verify(ids, bytes);
+#ifdef CHUNKDB_FAILPOINTS
+    if (id_inventory_recheck_observer) id_inventory_recheck_observer();
+#endif
+    RequireChildBinding(objects, file, leaf, false, label / leaf);
+    RequireProofBytes(file, ids.record_bytes, ids.record_bytes, root.id_inventory.sha256);
+    RequireChildBinding(impl_->root, objects, kObjects, true, label);
+    RequireNoPendingMetadata();
+}
+
 void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root,
-    const CommitOwnerDecisionProof& with_decision) const {
+    const CommitOwnerDecisionProof& with_decision, const CommitIdInventoryHeader& ids,
+    std::span<const std::uint8_t> id_bytes) const {
     if (!with_decision) throw std::invalid_argument("checkpoint coverage requires a checked decision reader");
     RequireNoPendingMetadata();
     const auto objects = impl_->ObjectDirectory();
@@ -2341,7 +2406,13 @@ void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root
         std::string_view name, const StoreManifest& manifest, NativeArtifactBindings&) {
         tables.emplace(manifest.store_id, name);
     });
-    RecoveryOwnerTrees(objects, label, impl_->scope).VerifyCoverageOwnership(root, scratch,
+    const RecoveryOwnerTrees trees(objects, label, impl_->scope);
+    VisitCommitIdEntries(id_bytes, ids.context, [&](std::uint64_t offset, std::span<const std::uint8_t> bytes,
+        const CommitIdEntry& entry) {
+        trees.VerifyRetainedId(root, ids, offset, bytes, entry, with_decision);
+    });
+    std::uint64_t remaining_ids = ids.entry_count;
+    trees.VerifyCoverageOwnership(root, scratch,
         [&](const CommitOwnerCoverageValue& coverage) {
             const auto table = tables.find(coverage.key.table_epoch);
             if (table == tables.end()) Damage("checkpoint coverage epoch has no admitted managed table");
@@ -2349,7 +2420,16 @@ void CommitOwnerArtifactIo::VerifyCheckpointCoverage(const CommitOwnerRoot& root
                 const std::filesystem::path& table_path, const StoreManifest& manifest, const Geometry& geometry) {
                 CheckCoverageSource(native_table, table_path, manifest, geometry, coverage);
             });
-        }, with_decision);
+        }, with_decision, [&](const CommitOwnerEdge& edge) {
+            if (!std::holds_alternative<CommitOwnerIdEdge>(edge.source))
+                Damage("selected checkpoint group has an owner edge requiring separate native admission");
+            // Every native entry already matched a distinct selected edge:
+            // two different entry boundaries cannot match the same edge.
+            // A complete walk must encounter exactly those edges.
+            if (remaining_ids == 0U) Damage("selected retained ID owner edge has no inventory entry");
+            --remaining_ids;
+        });
+    if (remaining_ids != 0U) Damage("selected retained ID owner edges differ from the inventory");
     if (impl_->ReadRecoveryTableBindings([](const auto&, const auto&, const auto&, const auto&, const auto&) {}) != table_binding)
         Damage("managed table bindings changed during checkpoint coverage");
     RequireChildBinding(impl_->root, objects, kObjects, true, label);

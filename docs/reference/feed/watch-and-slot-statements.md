@@ -98,6 +98,7 @@ Watches without SLOT that have the same AREA and CHANNEL sets, COLUMNS, NO BEFOR
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
 Slot delivery stops at the durable frontier, including in relaxed mode.
+By default, the table worker waits 5 ms between frontier passes for native `fsync-wal` writer tables and 100 ms for other tables. Storage work and scheduling can extend the time to delivery. Set `--slot-sync-ms` to override the interval for every table.
 Slot watches catching up through the same archived range can share WAL replay. Slow watches can fall behind the shared window and continue from their own positions with the usual retention rules.
 Several ordered slot pushes can arrive together on the stream. Each `change` retains its own revision and becomes ACK-eligible when its complete push is sent.
 ACK persistence is asynchronous; UNWATCH persists that watch's eligible ACK before returning.

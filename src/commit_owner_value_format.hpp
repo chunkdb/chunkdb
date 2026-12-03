@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -248,6 +249,7 @@ void ValidateCommitOwnerProducerSource(const CommitOwnerEdge& edge, const Commit
 void ValidateCommitOwnerCoveredMember(const CommitOwnerCoverageValue& coverage, const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage,
     const CommitOwnerMemberValue& member);
+[[nodiscard]] crypto::Sha256Digest CommitOwnerIdKey(std::string_view principal, std::span<const std::uint8_t> id);
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,
     const CommitOwnerObjectRef& selected_inventory, std::uint64_t inventory_generation,
     const crypto::Sha256Digest& measured_entry_sha256);

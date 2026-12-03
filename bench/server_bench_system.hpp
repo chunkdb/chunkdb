@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -37,7 +39,7 @@ struct SystemSample {
 };
 
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
-    const SystemSample& start, const SystemSample& end);
+    const SystemSample& start, const SystemSample& end, std::optional<std::size_t> completed_writes = std::nullopt);
 
 struct WriterThreadSample {
     std::chrono::steady_clock::time_point started{};
@@ -59,6 +61,7 @@ struct WriterThreadTiming {
 // A worker that exits before the final process snapshot can sample itself.
 [[nodiscard]] std::optional<WriterThreadSample> ReadCurrentThreadTiming();
 [[nodiscard]] WriterThreadTiming WriterTimingBetween(const WriterThreadSample& start, const WriterThreadSample& end);
+void AppendWriterTiming(std::ostream& out, std::span<const std::optional<WriterThreadTiming>> writers);
 
 class SystemSamplerGaps {
   public:
@@ -84,7 +87,8 @@ class SystemWindow {
     SystemWindow(const SystemWindow&) = delete;
     SystemWindow& operator=(const SystemWindow&) = delete;
 
-    [[nodiscard]] std::vector<std::pair<std::string, std::string>> Finish();
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> Finish(
+        std::optional<std::size_t> completed_writes = std::nullopt);
 
   private:
     void StopSampler();

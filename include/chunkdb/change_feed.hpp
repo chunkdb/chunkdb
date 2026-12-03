@@ -177,6 +177,19 @@ class FeedSubscription {
     // Nonblocking read for the shared I/O loop. Each ring entry inspected
     // spends one unit of the budget, including entries rejected by filters.
     [[nodiscard]] std::shared_ptr<const FeedEntry> NextAvailable(std::size_t& scan_budget);
+    struct FrameBatch {
+        std::size_t count = 0U;
+        bool changed = false;
+        bool overflow = false;
+    };
+    struct WireFrame {
+        std::shared_ptr<const std::string> bytes{};
+        std::uint64_t revision = 0U;
+    };
+    // Takes a bounded prefix of pre-encoded ordinary frames. A missing batch
+    // delegates projection, resync and terminal entries to NextAvailable.
+    [[nodiscard]] std::optional<FrameBatch> TakeFrames(
+        std::span<WireFrame> frames, std::size_t available_bytes);
     struct SlotFrames {
         struct Frame {
             std::shared_ptr<const std::string> bytes{};

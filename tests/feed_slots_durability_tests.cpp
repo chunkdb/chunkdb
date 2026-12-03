@@ -432,6 +432,159 @@ void AckDeadlineSurvivesRestart() {
     assert(slot->WorkStep());
 }
 
+void FrontierRunsBeforeAckCheck(bool explicit_interval) {
+    class FrontierPause final : public SyncPause {
+      public:
+        using Clock = std::chrono::steady_clock;
+        explicit FrontierPause(bool full_pass) : SyncPause(Point::kBeforePersist), full_pass_(full_pass) {}
+        Clock::time_point AckWorkerTime(Clock::time_point) const noexcept override { return ack_time_; }
+        void Run(Point point, std::uint64_t captured) override {
+            assert((full_pass_ || point != Point::kBeforeFlush) && "periodic fsync-wal pass swept resident chunks");
+            if (point == Point::kBeforePersist && captured > baseline) {
+                entered_ = true;
+                SyncPause::Run(point, captured);
+            }
+            if (point == Point::kBeforeAckWorkerWait && std::exchange(entered_, false))
+                std::call_once(published_once_, [&] { published.set_value(); });
+        }
+        std::uint64_t baseline = 0U;
+        std::promise<void> published;
+      private:
+        const bool full_pass_;
+        const Clock::time_point ack_time_ = Clock::now() - 1h;
+        bool entered_ = false;
+        std::once_flag published_once_;
+    } pause(explicit_interval);
+    ScopedTempDir directory("chunkdb-feed-slots-fast-frontier");
+    auto config = Config(directory.path());
+    config.default_options.durability_mode = DurabilityMode::kFsyncWal;
+    if (explicit_interval) config.slot_sync_interval = 150ms;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    pause.baseline = start.revision;
+    auto live = table->SubscribeFeed();
+    auto published = pause.published.get_future();
+    FeedSlotTestAccess::SetHook(*table, &pause);
+    SetBlocks(*table, {{0, 0}}, 1U);
+    const auto change = Next(*live);
+    assert(change->kind == FeedEntry::Kind::kChange && change->position.revision > start.revision);
+    const auto cut = pause.Wait();
+    const auto waiting = FeedSlotTestAccess::GetStatus(*table, "consumer");
+    pause.Release();
+    assert(cut == change->position.revision && waiting.durable_watermark == start.revision);
+    assert(published.wait_for(10s) == std::future_status::ready);
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    const auto records = ReadFeedSlotRecords(TablePath(directory.path()), start.epoch);
+    assert(records && records->durable_watermark == cut && records->slots.front().written == start.revision);
+    auto reader = table->ReadFeedArchive(start);
+    const auto replay = reader.Next();
+    assert(replay && replay->position == change->position && !reader.Next());
+}
+
+void FrontierDeadlineSurvivesRestart() {
+    class FrontierSchedule final : public FeedTestHook, public FeedSlotTestHook {
+      public:
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point AckWorkerTime(Clock::time_point) const noexcept override { return frozen_; }
+        Clock::time_point SyncWorkerTime(Clock::time_point) const noexcept override {
+            return resumed_.load() ? frozen_ + 2h : frozen_;
+        }
+        void Run(FeedTestHook::Point point, std::uint64_t) override {
+            // Admission has already joined the old worker here.
+            if (point == FeedTestHook::Point::kBeforeResume) resumed_.store(true);
+        }
+        void Run(FeedSlotTestHook::Point point, std::uint64_t captured) override {
+            if (point == FeedSlotTestHook::Point::kBeforeFlush) swept_ = true;
+            if (point == FeedSlotTestHook::Point::kBeforePersist) captured_ = captured;
+            if (point == FeedSlotTestHook::Point::kBeforeAckWorkerWait && resumed_.load())
+                std::call_once(first_wait_, [&] { before_wait.set_value(std::pair{captured_, swept_}); });
+        }
+        std::promise<std::pair<std::uint64_t, bool>> before_wait;
+      private:
+        const Clock::time_point frozen_ = Clock::now() - 1h;
+        std::atomic<bool> resumed_{false};
+        std::once_flag first_wait_;
+        std::uint64_t captured_ = 0U;
+        bool swept_ = false;
+    };
+    for (const auto interval : {0ms, 100ms, 150ms}) {
+        FrontierSchedule schedule;
+        ScopedTempDir directory("chunkdb-feed-slots-frontier-restart");
+        auto store_config = txn_test::Config(directory.path(), DurabilityMode::kFsyncWal);
+        assert(store_config.slot_sync_interval.count() == 100);
+        if (interval != 0ms) store_config.slot_sync_interval = interval;
+        // A default-valued override uses the full pass. Other non-default
+        // values remain valid for callers that only assign the duration.
+        store_config.slot_sync_interval_explicit = interval == 100ms;
+        const auto config = CatalogConfigFromStoreConfig(store_config);
+        assert(config.slot_sync_interval.count() == store_config.slot_sync_interval.count());
+        TableCatalog catalog(config);
+        auto table = feed_test::CreateDefault(catalog);
+        const auto start = table->CreateFeedSlot("consumer").position;
+        FeedSlotTestAccess::SetHook(*table, &schedule);
+        auto before_wait = schedule.before_wait.get_future();
+        std::uint64_t revision;
+        {
+            auto lease = table->Acquire();
+            lease->store().SetBlockBits(0, 0, Bits(1U));
+            revision = lease->store().GetChunkVersion(0, 0);
+        }
+        assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark == start.revision);
+        FeedTestAccess::SetHook(*table, &schedule);
+        auto ordinary = table->SubscribeFeed();
+        assert(before_wait.wait_for(10s) == std::future_status::ready);
+        const auto [captured, swept] = before_wait.get();
+        assert(captured == revision && swept == (interval != 0ms));
+        assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark == revision);
+        FeedTestAccess::SetHook(*table, nullptr);
+        FeedSlotTestAccess::SetHook(*table, nullptr);
+    }
+}
+
+void FastFrontierPublicationDoesNotHoldWriterLocks() {
+    for (const bool conditional : {true, false}) {
+        SyncPause pause(FeedSlotTestHook::Point::kBeforePersist);
+        ScopedTempDir directory("chunkdb-feed-slots-frontier-publish");
+        auto config = Config(directory.path());
+        config.default_options.durability_mode = DurabilityMode::kFsyncWal;
+        config.default_options.checkpoint_update_interval = 2U;
+        config.background_maintenance = false;
+        TableCatalog catalog(config);
+        auto table = feed_test::CreateDefault(catalog);
+        const auto start = table->CreateFeedSlot("consumer").position;
+        FeedSlotTestAccess::SetHook(*table, &pause);
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.SetBlockBits(0, 0, Bits(1U));
+        const auto cut = pause.Wait();
+        assert(cut > start.revision);
+        if (conditional) store.ArmWalBoundarySyncPauseForTests();
+        else store.ArmCheckpointPublishAttemptForTests();
+        auto writer = std::async(std::launch::async, [&] {
+            if (conditional) {
+                const auto state = store.ReadChunkState(0, 0);
+                auto payload = state.payload;
+                payload[0] ^= 1U;
+                return store.CasChunkStateBytes(0, 0, state.version, payload, state.presence_bitmap).ok;
+            }
+            store.SetBlockBits(0, 0, Bits(2U));
+            // The threshold of two uses a hysteresis target of three.
+            store.SetBlockBits(0, 0, Bits(3U));
+            return true;
+        });
+        const bool reached = conditional ? store.WaitForWalBoundarySyncPauseForTests()
+                                         : store.WaitForCheckpointPublishAttemptForTests();
+        if (conditional) store.ResumeWalBoundarySyncForTests();
+        const bool finished = writer.wait_for(10s) == std::future_status::ready;
+        pause.Release();
+        const bool applied = writer.get();
+        lease.reset();
+        FeedSlotTestAccess::SetHook(*table, nullptr);
+        assert(reached && finished && applied);
+    }
+}
+
 void BackgroundAckFailure(bool ambiguous) {
     AckWorkerSchedule schedule;
     ScopedTempDir directory("chunkdb-feed-slots-background-ack-failure");
@@ -703,29 +856,47 @@ void PassCoversPausedBoundary() {
 }
 
 void PassWaitsForFailedBoundarySync() {
-    for (const bool slot_pass : {false, true}) {
+    enum class Pass { kBarrier, kFullSlot, kFastSlot };
+    for (const auto kind : {Pass::kBarrier, Pass::kFullSlot, Pass::kFastSlot}) {
+        const bool slot_pass = kind != Pass::kBarrier;
+        const bool fast_slot = kind == Pass::kFastSlot;
+        SyncPause pause(FeedSlotTestHook::Point::kBeforeSync);
         ScopedTempDir directory("chunkdb-failed-boundary-overlap");
-        TableCatalog catalog(Configuration(directory.path()));
+        auto config = Configuration(directory.path());
+        if (fast_slot) {
+            config.default_options.durability_mode = DurabilityMode::kFsyncWal;
+            config.slot_sync_interval = kDefaultSlotSyncInterval;
+        }
+        TableCatalog catalog(config);
         (void)CreateDefault(catalog);
         auto table = catalog.Require("default");
         const auto start = table->CreateFeedSlot("consumer").position;
         const auto records = TablePath(directory.path()) / kFeedSlotsFileName;
         const auto before = LoadFile(records);
-        SetBlocks(*table, {{0, 0}}, 1U);
-        SyncPause pause(FeedSlotTestHook::Point::kBeforeSync);
         if (slot_pass) FeedSlotTestAccess::SetHook(*table, &pause);
+        std::promise<void> frozen;
+        auto worker_failure = frozen.get_future();
+        std::once_flag reported;
+        const DiagnosticSink sink([&](const std::string& line) {
+            if (line.find("feed slot durability frozen") != std::string::npos)
+                std::call_once(reported, [&] { frozen.set_value(); });
+        });
+        SetBlocks(*table, {{0, 0}}, 1U);
         auto lease = table->Acquire();
         auto& store = lease->store();
         if (!slot_pass) store.ArmBarrierBeforeDrainPauseForTests();
-        auto pass = std::async(std::launch::async, [&] {
-            try {
-                if (slot_pass) FeedSlotTestAccess::Sync(*table);
-                else store.WalBarrier();
-            } catch (const std::runtime_error& error) {
-                return std::string_view(error.what()).starts_with("store is fail-closed");
-            }
-            return false;
-        });
+        std::future<bool> pass;
+        if (!fast_slot) {
+            pass = std::async(std::launch::async, [&] {
+                try {
+                    if (slot_pass) FeedSlotTestAccess::Sync(*table);
+                    else store.WalBarrier();
+                } catch (const std::runtime_error& error) {
+                    return std::string_view(error.what()).starts_with("store is fail-closed");
+                }
+                return false;
+            });
+        }
         if (slot_pass) (void)pause.Wait();
         else assert(store.WaitForBarrierBeforeDrainForTests());
 
@@ -748,7 +919,7 @@ void PassWaitsForFailedBoundarySync() {
         const bool waited = store.WaitForWalBoundarySyncWaiterForTests();
         store.ResumeWalBoundarySyncForTests();
         const bool boundary_rejected = boundary.get();
-        const bool pass_rejected = pass.get();
+        const bool pass_rejected = fast_slot ? worker_failure.wait_for(10s) == std::future_status::ready : pass.get();
         // Clearing the hook drains leases under exclusive table admission.
         lease.reset();
         if (slot_pass) FeedSlotTestAccess::SetHook(*table, nullptr);
@@ -1088,6 +1259,10 @@ int main() {
     SlowSlotPassWarnsAfterPublishing();
     SlowSlotWorkerWarnsAfterRetention();
     AckDeadlineSurvivesRestart();
+    FrontierRunsBeforeAckCheck(false);
+    FrontierRunsBeforeAckCheck(true);
+    FrontierDeadlineSurvivesRestart();
+    FastFrontierPublicationDoesNotHoldWriterLocks();
     BackgroundAckFailure(false);
     BackgroundAckFailure(true);
     DeferredAckProtectsRetention();

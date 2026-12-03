@@ -2,7 +2,7 @@
 
 #include "block_checks.hpp"
 #include "checkpoint.hpp"
-#include "statement_control.hpp"
+#include "statement_chunk_read.hpp"
 #include "table_indexes.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
@@ -65,33 +65,28 @@ void RequireTwoDimensionalChunks(const Geometry& geometry) {
 }  // namespace
 
 bool ChunkStore::BlockExists(std::int64_t block_x, std::int64_t block_y) {
-    const ChunkCoord chunk_coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
+    const auto [chunk_coord, block_index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
     return BlockExistsAtAddress(chunk_coord, block_index);
 }
 
 bool ChunkStore::BlockExists3D(std::int64_t x, std::int64_t y, std::int64_t z) {
-    const auto coord = geometry_.BlockToChunk(x, y, z);
-    const auto local = geometry_.BlockToLocal(x, y, z);
-    return BlockExistsAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]));
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(x, y, z);
+    return BlockExistsAtAddress(coord, index);
 }
 
 bool ChunkStore::BlockExistsAtAddress(const ChunkCoord& chunk_coord, std::size_t block_index) {
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunkShared(regular_chunk->mutex);
+    const auto regular_chunk = GetPointReadChunk(chunk_coord);
+    auto lock = LockPointReadChunk(regular_chunk->mutex);
     return BlockPresent(regular_chunk->presence_bitmap, block_index);
 }
 
 std::string ChunkStore::GetBlockBits(std::int64_t block_x, std::int64_t block_y) {
     RequireBitStringBlocks();
-    const ChunkCoord chunk_coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
+    const auto [chunk_coord, block_index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
     const std::size_t bit_offset = block_index * geometry_.config().block_bits;
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunkShared(regular_chunk->mutex);
+    const auto regular_chunk = GetPointReadChunk(chunk_coord);
+    auto lock = LockPointReadChunk(regular_chunk->mutex);
     if (!BlockPresent(regular_chunk->presence_bitmap, block_index)) {
         return std::string(geometry_.config().block_bits, '0');
     }
@@ -102,28 +97,26 @@ std::optional<std::string> ChunkStore::ReadBlockBits(
     std::int64_t block_x,
     std::int64_t block_y) {
     RequireBitStringBlocks();
-    const ChunkCoord chunk_coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
+    const auto [chunk_coord, block_index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
     return ReadBlockBitsAtAddress(chunk_coord, block_index);
 }
 
 std::string ChunkStore::GetBlockBits3D(std::int64_t x, std::int64_t y, std::int64_t z) {
-    return ReadBlockBits3D(x, y, z).value_or(std::string(geometry_.config().block_bits, '0'));
+    if (auto bits = ReadBlockBits3D(x, y, z)) return std::move(*bits);
+    return std::string(geometry_.config().block_bits, '0');
 }
 
 std::optional<std::string> ChunkStore::ReadBlockBits3D(std::int64_t x, std::int64_t y, std::int64_t z) {
     RequireBitStringBlocks();
-    const auto coord = geometry_.BlockToChunk(x, y, z);
-    const auto local = geometry_.BlockToLocal(x, y, z);
-    return ReadBlockBitsAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]));
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(x, y, z);
+    return ReadBlockBitsAtAddress(coord, index);
 }
 
 std::optional<std::string> ChunkStore::ReadBlockBitsAtAddress(const ChunkCoord& chunk_coord, std::size_t block_index) {
     const std::size_t bit_offset = block_index * geometry_.config().block_bits;
 
-    const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
-    auto lock = LockStatementChunkShared(regular_chunk->mutex);
+    const auto regular_chunk = GetPointReadChunk(chunk_coord);
+    auto lock = LockPointReadChunk(regular_chunk->mutex);
     if (!BlockPresent(regular_chunk->presence_bitmap, block_index)) {
         return std::nullopt;
     }
@@ -198,7 +191,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             if (sync_required ||
                 (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
                 // The caller rolls back memory, batch, and counters on failure.
-                FlushWalBatch(chunk_coord, chunk, sync_required);
+                FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kOrdinary);
             }
             publish();
         });
@@ -257,15 +250,13 @@ void ChunkStore::FinishOrdinaryMutationLocked(
 }
 
 void ChunkStore::SetBlockBits(std::int64_t block_x, std::int64_t block_y, std::string_view bits) {
-    const auto coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    SetBlockBitsAtAddress(coord, geometry_.LocalBlockIndex(local_x, local_y), bits);
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
+    SetBlockBitsAtAddress(coord, index, bits);
 }
 
 void ChunkStore::SetBlockBits3D(std::int64_t x, std::int64_t y, std::int64_t z, std::string_view bits) {
-    const auto coord = geometry_.BlockToChunk(x, y, z);
-    const auto local = geometry_.BlockToLocal(x, y, z);
-    SetBlockBitsAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]), bits);
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(x, y, z);
+    SetBlockBitsAtAddress(coord, index, bits);
 }
 
 void ChunkStore::SetBlockBitsAtAddress(const ChunkCoord& chunk_coord, std::size_t block_index, std::string_view bits) {
@@ -319,7 +310,9 @@ void ChunkStore::WriteBlockBitsLocked(
     // grown.
     thread_local std::vector<std::uint8_t> next_bytes;
     next_bytes = previous_bytes;
-    BitCodec::WriteBits(next_bytes, bit_offset - begin_byte * 8U, bits);
+    // SET validated the digits before cache admission. UNSET and expiry
+    // supply zeroes.
+    BitCodec::detail::WriteValidatedBits(next_bytes, bit_offset % 8U, bits);
     const std::uint8_t previous_presence_byte = regular_chunk->presence_bitmap[presence_byte_index];
     const auto presence_mask = static_cast<std::uint8_t>(1U << (block_index % 8U));
     const auto next_presence_byte = present ? static_cast<std::uint8_t>(previous_presence_byte | presence_mask)
@@ -832,34 +825,28 @@ std::vector<ColumnValue> DecodeBlockColumns(
 }
 
 std::optional<std::vector<ColumnValue>> ChunkStore::GetBlock(std::int64_t block_x, std::int64_t block_y) {
-    const ChunkCoord chunk_coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    const std::size_t block_index = geometry_.LocalBlockIndex(local_x, local_y);
+    const auto [chunk_coord, block_index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
     return ReadBlockAtAddress(chunk_coord, block_index, false).values;
 }
 
 std::optional<std::vector<ColumnValue>> ChunkStore::GetBlock3D(std::int64_t x, std::int64_t y, std::int64_t z) {
-    const auto coord = geometry_.BlockToChunk(x, y, z);
-    const auto local = geometry_.BlockToLocal(x, y, z);
-    return ReadBlockAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]), false).values;
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(x, y, z);
+    return ReadBlockAtAddress(coord, index, false).values;
 }
 
 BlockReadMetadata ChunkStore::GetBlockWithVersion(std::int64_t block_x, std::int64_t block_y) {
-    const ChunkCoord coord = geometry_.BlockToChunk(block_x, block_y);
-    const auto [local_x, local_y] = geometry_.BlockToLocal(block_x, block_y);
-    const auto index = geometry_.LocalBlockIndex(local_x, local_y);
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(block_x, block_y);
     return ReadBlockAtAddress(coord, index, true);
 }
 
 BlockReadMetadata ChunkStore::GetBlockWithVersion3D(std::int64_t x, std::int64_t y, std::int64_t z) {
-    const auto coord = geometry_.BlockToChunk(x, y, z);
-    const auto local = geometry_.BlockToLocal(x, y, z);
-    return ReadBlockAtAddress(coord, geometry_.LocalBlockIndex(local[0], local[1], local[2]), true);
+    const auto [coord, index] = geometry_.BlockToChunkAndIndex(x, y, z);
+    return ReadBlockAtAddress(coord, index, true);
 }
 
 BlockReadMetadata ChunkStore::ReadBlockAtAddress(
     const ChunkCoord& coord, std::size_t index, bool with_version, const TxnSnapshot* snapshot) {
-    const auto chunk = GetOrLoadRegularChunk(coord);
+    const auto chunk = GetPointReadChunk(coord);
     BlockReadMetadata result;
     BlockReadSnapshot block(geometry_.layout(), index);
     bool present = false;
@@ -870,7 +857,7 @@ BlockReadMetadata ChunkStore::ReadBlockAtAddress(
         if (present) block.Copy(state.payload, state.vars);
     };
     {
-        auto lock = LockStatementChunkShared(chunk->mutex);
+        auto lock = LockPointReadChunk(chunk->mutex);
         capture(*chunk);
     }
     if (snapshot != nullptr)

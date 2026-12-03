@@ -5,15 +5,17 @@
 A `frozen` table is fenced and has a slot that is not lost: its store failed closed after a durability failure, so its slots' durable `revision` stays until RECOVER TABLE or a restart; its `reason` says so and names the fence reason.
 `fenced` lists, with the fence reason, the fenced tables whose features cannot be read: those whose store is not open or whose feed cleanup failed.
 Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
-`ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK for an already enabled feature.
+`ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK when a feature supported for online activation is already enabled.
 
 New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, `slot_partitions`, `write_tags`, and `catalog_apply`.
 `commit_groups` installs the INACTIVE [commit owner](../../storage-format/commit-group-owner.md#commit-group-owner). [Transactions](../transactions/transaction-statements.md) can read several tables and commit writes to one.
 COMMIT makes its writes [durable in every table mode](../../durability/write-acknowledgements.md).
 `catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.
-A directory keeps its recorded bits; ENABLE FEATURE adds them and refuses any other feature while the directory lacks `feature_activation`.
+A directory keeps its recorded bits. Enable `feature_activation` first to add other bits through online activation.
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 `secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
+`quorum_failover` is activated by [explicit replication bootstrap at startup](../server/replication-group.md#bootstrap-a-group). A writable single-process catalog returns `startup_required` for this name before checking the directory's activation prerequisite or any table fence.
+The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. A writable single-process catalog returns `feature_unavailable` for this name before checking the directory's activation prerequisite or any table fence. See [Shared durability log](../../storage-format/shared-durability-log.md) for its standalone storage behavior.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.
@@ -23,6 +25,8 @@ An incomplete published activation fences serving until writer startup completes
 | INVALID_ARGUMENT reason=feature_disabled | The command needs explicit activation of the named feature. |
 | INVALID_ARGUMENT reason=feature_required | Enable the prerequisite named by `feature` first. |
 | INVALID_ARGUMENT reason=unknown_feature | The feature name is not registered. |
+| INVALID_ARGUMENT reason=startup_required | The named feature requires explicit replication bootstrap at startup. |
+| INVALID_ARGUMENT reason=feature_unavailable | The named storage feature cannot be activated on a server directory. |
 | OUTCOME_UNKNOWN stage=feature_activation | Publication may have happened; restart to finish recovery. |
 
 [Table reference index](../TABLES.md)

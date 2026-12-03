@@ -11,6 +11,7 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <utility>
 
 #include "checkpoint.hpp"
 #include "chunk_check.hpp"
@@ -46,9 +47,54 @@ struct PinnedFile {
 };
 struct StagingCleanup {
     std::filesystem::path path;
+    const std::atomic<BackupTestHook*>* stream_hook = nullptr;
+    explicit StagingCleanup(const std::filesystem::path& path, const std::atomic<BackupTestHook*>* stream_hook)
+        : path(path), stream_hook(stream_hook) {}
+    StagingCleanup(StagingCleanup&& other) noexcept : stream_hook(other.stream_hook) { path.swap(other.path); }
     ~StagingCleanup() {
-        if (!path.empty()) RemoveBackupStaging(path);
+        if (path.empty()) return;
+        if (stream_hook)
+            if (auto* hook = stream_hook->load(std::memory_order_acquire)) hook->StreamStagingCleanupAttempt(path);
+        RemoveBackupStaging(path);
     }
+};
+class BackupAdmission {
+  public:
+    explicit BackupAdmission(std::atomic_flag& active) : active_(&active) {
+        if (active_->test_and_set(std::memory_order_acquire)) throw BackupBusyError("another backup is running");
+    }
+    BackupAdmission(BackupAdmission&& other) noexcept : active_(std::exchange(other.active_, nullptr)) {}
+    ~BackupAdmission() { if (active_) active_->clear(std::memory_order_release); }
+  private:
+    std::atomic_flag* active_;
+};
+// Keep the upstream stop callbacks registered until the staged reader is gone.
+class BackupStreamCancellation {
+  public:
+    explicit BackupStreamCancellation(const BackupStreamRequest& request)
+        : cancelled_(request.cancelled, ForwardStop{source_}), shutdown_(request.shutdown, ForwardStop{source_}) {}
+    [[nodiscard]] BackupCancel token() const noexcept { return source_.get_token(); }
+  private:
+    struct ForwardStop {
+        std::stop_source& source;
+        void operator()() const noexcept { source.request_stop(); }
+    };
+    std::stop_source source_;
+    std::stop_callback<ForwardStop> cancelled_, shutdown_;
+};
+class StagedBackupStream final : public BackupStreamSource {
+  public:
+    StagedBackupStream(BackupAdmission&& admission, StagingCleanup&& staging,
+        std::unique_ptr<BackupStreamCancellation> cancellation, std::unique_ptr<BackupStreamSource> source)
+        : admission_(std::move(admission)), staging_(std::move(staging)), cancellation_(std::move(cancellation)),
+          source_(std::move(source)) {}
+    BackupStreamFragment Next() override { return source_->Next(); }
+  private:
+    // Close the current file before removing staging, and release admission last.
+    BackupAdmission admission_;
+    StagingCleanup staging_;
+    std::unique_ptr<BackupStreamCancellation> cancellation_;
+    std::unique_ptr<BackupStreamSource> source_;
 };
 void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     AtomicWrite(path, bytes, false, false, nullptr, nullptr, false);
@@ -67,18 +113,25 @@ BackupResult TableCatalog::BackupTo(const std::filesystem::path& target, const B
     return CreateBackup(target, options, nullptr);
 }
 
-void TableCatalog::BackupStream(const BackupStreamRequest& request) {
-    (void)CreateBackup({}, BackupOptions{.cancelled = request.cancelled}, &request);
+struct TableCatalog::StreamPreparation {
+    const BackupCopyProgress& progress;
+    std::unique_ptr<BackupStreamCancellation> cancellation;
+    std::unique_ptr<BackupStreamSource> source{};
+};
+
+std::unique_ptr<BackupStreamSource> TableCatalog::BackupStream(const BackupStreamRequest& request) {
+    StreamPreparation stream{.progress = request.progress, .cancellation = std::make_unique<BackupStreamCancellation>(request)};
+    (void)CreateBackup({}, BackupOptions{.cancelled = stream.cancellation->token()}, &stream);
+    return std::move(stream.source);
 }
 
 BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
-    const BackupStreamRequest* stream) {
+    StreamPreparation* stream) {
     RequireWritable("backup");
     migration_health_->Check();
     if (config_.allow_multiple_processes)
         throw std::invalid_argument("backup requires a single-process catalog");
-    std::unique_lock backup_lock(backup_mutex_, std::try_to_lock);
-    if (!backup_lock.owns_lock()) throw BackupBusyError("another backup is running");
+    BackupAdmission admission(backup_active_);
     CheckCancelled(options.cancelled);
     const auto hook = [&](BackupTestHook::Point point, std::string_view table = {}, std::uint64_t revision = 0) {
         if (auto* current = backup_hook_.load(std::memory_order_acquire)) current->Run(point, table, revision);
@@ -110,7 +163,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     if (!CreateOwnerOnlyDirectory(stage_path))
         throw std::runtime_error("backup staging directory already exists");
     // Arm cleanup only after this invocation successfully creates the directory.
-    StagingCleanup staging{stage_path};
+    StagingCleanup staging{stage_path, stream ? &backup_hook_ : nullptr};
     SyncDirectoryPath(stage_parent);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
     WriteBackupStagingOwner(staging.path, source_id);
@@ -508,7 +561,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     if (stream) {
         RemoveBackupStaging(capture);
         ValidateBackupContents(copy_target, record, options.cancelled);
-        WriteBackupStream(copy_target, record, options.cancelled, stream->write, stream->progress);
+        auto source = OpenBackupStream(copy_target, std::move(record), options.cancelled, stream->progress);
+        stream->source = std::make_unique<StagedBackupStream>(std::move(admission), std::move(staging),
+            std::move(stream->cancellation), std::move(source));
         return result;
     }
     if (options.before_publish) options.before_publish(result);

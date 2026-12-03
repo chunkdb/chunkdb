@@ -114,6 +114,40 @@ ConditionalIntentRecord ReadConditionalIntent(const std::filesystem::path& path)
     return record;
 }
 
+std::map<ChunkCoord, std::uint64_t> ReadWalRollbackCuts(const std::filesystem::path& table,
+    const Geometry& geometry, const StoreId& epoch) {
+    std::map<ChunkCoord, std::uint64_t> cuts;
+    const auto directory = ConditionalIntentDirectory(table);
+    if (!std::filesystem::exists(directory)) return cuts;
+    RequirePlainPath(directory, true);
+    const auto admit_cut = [&](const ChunkCoord& coord, std::uint64_t cut) {
+        const auto [at, inserted] = cuts.emplace(coord, cut);
+        if (!inserted && at->second != cut)
+            throw std::runtime_error("conflicting pending rollback boundaries for one chunk");
+    };
+    for (const auto& file : std::filesystem::directory_iterator(directory)) {
+        const auto name = file.path().filename().string();
+        if (name.find(".tmp.") != std::string::npos || file.path().extension() != ".rollback") continue;
+        RequirePlainPath(file.path());
+        if (IsTxnIntentArtifactName(name)) {
+            TxnIntent intent;
+            if (!IsTxnIntentFileName(name) ||
+                !TryParseTxnIntent(LoadRecoveryTxnIntent(file.path(), geometry.dims(), epoch), &intent, geometry.dims(), epoch) ||
+                file.path().filename() != TxnIntentPath(table, intent.version).filename())
+                throw std::runtime_error("malformed transaction visibility record");
+            if (intent.state == TxnIntentState::kRollback)
+                for (const auto& member : intent.entries) admit_cut(member.coord, member.wal_boundary);
+        } else {
+            ChunkCoord coord;
+            if (!ParseConditionalIntentFileName(name, geometry, &coord))
+                throw std::runtime_error("malformed conditional visibility record");
+            const auto intent = ReadConditionalIntent(file.path());
+            if (intent.state == ConditionalIntentState::kRollback) admit_cut(coord, intent.wal_boundary);
+        }
+    }
+    return cuts;
+}
+
 void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
     if (access_mode_ == AccessMode::kReadOnly) {
         return;

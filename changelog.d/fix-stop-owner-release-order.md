@@ -1,0 +1,1 @@
+- Stabilize the queued-connection shutdown tests and make raw-client close checks reject unexpected socket errors (#130)

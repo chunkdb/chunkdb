@@ -13,6 +13,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "backup.hpp"
 #include "durability_io.hpp"
+#include "shared_durability_log.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
@@ -156,6 +157,17 @@ std::optional<StoreManifest> ReadManifestOrRequireNewStore(
     return std::nullopt;
 }
 
+FeatureFlags StoreOpenFeatures(const StoreConfig& config, const StoreManifest& manifest) {
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U &&
+        config.access_mode == AccessMode::kReadWrite && config.acquire_process_lock &&
+        !config.allow_multiple_processes && !config.commit_owner_context && !config.wal_archive &&
+        config.durability_mode != DurabilityMode::kRelaxed && !manifest.follower &&
+        manifest.commit_owner && manifest.commit_owner->role == CommitOwnerRole::kStandalone &&
+        DecodeTableOptions(manifest.options).durability_mode != DurabilityMode::kRelaxed)
+        return kKnownFeatures;
+    return kCommonOpenFeatures;
+}
+
 // Chooses the geometry a store opens with before anything on disk is touched,
 // so a refused open leaves the data directory exactly as it was. The writer
 // lock is not held yet; InitializeStoreManifest repeats the check under it.
@@ -175,7 +187,7 @@ Geometry OpenStoreGeometry(const StoreConfig& config, const CommitOwnerStoreAdmi
                                               Geometry(config.geometry, schema);
         return geometry;
     }
-    RequireOpenableFeatures(manifest->features, config.access_mode);
+    RequireOpenableFeatures(manifest->features, config.access_mode, StoreOpenFeatures(config, *manifest));
     if (const auto reason = UnsupportedSchemaReason(manifest->schema); !reason.empty()) {
         throw std::runtime_error("table " + config.data_dir.string() + " cannot be opened: " + reason);
     }
@@ -449,6 +461,9 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
     // The configured root may be an alias; child paths remain symlink-free.
     data_dir_ = std::filesystem::weakly_canonical(data_dir_);
+#ifdef _WIN32
+    data_dir_narrow_ = data_dir_.string();
+#endif
     if (checkpoint_update_interval_ == 0) {
         throw std::invalid_argument("checkpoint_update_interval must be > 0");
     }
@@ -533,7 +548,8 @@ ChunkStore::ChunkStore(StoreConfig config)
                 std::make_unique<SnapshotGenerationMapping>(data_dir_);
         }
         // Initialize the checked inventory and manifest before chunk data.
-        const auto manifest = InitializeStoreManifest(bootstrap_owner);
+        const auto manifest = InitializeStoreManifest(bootstrap_owner, config);
+        const bool recover_shared_log = (features_.incompat & kFeatureSharedDurabilityLog) != 0U;
         if (access_mode_ == AccessMode::kReadWrite && allow_multiple_processes_ && !manifest.indexes.empty())
             throw std::invalid_argument("secondary indexes require a single writer");
         if (owner_admission_) {
@@ -558,14 +574,25 @@ ChunkStore::ChunkStore(StoreConfig config)
         if (config.allow_multiple_processes && slots &&
             std::any_of(slots->slots.begin(), slots->slots.end(), [](const auto& slot) { return !slot.lost; }))
             throw std::invalid_argument("feed slots require a single-process table");
-        if (access_mode_ == AccessMode::kReadWrite) FeedSlots::ValidateRecoveryAliases(*this);
-        PrepareCoordinateIndex();
-        // Refuse damaged revision bookkeeping before publishing an odd
-        // recovery generation, so a refused writer leaves read-only inspection usable.
-        RecoverTransactionIntents(true);
-        RecoverConditionalRollbackIntents(true);
+        const auto prepare_native_recovery = [&] {
+            if (access_mode_ == AccessMode::kReadWrite) FeedSlots::ValidateRecoveryAliases(*this);
+            PrepareCoordinateIndex();
+            RecoverTransactionIntents(true);
+            RecoverConditionalRollbackIntents(true);
+        };
+        // With no shared redo, validate native evidence before publishing an
+        // odd recovery generation, preserving read-only inspection on refusal.
+        if (!recover_shared_log) prepare_native_recovery();
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
-        InitializeSnapshotGeneration(store_preexisting);
+        const auto previous_snapshot = InitializeSnapshotGeneration(store_preexisting);
+        if (recover_shared_log) {
+            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
+                data_dir_, geometry_, store_id_, features_, durability_poisoned_,
+                stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot,
+                [this] { RequestSharedLogReclamation(); });
+            prepare_native_recovery();
+        }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
             // Persist the barrier durability floor conservatively across
             // restart without another fragile bookkeeping file: every
@@ -586,12 +613,17 @@ ChunkStore::ChunkStore(StoreConfig config)
         InitializeSecondaryIndexes(manifest);
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
-            config.wal_archive && access_mode_ == AccessMode::kReadWrite);
+            config.slot_sync_interval_explicit, config.wal_archive && access_mode_ == AccessMode::kReadWrite);
+        if (shared_durability_log_) {
+            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            shared_durability_log_->PublishRecovered(version_clock_.load(std::memory_order_relaxed) - 1U);
+        }
     } catch (...) {
         // AcquireProcessLock starts the metadata heartbeat. A throwing
         // constructor does not run ChunkStore's destructor, so release the
         // lock explicitly before unwinding (otherwise std::thread destruction
         // would terminate the process).
+        shared_durability_log_.reset();
         ReleaseProcessLock();
         throw;
     }
@@ -627,11 +659,13 @@ ChunkStore::ChunkStore(StoreConfig config)
 
     owner_admission_.reset();
     resources_->RegisterStore(this);
-    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U) && access_mode_ != AccessMode::kReadOnly) {
+    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U || shared_durability_log_) &&
+        access_mode_ != AccessMode::kReadOnly) {
         try {
             StartMaintenanceThread();
         } catch (...) {
             resources_->UnregisterStore(this);
+            shared_durability_log_.reset();
             ReleaseProcessLock();
             throw;
         }
@@ -643,7 +677,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
 }
 
-StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner) {
+StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config) {
     const auto manifest_path = StoreManifestPath(data_dir_);
     const auto pending = CommitOwnerBootstrap::ReadPending(data_dir_);
     auto manifest = owner_admission_ ? std::optional<StoreManifest>(owner_admission_->ReadCurrentManifest()) :
@@ -670,7 +704,7 @@ StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_o
         };
         manifest = CommitOwnerBootstrap::InitializeStandalone(data_dir_, created, geometry_, *bootstrap_owner);
     }
-    RequireOpenableFeatures(manifest->features, access_mode_);
+    RequireOpenableFeatures(manifest->features, access_mode_, StoreOpenFeatures(config, *manifest));
     if (!SameGeometry(manifest->geometry, geometry_.config())) {
         throw std::runtime_error(
             "store manifest " + manifest_path.string() +
@@ -704,18 +738,31 @@ void ChunkStore::SyncUnsyncedOnClose() noexcept {
             return;
         }
     }
-    const auto log_failure = [this](const char* error) noexcept {
+    const char* failure_message =
+        "close could not sync writes made without a sync; they may be lost on power loss";
+    const auto log_failure = [this, &failure_message](const char* error) noexcept {
         try {
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "close could not sync writes made without a sync; they may be lost on power loss",
+                failure_message,
                 {{"data_dir", data_dir_.string()}, {"error", error}});
         } catch (...) {
         }
     };
     try {
-        WalBarrier();
+        if (shared_durability_log_) {
+            failure_message = "close could not complete the native WAL barrier and shared log reclamation";
+            ReclaimSharedLog(WalBarrierMode::kClose);
+        } else {
+            WalBarrier();
+        }
+        if (shared_durability_log_ && !SnapshotGenerationFailed()) {
+            failure_message = "close could not publish the settled shared durability prefix";
+            const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+            shared_durability_log_->PublishCleanClose(
+                version_clock_.load(std::memory_order_relaxed) - 1U, snapshot_generation_ + 1U);
+        }
     } catch (const std::exception& e) {
         log_failure(e.what());
     } catch (...) {
@@ -758,6 +805,7 @@ ChunkStore::~ChunkStore() {
         }
     }
     snapshot_generation_mapping_.reset();
+    shared_durability_log_.reset();
     ReleaseProcessLock();
 }
 
@@ -806,6 +854,8 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
         .version_clock_extensions = stats_version_clock_extensions_.load(std::memory_order_relaxed),
         .version_clock_extension_us = stats_version_clock_extension_us_.load(std::memory_order_relaxed),
         .version_clock_wait_us = stats_version_clock_wait_us_.load(std::memory_order_relaxed),
+        .wal_batch_syncs = stats_wal_batch_syncs_.load(std::memory_order_relaxed),
+        .wal_batch_synced_updates = stats_wal_batch_synced_updates_.load(std::memory_order_relaxed),
     };
 }
 

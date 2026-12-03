@@ -447,34 +447,44 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, PinRootForArtifa
 
 ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
     : data_dir_(std::filesystem::weakly_canonical(data_dir)) {
-    const bool exclusive = mode == Mode::kExclusive;
+    const bool serving = mode == Mode::kServingReader || mode == Mode::kServingManaged;
+    const bool exclusive = mode == Mode::kExclusive || mode == Mode::kServingManaged;
     lock_dir_ = data_dir_ / std::string(kProcessLockDirName);
-    lock_file_path_ = lock_dir_ / "writer.lock";
+    lock_file_path_ = lock_dir_ / (serving ? "serving.lock" : "writer.lock");
     meta_path_ = lock_dir_ / "writer.meta";
-    host_ = CurrentHostName();
+    if (!serving) host_ = CurrentHostName();
 
     // A link at the root itself is followed once: the pin is the directory
     // it reaches, and owner artifacts are reached only relative to the pin.
     root_directory_ = std::make_unique<RootDirectoryOwner>(data_dir);
     EnsureProcessLockDirectory(lock_dir_);
-
+    if (serving) RequirePlainPath(lock_dir_, true);
+    const auto serving_held = [&] {
+        throw std::runtime_error("replication serving lease is held by another process: " + lock_file_path_.string());
+    };
 #ifdef _WIN32
     OwnerOnlySecurity security(lock_file_path_);
-    HANDLE handle = CreateFileW(
-        lock_file_path_.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        exclusive ? 0U : FILE_SHARE_READ | FILE_SHARE_WRITE,
-        security.attributes(),
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    if (serving && !exclusive) {
+        handle = CreateFileW(lock_file_path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    }
+    if (!serving || exclusive || (handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND)) {
+        handle = CreateFileW(lock_file_path_.c_str(), GENERIC_READ | GENERIC_WRITE,
+            exclusive ? 0U : FILE_SHARE_READ | FILE_SHARE_WRITE, security.attributes(), OPEN_ALWAYS,
+            serving ? FILE_FLAG_OPEN_REPARSE_POINT : FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         // An exclusive open conflicts with every writer's open, while
         // shared writers permit each other's read/write handles.
         if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) {
+            if (serving) serving_held();
             ThrowActiveWriter(data_dir_, lock_file_path_, meta_path_);
         }
+        if (serving)
+            throw std::system_error(static_cast<int>(error), std::system_category(),
+                "open replication serving lease: " + lock_file_path_.string());
         LogMessage(
             LogLevel::kError,
             LogComponent::kLock,
@@ -484,10 +494,26 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
             "failed to open writer lock file: " + lock_file_path_.string() +
             " (Windows error " + std::to_string(error) + ")");
     }
+    if (serving) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0U ||
+            GetFileType(handle) != FILE_TYPE_DISK) {
+            CloseHandle(handle);
+            throw std::runtime_error("expected a plain replication serving lease: " + lock_file_path_.string());
+        }
+    }
     lock_handle_ = handle;
 #else
-    const int fd = OpenOwnerOnlyFile(lock_file_path_, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    int fd = -1;
+    if (serving && !exclusive)
+        fd = ::open(lock_file_path_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (!serving || exclusive || (fd < 0 && errno == ENOENT))
+        fd = OpenOwnerOnlyFile(lock_file_path_, O_RDWR | O_NOFOLLOW | O_CLOEXEC | (serving ? O_NONBLOCK : 0));
     if (fd < 0) {
+        if (serving)
+            throw std::system_error(errno, std::generic_category(),
+                "open replication serving lease: " + lock_file_path_.string());
         LogMessage(
             LogLevel::kError,
             LogComponent::kLock,
@@ -497,8 +523,15 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
             "failed to open writer lock file: " + lock_file_path_.string());
     }
 
+    if (serving) {
+        struct stat info{};
+        if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+            ::close(fd);
+            throw std::runtime_error("expected a plain replication serving lease: " + lock_file_path_.string());
+        }
+    }
     int lock_error = 0;
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_PROCESS_LOCK_FLOCK_FAIL_ONCE")) {
+    if (!serving && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_PROCESS_LOCK_FLOCK_FAIL_ONCE")) {
         lock_error = ENOLCK;
     } else if (::flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
         lock_error = errno;
@@ -508,9 +541,11 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
         // Only a held lock means another writer; any other error is a
         // failure to take the lock and is reported as it is.
         if (lock_error == EWOULDBLOCK || lock_error == EAGAIN) {
+            if (serving) serving_held();
             ThrowActiveWriter(data_dir_, lock_file_path_, meta_path_);
         }
         const std::error_code ec(lock_error, std::generic_category());
+        if (serving) throw std::system_error(ec, "lock replication serving lease: " + lock_file_path_.string());
         LogMessage(
             LogLevel::kError,
             LogComponent::kLock,
@@ -522,6 +557,8 @@ ProcessLock::ProcessLock(const std::filesystem::path& data_dir, Mode mode)
 
     lock_fd_ = fd;
 #endif
+
+    if (serving) return;
 
     // The OS lock is held from here on; a failure below must not leave it
     // (or the heartbeat thread) behind, since no destructor runs.

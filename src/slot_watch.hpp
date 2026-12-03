@@ -63,7 +63,7 @@ struct FeedDeliveryTestHook {
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterPayloadCreditRefused, kAfterStatementTrackerScan,
         kAfterInputReadRegistered,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
-        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
+        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService, kBeforeIdleTimeoutClose,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError, kBeforeListenerPoll,
         kBeforeHandshakeDeadlineService,
@@ -73,10 +73,17 @@ struct FeedDeliveryTestHook {
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
-        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted, kSlotArchiveWindowMiss,
-        kSlotArchiveWaiting, kSlotArchiveEvicted };
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted,
+        kAfterOrdinaryFeedBatch, // Passes the number of queued frames.
+        kAfterBackupFailure, kAfterBackupPeerInput,
+        kBeforeBackupTerminalDecision, // Passes the socket handle.
+        kSlotArchiveWindowMiss, kSlotArchiveWaiting, kSlotArchiveEvicted,
+    };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
+    enum class OrdinaryFrameStage { kQueued, kSent };
+    virtual bool ObserveOrdinaryFrames() const noexcept { return false; }
+    virtual void ObserveOrdinaryFrame(OrdinaryFrameStage, std::uint64_t, std::chrono::steady_clock::time_point) noexcept {}
     virtual std::shared_ptr<SlotDeliveryMetrics> ObserveSlot(std::string_view) noexcept { return {}; }
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     // The snapshot is valid for this call. Null marks a normal end of framing; a frame that times out or fails to parse sends no null.
@@ -102,6 +109,8 @@ struct FeedDeliveryTestAccess {
     static void SetHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     // Observe existing scheduling without adding a wake before shutdown.
     static void SetObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
+    // Collect ordinary frame timings without installing hooks in request workers.
+    static void SetFeedIoObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static void SetPendingObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
