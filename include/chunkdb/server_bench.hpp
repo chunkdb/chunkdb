@@ -82,6 +82,10 @@ struct Args {
     // measure: resyncs are counted, drains wait while pushes arrive, and the
     // report lists each watch.
     std::string watch_delivery = "strict";
+    // Tag timed writes for exact delivery and send-to-receipt measurements.
+    bool track_write_delivery = false;
+    // Instrument the sender and feed I/O in a spawned single-watch run.
+    bool watch_stage_timing = false;
     // measure: the longest wait for a CREATE SLOT reply.
     std::size_t slot_create_timeout_ms = 600000;
     // Clients that log in as `user` with a wrong password, one login after
@@ -99,6 +103,22 @@ struct Args {
     bool show_help = false;
 };
 
+struct RequestStageResult {
+    std::string name;
+    std::size_t samples = 0U;
+    double p50_us = 0.0;
+    double p99_us = 0.0;
+};
+
+struct WatchWriteDelivery {
+    std::size_t expected_changes = 0U;
+    std::size_t matched_changes = 0U;
+    std::size_t send_lag_samples = 0U;
+    double send_lag_p50_ms = 0.0;
+    double send_lag_p99_ms = 0.0;
+    std::vector<RequestStageResult> stages{};
+};
+
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,
 // not changes.
 struct WatcherResult {
@@ -111,19 +131,19 @@ struct WatcherResult {
     std::size_t other = 0;
     std::size_t resyncs = 0;
     std::size_t bytes = 0;
-    // Write frontier minus the watch position when the last write replied.
+    // Write frontier minus the watch position when the request workers finish.
     std::uint64_t lag_revisions_at_end = 0;
-    // Time after the last write reply until the watch reached the frontier.
+    // Time after the request workers finish until the watch reaches the frontier.
     double catch_up_s = 0.0;
+    // Local wall clock minus the modern ordinary change's commit timestamp.
+    std::size_t commit_lag_samples = 0U;
+    // Observations retained within the benchmark request budget.
+    std::size_t commit_lag_percentile_samples = 0U;
+    double commit_lag_p50_ms = 0.0;
+    double commit_lag_p99_ms = 0.0;
+    std::optional<WatchWriteDelivery> write_delivery{};
     // CREATE SLOT reply time; 0 without a slot.
     double slot_create_ms = 0.0;
-};
-
-struct RequestStageResult {
-    std::string name;
-    std::size_t samples = 0U;
-    double p50_us = 0.0;
-    double p99_us = 0.0;
 };
 
 struct ReceiveSpinReport {
@@ -222,6 +242,8 @@ struct BenchmarkReport {
     std::string watch_mode = "ordinary";
     std::string watch_table;
     std::string watch_delivery = "strict";
+    bool track_write_delivery = false;
+    bool watch_stage_timing = false;
     std::size_t chunk_width_blocks = 0;
     std::size_t chunk_height_blocks = 0;
     // The --watch value; empty without watches.

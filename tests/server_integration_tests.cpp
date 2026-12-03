@@ -10136,13 +10136,15 @@ void TestFeedPhaseSanitizedVerb() {
 
 class IoDrainStopHook final : public chunkdb::FeedDeliveryTestHook {
   public:
-    void Run(Point point, std::size_t) override {
+    void Run(Point point, std::size_t frame_count) override {
         std::unique_lock lock(mutex_);
         if (point == Point::kBeforeIoDrain && !entered_) {
             entered_ = true; changed_.notify_all();
             changed_.wait(lock, [&] { return released_; });
         } else if (point == Point::kBeforeIoJoin) {
             joining_ = true; changed_.notify_all();
+        } else if (point == Point::kAfterOrdinaryFeedBatch) {
+            batches_.push_back(frame_count);
         }
     }
     void WaitDrain() {
@@ -10157,11 +10159,51 @@ class IoDrainStopHook final : public chunkdb::FeedDeliveryTestHook {
         { std::lock_guard lock(mutex_); released_ = true; }
         changed_.notify_all();
     }
+    std::vector<std::size_t> Batches() {
+        std::lock_guard lock(mutex_);
+        return batches_;
+    }
   private:
     std::mutex mutex_;
     std::condition_variable changed_;
+    std::vector<std::size_t> batches_;
     bool entered_ = false, joining_ = false, released_ = false;
 };
+
+void TestOrdinaryWatchBatchesReadyChanges() {
+    IoDrainStopHook hook;
+    ServerHarness harness("ordinary-watch-batch", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, AuthenticatedFeedServerConfig());
+    struct Release { IoDrainStopHook& hook; ~Release() { hook.Release(); } } release{hook};
+    RawClient watch("127.0.0.1", harness.port), first("127.0.0.1", harness.port), second("127.0.0.1", harness.port);
+    watch.Hello(); first.Hello(); second.Hello();
+    watch.SendLine("WATCH default");
+    const auto start = ReadFeedReply(watch);
+    const auto epoch = FeedMap(start, "epoch").value;
+    auto published = harness.catalog->Find("default")->SubscribeFeed();
+
+    chunkdb::FeedDeliveryTestAccess::SetHook(*harness.server, &hook);
+    hook.WaitDrain();
+    std::array<std::string, 130U> revisions;
+    for (std::size_t i = 0U; i < revisions.size(); ++i) {
+        auto& writer = i % 2U == 0U ? first : second;
+        writer.SendLine(i % 2U == 0U ? "SET BLOCK 0 0 IN default bits = b'0001'" : "SET BLOCK 0 0 IN default bits = b'0010'");
+        const auto revision = ReadVersion(writer);
+        revisions[i] = std::to_string(revision);
+        // The writer and sender both complete while the watch socket is held.
+        const auto entry = published->Next(std::chrono::seconds(10));
+        assert(entry && entry->kind == chunkdb::FeedEntry::Kind::kChange && entry->position.revision == revision);
+    }
+    hook.Release();
+    for (const auto& revision : revisions) {
+        const auto push = ReadFeedReply(watch);
+        assert(push.type == '>' && push.items.size() == 10U);
+        assert(push.items[0].value == "change" && push.items[1].value == epoch && push.items[2].value == revision);
+    }
+    assert((hook.Batches() == std::vector<std::size_t>{64U, 64U, 2U}));
+    watch.SendLine("UNWATCH");
+    assert(watch.ReadLine() == "+OK\r\n");
+}
 
 void TestFeedIoStopAfterDrain() {
     IoDrainStopHook hook; // Its storage outlives the server and every callback.
@@ -11349,6 +11391,7 @@ int main(int argc, char** argv) {
         run("TestSmallBlockBatchUnderLargeReplyLimit", TestSmallBlockBatchUnderLargeReplyLimit);
         run("TestKillWithGatheredReply", TestKillWithGatheredReply);
         run("TestApplyGroupParameterDiscard", TestApplyGroupParameterDiscard);
+        run("TestOrdinaryWatchBatchesReadyChanges", TestOrdinaryWatchBatchesReadyChanges);
     }
     std::cerr << passed << '/' << total << " integration cases passed\n";
     if (total == 0) return 2;

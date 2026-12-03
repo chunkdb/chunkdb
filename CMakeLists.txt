@@ -1231,6 +1231,15 @@ if(CHUNKDB_BUILD_TESTS)
         target_link_libraries(chunkdb_server_bench_test PRIVATE ws2_32)
     endif()
     add_test(NAME server_bench COMMAND chunkdb_server_bench_test)
+    if(UNIX)
+        find_program(CHUNKDB_BENCH_BASH bash)
+        find_program(CHUNKDB_BENCH_JQ jq)
+        if(CHUNKDB_BENCH_BASH AND CHUNKDB_BENCH_JQ)
+            add_test(NAME watch_lag_gate COMMAND "${CHUNKDB_BENCH_BASH}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/watch_lag_gate_test.sh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bench/check_watch_lag.sh" "${CHUNKDB_BENCH_JQ}")
+        endif()
+    endif()
 
     add_executable(chunkdb_chunk_map_bench_test tests/chunk_map_bench_tests.cpp)
     target_link_libraries(chunkdb_chunk_map_bench_test PRIVATE chunkdb_bench_data_dir)

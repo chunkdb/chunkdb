@@ -56,9 +56,13 @@ struct FeedDeliveryTestHook {
         kAfterPipelineReleaseQueued,
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
-        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted };
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted,
+        kAfterOrdinaryFeedBatch }; // Passes the number of queued frames.
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
+    enum class OrdinaryFrameStage { kQueued, kSent };
+    virtual bool ObserveOrdinaryFrames() const noexcept { return false; }
+    virtual void ObserveOrdinaryFrame(OrdinaryFrameStage, std::uint64_t, std::chrono::steady_clock::time_point) noexcept {}
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     // The snapshot is valid for this call. Null marks a normal end of framing; a frame that times out or fails to parse sends no null.
     virtual void ClientFrameProgress(std::uint64_t, const server_detail::ParameterFrameProgress*) {}
@@ -83,6 +87,8 @@ struct FeedDeliveryTestAccess {
     static void SetHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     // Observe existing scheduling without adding a wake before shutdown.
     static void SetObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
+    // Collect ordinary frame timings without installing hooks in request workers.
+    static void SetFeedIoObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static void SetPendingObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);

@@ -26,7 +26,8 @@ namespace chunkdb {
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
-        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait };
+        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait,
+        kBeforeDecode, kBeforeEncode, kAfterEncode, kAfterRingAppend };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
@@ -233,7 +234,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void ClearRing();
     std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout,
         std::size_t* scan_budget = nullptr);
-    Decoded Decode(const RawWrite& write) const;
+    Decoded Decode(const RawWrite& write, FeedTestHook* hook) const;
     void RunHook(FeedTestHook::Point point, std::uint64_t version) const;
 
     const StoreId epoch_;
