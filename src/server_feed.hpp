@@ -6,6 +6,7 @@
 #include "server_credit.hpp"
 #include "statement_control.hpp"
 #include "slot_watch.hpp"
+#include <array>
 #include <deque>
 #include <map>
 #include <type_traits>
@@ -142,6 +143,9 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     void WakeCatchUp() noexcept;
     void WakeSlotSocket(SlotWatch& slot) noexcept override;
     void WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept override;
+    void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<SlotWatch::ArchiveOpen>& request) override;
+    void RetireSlotFeed(std::list<SlotWatch::RetiredFeed>& feed) noexcept override;
+    void OpenSlotArchives(std::size_t worker);
     void CatchUp();
     void Pull(Watch& watch, std::size_t share);
     void Read(Watch& watch);
@@ -188,5 +192,22 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     std::size_t reserved_slots_ = 0U; // Reservations own both nodes until publication.
     std::uint64_t next_slot_token_ = 0U;
     std::thread catchup_thread_;
+    struct ArchiveJob {
+        std::uint64_t token = 0U;
+        const Table* table = nullptr;
+        std::weak_ptr<SlotWatch> watch{};
+        std::weak_ptr<SlotWatch::ArchiveOpen> request{};
+    };
+    struct ActiveArchiveJob {
+        const Table* table = nullptr;
+        bool retiring = false;
+    };
+    std::mutex archive_mutex_;
+    std::condition_variable archive_cv_;
+    bool archive_stop_ = false;
+    std::list<ArchiveJob> archive_jobs_;
+    std::list<SlotWatch::RetiredFeed> retired_feeds_;
+    std::array<std::thread, 2U> archive_threads_;
+    std::array<ActiveArchiveJob, 2U> active_archives_{};
 };
 }

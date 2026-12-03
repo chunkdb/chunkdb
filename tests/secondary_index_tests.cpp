@@ -1825,12 +1825,19 @@ void IndexedLookupConcurrentPublication() {
     } hook{fixture.engine, writer};
     fixture.engine.SetHookForTests(&hook);
     const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    const std::string rectangle = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
     assert(fixture.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
-    assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7")
-        .starts_with("-ERR BUSY reason=index_changed "));
+    assert(fixture.Run(rectangle).starts_with("-ERR BUSY reason=index_changed "));
+    for (const auto* hello : {"HELLO 3\r\n", "HELLO 3 WITH block_value_lookup=false\r\n"}) {
+        SessionState reader;
+        assert(fixture.engine.Execute(reader, hello).starts_with("%"));
+        assert(fixture.engine.Execute(reader, rectangle + "\r\n").starts_with("*"));
+        assert(fixture.engine.Execute(reader, rectangle + " ALLOW SCAN\r\n")
+            .starts_with("-ERR BUSY reason=index_changed "));
+    }
     fixture.engine.SetHookForTests(nullptr);
-    assert(hook.writes == 2U);
-    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    assert(hook.writes == 4U);
+    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*5\r\n"));
 }
 
 void IndexedLookupChunkReadBound() {

@@ -1071,12 +1071,10 @@ void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     store.feed_slots_->Sync(feed_->CompletedWatermark());
 }
 
-FeedArchiveReader Table::ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after) {
+FeedArchiveReader Table::ReadFeedArchiveForSlot(std::string_view name, FeedPosition after) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    (void)lease->store().feed_slots_->GetStatus(claim->name);
-    return lease->store().feed_slots_->ReaderCompletedPrefix(claim->name, after);
+    return lease->store().feed_slots_->ReaderCompletedPrefix(name, after);
 }
 
 void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
@@ -1105,7 +1103,7 @@ void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& slots = *lease->store().feed_slots_;
     (void)slots.GetStatus(claim->name);
-    if (slots.FlushAcks(force)) slots.Retain();
+    if (slots.FlushAcks(force) == FeedSlots::AckFlush::kPublished) slots.Retain();
 }
 
 void Table::AdvanceFeedSlot(std::string_view name, FeedPosition position) {
@@ -3660,6 +3658,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
+    if (feature->incompat == kFeatureSharedDurabilityLog)
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log activation is unavailable");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);

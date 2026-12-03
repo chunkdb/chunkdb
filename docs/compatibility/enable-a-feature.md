@@ -1,6 +1,6 @@
 # Enable a feature
 
-Use SHOW STATUS to inspect recorded directory and table masks, enabled names and protected activation state. Use `ENABLE FEATURE 'name'` with ADMIN on `*` to add a registered feature. A directory needs `feature_activation` before enabling other features. Activation only adds bits.
+Use SHOW STATUS to inspect recorded directory and table masks, enabled names and protected activation state. For online activation, use `ENABLE FEATURE 'name'` with ADMIN on `*`. The server activates `quorum_failover` at startup during [replication group bootstrap](../reference/server/replication-group.md#bootstrap-a-group). A directory needs `feature_activation` before enabling other features. Activation only adds bits.
 
 Upgrade binaries that access the directory before enabling a bit they lack. To return to a binary that lacks the bit, restore a whole consistent backup from before activation with a tool that supports that backup's features. Removing records or manually clearing bits is unsafe. Restore requires `table_lineage` on backed-up tables.
 

@@ -70,6 +70,7 @@ using CommitGroupLiveTableVisitor = std::function<void(const StoreId&, std::stri
 // Called at the complete header and each complete frame boundary, with the
 // running hash of the bytes used for semantic replay.
 using CommitGroupWalBoundaryVisitor = std::function<void(std::uint64_t, const crypto::Sha256&)>;
+using CheckedWalFrameVisitor = std::function<void(std::uint64_t offset, std::uint64_t revision, std::uint16_t flags)>;
 
 // Scans a pinned, measured live WAL from byte zero. The caller binds its
 // namespace and table context and retains ownership of the input generation.
@@ -83,7 +84,7 @@ using CommitGroupWalBoundaryVisitor = std::function<void(std::uint64_t, const cr
     const CommitGroupWalFrameVisitor& visit);
 [[nodiscard]] CommitGroupWalScan ScanCommitGroupWal(std::istream& input, std::uint64_t measured_bytes,
     CommitGroupWalSchema& schema, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const CommitGroupWalFrameVisitor& visit);
+    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked = {});
 
 // Binds a discovered frame to its exact changed member in an already parsed
 // directory decision. A match alone is neither a replay nor a durability proof.

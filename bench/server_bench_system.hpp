@@ -37,7 +37,7 @@ struct SystemSample {
 };
 
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
-    const SystemSample& start, const SystemSample& end);
+    const SystemSample& start, const SystemSample& end, std::optional<std::size_t> completed_writes = std::nullopt);
 
 struct WriterThreadSample {
     std::chrono::steady_clock::time_point started{};
@@ -84,7 +84,8 @@ class SystemWindow {
     SystemWindow(const SystemWindow&) = delete;
     SystemWindow& operator=(const SystemWindow&) = delete;
 
-    [[nodiscard]] std::vector<std::pair<std::string, std::string>> Finish();
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> Finish(
+        std::optional<std::size_t> completed_writes = std::nullopt);
 
   private:
     void StopSampler();

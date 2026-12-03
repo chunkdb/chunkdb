@@ -17,6 +17,7 @@
 ## Notes
 
 A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
+DROP TABLE, ALTER TABLE ... RENAME TO, SWAP TABLES, MIGRATE, RECOVER TABLE, PROMOTE TABLE, and WAL archive catalog capture can wait for backup to finish capturing the source. Bulk file copying and stream delivery run outside backup metadata admission on every platform.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](../tables/table-names.md) to put the restored table under the live name.
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.

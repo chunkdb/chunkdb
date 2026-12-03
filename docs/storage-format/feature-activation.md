@@ -1,7 +1,7 @@
 # Feature activation decision
 
 `chunkdb.feature.pending` belongs to directory incompatibility feature `feature_activation` (`0x10`).
-New decisions use checked version 2:
+The writer records decisions in checked version 2:
 
 | Order | Bytes |
 |---|---|
@@ -16,7 +16,7 @@ Targets appear in strictly increasing name order and cover the complete table in
 `feature_activation` itself uses one atomic root-manifest replacement and cannot appear as the journal's activation bit.
 Names follow table-name rules; identities are nonzero.
 The maximum target count is 65536; the file cannot exceed 16 MiB.
-Historical tag-1 decisions omit the scope field and remain readable for known nongroup features; tag 1 cannot activate `commit_groups`.
+The reader also accepts tag 1 for known features other than `commit_groups`. Tag 1 omits the scope field.
 Malformed bounds, reserved fields, ownership, identities, inventory, or checksums prevent publication.
 
 Recovery validates every target before changing a manifest, then unions the recorded bit into its registered owners.

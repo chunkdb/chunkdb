@@ -1,6 +1,6 @@
 # Storage format
 
-This reference describes the files written by chunkdb; format version numbers below belong to individual records.
+This reference describes the files chunkdb 2.0 writes and reads. Format tags identify individual encodings.
 All integers are little-endian; `uN` and `iN` denote unsigned and signed N-bit integers, and byte lengths count bytes rather than characters.
 CRC32 uses the reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, and final XOR `0xFFFFFFFF`; checksums are stored as `u32`.
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.
@@ -29,6 +29,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
 - <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage) · [Retained-ID ownership](storage-format/commit-group-owner.md#retained-id-ownership)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)
+- [Slot record publication, deferred ACK retention and recovery](durability/slot-handoffs.md#periodic-acks)
 - [Feed archives](storage-format/feed-archives.md)
 - <a name="wal-archive"></a>[WAL archive](storage-format/wal-archive.md)
 - <a name="users"></a>[Users](storage-format/users.md)
@@ -37,3 +38,4 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="backup-stream-file"></a>[Backup stream file](storage-format/backup-stream-file.md)
 - <a name="quarantined-chunks"></a>[Quarantined chunks](storage-format/quarantined-chunks.md)
 - <a name="checkpoint-and-verification-boundaries"></a>[Checkpoint and verification boundaries](storage-format/verification.md)
+- [Shared durability log](storage-format/shared-durability-log.md)

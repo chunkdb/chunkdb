@@ -1,6 +1,8 @@
 # Durability contract
 
-Durability means an acknowledged change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
+In chunkdb 2.0, a durable acknowledgement means the change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
+
+An explicitly prepared standalone synced writer with `shared_durability_log` can acknowledge an ordinary write once its complete redo group is synced. Writer startup restores missing native frames and discards unmatched tentative native frames before serving. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
 
 ## Contents
 
@@ -21,3 +23,4 @@ Durability means an acknowledged change survives a process crash or power loss o
 - <a name="disk-full"></a>[Disk full](durability/disk-full.md)
 - <a name="replication-watch"></a>[Replication watch](durability/replication-watch.md)
 - <a name="platform-requirements"></a>[Platform requirements](durability/platform-requirements.md)
+- [Periodic slot ACKs and retention after a deferred write](durability/slot-handoffs.md#periodic-acks)

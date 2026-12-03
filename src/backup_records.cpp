@@ -1197,6 +1197,7 @@ BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::
     RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
     if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
     SharedFileHandle input(source, /*sequential=*/true);
+    if (hook) hook->Run(BackupTestHook::Point::kAfterCopySourceOpen, relative.generic_string(), 0U);
     return CopyOpenedBackupFile(input, root, relative, size, cancelled);
 }
 std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source, std::uint64_t size, const BackupCancel& cancelled) {

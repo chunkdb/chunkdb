@@ -394,10 +394,12 @@ std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& 
     return records;
 }
 
-void WriteFeedSlotRecords(const std::filesystem::path& dir, const FeedSlotRecords& records, bool* published) {
+void WriteFeedSlotRecords(const std::filesystem::path& dir, const FeedSlotRecords& records, bool* published, bool* write_started) {
+    if (write_started) *write_started = false;
     const auto bytes = SerializeFeedSlotRecords(records);
     // Crash tests stop a slot record change before and after its replace.
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_BEFORE_REPLACE_ONCE");
+    if (write_started) *write_started = true;
     AtomicWrite(dir / kFeedSlotsFileName, bytes, true, true, published, nullptr, true, EnterStatementDecision,
         "CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_AFTER_REPLACE_ONCE");
 }
