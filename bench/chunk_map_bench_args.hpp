@@ -24,6 +24,7 @@ struct Args {
     std::filesystem::path data_dir;
     bool keep_data = false;
     bool help = false;
+    bool mixed_3d = false;
     bool lookup_breakdown = false;
     bool lookup_query_hash = false;
     std::optional<std::uint64_t> replica_hash_seed{};
@@ -37,7 +38,8 @@ inline constexpr char kUsage[] =
     "  --runs N         runs per seed in lookup-only mode, or fresh stores otherwise (default 15)\n"
     "  --data-dir PATH  parent of a new benchmark workspace (default: temp dir)\n"
     "  --keep-data      keep the benchmark workspace\n"
-    "  --lookup-breakdown     time the one-chunk map hits and coordinate hashers\n"
+    "  --mixed-3d       run the warm windows with 8x3x4 large chunks and nonzero z\n"
+    "  --lookup-breakdown     time one-chunk read stages, map hits and coordinate hashers\n"
     "  --lookup-query-hash    time query hashes and bucket probes with --lookup-breakdown\n"
     "  --replica-hash-seed N  replay a replica map seed with --lookup-breakdown\n"
     "  --lookup-seed N       compare in-memory registry layouts on this seed (repeat for a fixed list)\n";
@@ -72,6 +74,8 @@ inline Args ParseArgs(int argc, const char* const* argv) {
             }
         } else if (arg == "--keep-data") {
             args.keep_data = true;
+        } else if (arg == "--mixed-3d") {
+            args.mixed_3d = true;
         } else if (arg == "--lookup-breakdown") {
             args.lookup_breakdown = true;
         } else if (arg == "--lookup-query-hash") {
@@ -90,6 +94,10 @@ inline Args ParseArgs(int argc, const char* const* argv) {
         } else {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
+    }
+    if (args.mixed_3d && (args.lookup_breakdown || args.lookup_query_hash || args.replica_hash_seed ||
+        !args.lookup_seeds.empty())) {
+        throw std::invalid_argument("--mixed-3d runs separately from lookup diagnostics");
     }
     if (!args.lookup_seeds.empty() && (args.lookup_breakdown || args.lookup_query_hash || args.replica_hash_seed)) {
         throw std::invalid_argument("--lookup-seed runs lookup windows separately from --lookup-breakdown");

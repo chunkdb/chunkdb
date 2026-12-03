@@ -193,24 +193,26 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         result.parent_epoch = copy.cut.epoch;
         result.fork_revision = copy.cut.revision;
         auto files = copy.files;
+        bool discarded_chunks = false;
         if (request.area) {
             auto selected = SelectRestoredArea(staging, copy.cut, copy.files, *request.area, request.allow_split, request.cancelled);
             files = std::move(selected.files);
             result.chunks = selected.chunks;
             result.split_revisions = std::move(selected.split_revisions);
+            discarded_chunks = selected.discarded_chunks;
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_AREA_ONCE");
         }
         result.files = files.size();
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled, add_write_tags);
+        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled, add_write_tags, discarded_chunks);
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;
         else manifest.features.incompat &= ~kFeatureCommitGroups;
         if (add_write_tags) manifest.features.incompat |= kFeatureWriteTags;
-        manifest.lineage = TableLineage{result.parent_epoch, result.fork_revision};
+        manifest.lineage = TableLineage{result.parent_epoch, result.fork_revision, discarded_chunks};
         manifest.follower.reset();
         std::ostringstream findings;
         if (VerifyTableDirectory(staging, findings).errors != 0U)

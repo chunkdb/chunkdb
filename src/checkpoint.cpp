@@ -24,6 +24,7 @@
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
 #include "feed_prefix.hpp"
+#include "shared_durability_log.hpp"
 #include "wal_stream_pool.hpp"
 #include "wal_writer.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -234,6 +235,12 @@ bool ChunkStore::CheckpointChunk(
     // base, so failure keeps the checkpoint eligible for retry.
     flush_indexes(*this);
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+    // WAL offsets may be reused after removal. Persist coverage before any
+    // checkpoint publication can make this WAL generation obsolete.
+    if (shared_durability_log_ && chunk->wal_header_written) {
+        MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false);
+        shared_durability_log_->Cover(chunk_coord);
+    }
     // The image and the WAL change, in relaxed mode without a sync.
     chunk->wal_boundary_durable = false;
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {

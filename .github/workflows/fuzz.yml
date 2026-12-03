@@ -18,14 +18,14 @@ concurrency:
 jobs:
   parser-fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - name: Install Clang
         timeout-minutes: 12
         run: scripts/ci/apt-install.sh clang
       - name: Build and run each target for 30 seconds
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: scripts/ci/fuzz.sh 30
       - name: Keep the crash inputs
         if: failure()

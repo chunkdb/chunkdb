@@ -51,6 +51,10 @@ inline constexpr std::uint32_t kFeatureWalArchiveTime = 0x4000U;
 inline constexpr std::uint32_t kFeatureWriteTags = 1024U;
 // Directory-only. The upstream catalog position in chunkdb.follow.
 inline constexpr std::uint32_t kFeatureCatalogApply = 0x2000U;
+// Directory-only. A member with this bit must never serve standalone writes.
+inline constexpr std::uint32_t kFeatureQuorumFailover = 0x8000U;
+// Table-local redo records for ordinary writes acknowledged by a shared sync.
+inline constexpr std::uint32_t kFeatureSharedDurabilityLog = 0x10000U;
 
 struct FeatureDefinition {
     std::string_view name;
@@ -59,7 +63,7 @@ struct FeatureDefinition {
     std::string_view ownership;
     bool enabled_by_default = true;
 };
-// Next free incompatibility bit is 0x8000.
+// Next free incompatibility bit is 0x20000.
 inline constexpr auto kFeatureRegistry = [] {
     auto features = std::to_array<FeatureDefinition>({
         {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
@@ -77,6 +81,8 @@ inline constexpr auto kFeatureRegistry = [] {
         {"wal_archive_time", kFeatureWalArchiveTime, false, "persisted WAL archive time bounds", false},
         {"write_tags", kFeatureWriteTags, true, "WRITE_TAG WAL metadata of data commits"},
         {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position in chunkdb.follow"},
+        {"quorum_failover", kFeatureQuorumFailover, false, "fenced replication group membership", false},
+        {"shared_durability_log", kFeatureSharedDurabilityLog, true, "table-local shared durability segments", false},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
     const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);
@@ -93,9 +99,15 @@ template <typename Include>
     return flags;
 }
 inline constexpr FeatureFlags kKnownFeatures = RegisteredFeatures([](const FeatureDefinition&) { return true; });
+// Only the standalone synced writer admits shared-log recovery in this stage.
+inline constexpr FeatureFlags kCommonOpenFeatures = RegisteredFeatures([](const FeatureDefinition& feature) {
+    return feature.incompat != kFeatureSharedDurabilityLog;
+});
 inline constexpr FeatureFlags kDefaultFeatures =
     RegisteredFeatures([](const FeatureDefinition& feature) { return feature.enabled_by_default; });
 inline constexpr FeatureFlags kTableBaselineFeatures =
+    RegisteredFeatures([](const FeatureDefinition& feature) { return feature.table_scoped && feature.enabled_by_default; });
+inline constexpr FeatureFlags kTableScopedFeatures =
     RegisteredFeatures([](const FeatureDefinition& feature) { return feature.table_scoped; });
 
 [[nodiscard]] constexpr const FeatureDefinition* FindFeature(std::string_view name) noexcept {
@@ -106,7 +118,7 @@ inline constexpr FeatureFlags kTableBaselineFeatures =
 }
 
 [[nodiscard]] constexpr FeatureFlags TableScopedFeatures(const FeatureFlags& flags) noexcept {
-    return FeatureFlags{.incompat = flags.incompat & kTableBaselineFeatures.incompat};
+    return FeatureFlags{.incompat = flags.incompat & kTableScopedFeatures.incompat};
 }
 
 [[nodiscard]] constexpr FeatureFlags UnionFeatures(
@@ -169,6 +181,6 @@ inline void RequireFeature(const FeatureFlags& flags, const FeatureDefinition& f
 // this build: any unknown incompat bit, or an unknown ro_compat bit for a
 // read-write open. Unknown compat bits are allowed.
 void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode,
-    const FeatureFlags& supported = kKnownFeatures);
+    const FeatureFlags& supported = kCommonOpenFeatures);
 
 }  // namespace chunkdb

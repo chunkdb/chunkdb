@@ -102,7 +102,7 @@ Pure edge parsing does not choose a pending side or certify a transition.
 
 ## Directory transaction counter
 
-The counter is a separate fixed 96-byte CKTC/tag-1 native record, not a table VersionClock record or CKGO page.
+The counter is a separate fixed 96-byte CKTC/tag-1 native record at `chunkdb.groups.counter` under the directory or standalone store that owns the group root.
 Its generation is independent of owner-root generations because counter reservation can precede later root publication.
 
 | Offset | Bytes | Field |
@@ -127,7 +127,7 @@ UINT64_MAX is the last representable exclusive ceiling, so exposing that value i
 Restart discards unused reserved values instead of reusing a prior process's range.
 The selecting owner binds this exact counter owner and a minimum ceiling; native admission also checks every retained exposed value against the actual reservation.
 A merely present unselected counter record grants no range or publication authority.
-This slice defines checked bytes and consistency validators only; creation, durable reservation and allocation remain native-owner responsibilities.
+Internal recovery reads the selected name through the pinned native owner directory and checks its exact extent, bytes, scope, identity and ceiling. It rechecks the native binding with the journal and WAL evidence. Counter creation, durable reservation and allocation remain native-owner responsibilities.
 
 ## Remaining native admission and tests
 

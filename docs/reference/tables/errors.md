@@ -7,6 +7,7 @@
 | INTERNAL | A migration with an unknown outcome fences every table. | Restart the server; see [Migrations](../migrations/errors.md#errors). |
 | INTERNAL | A Windows swap could not finish and both names are fenced. | Run RECOVER TABLE for both names, or restart the writer. |
 | INTERNAL | The file system on Linux or macOS refuses an atomic directory exchange. | Run the swap on a file system that supports directory exchange. |
+| INTERNAL | The file system refuses to move a directory during DROP TABLE. | Check the server log for the file system error. |
 | INTERNAL | The table is fenced: `table 'name' is fenced: reason; run RECOVER TABLE name`. | Run RECOVER TABLE. |
 | INVALID_ARGUMENT | `expire_column` names no `u64` column, or DROP COLUMN, a type change or a narrowing would leave it without one. | Set `expire_column = NULL` first. |
 | INVALID_ARGUMENT | A check names an unknown column, is not a condition, or uses parameters, chunk columns, NOW() or EXISTS; DROP COLUMN or ALTER COLUMN TYPE ... USING names a column a check reads. | Correct the condition, or drop the check first. |

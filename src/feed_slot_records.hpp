@@ -71,6 +71,8 @@ void RequireValidFeedSlotOwner(std::string_view owner);
 [[nodiscard]] std::optional<FeedSlotRecords> ReadFeedSlotRecords(const std::filesystem::path& dir, const StoreId& epoch);
 [[nodiscard]] std::optional<FeedSlotRecords> ReadFeedSlotRecords(
     const std::filesystem::path& dir, const StoreId& epoch, std::uint8_t expected_dims);
-void WriteFeedSlotRecords(const std::filesystem::path& dir, const FeedSlotRecords& records, bool* published = nullptr);
+// The write starts after the complete record has been serialized and validated.
+void WriteFeedSlotRecords(const std::filesystem::path& dir, const FeedSlotRecords& records,
+    bool* published = nullptr, bool* write_started = nullptr);
 
 }  // namespace chunkdb

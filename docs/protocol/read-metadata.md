@@ -5,7 +5,7 @@ DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `ep
 `version` is the schema version; `revision` is the completed commit frontier within the 32-hex-digit table epoch.
 Inside a transaction, DESCRIBE's snapshot `revision` is informational. COMMIT validates chunk observations from data statements.
 Read-only mode encodes an unknown frontier as null; read-write mode returns an unsigned integer.
-DESCRIBE of a fenced table adds `fenced` with its reason and encodes its frontier as null.
+When the server has a fenced table's metadata, DESCRIBE adds `fenced` with the reason and encodes the frontier as null. If that metadata is unavailable, DESCRIBE returns INTERNAL with the fence reason.
 If tombstone compaction fences a table during publication, the reason is `tombstone compaction failed during publication`. The server makes the fence visible before logging the failure, including a checkpoint failure during compaction.
 The frontier includes terminal reservation gaps but never crosses an unfinished producer.
 

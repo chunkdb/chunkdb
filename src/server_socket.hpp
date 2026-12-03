@@ -128,6 +128,7 @@ std::uint16_t ListenSocketPort(SocketHandle socket_fd);
 class AcceptBackoff {
   public:
     using Clock = std::chrono::steady_clock;
+    static constexpr auto kDelay = std::chrono::milliseconds(250);
 
     [[nodiscard]] bool OnError(int code, std::string_view message);
     void OnAccepted() noexcept { until_ = Clock::time_point::min(); }

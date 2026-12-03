@@ -79,8 +79,8 @@ Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table
 
 Use a BACKUP TO directory from the same data directory and the capture timestamp from the chosen `seal.<timestamp>` archive record.
 Take the backup after the first successful seal with archiving enabled.
-`--seal-ms` can restore existing format-3 archives using their recorded file checksums and replay boundaries. For `--until-revision`, take a fresh directory backup after the writer publishes a format 4 or 5 seal.
-If the selected seal records a retained deletion floor, it must match the backup, even if the chain starts with format 3. Take a new backup after compaction advances the floor.
+`--seal-ms` accepts seal formats 3, 4 and 5. For `--until-revision`, take a fresh directory backup after the writer publishes a format 4 or 5 seal.
+If the selected seal records a retained deletion floor, it must match the backup. Take a new backup after compaction advances the floor.
 The backup records that chain's identity and its latest published seal at capture, and the archive must retain the chain from the selected seal back to that anchor.
 Starting a new chain requires a new backup for roll-forward.
 
@@ -219,10 +219,11 @@ Primary tables with `expire_column` start expiry sweeps when the writer server s
 
 `--area cx0 cy0 TO cx1 cy1` restores only the chunks in that range, with a third coordinate on each side for a three-dimensional table.
 The restored table has no data, tombstones or other chunk identities outside the area.
-A transaction commits all its chunks at one revision; an area that holds only some of them splits that commit, and restore refuses it and names the revisions.
+If the area discards any chunk files or coordinate-index records, the restore marks the cut as ineligible for resume. A watch started with AFTER from the parent epoch receives `resync`, even at the exact backup cut. Rebuild consumer state from the restored table and remove chunks missing from the new baseline.
+A transaction or a multi-chunk follower APPLY commits all its chunks at one revision. An area that holds only some of them splits that commit, and restore refuses it and names the revisions.
 `--allow-split` restores such an area anyway and prints the split revisions.
 Restore finds them in the revisions the backed-up images and WAL frames still hold, so a commit an image has since absorbed is not found.
-Only a transaction commits several chunks at one revision; other writes and MIGRATE give each chunk its own, so they split nothing.
+Standalone block and chunk writes affect one chunk per revision. MIGRATE changes metadata and creates no multi-chunk data commit.
 A tombstone keeps the revision of the commit that emptied its chunk and counts too.
 A commit changes one table, so restoring a whole table splits none.
 
@@ -244,7 +245,7 @@ BACKUP TO 'without-damage' SKIP DAMAGED
 ```
 
 The reply's `skipped` list and the backup's completion record name each chunk left out; `chunkdb_verify` reports each as warning `backup_chunk_skipped`.
-An ordinary restore of that backup has no data for those chunks.
+An ordinary restore of that backup has no data for those chunks. Rebuild consumer state for each table with skipped chunks after restoring it.
 
 A damaged chunk can keep the server from starting.
 Stop the server and set the chunk aside:

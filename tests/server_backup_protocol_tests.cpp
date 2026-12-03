@@ -313,7 +313,7 @@ void SlowStreamProducerDoesNotSpendWriteDeadline() {
     assert(reader->Command("PING").value == "PONG");
 }
 
-void StreamOutputDeadline() {
+void StreamOutputDeadline(bool tls) {
     struct DeadlineLog : FeedDeliveryTestHook {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
@@ -344,7 +344,7 @@ void StreamOutputDeadline() {
         bool blocked = false;
     } log;
     AbortNotice notice;
-    Harness harness(false, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
     auto admin = harness.Connect();
     admin->Ok("CREATE TABLE t (n u8, data bytes(524288)) CHUNK 2 x 2");
     {
@@ -353,7 +353,7 @@ void StreamOutputDeadline() {
         value.push_back({"data", BytesValue{std::vector<std::uint8_t>(524288U, 0xA1)}});
         for (std::int64_t i = 0; i < 24; ++i) lease->store().SetBlock(2 * i, 0, value);
     }
-    Client slow(harness.port, false);
+    Client slow(harness.port, tls);
     slow.SetReceiveBuffer(1024);
     slow.Hello();
     FeedDeliveryTestAccess::SetObserverHook(harness.server(), &log);
@@ -834,10 +834,20 @@ void SwapStatement() {
     auto txn = harness.Connect();
     txn->Ok("BEGIN");
     assert(Number(txn->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 8U);
+    auto baseline = harness.Connect();
+    baseline->Ok("BEGIN READ ONLY");
+    const auto snapshot = baseline->Command("DESCRIBE t");
+    assert(Field(snapshot, "epoch").value == live && Number(Field(snapshot, "revision")) == acked);
+    assert(Number(baseline->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 8U);
     admin->Ok("SWAP TABLES t, t_restored");
     Error(txn->Command("SET BLOCK 0 0 IN t n = 9"), "CONFLICT");
     txn->Ok("ROLLBACK");
-    assert(Field(admin->Command("DESCRIBE t"), "epoch").value == restored);
+    const auto replacement = admin->Command("DESCRIBE t");
+    assert(Field(replacement, "epoch").value == restored);
+    assert(Number(Field(replacement, "version")) == Number(Field(snapshot, "version")));
+    const auto publish = baseline->Command("COMMIT");
+    Error(publish, "CONFLICT");
+    assert(publish.value.find("reason=table_changed") != std::string::npos);
     assert(Field(admin->Command("DESCRIBE t_restored"), "epoch").value == live);
     assert(Number(admin->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 7U);
     assert(Number(admin->Command("GET BLOCK 0 0 FROM t_restored").items.at(0)) == 8U);
@@ -945,13 +955,13 @@ int main() {
     std::cout << "restore, swap and rename protocol groups passed\n";
     StreamStopped(false, StopStream::kTimeout);
     SlowStreamProducerDoesNotSpendWriteDeadline();
-    StreamOutputDeadline();
     for (const bool tls : {false, true}) {
 #ifndef CHUNKDB_WITH_OPENSSL
         if (tls) continue;
 #endif
         CopyAndResync(tls); Rights(tls); Disconnect(tls); Shutdown(tls); TargetPolicy(tls); DropDuringListingAndPin(tls);
         StreamRoundTrip(tls);
+        StreamOutputDeadline(tls);
         StreamStopped(tls, StopStream::kCancel);
         StreamStopped(tls, StopStream::kKill);
         StreamStopped(tls, StopStream::kDisconnect);

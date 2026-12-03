@@ -1,20 +1,21 @@
 # Protocol in chunkdb
 
-A connection sends one CQL statement per line. Ordinary replies arrive in request order even when [requests are pipelined](protocol/reply-encoding.md#pipelined-replies).
+A chunkdb 2.0 connection starts with HELLO 3 and sends one CQL statement per line. Ordinary replies arrive in request order even when [requests are pipelined](protocol/reply-encoding.md#pipelined-replies).
 One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
-WATCH changes the connection into a push stream, where a successful ACK has no reply.
+WATCH changes the connection into a push stream, where a successful ACK has no reply. [Periodic slot ACK persistence](durability/slot-handoffs.md#periodic-acks) happens asynchronously. Retention defers a slot's loss decision during the bounded retry window for an ACK batch that failed before replacement.
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
-[CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
+[CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 
 ## Contents
 
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)
 - [HELLO capabilities](protocol/hello-features.md)
 - [Statement and reply deadlines](protocol/deadlines.md)
-- [Transaction protocol](protocol/transactions.md)
+- [Transaction protocol and write-table limit](protocol/transactions.md)
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
+- [Replication group membership and peer admission](protocol/replication-group.md)
 - <a name="wal-archive-restore"></a>[WAL archive restore](protocol/wal-archive-restore.md)
 - <a name="parameters"></a>[Parameters](protocol/parameters.md)
 - <a name="read-metadata"></a>[Read metadata](protocol/read-metadata.md)
@@ -24,7 +25,7 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - [SCAN CHUNKS and block selection](protocol/scan-chunks.md)
 - [Aggregate replies](protocol/aggregate.md)
 - <a name="block-batches"></a>[Block batches](protocol/block-batches.md)
-- <a name="block-lookups-by-value"></a>[Block lookups by value](protocol/secondary-indexes.md#block-lookups-by-value)
+- <a name="block-lookups-by-value"></a>[Block lookups by value, including transactions and read-only servers](protocol/secondary-indexes.md#block-lookups-by-value)
 - <a name="returning"></a>[RETURNING](protocol/returning.md)
 - <a name="write-tags"></a>[Write tags](protocol/write-tags.md)
 - <a name="messages"></a>[Messages](protocol/messages.md)
@@ -43,3 +44,4 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - [Disk-full replies](protocol/disk-full.md)
 - [Client URIs](protocol/client-uris.md)
 - <a name="connection-closing-replies"></a>[Connection-closing replies](protocol/connection-closing-replies.md)
+- [ENABLE FEATURE replies and error precedence](reference/tables/feature-activation.md)

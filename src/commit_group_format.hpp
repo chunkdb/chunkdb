@@ -3,9 +3,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/types.hpp"
@@ -111,6 +113,14 @@ struct CommitRecordHeader {
     friend bool operator==(const CommitRecordHeader&, const CommitRecordHeader&) = default;
 };
 
+using CommitJournalReader = std::function<void(std::uint64_t offset, std::span<std::uint8_t> bytes)>;
+
+// Returns the record-relative start of the later-framing search, if proved.
+// A corrected extent requires the complete original trailer. A torn trailer
+// requires agreement with the checked outer extent and every surviving byte.
+[[nodiscard]] std::optional<std::uint64_t> RecoverCommitDecisionBoundary(
+    std::array<std::uint8_t, kCommitRecordHeaderBytes> header, std::uint64_t available, const CommitJournalReader& read);
+
 struct CommitJournalContext {
     CommitGroupId directory_id{};
     CommitGroupId journal_id{};
@@ -175,6 +185,13 @@ struct CommitIdInventoryHeader {
 [[nodiscard]] std::vector<std::uint8_t> SerializeCommitGroupDecision(const CommitGroupDecision& decision);
 [[nodiscard]] CommitGroupDecision ParseCommitGroupDecision(
     std::span<const std::uint8_t> bytes, const CommitGroupId& expected_directory);
+// Reuse the decision member encoding in the private recovery catalogue. Its
+// enclosing scratch record supplies the checksum and the group context.
+void ValidateCommitGroupMember(const CommitGroupMember& member);
+[[nodiscard]] std::array<std::uint8_t, kCommitGroupMemberBytes> EncodeCommitGroupMember(
+    const CommitGroupMember& member, std::uint64_t ordinal);
+[[nodiscard]] CommitGroupMember DecodeCommitGroupMember(
+    std::span<const std::uint8_t, kCommitGroupMemberBytes> bytes, std::uint64_t ordinal);
 [[nodiscard]] std::array<std::uint8_t, kCommitReceiptBytes> SerializeCommitGroupReceipt(const CommitGroupReceipt& receipt);
 [[nodiscard]] CommitGroupReceipt ParseCommitGroupReceipt(
     std::span<const std::uint8_t> bytes, const CommitGroupId& expected_directory);

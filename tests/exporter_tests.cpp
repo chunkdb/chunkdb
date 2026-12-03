@@ -274,12 +274,24 @@ struct Fixture {
     }
 };
 
-// Bad flags end the exporter before it listens.
+// Help and bad flags end the exporter before it listens.
 void TestFlags(const std::string& exporter) {
     chunkdb::test::ScopedTempDir dir("chunkdb-exporter-flags");
     const auto log = dir.path() / "exporter.log";
     const auto password = dir.path() / "monitor.password";
     WriteFile(password, "secret\n");
+    {
+        Process process(exporter, {"--help"}, log);
+        assert(process.Wait() == 0);
+        const auto help = ReadFile(log);
+        assert(help.find("--uri <chunk[s]://[user@]host:port/> [--password-file <path>] [options]") != std::string::npos);
+        assert(help.find("Required only when the URI names a user.") != std::string::npos);
+        assert(help.find("--log-level <level>         info, warn or error (info).") != std::string::npos);
+    }
+    for (const char* level : {"info", "warn", "error"}) {
+        Process process(exporter, {"--log-level", level, "--help"}, log);
+        assert(process.Wait() == 0);
+    }
     const auto refused = [&](std::vector<std::string> arguments, int code, std::string_view message) {
         Process process(exporter, std::move(arguments), log);
         assert(process.Wait() == code);
@@ -288,6 +300,8 @@ void TestFlags(const std::string& exporter) {
     refused({}, 2, "--uri is required");
     refused({"--uri", "chunk://m:pw@127.0.0.1:4242/"}, 2, "must not carry a password");
     refused({"--uri", "chunk://m@127.0.0.1:4242/"}, 2, "--password-file is required");
+    refused({"--uri", "chunk://127.0.0.1:4242/", "--listen", "127.0.0.1"}, 2, "invalid --listen");
+    refused({"--uri", "chunk://127.0.0.1:4242/", "--password-file", password.string()}, 2, "--password-file needs a user");
     refused({"--uri", "chunk://m@127.0.0.1:4242/", "--password-file", (dir.path() / "missing").string()}, 2,
             "cannot open the password file");
     refused({"--uri", "chunk://m@127.0.0.1:4242/", "--password-file", password.string(), "--listen", "127.0.0.1"}, 2,
@@ -298,6 +312,7 @@ void TestFlags(const std::string& exporter) {
              "0.0.0.0:0"},
             1, "--allow-remote");
     refused({"--bogus"}, 2, "unknown option --bogus");
+    refused({"--log-level", "debug", "--help"}, 2, "invalid log level: debug");
     const auto shared = dir.path() / "shared.password";
     WriteFile(shared, "secret\n");
     std::filesystem::permissions(shared, std::filesystem::perms::group_read, std::filesystem::perm_options::add);

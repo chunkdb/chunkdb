@@ -59,6 +59,7 @@ struct SecondaryIndexTestAccess {
     static std::uint64_t GenerationOf(const SecondaryIndex& index, const ChunkCoord& coord) {
         return index.covers_.at(coord).generation;
     }
+    static std::size_t Covers(const SecondaryIndex& index) { return index.covers_.size(); }
 };
 
 struct TableIndexTestAccess {
@@ -75,8 +76,8 @@ struct TableIndexTestAccess {
         std::lock_guard lock(large->mutex);
         action();
     }
-    static void BeforeCacheWait(ChunkStore& store, const std::function<void()>* hook) {
-        store.cache_lock_wait_.before_wait_for_tests.store(hook, std::memory_order_release);
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
     }
     static void WithEvictionRegistry(ChunkStore& store, const std::function<void()>& action) {
         std::shared_lock registry(store.resources_->stores_mutex_);
@@ -96,6 +97,10 @@ struct TableIndexTestAccess {
     }
     static void CheckpointEvictedChunk(ChunkStore& store, const ChunkCoord& coord) {
         store.RunBackgroundCheckpoint(coord);
+    }
+    static std::weak_ptr<TableSecondaryIndexes> ReadOnlyIndexOwner(ChunkStore& store) {
+        const std::lock_guard lock(store.read_only_secondary_indexes_->mutex);
+        return store.read_only_secondary_indexes_->slots.front().owner;
     }
 };
 }  // namespace chunkdb
@@ -715,6 +720,34 @@ void ReadOnlyRunsSurviveWriterMerge() {
     assert(reader.Verify(before.Source()).empty());
     assert(reader.Open(after.Source()).rebuilt.empty());
     assert(Effective(reader).empty());
+}
+
+void ReadOnlyRunReservesCoverageBeforeAllocation() {
+    test::ScopedTempDir directory("chunkdb-secondary-index-cover-admission");
+    const ChunkLayout layout(Schema(), kBlocks, 1U << 20U);
+    const auto column = ColumnIndex(layout, "u");
+    const auto identity = Identity(1U);
+    Model model;
+    model.Write(layout, {0, 0, 0});
+    model.Write(layout, {1, 0, 0});
+    SecondaryIndex writer(directory.path(), layout, column, identity);
+    (void)writer.Open(model.Source());
+    const auto manifest = ReadIndexManifest(directory.path());
+    SecondaryIndex reader(directory.path(), layout, column, identity, true);
+    std::size_t reserved = 0U;
+    bool refused = false;
+    try {
+        reader.OpenPersisted(manifest, [&] {
+            if (reserved == 1U) throw IndexLookupBusyError("test exhausted cover budget", "index_resource");
+            ++reserved;
+        });
+    } catch (const IndexLookupBusyError& error) {
+        refused = std::string_view(error.reason()) == "index_resource";
+    }
+    assert(refused && reader.failed() && SecondaryIndexTestAccess::Covers(reader) == 1U);
+    reserved = 0U;
+    reader.OpenPersisted(manifest, [&] { ++reserved; });
+    assert(reserved == 2U && !reader.failed() && Same(Effective(reader), Expected(layout, column, 0U, model)));
 }
 
 // A failure after the manifest was replaced, before memory follows it, fails
@@ -1473,7 +1506,7 @@ void IndexedLookupDamageAndRecovery() {
         auto config = TableFixture::Config(directory.path(), 1024U);
         config.access_mode = AccessMode::kReadOnly;
         TableFixture readonly(config);
-        assert(readonly.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+        assert(readonly.Run(lookup) == expected);
         assert(readonly.Run(lookup + " ALLOW SCAN") == expected);
     }
     {
@@ -1495,6 +1528,258 @@ void IndexedLookupDamageAndRecovery() {
         assert(fixture.Run("DELETE BLOCK 1 0 FROM t").starts_with(":"));
         assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
     }
+}
+
+void ReadOnlySecondaryIndexRefreshAndRefusal() {
+    test::ScopedTempDir directory("chunkdb-read-only-secondary-index");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    TableFixture writer(config);
+    assert(writer.Run("CREATE TABLE t (n u16) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal', "
+        "checkpoint_updates = 1000") == "+OK\r\n");
+    assert(writer.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const auto lease = writer.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const auto slot = TableIndexDirectory(directory.path() / "tables" / "t", store.store_id(), 1U);
+    const auto manifest_path = SecondaryIndex::ManifestPath(slot);
+    const auto first_manifest = LoadFile(manifest_path);
+
+    config.access_mode = AccessMode::kReadOnly;
+    TableFixture reader(config);
+    const std::string lookup = "GET BLOCKS FROM t WHERE n = 7";
+    const std::string scan = "GET BLOCKS FROM t WHERE NOT (NOT (n = 7)) ALLOW SCAN";
+    const std::string rectangle = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
+    const auto first = reader.Run(lookup + " LIMIT 1");
+    const auto cursor_at = first.find("$5\r\nafter\r\n$");
+    assert(cursor_at != std::string::npos);
+    const auto cursor_start = first.find("\r\n", cursor_at + 12U) + 2U;
+    const auto cursor = first.substr(cursor_start, first.size() - cursor_start - 2U);
+    const auto initial = reader.Run(lookup);
+    assert(initial.starts_with("%3\r\n$4\r\nrows\r\n*2\r\n") && initial == reader.Run(scan));
+    assert(reader.Run(rectangle) == writer.Run(rectangle));
+    assert(reader.Run("GET BLOCKS FROM t WHERE n IS NULL").find("reason=no_index") != std::string::npos);
+    assert(reader.Run("SET BLOCK 0 0 IN t n = 8").starts_with("-ERR"));
+
+    assert(writer.Run("DELETE BLOCK 0 0 FROM t").starts_with(":"));
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(writer.Run("SET BLOCK 8 0 IN t n = 7").starts_with(":"));
+    assert(LoadFile(manifest_path) == first_manifest);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(reader.Run(rectangle).find("reason=index_unavailable") != std::string::npos);
+    const auto current = reader.Run(scan);
+    assert(current != initial && current == reader.Run(lookup + " ALLOW SCAN"));
+    assert(reader.Run(rectangle + " ALLOW SCAN") == writer.Run(rectangle));
+    assert(reader.Run(lookup + " ALLOW SCAN AFTER '" + cursor + "'").find("reason=index_unavailable") != std::string::npos);
+
+    store.CheckpointForTests(0, 0);
+    const auto new_manifest = LoadFile(manifest_path);
+    assert(new_manifest != first_manifest);
+    assert(reader.Run(lookup) == current && reader.Run(rectangle) == writer.Run(rectangle));
+
+    // Race another writer publication against candidate recheck on the open reader.
+    struct Interleave final : CommandEngineTestHook {
+        explicit Interleave(TableFixture& writer) : writer(writer) {}
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kBeforeIndexedBlockRecheck)
+                assert(writer.Run("SET BLOCK 12 0 IN t n = 7").starts_with(":"));
+        }
+        TableFixture& writer;
+    } interleave(writer);
+    reader.engine.SetHookForTests(&interleave);
+    assert(reader.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
+    reader.engine.SetHookForTests(nullptr);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    store.CheckpointForTests(3, 0);
+    const auto latest = reader.Run(lookup);
+    assert(latest.starts_with("%3\r\n$4\r\nrows\r\n*3\r\n") && latest == reader.Run(scan));
+
+    std::map<std::filesystem::path, std::vector<std::uint8_t>> original;
+    for (const auto& file : Files(slot)) original.emplace(file, LoadFile(slot / file));
+    const auto ready = ParseIndexManifest(original.at("manifest"));
+    assert(!ready.runs.empty());
+    const auto run = SecondaryIndex::RunPath(slot, ready.runs.front().generation);
+    auto damaged = original.at(run.filename());
+    damaged.front() ^= 1U;
+    // Keep the warm reader's manifest unchanged while replacing a listed file.
+    AtomicWrite(run, damaged, true, true);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(reader.Run(lookup + " ALLOW SCAN") == latest && LoadFile(run) == damaged);
+    AtomicWrite(run, original.at(run.filename()), true, true);
+    assert(reader.Run(lookup) == latest);
+
+    if (kFailpointsCompiled) {
+        {
+            txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_LOOKUP_READ_EIO_ONCE", "1");
+            assert(reader.Run(lookup).starts_with("-ERR INVALID_ARGUMENT reason=index_unavailable "));
+        }
+        assert(reader.Run(lookup) == latest);
+        {
+            txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_LOOKUP_READ_EIO_ONCE", "1");
+            assert(reader.Run(lookup + " ALLOW SCAN") == latest);
+        }
+        {
+            txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_LOOKUP_OPEN_EMFILE_ONCE", "1");
+            assert(reader.Run(lookup + " ALLOW SCAN").starts_with("-ERR BUSY reason=index_resource "));
+        }
+    }
+
+    auto building = ready;
+    building.state = IndexState::kBuilding;
+    AtomicWrite(manifest_path, SerializeIndexManifest(building), true, true);
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(reader.Run(lookup + " ALLOW SCAN") == latest);
+    assert(LoadFile(manifest_path) == SerializeIndexManifest(building));
+    assert(std::filesystem::remove(manifest_path));
+    assert(reader.Run(lookup).find("reason=index_unavailable") != std::string::npos);
+    assert(!std::filesystem::exists(manifest_path));
+    AtomicWrite(manifest_path, original.at("manifest"), true, true);
+    assert(reader.Run(lookup) == latest);
+    assert(Files(slot).size() == original.size());
+    for (const auto& [file, bytes] : original) assert(LoadFile(slot / file) == bytes);
+}
+
+void ReadOnlyIndexWaitsForManifestRecovery() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-read-only-index-uncertain");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    TableFixture writer(config);
+    assert(writer.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(writer.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    config.access_mode = AccessMode::kReadOnly;
+    TableFixture reader(config);
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    assert(reader.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    assert(writer.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    assert(reader.Run("GET BLOCK 4 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
+    {
+        const auto lease = writer.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        const auto slot = TableIndexDirectory(store.data_dir(), store.store_id(), 1U);
+        const auto path = SecondaryIndex::ManifestPath(slot);
+        const auto before = LoadFile(path);
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
+        bool failed = false;
+        try { store.CheckpointForTests(1, 0); }
+        catch (const std::runtime_error&) { failed = true; }
+        assert(failed && LoadFile(path) != before);
+    }
+    assert(reader.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
+    assert(reader.Run(lookup + " ALLOW SCAN").starts_with("-ERR BUSY reason=index_changed "));
+    assert(writer.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(reader.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+}
+
+void ReadOnlyIndexRecheckWhileWriterIsPublishing() {
+    test::ScopedTempDir directory("chunkdb-read-only-index-recheck-odd");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    TableFixture writer(config);
+    assert(writer.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(writer.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const auto lease = writer.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    config.access_mode = AccessMode::kReadOnly;
+    TableFixture reader(config);
+    const std::string lookup = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
+    const auto expected = reader.Run(lookup);
+    assert(expected.starts_with("*1\r\n"));
+    struct Recheck final : CommandEngineTestHook {
+        explicit Recheck(ChunkStore& store) : store(store) {}
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kBeforeIndexedBlockRecheck) return;
+            start.count_down();
+            assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+        }
+        ChunkStore& store;
+        std::latch start{1};
+    } recheck(store);
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    auto checkpoint = std::async(std::launch::async, [&] {
+        recheck.start.wait();
+        store.CheckpointForTests(0, 0);
+    });
+    reader.engine.SetHookForTests(&recheck);
+    const auto reply = reader.Run(lookup);
+    assert((store.SnapshotGenerationForTests() & 1U) != 0U);
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    checkpoint.get();
+    reader.engine.SetHookForTests(nullptr);
+    assert(reply.starts_with("-ERR BUSY reason=index_changed "));
+    const auto indexed = reader.Run(lookup);
+    assert(indexed.starts_with("*1\r\n") &&
+        indexed == reader.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE NOT (NOT (n = 7)) ALLOW SCAN"));
+}
+
+void ReadOnlyIndexCacheAdmitsAndEvictsAcrossTables() {
+    const auto handles = ReadOnlyIndexHandleLimit();
+    if (handles < 2U) return;
+    test::ScopedTempDir directory("chunkdb-read-only-index-cache");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    TableFixture writer(config);
+    const auto name = [](std::size_t slot) { return "t" + std::to_string(slot); };
+    for (std::size_t slot = 0U; slot < handles; ++slot) {
+        const auto table = name(slot);
+        // The online builder can see a resident WAL batch. The read-only
+        // reader needs the producing chunk revision in the WAL on disk.
+        assert(writer.Run("CREATE TABLE " + table + " (n u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'") == "+OK\r\n");
+        assert(writer.Run("SET BLOCK 0 0 IN " + table + " n = 7").starts_with(":"));
+        assert(writer.Run("CREATE INDEX by_n ON " + table + " (n)") == "+OK\r\n");
+        const auto root = directory.path() / "tables" / table;
+        const auto index = TableIndexDirectory(root, writer.catalog->Require(table)->store_id(), 1U);
+        assert(ReadIndexManifest(index).runs.size() == 1U);
+    }
+    config.access_mode = AccessMode::kReadOnly;
+    TableFixture reader(config);
+    const auto query = [&](std::size_t slot) { return "GET BLOCKS FROM " + name(slot) + " WHERE n = 7"; };
+    const auto require_row = [&](std::size_t slot) {
+        const auto reply = reader.Run(query(slot));
+        if (!reply.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n")) {
+            std::fprintf(stderr, "expected one indexed row for %s, got %s", name(slot).c_str(), reply.c_str());
+            assert(false);
+        }
+    };
+    const auto owner = [&](std::size_t slot) {
+        const auto lease = reader.catalog->Require(name(slot))->Acquire();
+        assert(lease);
+        return TableIndexTestAccess::ReadOnlyIndexOwner(lease->store());
+    };
+    // Leave one descriptor for the metadata/identity probe, then pin all
+    // the run descriptors so another table cannot reclaim an idle entry.
+    const auto last = handles - 1U;
+    std::vector<std::shared_ptr<TableSecondaryIndexes>> pinned;
+    for (std::size_t slot = 0U; slot < last; ++slot) {
+        require_row(slot);
+        pinned.push_back(owner(slot).lock());
+        assert(pinned.back());
+    }
+    assert(reader.Run(query(last)).starts_with("-ERR BUSY reason=index_resource "));
+    const auto first = owner(0U);
+    pinned.clear();
+    require_row(last);
+    assert(first.expired());
+    if (last > 1U) assert(!owner(1U).expired());
+    const auto retired = owner(last);
+    assert(!retired.expired());
+    // Observe the durable definition removal before the writer retires its
+    // slot directory. This isolates cache retirement from filesystem rename
+    // rules for directories with outstanding handles.
+    const auto root = directory.path() / "tables" / name(last);
+    const auto manifest_path = StoreManifestPath(root);
+    const auto original = LoadFile(manifest_path);
+    auto definition_removed = ReadStoreManifest(root);
+    assert(definition_removed && definition_removed->indexes.size() == 1U);
+    definition_removed->indexes.clear();
+    definition_removed->features.incompat &= ~kFeatureSecondaryIndexes;
+    AtomicWrite(manifest_path, SerializeStoreManifest(*definition_removed), true, true);
+    assert(reader.Run(query(last)).starts_with("-ERR INVALID_ARGUMENT reason=index_unavailable "));
+    assert(retired.expired());
+    AtomicWrite(manifest_path, original, true, true);
+    assert(writer.Run("DROP INDEX by_n ON " + name(last)) == "+OK\r\n");
 }
 
 void IndexedLookupTransientOpenFailure() {
@@ -1540,12 +1825,19 @@ void IndexedLookupConcurrentPublication() {
     } hook{fixture.engine, writer};
     fixture.engine.SetHookForTests(&hook);
     const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    const std::string rectangle = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
     assert(fixture.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
-    assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7")
-        .starts_with("-ERR BUSY reason=index_changed "));
+    assert(fixture.Run(rectangle).starts_with("-ERR BUSY reason=index_changed "));
+    for (const auto* hello : {"HELLO 3\r\n", "HELLO 3 WITH block_value_lookup=false\r\n"}) {
+        SessionState reader;
+        assert(fixture.engine.Execute(reader, hello).starts_with("%"));
+        assert(fixture.engine.Execute(reader, rectangle + "\r\n").starts_with("*"));
+        assert(fixture.engine.Execute(reader, rectangle + " ALLOW SCAN\r\n")
+            .starts_with("-ERR BUSY reason=index_changed "));
+    }
     fixture.engine.SetHookForTests(nullptr);
-    assert(hook.writes == 2U);
-    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    assert(hook.writes == 4U);
+    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*5\r\n"));
 }
 
 void IndexedLookupChunkReadBound() {
@@ -1563,6 +1855,18 @@ void IndexedLookupChunkReadBound() {
     const auto start = first.find("\r\n", prefix.size()) + 2U;
     const auto cursor = first.substr(start, first.size() - start - 2U);
     assert(fixture.Run(lookup + " AFTER '" + cursor + "'").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:64\r\n:0\r\n:1\r\n"));
+
+    const std::string at_limit = "GET BLOCKS 0 0 TO 63 0 FROM t WHERE ";
+    const std::string over_limit = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE ";
+    for (const auto* begin : {"BEGIN", "BEGIN READ ONLY"}) {
+        assert(fixture.Run(begin) == "+OK\r\n");
+        const auto indexed = fixture.Run(at_limit + "v = 1");
+        assert(indexed.starts_with("*64\r\n") && indexed == fixture.Run(at_limit + "NOT (NOT (v = 1)) ALLOW SCAN"));
+        assert(fixture.Run(over_limit + "v = 1").starts_with("-ERR INVALID_ARGUMENT reason=index_candidate_limit "));
+        const auto scanned = fixture.Run(over_limit + "v = 1 ALLOW SCAN");
+        assert(scanned.starts_with("*65\r\n") && scanned == fixture.Run(over_limit + "NOT (NOT (v = 1)) ALLOW SCAN"));
+        assert(fixture.Run("ROLLBACK") == "+OK\r\n");
+    }
 }
 
 void IndexedLookupCandidateBounds() {
@@ -1592,6 +1896,19 @@ void IndexedLookupCandidateBounds() {
         const auto second = fixture.Run(query + " AFTER '" + cursor + "'");
         assert(second.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:63\r\n:64\r\n:1\r\n"));
         assert(second.find("#f\r\n") != std::string::npos);
+    }
+    for (const auto* begin : {"BEGIN", "BEGIN READ ONLY"}) {
+        assert(fixture.Run(begin) == "+OK\r\n");
+        assert(fixture.Run(indexed).starts_with("-ERR INVALID_ARGUMENT reason=index_candidate_limit "));
+        const auto first = fixture.Run(indexed + " ALLOW SCAN");
+        constexpr std::string_view prefix = "%3\r\n$4\r\nrows\r\n*0\r\n$4\r\nmore\r\n#t\r\n$5\r\nafter\r\n$";
+        assert(first.starts_with(prefix) && first == fixture.Run(scan));
+        const auto start = first.find("\r\n", prefix.size()) + 2U;
+        const auto after = " AFTER '" + first.substr(start, first.size() - start - 2U) + "'";
+        assert(fixture.Run(indexed + after).starts_with("-ERR INVALID_ARGUMENT reason=no_index "));
+        const auto second = fixture.Run(indexed + " ALLOW SCAN" + after);
+        assert(second.starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:63\r\n:64\r\n:1\r\n") && second == fixture.Run(scan + after));
+        assert(fixture.Run("ROLLBACK") == "+OK\r\n");
     }
     const std::string rect = "GET BLOCKS 0 0 TO 1024 64 FROM t WHERE v = 1 AND marker = 1";
     assert(fixture.Run(rect).find("reason=index_candidate_limit") != std::string::npos);
@@ -2030,8 +2347,10 @@ void DropCancelsColdIndexLoad() {
     locked.wait();
     std::promise<void> waiting;
     auto registered = waiting.get_future();
-    const std::function<void()> hook = [&] { waiting.set_value(); };
-    TableIndexTestAccess::BeforeCacheWait(*store, &hook);
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiting.set_value();
+    };
+    TableIndexTestAccess::SetCacheLockHook(*store, &hook);
     SessionState builder;
     assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
     auto create = std::async(std::launch::async,
@@ -2043,7 +2362,7 @@ void DropCancelsColdIndexLoad() {
     blocker.join();
     assert(drop.get() == "+OK\r\n");
     assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
-    TableIndexTestAccess::BeforeCacheWait(*store, nullptr);
+    TableIndexTestAccess::SetCacheLockHook(*store, nullptr);
     assert(contended && cancelled_while_locked);
     assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
 }
@@ -2224,13 +2543,15 @@ void OnlineIndexBuildKeepsTransactionSnapshot() {
     assert(fixture.engine.Execute(writer, "HELLO 3\r\n").starts_with("%"));
     assert(fixture.engine.Execute(writer, "SET BLOCK 0 0 IN t n = 9\r\n").starts_with(":"));
     assert(fixture.engine.Execute(writer, "SET BLOCK 8 0 IN t n = 7\r\n").starts_with(":"));
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    assert(fixture.Run(lookup).starts_with("-ERR INVALID_ARGUMENT reason=no_index "));
     assert(fixture.engine.Execute(writer, "CREATE INDEX idx ON t (n)\r\n") == "+OK\r\n");
 
-    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
-    assert(fixture.Run(lookup).find("reason=index_unavailable") != std::string::npos);
-    assert(fixture.Run(lookup + " ALLOW SCAN").starts_with(
-        "%3\r\n$4\r\nrows\r\n*2\r\n*3\r\n:0\r\n:0\r\n:7\r\n*3\r\n:4\r\n:0\r\n:7\r\n"));
-    assert(fixture.engine.Execute(writer, lookup + "\r\n").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:8\r\n:0\r\n:7\r\n"));
+    const std::string terminal = "$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n";
+    const auto snapshot = "%3\r\n$4\r\nrows\r\n*2\r\n*3\r\n:0\r\n:0\r\n:7\r\n*3\r\n:4\r\n:0\r\n:7\r\n" + terminal;
+    assert(fixture.Run(lookup) == snapshot);
+    assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE NOT (NOT (n = 7)) ALLOW SCAN") == snapshot);
+    assert(fixture.engine.Execute(writer, lookup + "\r\n") == "%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:8\r\n:0\r\n:7\r\n" + terminal);
     assert(fixture.Run("ROLLBACK") == "+OK\r\n");
 }
 
@@ -2870,6 +3191,7 @@ int main(int argc, char** argv) {
         run("RemovedEntriesFollowSnapshots", RemovedEntriesFollowSnapshots);
         run("ReinsertedEntriesVerifyAcrossSnapshots", ReinsertedEntriesVerifyAcrossSnapshots);
         run("ReadOnlyRunsSurviveWriterMerge", ReadOnlyRunsSurviveWriterMerge);
+        run("ReadOnlyRunReservesCoverageBeforeAllocation", ReadOnlyRunReservesCoverageBeforeAllocation);
         run("FailedPublicationFailsClosed", FailedPublicationFailsClosed);
         run("TransientManifestReplacement", TransientManifestReplacement);
     }
@@ -2885,6 +3207,14 @@ int main(int argc, char** argv) {
         run("IndexedLookupTransientOpenFailure", IndexedLookupTransientOpenFailure);
         run("IndexedLookupConcurrentPublication", IndexedLookupConcurrentPublication);
         run("IndexedLookupChunkReadBound", IndexedLookupChunkReadBound);
+    }
+    if (all || group == "read_only") {
+        run("ReadOnlySecondaryIndexRefreshAndRefusal", ReadOnlySecondaryIndexRefreshAndRefusal);
+        run("ReadOnlyIndexWaitsForManifestRecovery", ReadOnlyIndexWaitsForManifestRecovery);
+        run("ReadOnlyIndexRecheckWhileWriterIsPublishing", ReadOnlyIndexRecheckWhileWriterIsPublishing);
+    }
+    if (all || group == "read_only_cache") {
+        run("ReadOnlyIndexCacheAdmitsAndEvictsAcrossTables", ReadOnlyIndexCacheAdmitsAndEvictsAcrossTables);
     }
     if (all || group == "writes") {
         run("UpgradePreservesForeignIndexDirectories", UpgradePreservesForeignIndexDirectories);

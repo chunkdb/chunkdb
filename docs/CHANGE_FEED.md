@@ -42,7 +42,7 @@ A change carries before and after rows, the writing user and the commit time. An
 
 A position pairs a table epoch with an unsigned revision. Revisions can have gaps. Recreating or restoring a table gives it a new epoch. RENAME keeps the epoch, and SWAP moves it with the data. Pass the position of your last applied event to `WATCH world AFTER <epoch> <revision>`. The CLI uses `--after "$epoch:$revision"`.
 
-Ordinary watches replay only retained live history. After restart, the reopened table's completed position is the live resume point, with a restored fork eligible when the server can prove its prefix is complete. Backups preserve state at the cut and omit catch-up history. A resync push means the position cannot be continued. It carries the immediate parent epoch and fork revision for a restored table.
+Ordinary watches replay only retained live history. After restart, the reopened table's completed position is the live resume point, with a restored fork eligible when the server can prove its prefix is complete. Backups preserve state at the cut and omit catch-up history. A resync push means the position cannot be continued. It carries the immediate parent epoch and fork revision when the table has lineage. An area restore that drops chunk state keeps this lineage for diagnostics and requires consumers from the backed-up epoch to rebuild.
 
 Create the slot before the changes you want to retain. Creating or dropping a slot requires table ADMIN. With SCRAM, the creator owns the slot by default. Watching another user's slot requires READ on the table and ADMIN on `*`.
 

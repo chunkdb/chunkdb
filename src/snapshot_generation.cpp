@@ -770,18 +770,19 @@ bool TryParseSnapshotGenerationRecord(
 }
 
 ChunkStore::SnapshotGenerationWriteGuard::SnapshotGenerationWriteGuard(
-    ChunkStore* store, std::span<const ChunkCoord> coordinates)
+    ChunkStore* store, std::span<const ChunkCoord> coordinates, Scope scope)
     : store_(store),
       nested_on_same_thread_(
           std::find(
               g_snapshot_write_stack.begin(),
               g_snapshot_write_stack.end(),
-              store_) != g_snapshot_write_stack.end()) {
+              store_) != g_snapshot_write_stack.end()),
+      scope_(scope) {
     g_snapshot_write_stack.push_back(store_);
     try {
         store_->BeginSnapshotGenerationWrite();
         try {
-            store_->snapshot_generation_mapping_->RecordCoordinates(coordinates);
+            if (scope_ == Scope::kChunkArtifacts) store_->snapshot_generation_mapping_->RecordCoordinates(coordinates);
         } catch (...) {
             // No artifact was touched by this guard. Balance its acquired
             // writer count without claiming a successful publication.
@@ -797,7 +798,7 @@ ChunkStore::SnapshotGenerationWriteGuard::SnapshotGenerationWriteGuard(
 ChunkStore::SnapshotGenerationWriteGuard::~SnapshotGenerationWriteGuard() {
     if (!finished_) {
         store_->AbandonSnapshotGenerationWrite(
-            !nested_on_same_thread_);
+            !nested_on_same_thread_ || scope_ == Scope::kIndexManifest);
         g_snapshot_write_stack.pop_back();
     }
 }
@@ -811,7 +812,7 @@ void ChunkStore::SnapshotGenerationWriteGuard::Finish() {
     store_->FinishSnapshotGenerationWrite();
 }
 
-void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
+std::uint64_t ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     (void)store_preexisting;
     snapshot_generation_path_ =
         data_dir_ / std::string(kSnapshotGenerationFile);
@@ -855,7 +856,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
                     "be recovering it, so try again, and with no writer running open it read-write once to recover it");
             }
         }
-        return;
+        return persisted;
     }
     if (persisted >
         std::numeric_limits<std::uint64_t>::max() - 2U) {
@@ -899,6 +900,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     snapshot_generation_record_seen_ = true;
     CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+    return persisted;
 }
 
 void ChunkStore::FinishSnapshotGenerationRecovery() {

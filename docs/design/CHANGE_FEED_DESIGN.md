@@ -25,6 +25,7 @@ Its connection closes, releasing its charges at once, when no byte of its queued
 A watch waiting for the pool sends no progress, and reads no ACK while more than its share of a pool frame is unsent.
 Only the catch-up worker charges either counter; while waiting, only frames within a share and the head of the pool queue keep their encoded form.
 Within-share slot output and receipts use another table counter bounded by the budget, so a pending large frame never delays them.
+The catch-up worker wakes the socket thread as soon as it fills an empty slot queue. Several ready pushes can share that wake while the worker fills the queue within the watch's share. Later table admission or WAL replay can wait while the socket sends queued pushes. A socket turn writes up to 64 KiB for a slot, with at most 64 frames in a plain scatter write or 64 TLS calls. A partial write leaves the suffix registered for writing and advances the ACK bound only through complete eligible frames. CHUNKS retains its lag-driven merge.
 Write captures evict the oldest retained changes before they are refused, so only readers below the evicted floor resync.
 An admitted frame remains valid when output shares change, and teardown releases ownership before rewatch.
 
@@ -33,6 +34,12 @@ An admitted frame remains valid when output shares change, and teardown releases
 Activation drains table work and syncs an exact pre-slot baseline before persisting its initial frontier.
 Checkpoint durably links the old base image, publishes the new live image and archives the complete WAL instead of deleting it.
 Catch-up replays archive/live prefixes through the durable frontier and follows rollback decisions, merging transaction frames and historical schemas.
+Replay orders ready WAL cursors by revision and then by cursor order, so a transaction still merges its chunks in the same order. On the retained block-row path, it skips value decoding when presence, fixed fields and variable storage prove the row is equal.
+Two archive-opening threads take discovery requests in request order and wake the catch-up worker when a reader is ready. Requests carry the table, slot name and start position without holding a watch claim. The reader pins its captured durable prefix during discovery. The catch-up worker checks the claim before using the opened reader. Cursor generation matching during capture uses an index keyed by chunk and first revision.
+When a slot watch finishes, the catch-up worker releases its claim and hands its live subscription to the archive-opening threads for destruction. Those threads wait for any active discovery on that table before taking exclusive admission for subscription cleanup. A disconnect can finish while discovery still holds a table lease.
+A replay pass releases its retention pin after its last WAL read. While the watch is below its live join point, a separate cache keeps chunk generations, their offsets and their reconstructed states across passes, including when a chunk has no changes in a pass. A cache hit resumes the same generation at its saved offset. All slot watches on a table share a separate allowance of one feed buffer for cached states. When a state cannot obtain credit, replay reconstructs that generation when needed.
+A catch-up turn budgets 64 steps and 64 WAL frames, with a 250 µs deadline checked between pre-start frames and every eight other steps. A budget stop explicitly requeues the watch, even if it scanned only frames at or before its start and has no output. Ready watches are served in turn before a yield resumes. Each chunk can reconstruct its earlier frames using one open handle within its turn. A delivered revision is read as a unit across its WAL frames. A filesystem read or an individual revision can exceed the time target.
+For a captured live WAL, the reader can use the live name when its generation's base descriptor is absent before and after opening. Checkpoint publishes that descriptor before moving the old WAL. A reader still resolves an archive when the descriptor exists or the live name disappears, and the retention pin keeps the old archive available.
 Immutable archive truncation and damage in a completed live prefix are errors; ordinary torn crash tails are excluded during validation.
 Boundary publication tokens prevent delayed catch-up seeding from replacing newer chunk observations.
 Readers pin retention through store reopen; files permit delete sharing on Windows.
@@ -50,6 +57,13 @@ These C++ interfaces are internal and are outside the public compatibility promi
 ## Acknowledgement persistence
 
 Eligible ACKs share a table batch persisted at most every 100 ms.
+Delivery turns stage each new accepted position once. The table's frontier worker persists the periodic batch and handles retention. The ACK check deadline survives worker restarts. A definite failure before replacement starts a one-second retry window for pending ACKs and defers loss decisions for affected slots. Further failures and worker restarts leave that deadline in effect. The first worker pass at or after the deadline fences the store if the deferred ACKs are still unresolved. Ambiguous publication fences the store immediately. Reclamation uses saved positions throughout.
 UNWATCH persists its own eligible ACK before replying, syncing its position first when necessary.
 An already admitted change remains deliverable after a later limit reduction.
 New admission waits until charged output fits the current table budget.
+
+## Slot delivery cost
+
+An unfiltered change requires one delivery per slot. The live sender decodes and encodes its retained entry once. Each slot checks its claim and frontier through a table lease, and its slot record lookup takes `O(log S)` comparisons for `S` slots using an in-memory name index. A frontier pass runs on the table worker at `--slot-sync-ms` (100 ms by default), flushes pending WAL batches, syncs the captured prefix and persists the frontier. Retention may scan the slot records and archived segments. A socket push performs no WAL sync.
+
+A watch below the live ring opens a reader through one captured durable frontier. Opening can seed cold WAL boundaries and list archive segments. The merge heap costs `O(log C)` per advancing cursor among `C` WAL segments. Each lagging slot still reads and decodes its own changes. Cache misses replay earlier frames to reconstruct each chunk's state.

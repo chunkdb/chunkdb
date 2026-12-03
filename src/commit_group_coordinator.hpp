@@ -1,14 +1,22 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <string_view>
 
 #include "commit_group_journal.hpp"
+#include "commit_group_recovery.hpp"
 #include "commit_owner_artifact_io.hpp"
 
 namespace chunkdb {
 
 class ProcessLock;
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetRecoveryObservationJournalRecheckObserverForTests(std::function<void()> observer);
+void SetRecoveryCoordinateReplayObserverForTests(std::function<void(const CommitGroupMember&)> observer);
+#endif
 
 // A staged ACTIVE root object that names an empty journal generation; never canonical.
 struct CommitGroupActivation {
@@ -21,11 +29,21 @@ struct CommitGroupSelection {
     CommitJournalInventoryArtifact journal;
     CommitIdInventoryArtifact ids;
     CommitJournalScan scan;
+    CommitOwnerCounterProof counter{};
 };
 
 struct CommitGroupLiveWalInventory {
     CommitOwnerObjectRef owner{};
     crypto::Sha256Digest bindings{};
+};
+
+struct CommitGroupRecoveryInputs {
+    CommitGroupLiveWalInventory wals{};
+    crypto::Sha256Digest journal_binding{};
+    CommitJournalCut journal_certified{};
+    std::uint64_t journal_complete_bytes = kCommitJournalHeaderBytes;
+    std::uint64_t journal_measured_bytes = kCommitJournalHeaderBytes;
+    CommitOwnerCounterProof counter{};
 };
 
 // The lazy owner of one data directory's or standalone store's commit group
@@ -54,13 +72,67 @@ class CommitGroupCoordinator {
     // store. The caller must own exclusive writer admission, with metadata
     // recovery complete and table opens and mutations excluded. Visitors
     // collect private facts only and discard all of them on refusal. Each
-    // WAL's frame visits precede its WAL visit. Journal, history-only epochs
-    // and rollback evidence need separate admission before repair.
+    // WAL's frame visits and its pathname and extent checks precede its WAL
+    // visit. The optional table visitor receives the checked epoch and managed
+    // name (empty for standalone). Byte binding and inventory revalidation follow. Journal,
+    // history-only epochs and rollback evidence need separate admission before repair.
     CommitGroupLiveWalInventory DiscoverLiveWals(const CommitGroupWalFrameVisitor& visit_frame,
-        const CommitGroupLiveWalVisitor& visit_wal) const;
+        const CommitGroupLiveWalVisitor& visit_wal, const CommitGroupLiveTableVisitor& visit_table = {}) const;
     // Recheck the complete live namespace immediately before admitting a plan.
     // The same exclusive writer and quiescence must extend through its use.
     void ValidateLiveWalInventory(const CommitGroupLiveWalInventory& inventory) const;
+
+    // Stream the selected journal, then the managed live WALs, under the same
+    // quiescent exclusive writer and canonical ACTIVE root. Visitors keep only
+    // private facts and discard them all if any part of discovery refuses.
+    // The result does not admit membership, coverage, replay or repair.
+    [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryInputs(const CommitJournalVisitor& visit_record,
+        const CommitGroupWalFrameVisitor& visit_frame, const CommitGroupLiveWalVisitor& visit_wal) const;
+    // Recheck the native inputs before using those facts in plan admission.
+    // The original exclusive writer and quiescence must extend through use.
+    void ValidateRecoveryInputs(const CommitGroupRecoveryInputs& inputs) const;
+
+    // Bind exact decision ordinals to the discovered live WAL frames, and
+    // stream the evidence still needed by whole-group planning. The caller
+    // retains exclusive quiescence and revalidates the inputs before admission.
+    [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryMembership(const CommitGroupRecoveryVisitors& visits) const;
+
+    // Under the same exclusive quiescence as discovery, verify the selected
+    // changed member's canonical rollback anchor and any certified WAL prefix.
+    // The caller supplies a managed table name from the native inventory (or
+    // an empty name for standalone). The file context must match the epoch.
+    // These checks grant no replay or repair rights. The planner must retain
+    // the observation and revalidate the native sources before admission.
+    [[nodiscard]] CommitGroupRecoveryNativeProofs VerifyRecoveryNativeProofs(
+        std::string_view table, const CommitGroupMember& member) const;
+
+    // Under exclusive quiescence, verify one selected checkpoint leaf, its
+    // native artifact and its covered and producer links to original decisions
+    // and matching owner edges. Directory-wide closure and WAL replay are separate.
+    [[nodiscard]] std::optional<CommitOwnerCoverageValue> VerifyRecoveryCoverage(
+        std::string_view table, const CommitOwnerCoverageKey& key) const;
+
+    // Verify both directions of all selected producer and covered owner edges
+    // under one ACTIVE root and exclusive quiescence. This is a metadata
+    // check, independent of native producing artifacts and group outcomes.
+    void VerifyRecoveryCoverageOwnership() const;
+
+    // Check all selected native checkpoint artifacts and their group links
+    // under one ACTIVE root and exclusive quiescence. A complete-coverage
+    // claim requires a checkpoint proof for every nonzero member.
+    void VerifyRecoveryCheckpointCoverage() const;
+
+    // With exclusive quiescence, bind the selected capsule to its decision in
+    // the certified journal or a selected immutable seal. A missing group or a
+    // member requiring no capsule returns none.
+    [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(const CommitOwnerMemberKey& key) const;
+
+    // Also checks the selected native source. WAL dependency replay requires
+    // earlier certified decisions with only changed members, all live in
+    // managed tables, and transaction IDs within the admitted reservation.
+    // A catalog caller supplies the name of the observed table.
+    [[nodiscard]] std::optional<CommitOwnerObservation> VerifyRecoveryObservation(
+        std::string_view table, const CommitOwnerMemberKey& key) const;
 
     // Installs or re-syncs the fixed generation-one INACTIVE root. Only
     // creation and ENABLE FEATURE may call this, before their manifest claims
@@ -77,6 +149,19 @@ class CommitGroupCoordinator {
     void ValidateActivation(const CommitGroupActivation& candidate) const;
 
   private:
+    [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
+        const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
+    void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;
+    void RecheckCounter(const CommitOwnerRoot& root, const CommitOwnerCounterProof& expected) const;
+    void WithCoverageDecisions(const CommitOwnerRoot& root,
+        const std::function<void(const CommitOwnerDecisionProof&)>& verify) const;
+    void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
+        const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
+        const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;
+    [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
+        const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
+    [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
+        const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     CommitOwnerScope scope_;
     bool writable_ = false;
     CommitOwnerArtifactIo io_;

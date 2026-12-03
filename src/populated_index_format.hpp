@@ -42,6 +42,9 @@ inline constexpr std::string_view kChunkCountExtension = ".count";
 [[nodiscard]] bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* coord);
 [[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
     const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
+// The same record from a stream at its first byte; the stream must end after it.
+[[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(std::istream& input,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header);
 [[nodiscard]] ChunkIndexHeader ParseChunkIndexHeader(
@@ -92,6 +95,12 @@ struct IndexInventoryEntry {
     std::uint64_t replacement_bytes = 0;
     crypto::Sha256Digest replacement_sha256{};
 };
+
+// Read a stream bounded to the committed cut. Checks every record's encoding
+// and the selected coordinate's transitions while retaining only that history's
+// latest record and empty boundary. A forget record remains a distinct boundary.
+[[nodiscard]] std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(
+    std::istream& input, std::uint64_t committed_bytes, const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
 
 // Hash exact borrowed bytes with fixed storage; structure/context admission is
 // separate. The stream starts at zero and must end at the measured extent.

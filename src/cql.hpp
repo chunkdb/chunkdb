@@ -408,6 +408,13 @@ struct SwapTables {
 };
 struct ShowMetrics {};
 struct ShowStatus {};
+struct ShowReplicationGroup {};
+struct ReplicationHello {
+    std::string group;
+    std::string member;
+    std::string genesis;
+    std::string roster;
+};
 struct ShowAppliedCatalog {};
 struct ShowConnections {};
 struct Cancel { std::uint64_t id = 0U; };
@@ -565,6 +572,8 @@ using Statement = std::variant<
     SwapTables,
     ShowMetrics,
     ShowStatus,
+    ShowReplicationGroup,
+    ReplicationHello,
     ShowConnections,
     Cancel,
     KillConnection,

@@ -1,7 +1,7 @@
 # Server flags
 
 `chunkdb_server --help` (or `-h`) prints the accepted options.
-`--background-maintenance`, `--read-only` and `--help` take no value. Other flags take the following argument as their value.
+`--background-maintenance`, `--read-only`, `--print-replication-genesis` and `--help` take no value. Other flags take the following argument as their value.
 Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
 ## Connection and authentication
@@ -11,13 +11,13 @@ Numeric flags take decimal digits within their documented bounds and the range o
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
 | `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`. Sets address, port and TLS at this point in argument order. The port defaults to 4242 within the URI and 0 picks a free port. Credentials are refused and the path is ignored. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
-| `--workers` | CPU thread count, or 4 | Concurrent execution of ordinary statements. I/O pollers handle handshakes, incomplete requests, and stalled output. A worker can keep the connection it just answered for a bounded receive on plaintext POSIX sockets. |
-| `--worker-recv-spin-us` | `0` | On POSIX, spend up to 200 µs probing for input before blocking on an active plaintext connection. Two fast follow-up reads qualify it, and queued work takes priority. On four-client Linux loopback, 50 µs on the server increased throughput by 16–17% and cut p50 by 8–9 µs while using 21–27% more total benchmark CPU for the same request count. Leave at zero when CPU is scarce or workers outnumber cores. TLS, transactions and watch streams use their ordinary paths. Windows accepts zero. |
+| `--workers` | CPU thread count, or 4 | Concurrent execution of ordinary statements. I/O pollers handle handshakes, incomplete requests, and stalled ordinary replies. A worker may continue with buffered requests. On a plaintext POSIX socket it can keep the connection it just answered for one receive with a 2 ms socket timeout before yielding to the poller when more input is needed. BACKUP STREAM uses a worker through the transfer. |
+| `--worker-recv-spin-us` | `0` | On POSIX, spend up to 200 µs probing for input before blocking on an active plaintext connection. Two fast follow-up reads qualify it, and queued work takes priority. Spinning uses CPU while waiting. TLS, transactions and watch streams use their ordinary paths. Windows accepts zero. See [Performance measurement method](PERFORMANCE.md#measurement-method). |
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms each for the PROXY header, the TLS handshake, HELLO and AUTH with all their parameter frames (after those two), each later request line (from its first byte), frame header (from the end of the line or the previous frame) and frame body, kept or drained (from the end of its header), not counting a wait for the server's input credit, which receives `BUSY reason=input_budget` and closes after this interval; reply writes close after this interval without output progress, and a slot watch sending any frame above its feed share is closed when no byte of its output is written for this long, where on TLS each completed record of up to 16 KiB counts. |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
 | `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
-| `--max-handshakes-per-ip` | `64` | Concurrent connections from an IPv4 address or IPv6 /64 that have yet to authenticate. Excess connections receive BUSY and close. `0` disables the limit. |
+| `--max-handshakes-per-ip` | `64` | Concurrent connections from an IPv4 address or IPv6 /64 that have yet to authenticate. Excess connections close, with a BUSY reply on a plaintext listener. `0` disables the limit. |
 | `--max-line-bytes` | `65536` | Request and frame header line limit including the terminator. Before authentication those lines and the `client_name` payload take at most 8192 bytes, or this limit when smaller. Other parameter payloads have their own bounds. |
 | `--max-unparsed-parameter-bytes` | `1048576` | Payload bytes drained after a statement cannot parse or its parameter types cannot resolve; excess closes with PROTOCOL. |
 | `--log-level` | `info` | `info`, `warn`, `error`. |
@@ -53,6 +53,16 @@ Use [Users and rights](USERS.md) for password changes and offline recovery.
 
 A source address is an IPv4 address or an IPv6 /64.
 A successful login from a source address clears the failures of its own user name only.
+
+## Replication group
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, print its genesis SHA-256, and exit. |
+| `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
+| `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
+
+Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. The server validates TLS before publishing or recovering membership. Managed members serve reads with writes and elections fenced even when the bootstrap flags are omitted. [Bootstrap a group](reference/server/replication-group.md)
 
 ## TLS
 
@@ -108,6 +118,7 @@ These events are recorded:
 | `restore_table`, `swap_tables` | RESTORE TABLE, with the new table, and SWAP TABLES, with both tables as `a,b`. |
 | `reload_tls` | RELOAD TLS. |
 | `enable_feature` | ENABLE FEATURE. |
+| `replication_hello` | REPLICATION HELLO peer admission. |
 | `migrate` | MIGRATE, with the table its statement names. |
 | `create_slot`, `drop_slot` | Durable feed slot statements. |
 | `cancel`, `kill_connection` | CANCEL and KILL CONNECTION, with the connection they name. |
@@ -147,7 +158,7 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--disk-check-ms` | `1000` | 1–86400000 ms between samples of free space and of the files of tables with `max_disk_bytes`. |
 
 To size `--max-loaded-chunks`, divide the server's resident memory growth after a warm-up with your own data and durability mode by `chunkdb_loaded_chunks` from SHOW METRICS.
-With one 16-bit column at the default chunk size, the first sparse-write warm-up on the recorded Linux/ext4 run added 1,380 B of process RSS per chunk in `relaxed` and 2,390 B in `fsync-wal`. This includes the WAL streams still open at the sample and memory freed by the application but retained by the allocator. Larger chunks, more or wider columns and variable values use more. See the [recorded benchmark](releases/PERFORMANCE_HISTORY.md#recorded-for-the-20-engine-2026-11-08-linuxext4).
+The resident memory sample includes open WAL streams and memory retained by the allocator. Larger chunks, more or wider columns and variable values can increase the cost per chunk. See [Performance](PERFORMANCE.md#your-workload).
 The cache setting also bounds large-chunk containers shared by the tables, including containers being loaded or still held after retirement.
 `chunkdb_large_chunk_containers` reports the count, `chunkdb_large_chunk_container_limit` reports its exact limit, and `chunkdb_large_chunk_refusals_total` counts new containers refused at capacity.
 A new cache miss that cannot fit returns `BUSY reason=large_chunk_cache_full` before applying a mutation; existing container hits remain usable.
@@ -210,9 +221,9 @@ Busy and fenced tables appear in the seal record with their last published posit
 `--archive-command` must succeed again for a file it already archived with the same bytes.
 Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
 If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
-A table needs the `feed_slots` feature, which tables created by this version have; for an older table, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
+A table needs the `feed_slots` feature. It is enabled by default in a fresh directory. If it is disabled, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
 Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
-Format-3 writers cannot resume a session upgraded for covered seals. This applies to both archive options, even when time certification is off.
+See [WAL archive compatibility](compatibility/wal-archive.md) for the requirements for resuming a chain.
 Starting with either archive flag enables the persistent directory feature `wal_archive`. To certify commit times, run `ENABLE FEATURE 'wal_archive_time'` and restart with the same archive configuration. A binary that lacks a recorded feature refuses that directory even after archiving stops.
 To change the archive destination or command, first start the writer without archiving to end the existing chain.
 An archive command gets up to 30 seconds per invocation, and a clean shutdown gives all commands in the final pass up to 30 seconds in total.
@@ -223,7 +234,8 @@ An archive command gets up to 30 seconds per invocation, and a clean shutdown gi
 It takes no writer lock, so it can run next to the server that writes the directory.
 It runs no recovery, checkpoints or maintenance, and reserves no revisions.
 It leaves the users file and its permissions as they are, and logs a warning when the file is not owner-only.
-GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. Table-wide GET BLOCKS WHERE requires ALLOW SCAN because a read-only server does not serve secondary index lookups.
+GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. [GET BLOCKS WHERE](reference/blocks/block-value-lookups.md) can use a secondary index whose persisted coverage matches the readable chunk state. A writer checkpoint can refresh that coverage while the reader stays open. ALLOW SCAN permits a scan from the first page if valid coverage or a usable index is unavailable.
+An uncertain ready-index manifest replacement requires writer recovery before the table can offer a stable read-only cut again.
 COMMIT, ROLLBACK, UNWATCH and ACK answer as they do when nothing is open, because no transaction or watch can start.
 Every other statement answers `INVALID_ARGUMENT reason=invalid_argument <statement> is not available: the server opened its data directory read-only`, including WATCH, BEGIN, FLUSH WAL and BACKUP.
 

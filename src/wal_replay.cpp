@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/change_feed.hpp"
@@ -105,6 +107,13 @@ struct VarRecordOrder {
     std::optional<std::uint32_t> replacement_bytes{};
 };
 
+[[nodiscard]] bool ValidMessageValue(const std::vector<std::uint8_t>& wal, std::size_t at, std::size_t size) {
+    if (size == 0U || at == wal.size()) return false;
+    const std::size_t channel = wal[at];
+    return channel != 0U && channel <= size - 1U && channel < wal.size() - at && size - 1U - channel <= kMaxFeedMessageBytes &&
+        IsValidFeedChannel(std::string_view(reinterpret_cast<const char*>(wal.data() + at + 1U), channel));
+}
+
 // Checks a value record and its order. Replay also retains the operation.
 template <bool KeepReplay>
 [[nodiscard]] std::string ParseVarRecord(
@@ -174,6 +183,7 @@ template <bool KeepReplay = true>
     bool groups_enabled,
     bool messages_enabled,
     bool write_tags_enabled,
+    bool shared_durability_enabled,
     ParsedFrame* frame,
     std::string* stop_reason,
     bool* reaches_end,
@@ -183,8 +193,7 @@ template <bool KeepReplay = true>
     // The ordinary replay tail test trusts a short header window or a
     // checked frame extent that reaches the end of the file.
     *reaches_end = false;
-    // Set once the whole frame is present and both CRCs match: a frame a
-    // crash cannot have cut, so any later failure is damage.
+    // A failure after the frame's checksums corroborate its layout is damage.
     *intact = false;
     const std::size_t remaining = wal.size() - cursor;
     if (remaining < kWalFrameFixedHeaderSize) {
@@ -219,11 +228,21 @@ template <bool KeepReplay = true>
         static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
     if (total64 > kMaxWalFrameBytes)
         throw std::runtime_error("WAL frame exceeds its byte limit");
-    // The header is CRC-valid, so its declared extent can be trusted from
-    // here on: any later failure is in a frame that ends at or past EOF
-    // exactly when this holds.
+    // Ordinary replay uses the checked header's declared extent for its tail
+    // rule. Group discovery checks that extent separately if the body fails.
     *reaches_end = total64 >= file_remaining.value_or(remaining);
-    if (total64 > remaining) {
+    bool torn_trailer = false;
+    if constexpr (!KeepReplay) {
+        if (total64 > remaining && total64 - remaining < kWalFrameTrailerSize &&
+            remaining == file_remaining.value_or(remaining)) {
+            const auto trailer = cursor + header_size + body_size;
+            auto checksum = Crc32(wal.data() + cursor + header_size, body_size);
+            auto at = trailer;
+            for (; at < wal.size() && wal[at] == static_cast<std::uint8_t>(checksum); ++at) checksum >>= 8U;
+            torn_trailer = at == wal.size();
+        }
+    }
+    if (total64 > remaining && !torn_trailer) {
         // A crash inside one mutation's append: the frame is torn and is
         // ignored as a whole, which is what makes mutations all-or-nothing.
         *stop_reason = "partial_frame_body";
@@ -232,12 +251,14 @@ template <bool KeepReplay = true>
     const auto total = static_cast<std::size_t>(total64);
     const std::size_t records_begin = cursor + header_size;
     const std::size_t records_end = records_begin + body_size;
-    if (Crc32(wal.data() + records_begin, body_size) != ReadLe32(wal, records_end)) {
+    if (!torn_trailer && Crc32(wal.data() + records_begin, body_size) != ReadLe32(wal, records_end)) {
         *stop_reason = "frame_crc_mismatch";
         return false;
     }
     *intact = true;
-    if ((frame_flags & ~kWalFrameGc) != 0U || (frame_flags != 0U && !slots_enabled)) {
+    if (frame_flags != 0U &&
+        !((frame_flags == kWalFrameGc && slots_enabled) ||
+          (frame_flags == kWalFrameSharedDurability && shared_durability_enabled))) {
         *stop_reason = "frame_flags_unknown";
         return false;
     }
@@ -303,10 +324,7 @@ template <bool KeepReplay = true>
         } else if (type == kWalTlvMessage) {
             // Channel length u8, the channel, then the payload.
             const std::size_t body = at + kWalTlvHeaderSize;
-            const std::size_t channel = length == 0U ? 0U : wal[body];
-            if (!messages_enabled || frame->message || frame->gc || length == 0U || channel == 0U ||
-                length - 1U < channel || length - 1U - channel > kMaxFeedMessageBytes ||
-                !IsValidFeedChannel(std::string_view(reinterpret_cast<const char*>(wal.data() + body + 1U), channel))) {
+            if (!messages_enabled || frame->message || frame->gc || !ValidMessageValue(wal, body, length)) {
                 *stop_reason = !messages_enabled ? "tlv_message_without_feature" :
                     (frame->message ? "tlv_duplicate_message" : "tlv_message_invalid");
                 return false;
@@ -324,6 +342,10 @@ template <bool KeepReplay = true>
             return false;
         }
         at += kWalTlvHeaderSize + length;
+    }
+    if (frame_flags == kWalFrameSharedDurability && frame->group) {
+        *stop_reason = "shared_durability_group_frame";
+        return false;
     }
 
     // Records are laid out by the frame's schema version, which the table must
@@ -459,6 +481,12 @@ template <bool KeepReplay = true>
             return false;
         }
     }
+    if constexpr (!KeepReplay) {
+        if (torn_trailer) {
+            *stop_reason = "partial_frame_trailer";
+            return false;
+        }
+    }
     frame->revision = revision;
     frame->commit_time_ms = commit_time_ms;
     frame->size = total;
@@ -468,8 +496,8 @@ template <bool KeepReplay = true>
 
 // A partial TLV area can contain arbitrary FRM2 bytes. For discovery only,
 // look for a preceding frame boundary independently of the later header:
-// a complete TLV prefix, the original header CRC with the corrected length,
-// and the body CRC must all lead to that exact later header.
+// a complete TLV prefix and the original header CRC with the corrected length
+// must lead to that exact later header. The body may itself be damaged.
 [[nodiscard]] bool HasFrameAfterDamagedTlvLength(const std::vector<std::uint8_t>& wal, std::size_t at) {
     constexpr auto fixed = kWalFrameFixedHeaderSize;
     constexpr std::size_t length_at = 22U;
@@ -479,28 +507,78 @@ template <bool KeepReplay = true>
     if (body_size > remaining - fixed - kWalFrameHeaderCrcSize - kWalFrameTrailerSize) return false;
     const auto last = wal.size() - kWalFrameHeaderCrcSize - body_size - kWalFrameTrailerSize;
     const auto prefix_crc = Crc32(wal.data() + at + kWalFrameMagicSize, length_at - kWalFrameMagicSize);
+    auto budget = remaining;
+    const auto charge = [&](std::size_t bytes) {
+        if (bytes > budget) throw std::runtime_error("commit group WAL: damaged TLV candidate checks exceed byte budget");
+        budget -= bytes;
+    };
     for (auto end = at + fixed; end <= last;) {
         const auto body = end + kWalFrameHeaderCrcSize;
         const auto next = body + body_size + kWalFrameTrailerSize;
         if (wal.size() - next >= fixed + kWalFrameHeaderCrcSize &&
             std::memcmp(wal.data() + next, kWalFrameMagic, kWalFrameMagicSize) == 0) {
             const auto later_crc = next + fixed + ReadLe16(wal, next + length_at);
-            if (later_crc <= wal.size() - kWalFrameHeaderCrcSize &&
-                Crc32(wal.data() + next + kWalFrameMagicSize, later_crc - next - kWalFrameMagicSize) == ReadLe32(wal, later_crc)) {
+            if (later_crc <= wal.size() - kWalFrameHeaderCrcSize) {
                 const auto length = end - at - fixed;
-                const std::array corrected{static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8U)};
-                auto crc = Crc32Extend(prefix_crc, corrected.data(), corrected.size());
-                crc = Crc32Extend(crc, wal.data() + at + length_at + corrected.size(),
-                    end - at - length_at - corrected.size());
-                if (crc == ReadLe32(wal, end) &&
-                    Crc32(wal.data() + body, body_size) == ReadLe32(wal, body + body_size))
-                    return true;
+                if (length > std::numeric_limits<std::uint16_t>::max() || next - at > kMaxWalFrameBytes) return false;
+                const auto later_bytes = later_crc - next - kWalFrameMagicSize;
+                charge(later_bytes);
+                if (Crc32(wal.data() + next + kWalFrameMagicSize, later_bytes) == ReadLe32(wal, later_crc)) {
+                    const std::array corrected{static_cast<std::uint8_t>(length), static_cast<std::uint8_t>(length >> 8U)};
+                    charge(end - at - length_at);
+                    auto crc = Crc32Extend(prefix_crc, corrected.data(), corrected.size());
+                    crc = Crc32Extend(crc, wal.data() + at + length_at + corrected.size(),
+                        end - at - length_at - corrected.size());
+                    if (crc == ReadLe32(wal, end)) return true;
+                }
             }
         }
         if (last - end < kWalTlvHeaderSize) break;
         end += kWalTlvHeaderSize + ReadLe16(wal, end + 2U);
     }
     return false;
+}
+
+// Only surviving checksum bytes can corroborate a final partial header's
+// extent. Binary TLV lengths alone can just as easily cover a later append.
+[[nodiscard]] bool HasMatchingPartialHeaderChecksum(const wal_detail::FrameWindow& window) {
+    const auto& wal = window.bytes;
+    const auto start = window.offset;
+    if (wal.size() - start < kWalFrameFixedHeaderSize) return false;
+    const auto crc_at = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U);
+    if (crc_at >= wal.size() || wal.size() - crc_at >= kWalFrameHeaderCrcSize) return false;
+    auto crc = Crc32(wal.data() + start + kWalFrameMagicSize, crc_at - start - kWalFrameMagicSize);
+    for (auto at = crc_at; at < wal.size(); ++at) {
+        if (wal[at] != static_cast<std::uint8_t>(crc)) return false;
+        crc >>= 8U;
+    }
+    return true;
+}
+
+[[nodiscard]] bool HasFramingAfterDamagedBody(wal_detail::GroupReplaySource& source,
+    const wal_detail::FrameWindow& window, std::size_t offset) {
+    const auto& wal = window.bytes;
+    const auto start = window.offset;
+    const auto body = start + kWalFrameFixedHeaderSize + ReadLe16(wal, start + 22U) + kWalFrameHeaderCrcSize;
+    const auto declared_bytes = body - start + ReadLe32(wal, start + 28U) + kWalFrameTrailerSize;
+    const auto count = ReadLe32(wal, start + 24U);
+    auto end = body;
+    std::uint32_t records = 0U;
+    for (; records < count && wal.size() - end >= kWalRecordHeaderSize; ++records) {
+        const auto value = end + kWalRecordHeaderSize;
+        const auto size = ReadLe32(wal, end + 1U);
+        if (size > wal.size() - value) break;
+        end = value + size;
+    }
+    if (count != 0U && records == count && wal.size() - end >= kWalFrameTrailerSize &&
+        Crc32(wal.data() + body, end - body) == ReadLe32(wal, end)) {
+        // The original body CRC establishes this boundary independently of
+        // the declared body length, which can point inside the later frame.
+        return source.HasLaterGroupFrameHeader(offset + (end - start) + kWalFrameTrailerSize - 1U);
+    }
+    // Record and inline value lengths both belong to the unchecked body.
+    return (declared_bytes < source.Size() - offset && source.HasLaterGroupFrameHeader(offset + declared_bytes - 1U)) ||
+        source.HasLaterCompleteFrame(offset + (body - start) - 1U);
 }
 
 // Applies a frame's value records the way spans apply: blindly, so a WAL
@@ -680,9 +758,10 @@ bool IsInterruptedWalCreation(const std::vector<std::uint8_t>& bytes,
     return IsInterruptedCreation(bytes, coord, table_id, dims);
 }
 
-FeedFrameInfo ReplayFeedFrame(
-    const std::vector<std::uint8_t>& bytes, const Geometry& geometry, ChunkState* state,
-    FeatureFlags features) {
+namespace {
+
+ParsedFrame ParseCapturedFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry,
+    FeatureFlags features, std::string_view error_prefix) {
     ParsedFrame frame;
     std::string reason;
     bool reaches_end = false;
@@ -691,11 +770,16 @@ FeedFrameInfo ReplayFeedFrame(
                     (features.incompat & kFeatureFeedSlots) != 0U,
                     (features.incompat & kFeatureCommitGroups) != 0U,
                     (features.incompat & kFeatureMessages) != 0U,
-                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
+                    (features.incompat & kFeatureWriteTags) != 0U,
+                    (features.incompat & kFeatureSharedDurabilityLog) != 0U,
+                    &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
-        throw std::runtime_error("invalid captured feed frame: " + reason);
+        throw std::runtime_error(std::string(error_prefix) + reason);
     }
-    if (frame.group) throw std::runtime_error("captured feed group requires directory admission");
+    return frame;
+}
+
+void ApplyCapturedFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry, ParsedFrame& frame, ChunkState* state) {
     const auto& layout = geometry.LayoutAt(frame.schema_version);
     if (state->payload.size() != layout.payload_bytes() || state->presence_bitmap.size() != ChunkPresenceBitmapBytes(geometry)) {
         throw std::logic_error("captured feed state has another layout");
@@ -734,35 +818,42 @@ FeedFrameInfo ReplayFeedFrame(
     state->version = frame.revision;
     state->commit_time_ms = frame.commit_time_ms;
     state->written = true;
+}
+
+}  // namespace
+
+FeedFrameInfo ReplayFeedFrame(
+    const std::vector<std::uint8_t>& bytes, const Geometry& geometry, ChunkState* state, FeatureFlags features) {
+    auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid captured feed frame: ");
+    if (frame.group) throw std::runtime_error("captured feed group requires directory admission");
+    ApplyCapturedFrame(bytes, geometry, frame, state);
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
         FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
 }
 
 FeedFrameInfo InspectFeedFrame(
     const std::vector<std::uint8_t>& bytes, const Geometry& geometry, FeatureFlags features) {
-    ParsedFrame frame;
-    std::string reason;
-    bool reaches_end = false;
-    bool intact = false;
-    if (!ParseFrame(bytes, 0U, geometry, MaySkipUnknownTypes(features),
-                    (features.incompat & kFeatureFeedSlots) != 0U,
-                    (features.incompat & kFeatureCommitGroups) != 0U,
-                    (features.incompat & kFeatureMessages) != 0U,
-                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
-        frame.size != bytes.size()) {
-        throw std::runtime_error("invalid feed archive frame: " + reason);
-    }
+    auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid feed archive frame: ");
     if (frame.group) throw std::runtime_error("WAL group frame requires directory admission");
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
         FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
 }
 
-CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source, CommitGroupWalSchema& schema,
+void wal_detail::ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry,
+    FeatureFlags features, ChunkState& state, const std::function<bool(std::uint64_t, std::uint64_t, std::uint64_t,
+        const std::optional<WalGroupRef>&)>& prepare) {
+    auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid WAL prefix frame: ");
+    if (prepare(frame.revision, frame.commit_time_ms, frame.schema_version, frame.group))
+        ApplyCapturedFrame(bytes, geometry, frame, &state);
+}
+
+CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void(const CommitGroupWalFrame&)>& visit) {
+    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked) {
     const auto& geometry = schema.geometry();
     const auto& header = source.Header();
     const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
+    crypto::Sha256 prefix;
     if (header.size() >= 10U && ReadLe16(header, 8U) == 1U)
         throw EarlierDevelopmentFormatError();
     try {
@@ -773,8 +864,9 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
         const auto crc_at = header_bytes - 4U;
         if ((header.size() == header_bytes && Crc32(header.data(), crc_at) == ReadLe32(header, crc_at)) ||
             !IsInterruptedCreation(header, coord, table_id, geometry.dims()) || !source.AllZeroAfterHeader()) throw;
-        return {CommitGroupWalEnd::kInterruptedCreation, 0U};
+        return {CommitGroupWalEnd::kInterruptedCreation, 0U, prefix.Finish()};
     }
+    prefix.Update(std::span(header).first(header_bytes));
 
     const FeatureFlags file_features{
         .incompat = ReadLe32(header, 16U),
@@ -794,13 +886,25 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
         if (!ParseFrame<false>(window.bytes, window.offset, geometry, may_skip_unknown,
                 (features.incompat & kFeatureFeedSlots) != 0U, (features.incompat & kFeatureCommitGroups) != 0U,
                 (features.incompat & kFeatureMessages) != 0U, (features.incompat & kFeatureWriteTags) != 0U,
+                (features.incompat & kFeatureSharedDurabilityLog) != 0U,
                 &frame, &reason, &reaches_end, &intact,
                 source.Size() - offset, &schema)) {
+            if (reason == "partial_frame_trailer")
+                return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
             if (!intact) {
-                const bool recovery_tail = reaches_end
-                    ? reason != "partial_frame_header" || !HasFrameAfterDamagedTlvLength(window.bytes, window.offset)
-                    : !source.HasLaterFrameHeader(offset);
-                if (recovery_tail) return {CommitGroupWalEnd::kCrashTail, offset};
+                if (reason == "frame_crc_mismatch" || reason == "partial_frame_body") {
+                    if (!HasFramingAfterDamagedBody(source, window, offset))
+                        return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
+                } else if (reason == "partial_frame_header" || reason == "frame_header_crc_mismatch") {
+                    const bool later = reason == "frame_header_crc_mismatch"
+                        ? source.HasLaterGroupFrameHeader(offset)
+                        : HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
+                            (!HasMatchingPartialHeaderChecksum(window) && source.HasLaterCompleteFrame(offset));
+                    if (!later)
+                        return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
+                } else if (reaches_end || !source.HasLaterGroupFrameHeader(offset)) {
+                    return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
+                }
             }
             throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": " + reason);
         }
@@ -810,29 +914,40 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(ReplaySource& source
             throw std::runtime_error("commit group WAL frame at offset " + std::to_string(offset) + ": frame_schema_version_order");
         previous_revision = frame.revision;
         previous_schema = frame.schema_version;
+        const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
+        prefix.Update(raw);
+        if (visit_checked)
+            visit_checked(offset, frame.revision, ReadLe16(window.bytes, window.offset + 20U));
         if (frame.group) {
-            const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
             visit({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *frame.group,
                 .revision = frame.revision, .commit_time_ms = frame.commit_time_ms, .schema_version = frame.schema_version,
                 .offset = offset, .bytes = frame.size, .sha256 = crypto::Sha256Of(raw)});
         }
         offset += frame.size;
     }
-    return {CommitGroupWalEnd::kComplete, offset};
+    return {CommitGroupWalEnd::kComplete, offset, prefix.Finish()};
 }
 
 void ValidateCommitGroupWalMember(const CommitGroupDecision& decision, const CommitGroupWalFrame& frame) {
     if (frame.group.id != decision.id || frame.group.member_count != decision.members.size() ||
         frame.group.member_ordinal >= decision.members.size())
         throw std::runtime_error("commit group WAL reference differs from decision");
-    const auto& member = decision.members[static_cast<std::size_t>(frame.group.member_ordinal)];
+    ValidateCommitGroupWalMember(decision.members[static_cast<std::size_t>(frame.group.member_ordinal)], frame);
+}
+
+void ValidateCommitGroupWalMember(const CommitGroupMember& member, const CommitGroupWalFrame& frame) {
+    if (const auto* reason = CommitGroupWalMemberMismatch(member, frame)) throw std::runtime_error(reason);
+}
+
+const char* CommitGroupWalMemberMismatch(const CommitGroupMember& member, const CommitGroupWalFrame& frame) noexcept {
     if (member.kind != CommitGroupMemberKind::kChanged || frame.table_epoch != member.table_epoch ||
         frame.dims != member.dims || frame.coord != member.coord)
-        throw std::runtime_error("commit group WAL member context differs from decision");
+        return "commit group WAL member context differs from decision";
     if (frame.revision != member.revision || frame.commit_time_ms != member.commit_time_ms ||
         frame.schema_version != member.schema_version || frame.offset != member.frame_offset ||
         frame.bytes != member.frame_bytes || frame.sha256 != member.frame_sha256)
-        throw std::runtime_error("commit group WAL member identity or exact frame differs from decision");
+        return "commit group WAL member identity or exact frame differs from decision";
+    return nullptr;
 }
 
 WalReplayResult wal_detail::ReplayFromSource(
@@ -1002,6 +1117,7 @@ WalReplayResult wal_detail::ReplayFromSource(
                        (store_features.incompat & kFeatureCommitGroups) != 0U,
                        (store_features.incompat & kFeatureMessages) != 0U,
                        (store_features.incompat & kFeatureWriteTags) != 0U,
+                       (store_features.incompat & kFeatureSharedDurabilityLog) != 0U,
                        &frame, &stop_reason, &reaches_end, &intact, source.Size() - cursor);
         if (parsed && frame.group) {
             parsed = false;

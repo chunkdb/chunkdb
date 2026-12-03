@@ -160,15 +160,18 @@ Format excerpt (synthetic values illustrating columns, not a measurement):
 
 The tool runs the scenarios from both builds in spawn mode, alternating which build goes first, 15 times each. Paired statistics match run identity and seed, independently of execution order. They resample whole after/before req/s ratios100000 times, with the Mersenne Twister draws of Python's random.Random, seed20261011, reset per row, and report median, sample SD and95% percentile intervals using Type7 linear quantiles. Pairs are treated as exchangeable; cross-pair drift is not modeled. The ordinary ratio-of-medians change is retained as a diagnostic, with absolute rate/latency distributions. `--runs 1` remains a smoke check with unavailable CI/SD and no PASS or regression claim; inference needs at least two pairs and small samples remain limited. Exit0 means no gated criterion met, not proof of equivalence.
 
-The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The fsync-wal configuration and reported-only exit policy remain unchanged:
+The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The default profiles are `relaxed,fsync-wal`.
 
 
 | Profile | Durability | Requests | Clients / server workers | Region | Gates |
 | --- | --- | --- | --- | --- | --- |
 | `relaxed` | `relaxed` | 200 000 | 4 / 4 | 2048x2048 blocks | yes, 5% |
 | `fsync-wal` | `fsync-wal` | 5 000 | 16 / 16 | 256x256 blocks | no, reported only |
+| `fsync-wal-world` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | yes, 5% |
 
 Calibrate the same binary at the start of each window and retain every raw sample, absolute metric and paired interval. An inconclusive interval is not evidence of equivalent speed. Verify that durable measurements use the intended persistent storage rather than a temporary-memory filesystem.
+
+Select `--profiles fsync-wal-world` on both the control and comparison commands to run only the `world` case from the WAL flush-sharing measurement. This profile uses pipeline depth 1, gates paired requests/s and requires the WAL batch flush count in each raw `--system-stats` result. See the [WAL flush analysis and remeasurement commands](docs/design/WAL_FLUSH_SHARING.md).
 
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 
@@ -240,13 +243,21 @@ Use a compiler with those runtimes (Linux Clang if the macOS toolchain lacks lib
 | --- | --- |
 | `request` | Request line buffer, parameter frames with their total byte bound, SCRAM messages. |
 | `cql` | CQL lexer and parser. |
-| `wal` | WAL header and frame replay. |
+| `wal` | WAL header and frame replay with the TAG, SCHEMA, USER, GROUP, MESSAGE and WRITE_TAG fields, and the commit group frame scan. |
 | `image` | Chunk image parser. |
 | `chunk_form` | Chunk form decoder (`SET CHUNK`). |
-| `manifest` | Store (table) manifest and data directory manifest. |
+| `manifest` | Store (table) manifest, data directory manifest and catalog revision record. |
 | `slots` | Change feed slot records. |
-| `migrations` | Migration ledger and journal. |
+| `migrations` | Migration ledger, pending migration journal and pending feature activation decision. |
 | `backup` | Backup marker record. |
+| `users` | Users file, validated and decoded. |
+| `index_manifest` | Secondary index manifest. |
+| `txn_intent` | Transaction intent record, from bytes and from a stream. |
+| `wal_archive` | WAL archive seal record and chain file. |
+| `coordinate_index` | Coordinate index shard log, inventory and count file, with two and three axes. |
+| `commit_group` | Commit group decision, receipt and seal records, journal header, journal inventory and ID inventory. |
+| `commit_owner` | Commit owner scope, root, pages, tree keys, member, coverage, group, observation and edge values, counter record. |
+| `replication` | Replication push decoder and reader (`APPLY`). |
 
 ```bash
 scripts/ci/fuzz.sh 60 [TARGET...]
@@ -256,6 +267,10 @@ The script builds `build/fuzz` and runs each target for the given seconds.
 It starts from seeds written by `chunkdb_fuzz_seeds` with the production serializers, the corpus kept in `build/fuzz/fuzz/corpus`, and `fuzz/regression`.
 Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
+The archive, coordinate index and commit harnesses repair the inner checksums, digests and stated extents of their formats the same way.
+The commit harnesses parse a copy with only checksums repaired, so a changed length reaches its extent check, and then a copy with the extents set from the input.
+The WAL harness replays with every known feature and with only the features the WAL header states.
+The first byte of a coordinate index input selects its model and the committed extent of its shard log.
 The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
 CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
@@ -263,7 +278,7 @@ A failing run uploads the crash inputs as an artifact.
 
 To keep a crash as a regression, fix the bug and copy the input to `fuzz/regression/NAME/`.
 Every normal test build replays those files and the generated seeds through the same entry points without libFuzzer (`ctest -R fuzz_replay`).
-The same build requires the positive chunk form seeds to decode (`ctest -R fuzz_seed_check`), so they keep reaching the section decoders.
+The same build requires the positive seeds to decode to their fields and the refusal seeds to reach their refusal (`ctest -R fuzz_seed_check`), so they keep reaching the decoders behind the checksums.
 Reproduce a finding with `build/fuzz/fuzz/bin/chunkdb_fuzz_NAME PATH_TO_INPUT`.
 
 ## Checked documentation examples

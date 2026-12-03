@@ -86,6 +86,48 @@ void ConditionalSlotChanges() {
     assert(table->ListFeedSlots(true).empty());
 }
 
+void IndexedSlotStatus() {
+    struct LookupCount : FeedSlotTestHook {
+        std::atomic<std::size_t> lookups{0U};
+        void Run(Point point, std::uint64_t probes) override {
+            if (point != Point::kSlotLookup) return;
+            assert(probes > 0U && probes <= 7U);
+            ++lookups;
+        }
+    } count;
+    ScopedTempDir dir("chunkdb-indexed-slot-status");
+    const auto config = SlotsConfig(dir.path());
+    StoreId epoch{};
+    {
+        TableCatalog catalog(config);
+        epoch = CreateDefault(catalog)->store_id();
+    }
+    FeedSlotRecords records{epoch, 0U, {}};
+    // Keep the persisted record vector in descending name order. The index
+    // must be built on open without changing listing order.
+    for (unsigned i = 164U; i > 100U; --i) records.slots.push_back({"s" + std::to_string(i), 0U});
+    MarkFeedSlotRecordLost(records.slots.back());
+    WriteFeedSlotRecords(dir.path() / "tables" / "default", records);
+    TableCatalog catalog(config);
+    const auto table = catalog.Find("default");
+    FeedSlotTestAccess::SetHook(*table, &count);
+    const auto status = [&](std::string_view name) { return FeedSlotTestAccess::GetStatus(*table, name); };
+    assert(status("s102").position.epoch == epoch && count.lookups == 1U);
+    try { (void)status("s101"); assert(false); }
+    catch (const FeedSlotLostError& error) { assert(error.reason() == "retention_limit"); }
+    assert(table->ListFeedSlots(true).front().name == "s164");
+    // Removing the first vector record shifts every other offset. Reusing
+    // its name appends a new record and requires another index publication.
+    table->DropFeedSlot("s164");
+    assert(status("s102").position.epoch == epoch);
+    try { (void)status("s164"); assert(false); }
+    catch (const FeedSlotNotFoundError&) {}
+    const auto recreated = table->CreateFeedSlot("s164");
+    assert(status("s164").position == recreated.position);
+    assert(table->ListFeedSlots(true).back().name == "s164");
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+}
+
 void ConcurrentConditionalSlots() {
     ScopedTempDir dir("chunkdb-feed-slots-conditional-concurrent");
     TableCatalog catalog(SlotsConfig(dir.path()));
@@ -348,6 +390,58 @@ void AreaReplayBudgetsOnlyDeliveredMessages() {
     bool refused = false;
     try { (void)unfiltered.Next(); } catch (const std::length_error&) { refused = true; }
     assert(refused);
+}
+
+// A slot whose archive pass ends before its live join point opens the next
+// reader at that pass's end. Reusing the saved state must give the same
+// changes without replaying each chunk's earlier frames again.
+void ContinuedArchiveReaderResumesChunks() {
+    ScopedTempDir dir("chunkdb-feed-reader-continuation");
+    TableCatalog catalog(SlotsConfig(dir.path()));
+    const auto table = CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    std::uint32_t value = 0U;
+    const auto write = [&](ChunkCoord coord, std::size_t count) {
+        auto lease = table->Acquire();
+        for (std::size_t i = 0U; i < count; ++i) txn_test::WriteCounter(lease->store(), coord, ++value);
+    };
+    write({0, 0}, 100U);
+    write({1, 0}, 20U);
+    write({2, 0}, 3U);
+    FeedSlotTestAccess::Sync(*table);
+    const auto credit = std::make_shared<std::atomic<std::size_t>>(0U);
+    const auto limit = table->FeedBufferBytes();
+    auto finished = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", start);
+    FeedSlotTestAccess::Continue(finished, {}, credit, limit);
+    std::size_t first_pass = 0U;
+    while (finished.Next()) ++first_pass;
+    assert(first_pass == 123U);
+    const auto through = finished.through();
+    auto saved = FeedSlotTestAccess::FinishPass(finished);
+    // (0, 0) continues its WAL generation; (1, 0) is archived and starts a
+    // new one; (2, 0) has nothing newer; (3, 0) is first written now.
+    write({0, 0}, 5U);
+    { auto lease = table->Acquire(); lease->store().CheckpointForTests(1, 0); }
+    write({1, 0}, 4U);
+    write({3, 0}, 2U);
+    FeedSlotTestAccess::Sync(*table);
+    auto fresh = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", through);
+    auto continued = FeedSlotTestAccess::CompletedPrefix(*table, "consumer", through);
+    FeedSlotTestAccess::Continue(continued, std::move(saved), credit, limit);
+    // A fresh reader replays the 100 earlier frames of (0, 0) first. The
+    // continued reader returns its first change within a one-frame budget.
+    std::size_t budget = 1U;
+    assert(!FeedSlotTestAccess::Next(fresh, budget) && budget == 0U);
+    budget = 1U;
+    auto entry = FeedSlotTestAccess::Next(continued, budget);
+    assert(entry);
+    std::size_t second_pass = 0U;
+    for (; entry; entry = continued.Next(), ++second_pass) {
+        const auto expected = fresh.Next();
+        assert(expected && expected->position == entry->position);
+        assert(expected->protocol_frame && entry->protocol_frame && *expected->protocol_frame == *entry->protocol_frame);
+    }
+    assert(second_pass == 11U && !fresh.Next());
 }
 
 void WriteTagsInSlotHistory() {
@@ -1189,6 +1283,7 @@ int main() {
     UnownedSlotBindsAtFirstAttach();
     PersistentFilters();
     ConditionalSlotChanges();
+    IndexedSlotStatus();
     ConcurrentConditionalSlots();
     ConditionalLostSlot();
     AllMutationsAndRelease();
@@ -1196,6 +1291,7 @@ int main() {
     MessagesInSlotHistory();
     WriteTagsInSlotHistory();
     AreaReplayBudgetsOnlyDeliveredMessages();
+    ContinuedArchiveReaderResumesChunks();
     ActivationBaseline();
     UnloadedActivation();
     AliasRecovery();

@@ -85,9 +85,10 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
 struct BackupTestHook {
     // kWaitingForCompletion runs under the producer wait mutex. A producer
     // clearing its bound may need that mutex to exit its write scope.
+    // kAfterCopySourceOpen passes the relative file path instead of a table name.
     enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen,
         kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval, kAfterStartupGuardCheck, kBeforeRestoreCleanupMove,
-        kAfterArchiveTableList };
+        kAfterArchiveTableList, kAfterCopySourceOpen };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
 };
@@ -253,6 +254,7 @@ struct RestoredArea {
     // Revisions of commits that changed chunks both inside and outside the
     // area, as the copied images and WAL frames hold them.
     std::vector<std::uint64_t> split_revisions;
+    bool discarded_chunks = false;
 };
 // Keeps only the chunks `area` selects in a table copied by CopyBackupTable,
 // before RebindRestoredTable: the images and WALs of the others are removed,
@@ -262,14 +264,15 @@ struct RestoredArea {
 [[nodiscard]] RestoredArea SelectRestoredArea(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const ChunkAreaSelector& area, bool allow_split,
     const BackupCancel& cancelled = {});
-// Gives a copied table directory a new epoch whose lineage is `cut`: WAL
-// crash tails are normalized, every image, WAL, coordinate log and slot is
+// Gives a copied table directory a new epoch whose lineage is `cut`, with
+// parent resume disabled if chunk state was discarded. WAL crash tails are
+// normalized, every image, WAL, coordinate log and slot is
 // rebound, the clock restarts at the cut's successor, and the manifest is
 // written last with the destination directory's owner scope `owner`.
 // A destination that enables write tags may add the bit at that final manifest write.
 // `files` are the table's inventory files relative to it. Returns the new epoch.
 [[nodiscard]] StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled = {}, bool enable_write_tags = false);
+    const BackupCancel& cancelled = {}, bool enable_write_tags = false, bool discarded_chunks = false);
 
 } // namespace chunkdb
