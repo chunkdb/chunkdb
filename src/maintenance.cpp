@@ -1,3 +1,4 @@
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -13,6 +14,9 @@
 namespace chunkdb {
 
 namespace {
+
+constexpr auto kSharedLogReclamationRetryDelay = std::chrono::seconds(1);
+constexpr auto kReclaimImmediately = std::chrono::steady_clock::time_point::min();
 
 // Runs a best-effort logging action, containing any exception (e.g. bad_alloc
 // while formatting). Used on a maintenance worker, where an exception escaping
@@ -35,9 +39,12 @@ void ChunkStore::StartMaintenanceThread() {
     maintenance_pool_ = resources_->MaintenanceWorkers();
     maintenance_task_ = maintenance_pool_->MakeTask([this] { return MaintenanceStep(); });
     maintenance_stop_.store(false, std::memory_order_release);
-    if ((maintenance_eviction_requested_ || maintenance_shared_log_requested_) && !maintenance_pool_->Notify(maintenance_task_)) {
+    const bool reclaim_ready = SharedLogReclamationReady();
+    if ((maintenance_eviction_requested_ || reclaim_ready) && !maintenance_pool_->Notify(maintenance_task_)) {
         maintenance_eviction_requested_ = false;
-        maintenance_shared_log_requested_ = false;
+        maintenance_shared_log_due_.reset();
+    } else if (maintenance_shared_log_due_ && !reclaim_ready) {
+        (void)maintenance_pool_->NotifyAt(maintenance_task_, *maintenance_shared_log_due_);
     }
 }
 
@@ -49,6 +56,7 @@ void ChunkStore::StopMaintenanceThread() noexcept {
         maintenance_stop_.store(true, std::memory_order_release);
         task = maintenance_task_;
         pool = maintenance_pool_;
+        if (task) pool->CancelDelayed(task);
     }
     if (!task) return;
     if (auto error = pool->Wait(task)) {
@@ -92,10 +100,18 @@ bool ChunkStore::EnqueueBackgroundEviction(bool defer_while_stopped) {
 
 void ChunkStore::RequestSharedLogReclamation() noexcept {
     std::lock_guard lock(maintenance_mutex_);
-    if (maintenance_shared_log_requested_) return;
-    maintenance_shared_log_requested_ = true;
+    if (maintenance_shared_log_due_) return;
+    maintenance_shared_log_due_ = kReclaimImmediately;
     if (maintenance_task_ && !maintenance_stop_.load(std::memory_order_relaxed) &&
-        !maintenance_pool_->Notify(maintenance_task_)) maintenance_shared_log_requested_ = false;
+        !maintenance_pool_->Notify(maintenance_task_)) maintenance_shared_log_due_.reset();
+}
+
+bool ChunkStore::SharedLogReclamationReady() const {
+    // The caller holds maintenance_mutex_. The clock is only needed during
+    // a retry delay, never when a writer requests a first reclamation turn.
+    return maintenance_shared_log_due_ &&
+        (*maintenance_shared_log_due_ == kReclaimImmediately ||
+            std::chrono::steady_clock::now() >= *maintenance_shared_log_due_);
 }
 
 bool ChunkStore::MaintenanceStep() {
@@ -105,8 +121,9 @@ bool ChunkStore::MaintenanceStep() {
     bool reclaim_shared_log = false;
     {
         std::lock_guard lock(maintenance_mutex_);
-        if (maintenance_shared_log_requested_ && !maintenance_stop_.load(std::memory_order_relaxed)) {
-            maintenance_shared_log_requested_ = false;
+        if (!maintenance_stop_.load(std::memory_order_relaxed) && SharedLogReclamationReady()) {
+            if (*maintenance_shared_log_due_ != kReclaimImmediately) maintenance_pool_->CancelDelayed(maintenance_task_);
+            maintenance_shared_log_due_.reset();
             reclaim_shared_log = true;
         } else if (!maintenance_checkpoint_queue_.empty()) {
             chunk_coord = maintenance_checkpoint_queue_.front();
@@ -123,12 +140,20 @@ bool ChunkStore::MaintenanceStep() {
 
     if (reclaim_shared_log) {
         try {
-            ReclaimSharedLog();
+            ReclaimSharedLog(WalBarrierMode::kReclamation);
         } catch (const std::exception& error) {
             LogBestEffort([&] {
                 LogMessage(LogLevel::kError, LogComponent::kStore,
                     "shared durability segment reclamation failed", {{"error", error.what()}});
             });
+            // A durability fence needs writer recovery. A healthy table can
+            // finish failed housekeeping on a later turn even when idle.
+            if (!durability_poisoned_.load(std::memory_order_acquire) && !SnapshotGenerationFailed()) {
+                std::lock_guard lock(maintenance_mutex_);
+                maintenance_shared_log_due_ = std::chrono::steady_clock::now() + kSharedLogReclamationRetryDelay;
+                if (!maintenance_stop_.load(std::memory_order_relaxed))
+                    (void)maintenance_pool_->NotifyAt(maintenance_task_, *maintenance_shared_log_due_);
+            }
         }
     } else if (have_checkpoint) {
         RunBackgroundCheckpoint(chunk_coord);
@@ -167,8 +192,8 @@ bool ChunkStore::MaintenanceStep() {
     }
     std::lock_guard lock(maintenance_mutex_);
     return !maintenance_checkpoint_queue_.empty() ||
-        ((maintenance_eviction_requested_ || maintenance_shared_log_requested_) &&
-            !maintenance_stop_.load(std::memory_order_relaxed));
+        (!maintenance_stop_.load(std::memory_order_relaxed) &&
+            (maintenance_eviction_requested_ || SharedLogReclamationReady()));
 }
 
 bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord) {

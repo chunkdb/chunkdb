@@ -999,6 +999,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_shared_durability_log_test tests/shared_durability_log_tests.cpp)
     target_link_libraries(chunkdb_shared_durability_log_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_shared_durability_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME shared_durability_log COMMAND chunkdb_shared_durability_log_test)
     chunkdb_add_crash_test(shared_durability_log_crash chunkdb_shared_durability_log_test --crash)
     set_tests_properties(shared_durability_log_crash PROPERTIES TIMEOUT 300)

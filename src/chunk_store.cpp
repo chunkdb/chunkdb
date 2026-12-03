@@ -750,7 +750,7 @@ void ChunkStore::SyncUnsyncedOnClose() noexcept {
     try {
         if (shared_durability_log_) {
             failure_message = "close could not complete the native WAL barrier and shared log reclamation";
-            ReclaimSharedLog();
+            ReclaimSharedLog(WalBarrierMode::kClose);
         } else {
             WalBarrier();
         }

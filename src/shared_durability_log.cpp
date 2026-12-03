@@ -185,7 +185,7 @@ SettledPrefix ReadSettledPrefix(const std::filesystem::path& path, const StoreId
 
 void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& epoch, const SettledPrefix& prefix,
     const char* before_replace_crash = nullptr, const char* after_replace_crash = nullptr,
-    const char* before_dir_sync_failure = nullptr) {
+    const char* before_dir_sync_failure = nullptr, const char* directory_sync_failure = nullptr) {
     const auto path = directory / kSharedDurabilitySettled;
     (void)CleanupAtomicTmpArtifacts(path);
     std::vector<std::uint8_t> bytes(kSettledMagic.begin(), kSettledMagic.end());
@@ -202,7 +202,8 @@ void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& e
     }
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
     AtomicWrite(path, bytes, true, true, nullptr, before_dir_sync_failure, false,
-        [before_replace_crash] { CrashAtFailpoint(before_replace_crash); }, after_replace_crash, false);
+        [before_replace_crash] { CrashAtFailpoint(before_replace_crash); }, after_replace_crash, false,
+        directory_sync_failure);
 }
 
 void CheckSettledBoundary(const std::filesystem::path& path, SharedFileHandle& segment, std::uint64_t size,
@@ -834,19 +835,24 @@ void SharedDurabilityLog::RemoveRetiredSegments(bool sync_cut) {
         const auto number = SegmentNumber(entry.path().filename().string());
         if (number && *number < segment_) retired.push_back(entry.path());
     }
-    if (retired.empty()) return;
-    if (sync_cut) SyncDirectoryPath(directory_);
+    if (sync_cut && !retired.empty()) SyncDirectoryPath(directory_);
     for (const auto& path : retired) {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_RETIREMENT_UNLINK_FAIL_ONCE"))
             throw std::runtime_error("injected shared durability segment unlink failure");
-        std::filesystem::remove(path);
+        if (std::filesystem::remove(path)) retired_unlinks_need_sync_ = true;
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_AFTER_UNLINK_ONCE");
     }
+    // An interruption can leave no names to unlink on the next turn, while
+    // their removal still needs to be synced.
+    if (!retired_unlinks_need_sync_) return;
 #ifdef CHUNKDB_FAILPOINTS
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_RETIREMENT_BEFORE_UNLINK_DIR_SYNC_FAIL_ONCE"))
+        throw std::runtime_error("injected interruption before syncing retired shared durability segment removals");
     SyncDirectoryPath(directory_, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_RETIREMENT_UNLINK_SYNC_FAIL_ONCE"));
 #else
     SyncDirectoryPath(directory_);
 #endif
+    retired_unlinks_need_sync_ = false;
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_UNLINK_SYNCED_ONCE");
 }
 
@@ -856,16 +862,24 @@ void SharedDurabilityLog::PublishSettled(std::uint64_t end, std::uint64_t revisi
         WriteSettledPrefix(directory_, epoch_, prefix,
             "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_RETIREMENT_CUT_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_BEFORE_SYNC_ONCE",
-            "CHUNKDB_FAILPOINT_SHARED_RETIREMENT_CUT_SYNC_FAIL_ONCE");
+            "CHUNKDB_FAILPOINT_SHARED_RETIREMENT_CUT_BEFORE_DIR_SYNC_FAIL_ONCE",
+            "CHUNKDB_FAILPOINT_SHARED_RETIREMENT_CUT_DIR_SYNC_EIO_ONCE");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_SYNCED_ONCE");
     } else {
         WriteSettledPrefix(directory_, epoch_, prefix);
     }
-    if (segment_ > 1U) RemoveRetiredSegments(false);
     first_required_ = segment_;
     settled_end_ = end;
     settled_revision_ = revision;
     settled_snapshot_ = snapshot;
+    retired_unlinks_pending_ = segment_ > 1U;
+    FinishRetiredUnlinks();
+}
+
+void SharedDurabilityLog::FinishRetiredUnlinks() {
+    if (!retired_unlinks_pending_) return;
+    RemoveRetiredSegments(false);
+    retired_unlinks_pending_ = false;
 }
 
 void SharedDurabilityLog::PublishRecovered(std::uint64_t revision) {
@@ -895,14 +909,16 @@ bool SharedDurabilityLog::BeginReclamation() {
             // Exclusive ownership and recovery admission guarantee the name
             // is free. Publish a checked header before the active segment id.
             AtomicWrite(successor, SegmentHeader(epoch_, dims_, next), true, true, nullptr,
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_SYNC_FAIL_ONCE", false, [] {
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE", false, [] {
                     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE");
-                }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false);
+                }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false,
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE");
             WriteSettledPrefix(directory_, epoch_, {first_required_, settled_end_, settled_revision_, settled_snapshot_, next, end_},
                 "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_ROTATION_CUT_ONCE",
                 "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_BEFORE_SYNC_ONCE",
-                "CHUNKDB_FAILPOINT_SHARED_ROTATION_CUT_SYNC_FAIL_ONCE");
+                "CHUNKDB_FAILPOINT_SHARED_ROTATION_CUT_BEFORE_DIR_SYNC_FAIL_ONCE",
+                "CHUNKDB_FAILPOINT_SHARED_ROTATION_CUT_DIR_SYNC_EIO_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_SYNCED_ONCE");
             stream_.close();
             if (!stream_.good()) throw BuildErrnoError("close sealed shared durability segment", path_, stream_.error());

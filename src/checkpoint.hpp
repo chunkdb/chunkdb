@@ -46,6 +46,7 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path);
 // `out_replaced` is false after a throw, the target file is unchanged.
 // Published files are readable and writable by their owner alone.
 // The optional crash failpoint ends the process before the directory sync.
+// The directory sync failpoint injects an I/O error into that sync.
 // Background writers can opt out of consuming the replacement test failures.
 void AtomicWrite(
     const std::filesystem::path& path,
@@ -57,7 +58,8 @@ void AtomicWrite(
     bool enable_generic_failpoints = true,
     const std::function<void()>& before_replace = {},
     const char* after_replace_crash_failpoint = nullptr,
-    bool enable_replace_failpoints = true);
+    bool enable_replace_failpoints = true,
+    const char* directory_sync_failpoint = nullptr);
 // Installs an already prepared file with AtomicWrite's replacement policy.
 [[nodiscard]] std::error_code ReplaceAtomicFile(
     const std::filesystem::path& prepared, const std::filesystem::path& target,

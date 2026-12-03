@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
@@ -19,6 +20,8 @@ class MaintenanceTask {
     explicit MaintenanceTask(std::function<bool()> step) : step_(std::move(step)) {}
     std::function<bool()> step_;
     std::shared_ptr<MaintenanceTask> next_;
+    std::shared_ptr<MaintenanceTask> delayed_next_;
+    std::chrono::steady_clock::time_point due_ = std::chrono::steady_clock::time_point::max();
     std::exception_ptr failure_;
     bool queued_ = false;
     bool running_ = false;
@@ -37,6 +40,10 @@ class MaintenancePool {
 
     [[nodiscard]] std::shared_ptr<MaintenanceTask> MakeTask(std::function<bool()> step);
     [[nodiscard]] bool Notify(const std::shared_ptr<MaintenanceTask>& task);
+    // One timer per task, independent of immediate notifications. The owner
+    // cancels it after closing admission and before waiting for queued work.
+    [[nodiscard]] bool NotifyAt(const std::shared_ptr<MaintenanceTask>& task, std::chrono::steady_clock::time_point due);
+    void CancelDelayed(const std::shared_ptr<MaintenanceTask>& task);
     [[nodiscard]] std::exception_ptr Wait(const std::shared_ptr<MaintenanceTask>& task);
 #ifdef CHUNKDB_FAILPOINTS
     // Runs on a worker after waiters can see the end of a turn.
@@ -45,10 +52,13 @@ class MaintenancePool {
 
   private:
     void Enqueue(const std::shared_ptr<MaintenanceTask>& task);
+    void RemoveDelayed(MaintenanceTask& task);
+    void MarkReady(const std::shared_ptr<MaintenanceTask>& task);
     void Run();
     std::mutex mutex_;
     std::condition_variable cv_;
     std::shared_ptr<MaintenanceTask> ready_;
+    std::shared_ptr<MaintenanceTask> delayed_;
     MaintenanceTask* tail_ = nullptr;
     bool stopping_ = false;
     std::vector<std::thread> workers_;

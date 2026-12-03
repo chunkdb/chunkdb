@@ -220,7 +220,8 @@ void AtomicWriteImpl(
     bool enable_generic_failpoints,
     const std::function<void()>& before_replace,
     const char* after_replace_crash_failpoint,
-    bool enable_replace_failpoints) {
+    bool enable_replace_failpoints,
+    const char* directory_sync_failpoint) {
     if (out_replaced != nullptr) {
         *out_replaced = false;
     }
@@ -276,18 +277,20 @@ void AtomicWriteImpl(
             enable_generic_failpoints &&
             ConsumeFailpointEnv(
                 "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
+        const bool sync_failure = directory_sync_failpoint != nullptr && ConsumeFailpointEnv(directory_sync_failpoint);
         const bool targeted_failure =
             after_rename_failpoint != nullptr &&
             ConsumeFailpointEnv(after_rename_failpoint);
         // Targeted hooks can interrupt publication before the first sync.
-        // The generic hook injects a native failure at the sync itself.
-        if (targeted_failure && !generic_failure) {
+        // The sync hooks inject a native failure at the sync itself.
+        if (targeted_failure && !generic_failure && !sync_failure) {
             throw std::runtime_error(
                 "injected atomic write failure after replace before directory sync: " + path.string());
         }
-        SyncDirectoryPath(parent, generic_failure);
+        SyncDirectoryPath(parent, generic_failure || sync_failure);
 #else
         (void)after_rename_failpoint;
+        (void)directory_sync_failpoint;
         SyncDirectoryPath(parent);
 #endif
     }
@@ -298,17 +301,17 @@ void AtomicWriteImpl(
 void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
     bool enable_generic_failpoints, const std::function<void()>& before_replace,
-    const char* after_replace_crash_failpoint, bool enable_replace_failpoints) {
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints, const char* directory_sync_failpoint) {
     AtomicWriteImpl(path, bytes, fsync_file, fsync_directory, out_replaced,
         after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
-        enable_replace_failpoints);
+        enable_replace_failpoints, directory_sync_failpoint);
 }
 
 void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
     bool enable_generic_failpoints, void (*before_replace)()) {
     AtomicWriteImpl(path, produce, fsync_file, fsync_directory, out_replaced,
-        after_rename_failpoint, enable_generic_failpoints, before_replace, nullptr, true);
+        after_rename_failpoint, enable_generic_failpoints, before_replace, nullptr, true, nullptr);
 }
 
 bool PublishNewFile(

@@ -859,19 +859,19 @@ void SetBarrierBeforeLockHookForTests(const std::function<void()>* hook) noexcep
 #endif
 
 void ChunkStore::WalBarrier() {
-    (void)RunWalBarrier(/*reclaim_shared_log=*/false);
+    (void)RunWalBarrier(WalBarrierMode::kExplicit);
 }
 
-void ChunkStore::ReclaimSharedLog() {
-    if (const auto revision = RunWalBarrier(/*reclaim_shared_log=*/true)) {
-        // The worker (or exclusive close) still owns reclamation. Explicit
-        // barriers and slot passes can proceed after the native proof.
-        const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
-        shared_durability_log_->RetirePrefix(*revision);
-    }
+void ChunkStore::ReclaimSharedLog(WalBarrierMode mode) {
+    const auto revision = RunWalBarrier(mode);
+    // The worker (or exclusive close) still owns reclamation. Explicit
+    // barriers and slot passes can proceed after the native proof.
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+    if (revision) shared_durability_log_->RetirePrefix(*revision);
+    else shared_durability_log_->FinishRetiredUnlinks();
 }
 
-std::optional<std::uint64_t> ChunkStore::RunWalBarrier(bool reclaim_shared_log) {
+std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode) {
     if (access_mode_ == AccessMode::kReadOnly) {
         return std::nullopt;
     }
@@ -898,7 +898,7 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(bool reclaim_shared_log) 
     };
 
     std::optional<std::uint64_t> retirement_revision;
-    if (reclaim_shared_log && shared_durability_log_) {
+    if (mode != WalBarrierMode::kExplicit && shared_durability_log_) {
         try {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             if (shared_durability_log_->BeginReclamation()) {
@@ -911,6 +911,8 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(bool reclaim_shared_log) 
                     (void)write_producers_->WaitCompleted(version_clock_, cut, std::nullopt, {});
                 ThrowIfDurabilityPoisoned();
                 retirement_revision = cut;
+            } else if (mode == WalBarrierMode::kReclamation) {
+                return std::nullopt;
             }
         } catch (const SyncFailedError& error) {
             fail_sync(error);

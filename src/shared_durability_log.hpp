@@ -71,6 +71,7 @@ class SharedDurabilityLog {
     // these calls it completes producers and syncs their WALs in the barrier.
     [[nodiscard]] bool BeginReclamation();
     void RetirePrefix(std::uint64_t revision);
+    void FinishRetiredUnlinks();
 
     // The caller owns the chunk lock and retains the bytes until return.
     void Append(const ChunkCoord& coord, std::uint64_t boundary, std::span<const std::uint8_t> frame);
@@ -112,6 +113,8 @@ class SharedDurabilityLog {
     std::uint64_t settled_end_ = 0U;
     std::uint64_t settled_revision_ = 0U;
     std::uint64_t settled_snapshot_ = 0U;
+    bool retired_unlinks_pending_ = false;
+    bool retired_unlinks_need_sync_ = false;
     bool recovery_needs_publication_ = true;
 
     std::mutex mutex_;

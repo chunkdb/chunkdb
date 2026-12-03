@@ -1935,7 +1935,7 @@ class ChunkStore {
     std::vector<ChunkCoord> maintenance_checkpoint_queue_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> maintenance_checkpoint_queued_keys_;
     bool maintenance_eviction_requested_ = false;
-    bool maintenance_shared_log_requested_ = false;
+    std::optional<std::chrono::steady_clock::time_point> maintenance_shared_log_due_{};
     // Also sampled by a worker choosing victims across stores.
     std::atomic<bool> maintenance_stop_{false};
     std::shared_ptr<MaintenancePool> maintenance_pool_;
@@ -2295,9 +2295,11 @@ class ChunkStore {
     void StartMaintenanceThread();
     void StopMaintenanceThread() noexcept;
     bool MaintenanceStep();
+    [[nodiscard]] bool SharedLogReclamationReady() const;
     void RequestSharedLogReclamation() noexcept;
-    void ReclaimSharedLog();
-    [[nodiscard]] std::optional<std::uint64_t> RunWalBarrier(bool reclaim_shared_log);
+    enum class WalBarrierMode { kExplicit, kReclamation, kClose };
+    void ReclaimSharedLog(WalBarrierMode mode);
+    [[nodiscard]] std::optional<std::uint64_t> RunWalBarrier(WalBarrierMode mode);
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
     [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord);

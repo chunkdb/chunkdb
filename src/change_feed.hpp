@@ -37,6 +37,7 @@ struct FeedTestAccess {
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
+    static void SetWriteHook(ChunkStore& store, FeedTestHook* hook);
     static std::uint64_t Watermark(Table& table);
     static std::size_t BufferedBytes(Table& table);
     // The ring mutex, for tests that check whether a free happens under it.
