@@ -4896,6 +4896,83 @@ void TestBytewiseRequestAfterIdleHandoff(bool tls) {
     assert(client.ReadReply() == BitsReply("\x01"));
 }
 
+#ifdef CHUNKDB_WITH_OPENSSL
+class TlsWorkerWaitHook final : public WorkerHandoffHook {
+  public:
+    chunkdb::ChunkServer* server = nullptr;
+    std::uint64_t target = 0U;
+
+    int TlsWorkerWaitTimeout(std::uint64_t id, int timeout_ms) const noexcept override {
+        if (id != target || armed_) return timeout_ms;
+        assert(timeout_ms > 0);
+        // Leave the registered wait open while the test schedules its event.
+        return 30000;
+    }
+
+    void Run(Point point, std::size_t value) override {
+        WorkerHandoffHook::Run(point, value);
+        if (point != Point::kBeforeWorkerReceive || value != target || armed_) return;
+        const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*server, target);
+        assert(connection && !connection->worker_blocking);
+        char byte{};
+        assert(recv(connection->socket, &byte, 1, MSG_PEEK) < 0 && IsWouldBlockError());
+        armed_ = true;
+        waiting_.set_value();
+    }
+
+    void WaitArmed() {
+        assert(waiting_.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    }
+
+  private:
+    bool armed_ = false; // Single worker, read and written only by that worker.
+    std::promise<void> waiting_;
+};
+
+void TestTlsWorkerWait(bool queue_other_client) {
+    TlsWorkerWaitHook hook;
+    auto config = OneWorkerConfig();
+    config.tls_enabled = true;
+    config.tls_min_version = chunkdb::TlsMinVersion::k1_3;
+    ServerHarness harness(queue_other_client ? "tls-worker-shortage" : "tls-worker-follow-on", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    TlsClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    std::unique_ptr<TlsClient> other;
+    std::uint64_t other_id = 0U;
+    if (queue_other_client) {
+        other = std::make_unique<TlsClient>("127.0.0.1", harness.port);
+        other->SetReadDeadline(std::chrono::seconds(10));
+        other->SendLine("HELLO 3");
+        other_id = std::stoull(ReadHelloReply(*other).at("connection_id"));
+    }
+    hook.server = harness.server.get();
+    hook.target = id;
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+
+    client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitArmed();
+    if (other) {
+        // The first client stays quiet. The second has to complete without
+        // waiting out the first client's extended readiness timeout.
+        other->SendLine("PING");
+        hook.WaitQueued(other_id);
+        assert(other->ReadLine() == "+PONG\r\n");
+    } else {
+        // Both follow-on requests arrive in one TLS record after the wait
+        // has been armed on the empty socket.
+        client.SendBytes("GET BLOCK 0 0 FROM default\r\nPING\r\n");
+        assert(client.ReadLine() == "_\r\n");
+        assert(client.ReadLine() == "+PONG\r\n");
+    }
+    hook.WaitHandoff(id);
+    assert(hook.Queued(id) == 1U);
+}
+#endif
+
 template <typename Client>
 void TestLargePartialBodyReleasesWorker(bool tls) {
     struct BodyObserver : chunkdb::FeedDeliveryTestHook {
@@ -11474,6 +11551,8 @@ int main(int argc, char** argv) {
         run("TestPipelinedDataReplyGathering", [] { TestPipelinedDataReplyGathering<RawClient>(false); });
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestBytewiseTlsRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<TlsClient>(true); });
+        run("TestTlsWorkerReadsFollowOnRecord", [] { TestTlsWorkerWait(false); });
+        run("TestQueuedWorkWakesTlsWorker", [] { TestTlsWorkerWait(true); });
         run("TestLargePartialTlsBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<TlsClient>(true); });
         run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
         run("TestPipelinedDataReplyGatheringTls", [] { TestPipelinedDataReplyGathering<TlsClient>(true); });
