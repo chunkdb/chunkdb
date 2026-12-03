@@ -25,11 +25,25 @@ namespace chunkdb {
 // Isolated deterministic hook, like the transaction pause points. Tests must
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
+    using Clock = std::chrono::steady_clock;
+    enum class WritePhase { kWalFlush, kInlineCheckpoint };
     enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
         kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait,
         kBeforeDecode, kBeforeEncode, kAfterEncode, kAfterRingAppend };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
+    virtual void ObserveProducerCut(std::uint64_t, std::uint64_t) noexcept {}
+    virtual void ObserveWritePhase(WritePhase, std::uint64_t, Clock::time_point, Clock::time_point) noexcept {}
+};
+
+struct FeedWritePhaseTiming {
+    FeedTestHook* hook;
+    FeedTestHook::WritePhase phase;
+    std::uint64_t revision;
+    FeedTestHook::Clock::time_point started = hook ? FeedTestHook::Clock::now() : FeedTestHook::Clock::time_point{};
+    ~FeedWritePhaseTiming() {
+        if (hook) hook->ObserveWritePhase(phase, revision, started, FeedTestHook::Clock::now());
+    }
 };
 struct FeedTestAccess {
 #ifdef CHUNKDB_FAILPOINTS
@@ -215,7 +229,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void Release(std::size_t bytes) noexcept;
     void Lost(std::uint64_t revision) noexcept;
     void Wake() noexcept;
-    std::uint64_t Watermark(bool include_maintenance = true) const;
+    std::uint64_t Watermark(bool include_maintenance = true, FeedTestHook* sender_hook = nullptr) const;
     void ResumeImpl(ChunkStore& store, bool ordinary);
     // Exclusive timer restoration must fail before reopening a table if Resume
     // captured an error for subscribers instead of throwing it.
@@ -278,6 +292,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     // A maintenance decision without a feed entry can change the state at this revision.
     std::optional<std::uint64_t> maintenance_gap_;
     bool replication_started_empty_ = false;
+    bool exhausted_recovery_cut_ = false;
     std::uint64_t watermark_ = 0;
     std::uint64_t drained_watermark_ = 0;
     bool closed_ = false;
@@ -322,7 +337,8 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
     std::condition_variable_any completion_cv_;
 };
 
-// Every mutation publishes its own producer bound through postcommit work.
+// Every mutation publishes its own producer bound until its outcome is
+// settled. Some write paths retain it through postcommit work.
 // A table lease pins the optional capture feed for the guard lifetime.
 class FeedWriteGuard {
   public:
@@ -351,7 +367,17 @@ class FeedWriteGuard {
     void Capture(const std::vector<std::uint8_t>& batch, std::size_t frame_bytes) {
         if (state_ != nullptr && !state_->dropped) CopyFrame(batch, frame_bytes);
     }
-    void Commit() noexcept { if (state_ != nullptr) Publish(); }
+    [[nodiscard]] FeedTestHook* WriteHook() const noexcept { return producer_->hook; }
+    // A completed capture can release its bound before postcommit work.
+    void Commit(bool complete = false) noexcept {
+        if (state_ == nullptr) return;
+        Publish();
+        if (complete) {
+            Finish();
+            state_ = nullptr;
+            producer_ = nullptr;
+        }
+    }
 
   private:
     // Releases a capacity charge if reserve() throws before allocating it.

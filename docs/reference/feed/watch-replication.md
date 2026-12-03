@@ -8,6 +8,8 @@ The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER
 A position outside retained replication history produces `resync`. Stop applying and establish a new baseline. Replication history is lost on primary restart. Backup and WAL archive restore create a writable table in a new epoch. See [Resume or rebuild](../../REPLICATION.md#resume-or-rebuild).
 Starting a new replication capture on a populated primary establishes a fresh cut, including when ordinary watches kept their own history. On a follower, capture starts at its current revision.
 
+On a `relaxed` primary, a commit can reach the relay before its WAL frame or checkpoint is persisted. A follower that durably applies the commit can retain it after the primary loses it in a crash. See [Replication durability](../../durability/replication-watch.md).
+
 | Push | Payload |
 | --- | --- |
 | `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag`, `txn` and `txn_tables` are null for these single-table commits. |

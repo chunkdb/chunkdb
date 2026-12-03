@@ -63,13 +63,14 @@ class CommitLagSamples {
     std::size_t samples_ = 0U;
 };
 
-enum class WatchStage : std::size_t { kDecode, kEncode, kEncoded, kPublished, kQueued, kSent, kCut, kCount };
+enum class WatchStage : std::size_t { kDecode, kEncode, kEncoded, kPublished, kQueued, kSent, kCut,
+    kWalFlushStart, kWalFlushEnd, kCheckpointStart, kCheckpointEnd, kCount };
 
 // One instrumented subscription on a spawned server. Revision slots are
 // bounded by the request count, and each timestamp has a single producer.
 class WatchStageTrace {
   public:
-    explicit WatchStageTrace(std::size_t requests) : marks_(requests) {}
+    explicit WatchStageTrace(std::size_t requests) : marks_(requests), cuts_(requests) {}
     void Arm(std::uint64_t baseline) noexcept { baseline_.store(baseline, std::memory_order_release); }
     void Mark(WatchStage stage, std::uint64_t revision, DeliveryClock::time_point time = DeliveryClock::now()) noexcept {
         const auto index = Index(revision);
@@ -81,6 +82,25 @@ class WatchStageTrace {
         return DeliveryClock::time_point(DeliveryClock::duration(index < marks_.size() ?
             marks_[index][static_cast<std::size_t>(stage)].load(std::memory_order_relaxed) : 0));
     }
+    void RecordProducerCut(std::uint64_t clock, std::uint64_t producer) noexcept {
+        const auto count = cuts_recorded_.load(std::memory_order_relaxed);
+        if (count == cuts_.size()) return;
+        cuts_[count] = {clock, producer};
+        cuts_recorded_.store(count + 1U, std::memory_order_release);
+    }
+    [[nodiscard]] WatchProducerCut SummarizeProducerCuts() const noexcept {
+        WatchProducerCut result;
+        result.samples = cuts_recorded_.load(std::memory_order_acquire);
+        for (std::size_t i = 0U; i < result.samples; ++i) {
+            const auto& cut = cuts_[i];
+            if (cut.clock > cut.producer) ++result.limited_samples;
+            if (i == 0U || cut.clock - cut.producer > result.clock_at_largest_gap - result.producer_at_largest_gap) {
+                result.clock_at_largest_gap = cut.clock;
+                result.producer_at_largest_gap = cut.producer;
+            }
+        }
+        return result;
+    }
   private:
     using Marks = std::array<std::atomic<DeliveryClock::duration::rep>, static_cast<std::size_t>(WatchStage::kCount)>;
     [[nodiscard]] std::size_t Index(std::uint64_t revision) const noexcept {
@@ -90,6 +110,10 @@ class WatchStageTrace {
     }
     std::atomic<std::uint64_t> baseline_{0U};
     std::vector<Marks> marks_;
+    struct Cut { std::uint64_t clock = 0U, producer = 0U; };
+    // Only the sender appends. A report reads a fixed prefix while the sender can finish a later cut.
+    std::vector<Cut> cuts_;
+    std::atomic<std::size_t> cuts_recorded_{0U};
 };
 
 // Each writer owns disjoint request indices. One reader records receipts
@@ -114,7 +138,7 @@ class WatchWriteAudit {
         std::vector<double> lag_ms;
         constexpr std::array names{"write_reply_to_decode", "decode", "encode", "encode_to_ring", "ring_to_queue",
             "queue_to_socket", "socket_to_recv", "recv_to_observed", "send_to_write_reply", "write_reply_to_observed",
-            "write_reply_to_cut", "cut_to_decode"};
+            "write_reply_to_cut", "cut_to_decode", "wal_batch_flush", "inline_checkpoint"};
         std::array<std::vector<double>, names.size()> stages;
         for (std::size_t i = 0U; i < writes_.size(); ++i) {
             const auto& write = writes_[i];
@@ -143,6 +167,8 @@ class WatchWriteAudit {
             record(points.size(), write.boundary, receipt.at);
             record(points.size() + 1U, write.boundary, cut);
             record(points.size() + 2U, cut, points[1]);
+            record(points.size() + 3U, mark(WatchStage::kWalFlushStart), mark(WatchStage::kWalFlushEnd));
+            record(points.size() + 4U, mark(WatchStage::kCheckpointStart), mark(WatchStage::kCheckpointEnd));
         }
         std::sort(expected.begin(), expected.end());
         result.expected_changes = static_cast<std::size_t>(std::unique(expected.begin(), expected.end()) - expected.begin());
@@ -150,6 +176,7 @@ class WatchWriteAudit {
         result.send_lag_samples = lag_ms.size();
         result.send_lag_p50_ms = bench::PercentileFromSorted(lag_ms, 50.0);
         result.send_lag_p99_ms = bench::PercentileFromSorted(lag_ms, 99.0);
+        if (trace) result.producer_cut = trace->SummarizeProducerCuts();
         if (trace) for (std::size_t i = 0U; i < stages.size(); ++i) {
             auto& samples = stages[i];
             std::sort(samples.begin(), samples.end());

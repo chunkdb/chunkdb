@@ -94,6 +94,67 @@ class SlotDiagnosticClock : public FeedSlotTestHook {
     std::chrono::steady_clock::time_point time_{};
 };
 
+void InlineCheckpointKeepsSlotBehindLiveWatch() {
+    ScopedTempDir directory("chunkdb-feed-slots-live-prefix");
+    auto config = Configuration(directory.path());
+    config.default_options.checkpoint_update_interval = 1U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    auto slot = SlotWatch::Create(table, "consumer", {.progress_interval = 1h});
+    assert(slot->Activate() && slot->position() == start);
+    auto ordinary = table->SubscribeFeed();
+    struct FrontierPause : FeedSlotTestHook {
+        SyncPause flush{Point::kBeforeFlush};
+        SyncPause persist{Point::kBeforePersist};
+        void Run(Point point, std::uint64_t revision) override {
+            flush.Run(point, revision);
+            persist.Run(point, revision);
+        }
+    } pass;
+    FeedSlotTestAccess::SetHook(*table, &pass);
+    {
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.ArmCheckpointPublishAttemptForTests(/*pause=*/true);
+        std::thread writer([&] { store.SetBlockBits(0, 0, Bits(1)); });
+        assert(store.WaitForCheckpointPublishAttemptForTests());
+        const auto live = Next(*ordinary);
+        assert(live->kind == FeedEntry::Kind::kChange && live->position.revision > start.revision);
+        std::thread sync([&] { FeedSlotTestAccess::Sync(*table); });
+        assert(pass.flush.Wait() == live->position.revision);
+        const auto withheld = [&] {
+            assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark == start.revision);
+            assert(ReadFeedSlotRecords(TablePath(directory.path()), start.epoch)->durable_watermark == start.revision);
+            (void)slot->WorkStep();
+            assert(!slot->Take(kDefaultFeedBufferBytes));
+        };
+        withheld();
+        pass.flush.Release();
+        store.ResumeCheckpointPublishAttemptForTests();
+        writer.join();
+        assert(pass.persist.Wait() == live->position.revision);
+        withheld();
+        pass.persist.Release();
+        sync.join();
+
+        assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark == live->position.revision);
+        assert(slot->WorkStep());
+        const auto schema = slot->Take(kDefaultFeedBufferBytes);
+        assert(schema && !schema->revision);
+        slot->Consumed(schema->bytes->size());
+        const auto change = slot->Take(kDefaultFeedBufferBytes);
+        assert(change && change->revision == live->position.revision && *change->bytes == *live->protocol_frame);
+        slot->Sent(*change->revision);
+        slot->Consumed(change->bytes->size());
+        (void)slot->WorkStep();
+        assert(!slot->Take(kDefaultFeedBufferBytes));
+    }
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    slot->Cancel();
+    (void)slot->WorkStep();
+}
+
 void UnfinishedWriterHoldsDurableFrontier() {
     ScopedTempDir directory("chunkdb-feed-slots-pending-writer");
     TableCatalog catalog(Configuration(directory.path()));
@@ -1257,6 +1318,7 @@ void SyncFailureFreezesFrontier() {
 }  // namespace
 
 int main() {
+    InlineCheckpointKeepsSlotBehindLiveWatch();
     UnfinishedWriterHoldsDurableFrontier();
     WritesDuringSyncWaitForNextPass();
     FirstPassSyncsEveryFile();

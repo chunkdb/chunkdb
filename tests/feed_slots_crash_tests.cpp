@@ -13,7 +13,9 @@
 #include <stdexcept>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -33,6 +35,7 @@
 #include "chunk_store_internal.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
+#include "store_manifest.hpp"
 #include "wal_replay.hpp"
 
 namespace {
@@ -643,6 +646,85 @@ void BlockBatchMessageFollowsCommitPoint(const std::string& executable) {
         assert(!reader.Next());
     }
 }
+
+CatalogConfig LiveCheckpointConfig(const std::filesystem::path& path) {
+    auto config = Config(path);
+    config.default_options.checkpoint_update_interval = 1U;
+    config.default_options.wal_group_commit_updates = 8U;
+    return config;
+}
+
+[[noreturn]] void CrashAfterLiveCheckpointDelivery(const std::filesystem::path& root) {
+    TableCatalog primary(LiveCheckpointConfig(root / "primary"));
+    const auto table = feed_test::CreateDefault(primary);
+    auto ordinary = table->SubscribeFeed();
+    auto replica = table->SubscribeFeed({.replication = true});
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+
+    auto token = store.ReserveChunkVersionForTests();
+    const auto ceiling = store.VersionClockCeilingForTests();
+    const auto extension_at = token + (ceiling - token) / 2U;
+    store.ArmVersionClockExtensionPauseForTests();
+    while (token < extension_at) token = store.ReserveChunkVersionForTests();
+    assert(store.WaitForVersionClockExtensionPauseForTests());
+    while (token < ceiling - 2U) token = store.ReserveChunkVersionForTests();
+
+    store.ArmCheckpointPublishAttemptForTests(/*pause=*/true);
+    std::thread writer([&] { store.SetBlockBits(0, 0, Bits(1U)); });
+    assert(store.WaitForCheckpointPublishAttemptForTests());
+    const auto change = Next(*ordinary);
+    assert(change->kind == FeedEntry::Kind::kChange && change->position.revision == ceiling - 1U);
+    assert(store.VersionClockCeilingForTests() == ceiling && store.RuntimeStats().wal_batch_flushes == 0U);
+
+    const auto replication = Next(*replica);
+    assert(replication->kind == FeedEntry::Kind::kReplication && replication->position == change->position);
+    auto follower = std::make_shared<TableCatalog>(Config(root / "follower"));
+    (void)follower->Create("default", [&] {
+        return TableDefinition{.geometry = store.geometry().config(), .options = follower->default_options(),
+            .schema = std::nullopt, .follower_epoch = table->store_id()};
+    });
+    CommandEngine engine(EngineConfig{.require_auth = false}, follower);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(replication->protocol_frame);
+    const std::vector<std::optional<std::string>> parameters{*replication->protocol_frame};
+    assert(engine.Execute(session, "APPLY $1\r\n", parameters) == "+applied\r\n");
+    ExitAbruptly(kCrashExit);
+}
+
+void RecoverAfterLiveCheckpointDelivery(const std::string& executable) {
+    test::ScopedTempDir directory("chunkdb-feed-live-checkpoint-crash");
+    const auto root = directory.path();
+    assert(RunChild(executable, {"--crash-live-checkpoint", root.string()}) == kCrashExit);
+    const auto table_dir = root / "primary" / "tables" / "default";
+    std::uint64_t ceiling = 0U;
+    assert(TryParseVersionClockRecord(LoadFile(table_dir / "chunkdb.version"), &ceiling));
+    const auto manifest = ReadStoreManifest(table_dir);
+    assert(manifest);
+    const FeedPosition lost{manifest->store_id, ceiling - 1U};
+
+    TableCatalog primary(LiveCheckpointConfig(root / "primary"));
+    const auto table = primary.Require("default");
+    assert(!table->Acquire()->store().BlockExists(0, 0));
+    auto resumed = table->SubscribeFeed({.after = lost});
+    const auto resync = Next(*resumed);
+    assert(resync->kind == FeedEntry::Kind::kResync && resync->position.epoch == lost.epoch);
+    assert(resync->position.revision > lost.revision);
+    auto relay = table->SubscribeFeed({.after = lost, .replication = true});
+    assert(Next(*relay)->kind == FeedEntry::Kind::kResync);
+    auto rebuilding = table->SubscribeFeed({.after = resync->position});
+    table->Acquire()->store().SetBlockBits(0, 0, Bits(2U));
+    const auto following = Next(*rebuilding);
+    assert(following->kind == FeedEntry::Kind::kChange && following->position.revision > resync->position.revision);
+    assert(following->blocks.size() == 1U);
+    assert(!following->blocks[0].before && MatchesBitsRow(following->blocks[0].after, 2U));
+
+    TableCatalog follower(Config(root / "follower"));
+    const auto mirrored = follower.Require("default")->Acquire();
+    assert(mirrored->store().GetChunkVersion(0, 0) == lost.revision);
+    assert(mirrored->store().GetBlockBits(0, 0) == Bits(1U));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -657,6 +739,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string_view(argv[1]) == "--exit-busy") ExitWhileBusy(argv[2]);
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--crash-live-checkpoint")
+            CrashAfterLiveCheckpointDelivery(argv[2]);
         if (argc == 6 && std::string_view(argv[1]) == "--crash")
             return Crash(argv[2], ParseDurabilityMode(argv[3]), argv[4], std::string_view(argv[5]) == "empty");
         if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
@@ -667,6 +751,7 @@ int main(int argc, char** argv) {
         if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
             return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
+        RecoverAfterLiveCheckpointDelivery(std::filesystem::absolute(argv[0]).string());
         ChildDeadline(std::filesystem::absolute(argv[0]).string());
         ExitWhileBusyEnds(std::filesystem::absolute(argv[0]).string());
         std::size_t count = 0U;

@@ -329,16 +329,18 @@ void ChangeFeed::Wake() noexcept {
 void ChangeFeed::RunHook(FeedTestHook::Point point, std::uint64_t version) const {
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(point, version);
 }
-std::uint64_t ChangeFeed::Watermark(bool bound_maintenance) const {
+std::uint64_t ChangeFeed::Watermark(bool bound_maintenance, FeedTestHook* sender_hook) const {
     if (clock_ == nullptr) return watermark_;
     // Clock MUST precede the registry and every slot load. A new producer
     // missed by this scan cannot take a version below the sampled clock.
-    auto lower = clock_->load(std::memory_order_seq_cst);
+    const auto clock = clock_->load(std::memory_order_seq_cst);
+    auto lower = clock;
     RunHook(FeedTestHook::Point::kAfterClock, lower);
     for (auto* p = producers_->head_.load(std::memory_order_seq_cst); p != nullptr; p = p->next) {
         const auto bound = p->bound.load(std::memory_order_seq_cst);
         if (bound != 0U) lower = std::min(lower, bound);
     }
+    if (sender_hook) sender_hook->ObserveProducerCut(clock - 1U, lower - 1U);
     if (bound_maintenance) {
         const auto bound = maintenance_bound_.load(std::memory_order_seq_cst);
         if (bound != 0U) lower = std::min(lower, bound);
@@ -404,6 +406,7 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
         watermark_ = ordinary_.floor;
         drained_watermark_ = ordinary_.floor;
         lineage_ = store.lineage();
+        exhausted_recovery_cut_ = store.FeedRecoveryCutExhausted();
     } else if (geometry_->layout().schema().version != store.geometry().layout().schema().version) {
         const auto& blocks = store.geometry().layout().schema();
         const auto& chunks = store.geometry().chunk_schema();
@@ -965,8 +968,9 @@ void ChangeFeed::Send() {
             // the signal set, so waiting cannot miss them. Only the first
             // writer of a batch needs to wake a sleeping sender.
             wake_.exchange(false, std::memory_order_seq_cst);
-            const auto watermark = Watermark();
-            RunHook(FeedTestHook::Point::kBeforeMerge, watermark);
+            auto* const hook = hook_.load(std::memory_order_acquire);
+            const auto watermark = Watermark(true, hook);
+            if (hook) hook->Run(FeedTestHook::Point::kBeforeMerge, watermark);
             Merge(watermark);
             if (stopping_.load(std::memory_order_acquire)) {
                 // Exclusive lease: no new producer or write. Drain once more
@@ -1200,6 +1204,7 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     result->reset_ = history.reset;
     result->invalid_ = result->position_.epoch != epoch_ || result->position_.revision >= ceiling_clock_->load(std::memory_order_acquire) ||
         result->position_.revision < history.floor ||
+        (exhausted_recovery_cut_ && !slot && !options.replication && options.after.has_value()) ||
         (options.replication && options.after && maintenance_gap_ && result->position_.revision <= *maintenance_gap_) ||
         result->position_.revision > Watermark();
     if (options.notify) {
@@ -1391,6 +1396,7 @@ FeedWriteGuard::FeedWriteGuard(ChunkStore& store) {
     }
 }
 FeedWriteGuard::~FeedWriteGuard() {
+    if (producer_ == nullptr) return;
     if (state_ != nullptr) Finish();
     else {
         producer_->bound.store(0U, std::memory_order_seq_cst);

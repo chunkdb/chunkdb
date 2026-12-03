@@ -67,6 +67,8 @@ Use `--watch-stage-timing` with `--track-write-delivery` in spawn mode to measur
 | `write_reply_to_decode` | Validated write reply to the sender picking up the raw write. Includes time waiting for the completed watermark and earlier decode work. |
 | `write_reply_to_cut` | Validated write reply to the start of the merge drain that includes its revision. Includes waiting for the next sampled completed watermark and any earlier drain. |
 | `cut_to_decode` | Start of that merge drain to this write's decode. Includes collection, producer selection, and work on earlier revisions in the same cut. |
+| `wal_batch_flush` | Duration of an ordinary mutation's threshold append or synced WAL batch flush. Samples include only matched writes that ran the flush in the request. |
+| `inline_checkpoint` | Duration of an ordinary mutation's inline checkpoint attempt, including time waiting for publication. Samples include only matched writes that reached the inline checkpoint. |
 | `decode` and `encode` | Raw WAL replay and change expansion, then ordinary RESP encoding. |
 | `encode_to_ring` | Encoded frame to ring insertion, including the ring lock and eviction. |
 | `ring_to_queue` and `queue_to_socket` | Ring insertion to feed I/O queue admission, then to the write that accepts the complete frame. |
@@ -74,7 +76,7 @@ Use `--watch-stage-timing` with `--track-write-delivery` in spawn mode to measur
 
 Overlapping operations can report negative intervals. Compare sample counts and distributions per stage. Stage percentiles do not add up to the end-to-end percentile. The stage split for the restored sender and verification of the 5 ms / 20 ms targets are pending.
 
-Compare a matched pair of watched runs at the same rate, one with stage timing enabled. Inspect the two new cut intervals to see where the raw sender wait occurs.
+Compare a matched pair of watched runs at the same rate, one with stage timing enabled. Inspect the cut intervals, the producer watermark sample, and the write-phase durations together.
 
 ```bash
 tracked=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16 \
@@ -82,7 +84,7 @@ tracked=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16
          --track-write-delivery --watch default:1 --watch-delivery measure --system-stats --report-cpu --output json)
 "$AFTER_BUILD_DIR/chunkdb_server_bench" "${tracked[@]}" > watch-relaxed.json
 "$AFTER_BUILD_DIR/chunkdb_server_bench" "${tracked[@]}" --watch-stage-timing > watch-relaxed.stages.json
-jq '.results[0].watchers[0].write_delivery.stages' watch-relaxed.stages.json
+jq '.results[0].watchers[0].write_delivery | {producer_cut, stages}' watch-relaxed.stages.json
 ```
 
 The `630b39cf` commit-lag histogram returned the run maximum for every percentile above 100 ms. At `b98700b7`, bucket widths were 50 ms in the 400–800 ms range, giving medians of 450, 500, 650 and 800 ms in these runs. Commit lag now uses the same interpolation over sorted values as send lag. The report gives both the total observed count and the count used for the percentiles, since the latter is bounded by the benchmark request budget for each watch.
@@ -99,6 +101,14 @@ Four tagged runs on a Ryzen 5 4600H with Linux and a Release build matched all 1
 | 101,715 | 111.78 | 202.73 | 0 |
 
 These runs used the relaxed command above with stage timing disabled. The only recorded stage split is the early-wake experiment. Collect the cut, decode, encode, queue, socket and reader stages on the restored sender at the same request rate before attributing the remaining delay to any of them.
+
+## Relaxed commit publication
+
+An ordinary writer copies the new frame from the per-chunk WAL batch before it can be flushed. Below the eight-update benchmark threshold, a write already commits with its frame still buffered. A writer that reaches the threshold holds its producer bound through the append because failure can still reject that write. The sender can drain only a completed revision prefix. It cannot skip this outstanding revision to deliver later ones.
+
+The ordinary mutation path previously held the bound through an inline checkpoint even after the mutation was settled. A checkpoint can serialize and write a chunk image, sync files or wait for the checkpoint publication lock, holding back both its own revision and later commits on unrelated chunks. Captured relaxed mutations now publish the change and clear the producer bound after in-memory publication and before that I/O. The live sender still merges in revision order. Slot delivery waits for a persisted durable frontier, and a full frontier pass still drains buffered WAL and syncs the captured prefix.
+
+Compare before and after builds using the [paired commands below](#reproduce) and the [stage-timed tracked command above](#december-3-measurements). `write_reply_to_cut` includes both time held by producer bounds and time the sender spends draining older cuts. `cut_to_decode` measures work within the eligible cut. The `producer_cut` summary records the number of sender samples, how often an active producer limited the sampled clock, and the two watermarks at the largest observed gap, before applying any maintenance bound. The first samples are retained up to the request count. Compare those values with the `wal_batch_flush` and `inline_checkpoint` durations to investigate write-path stalls. These summaries sample at merge boundaries and cannot attribute every delayed change to one writer. Box 2 remains open until a full-rate run verifies both send-to-receipt targets. If threshold appends dominate, evaluate moving rejectable append preparation ahead of revision reservation while preserving rollback and ordered delivery.
 
 ## Fsync-wal slot frontier
 

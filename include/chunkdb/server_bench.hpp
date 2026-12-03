@@ -117,6 +117,13 @@ struct RequestStageResult {
     double p99_us = 0.0;
 };
 
+struct WatchProducerCut {
+    std::size_t samples = 0U;
+    std::size_t limited_samples = 0U;
+    std::uint64_t clock_at_largest_gap = 0U;
+    std::uint64_t producer_at_largest_gap = 0U;
+};
+
 struct WatchWriteDelivery {
     std::size_t expected_changes = 0U;
     std::size_t matched_changes = 0U;
@@ -124,6 +131,7 @@ struct WatchWriteDelivery {
     double send_lag_p50_ms = 0.0;
     double send_lag_p99_ms = 0.0;
     std::vector<RequestStageResult> stages{};
+    std::optional<WatchProducerCut> producer_cut{};
 };
 
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,

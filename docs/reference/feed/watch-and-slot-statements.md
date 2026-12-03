@@ -97,6 +97,8 @@ A full WATCH on a connection that already watches receives PROTOCOL and closes. 
 Watches without SLOT that have the same AREA and CHANNEL sets, COLUMNS, NO BEFORE and CHUNKS can reuse a projected event and its encoding while the group's cache retains it. The groups share `feed_buffer_bytes` per table equally in addition to the live feed history. If a projection exceeds its group's share or has been evicted, another member may project and encode it again while the underlying event remains in the live history.
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
+On a `relaxed` table, a watch without SLOT can report a committed change before its WAL batch reaches disk. A crash can lose changes that the watch already delivered. Ordinary progress can include those revisions. After recovery, a saved position that might include lost changes receives `resync`, even in the same epoch. See the [durability contract](../../DURABILITY_CONTRACT.md).
+
 Slot delivery stops at the durable frontier, including in relaxed mode.
 By default, the table worker waits 5 ms between frontier passes for native `fsync-wal` writer tables and 100 ms for other tables. Storage work and scheduling can extend the time to delivery. Set `--slot-sync-ms` to override the interval for every table.
 Slot watches catching up through the same archived range can share WAL replay. Slow watches can fall behind the shared window and continue from their own positions with the usual retention rules.

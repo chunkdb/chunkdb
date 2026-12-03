@@ -346,6 +346,32 @@ std::uint64_t ChunkStore::FeedStartClock(std::uint64_t clock) const noexcept {
     return clock == first_version_clock_ ? opened_clock_ : clock;
 }
 
+bool ChunkStore::FeedRecoveryCutExhausted() const noexcept {
+    return !follower() && first_version_clock_ == opened_clock_ && opened_clock_ > kLastVersionReservationStart &&
+        (!lineage_ || lineage_->fork_revision != opened_clock_ - 1U);
+}
+
+void ChunkStore::AdvanceRelaxedFeedRecoveryCut() {
+    if (access_mode_ != AccessMode::kReadWrite || allow_multiple_processes_ || follower() ||
+        durability_mode_ != DurabilityMode::kRelaxed || opened_clock_ <= 1U) return;
+    // An untouched restore records exactly fork + 1. Its published image
+    // proves continuity at the fork, and any new reservation would already
+    // have raised the persisted ceiling.
+    if (lineage_ && lineage_->fork_revision == opened_clock_ - 1U) return;
+
+    // At recovery, opened_clock_ - 1 could be a lost live change. Use the
+    // first unissued revision as the new cut. A higher name floor already
+    // supplies this gap. Otherwise reserve it before the table serves.
+    if (first_version_clock_ == opened_clock_) {
+        // The table can still serve reads at exhaustion. An explicit AFTER
+        // must rebuild there because a fresh recovery cut cannot be issued.
+        if (FeedRecoveryCutExhausted()) return;
+        (void)NextChunkVersion();
+        ++first_version_clock_;
+    }
+    ++opened_clock_;
+}
+
 std::uint64_t ChunkStore::VersionClockCeilingForNameMove() {
     std::unique_lock lock(version_clock_mutex_);
     version_clock_extended_.wait(lock, [this] { return !version_clock_extension_in_flight_; });

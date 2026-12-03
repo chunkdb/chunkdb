@@ -897,6 +897,13 @@ void ExhaustedNameFloor() {
     AtomicWrite(source.data / "tables/exhausted/chunkdb.version", SerializeVersionClockRecord(max), true, true);
     {
         TableCatalog catalog(source.Config());
+        const auto table = catalog.Require("exhausted");
+        {
+            const auto watch = table->SubscribeFeed();
+            const auto resumed = table->SubscribeFeed({.after = watch->position()});
+            const auto resync = resumed->Next(std::chrono::seconds(5));
+            assert(resync && resync->kind == FeedEntry::Kind::kResync && resync->position == watch->position());
+        }
         assert(Throws<std::overflow_error>([&] { catalog.RenameTable("exhausted", "other", nullptr); })
                    .find("version clock exhausted") != std::string::npos);
         assert(Throws<std::overflow_error>([&] { catalog.SwapTables("exhausted", "t"); })
@@ -934,7 +941,8 @@ void RefusesNameMoveAfterEarlyExtension() {
     const auto table = catalog.Require("t");
     auto lease = table->Acquire();
     auto& store = lease->store();
-    for (std::uint64_t token = first; token < extension_trigger; ++token) {
+    assert(store.CompletedRevision() == first); // Recovery reserved the first unissued revision as its watch cut.
+    for (std::uint64_t token = first + 1U; token < extension_trigger; ++token) {
         assert(store.ReserveChunkVersionForTests() == token);
     }
     store.ArmVersionClockExtensionPauseForTests();
