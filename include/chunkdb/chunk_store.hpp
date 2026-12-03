@@ -844,6 +844,11 @@ enum class CachePausePoint {
     kCount,
 };
 
+#ifdef CHUNKDB_FAILPOINTS
+enum class CacheLockTestPoint { kBeforeWait, kBeforeWake, kPointReadContainerBusy };
+using CacheLockTestHook = std::function<void(CacheLockTestPoint)>;
+#endif
+
 class ChunkStore {
   public:
     explicit ChunkStore(StoreConfig config);
@@ -1460,6 +1465,7 @@ class ChunkStore {
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;
+    friend struct ChunkMapBenchAccess;
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
@@ -1643,7 +1649,10 @@ class ChunkStore {
         std::condition_variable changed;
         void Wake() noexcept;
 #ifdef CHUNKDB_FAILPOINTS
-        std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
+        void RunTestHook(CacheLockTestPoint point) const {
+            if (const auto* hook = test_hook.load(std::memory_order_acquire)) (*hook)(point);
+        }
+        std::atomic<const CacheLockTestHook*> test_hook{nullptr};
 #endif
     };
     class CacheMutex {
@@ -1652,8 +1661,13 @@ class ChunkStore {
         void lock() { mutex_.lock(); }
         bool try_lock() { return mutex_.try_lock(); }
         void unlock() noexcept {
+            if (UnlockAndCheckWaiters()) wait_.Wake();
+        }
+        // The caller must keep this mutex alive through the waiter check and
+        // wake the store's wait channel if this returns true.
+        [[nodiscard]] bool UnlockAndCheckWaiters() noexcept {
             mutex_.unlock();
-            if (waiters_.load() != 0U) wait_.Wake();
+            return waiters_.load() != 0U;
         }
         [[nodiscard]] bool lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
 
@@ -2026,6 +2040,7 @@ class ChunkStore {
     [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
         const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, std::stop_token stop = {});
+    [[nodiscard]] std::shared_ptr<RegularChunk> GetPointReadChunk(const ChunkCoord& chunk_coord);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);

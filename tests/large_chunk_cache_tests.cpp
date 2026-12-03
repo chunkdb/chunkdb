@@ -1,4 +1,5 @@
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <utility>
 
 #include "chunkdb/chunk_store.hpp"
@@ -51,6 +53,19 @@ struct LargeChunkCacheTestAccess {
         const std::unique_lock container(large->second->mutex, std::try_to_lock);
         assert(!container.owns_lock());
     }
+
+    static auto PinContainer(const ChunkStore& store, const LargeChunkCoord& key) {
+        std::lock_guard lock(store.large_chunks_mutex_);
+        const auto found = store.large_chunks_.find(key);
+        assert(found != store.large_chunks_.end());
+        return found->second;
+    }
+
+    static auto HoldWakeMutex(ChunkStore& store) { return std::unique_lock(store.cache_lock_wait_.mutex); }
+
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
+    }
 };
 }  // namespace chunkdb
 
@@ -89,6 +104,101 @@ StoreConfig Config(const std::filesystem::path& root, const std::shared_ptr<Stor
     config.background_maintenance = false;
     config.durability_mode = DurabilityMode::kRelaxed;
     return config;
+}
+
+void PointReadNotificationLeavesRegistryAvailable() {
+    using namespace std::chrono_literals;
+    test::ScopedTempDir temporary("point-read-cache-notification");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 2U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10000000");
+    store.SetBlockBits(1, 0, "01000000");
+    const auto container = LargeChunkCacheTestAccess::PinContainer(store, {0, 0});
+
+    std::promise<void> owner_locked, release_owner, waiter_registered, owner_waking, reader_waking;
+    const auto await = [](std::promise<void>& signal) {
+        assert(signal.get_future().wait_for(5s) == std::future_status::ready);
+    };
+    std::atomic<unsigned> wake_calls{0U};
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiter_registered.set_value();
+        if (point == CacheLockTestPoint::kBeforeWake) {
+            const auto call = wake_calls.fetch_add(1U);
+            if (call == 0U) owner_waking.set_value();
+            if (call == 1U) reader_waking.set_value();
+        }
+    };
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, &hook);
+    auto registration = LargeChunkCacheTestAccess::HoldWakeMutex(store);
+
+    auto owner = std::async(std::launch::async, [&] {
+        std::lock_guard lock(container->mutex);
+        owner_locked.set_value();
+        release_owner.get_future().wait();
+    });
+    await(owner_locked);
+    auto waiter = std::async(std::launch::async, [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const bool acquired = container->mutex.lock_wait(deadline, std::stop_token{});
+        if (acquired) container->mutex.unlock();
+        return acquired;
+    });
+    await(waiter_registered);
+    release_owner.set_value();
+    await(owner_waking);
+
+    // A's native mutex is free, while the registered timed waiter cannot
+    // recheck it. Keep the wake mutex held until B has had a chance to read.
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    await(reader_waking);
+    auto neighbor = std::async(std::launch::async, [&] { return store.GetBlockBits(1, 0); });
+    const bool neighbor_ready = neighbor.wait_for(5s) == std::future_status::ready;
+    registration.unlock();
+
+    owner.get();
+    assert(waiter.get());
+    assert(reader.get() == "10000000");
+    assert(neighbor.get() == "01000000");
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, nullptr);
+    assert(neighbor_ready);
+}
+
+void WarmPointReadFallsBackOnBusyContainer() {
+    using namespace std::chrono_literals;
+    test::ScopedTempDir temporary("point-read-container-busy");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 2U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10000000");
+    store.SetBlockBits(1, 0, "01000000");
+    const auto initial = LargeChunkCacheTestAccess::Pin(store, {0, 0});
+    const auto before = store.RuntimeStats();
+    const auto probes = store.ChunkFileProbeCountForTests();
+    const auto container = LargeChunkCacheTestAccess::PinContainer(store, {0, 0});
+    std::promise<void> failed_try_lock;
+    auto fallback = failed_try_lock.get_future();
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kPointReadContainerBusy) failed_try_lock.set_value();
+    };
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, &hook);
+
+    std::unique_lock hold(container->mutex);
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    assert(fallback.wait_for(5s) == std::future_status::ready);
+    auto neighbor = std::async(std::launch::async, [&] { return store.GetBlockBits(1, 0); });
+    const bool neighbor_ready = neighbor.wait_for(5s) == std::future_status::ready;
+    assert(reader.wait_for(0s) != std::future_status::ready);
+    hold.unlock();
+
+    assert(reader.get() == "10000000");
+    assert(neighbor.get() == "01000000");
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, nullptr);
+    assert(neighbor_ready);
+    const auto after = LargeChunkCacheTestAccess::Pin(store, {0, 0});
+    assert(after.regular == initial.regular && after.large == initial.large);
+    assert(store.RuntimeStats().unique_loaded_chunks == before.unique_loaded_chunks);
+    assert(store.ChunkFileProbeCountForTests() == probes);
 }
 
 void RegistriesGrowUnderCacheLocks() {
@@ -449,6 +559,8 @@ void DropReleasesOwnership() {
 }
 
 int main() {
+    PointReadNotificationLeavesRegistryAvailable();
+    WarmPointReadFallsBackOnBusyContainer();
     RegistriesGrowUnderCacheLocks();
     SharedConstructionAndReply();
     RetiredOwnerKeepsCredit();

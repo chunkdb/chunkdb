@@ -327,7 +327,9 @@ target_compile_definitions(chunkdb_server_bench_lib PRIVATE
 add_executable(chunkdb_chunk_map_bench bench/chunk_map_bench.cpp)
 target_link_libraries(chunkdb_chunk_map_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 add_dependencies(chunkdb_chunk_map_bench chunkdb_bench_metadata)
-target_include_directories(chunkdb_chunk_map_bench PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(chunkdb_chunk_map_bench PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(chunkdb_chunk_map_bench PRIVATE
     CHUNKDB_BENCH_BUILD_TYPE="$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,unknown>")
 

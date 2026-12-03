@@ -77,6 +77,11 @@ class Geometry {
         std::int64_t block_y) const;
     [[nodiscard]] std::array<std::uint32_t, 3> BlockToLocal(
         std::int64_t block_x, std::int64_t block_y, std::int64_t block_z) const;
+    // Resolve both parts of a point address with one quotient/remainder per axis.
+    [[nodiscard]] std::pair<ChunkCoord, std::size_t> BlockToChunkAndIndex(
+        std::int64_t block_x, std::int64_t block_y) const;
+    [[nodiscard]] std::pair<ChunkCoord, std::size_t> BlockToChunkAndIndex(
+        std::int64_t block_x, std::int64_t block_y, std::int64_t block_z) const;
     [[nodiscard]] LargeChunkCoord ChunkToLarge(const ChunkCoord& chunk_coord) const;
     [[nodiscard]] std::size_t LocalBlockIndex(std::uint32_t local_x, std::uint32_t local_y) const;
     [[nodiscard]] std::size_t LocalBlockIndex(

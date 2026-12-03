@@ -6,8 +6,9 @@
 #include <utility>
 
 namespace chunkdb {
+thread_local constinit StatementControl* detail::current_statement = nullptr;
 namespace {
-thread_local StatementControl* current_statement = nullptr;
+using detail::current_statement;
 thread_local ScopedDecisionHook* decision_hook = nullptr;
 
 const char* StopMessage(StatementStopReason reason) {
@@ -280,7 +281,13 @@ std::unique_lock<RegularChunkMutex> LockStatementChunk(RegularChunkMutex& mutex)
     return lock;
 }
 std::shared_lock<RegularChunkMutex> LockStatementChunkShared(RegularChunkMutex& mutex) {
-    if (!mutex.try_lock_shared() && !mutex.lock_shared(StatementStopToken())) CheckStatementCancellation();
+    if (!mutex.try_lock_shared()) return WaitStatementChunkShared(mutex);
+    std::shared_lock lock(mutex, std::adopt_lock);
+    CheckStatementCancellation();
+    return lock;
+}
+std::shared_lock<RegularChunkMutex> WaitStatementChunkShared(RegularChunkMutex& mutex) {
+    if (!mutex.lock_shared(StatementStopToken())) CheckStatementCancellation();
     std::shared_lock lock(mutex, std::adopt_lock);
     CheckStatementCancellation();
     return lock;

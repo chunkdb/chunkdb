@@ -125,7 +125,7 @@ For idle-slot scheduling, measure an additional interval with 64 slot watches an
 
 ## Measurements
 
-The `wsec59` depth-one budget window compared Release builds at `a3bcae2e` and `25c6fa28` on a Ryzen 5 4600H (6 cores, 12 threads, 30.22 GiB), Linux 7.0.0-43 x86-64. It used ten alternating runs per build, no watches, a 5000 ms I/O timeout, and 16 × 16 chunks. The relaxed profile used four clients and workers, 200,000 requests per run and a 2048-block keyspace per axis. The fsync-WAL profile used 16 clients and workers, 5,000 requests per run and a 256-block keyspace per axis. The table reports medians across runs.
+The depth-one budget benchmark compared Release builds at `a3bcae2e` and `25c6fa28` on a Ryzen 5 4600H (6 cores, 12 threads, 30.22 GiB), Linux 7.0.0-43 x86-64. It used ten alternating runs per build, no watches, a 5000 ms I/O timeout, and 16 × 16 chunks. The relaxed profile used four clients and workers, 200,000 requests per run and a 2048-block keyspace per axis. The fsync-WAL profile used 16 clients and workers, 5,000 requests per run and a 256-block keyspace per axis. The table reports medians across runs.
 
 | Profile | Workload | Blocks/s before → after | p50 ms before → after | p99 ms before → after |
 | --- | --- | ---: | ---: | ---: |

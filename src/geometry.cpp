@@ -27,6 +27,16 @@ void RequireAtMost(std::uint32_t value, std::uint32_t limit, const char* name) {
     }
 }
 
+std::pair<std::int64_t, std::size_t> SplitBlockAxis(std::int64_t value, std::int64_t width) noexcept {
+    auto chunk = value / width;
+    auto local = value % width;
+    if (local < 0) {
+        --chunk;
+        local += width;
+    }
+    return {chunk, static_cast<std::size_t>(local)};
+}
+
 }  // namespace
 
 Geometry::Geometry(GeometryConfig config) : Geometry(config, SingleBitsColumnSchema(config.block_bits)) {}
@@ -182,6 +192,23 @@ std::array<std::uint32_t, 3> Geometry::BlockToLocal(
     return {static_cast<std::uint32_t>(FloorMod(block_x, config_.chunk_width_blocks)),
             static_cast<std::uint32_t>(FloorMod(block_y, config_.chunk_height_blocks)),
             static_cast<std::uint32_t>(FloorMod(block_z, config_.chunk_depth_blocks))};
+}
+
+std::pair<ChunkCoord, std::size_t> Geometry::BlockToChunkAndIndex(std::int64_t x, std::int64_t y) const {
+    if (config_.dims != 2) throw std::invalid_argument("block coordinates require 3 axes");
+    const auto [chunk_x, local_x] = SplitBlockAxis(x, config_.chunk_width_blocks);
+    const auto [chunk_y, local_y] = SplitBlockAxis(y, config_.chunk_height_blocks);
+    return {{chunk_x, chunk_y}, local_x + config_.chunk_width_blocks * local_y};
+}
+
+std::pair<ChunkCoord, std::size_t> Geometry::BlockToChunkAndIndex(
+    std::int64_t x, std::int64_t y, std::int64_t z) const {
+    if (config_.dims != 3) throw std::invalid_argument("block coordinates require 2 axes");
+    const auto [chunk_x, local_x] = SplitBlockAxis(x, config_.chunk_width_blocks);
+    const auto [chunk_y, local_y] = SplitBlockAxis(y, config_.chunk_height_blocks);
+    const auto [chunk_z, local_z] = SplitBlockAxis(z, config_.chunk_depth_blocks);
+    return {{chunk_x, chunk_y, chunk_z},
+        local_x + config_.chunk_width_blocks * (local_y + config_.chunk_height_blocks * local_z)};
 }
 
 LargeChunkCoord Geometry::ChunkToLarge(const ChunkCoord& chunk_coord) const {
