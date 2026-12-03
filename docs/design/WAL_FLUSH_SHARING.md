@@ -75,7 +75,6 @@ The 16-client world ratios were 0.728, 0.877 and 0.909. The paired median was 0.
 
 Native syncs for different chunk files can overlap. Their much higher engine sync count with a similar number of device flushes is consistent with ext4 and the device coalescing concurrent work. The shared leader serializes appending and syncing a group, and a writer arriving during its sync waits for the next group to start. Each shared write also copies its frame into both files, so a full chunk image contributes its payload twice to the logical appends. The single-client canvas runs have no ordinary-write batching benefit and show the extra write traffic alongside a large increase in device flush time. The device totals and thread off-CPU counters cannot isolate time in the engine sync call, group append or queue. [Chunk WAL path](../../src/wal_writer.cpp) · [Shared leader path](../../src/shared_durability_log.cpp)
 
-The first candidate to test is to keep native data-file syncs concurrent and measure how much first-file directory and metadata work could be combined. If the shared append and byte counters indicate the larger cost, test deferring native frame materialization while keeping the shared group durable at acknowledgement. That change must supply the same WAL prefixes to live readers, transactions, slots, barriers, checkpoints and backup. Pipelining another group would still pay for the duplicate append. Keep native WAL as the default until a candidate beats it on the same workload and passes durability tests.
 
 ## Remeasurement
 
