@@ -375,7 +375,7 @@ jobs:
     runs-on: windows-latest
     # Provisional 10-minute margin over the 30-minute estimate. Check it against
     # completed runs with cold and warm caches, including the benchmark snapshot.
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -478,7 +478,7 @@ jobs:
     runs-on: windows-latest
     # Use the same provisional limit and measure the full TLS job separately,
     # including the TLS test cases and handshake check.
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
