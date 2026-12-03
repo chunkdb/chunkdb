@@ -1,1 +1,1 @@
-- Make WATCH and UNWATCH idle deadline tests independent of slot creation time and cover a WATCH sent after idle expiry (#130)
+- Pipeline HELLO and WATCH in the idle deadline tests, cover a WATCH sent after idle expiry, and verify the returned watch's own idle timeout (#130)

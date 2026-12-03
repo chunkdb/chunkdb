@@ -46,7 +46,7 @@ struct FeedDeliveryTestHook {
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterPayloadCreditRefused, kAfterStatementTrackerScan,
         kAfterInputReadRegistered,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
-        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
+        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService, kBeforeIdleTimeoutClose,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError, kBeforeListenerPoll,
         kBeforeHandshakeDeadlineService,
