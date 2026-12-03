@@ -1079,9 +1079,15 @@ void ReplicationTermVoteStorage() {
         assert(log.Append({}, tail, 0U) == tail.back().position);
     }
     {
-        TableCatalog member(fixture.Config(fixture.root));
-        assert(member.replication_group()->term == 7U);
-        assert(member.replication_group()->fetch_view->committed() == DirectoryLogPosition{});
+        auto member = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
+        assert(member->replication_group()->term == 7U);
+        assert(member->replication_group()->fetch_view->committed() == DirectoryLogPosition{});
+        CommandEngine engine(EngineConfig{.require_auth = false}, member);
+        SessionState monitor;
+        (void)Run(engine, monitor, "HELLO 3");
+        const auto show = Run(engine, monitor, "SHOW REPLICATION GROUP");
+        assert(show.find("$4\r\nterm\r\n:7\r\n") != std::string::npos);
+        assert(show.find("$11\r\ncommit_term\r\n:0\r\n") != std::string::npos);
     }
     const auto& roster = *legacy.replication_membership;
     const auto encoded = EncodeReplicationMembership(roster, true, ReplicationTermVote{7U, "b"});
@@ -1106,7 +1112,20 @@ void ReplicationTermVoteStorage() {
         constexpr std::uint64_t floor = 70U;
         SetDataDirVersionFloor(&updated, floor);
         AtomicWrite(path, SerializeDataDirManifest(updated), true, true);
-        PersistReplicationTermVote(fixture.root, admitted, {7U, "b"});
+        {
+            bool parent_synced = false;
+            struct ResetObserver {
+                ~ResetObserver() { SetDirectorySyncObserverForTests({}); }
+            } reset_observer;
+            SetDirectorySyncObserverForTests([&](const auto& synced) {
+                if (synced != fixture.root ||
+                        ReadDataDirManifest(fixture.root)->replication_term_vote != ReplicationTermVote{7U, "b"}) return;
+                assert(admitted.replication_term_vote == ReplicationTermVote{.term = 7U});
+                parent_synced = true;
+            });
+            PersistReplicationTermVote(fixture.root, admitted, {7U, "b"});
+            assert(parent_synced);
+        }
         assert(DataDirVersionFloor(admitted) == floor);
         assert(DataDirVersionFloor(*ReadDataDirManifest(fixture.root)) == floor);
         // Restore the genesis-bound options for the following restart.
@@ -1128,7 +1147,12 @@ void ReplicationTermVoteStorage() {
         const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
         auto admitted = *ReadDataDirManifest(fixture.root);
         txn_test::ScopedEnv failpoint("CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE", "1");
-        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "c"}); }, "after replace before directory sync");
+        try {
+            PersistReplicationTermVote(fixture.root, admitted, {8U, "c"});
+            assert(false);
+        } catch (const SyncFailedError& error) {
+            assert(std::string_view(error.what()).find("directory") != std::string_view::npos);
+        }
         assert((admitted.replication_term_vote == ReplicationTermVote{7U, "b"}));
         Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "b"}); }, "restart required");
     }
@@ -1136,6 +1160,88 @@ void ReplicationTermVoteStorage() {
         TableCatalog member(fixture.Config(fixture.root));
         assert(member.replication_group()->term == 8U);
         assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{8U, "c"}));
+    }
+}
+
+void ReplicationTermVoteManifestCapacity() {
+    constexpr std::size_t empty_vote_bytes = 9U;
+    for (const std::size_t spare : {empty_vote_bytes - 1U, empty_vote_bytes, std::size_t{0U}}) {
+        Fixture fixture(false);
+        auto seed = *ReadDataDirManifest(fixture.root);
+        auto legacy = seed;
+        legacy.features.incompat |= kFeatureQuorumFailover;
+        legacy.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
+        legacy.replication_log_required = true;
+        const auto unpadded_size = SerializeDataDirManifest(legacy).size();
+        // Make an unknown TLV owned by a synthetic compatible extension.
+        seed.features.compat |= 0x80000000U;
+        const auto option_bytes = kDataDirManifestMaxSize - spare - unpadded_size;
+        WriteLe16(seed.options, 0xffffU);
+        WriteLe16(seed.options, static_cast<std::uint16_t>(option_bytes - 4U));
+        seed.options.resize(seed.options.size() + option_bytes - 4U, 0x5aU);
+        const auto path = DataDirManifestPath(fixture.root);
+        AtomicWrite(path, SerializeDataDirManifest(seed), true, true);
+        fixture.genesis = PrintReplicationGenesis(fixture.root);
+        fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
+        const bool upgraded = spare == empty_vote_bytes;
+        const auto check = [&](CatalogConfig config) {
+            auto member = std::make_shared<TableCatalog>(std::move(config));
+            assert(member->access_mode() == AccessMode::kReadOnly && member->replication_group()->fetch_view);
+            assert(member->replication_group()->term.has_value() == upgraded);
+            CommandEngine engine(EngineConfig{.require_auth = false}, member);
+            SessionState monitor;
+            (void)Run(engine, monitor, "HELLO 3");
+            const auto show = Run(engine, monitor, "SHOW REPLICATION GROUP");
+            assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
+            assert((show.find("$4\r\nterm\r\n:0\r\n") != std::string::npos) == upgraded);
+        };
+        check(fixture.Config(fixture.root, "a"));
+        const auto before = ReadTestFile(path);
+        assert(before.size() == kDataDirManifestMaxSize - spare + (upgraded ? empty_vote_bytes : 0U));
+        const auto disk = ReadDataDirManifest(fixture.root).value();
+        assert(disk.replication_log_required && disk.replication_term_vote.has_value() == upgraded);
+        assert(disk.options == seed.options && disk.features.compat == seed.features.compat);
+        check(fixture.Config(fixture.root));
+        assert(ReadTestFile(path) == before);
+    }
+}
+
+void PinnedCatchUpRequiresPreElectionState() {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto history = PrepareCatalogHistory(fixture.root);
+    const std::array prefix{DirectoryLogEntry{{6U, 1U}, EncodeManagedCatalogEntry(history.front())}};
+    const std::vector suffix{DirectoryLogEntry{{7U, 2U}, EncodeManagedCatalogEntry(history.back())}};
+    const auto log_path = fixture.root / kReplicationDirectoryLogName;
+    {
+        const ProcessLock writer(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        auto admitted = ReadDataDirManifest(fixture.root).value();
+        auto log = ReplicationDirectoryLog::Read(fixture.root, admitted, std::nullopt).value();
+        assert(log.Append({}, prefix, 1U) == prefix.back().position);
+    }
+    { TableCatalog member(fixture.Config(fixture.root)); }
+    const auto before_log = ReadTestFile(log_path);
+    const auto before_applied = ReadTestFile(fixture.root / kReplicationAppliedName);
+    for (const auto& state : {ReplicationTermVote{6U, "b"}, ReplicationTermVote{8U, "b"}, ReplicationTermVote{9U, {}}}) {
+        {
+            const ProcessLock writer(fixture.root);
+            const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+            auto admitted = ReadDataDirManifest(fixture.root).value();
+            PersistReplicationTermVote(fixture.root, admitted, state);
+        }
+        bool fetched = false;
+        auto config = fixture.Config(fixture.root);
+        config.replication_startup_fetch = [&](const auto&, const ReplicationDirectoryLog& log) {
+            fetched = true;
+            assert(log.applied_position() == prefix.back().position && log.last() == prefix.back().position);
+            return suffix;
+        };
+        Reject([&] { TableCatalog refused(config); }, "catch-up now requires an authenticated current leader");
+        assert(!fetched);
+        assert(ReadTestFile(log_path) == before_log);
+        assert(ReadTestFile(fixture.root / kReplicationAppliedName) == before_applied);
+        assert(ReadDataDirManifest(fixture.root)->replication_term_vote == state);
     }
 }
 
@@ -1740,7 +1846,6 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     BootstrapAndPeerAdmission();
-    ReplicationTermVoteStorage();
     BootstrapRefusals();
     BootstrapComments();
     RestartRejectsOlderWal();
@@ -1766,4 +1871,7 @@ int main(int argc, char** argv) {
     StartupRefusesApplyDecisionWithoutLog();
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();
+    ReplicationTermVoteStorage();
+    ReplicationTermVoteManifestCapacity();
+    PinnedCatchUpRequiresPreElectionState();
 }

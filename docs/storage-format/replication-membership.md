@@ -25,7 +25,7 @@ The genesis digest is SHA-256 over the ASCII domain `chunkdb replication genesis
 
 Version 3 records the current term and vote in the same checked root manifest as the local member and its roster. Term zero requires an empty vote. A nonempty vote must name a voter in the stored roster and requires distinct roster endpoints. The record cannot coexist with a pending bootstrap decision. A reader that supports only membership versions 1 and 2 refuses version 3.
 
-Startup upgrades the option after membership admission, local replay and any configured startup catch-up. It initializes the term to the last durable directory-log term, or zero at genesis. A pre-election import that leaves a higher durable log term raises the local term and leaves the vote empty in that higher term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
+Startup upgrades the option after membership admission, local replay and any configured startup catch-up. An empty vote adds nine bytes. If the replacement would exceed the checked manifest's 64 KiB limit, startup retains version 2 and preserves all options. The upgrade initializes the term to the last durable directory-log term, or zero at genesis. A pre-election import that leaves a higher durable log term raises the local term and leaves the vote empty in that higher term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
 
 ## Sealed genesis inventory
 

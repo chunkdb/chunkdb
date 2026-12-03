@@ -917,6 +917,16 @@ void TestReplicationTransport(const std::string& binary) {
     const std::vector<std::string> tls_options{"--listen-uri", "chunks://127.0.0.1:0/",
         "--tls-cert", cert.string(), "--tls-key", key.string()};
     {
+        auto options = tls_options;
+        options.insert(options.end(), {"--data-dir", data.string(), "--audit-log",
+            (dir.path() / "missing" / "audit.log").string()});
+        const auto failure = RunToExit(binary, log, std::move(options));
+        assert(failure.find("audit log") != std::string::npos);
+        const auto published = ReadDataDirManifest(data).value();
+        assert(published.replication_term_vote == ReplicationTermVote{});
+        assert(!ReadReplicationDecision(data, published));
+    }
+    {
         ServerProcess managed(binary, data, tls_options);
         check_serving(managed.port());
         managed.Kill();

@@ -21,6 +21,7 @@
 #include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
@@ -415,10 +416,10 @@ void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManife
         if (next == *current) return;
     }
     live->replication_term_vote = std::move(next);
-    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(*live), true, true, nullptr,
-        "CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE", false, [] {
+    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(*live), true, true, nullptr, nullptr, false, [] {
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_BEFORE_RENAME_ONCE");
-        }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_RENAME_ONCE");
+        }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_RENAME_ONCE", true, {},
+        "CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE");
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_SYNC_ONCE");
     expected = std::move(*live);
 }
@@ -435,6 +436,10 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     if (requested && ((published && published != requested) || (pending && pending != requested)))
         Bad("startup membership differs from the recorded bootstrap");
     auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
+    // The committed-end term describes the suffix. Election authority belongs to the sender.
+    if (startup_fetch && log && manifest.replication_term_vote &&
+            (!manifest.replication_term_vote->voted_for.empty() || manifest.replication_term_vote->term > log->last().term))
+        Bad("catch-up now requires an authenticated current leader");
     if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
         Bad("apply decision requires a committed directory log");
     const auto selected = published ? published : pending ? pending : requested;
@@ -520,7 +525,16 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     // or a higher term across restart.
     const auto log_term = log->last().term;
     if (!manifest.replication_term_vote || manifest.replication_term_vote->term < log_term) {
-        PersistReplicationTermVote(root, manifest, {.term = log_term});
+        try {
+            PersistReplicationTermVote(root, manifest, {.term = log_term});
+        } catch (const DataDirManifestOptionsTooLarge&) {
+            if (manifest.replication_term_vote) throw;
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery,
+                "replication term and vote upgrade deferred because the manifest is full",
+                {{"path", DataDirManifestPath(root).string()}});
+            SyncFilePath(DataDirManifestPath(root));
+            SyncDirectoryPath(root);
+        }
     } else {
         SyncFilePath(DataDirManifestPath(root));
         SyncDirectoryPath(root);
@@ -536,7 +550,7 @@ std::string ReplicationRosterDigest(const ReplicationMembership& membership) {
 }
 
 ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
-    std::shared_ptr<const ReplicationLogFetchView> view, std::uint64_t current_term)
+    std::shared_ptr<const ReplicationLogFetchView> view, std::optional<std::uint64_t> current_term)
     : membership(std::move(value)), roster_digest(membership ? ReplicationRosterDigest(*membership) : std::string{}),
       fetch_view(std::move(view)), term(current_term), live_(membership ? membership->voters.size() : 0U) {}
 
@@ -631,7 +645,7 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, R
     const bool include_voters = kind == ReplicationGroupReply::kShow;
     const bool offer_fetch = kind == ReplicationGroupReply::kPeerHello && group->fetch_view;
     const bool show_cut = include_voters && group->fetch_view;
-    const bool show_term = include_voters && membership.has_value();
+    const bool show_term = include_voters && group->term.has_value();
     Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U) +
         (offer_fetch ? 1U : 0U) + (show_cut ? 2U : 0U) + (show_term ? 1U : 0U));
     text("state", membership ? "bootstrapped" : "bootstrap_required");
@@ -651,7 +665,7 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, R
     }
     if (show_term) {
         Protocol::AppendBulk(reply, "term");
-        Protocol::AppendInteger(reply, group->term);
+        Protocol::AppendInteger(reply, *group->term);
     }
     if (show_cut) {
         const auto committed = group->fetch_view->committed();

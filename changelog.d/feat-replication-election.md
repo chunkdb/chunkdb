@@ -1,1 +1,2 @@
-- Persist the managed member's local term and vote in the checked manifest and report the term in `SHOW REPLICATION GROUP` (#155)
+- Persist the managed member's local term and vote when the checked manifest has room, and report the persisted term in `SHOW REPLICATION GROUP` (#155)
+- Restrict pinned startup catch-up to managed members in pre-election state (#155)

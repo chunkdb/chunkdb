@@ -787,7 +787,7 @@ std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manife
     const auto owned_bytes = (manifest.commit_owner ? 44U : 0U) +
         (membership.empty() ? 0U : kOptionEntryHeaderSize + membership.size());
     if (manifest.options.size() > kDataDirManifestMaxSize - kDataDirManifestMinSize - owned_bytes) {
-        throw std::invalid_argument("data directory manifest options are too large");
+        throw DataDirManifestOptionsTooLarge();
     }
     const auto options_size = manifest.options.size() + owned_bytes;
     const std::size_t size = kDataDirManifestMinSize + options_size;

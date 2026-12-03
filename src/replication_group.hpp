@@ -89,11 +89,11 @@ struct AdmittedReplicationMembership {
 class ReplicationGroup {
   public:
     ReplicationGroup(std::optional<ReplicationMembership> membership,
-        std::shared_ptr<const ReplicationLogFetchView> fetch_view, std::uint64_t term);
+        std::shared_ptr<const ReplicationLogFetchView> fetch_view, std::optional<std::uint64_t> term);
     const std::optional<ReplicationMembership> membership;
     const std::string roster_digest;
     const std::shared_ptr<const ReplicationLogFetchView> fetch_view;
-    const std::uint64_t term;
+    const std::optional<std::uint64_t> term;
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };

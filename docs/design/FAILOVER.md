@@ -138,7 +138,9 @@ The consensus log stores versioned entries, voter configuration transitions and 
 
 3. Add automatic election, term fencing, learner catch-up and joint membership changes. Enable election and internal log entries while user mutations stay fenced. Partition and crash tests prove that competing candidates cannot share a term, votes survive restart, stale requests and lagging candidates are refused, and a majority can progress with the minority fenced. Drive the election clock independently of wall time and verify that wall-clock steps leave term and vote safety intact. Interrupt membership changes and rebuild from a backup with a fresh learner identity.
 
-   The term and vote storage step adds startup upgrade, durable publication and crash recovery. `SHOW REPLICATION GROUP` reports the confirmed local term. Peer voting stays fenced until identity fencing and election admission are ready.
+   The term and vote storage step adds startup upgrade, durable publication and crash recovery. `SHOW REPLICATION GROUP` reports the confirmed local term when version 3 fits. A full version 2 manifest remains readable with elections fenced. Election admission must ensure there is room to store a vote for each eligible candidate. Pinned catch-up requires pre-election state. Live election admission must disable pinned catch-up for participating members and authenticate leader authority separately from each entry's term.
+
+   Issue #155 box 3 remains open. Follow-up work covers group-wide member identity fencing, quorum election and term-start commitment, higher-term step-down and leader fencing, elected-leader catch-up, and logged joint membership changes. Deterministic three-process tests must cover minority refusal, majority progress, crash and re-election, restart during voting, stale-leader fencing after healing, and membership changes across restart.
 
    Before enabling votes, fence member instances across receivers so copied member credentials and state cannot create two live voting instances. Exercise cloned identities connecting to different receivers under a partition.
 

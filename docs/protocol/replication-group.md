@@ -6,7 +6,7 @@
 |---|---|
 | `standalone` | `state` only |
 | `bootstrap_required` | `state`, `writes_fenced` and `elections_fenced` both true, and an empty `voters` array |
-| `bootstrapped` | `state`, both fence booleans true, `group_id`, `member_id`, `genesis`, `roster_digest`, unsigned `term`, `voters`, and when fetch is available, unsigned `commit_term` and `commit_index` |
+| `bootstrapped` | `state`, both fence booleans true, `group_id`, `member_id`, `genesis`, `roster_digest`, `voters`, unsigned `term` when membership version 3 is present, and unsigned `commit_term` and `commit_index` when fetch is available |
 
 `state` and the identity fields are bulk strings. `group_id` is 32 lowercase hexadecimal digits. `genesis` and `roster_digest` are 64 lowercase hexadecimal digits. Each entry in `voters` is a map with bulk strings `member_id`, `endpoint` and `peer_user`, in ascending member-ID order. The roster digest is SHA-256 over the encoded voter count and entries from the [membership record](../storage-format/replication-membership.md).
 
@@ -52,6 +52,8 @@ Every successful fetch reply is a map with bulk-string `state` and unsigned `bas
 Only `entry` adds the unsigned fields `entry_term`, `entry_index`, `entry_size` and `offset`, plus the binary bulk string `data`. The data starts at the requested offset and contains the remaining payload bytes up to 32,768 bytes. An offset at or above `entry_size` returns `INVALID_ARGUMENT reason=replication_offset` for an entry reply. Other states are determined by the preceding position alone. Request the next fragment with the same preceding position and the offset advanced by the data length. After the complete entry has been checked, use its term and index as the preceding position for the next entry. When opening a new peer session, begin again at offset zero for any incomplete entry. Each request returns at most one fragment and uses the normal server reply admission budget. `commit_index` may be ahead of the returned fragment or entry.
 
 The startup receiver selects an explicitly configured roster member and committed-end term. It authenticates with TLS certificate verification and channel-bound SCRAM, including verification of the server signature, then checks the source's peer admission fields. Every request must report the pinned term and the same committed end. Every matching reply must prove the requested prefix. The receiver also checks the prefix through the final entry with a `caught_up` reply before publishing the batch. An individual reply is limited to 64 KiB and a batch is subject to the local directory log bounds. The startup receiver requires `commit_term` and `preceding_prefix` on matching replies.
+
+Pinned startup catch-up is refused before connecting if the receiving member has a stored vote or its stored term exceeds the last durable log term. A peer's committed-end term describes the entries it serves. Catch-up after election participation requires authentication of the current leader's authority.
 
 On `RATE_LIMITED reason=statements_per_sec`, the startup receiver resends the same peer statement after the advertised `retry_after_ms` if the wait fits its overall transfer deadline.
 
