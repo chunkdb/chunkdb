@@ -112,6 +112,7 @@ A kind 9 reference must name exactly 128 bytes; a kind 10 reference must name be
 Both readers require the measured extent to equal the reference before any body read.
 A kind 10 reader admits its 160-byte header against the expected journal context and requires the declared extent to equal the measured extent before allocating the complete buffer.
 Both readers re-measure after the read, compare the raw SHA-256 and then parse the complete value; staging reuse and post-publication checks use the same reader.
+The directory checkpoint preflight uses one format-bounded raw CKID buffer. It checks the complete CRC and canonical entry ordering, then visits one decoded entry and its original byte span at a time. Entry checks use the offset from the start of the object and the digest of that original span. The native handle stays open through the proof, and the checker reopens the selected name and compares the complete bytes again.
 
 ## Journal generations
 
