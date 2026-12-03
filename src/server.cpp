@@ -42,6 +42,7 @@
 #include "server_tls.hpp"
 #include "server_feed.hpp"
 #include "server_idle.hpp"
+#include "server_request_timing.hpp"
 #include "user_registry.hpp"
 
 namespace chunkdb {
@@ -83,6 +84,7 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
     std::shared_ptr<ssl_ctx_st> prepared_tls)
     : config_(std::move(config)),
       engine_(std::move(engine)),
+      shared_worker_queue_(config_.tls_enabled || (config_.request_timing && config_.request_timing->FifoDispatch())),
       running_(false) {
     if (!engine_) {
         throw std::invalid_argument("engine must not be null");
@@ -209,14 +211,15 @@ void ChunkServer::StartWorkers() {
         std::vector<std::shared_ptr<WorkerState>> states;
         for (std::size_t i = 0; i < config_.worker_threads; ++i) {
             auto worker = std::make_shared<WorkerState>();
-            if (config_.tls_enabled) worker->tls_poller.emplace(1U);
+            if (config_.tls_enabled) worker->input_poller.emplace(1U);
             states.push_back(std::move(worker));
         }
         std::lock_guard lock(pending_clients_mutex_);
-        if (config_.tls_enabled) tls_waiters_.reserve(states.size());
+        if (config_.tls_enabled || config_.worker_threads > 1U) input_waiters_.reserve(states.size());
+        if (!shared_worker_queue_) parked_workers_.reserve(states.size());
         worker_states_ = std::move(states);
         free_workers_ = config_.worker_threads;
-        PublishWorkerShortageLocked();
+        PublishWorkerAvailabilityLocked();
     }
     io->Start();
     idle->Start();
@@ -243,7 +246,11 @@ void ChunkServer::JoinWorkers() {
         }
     }
     workers_.clear();
-    { std::lock_guard lock(pending_clients_mutex_); worker_states_.clear(); }
+    {
+        std::lock_guard lock(pending_clients_mutex_);
+        parked_workers_.clear();
+        worker_states_.clear();
+    }
     users_changed_.reset();
     { std::lock_guard lock(lifecycle_mutex_); feed_io_.reset(); idle_io_.reset(); }
 }
@@ -556,7 +563,9 @@ bool ChunkServer::StopRunning() {
         // worker can miss the notification between a false predicate and wait.
         std::lock_guard lock(pending_clients_mutex_);
         was_running = running_.exchange(false);
-        for (auto* worker : tls_waiters_) worker->tls_poller->Wake();
+        for (auto* worker : input_waiters_) worker->input_poller->Wake();
+        for (auto* worker : parked_workers_) worker->pending_ready.notify_one();
+        parked_workers_.clear();
     }
     // The listener can wait indefinitely. Signal before collecting or
     // cancelling statements, which can allocate or wait for other owners.
@@ -624,15 +633,10 @@ void ChunkServer::Stop() {
     {
         std::lock_guard lock(pending_clients_mutex_);
         pending_count = pending_clients_.size();
-        while (!pending_clients_.empty()) {
-            auto client = std::move(pending_clients_.front());
-            pending_clients_.pop();
-            // Tracked statements retain their connection until the transport
-            // claims queued cancellation or the running worker returns it.
-            if (client.resumed) continue;
-            else CloseSocket(static_cast<SocketHandle>(client.socket));
-        }
-        PublishWorkerShortageLocked();
+        // Tracked statements retain their connection until the transport
+        // claims queued cancellation or the running worker returns it.
+        while (!pending_clients_.empty()) pending_clients_.pop();
+        PublishWorkerAvailabilityLocked();
     }
 
     active_count = ShutdownActiveClients();
@@ -660,8 +664,7 @@ void ChunkServer::Stop() {
 bool ChunkServer::DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection) {
     std::lock_guard lock(pending_clients_mutex_);
     if (!running_.load() || pending_index_build_) return false;
-    pending_index_build_.emplace(PendingClient{.resumed = connection, .statement = connection->record->statement,
-        .socket = connection->socket});
+    pending_index_build_.emplace(PendingClient{.resumed = connection, .statement = connection->record->statement});
     connection->worker_queued = true;
     index_build_cv_.notify_one();
     return true;
@@ -678,7 +681,7 @@ void ChunkServer::IndexBuildWorkerLoop(WorkerState& worker) {
             pending_index_build_.reset();
         }
         // A queued stop belongs to the I/O thread, as for ordinary workers.
-        if (client.statement->Start() && !HandleClient(client.socket, client.resumed, worker, /*keep_connection=*/false))
+        if (client.statement->Start() && !HandleClient(client.resumed, worker, /*keep_connection=*/false))
             CloseClient(*client.resumed);
     }
 }
@@ -695,116 +698,68 @@ void ChunkServer::WorkerLoop(std::size_t worker_index) {
 
 template <bool Measure, bool Spin>
 void ChunkServer::RunWorker(std::size_t worker_index) {
+    auto& worker = *worker_states_[worker_index];
     const auto trace = [&](FeedDeliveryTestHook::Point point) {
         if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
             hook->Run(point, worker_index);
     };
     while (true) {
         trace(FeedDeliveryTestHook::Point::kWorkerReady);
-        SocketHandle client_socket = kInvalidSocket;
-        std::shared_ptr<ServerConnection> connection;
-        std::shared_ptr<StatementControl> statement;
+        PendingClient client;
 
         bool wake_io = false;
         {
             std::unique_lock lock(pending_clients_mutex_);
-            pending_clients_cv_.wait(lock, [&]() {
-                const bool ready = !running_.load() || !pending_clients_.empty();
-                if (!ready) {
-                    if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                        hook->Run(FeedDeliveryTestHook::Point::kBeforePendingWait, worker_index);
-                }
-                return ready;
-            });
+            const auto ready = [&] {
+                if (!running_.load() || !pending_clients_.empty()) return true;
+                trace(FeedDeliveryTestHook::Point::kBeforePendingWait);
+                return false;
+            };
+            if (shared_worker_queue_) pending_clients_cv_.wait(lock, ready);
+            else if (running_.load() && pending_clients_.empty()) {
+                parked_workers_.push_back(&worker);
+                worker.pending_ready.wait(lock, [&] { return worker.assigned.resumed || ready(); });
+            }
             trace(FeedDeliveryTestHook::Point::kAfterPendingWait);
-
-            if (pending_clients_.empty()) {
-                if (!running_.load()) {
-                    return;
-                }
-                continue;
-            }
-
-            while (!pending_clients_.empty()) {
-                const PendingClient pending_client = pending_clients_.front();
+            if (worker.assigned.resumed) {
+                // Dispatch already counted the worker as reserved.
+                client = std::exchange(worker.assigned, {});
+            } else {
+                if (pending_clients_.empty()) return;
+                client = std::move(pending_clients_.front());
                 pending_clients_.pop();
-                if (pending_clients_.size() < config_.max_pending_clients) {
-                    pending_queue_overload_warned_.store(false, std::memory_order_relaxed);
-                }
-
-                if (!pending_client.resumed && PendingClientExpired(
-                        pending_client.accepted_at,
-                        std::chrono::steady_clock::now(),
-                        config_.idle_connection_timeout_ms)) {
-                    CloseSocket(static_cast<SocketHandle>(pending_client.socket));
-                    continue;
-                }
-
-                client_socket = pending_client.socket;
-                connection = pending_client.resumed;
-                statement = pending_client.statement;
-                // Holding a connection until it closes or goes back to the I/O thread.
-                worker_states_[worker_index]->holding = true;
                 --free_workers_;
-                break;
+                PublishWorkerAvailabilityLocked();
+                // A refused dispatch stays with IdleIo until a FIFO pop.
+                wake_io = std::exchange(dispatch_refused_, false);
+                engine_->metrics()->SetPendingConnections(pending_clients_.size());
             }
-            PublishWorkerShortageLocked();
-            // A refused dispatch stays with the I/O owner until queue space
-            // returns; only then does a pop need to wake it.
-            wake_io = std::exchange(dispatch_refused_, false);
-
-            engine_->metrics()->SetPendingConnections(pending_clients_.size());
         }
-
+        [[maybe_unused]] RequestTimingClock::time_point took{};
+        if constexpr (Measure) took = RequestTimingClock::now();
+        worker.holding = true;
+        const auto& connection = client.resumed;
         if (wake_io)
             if (auto io = IdleIoHandle()) io->Wake();
-        if (client_socket == kInvalidSocket) {
-            if (!running_.load()) {
-                return;
-            }
-            continue;
-        }
         // However this iteration ends, the worker then holds no connection.
         struct Holding {
             ChunkServer& server;
             WorkerState& worker;
             ~Holding() { server.FreeWorker(worker); }
-        } holding{*this, *worker_states_[worker_index]};
-        if (statement) {
+        } holding{*this, worker};
+        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeStatementStart, connection->session.connection_id);
+        if (!client.statement->Start()) {
             if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeStatementStart, connection->session.connection_id);
-            if (!statement->Start()) {
-                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kAfterStatementStartRefused, 0U);
-                continue;
-            }
+                hook->Run(FeedDeliveryTestHook::Point::kAfterStatementStartRefused, 0U);
+            continue;
         }
-        if (!connection) {
-            try {
-                connection = std::make_shared<ServerConnection>();
-            } catch (const std::bad_alloc& error) {
-                CloseSocket(static_cast<SocketHandle>(client_socket));
-                LogMessage(LogLevel::kError, LogComponent::kServer,
-                    "connection allocation failed", {{"error", error.what()}});
-                continue;
-            }
-            connection->socket = static_cast<SocketHandle>(client_socket);
-            trace(FeedDeliveryTestHook::Point::kBeforeWorkerRegister);
-            bool admitted;
-            {
-                std::lock_guard lock(active_clients_mutex_);
-                admitted = running_.load();
-                if (admitted) active_clients_.push_back(client_socket);
-            }
-            if (!admitted) {
-                CloseSocket(static_cast<SocketHandle>(client_socket));
-                continue;
-            }
-            engine_->metrics()->IncActiveConnections();
+        if constexpr (Measure) {
+            if (const auto& timing = connection->request_timing) timing->WorkerStarted(took);
         }
         auto& current = *connection;
         trace(FeedDeliveryTestHook::Point::kBeforeWorkerHandle);
-        const bool handed_off = HandleClient<Measure, Spin>(client_socket, connection, holding.worker);
+        const bool handed_off = HandleClient<Measure, Spin>(connection, worker);
         trace(FeedDeliveryTestHook::Point::kAfterWorkerHandle);
         if (!handed_off) {
             trace(FeedDeliveryTestHook::Point::kBeforeWorkerClose);

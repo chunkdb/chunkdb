@@ -56,6 +56,7 @@ struct Fixture {
         config.feed_linger = 0ms;
         config.disk_check_interval = 1h;
         config.default_options.durability_mode = mode;
+        config.shared_durability_log_for_new_tables = false;
         config.default_options.checkpoint_update_interval = 1000000U;
         config.default_options.checkpoint_wal_bytes = 1000000U;
         config.default_options.wal_group_commit_updates = 1U;

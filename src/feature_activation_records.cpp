@@ -13,6 +13,7 @@
 #include "statement_control.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
 #include "store_manifest.hpp"
@@ -168,12 +169,32 @@ bool EligibleForSharedDurability(const StoreManifest& manifest) {
 }
 
 void PrepareSharedDurabilityParticipants(const std::filesystem::path& root,
-    const FeatureActivationJournal& journal, const Participants& participants) {
+    const FeatureActivationJournal& journal, const Participants& participants, std::uint64_t segment_bytes,
+    std::size_t* attempted = nullptr) {
     if (journal.feature != kFeatureSharedDurabilityLog) return;
     for (std::size_t i = 0; i < journal.tables.size(); ++i) {
         const auto& manifest = participants.tables[i];
-        if (EligibleForSharedDurability(manifest) && (manifest.features.incompat & journal.feature) == 0U)
-            InitializeSharedDurabilityLog(root / "tables" / journal.tables[i].name, manifest.store_id, manifest.geometry.dims);
+        if (EligibleForSharedDurability(manifest) && (manifest.features.incompat & journal.feature) == 0U) {
+            if (attempted) *attempted = i + 1U;
+            InitializeSharedDurabilityLog(root / "tables" / journal.tables[i].name, manifest.store_id, manifest.geometry.dims,
+                !DecodeTableOptions(manifest.options).max_disk_bytes, segment_bytes);
+        }
+    }
+}
+
+void DiscardSharedDurabilityPreparation(const std::filesystem::path& root, const FeatureActivationJournal& journal,
+    const Participants& participants, std::size_t attempted) {
+    for (std::size_t i = 0U; i < attempted; ++i) {
+        const auto& manifest = participants.tables[i];
+        if (!EligibleForSharedDurability(manifest) || (manifest.features.incompat & journal.feature) != 0U) continue;
+        try {
+            RemoveSharedDurabilityPreparation(root / "tables" / journal.tables[i].name,
+                manifest.store_id, manifest.geometry.dims);
+        } catch (const std::exception& error) {
+            // Keep cleaning earlier participants even if one path is unusable.
+            DeferLogMessage(LogLevel::kWarn, LogComponent::kStore, "could not discard shared durability preparation",
+                {{"table", journal.tables[i].name}, {"error", error.what()}});
+        }
     }
 }
 }  // namespace
@@ -225,18 +246,37 @@ void ValidateFeatureActivationJournal(const std::filesystem::path& root, const F
     (void)ValidateParticipants(root, journal);
 }
 
-void WriteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal, bool* published) {
+void WriteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal,
+    bool* published, std::uint64_t segment_bytes) {
     const auto participants = ValidateParticipants(root, journal);
     if (ReadFeatureActivationJournal(root)) Bad("a decision is already pending");
-    PrepareSharedDurabilityParticipants(root, journal, participants);
-    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE");
-    AtomicWrite(root / kFeaturePendingFileName, EncodeFeatureActivationJournal(journal), true, true,
-        published, "CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision);
+    const auto path = root / kFeaturePendingFileName;
+    bool local_publication = false;
+    if (!published) published = &local_publication;
+    *published = false;
+    std::size_t attempted = 0U;
+    try {
+        PrepareSharedDurabilityParticipants(root, journal, participants, segment_bytes, &attempted);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE");
+        AtomicWrite(path, EncodeFeatureActivationJournal(journal), true, true, published,
+            "CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision);
+    } catch (const std::exception&) {
+        if (attempted != 0U && !*published) {
+            // A replacement can fail after the new name became visible.
+            // Keep every participant unless the decision is confirmed absent.
+            std::error_code error;
+            const auto status = std::filesystem::symlink_status(path, error);
+            *published = error ? error != std::errc::no_such_file_or_directory
+                               : status.type() != std::filesystem::file_type::not_found;
+            if (!*published) DiscardSharedDurabilityPreparation(root, journal, participants, attempted);
+        }
+        throw;
+    }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_DECISION_ONCE");
 }
 
 void CompleteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal,
-    const ProcessLock* exclusive_lock) {
+    const ProcessLock* exclusive_lock, std::uint64_t segment_bytes) {
     if ((journal.feature == kFeatureQuorumFailover || journal.feature == kFeatureSharedDurabilityLog) && !exclusive_lock)
         Bad("activation requires the exclusive writer lock");
     auto participants = ValidateParticipants(root, journal);
@@ -246,7 +286,7 @@ void CompleteFeatureActivationJournal(const std::filesystem::path& root, const F
     // Make the decision durable before publishing any participant.
     SyncFilePath(root / kFeaturePendingFileName);
     SyncDirectoryPath(root);
-    PrepareSharedDurabilityParticipants(root, journal, participants);
+    PrepareSharedDurabilityParticipants(root, journal, participants, segment_bytes);
     if (journal.feature == kFeatureCommitGroups) {
         if (!exclusive_lock) Bad("group activation requires its native exclusive owner");
         CommitOwnerBootstrap::CompleteFeatureOwner(root, *exclusive_lock);
@@ -289,12 +329,13 @@ void CompleteFeatureActivationJournal(const std::filesystem::path& root, const F
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_PENDING_REMOVE_ONCE");
 }
 
-void RecoverFeatureActivation(const std::filesystem::path& root, AccessMode access_mode, const ProcessLock* exclusive_lock) {
+void RecoverFeatureActivation(const std::filesystem::path& root, AccessMode access_mode, const ProcessLock* exclusive_lock,
+    std::uint64_t segment_bytes) {
     if (const auto journal = ReadFeatureActivationJournal(root)) {
         ValidateFeatureActivationJournal(root, *journal);
         if (access_mode == AccessMode::kReadOnly)
             throw std::runtime_error("feature activation recovery requires a read-write open");
-        CompleteFeatureActivationJournal(root, *journal, exclusive_lock);
+        CompleteFeatureActivationJournal(root, *journal, exclusive_lock, segment_bytes);
     }
     if (access_mode == AccessMode::kReadWrite) CleanupAtomicTmpArtifacts(root / kFeaturePendingFileName);
 }

@@ -15,6 +15,7 @@
 
 namespace chunkdb {
 
+[[nodiscard]] bool IsDiskSpaceExhausted(const std::error_code& error);
 [[nodiscard]] std::system_error BuildErrnoError(
     std::string_view action, const std::filesystem::path& path, int error);
 #ifdef _WIN32

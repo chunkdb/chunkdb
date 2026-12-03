@@ -455,7 +455,12 @@ ChunkStore::ChunkStore(StoreConfig config)
       acquire_process_lock_(config.acquire_process_lock),
       initial_version_floor_(config.initial_version_floor),
       background_maintenance_(config.background_maintenance),
-      background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit) {
+      background_relaxed_checkpoints_(config.durability_mode == DurabilityMode::kRelaxed &&
+          config.background_relaxed_checkpoints.value_or(config.background_maintenance)),
+      background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit),
+      prime_relaxed_clock_(config.prime_relaxed_clock &&
+          config.durability_mode == DurabilityMode::kRelaxed),
+      measure_io_phases_(config.measure_io_phases) {
     RequireValidQueryLimits(query_limits_);
     if (access_mode_ == AccessMode::kReadWrite)
         durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
@@ -479,7 +484,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     if (wal_group_commit_updates_ == 0) {
         throw std::invalid_argument("wal_group_commit_updates must be > 0");
     }
-    if (background_maintenance_ && background_checkpoint_queue_limit_ == 0) {
+    if ((background_maintenance_ || BackgroundRelaxedCheckpoints()) && background_checkpoint_queue_limit_ == 0) {
         throw std::invalid_argument("background_checkpoint_queue_limit must be > 0");
     }
     RequireValidVarLimit(var_max_chunk_bytes_);
@@ -531,6 +536,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         }
     }
     AcquireProcessLock(config.allow_multiple_processes);
+    RequireNoPendingNativeWalConversion(data_dir_);
     std::unique_ptr<ProcessLock> bootstrap_lock;
     const auto* bootstrap_owner = process_lock_ ? process_lock_.get() : config.bootstrap_process_lock;
     if (access_mode_ == AccessMode::kReadWrite && !owner_admission_ && !bootstrap_owner &&
@@ -557,6 +563,8 @@ ChunkStore::ChunkStore(StoreConfig config)
         const auto manifest = InitializeStoreManifest(bootstrap_owner, config);
         const bool marked = (features_.incompat & kFeatureSharedDurabilityLog) != 0U;
         const bool recover_shared_log = marked && access_mode_ == AccessMode::kReadWrite;
+        if (!marked && access_mode_ == AccessMode::kReadWrite && !allow_multiple_processes_ && bootstrap_owner)
+            RemoveSharedDurabilityPreparation(data_dir_, manifest.store_id, manifest.geometry.dims);
         if (access_mode_ == AccessMode::kReadWrite && allow_multiple_processes_ && !manifest.indexes.empty())
             throw std::invalid_argument("secondary indexes require a single writer");
         if (owner_admission_) {
@@ -591,13 +599,19 @@ ChunkStore::ChunkStore(StoreConfig config)
         // odd recovery generation, preserving read-only inspection on refusal.
         if (!recover_shared_log) prepare_native_recovery();
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
+        if (prime_relaxed_clock_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
+            // Reserving tokens changes no chunk artifacts. Do it before an
+            // I/O failure could strand a clean table in an odd session.
+            PrimeVersionClock();
+        }
         const auto previous_snapshot = InitializeSnapshotGeneration(store_preexisting);
         if (recover_shared_log) {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                 data_dir_, geometry_, store_id_, features_, durability_poisoned_,
                 stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot,
-                [this] { RequestSharedLogReclamation(); }, wal_durability_timing_.get());
+                [this] { RequestSharedLogReclamation(); }, wal_durability_timing_.get(),
+                !DecodeTableOptions(manifest.options).max_disk_bytes, config.shared_durability_segment_bytes);
             prepare_native_recovery();
         }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
@@ -662,12 +676,12 @@ ChunkStore::ChunkStore(StoreConfig config)
             {"max_loaded_chunks", std::to_string(resources_->max_loaded_chunks())},
             {"max_open_wal_streams", std::to_string(resources_->max_open_wal_streams())},
             {"background_maintenance", background_maintenance_ ? "on" : "off"},
+            {"background_relaxed_checkpoints", BackgroundRelaxedCheckpoints() ? "on" : "off"},
         });
 
     owner_admission_.reset();
     resources_->RegisterStore(this);
-    if ((background_maintenance_ || resources_->max_cache_bytes() != 0U || shared_durability_log_) &&
-        access_mode_ != AccessMode::kReadOnly) {
+    if (NeedsMaintenanceTask()) {
         try {
             StartMaintenanceThread();
         } catch (...) {
@@ -795,6 +809,8 @@ ChunkStore::~ChunkStore() {
     resources_->UnregisterStore(this);
     StopMaintenanceThread();
     StopVersionClockExtension();
+    // A clean close persists pending batches. Queued compactions can be
+    // discarded because the next writer can replay their WALs.
     FlushAllPendingWalBatches();
     SyncUnsyncedOnClose();
     // The stream pool is shared with other stores: give its slots back now
@@ -865,6 +881,12 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
         .wal_batch_syncs = stats_wal_batch_syncs_.load(std::memory_order_relaxed),
         .wal_batch_synced_updates = stats_wal_batch_synced_updates_.load(std::memory_order_relaxed),
         .wal_durability_timing = wal_durability_timing_ ? std::optional{wal_durability_timing_->Snapshot()} : std::nullopt,
+        .inline_checkpoint_us = stats_inline_checkpoint_us_.load(std::memory_order_relaxed),
+        .background_checkpoint_us = stats_background_checkpoint_us_.load(std::memory_order_relaxed),
+        .background_checkpoint_attempts = stats_background_checkpoint_attempts_.load(std::memory_order_relaxed),
+        .checkpoint_publish_wait_us = stats_checkpoint_publish_wait_us_.load(std::memory_order_relaxed),
+        .wal_batch_flush_us = stats_wal_batch_flush_us_.load(std::memory_order_relaxed),
+        .wal_batch_append_us = stats_wal_batch_append_us_.load(std::memory_order_relaxed),
     };
 }
 

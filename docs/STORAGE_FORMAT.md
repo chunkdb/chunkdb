@@ -4,9 +4,13 @@ This reference describes the files chunkdb 2.0 writes and reads. Format tags ide
 All integers are little-endian; `uN` and `iN` denote unsigned and signed N-bit integers, and byte lengths count bytes rather than characters.
 CRC32 uses the reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, and final XOR `0xFFFFFFFF`; checksums are stored as `u32`.
 The [backup stream file](storage-format/backup-stream-file.md) is assembled from the nonempty payloads of a complete stream, from the `CKST` header through the `CKBE` trailer.
-A table that opts into `shared_durability_log` owns checked redo segments under `.chunkdb.durability/` and requires a synced durability mode. Its directory backup inventory lists an empty segment and a settled record that certifies the copied native WAL cut. The stream inventory uses native WAL files. [Shared durability log](storage-format/shared-durability-log.md)
+A table with `shared_durability_log` owns checked redo segments under `.chunkdb.durability/` and requires a synced durability mode. An active version 3 segment can contain a zero-filled reservation beyond the last checked group. The writer defaults to a 16 MiB reservation and accepts targets up to the format limit of 64 MiB. The directory backup inventory lists a header-only version 2 segment and a settled record that certifies the copied native WAL cut. The stream inventory uses native WAL files. [Shared durability log](storage-format/shared-durability-log.md)
+
+While offline genesis conversion is publishing a native WAL cut, `chunkdb.native-wal.pending` holds the checked replacement table manifest. The decision is retired after the native manifest is durable and log removal has been synced. [Native WAL conversion](storage-format/shared-durability-log.md#native-wal-conversion)
+
 The internal commit-group formats include paged restore witnesses and digest-named observation capsules for the recovery planner. [Commit group owner](storage-format/commit-group-owner.md#recovery-inventory-and-transitions)
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.
+See [Live-WAL recovery](storage-format/wal-recovery.md) for checkpoint replay, including WALs awaiting a background checkpoint, and how the relaxed server durably reserves revisions before the recovery session.
 
 ## Contents
 
@@ -44,6 +48,6 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="checkpoint-and-verification-boundaries"></a>[Checkpoint and verification boundaries](storage-format/verification.md)
 - [Shared durability log, segment rotation and retirement](storage-format/shared-durability-log.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
-- [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch](protocol/replication-group.md#fetch-committed-log-entries)
+- [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch and startup catch-up](protocol/replication-group.md#fetch-committed-log-entries)
 - [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -13,6 +14,8 @@ namespace chunkdb {
 
 inline constexpr std::string_view kReplicationDirectoryLogName = "chunkdb.replication.log";
 inline constexpr std::string_view kReplicationAppliedName = "chunkdb.replication.applied";
+inline constexpr std::size_t kReplicationLogMaxBytes = 64U * 1024U * 1024U;
+inline constexpr std::size_t kReplicationLogMaxEntries = 65536U;
 
 struct DirectoryLogPosition {
     std::uint64_t term = 0;
@@ -25,6 +28,9 @@ struct DirectoryLogEntry {
     std::vector<std::uint8_t> payload{};
     friend bool operator==(const DirectoryLogEntry&, const DirectoryLogEntry&) = default;
 };
+
+[[nodiscard]] crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix,
+    const DirectoryLogEntry& entry);
 
 // The current catalog replay changes only two files. All other files at this
 // boundary are still described by the sealed genesis inventory.
@@ -43,6 +49,12 @@ struct ReplicationLogFetchView {
     DirectoryLogPosition base{};
     // Contiguous committed entries strictly after the base.
     std::vector<DirectoryLogEntry> entries{};
+    // Begins with the base (the zero digest for genesis), then one per entry.
+    std::vector<crypto::Sha256Digest> prefixes{};
+
+    [[nodiscard]] DirectoryLogPosition committed() const noexcept {
+        return entries.empty() ? base : entries.back().position;
+    }
 };
 
 // One owner under the exclusive directory lock serializes mutations. The
@@ -61,6 +73,8 @@ class ReplicationDirectoryLog {
     [[nodiscard]] DirectoryLogPosition last() const;
     [[nodiscard]] std::uint64_t committed() const;
     [[nodiscard]] std::uint64_t applied() const;
+    [[nodiscard]] DirectoryLogPosition applied_position() const;
+    [[nodiscard]] const crypto::Sha256Digest& applied_prefix() const;
     [[nodiscard]] const DirectoryLogSnapshot& snapshot() const;
     // Entries strictly after snapshot().entry.position, starting at its index + 1.
     [[nodiscard]] std::span<const DirectoryLogEntry> entries() const;

@@ -16,6 +16,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "commit_group_owner_format.hpp"
+#include "durability_io.hpp"
 #include "users.hpp"
 
 namespace chunkdb {
@@ -23,6 +24,12 @@ namespace chunkdb {
 class SharedFileInput;
 class SharedFileHandle;
 struct StatementLogInfo;
+struct ChunkFileContext;
+struct WalFrameBoundary;
+
+// Copies a checked WAL prefix with the shared durability flags removed.
+void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
+    const std::vector<WalFrameBoundary>& boundaries, const AtomicFileSink& sink);
 
 inline constexpr std::string_view kBackupMarkerName = "chunkdb.backup";
 inline constexpr std::string_view kBackupIncompleteName = ".chunkdb.backup.incomplete";

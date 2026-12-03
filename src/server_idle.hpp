@@ -3,6 +3,7 @@
 #include "backup.hpp"
 #include "chunkdb/byte_budget.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/server.hpp"
 #include "server_poller.hpp"
 #include "server_credit.hpp"
 #include "statement_control.hpp"
@@ -92,16 +93,23 @@ struct PipelineReply {
 
 // The bound of a worker's plain POSIX receive or TLS wait after a reply.
 inline constexpr std::size_t kWorkerReceiveWaitMs = 2U;
+// Total time from a plain reply, including any preceding bounded receive.
+inline constexpr auto kPlainWorkerRetention = std::chrono::milliseconds(16);
 
 struct WorkerState {
-    // Guarded by pending_clients_mutex_. A worker holding a connection
-    // does not count toward free_workers_.
+    // Worker only. This worker's connection does not count toward free_workers_.
     bool holding = false;
-    // Only ordinary workers on a TLS listener have a private wake channel.
-    std::optional<server_detail::SocketPoller> tls_poller{};
+    // Plain workers wait on this condition when they have no connection.
+    // The handoff slot and the wait predicate share pending_clients_mutex_.
+    std::condition_variable pending_ready{};
+    ChunkServer::PendingClient assigned{};
+    // TLS channels open at startup. Plain workers open a channel on their
+    // first eligible wait. A failed channel retires with its worker.
+    std::optional<server_detail::SocketPoller> input_poller{};
+    bool input_poll_failed = false;
     // Guarded by pending_clients_mutex_. During an armed wait, an absent
     // index means dispatch has selected this worker to yield.
-    std::optional<std::size_t> tls_wait_index{};
+    std::optional<std::size_t> input_wait_index{};
 };
 
 // Owns transport phases; statement workers receive only complete requests.
@@ -112,7 +120,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     void Start();
     void Stop();
     void Wake() noexcept;
-    bool Add(std::shared_ptr<ServerConnection> connection);
+    template <bool Measure = false> bool Add(std::shared_ptr<ServerConnection> connection);
     // Makes the I/O thread serve `connection` if it owns it, after another
     // thread changed what the connection waits for.
     void Touch(const std::shared_ptr<ServerConnection>& connection);
@@ -172,7 +180,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     template <bool Measure = false>
     void Serve(std::shared_ptr<ServerConnection>& connection, bool first_service);
     void Abandon(std::shared_ptr<ServerConnection>& connection, const std::exception& error);
-    void PumpCredits();
+    template <bool Measure> void PumpCredits();
     // Charges a request before login for the kept frame lengths its headers
     // gave so far; false when the login credit cannot hold them.
     bool ChargeLoginInput(ServerConnection& connection);

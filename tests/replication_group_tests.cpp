@@ -96,9 +96,10 @@ struct Fixture {
     std::filesystem::path bootstrap = temp.path() / "roster";
     std::string genesis;
 
-    explicit Fixture(bool populated = true, bool grouped = true) {
+    explicit Fixture(bool populated = true, bool grouped = true, bool shared = false) {
         CatalogConfig config;
         config.data_dir = root;
+        if (shared) config.default_options.durability_mode = DurabilityMode::kFsyncWal;
         if (!grouped) {
             { TableCatalog initial(config); }
             auto manifest = *ReadDataDirManifest(root);
@@ -127,7 +128,14 @@ struct Fixture {
                 assert(Run(engine, session, "FLUSH WAL") == "+OK\r\n");
             }
         }
-        genesis = PrintReplicationGenesis(root);
+        if (shared) {
+            auto read_only = config;
+            read_only.access_mode = AccessMode::kReadOnly;
+            TableCatalog reader(read_only);
+            assert((ReadStoreManifest(root / "tables/blocks")->features.incompat & kFeatureSharedDurabilityLog) != 0U);
+            Reject([&] { (void)PrintReplicationGenesis(root, true); }, "replication serving lease");
+        }
+        genesis = PrintReplicationGenesis(root, shared);
         SaveBootstrap(kGroup, genesis, kRoster);
     }
 
@@ -256,10 +264,12 @@ void BootstrapAndPeerAdmission() {
         assert(hello.find("quorum_failover") != std::string::npos);
         assert(hello.find("bootstrapped") != std::string::npos && hello.find("log_fetch") == std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
-        assert(show.starts_with("%8\r\n") && show.find(fixture.genesis) != std::string::npos &&
+        assert(show.starts_with("%10\r\n") && show.find(fixture.genesis) != std::string::npos &&
             show.find(group->roster_digest) != std::string::npos && show.find("chunks://b.example:4242/") != std::string::npos);
         assert(show.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
         assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
+        assert(show.find("$11\r\ncommit_term\r\n:0\r\n") != std::string::npos);
+        assert(show.find("$12\r\ncommit_index\r\n:0\r\n") != std::string::npos);
         assert(show.find("log_fetch") == std::string::npos);
         AssertFenced(engine, admin);
         assert(Run(engine, admin, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);
@@ -347,6 +357,20 @@ void BootstrapAndPeerAdmission() {
     assert(output.str().find("replication_log_invalid") != std::string::npos);
     AtomicWrite(log_path, saved_log, true, true);
     check_restart(fixture.Config(fixture.root));
+}
+
+void BootstrapConvertedSharedTable() {
+    Fixture fixture(/*populated=*/true, /*grouped=*/true, /*shared=*/true);
+    assert(PrintReplicationGenesis(fixture.root) == fixture.genesis);
+    auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root, "a"));
+    assert(catalog->replication_group()->membership->local_member == "a");
+    const auto table = catalog->Require("blocks");
+    assert(table->Info().options.durability_mode == DurabilityMode::kFsyncWal);
+    assert((table->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(Run(engine, session, "HELLO 3").starts_with('%'));
+    assert(Run(engine, session, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);
 }
 
 std::vector<std::uint8_t> ReadTestFile(const std::filesystem::path& path) {
@@ -1613,6 +1637,7 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     BootstrapAndPeerAdmission();
+    BootstrapConvertedSharedTable();
     BootstrapRefusals();
     BootstrapComments();
     RestartRejectsOlderWal();

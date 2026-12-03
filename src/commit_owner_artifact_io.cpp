@@ -594,7 +594,7 @@ std::vector<std::string> ManagedTableNames(const Native& tables, bool discoverin
 
 void RequireNoPendingMetadataAt(const Native& directory, const std::filesystem::path& label) {
     for (const auto* name : {"chunkdb.bootstrap.pending", "chunkdb.feature.pending", "chunkdb.migration.pending",
-            ".chunkdb.restore.incomplete", ".chunkdb.backup.incomplete"}) {
+            ".chunkdb.restore.incomplete", ".chunkdb.backup.incomplete", kNativeWalConversionFileName.data()}) {
         const auto pending = OpenChild(directory, name, false, false, false, true, label / name);
         if (pending) Damage("pending metadata requires completed writer recovery");
     }

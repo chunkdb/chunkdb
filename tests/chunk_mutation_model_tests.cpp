@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "backup_metadata_test_access.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_columns.hpp"
@@ -371,10 +372,41 @@ StoreConfig BackgroundCheckpointConfig(const std::filesystem::path& path, std::u
 }
 }  // namespace
 
+void RelaxedDecisionsDeferDueCheckpoints() {
+    test::ScopedTempDir directory("chunkdb-relaxed-decision-checkpoints");
+    auto config = Config(directory.path());
+    config.durability_mode = DurabilityMode::kRelaxed;
+    config.checkpoint_update_interval = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    const ChunkCoord coord{0, 0};
+    std::uint64_t version = 0U;
+    {
+        ChunkStore store(config);
+        assert(store.TransformChunkState(coord, {}, true, [](ChunkState& state) {
+            state.payload[0] = 7U;
+            state.presence_bitmap[0] = 1U;
+        }).ok);
+        BackupTestAccess::WaitForMaintenance(store);
+        assert(store.RuntimeStats().background_checkpoints == 1U);
+
+        auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+        auto state = store.ReadChunkStateAt(*snapshot, coord);
+        state.payload[0] = 9U;
+        version = store.CommitTransaction(*snapshot, {coord}, {{.coord = coord, .state = std::move(state)}});
+        assert(version != 0U);
+        BackupTestAccess::WaitForMaintenance(store);
+        const auto stats = store.RuntimeStats();
+        assert(stats.background_checkpoints == 2U && stats.inline_checkpoint_us == 0U);
+    }
+    ChunkStore reopened(config);
+    const auto state = reopened.ReadChunkState(coord);
+    assert(state.version == version && state.payload[0] == 9U && state.presence_bitmap[0] == 1U);
+}
+
 // While a background checkpoint writes a chunk's files without its lock,
-// every whole-state write to that chunk waits for it: metadata and projected
-// SET CHUNK, their IF VERSION and IF ABSENT forms, a plain SET CHUNK with
-// chunk columns and a transaction. An ordinary block write meanwhile returns.
+// Intent-backed writes and transactions wait for the checkpoint's files.
+// Ordinary block and whole-state writes return while the checkpoint is paused.
 // Nothing throws, and every write survives a reopen.
 void ChunkStateWritesWaitForBackgroundCheckpointFiles() {
     for (const std::uint8_t dims : {std::uint8_t{2U}, std::uint8_t{3U}}) {
@@ -407,6 +439,9 @@ void ChunkStateWritesWaitForBackgroundCheckpointFiles() {
                 state.presence_bitmap[0] |= 8U;
                 state.chunk_columns = Owner(store, 11U);
                 assert(store.WriteChunkState(coord, std::move(state), {}).ok);
+                assert(store.EditChunkBlocks(coord, {}, false, [](ChunkState& edited) {
+                    edited.payload[3] = 0x44U;
+                }).ok);
             },
             [&](ChunkStore& store) {
                 auto state = store.ReadChunkState(coord);
@@ -446,14 +481,17 @@ void ChunkStateWritesWaitForBackgroundCheckpointFiles() {
                 auto ordinary = std::async(std::launch::async, [&] { set_bits(store, 1, bits); });
                 const bool unlocked = ordinary.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
                 auto pending = std::async(std::launch::async, [&] { write(store); });
-                const bool waited = pending.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready;
+                // The fourth operation uses the ordinary full-form and BLOCKS paths.
+                const bool ordinary_chunk_writes = round == 3U;
+                const auto status = pending.wait_for(ordinary_chunk_writes ? std::chrono::seconds(10)
+                    : std::chrono::milliseconds(200));
                 store.ResumeCheckpointBeforeWalRemovalForTests();
                 ordinary.get();
                 pending.get();
-                assert(unlocked && waited);
+                assert(unlocked && (status == std::future_status::ready) == ordinary_chunk_writes);
             }
             expected = store.ReadChunkState(coord);
-            assert(expected.payload[0] == 0x77U && expected.payload[2] == 0x5AU && expected.payload[3] == 0x33U);
+            assert(expected.payload[0] == 0x77U && expected.payload[2] == 0x5AU && expected.payload[3] == 0x44U);
             store.WalBarrier();
         }
         config.background_maintenance = false;
@@ -512,6 +550,7 @@ int main() {
     RelaxedUnconditionalWritesSyncNothing();
     FailedFirstWriteStaysNeverWritten();
     ChunkColumnsOnlyWriteRollsBackAndReplays();
+    RelaxedDecisionsDeferDueCheckpoints();
     ChunkStateWritesWaitForBackgroundCheckpointFiles();
     EmptyingWriteDuringBackgroundCheckpointIsCollected();
 }

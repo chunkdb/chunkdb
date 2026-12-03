@@ -110,20 +110,16 @@ class ChunkServer {
     friend class FeedIo;
     friend class IdleIo;
     friend struct FeedDeliveryTestAccess;
+    friend struct WorkerState;
     struct Listener;
     struct PendingClient {
         std::shared_ptr<ServerConnection> resumed{};
         std::shared_ptr<StatementControl> statement{};
-#ifdef _WIN32
-        std::uintptr_t socket = 0;
-#else
-        int socket = -1;
-#endif
-        std::chrono::steady_clock::time_point accepted_at{};
     };
 
     ServerConfig config_;
     std::shared_ptr<CommandEngine> engine_;
+    const bool shared_worker_queue_ = false;
     std::atomic<bool> running_;
     std::atomic<std::uint16_t> bound_port_{0U};
     // Isolated schedule observer; installed hooks outlive server shutdown.
@@ -168,15 +164,17 @@ class ChunkServer {
     // whether a dispatch was refused since the last pop.
     std::size_t free_workers_ = 0U;
     bool dispatch_refused_ = false;
-    // Whether queued requests outnumber the free workers. It is stored
-    // under pending_clients_mutex_ after each change of those counts,
-    // so the check before a bounded receive needs no mutex.
-    std::atomic<bool> workers_short_{false};
+    enum class WorkerAvailability { kShort, kCovered, kSpare };
+    // The queue and free-worker counts are published under their mutex so
+    // the checks before a bounded receive or poll need no mutex.
+    std::atomic<WorkerAvailability> worker_availability_{WorkerAvailability::kCovered};
     std::vector<std::shared_ptr<WorkerState>> worker_states_;
+    // Under pending_clients_mutex_. Plain workers waiting without a socket,
+    // most recently parked at the back. Capacity is reserved at startup.
+    std::vector<WorkerState*> parked_workers_;
     // Under pending_clients_mutex_. Each selected waiter yields one worker.
-    std::vector<WorkerState*> tls_waiters_;
-    std::size_t tls_yielding_workers_ = 0U;
-    std::atomic<bool> pending_queue_overload_warned_{false};
+    std::vector<WorkerState*> input_waiters_;
+    std::size_t yielding_workers_ = 0U;
     // Connections before HELLO, by source address key.
     std::mutex handshakes_mutex_;
     std::unordered_map<std::string, std::size_t> handshakes_;
@@ -196,30 +194,27 @@ class ChunkServer {
     void IndexBuildWorkerLoop(WorkerState& worker);
 
     template <bool Measure = false, bool Spin = false>
-    bool HandleClient(
-#ifdef _WIN32
-        std::uintptr_t client_socket
-#else
-        int client_socket
-#endif
-        , const std::shared_ptr<ServerConnection>& connection
-        , WorkerState& worker
-        , bool keep_connection = true
-    );
+    bool HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,
+        bool keep_connection = true);
     enum class NextRequest { kRead, kReturn, kClose };
     // Permit one bounded plain POSIX receive or TLS readiness wait.
     // `replied` is the clock reading before the send that set the idle deadline.
     NextRequest PrepareWorkerReceive(WorkerState& worker, ServerConnection& connection,
         std::chrono::steady_clock::time_point replied);
-    NextRequest AwaitTlsWorkerInput(WorkerState& worker, const ServerConnection& connection);
-    void RemoveTlsWaiterLocked(WorkerState& worker) noexcept;
+    NextRequest AwaitWorkerInput(WorkerState& worker, ServerConnection& connection,
+        std::optional<std::chrono::steady_clock::time_point> plain_until = std::nullopt);
+    void RemoveInputWaiterLocked(WorkerState& worker) noexcept;
+    void WakeWorkerInput(const ServerConnection& connection) noexcept;
     // The worker holds no connection any more: it counts for queued requests.
     void FreeWorker(WorkerState& worker) noexcept;
-    // Stores workers_short_; the caller holds pending_clients_mutex_.
-    void PublishWorkerShortageLocked() noexcept;
+    // Stores worker_availability_; the caller holds pending_clients_mutex_.
+    void PublishWorkerAvailabilityLocked() noexcept;
     bool HandOff(const std::shared_ptr<ServerConnection>& connection);
     bool ParkClient(const std::shared_ptr<ServerConnection>& connection);
-    bool DispatchClient(const std::shared_ptr<ServerConnection>& connection);
+    template <bool Measure, typename Lookup>
+    bool ParkClient(const std::shared_ptr<ServerConnection>& connection, Lookup lookup);
+    // Clears the I/O owner's reference once dispatched or closed.
+    template <bool Measure> void DispatchClient(std::shared_ptr<ServerConnection>& connection);
     bool DispatchIndexBuild(const std::shared_ptr<ServerConnection>& connection);
     void ReturnClient(std::shared_ptr<ServerConnection> connection);
     void CloseClient(ServerConnection& connection);

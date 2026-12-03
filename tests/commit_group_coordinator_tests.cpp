@@ -1927,6 +1927,14 @@ void RecoveryUndecidedCutBase() {
         !facts.cuts[0].remove && facts.cuts[0].first_removed_revision == 6U);
     assert(RecoveryArtifactSnapshot(f.root) == before);
 
+    const auto conversion = table / kNativeWalConversionFileName;
+    Save(conversion, SerializeStoreManifest(manifest));
+    const auto pending = RecoveryArtifactSnapshot(f.root);
+    RejectWith("pending metadata requires completed writer recovery", [&] { CollectRecoveryPlan(owner, facts); });
+    assert(facts.membership.groups.empty() && facts.membership.members.empty() && facts.cuts.empty());
+    assert(RecoveryArtifactSnapshot(f.root) == pending);
+    std::filesystem::remove(conversion);
+
     for (const auto revision : {6U, 7U}) {
         write_image(revision, 6U);
         const auto checkpointed = RecoveryArtifactSnapshot(f.root);

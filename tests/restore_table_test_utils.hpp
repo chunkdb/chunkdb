@@ -88,11 +88,13 @@ struct Source {
     std::filesystem::path root = std::filesystem::canonical(temporary.path());
     std::filesystem::path data = root / "data", backup = root / "snap";
     DurabilityMode mode;
+    bool shared_log = true;
     StoreId epoch{};
     std::uint64_t cut = 0U, live = 0U, wal_only = 0U;
     std::array<std::uint64_t, 2U> deleted{};
 
-    explicit Source(DurabilityMode durability = DurabilityMode::kRelaxed, bool with_slot = true) : mode(durability) {
+    explicit Source(DurabilityMode durability = DurabilityMode::kRelaxed, bool with_slot = true, bool shared = true)
+        : mode(durability), shared_log(shared) {
         TableCatalog catalog(Config());
         const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
         epoch = table->store_id();
@@ -124,6 +126,7 @@ struct Source {
         config.data_dir = data;
         config.background_maintenance = false;
         config.default_options.durability_mode = mode;
+        config.shared_durability_log_for_new_tables = shared_log;
         return config;
     }
     [[nodiscard]] TableRestoreRequest Request(std::string name = "t_restored") const {

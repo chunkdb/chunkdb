@@ -73,6 +73,7 @@ edit:
 ## Notes
 
 SET CHUNK with a full form replaces both column domains, including text and bytes.
+With the server's default relaxed checkpoint scheduling, a write waits before changing its chunk when queued checkpoint work has reached four times the update or WAL threshold. During publication of a populated checkpoint with the chunk lock released, only updates and WAL bytes newer than its image count toward the limit. Writes can continue through the WAL while backup is waiting for or holds checkpoint admission. Checkpoints for tables with durable feed slots or WAL archiving keep the chunk lock during publication. See [write acknowledgements](../../durability/write-acknowledgements.md).
 A projected write replaces presence and selected block columns while preserving metadata.
 Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
 Absent positions lose all block values.

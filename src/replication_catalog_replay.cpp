@@ -211,6 +211,26 @@ Bytes EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry) {
     return bytes;
 }
 
+void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataDirManifest& manifest,
+    std::span<const DirectoryLogEntry> entries) {
+    if (!manifest.replication_membership || (manifest.features.incompat & kFeatureCatalogRevision) == 0U)
+        BadReplay("catalog replay requires membership and catalog_revision");
+    const auto users = ReadUsersFileImage(root);
+    if (!users) BadReplay("users baseline is missing");
+    auto users_digest = crypto::Sha256Of(*users);
+    const auto catalog = ReadOptionalRegularFile(root / kCatalogRevisionFileName, kCatalogRevisionFileSize,
+        "catalog baseline");
+    std::optional<Digest> catalog_digest;
+    if (catalog) catalog_digest = crypto::Sha256Of(*catalog);
+    for (const auto& entry : entries) {
+        const auto change = Decode(entry, *manifest.replication_membership);
+        if (change.before_users != users_digest || change.before_catalog != catalog_digest)
+            BadReplay("received entry does not extend the applied catalog cut");
+        users_digest = change.after_users;
+        catalog_digest = change.after_catalog;
+    }
+}
+
 std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesystem::path& root,
     const DataDirManifest& manifest, ReplicationDirectoryLog& log) {
     const auto plan = Plan(root, manifest, log);

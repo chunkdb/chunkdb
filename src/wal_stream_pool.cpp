@@ -1,4 +1,5 @@
 #include "wal_stream_pool.hpp"
+#include "request_storage_timing.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -110,6 +111,11 @@ void WalAppendStream::open(const std::filesystem::path& path, std::ios_base::ope
     open(NativeFilePath(path), mode, existing, nullptr);
 }
 
+void WalAppendStream::open(NativeFilePath path, std::ios_base::openmode mode, bool existing,
+    const std::filesystem::path* known_parent) {
+    Open(path, mode, existing, known_parent, false);
+}
+
 void WalAppendStream::NoteOpened() noexcept {
     const std::size_t open = g_open_wal_append_streams.fetch_add(1, std::memory_order_acq_rel) + 1U;
     std::size_t peak = g_peak_open_wal_append_streams.load(std::memory_order_relaxed);
@@ -156,9 +162,9 @@ WalAppendStream::WalAppendStream(const std::filesystem::path& path, std::ios_bas
 }
 WalAppendStream::~WalAppendStream() { close(); }
 
-void WalAppendStream::open(
-    NativeFilePath path, std::ios_base::openmode mode, bool existing, const std::filesystem::path* known_parent) {
-    // OPEN_ALWAYS creates or opens in one call either way.
+void WalAppendStream::Open(NativeFilePath path, std::ios_base::openmode mode, bool existing,
+    const std::filesystem::path* known_parent, bool positioned) {
+    // The append stream can create the file even when it expects it to exist.
     (void)existing;
     if (is_open() || mode != (std::ios::binary | std::ios::app)) {
         if (error_ == 0) error_ = EINVAL;
@@ -167,9 +173,11 @@ void WalAppendStream::open(
     }
     try {
         OwnerOnlySecurity security(path, known_parent);
-        const auto handle = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        const DWORD access = positioned ? GENERIC_WRITE | FILE_READ_ATTRIBUTES : FILE_APPEND_DATA;
+        const auto handle = CreateFileW(path.c_str(), access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, security.attributes(),
-            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            positioned ? OPEN_EXISTING : OPEN_ALWAYS,
+            positioned ? FILE_FLAG_OPEN_REPARSE_POINT : FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
             WalStreamErrno(GetLastError());
             if (error_ == 0) error_ = errno == 0 ? EIO : errno;
@@ -204,6 +212,7 @@ void WalAppendStream::close() noexcept {
 }
 
 WalAppendStream& WalAppendStream::write(const char* bytes, std::streamsize size) {
+    const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
     if (!is_open() || error_ != 0 || size < 0) {
         if (error_ == 0) error_ = EIO;
         errno = error_;
@@ -268,26 +277,27 @@ WalAppendStream::WalAppendStream(const std::filesystem::path& path, std::ios_bas
 }
 WalAppendStream::~WalAppendStream() { close(); }
 
-void WalAppendStream::open(
+void WalAppendStream::Open(
     NativeFilePath path, std::ios_base::openmode mode, bool existing,
-    [[maybe_unused]] const std::filesystem::path* known_parent) {
+    [[maybe_unused]] const std::filesystem::path* known_parent, bool positioned) {
     if (is_open() || mode != (std::ios::binary | std::ios::app)) {
         if (error_ == 0) error_ = EINVAL;
         errno = error_;
         return;
     }
-    constexpr int kFlags = O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC;
+    const int flags = O_WRONLY | O_NOFOLLOW | O_CLOEXEC | (positioned ? 0 : O_APPEND);
     // A file expected to exist is opened as it is; only when it is missing
     // does the owner-only create run.
-    int fd = existing ? ::open(path.c_str(), kFlags) : -1;
-    if (fd < 0 && (!existing || errno == ENOENT)) {
-        fd = OpenOwnerOnlyFile(path, kFlags);
+    int fd = existing ? ::open(path.c_str(), flags) : -1;
+    if (fd < 0 && !positioned && (!existing || errno == ENOENT)) {
+        fd = OpenOwnerOnlyFile(path, flags);
     }
     if (fd < 0) {
         if (error_ == 0) error_ = errno == 0 ? EIO : errno;
         return;
     }
-    handle_ = ::fdopen(fd, "ab");
+    // fdopen does not truncate a descriptor when the mode is "wb".
+    handle_ = ::fdopen(fd, positioned ? "wb" : "ab");
     if (handle_ == nullptr) {
         const int error = errno;
         (void)::close(fd);
@@ -313,6 +323,7 @@ void WalAppendStream::close() noexcept {
 }
 
 WalAppendStream& WalAppendStream::write(const char* bytes, std::streamsize size) {
+    const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
     if (!is_open() || error_ != 0 || size < 0) {
         if (error_ == 0) error_ = EIO;
         errno = error_;
@@ -329,6 +340,7 @@ WalAppendStream& WalAppendStream::write(const char* bytes, std::streamsize size)
 }
 
 WalAppendStream& WalAppendStream::flush() noexcept {
+    const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
     if (!is_open()) {
         if (error_ == 0) error_ = EIO;
     } else if (::fflush(static_cast<FILE*>(handle_)) != 0) {
@@ -370,6 +382,39 @@ WalDurabilityPin WalAppendStream::FlushAndPin() {
 }
 #endif
 
+std::optional<std::uint64_t> WalAppendStream::OpenAt(const std::filesystem::path& path, std::uint64_t offset) {
+    Open(NativeFilePath(path), std::ios::binary | std::ios::app, true, nullptr, true);
+    if (!is_open() || !good()) return std::nullopt;
+    const auto physical_size = size();
+    if (!physical_size || offset > *physical_size) {
+        error_ = EIO;
+    } else {
+#ifdef _WIN32
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        if (GetFileInformationByHandleEx(handle_, FileAttributeTagInfo, &attributes, sizeof(attributes)) == 0 ||
+            SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN) == 0) {
+            WalStreamErrno(GetLastError());
+            error_ = errno;
+        } else if (GetFileType(handle_) != FILE_TYPE_DISK ||
+            (attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0U) {
+            error_ = EINVAL;
+        }
+#else
+        if (::fseeko(static_cast<FILE*>(handle_), static_cast<off_t>(offset), SEEK_SET) != 0)
+            error_ = errno == 0 ? EIO : errno;
+#endif
+    }
+    if (error_ != 0) {
+        close();
+        return std::nullopt;
+    }
+    // The append size cache assumes that every write extends the file.
+    size_.reset();
+    return physical_size;
+}
+
 void ChunkStore::EnsureWalParentDirectoryCached(
     const std::filesystem::path& wal_parent_path,
     bool force_refresh,
@@ -383,6 +428,7 @@ void ChunkStore::EnsureWalParentDirectoryCached(
         // A directory another thread is preparing may exist before its entry
         // is durable: wait for that thread rather than take it as prepared.
         if (wal_parent_dir_preparing_.contains(key)) {
+            const RequestStorageTimer wait(RequestStoragePhase::kWalStreamWait);
             ++wal_parent_dir_waiters_;
             wal_parent_cache_cv_.wait(lock, [&] { return !wal_parent_dir_preparing_.contains(key); });
             --wal_parent_dir_waiters_;
@@ -696,7 +742,11 @@ void ChunkStore::ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& openi
         ++pool.wal_stream_opening_;
     };
 
-    std::unique_lock lock(pool.wal_stream_mutex_);
+    std::unique_lock lock(pool.wal_stream_mutex_, std::defer_lock);
+    {
+        const RequestStorageTimer wait(RequestStoragePhase::kWalStreamWait);
+        lock.lock();
+    }
     // A chunk that still has an entry already holds its place.
     if (open_wal_streams.contains(opening_chunk.get())) {
         reserve_locked();
@@ -758,7 +808,10 @@ void ChunkStore::ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& openi
             wait = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(kWalStreamCapacityRetryInterval));
         }
         ++pool.wal_stream_waiters_;
-        pool.wal_stream_cv_.wait_for(lock, wait);
+        {
+            const RequestStorageTimer capacity(RequestStoragePhase::kWalStreamWait);
+            pool.wal_stream_cv_.wait_for(lock, wait);
+        }
         --pool.wal_stream_waiters_;
     }
 
@@ -780,7 +833,11 @@ void ChunkStore::TouchWalStreamState(const std::shared_ptr<RegularChunk>& chunk)
     if (chunk == nullptr) {
         return;
     }
-    std::lock_guard lock(resources_->wal_stream_mutex_);
+    std::unique_lock lock(resources_->wal_stream_mutex_, std::defer_lock);
+    {
+        const RequestStorageTimer wait(RequestStoragePhase::kWalStreamWait);
+        lock.lock();
+    }
     auto it = resources_->open_wal_streams_.find(chunk.get());
     if (it == resources_->open_wal_streams_.end()) {
         return;
