@@ -1604,7 +1604,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             config_.data_dir, directory, requested_membership, group_decision);
         resources_->replication_genesis_ = std::move(admitted.inventory);
         replication_group_ = std::make_unique<ReplicationGroup>(
-            std::move(directory.replication_membership), std::move(admitted.log));
+            std::move(directory.replication_membership), std::move(admitted.fetch_view));
     }
     if (!writable) {
         RequireNoPendingTableSwap(config_.data_dir);

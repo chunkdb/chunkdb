@@ -46,4 +46,4 @@ Startup completes any checked catalog replay before serving. A surviving `chunkd
 
 Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. [Replication group protocol](../../protocol/replication-group.md)
 
-An authenticated roster peer can fetch retained committed entry bytes. A requested cut below the source's compacted base requires a snapshot. Receiving-side catch-up and snapshot installation are pending. [Peer log fetch](../../protocol/replication-group.md#fetch-committed-log-entries)
+An authenticated roster peer can fetch retained committed entry bytes from members that advertise `log_fetch` in the peer greeting. A requested cut below the source's compacted base requires a snapshot. Receiving-side catch-up and snapshot installation are pending. [Peer log fetch](../../protocol/replication-group.md#fetch-committed-log-entries)

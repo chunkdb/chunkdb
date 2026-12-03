@@ -4442,7 +4442,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireMonitor(session);
                     std::string reply;
-                    AppendReplicationGroup(reply, catalog_->replication_group(), true);
+                    AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow);
                     return reply;
                 },
                 [&](const cql::ReplicationHello& hello) {
@@ -4452,7 +4452,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "replication peer admission is fenced",
                             {{"reason", "replication_fenced"}});
                     std::string reply;
-                    AppendReplicationGroup(reply, group, false);
+                    AppendReplicationGroup(reply, group, ReplicationGroupReply::kPeerHello);
                     const auto admitted = group->AdmitPeer(session.user,
                         config_.require_auth && session.channel_bound_login, hello.group, hello.member,
                         hello.genesis, hello.roster, session.replication_peer);
@@ -4470,10 +4470,10 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "directory log fetch requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->log)
+                    if (!group || !group->fetch_view)
                         return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
                             {{"reason", "replication_fenced"}});
-                    return FetchReplicationLog(*group->log, fetch.term, fetch.index, fetch.offset);
+                    return FetchReplicationLog(*group->fetch_view, fetch.term, fetch.index, fetch.offset);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

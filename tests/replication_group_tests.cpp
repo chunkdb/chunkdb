@@ -223,7 +223,7 @@ void PeerDecision(CommandEngine& engine, const std::string& peer) {
         bool entered = false;
         ScopedStatementControl control(&submitted);
         ScopedDecisionHook decision({}, entered);
-        assert(Run(engine, accepted, peer).starts_with("%7\r\n"));
+        assert(Run(engine, accepted, peer).starts_with("%8\r\n"));
         assert(entered && submitted.decision_entered() && accepted.replication_peer);
         now += std::chrono::milliseconds(1);
         assert(!submitted.RequestStop(StatementStopReason::kCancelled));
@@ -254,12 +254,13 @@ void BootstrapAndPeerAdmission() {
         SessionState admin;
         const auto hello = Login(engine, admin, "admin", false);
         assert(hello.find("quorum_failover") != std::string::npos);
-        assert(hello.find("bootstrapped") != std::string::npos);
+        assert(hello.find("bootstrapped") != std::string::npos && hello.find("log_fetch") == std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
         assert(show.starts_with("%8\r\n") && show.find(fixture.genesis) != std::string::npos &&
             show.find(group->roster_digest) != std::string::npos && show.find("chunks://b.example:4242/") != std::string::npos);
         assert(show.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
         assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
+        assert(show.find("log_fetch") == std::string::npos);
         AssertFenced(engine, admin);
         assert(Run(engine, admin, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);
         Reject([&] { (void)catalog->Create("new", {1U, 1U, 2U, 2U, 8U}, {}); }, "read-only");
@@ -288,12 +289,13 @@ void BootstrapAndPeerAdmission() {
                 assert(Run(engine, live, refused).find("peer_mismatch") != std::string::npos);
             }
             const auto reply = Run(engine, live, peer);
-            assert(reply.starts_with("%7\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+            assert(reply.starts_with("%8\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+            assert(reply.find("$9\r\nlog_fetch\r\n#t\r\n") != std::string::npos);
             assert(Run(engine, live, "PING") == "+PONG\r\n");
             assert(Run(engine, live, "SHOW REPLICATION GROUP").find("peer_connection") != std::string::npos);
             assert(Run(engine, duplicate, peer).find("duplicate_peer") != std::string::npos);
         }
-        assert(Run(engine, duplicate, peer).starts_with("%7\r\n"));
+        assert(Run(engine, duplicate, peer).starts_with("%8\r\n"));
         duplicate.replication_peer.reset();
         PeerDecision(engine, peer);
     }
@@ -606,11 +608,17 @@ void UpgradeLegacyEndpointAliases() {
         }
         for (unsigned start = 0; start != 2U; ++start) {
             const auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
-            assert(catalog->replication_group()->membership == roster && catalog->access_mode() == AccessMode::kReadOnly);
-            CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+            const auto* group = catalog->replication_group();
+            assert(group->membership == roster && catalog->access_mode() == AccessMode::kReadOnly);
+            auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
+            CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
             SessionState session;
-            assert(Run(engine, session, "HELLO 3").starts_with('%'));
+            (void)Login(engine, session, "peer_b", true);
             AssertFenced(engine, session);
+            const auto greeting = Run(engine, session, PeerHello("b", fixture.genesis, group->roster_digest));
+            assert(greeting.starts_with("%7\r\n") && greeting.find("log_fetch") == std::string::npos);
+            assert(Run(engine, session, "PING") == "+PONG\r\n");
+            assert(Run(engine, session, "REPLICATION FETCH 0 0").find("replication_fenced") != std::string::npos);
         }
         const auto current = *ReadDataDirManifest(fixture.root);
         assert(current.replication_log_required && !ReadReplicationDecision(fixture.root, current));
@@ -766,6 +774,11 @@ void CheckReplayedCatalog(const Fixture& fixture, const ManagedCatalogEntry& exp
     const auto manifest = *ReadDataDirManifest(fixture.root);
     const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
     assert(log.applied() == 2U && log.committed() == 2U);
+    const auto& view = catalog->replication_group()->fetch_view;
+    const auto base = log.snapshot().entry.position;
+    assert(view && view->base == base);
+    const auto committed_count = static_cast<std::size_t>(log.committed() - base.index);
+    assert(std::ranges::equal(view->entries, log.entries().first(committed_count)));
     auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
     CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
     SessionState observer;
@@ -777,6 +790,16 @@ void CheckReplayedCatalog(const Fixture& fixture, const ManagedCatalogEntry& exp
 void StartupCatalogReplay() {
     Fixture fixture;
     const auto history = CommitCatalogHistory(fixture);
+    {
+        const ProcessLock owner(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        const auto manifest = ReadDataDirManifest(fixture.root).value();
+        auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
+        // Leave room under ReadTestFile's 1 MiB cap for the committed entries and log framing.
+        constexpr std::size_t kTailBytes = 512U * 1024U;
+        const std::array tail{DirectoryLogEntry{{1U, 3U}, std::vector<std::uint8_t>(kTailBytes, 0xffU)}};
+        assert(log.Append(log.last(), tail, 2U) == tail.back().position);
+    }
     std::ostringstream pending;
     assert(VerifyDataDirectory(fixture.root, pending).errors == 0U);
     assert(pending.str().find("replication_apply_pending") != std::string::npos);
@@ -1328,13 +1351,29 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
                 assert(temporary_count() == 0);
             }
             AtomicWrite(log_path, original_log, true, true);
-            for (const auto* failure : {"CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE",
-                    "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_QUOTA_ONCE"}) {
+            {
+                const auto* failure = "CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE";
                 txn_test::ScopedEnv full(failure, "1");
                 TableCatalog member(fixture.Config(fixture.root));
                 const auto* armed = std::getenv(failure);
                 assert(!armed || *armed == '\0');
                 assert(ReadTestFile(log_path) == original_log && ReadTestFile(applied_path) == applied);
+            }
+            {
+                const auto* failure = "CHUNKDB_FAILPOINT_DIRECTORY_LOG_COMPACTION_QUOTA_ONCE";
+                txn_test::ScopedEnv full(failure, "1");
+                // Match the version clock's policy for generic and replacement
+                // failpoints. Only the compaction callback should consume this.
+                const auto unrelated = fixture.temp.path() / "quota-scope";
+                AtomicWrite(unrelated, original_log, true, true, nullptr, nullptr, false);
+                const auto* before = std::getenv(failure);
+                assert(before && std::string_view(before) == "1");
+                assert(ReadTestFile(unrelated) == original_log);
+                TableCatalog member(fixture.Config(fixture.root));
+                const auto* armed = std::getenv(failure);
+                assert(!armed || *armed == '\0');
+                assert(ReadTestFile(log_path) == original_log && ReadTestFile(applied_path) == applied);
+                assert(temporary_count() == 0);
             }
             {
                 // Quota exhaustion after rename must still prevent admission.

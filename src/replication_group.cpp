@@ -430,18 +430,18 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
     CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
-    return {.inventory = std::move(inventory), .log = HasDistinctReplicationEndpoints(*selected)
-        ? std::make_shared<const ReplicationDirectoryLog>(std::move(*log)) : nullptr};
+    return {.inventory = std::move(inventory), .fetch_view = HasDistinctReplicationEndpoints(*selected)
+        ? std::make_shared<const ReplicationLogFetchView>(std::move(*log).TakeFetchView()) : nullptr};
 }
 
 ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
-    std::shared_ptr<const ReplicationDirectoryLog> history)
+    std::shared_ptr<const ReplicationLogFetchView> view)
     : membership(std::move(value)), roster_digest([&] {
         if (!membership) return std::string{};
         std::vector<std::uint8_t> bytes;
         PutVoters(bytes, membership->voters);
         return ReplicationDigestHex(crypto::Sha256Of(bytes));
-    }()), log(std::move(history)), live_(membership ? membership->voters.size() : 0U) {}
+    }()), fetch_view(std::move(view)), live_(membership ? membership->voters.size() : 0U) {}
 
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
     std::string_view member, std::string_view genesis, std::string_view roster,
@@ -462,18 +462,18 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     return Admission::kAccepted;
 }
 
-std::string FetchReplicationLog(const ReplicationDirectoryLog& log, std::uint64_t term,
+std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
     std::uint64_t index, std::uint64_t offset) {
-    const auto base = log.snapshot().entry.position;
-    const auto committed = log.committed();
-    const auto* previous = log.CommittedEntry(index);
+    const auto base = view.base;
+    const auto committed = view.entries.empty() ? base.index : view.entries.back().position.index;
     const DirectoryLogEntry* next = nullptr;
     std::string_view state;
     if (index < base.index) state = "snapshot_required";
-    else if (!previous || previous->position.term != term) state = "no_match";
+    else if (index > committed || term != (index == base.index ? base.term
+            : view.entries[static_cast<std::size_t>(index - base.index - 1U)].position.term)) state = "no_match";
     else if (index == committed) state = "caught_up";
     else {
-        next = log.CommittedEntry(index + 1U);
+        next = &view.entries[static_cast<std::size_t>(index - base.index)];
         state = "entry";
         if (offset >= next->payload.size())
             return Protocol::Error("INVALID_ARGUMENT", "offset is outside the entry payload",
@@ -509,7 +509,7 @@ std::string FetchReplicationLog(const ReplicationDirectoryLog& log, std::uint64_
     return reply;
 }
 
-void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, bool include_voters) {
+void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind) {
     const auto text = [&](std::string_view key, std::string_view value) {
         Protocol::AppendBulk(reply, key);
         Protocol::AppendBulk(reply, value);
@@ -520,7 +520,9 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, b
         return;
     }
     const auto& membership = group->membership;
-    Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U));
+    const bool include_voters = kind == ReplicationGroupReply::kShow;
+    const bool offer_fetch = kind == ReplicationGroupReply::kPeerHello && group->fetch_view;
+    Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U) + (offer_fetch ? 1U : 0U));
     text("state", membership ? "bootstrapped" : "bootstrap_required");
     Protocol::AppendBulk(reply, "writes_fenced");
     Protocol::AppendBoolean(reply, true);
@@ -531,6 +533,10 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, b
         text("member_id", membership->local_member);
         text("genesis", ReplicationDigestHex(membership->genesis));
         text("roster_digest", group->roster_digest);
+    }
+    if (offer_fetch) {
+        Protocol::AppendBulk(reply, "log_fetch");
+        Protocol::AppendBoolean(reply, true);
     }
     if (!include_voters) return;
     Protocol::AppendBulk(reply, "voters");

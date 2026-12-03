@@ -39,6 +39,12 @@ struct DirectoryLogSnapshot {
     DirectoryLogCatalogGenesis genesis{};
 };
 
+struct ReplicationLogFetchView {
+    DirectoryLogPosition base{};
+    // Contiguous committed entries strictly after the base.
+    std::vector<DirectoryLogEntry> entries{};
+};
+
 // One owner under the exclusive directory lock serializes mutations. The
 // caller authenticates the leader and verifies its term before calling Append.
 // A read-only instance may also be opened by offline verification.
@@ -56,11 +62,13 @@ class ReplicationDirectoryLog {
     [[nodiscard]] std::uint64_t committed() const;
     [[nodiscard]] std::uint64_t applied() const;
     [[nodiscard]] const DirectoryLogSnapshot& snapshot() const;
-    // Includes the base (or the empty genesis position at index zero).
-    [[nodiscard]] const DirectoryLogEntry* CommittedEntry(std::uint64_t index) const;
     // Entries strictly after snapshot().entry.position, starting at its index + 1.
     [[nodiscard]] std::span<const DirectoryLogEntry> entries() const;
     [[nodiscard]] const crypto::Sha256Digest& inventory_digest() const;
+
+    // Consumes the startup log after replay and any compaction. Only the
+    // base position and retained committed payloads belong in the fetch view.
+    [[nodiscard]] ReplicationLogFetchView TakeFetchView() &&;
 
     // Startup confirms a replacement that may have survived before directory sync.
     void Confirm();
@@ -86,7 +94,7 @@ class ReplicationDirectoryLog {
         const ReplicationMembership& membership);
     void RequireUsable() const;
     void Publish(const DirectoryLogSnapshot& snapshot, std::span<const DirectoryLogEntry> entries,
-        std::uint64_t committed);
+        std::uint64_t committed, bool optional_compaction = false);
     void ReadApplied();
     [[nodiscard]] std::vector<std::uint8_t> EncodeApplied(DirectoryLogPosition position,
         const crypto::Sha256Digest& prefix) const;

@@ -18,9 +18,9 @@ After authenticating over TLS with SCRAM channel binding, a peer opens a control
 REPLICATION HELLO 'group-id' 'sending-member-id' 'genesis-sha256' 'roster-sha256'
 ```
 
-Connect to the receiving member's roster endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own member ID, the common genesis digest and the roster digest. The receiving server verifies the login user against the named voter, checks group and both digests, and excludes its own member ID. On success the reply is the bootstrapped map without `voters`. Verify its group, digests and receiving member ID against the intended destination before treating the connection as a peer.
+Connect to the receiving member's roster endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own member ID, the common genesis digest and the roster digest. The receiving server verifies the login user against the named voter, checks group and both digests, and excludes its own member ID. On success the reply is the bootstrapped map without `voters`. It adds the boolean `log_fetch` with value true when the receiver can serve committed log entries. Verify the group, digests and receiving member ID against the intended destination before treating the connection as a peer.
 
-An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=peer_mismatch`. A second live session for the same authenticated member on the same receiving server, or a repeated admission on the same connection, receives `INVALID_ARGUMENT reason=duplicate_peer`. A successful admission reserves that connection for replication control until it closes. `PING` and `REPLICATION FETCH` are available. Ordinary CQL receives `INVALID_ARGUMENT reason=peer_connection`. A standalone server or a managed server awaiting bootstrap returns `INVALID_ARGUMENT reason=replication_fenced` for peer admission.
+An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=peer_mismatch`. A second live session for the same authenticated member on the same receiving server, or a repeated admission on the same connection, receives `INVALID_ARGUMENT reason=duplicate_peer`. A successful admission reserves that connection for replication control until it closes. `PING` is available. Ordinary CQL receives `INVALID_ARGUMENT reason=peer_connection`. A standalone server or a managed server awaiting bootstrap returns `INVALID_ARGUMENT reason=replication_fenced` for peer admission.
 
 An accepted cancellation or timeout with `applied=false` leaves the member unreserved by that statement. Once admission enters its decision, cancellation cannot replace the admission reply.
 
@@ -32,7 +32,9 @@ Duplicate-session rejection is local to each receiving server. Copies using the 
 REPLICATION FETCH <preceding-term> <preceding-index> [OFFSET <bytes>]
 ```
 
-After `REPLICATION HELLO`, request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. Fetch is fenced with `INVALID_ARGUMENT reason=replication_fenced` on rosters with legacy endpoint aliases.
+Send fetch only when the `REPLICATION HELLO` reply advertises `log_fetch` as true. Earlier members and members with legacy endpoint aliases omit the field. When the field is absent, keep the session for supported control operations or choose another source that advertises fetch.
+
+Request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. A server that recognizes fetch and has a legacy roster with endpoint aliases refuses it with `INVALID_ARGUMENT reason=replication_fenced`.
 
 Every successful fetch reply is a map with bulk-string `state` and unsigned `base_term`, `base_index` and `commit_index`. The base is the local snapshot position, or term and index zero for an uncompacted log. The reply describes the committed log confirmed at startup of the source process.
 

@@ -1050,6 +1050,11 @@ void TestReplicationLogFetch(const std::string& binary) {
         return peer.Command("REPLICATION HELLO '" + std::string(group) + "' 'b' '" + std::string(peer_genesis) +
             "' '" + roster_digest + "'");
     };
+    const auto admit_fetch_peer = [&](Client& peer) {
+        const auto greeting = admit(peer, group_id, genesis);
+        assert(Field(greeting, "member_id").value == "a");
+        assert(Boolean(Field(greeting, "log_fetch")));
+    };
     const auto login = [&](Client& client, std::string_view who) {
         ExpectType(client.LoginReply(who, "secret", scram::kTlsServerEndPoint,
             client.ChannelBinding(scram::kTlsServerEndPoint)), '%');
@@ -1081,7 +1086,7 @@ void TestReplicationLogFetch(const std::string& binary) {
         assert(foreign_group.type == '-' && foreign_group.value.find("reason=peer_mismatch") != std::string::npos);
         const auto refused = peer.Command("REPLICATION FETCH 0 0");
         assert(refused.type == '-' && refused.value.find("reason=peer_required") != std::string::npos);
-        assert(Field(admit(peer, group_id, genesis), "member_id").value == "a");
+        admit_fetch_peer(peer);
         const auto fenced = peer.Command("SHOW TABLES");
         assert(fenced.type == '-' && fenced.value.find("reason=peer_connection") != std::string::npos);
         check_entry(peer.Command("REPLICATION FETCH 0 0"), initial.front(), 0U, 2U);
@@ -1093,7 +1098,7 @@ void TestReplicationLogFetch(const std::string& binary) {
         ServerProcess restarted(binary, data, options);
         Client peer(restarted.port(), true);
         login(peer, "peer_b");
-        ExpectType(admit(peer, group_id, genesis), '%');
+        admit_fetch_peer(peer);
         check_entry(peer.Command("REPLICATION FETCH 0 0"), initial.front(), 0U, 2U);
         check_entry(peer.Command("REPLICATION FETCH 0 0 OFFSET " + std::to_string(kReplicationFetchBytes)),
             initial.front(), kReplicationFetchBytes, 2U);
@@ -1108,21 +1113,38 @@ void TestReplicationLogFetch(const std::string& binary) {
     std::vector<DirectoryLogEntry> suffix;
     for (std::uint64_t index = 3U; index <= 65U; ++index) suffix.push_back(entry({2U, index}, original_users));
     const DirectoryLogPosition base{2U, 64U};
-    write_batch({1U, 2U}, suffix, base.index);
+    write_batch({1U, 2U}, suffix, base.index - 1U);
+    {
+        // Leave just the last entry for the child to replay before it compacts.
+        const ProcessLock owner(data);
+        const ProcessLock serving(data, ProcessLock::Mode::kServingManaged);
+        auto log = ReplicationDirectoryLog::Read(data, manifest, std::nullopt).value();
+        log.Confirm();
+        (void)ReplayManagedCatalog(data, manifest, log);
+        assert(log.applied() == base.index - 1U && log.snapshot().entry.position == DirectoryLogPosition{});
+        assert(log.Append(base, {}, base.index) == base);
+    }
+    const auto check_compacted_base = [&](Client& peer, std::uint64_t commit) {
+        const auto snapshot = peer.Command("REPLICATION FETCH 1 2");
+        assert(Field(snapshot, "state").value == "snapshot_required");
+        assert(Number(Field(snapshot, "base_index")) == base.index && Number(Field(snapshot, "base_term")) == base.term);
+        assert(Number(Field(snapshot, "commit_index")) == commit);
+    };
     {
         ServerProcess compacting(binary, data, options);
         assert(ReplicationDirectoryLog::Read(data, manifest, std::nullopt)->snapshot().entry.position == base);
+        Client peer(compacting.port(), true);
+        login(peer, "peer_b");
+        admit_fetch_peer(peer);
+        check_compacted_base(peer, base.index);
     }
     write_batch(suffix.back().position, {}, 65U);
     {
         ServerProcess compacted(binary, data, options);
         Client peer(compacted.port(), true);
         login(peer, "peer_b");
-        ExpectType(admit(peer, group_id, genesis), '%');
-        const auto snapshot = peer.Command("REPLICATION FETCH 1 2");
-        assert(Field(snapshot, "state").value == "snapshot_required");
-        assert(Number(Field(snapshot, "base_index")) == 64U && Number(Field(snapshot, "base_term")) == 2U);
-        assert(Number(Field(snapshot, "commit_index")) == 65U);
+        admit_fetch_peer(peer);
+        check_compacted_base(peer, 65U);
         check_entry(peer.Command("REPLICATION FETCH 2 64"), suffix.back(), 0U, 65U);
         assert(Field(peer.Command("REPLICATION FETCH 2 65"), "state").value == "caught_up");
     }

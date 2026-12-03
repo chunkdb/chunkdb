@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
@@ -216,13 +217,13 @@ const DirectoryLogSnapshot& ReplicationDirectoryLog::snapshot() const {
     return snapshot_;
 }
 
-const DirectoryLogEntry* ReplicationDirectoryLog::CommittedEntry(std::uint64_t index) const {
+ReplicationLogFetchView ReplicationDirectoryLog::TakeFetchView() && {
     RequireUsable();
-    if (!confirmed_) InvalidLog("fetch requires a confirmed directory log");
-    const auto base = snapshot_.entry.position.index;
-    if (index < base || index > committed_) return nullptr;
-    if (index == base) return &snapshot_.entry;
-    return &entries_[static_cast<std::size_t>(index - base - 1U)];
+    if (!confirmed_ || applied_ != committed_) InvalidLog("fetch requires a confirmed, applied log");
+    const auto base = snapshot_.entry.position;
+    const auto count = static_cast<std::ptrdiff_t>(committed_ - base.index);
+    return {.base = base, .entries = std::vector<DirectoryLogEntry>(
+        std::make_move_iterator(entries_.begin()), std::make_move_iterator(entries_.begin() + count))};
 }
 
 std::span<const DirectoryLogEntry> ReplicationDirectoryLog::entries() const {
@@ -275,7 +276,7 @@ void ReplicationDirectoryLog::CompactApplied(const DirectoryLogCatalogGenesis& g
         .entry = applied.back(), .preceding_prefix = prior_applied_prefix_, .genesis = genesis,
     };
     try {
-        Publish(replacement, suffix, committed_);
+        Publish(replacement, suffix, committed_, /*optional_compaction=*/true);
     } catch (const std::system_error& error) {
         if (uncertain_ || !IsLogSpaceExhausted(error.code())) throw;
         LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "directory log compaction deferred due to storage limits",
@@ -411,7 +412,7 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
 }
 
 void ReplicationDirectoryLog::Publish(const DirectoryLogSnapshot& snapshot, std::span<const DirectoryLogEntry> entries,
-    std::uint64_t committed) {
+    std::uint64_t committed, bool optional_compaction) {
     const bool compacted = snapshot.entry.position.index != 0U;
     const auto header_bytes = compacted ? kSnapshotHeaderBytes + snapshot.entry.payload.size() : kHeaderBytes;
     const auto size = CountBytes(entries, header_bytes + kCrcBytes);
@@ -444,8 +445,16 @@ void ReplicationDirectoryLog::Publish(const DirectoryLogSnapshot& snapshot, std:
         bytes.insert(bytes.end(), entry.payload.begin(), entry.payload.end());
     }
     WriteLe32(bytes, Crc32(bytes));
-    AtomicWrite(path_, bytes, true, true, &uncertain_, "CHUNKDB_FAILPOINT_DIRECTORY_LOG_SYNC_FAIL_ONCE", false, [] {
+    AtomicWrite(path_, bytes, true, true, &uncertain_, "CHUNKDB_FAILPOINT_DIRECTORY_LOG_SYNC_FAIL_ONCE", false, [&] {
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE");
+        if (kFailpointsCompiled && optional_compaction &&
+            ConsumeFailpointEnv("CHUNKDB_FAILPOINT_DIRECTORY_LOG_COMPACTION_QUOTA_ONCE")) {
+#ifdef _WIN32
+            throw BuildWin32Error("failed to replace compacted directory log", path_, ERROR_DISK_QUOTA_EXCEEDED);
+#else
+            throw BuildErrnoError("failed to replace compacted directory log", path_, EDQUOT);
+#endif
+        }
     }, "CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE");
     uncertain_ = false;
     confirmed_ = true;
