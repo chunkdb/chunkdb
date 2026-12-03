@@ -204,8 +204,8 @@ class ChunkServer {
         , bool keep_connection = true
     );
     enum class NextRequest { kRead, kReturn, kClose };
-    // Permit one bounded receive on a plain POSIX connection. `replied`
-    // is the clock reading before the send that set the idle deadline.
+    // Permit one bounded plain POSIX receive or TLS readiness wait.
+    // `replied` is the clock reading before the send that set the idle deadline.
     NextRequest PrepareWorkerReceive(ServerConnection& connection, std::chrono::steady_clock::time_point replied);
     // The worker holds no connection any more: it counts for queued requests.
     void FreeWorker(WorkerState& worker) noexcept;

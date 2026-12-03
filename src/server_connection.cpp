@@ -282,8 +282,8 @@ bool ChunkServer::HandleClient(
                         workers_short_.load(std::memory_order_acquire)) return park();
                 }
             }
-            // Take buffered TLS input or the one bounded plain receive. If
-            // neither provides bytes, the shared I/O owner waits for input.
+            // Take buffered input or make one brief attempt to retain the worker.
+            // If it brings no bytes, the shared I/O owner waits for input.
             if (connection->pending.empty()) {
                 int recv_flags = 0;
                 bool readable = false;
@@ -315,11 +315,8 @@ bool ChunkServer::HandleClient(
 #endif
                 const auto next = readable ? NextRequest::kRead : PrepareWorkerReceive(*connection, replied);
                 if (next == NextRequest::kClose) return false;
-                // read_ready can also have marked buffered lines just consumed
-                // by the parser. It cannot authorize a blocking plain receive.
-                const bool read = next == NextRequest::kRead || (connection->tls && connection->read_ready);
                 connection->read_ready = false;
-                if (!read) return park();
+                if (next != NextRequest::kRead) return park();
                 if (!io->Read(*connection, recv_flags)) return false;
                 if constexpr (Spin) {
                     auto& streak = connection->quick_worker_reads;
@@ -379,17 +376,39 @@ bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection
     return false;
 }
 
-// A queued request, KILL or stop arriving during the receive takes effect
-// when it returns. No wake reaches the receive.
 ChunkServer::NextRequest ChunkServer::PrepareWorkerReceive(
     ServerConnection& connection, std::chrono::steady_clock::time_point replied) {
+#ifdef CHUNKDB_WITH_OPENSSL
+    if (connection.tls) {
+        if (connection.read_ready) return NextRequest::kRead;
+        if (!running_.load() || workers_short_.load(std::memory_order_acquire)) return NextRequest::kReturn;
+        if (connection.record->killed.load()) return NextRequest::kClose;
+        if (connection.idle_deadline - std::chrono::steady_clock::now() <=
+            std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) return NextRequest::kReturn;
+        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerReceive, connection.session.connection_id);
+        // Keep the socket nonblocking, including when SSL_read needs another
+        // record fragment or wants to write. A single poll bounds the wait;
+        // a timeout or interruption returns the connection to IdleIo.
+#ifdef _WIN32
+        WSAPOLLFD input{connection.socket, POLLRDNORM, 0};
+        const auto ready = WSAPoll(&input, 1, static_cast<int>(kWorkerReceiveWaitMs));
+#else
+        pollfd input{connection.socket, POLLIN, 0};
+        const auto ready = poll(&input, 1, static_cast<int>(kWorkerReceiveWaitMs));
+#endif
+        if (connection.record->killed.load()) return NextRequest::kClose;
+        if (ready <= 0 || !running_.load() || workers_short_.load(std::memory_order_acquire))
+            return NextRequest::kReturn;
+        return NextRequest::kRead;
+    }
+#endif
 #ifdef _WIN32
     // A Windows socket is indeterminate after a receive times out.
     (void)connection;
     (void)replied;
     return NextRequest::kReturn;
 #else
-    if (connection.tls) return NextRequest::kReturn;
     // Use the same clock reading as the writer. Leave room for the receive
     // and timer rounding before the idle deadline.
     if (connection.idle_deadline - replied <= std::chrono::milliseconds(2 * kWorkerReceiveWaitMs))

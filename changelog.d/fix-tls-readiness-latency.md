@@ -1,0 +1,1 @@
+- Let a TLS worker receive a prompt follow-on request and drain buffered TLS records without waiting for socket readiness (#138)

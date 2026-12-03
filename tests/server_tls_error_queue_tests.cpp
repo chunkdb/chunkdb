@@ -172,6 +172,31 @@ void PriorThreadErrorDoesNotEndWrite(Transport& transport) {
     assert(count == reply.size() && reply == connection.response);
 }
 
+void ReadAheadSurvivesReply(Transport& transport) {
+    TlsPair pair(transport);
+    SSL_set_read_ahead(pair.server.get(), 1);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    constexpr std::string_view hello = "HELLO 3\r\n";
+    const auto bytes = static_cast<int>(hello.size());
+    assert(SSL_write(pair.client.get(), hello.data(), bytes) == bytes);
+    assert(SSL_write(pair.client.get(), hello.data(), bytes) == bytes);
+    connection.read_ready = true;
+    assert(IdleTransportTestAccess::Progress(transport.io, connection));
+    assert(connection.phase == Phase::kReply && connection.session.greeted);
+    auto* input = SSL_get_rbio(pair.server.get());
+    assert(BIO_ctrl_pending(input) == 0U && SSL_pending(pair.server.get()) == 0);
+    assert(SSL_has_pending(pair.server.get()) != 0 && connection.read_ready);
+
+    // Exercise the write-to-input transition independently of the read hint.
+    connection.read_ready = false;
+    assert(IdleTransportTestAccess::Progress(transport.io, connection));
+    assert(connection.phase == Phase::kInput && connection.read_ready);
+    assert(IdleTransportTestAccess::Progress(transport.io, connection));
+    assert(connection.phase == Phase::kReply);
+    assert(connection.response.find("HELLO was already sent on this connection") != std::string::npos);
+}
+
 void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
     TlsPair pair(transport);
     pair.FinishHandshake();
@@ -255,7 +280,8 @@ int main(int argc, char** argv) {
     PriorThreadErrorDoesNotEndRead(transport, true);
     PriorThreadErrorDoesNotEndRead(transport, false);
     PriorThreadErrorDoesNotEndWrite(transport);
+    ReadAheadSurvivesReply(transport);
     ExpiredFrameRefusesReadableRemainder(transport);
     WriteTimeoutCountsCompletedTlsRecord(transport);
-    std::puts("TLS transport passed: error queue, late frame refusal and record write progress");
+    std::puts("TLS transport passed: error queue, buffered reads, late frame refusal and record write progress");
 }

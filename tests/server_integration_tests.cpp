@@ -4896,6 +4896,42 @@ void TestBytewiseRequestAfterIdleHandoff(bool tls) {
     assert(client.ReadReply() == BitsReply("\x01"));
 }
 
+#ifdef CHUNKDB_WITH_OPENSSL
+void TestTlsWorkerReadsFollowOnRecord() {
+    WorkerHandoffHook hook;
+    auto config = OneWorkerConfig();
+    config.tls_enabled = true;
+    config.tls_min_version = chunkdb::TlsMinVersion::k1_3;
+    ServerHarness harness("tls-worker-follow-on", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { WorkerHandoffHook& hook; ~Release() { hook.Release(); } } release{hook};
+    TlsClient client("127.0.0.1", harness.port);
+    client.SetReadDeadline(std::chrono::seconds(10));
+    client.SendLine("HELLO 3");
+    const auto id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    hook.HoldReceive(id);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+
+    client.SendLine("PING");
+    assert(client.ReadLine() == "+PONG\r\n");
+    hook.WaitReceiveHeld();
+    // The client sends only after reading the first reply. Put both follow-on
+    // requests in one TLS record before allowing the worker to check readiness.
+    client.SendBytes("GET BLOCK 0 0 FROM default\r\nPING\r\n");
+    {
+        const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, id);
+        assert(connection && !connection->worker_blocking);
+        assert(chunkdb::server_detail::WaitForSocketReady(connection->socket, true, false,
+            std::chrono::seconds(10), nullptr) == chunkdb::server_detail::SocketWaitResult::kReady);
+    }
+    hook.ReleaseReceive();
+    assert(client.ReadLine() == "_\r\n");
+    assert(client.ReadLine() == "+PONG\r\n");
+    assert(hook.Queued(id) == 1U);
+    hook.WaitHandoff(id); // A quiet TLS connection still releases its worker.
+}
+#endif
+
 template <typename Client>
 void TestLargePartialBodyReleasesWorker(bool tls) {
     struct BodyObserver : chunkdb::FeedDeliveryTestHook {
@@ -11474,6 +11510,7 @@ int main(int argc, char** argv) {
         run("TestPipelinedDataReplyGathering", [] { TestPipelinedDataReplyGathering<RawClient>(false); });
 #ifdef CHUNKDB_WITH_OPENSSL
         run("TestBytewiseTlsRequestAfterIdleHandoff", [] { TestBytewiseRequestAfterIdleHandoff<TlsClient>(true); });
+        run("TestTlsWorkerReadsFollowOnRecord", TestTlsWorkerReadsFollowOnRecord);
         run("TestLargePartialTlsBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<TlsClient>(true); });
         run("TestPipelinedReplyGatheringTls", [] { TestPipelinedReplyGathering<TlsClient>(true); });
         run("TestPipelinedDataReplyGatheringTls", [] { TestPipelinedDataReplyGathering<TlsClient>(true); });
