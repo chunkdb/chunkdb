@@ -1,4 +1,6 @@
 #include <cassert>
+#include <future>
+#include <string_view>
 #include <thread>
 
 #include "feed_test_utils.hpp"
@@ -137,6 +139,86 @@ void HoldWriter(unsigned path, bool fail) {
     assert(Next(*feed)->position.revision == fast_revision);
     assert(!feed->Next());
     table->StopFeed();
+}
+
+void RelaxedWatchDeliversDuringInlineCheckpoint() {
+    ScopedTempDir dir("chunkdb-feed-inline-checkpoint");
+    auto config = Config(dir.path());
+    config.default_options.checkpoint_update_interval = 2U; // Checkpoint on update 3 with hysteresis.
+    config.default_options.wal_group_commit_updates = 8U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    (void)store.ReadChunkState(1, 0);
+
+    for (std::uint32_t value = 1; value <= 2U; ++value) {
+        store.SetBlockBits(0, 0, Bits(value));
+        const auto entry = Next(*feed);
+        assert(entry->kind == FeedEntry::Kind::kChange && entry->blocks.size() == 1U);
+        assert(entry->position.revision == store.GetChunkVersion(0, 0));
+        assert(MatchesBitsRow(entry->blocks[0].after, value));
+        assert(store.RuntimeStats().wal_batch_flushes == 0U);
+    }
+
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    std::thread writer([&] { store.SetBlockBits(0, 0, Bits(3)); });
+    assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+    auto later_writer = std::async(std::launch::async, [&] {
+        store.SetBlockBits(4, 0, Bits(4));
+        return store.GetChunkVersion(1, 0);
+    });
+    const bool later_completed = later_writer.wait_for(10s) == std::future_status::ready;
+    const auto first = later_completed ? feed->Next(10s) : nullptr;
+    const auto second = first ? feed->Next(10s) : nullptr;
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    writer.join();
+
+    assert(later_completed);
+    const auto later_revision = later_writer.get();
+    assert(first && first->kind == FeedEntry::Kind::kChange && first->blocks.size() == 1U);
+    assert(first->position.revision == store.GetChunkVersion(0, 0) && first->position.revision < later_revision);
+    assert(MatchesBitsRow(first->blocks[0].before, 2U) && MatchesBitsRow(first->blocks[0].after, 3U));
+    assert(second && second->kind == FeedEntry::Kind::kChange && second->blocks.size() == 1U);
+    assert(second->position.revision == later_revision);
+    assert(!second->blocks[0].before && MatchesBitsRow(second->blocks[0].after, 4U));
+    assert(!feed->Next());
+}
+
+void RelaxedWatchSkipsRejectedBatchTrigger() {
+    ScopedTempDir dir("chunkdb-feed-rejected-batch-trigger");
+    auto config = Config(dir.path());
+    config.default_options.wal_group_commit_updates = 2U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+
+    store.SetBlockBits(0, 0, Bits(1));
+    const auto first_revision = store.GetChunkVersion(0, 0);
+    assert(Next(*feed)->position.revision == first_revision);
+    assert(store.RuntimeStats().wal_batch_flushes == 0U);
+    bool rejected = false;
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        try { store.SetBlockBits(0, 0, Bits(2)); }
+        catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).starts_with("injected WAL batch sync failure:");
+        }
+    }
+    assert(rejected);
+    assert(store.GetChunkVersion(0, 0) == first_revision);
+    assert(store.GetBlockBits(0, 0) == Bits(1));
+
+    store.SetBlockBits(0, 0, Bits(3));
+    const auto next = Next(*feed);
+    assert(next->kind == FeedEntry::Kind::kChange && next->blocks.size() == 1U);
+    assert(next->position.revision == store.GetChunkVersion(0, 0));
+    assert(MatchesBitsRow(next->blocks[0].before, 1U) && MatchesBitsRow(next->blocks[0].after, 3U));
+    assert(store.RuntimeStats().wal_batch_flushes == 1U);
+    assert(!feed->Next());
 }
 
 void ProgressWaitsForSenderAndReader() {
@@ -377,6 +459,8 @@ int main() {
         HoldWriter(path, false);
         HoldWriter(path, true);
     }
+    RelaxedWatchDeliversDuringInlineCheckpoint();
+    RelaxedWatchSkipsRejectedBatchTrigger();
     ProgressWaitsForSenderAndReader();
     ResumeAtReservationGap();
     QueueOrder();

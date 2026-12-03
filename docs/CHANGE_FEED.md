@@ -38,6 +38,8 @@ SET BLOCK 0 0 IN world kind = 1
 
 A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward. A [write tag](protocol/write-tags.md#write-tags) travels with its commit in live delivery and in slot replay across restart while its history is retained.
 
+On a `relaxed` table, ordinary WATCH can report a committed change while it is still buffered in memory. A crash can lose changes that a live watch already delivered. Use a slot when delivery needs to wait for durability.
+
 ## Save and resume a position
 
 A position pairs a table epoch with an unsigned revision. Revisions can have gaps. Recreating or restoring a table gives it a new epoch. RENAME keeps the epoch, and SWAP moves it with the data. Pass the position of your last applied event to `WATCH world AFTER <epoch> <revision>`. The CLI uses `--after "$epoch:$revision"`.

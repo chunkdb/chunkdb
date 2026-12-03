@@ -3,6 +3,7 @@
 This reference describes the files chunkdb 2.0 writes and reads. Format tags identify individual encodings.
 All integers are little-endian; `uN` and `iN` denote unsigned and signed N-bit integers, and byte lengths count bytes rather than characters.
 CRC32 uses the reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, and final XOR `0xFFFFFFFF`; checksums are stored as `u32`.
+An ordinary `relaxed` watch can deliver a change from an in-memory WAL frame before the frame is written to the [delta log](storage-format/delta-logs.md). Only the persisted [durable slot frontier](storage-format/feed-slots.md#durable-frontier-publication) certifies a slot's deliverable WAL prefix.
 The [backup stream file](storage-format/backup-stream-file.md) is assembled from the nonempty payloads of a complete stream, from the `CKST` header through the `CKBE` trailer.
 A table that opts into `shared_durability_log` owns checked redo segments under `.chunkdb.durability/` and requires a synced durability mode. Its directory backup inventory lists an empty segment and a settled record that certifies the copied native WAL cut. The stream inventory uses native WAL files. [Shared durability log](storage-format/shared-durability-log.md)
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.

@@ -1391,6 +1391,7 @@ FeedWriteGuard::FeedWriteGuard(ChunkStore& store) {
     }
 }
 FeedWriteGuard::~FeedWriteGuard() {
+    if (producer_ == nullptr) return;
     if (state_ != nullptr) Finish();
     else {
         producer_->bound.store(0U, std::memory_order_seq_cst);

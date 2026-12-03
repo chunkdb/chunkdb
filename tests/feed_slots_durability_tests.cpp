@@ -94,6 +94,31 @@ class SlotDiagnosticClock : public FeedSlotTestHook {
     std::chrono::steady_clock::time_point time_{};
 };
 
+void OrdinaryWatchLeadsDurableSlot() {
+    ScopedTempDir directory("chunkdb-feed-slots-live-prefix");
+    TableCatalog catalog(Configuration(directory.path()));
+    auto table = feed_test::CreateDefault(catalog);
+    const auto start = table->CreateFeedSlot("consumer").position;
+    auto ordinary = table->SubscribeFeed();
+    {
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, Bits(1));
+        assert(lease->store().RuntimeStats().wal_batch_flushes == 0U);
+    }
+    const auto live = Next(*ordinary);
+    assert(live->kind == FeedEntry::Kind::kChange && live->position.revision > start.revision);
+    assert(table->ListFeedSlots()[0].durable_watermark == start.revision);
+    { auto reader = table->ReadFeedArchive(start); assert(!reader.Next()); }
+
+    FeedSlotTestAccess::Sync(*table);
+    assert(table->ListFeedSlots()[0].durable_watermark >= live->position.revision);
+    auto reader = table->ReadFeedArchive(start);
+    const auto durable = reader.Next();
+    assert(durable && durable->position == live->position);
+    assert(durable->blocks.size() == 1U && MatchesBitsRow(durable->blocks[0].after, 1U));
+    assert(!reader.Next());
+}
+
 void UnfinishedWriterHoldsDurableFrontier() {
     ScopedTempDir directory("chunkdb-feed-slots-pending-writer");
     TableCatalog catalog(Configuration(directory.path()));
@@ -1257,6 +1282,7 @@ void SyncFailureFreezesFrontier() {
 }  // namespace
 
 int main() {
+    OrdinaryWatchLeadsDurableSlot();
     UnfinishedWriterHoldsDurableFrontier();
     WritesDuringSyncWaitForNextPass();
     FirstPassSyncsEveryFile();

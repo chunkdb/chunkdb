@@ -100,6 +100,14 @@ Four tagged runs on a Ryzen 5 4600H with Linux and a Release build matched all 1
 
 These runs used the relaxed command above with stage timing disabled. The only recorded stage split is the early-wake experiment. Collect the cut, decode, encode, queue, socket and reader stages on the restored sender at the same request rate before attributing the remaining delay to any of them.
 
+## Relaxed commit publication
+
+An ordinary writer copies the new frame from the per-chunk WAL batch before it can be flushed. Below the eight-update benchmark threshold, a write already commits with its frame still buffered. A writer that reaches the threshold holds its producer bound through the append because failure can still reject that write. The sender can drain only a completed revision prefix. It cannot skip this outstanding revision to deliver later ones.
+
+The ordinary mutation path previously held the bound through an inline checkpoint even after the mutation was settled. A checkpoint can serialize and write a chunk image, sync files or wait for the checkpoint publication lock, holding back both its own revision and later commits on unrelated chunks. Captured relaxed mutations now publish the change and clear the producer bound after in-memory publication and before that I/O. The live sender still merges in revision order. Slot delivery waits for a persisted durable frontier, and a full frontier pass still drains buffered WAL and syncs the captured prefix.
+
+Compare before and after builds using the [paired commands below](#reproduce) and the [stage-timed tracked command above](#december-3-measurements). Inspect `write_reply_to_cut` for a stalled producer bound, `cut_to_decode` for work queued behind other revisions in an eligible cut, and the downstream stages for transport or reader delay. The benchmark has yet to establish how much of the full-rate delay this cutoff removes.
+
 ## Fsync-wal slot frontier
 
 The old worker checked frontier work on its ACK and retention schedule. With the default `--slot-sync-ms` of 100 ms, a commit arriving just after the cut waited nearly 100 ms plus the next pass's storage and scheduling time. Ordinary watches do not use this frontier. The separate 100 ms catch-up scheduler sweep handles deferred work. A published frontier signals the slot worker immediately.

@@ -163,6 +163,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     std::size_t appended_bytes,
     std::uint64_t reserved_version,
     std::uint64_t commit_time_ms,
+    FeedWriteGuard& feed,
     TxnKeep* keep,
     std::optional<std::size_t> next_present_blocks,
     std::vector<std::uint8_t>* replaced_payload,
@@ -176,6 +177,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
     }
     // Group commit counts mutations, whatever number of records each one
     // appended (docs/storage-format/wal-frames.md).
+    const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
     const auto flush_indexes = CommitWithSecondaryIndexes<Indexed>(reserved_version,
         [&](const auto& stage) { stage(chunk_coord, chunk->presence_bitmap, chunk->payload, chunk->vars); },
         [&](const auto& publish) {
@@ -185,7 +187,6 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             chunk->pending_updates += 1;
             chunk->wal_bytes += appended_bytes;
 
-            const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
             // In relaxed mode a background checkpoint may own the files and
             // will flush the batch when it ends.
             if (sync_required ||
@@ -231,6 +232,11 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             keep->node = TxnHistory::Reservation{};
         }
     }
+    // A captured relaxed revision is complete once its memory and history
+    // are published. Release its bound before a checkpoint can block the
+    // sender's ordered prefix. A threshold flush that can still reject this
+    // mutation has already succeeded by this point.
+    if (!sync_required) feed.Commit(/*complete=*/true);
     try {
         MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
@@ -238,7 +244,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             LogMessage(
                 LogLevel::kWarn,
                 LogComponent::kStore,
-                "ordinary mutation committed in WAL but inline checkpoint failed; retaining WAL for retry",
+                "ordinary mutation committed but inline checkpoint failed; retaining changes for retry",
                 {
                     {"chunk_x", std::to_string(chunk_coord.x)},
                     {"chunk_y", std::to_string(chunk_coord.y)},
@@ -247,6 +253,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             // Logging is best-effort; the committed mutation stands.
         }
     }
+    if (sync_required) feed.Commit();
 }
 
 void ChunkStore::SetBlockBits(std::int64_t block_x, std::int64_t block_y, std::string_view bits) {
@@ -389,9 +396,9 @@ void ChunkStore::WriteBlockBitsLocked(
             appended_bytes,
             reserved_version,
             commit_time_ms,
+            feed,
             &keep, presence_changed ? (present ? regular_chunk->present_blocks + 1U : regular_chunk->present_blocks - 1U) :
                 regular_chunk->present_blocks);
-        feed.Commit();
     } catch (...) {
         std::copy(
             previous_bytes.begin(),
@@ -1332,9 +1339,8 @@ void ChunkStore::WriteBlockColumnsLocked(
         const std::size_t appended_bytes = frame.Finish(reserved_version, commit_time_ms);
         feed.Capture(chunk->wal_batch, appended_bytes);
 
-        FinishOrdinaryMutationLocked<Indexed>(chunk_coord, chunk, appended_bytes, reserved_version, commit_time_ms, &keep,
+        FinishOrdinaryMutationLocked<Indexed>(chunk_coord, chunk, appended_bytes, reserved_version, commit_time_ms, feed, &keep,
             presence_changed ? (present ? chunk->present_blocks + 1U : chunk->present_blocks - 1U) : chunk->present_blocks);
-        feed.Commit();
     } catch (...) {
         restore();
         UndoVarUpdate(&chunk->vars, std::move(var_undo));
@@ -1773,6 +1779,7 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
             appended_bytes,
             reserved_version,
             commit_time_ms,
+            feed,
             &keep,
             /*next_present_blocks=*/std::nullopt,
             &previous_payload,
@@ -1792,7 +1799,6 @@ std::uint64_t ChunkStore::ApplyChunkStateLocked(
         regular_chunk->pending_wal_flush_updates = saved_pending_wal_flush_updates;
         throw;
     }
-    feed.Commit();
     return regular_chunk->version;
 }
 

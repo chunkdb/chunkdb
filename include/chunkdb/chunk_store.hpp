@@ -49,6 +49,7 @@ class NativeFilePath;
 class WalPathBuffer;
 
 class ChangeFeed;
+class FeedWriteGuard;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
 struct WriteMetadata;
@@ -2599,6 +2600,7 @@ class ChunkStore {
         std::size_t appended_bytes,
         std::uint64_t reserved_version,
         std::uint64_t commit_time_ms,
+        FeedWriteGuard& feed,
         TxnKeep* keep,
         std::optional<std::size_t> next_present_blocks = {},
         std::vector<std::uint8_t>* replaced_payload = nullptr,

@@ -322,7 +322,8 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
     std::condition_variable_any completion_cv_;
 };
 
-// Every mutation publishes its own producer bound through postcommit work.
+// Every mutation publishes its own producer bound until its outcome is
+// settled. Some write paths retain it through postcommit work.
 // A table lease pins the optional capture feed for the guard lifetime.
 class FeedWriteGuard {
   public:
@@ -351,7 +352,16 @@ class FeedWriteGuard {
     void Capture(const std::vector<std::uint8_t>& batch, std::size_t frame_bytes) {
         if (state_ != nullptr && !state_->dropped) CopyFrame(batch, frame_bytes);
     }
-    void Commit() noexcept { if (state_ != nullptr) Publish(); }
+    // A completed capture can release its bound before postcommit work.
+    void Commit(bool complete = false) noexcept {
+        if (state_ == nullptr) return;
+        Publish();
+        if (complete) {
+            Finish();
+            state_ = nullptr;
+            producer_ = nullptr;
+        }
+    }
 
   private:
     // Releases a capacity charge if reserve() throws before allocating it.
