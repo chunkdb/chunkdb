@@ -473,8 +473,8 @@ void TestSuccessorHeaderNoSpaceKeepsActiveSegment() {
         std::promise<void> retry_entered, release_retry;
         auto retry = retry_entered.get_future();
         auto resume = release_retry.get_future();
-        const std::function<void()> pause_retry = [&] {
-            if (attempts.fetch_add(1U) != 1U) return;
+        const std::function<void(BarrierTestPoint)> pause_retry = [&](BarrierTestPoint point) {
+            if (point != BarrierTestPoint::kBeforeLock || attempts.fetch_add(1U) != 1U) return;
             retry_entered.set_value();
             resume.wait();
         };
@@ -482,7 +482,7 @@ void TestSuccessorHeaderNoSpaceKeepsActiveSegment() {
         const auto original_cut = LoadFile(Settled(config));
         txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_HEADER_ENOSPC_ONCE", "1");
         MaintenanceTurn turns(2U);
-        SetBarrierBeforeLockHookForTests(&pause_retry);
+        SetBarrierHookForTests(&pause_retry);
         store.SetBlockBits(0, 0, kBefore);
         // Stop the retry before it can publish, so this write must use the
         // original segment after the partial temporary header was removed.
@@ -496,7 +496,7 @@ void TestSuccessorHeaderNoSpaceKeepsActiveSegment() {
         assert(store.GetBlockBits(4, 0) == kAfter);
         release_retry.set_value();
         turns.Wait();
-        SetBarrierBeforeLockHookForTests(nullptr);
+        SetBarrierHookForTests(nullptr);
         assert(!std::filesystem::exists(Segment(config)));
         assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSegmentHeader);
     }
@@ -515,13 +515,13 @@ void TestStaleReclamationSkipsNativeBarrier() {
     std::promise<void> entered, release;
     auto paused = entered.get_future();
     auto resume = release.get_future();
-    const std::function<void()> pause_first = [&] {
-        if (!first.exchange(false)) return;
+    const std::function<void(BarrierTestPoint)> pause_first = [&](BarrierTestPoint point) {
+        if (point != BarrierTestPoint::kBeforeLock || !first.exchange(false)) return;
         entered.set_value();
         resume.wait();
     };
     MaintenanceTurn turns(2U);
-    SetBarrierBeforeLockHookForTests(&pause_first);
+    SetBarrierHookForTests(&pause_first);
     store.SetBlockBits(0, 0, kBefore);
     assert(paused.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     // The first turn has taken its request, but the old segment is still
@@ -529,7 +529,7 @@ void TestStaleReclamationSkipsNativeBarrier() {
     store.SetBlockBits(4, 0, kAfter);
     release.set_value();
     turns.Wait();
-    SetBarrierBeforeLockHookForTests(nullptr);
+    SetBarrierHookForTests(nullptr);
     assert(!std::filesystem::exists(Segment(config)));
     assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSegmentHeader);
     assert(store.RuntimeStats().wal_barriers == 1U);

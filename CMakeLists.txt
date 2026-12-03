@@ -1297,6 +1297,7 @@ if(CHUNKDB_BUILD_TESTS)
             "-DCOMPRESSION_BENCH=$<TARGET_FILE:chunkdb_compression_bench>"
             "-DCRC32_BENCH=$<TARGET_FILE:chunkdb_crc32_bench>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_bench_tests.cmake")
+    set_tests_properties(local_bench_cli PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_budget_compare_test tests/budget_compare_tests.cpp)
     target_link_libraries(chunkdb_budget_compare_test PRIVATE chunkdb_budget_compare_lib)
