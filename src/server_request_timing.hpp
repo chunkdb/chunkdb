@@ -1,5 +1,7 @@
 #pragma once
 
+#include "request_storage_timing.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -21,6 +23,7 @@ struct ServerRequestSample {
     std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{};
     std::optional<RequestTimingClock::time_point> send_started{}, write_attempt{}, written{};
     bool polled = false;
+    RequestStorageTiming storage{};
 };
 
 // The benchmark registers after HELLO and before sending the first timed
@@ -70,6 +73,10 @@ class RequestTimingConnection {
         if (!active_) return;
         active_->value.built = RequestTimingClock::now();
         active_->Publish(Stage::kBuilt);
+    }
+
+    [[nodiscard]] RequestStorageTiming* ActiveStorageTiming() noexcept {
+        return active_ ? &active_->value.storage : nullptr;
     }
 
     [[nodiscard]] RequestTimingClock::time_point BeforeSend() noexcept {
@@ -137,7 +144,10 @@ class RequestTimingConnection {
             }
             if (stage >= Stage::kParsed) sample.parsed = value.parsed;
             if (stage >= Stage::kExecuting) sample.executing = value.executing;
-            if (stage >= Stage::kBuilt) sample.built = value.built;
+            if (stage >= Stage::kBuilt) {
+                sample.built = value.built;
+                sample.storage = value.storage;
+            }
             if (stage >= Stage::kSending) sample.send_started = value.send_started;
             if (stage >= Stage::kWritten) {
                 sample.write_attempt = value.write_attempt;

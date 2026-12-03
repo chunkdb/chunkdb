@@ -1,4 +1,5 @@
 #include "checkpoint.hpp"
+#include "request_storage_timing.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -271,6 +272,7 @@ void CloseHandleChecked(HANDLE& handle, NativeFilePath path, const char* action)
 
 void FlushHandleChecked(HANDLE handle, NativeFilePath path, const char* action,
     bool live = false, bool inject_failure = false) {
+    const RequestStorageTimer sync(RequestStoragePhase::kSync);
     if (!inject_failure && FlushFileBuffers(handle) != 0) return;
     const DWORD error = inject_failure ? ERROR_IO_DEVICE : GetLastError();
     if (live) ScopedDurabilitySync::Fail();
@@ -307,6 +309,7 @@ void WriteAtomicTempFile(
                 "injected temporary file write failure: " + tmp_path.string());
         }
         produce([&](std::span<const std::uint8_t> bytes) {
+            const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
             std::size_t offset = 0;
             while (offset < bytes.size()) {
                 const std::size_t remaining = bytes.size() - offset;
@@ -462,6 +465,7 @@ std::error_code ExchangeDirectories(const std::filesystem::path&, const std::fil
 
 namespace {
 void SyncDirectoryHandle(HANDLE handle, const std::filesystem::path& path, bool live, bool inject_failure = false) {
+    const RequestStorageTimer sync(RequestStoragePhase::kSync);
     DWORD error;
     if (inject_failure) {
         error = ERROR_IO_DEVICE;
@@ -574,6 +578,7 @@ void CloseFdChecked(int& fd, NativeFilePath path, const char* action) {
 
 void SyncFdDurably(int fd, NativeFilePath path, bool directory,
     bool live = false, bool inject_failure = false, bool sync_metadata = false) {
+    const RequestStorageTimer sync(RequestStoragePhase::kSync);
 #ifdef CHUNKDB_FAILPOINTS
     const auto failpoint = directory ? "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE"
                                      : "CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE";
@@ -631,6 +636,7 @@ void WriteAtomicTempFile(
                 "injected temporary file write failure: " + tmp_path.string());
         }
         produce([&](std::span<const std::uint8_t> bytes) {
+            const RequestStorageTimer write(RequestStoragePhase::kFileWrite);
             std::size_t offset = 0;
             while (offset < bytes.size()) {
                 const std::size_t remaining = bytes.size() - offset;

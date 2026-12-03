@@ -162,6 +162,8 @@ void PrintUsage() {
         << "  --max-loaded-chunks <n>\n"
         << "  --max-open-wal-streams <n>\n"
         << "  --background-maintenance\n"
+        << "  --foreground-relaxed-checkpoints\n"
+        << "      Run due relaxed checkpoints on the calling thread. Default: background.\n"
         << "  --maintenance-workers <n>\n"
         << "  --background-checkpoint-queue-limit <n>\n"
         << "  --listen-uri <chunk://host:port/>\n"
@@ -190,6 +192,7 @@ int main(int argc, char** argv) {
 
         store_config.data_dir = "data";
         store_config.durability_mode = chunkdb::DurabilityMode::kRelaxed;
+        store_config.background_relaxed_checkpoints = true;
         store_config.checkpoint_update_interval = 256;
         store_config.checkpoint_wal_bytes = 1024 * 1024;
 
@@ -382,6 +385,8 @@ int main(int argc, char** argv) {
                 option_fields |= chunkdb::kOptionFieldCheckpointCompression;
             } else if (arg == "--background-maintenance") {
                 store_config.background_maintenance = true;
+            } else if (arg == "--foreground-relaxed-checkpoints") {
+                store_config.background_relaxed_checkpoints = false;
             } else if (arg == "--maintenance-workers") {
                 store_config.maintenance_workers = number();
             } else if (arg == "--background-checkpoint-queue-limit") {
@@ -582,6 +587,7 @@ int main(int argc, char** argv) {
 
         auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(store_config, option_fields);
         catalog_config.shared_durability_log_for_new_tables = shared_durability_log_for_new_tables;
+        catalog_config.prime_relaxed_clock = true;
         catalog_config.feed_buffer_bytes = server_config.feed_buffer_bytes;
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;

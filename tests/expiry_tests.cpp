@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "backup_metadata_test_access.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/schema.hpp"
@@ -66,7 +68,9 @@ CatalogConfig Config(const std::filesystem::path& dir, std::chrono::milliseconds
 struct Server {
     // Most cases start sweeps explicitly so they can control each pass.
     explicit Server(const std::filesystem::path& dir, std::chrono::milliseconds expiry_interval = {})
-        : catalog(std::make_shared<TableCatalog>(Config(dir, expiry_interval))), engine({.require_auth = false}, catalog) {
+        : Server(Config(dir, expiry_interval)) {}
+    explicit Server(CatalogConfig config)
+        : catalog(std::make_shared<TableCatalog>(std::move(config))), engine({.require_auth = false}, catalog) {
         Expect(Run("HELLO 3"), "%");
     }
     std::string Run(const std::string& statement) { return engine.Execute(session, statement); }
@@ -406,6 +410,49 @@ void TestSweepsFeedAndLag() {
     assert(!Contains(server.Run("SHOW METRICS"), "chunkdb_expiry_lag_seconds"));
 }
 
+void TestIndexedExpiryLetsQueuedCheckpointRun() {
+    using namespace std::chrono_literals;
+    ScopedTempDir dir("chunkdb-expiry-queued-index-checkpoint");
+    auto config = Config(dir.path(), {});
+    config.maintenance_workers = 1U;
+    config.background_relaxed_checkpoints = true;
+    Server server(std::move(config));
+    server.Ok("ENABLE FEATURE 'secondary_indexes'");
+    server.Ok("CREATE TABLE e (v u8, until u64 NULL) CHUNK 2 x 2 WITH expire_column = until, checkpoint_updates = 1");
+    server.Ok("CREATE INDEX by_v ON e (v)");
+    auto table = server.catalog->Find("e");
+    assert(table);
+    auto lease = table->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const auto pool = BackupTestAccess::MaintenanceWorkers(store);
+
+    std::promise<void> entered, release;
+    const auto released = release.get_future();
+    const auto blocker = pool->MakeTask([&] { entered.set_value(); released.wait(); return false; });
+    assert(pool->Notify(blocker));
+    assert(entered.get_future().wait_for(10s) == std::future_status::ready);
+    // Queue expiry first so it must yield before the only worker can
+    // reach the checkpoint needed by the indexed writer.
+    ExpiryTestAccess::QueueSweep(*table, pool);
+    g_now = 1'000U;
+    for (int value = 1; value <= 4; ++value)
+        server.Write("SET BLOCK 0 0 IN e v = " + std::to_string(value) + ", until = 500");
+    auto writer = std::async(std::launch::async, [&] { server.Write("SET BLOCK 0 0 IN e v = 5"); });
+    BackupTestAccess::WaitForQueuedWriters(store, 1U);
+    release.set_value();
+    assert(writer.wait_for(10s) == std::future_status::ready);
+    writer.get();
+    BackupTestAccess::WaitForMaintenance(store);
+    assert(server.Get("0 0", "e", "v") == Int(5U));
+    const auto skipped = table->Expiry(g_now.load());
+    assert(skipped && skipped->expired_blocks == 0U && skipped->failed_passes == 0U);
+
+    ExpiryTestAccess::RunSweep(*server.catalog, "e");
+    assert(server.Get("0 0", "e", "v") == "_\r\n");
+    assert(table->Expiry(g_now.load())->expired_blocks == 1U);
+}
+
 unsigned g_expiry_decisions = 0U;
 void FailSecondExpiryChunk() {
     if (++g_expiry_decisions == 2U) throw std::runtime_error("injected expiry failure on the second chunk");
@@ -621,6 +668,7 @@ int main(int argc, char** argv) {
     TestExpireColumnOption();
     TestBoundedPasses();
     TestSweepsFeedAndLag();
+    TestIndexedExpiryLetsQueuedCheckpointRun();
     TestExpiryMetricsAfterPartialFailureAndOptionChange();
     TestFencedExpiryMetrics();
     TestAutomaticExpirySweep();

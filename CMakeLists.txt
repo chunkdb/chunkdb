@@ -261,6 +261,7 @@ add_executable(chunkdb_large_world_bench
 add_executable(chunkdb_maintenance_bench bench/maintenance_bench.cpp)
 target_link_libraries(chunkdb_maintenance_bench PRIVATE chunkdb_core)
 target_link_libraries(chunkdb_large_world_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
+target_include_directories(chunkdb_large_world_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Keep the global allocator replacement out of the stock timing benchmark.
 # Compile the tagged WAL allocation sites here so server objects have no probes.
@@ -272,7 +273,9 @@ add_executable(chunkdb_large_world_heap_bench
     src/wal_stream_pool.cpp
 )
 target_compile_definitions(chunkdb_large_world_heap_bench PRIVATE CHUNKDB_BENCH_HEAP_ACCOUNTING=1)
-target_include_directories(chunkdb_large_world_heap_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
+target_include_directories(chunkdb_large_world_heap_bench PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/bench
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(chunkdb_large_world_heap_bench PRIVATE chunkdb_core chunkdb_bench_data_dir)
 if(MINGW)
     # Keep filesystem allocations and frees on the executable's matched new/delete.
@@ -1276,7 +1279,9 @@ if(CHUNKDB_BUILD_TESTS)
         bench/server_bench_system.cpp
     )
     target_link_libraries(chunkdb_large_world_bench_test PRIVATE chunkdb_core chunkdb_bench_data_dir)
-    target_include_directories(chunkdb_large_world_bench_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
+    target_include_directories(chunkdb_large_world_bench_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/bench
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME large_world_bench_workers COMMAND chunkdb_large_world_bench_test)
     set_tests_properties(large_world_bench_workers PROPERTIES TIMEOUT 60)
 

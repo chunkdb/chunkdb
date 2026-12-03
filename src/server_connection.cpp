@@ -176,15 +176,25 @@ bool ChunkServer::HandleClient(
                     if (prefix->failed || (prefix->offset != prefix->size &&
                         std::chrono::steady_clock::now() >= prefix->deadline)) return false;
                 }
+                const auto execute = [&] {
+                    connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
+                        engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
+                        !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
+                            std::move(connection->payload_rejection)) :
+                        engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
+                            &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
+                };
                 if constexpr (Measure) {
-                    if (const auto& timing = connection->request_timing) timing->ExecutionStarted();
+                    if (const auto& timing = connection->request_timing) {
+                        timing->ExecutionStarted();
+                        const ScopedRequestStorageTiming sample(timing->ActiveStorageTiming());
+                        execute();
+                    } else {
+                        execute();
+                    }
+                } else {
+                    execute();
                 }
-                connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
-                    engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
-                    !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
-                        std::move(connection->payload_rejection)) :
-                    engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
-                        &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
                 if (connection->backup_output) {
                     connection->phase = ServerConnection::Phase::kBackup;
                     connection->io_wait = 0;

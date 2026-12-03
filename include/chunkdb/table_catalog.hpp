@@ -155,6 +155,9 @@ struct CatalogConfig {
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = false;
     bool measure_wal_durability = false;
+    bool prime_relaxed_clock = false;
+    bool measure_io_phases = false;
+    std::optional<bool> background_relaxed_checkpoints{};
 };
 
 // A catalog configuration whose new-table options and shared budgets come

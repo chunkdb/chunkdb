@@ -1965,6 +1965,7 @@ struct PendingRequest {
 
 struct ClientRequestSample {
     std::size_t request = 0U;
+    RequestKind kind = RequestKind::kPing;
     std::optional<Clock::time_point> sent{}, send_return{}, first_byte{}, validated{};
 };
 
@@ -1999,7 +2000,7 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
 // A failure snapshot includes every available interval and each incomplete
 // sampled request. Successful runs wait for the last send return publication.
 std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientRequestTiming>& clients,
-    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr) {
+    std::chrono::milliseconds timeout, std::ostream* incomplete = nullptr, ScenarioResult* report = nullptr) {
     constexpr std::array names{
         "server_poll_ready_to_parsed", "server_recv_return_to_parsed", "server_parsed_to_execution",
         "server_execution", "server_reply_built_to_write_return", "client_send_to_first_byte",
@@ -2008,7 +2009,12 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
         "server_successful_send_syscall",
     };
+    constexpr std::array<std::string_view, RequestStorageTiming::kPhases> storage_names{
+        "file_write", "sync", "checkpoint_publish", "clock_wait", "chunk_lock_wait",
+        "checkpoint_ownership_wait", "checkpoint_publish_wait", "wal_stream_wait", "wal_drain_other",
+    };
     std::array<std::vector<double>, names.size()> stages;
+    std::array<double, storage_names.size()> storage_totals{};
     const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
         std::optional<Clock::time_point> end) {
         if (start && end) stages[stage].push_back(TimingUs(*start, *end));
@@ -2033,15 +2039,50 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
             add(12, c.send_return, c.validated);
             add(13, s.built, s.send_started);
             add(14, s.write_attempt, s.written);
+            if (report && s.executing && s.built) {
+                SlowRequestStorage* row = nullptr;
+                if (c.send_return && c.validated && *c.validated - *c.send_return >= std::chrono::milliseconds(100)) {
+                    row = &report->slow_request_storage.emplace_back(SlowRequestStorage{
+                        .client = id, .request = c.request,
+                        .latency_us = TimingUs(*c.send_return, *c.validated),
+                        .execution_us = TimingUs(*s.executing, *s.built),
+                        .kind = kRequestNames[static_cast<std::size_t>(c.kind)],
+                    });
+                    if (s.input) {
+                        row->phases.emplace_back("send_return_to_server_input_us", TimingUs(*c.send_return, *s.input));
+                        row->phases.emplace_back("server_input_to_execution_us", TimingUs(*s.input, *s.executing));
+                    } else {
+                        row->phases.emplace_back("send_return_to_execution_us", TimingUs(*c.send_return, *s.executing));
+                    }
+                    if (c.first_byte) {
+                        row->phases.emplace_back("reply_built_to_first_byte_us", TimingUs(*s.built, *c.first_byte));
+                        row->phases.emplace_back("first_byte_to_validation_us", TimingUs(*c.first_byte, *c.validated));
+                    } else {
+                        row->phases.emplace_back("reply_built_to_validation_us", TimingUs(*s.built, *c.validated));
+                    }
+                }
+                double measured = 0.0;
+                for (std::size_t phase = 0; phase < storage_names.size(); ++phase) {
+                    const double elapsed = std::chrono::duration<double, std::micro>(s.storage.elapsed[phase]).count();
+                    storage_totals[phase] += elapsed;
+                    if (row) row->phases.emplace_back(std::string(storage_names[phase]) + "_us", elapsed);
+                    measured += elapsed;
+                }
+                if (row) row->phases.emplace_back("unmeasured_execution_us", std::max(0.0, row->execution_us - measured));
+            }
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }
+    if (report)
+        for (std::size_t phase = 0; phase < storage_names.size(); ++phase)
+            report->storage_phase_totals_us.emplace_back(storage_names[phase], storage_totals[phase]);
     std::vector<RequestStageResult> result;
     for (std::size_t i = 0; i < stages.size(); ++i) {
         auto& stage = stages[i];
         std::sort(stage.begin(), stage.end());
         result.push_back({.name = names[i], .samples = stage.size(),
-            .p50_us = PercentileFromSorted(stage, 50.0), .p99_us = PercentileFromSorted(stage, 99.0)});
+            .p50_us = PercentileFromSorted(stage, 50.0), .p99_us = PercentileFromSorted(stage, 99.0),
+            .max_us = stage.empty() ? 0.0 : stage.back()});
     }
     return result;
 }
@@ -2050,18 +2091,19 @@ void WriteRequestStages(std::ostream& out, const std::vector<RequestStageResult>
     for (const auto& stage : stages) {
         out << stage.name << " samples=" << stage.samples;
         if (stage.samples) out << std::fixed << std::setprecision(3)
-            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us;
+            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us << " max_us=" << stage.max_us;
         out << "\n";
     }
 }
 
-void WriteStagesJson(std::ostream& out, const std::vector<RequestStageResult>& stages) {
+void WriteStagesJson(std::ostream& out, const std::vector<RequestStageResult>& stages, bool include_maximum = false) {
     out << "{";
     for (std::size_t i = 0U; i < stages.size(); ++i) {
         const auto& stage = stages[i];
         out << (i ? "," : "") << "\"" << stage.name << "\":{\"samples\":" << stage.samples;
         if (stage.samples) out << std::fixed << std::setprecision(3)
             << ",\"p50_us\":" << stage.p50_us << ",\"p99_us\":" << stage.p99_us;
+        if (stage.samples && include_maximum) out << ",\"max_us\":" << stage.max_us;
         out << "}";
     }
     out << "}";
@@ -2291,7 +2333,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                         if constexpr (Measure) {
                             auto& trace = client_timings[work.client_id];
                             if (trace.server->Samples(i)) {
-                                auto& sample = trace.samples.emplace_back(ClientRequestSample{.request = i});
+                                auto& sample = trace.samples.emplace_back(ClientRequestSample{.request = i, .kind = plan.kind});
                                 send_request.template operator()<true>(plan, &sample.sent);
                                 sample.send_return = Clock::now();
                                 read_first(*sample.send_return, sample.first_byte);
@@ -2537,7 +2579,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.max_in_flight = max_in_flight.load(std::memory_order_relaxed);
     result.request_bursts = request_bursts;
     if (args.client_recv_spin_us) result.client_recv_spin = SpinReport(client_spin);
-    if (timing) result.request_stages = SummarizeRequestTiming(client_timings, std::chrono::milliseconds(args.io_timeout_ms));
+    if (timing) result.request_stages = SummarizeRequestTiming(client_timings,
+        std::chrono::milliseconds(args.io_timeout_ms), nullptr, &result);
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     if (args.report_cpu && !watches.empty()) {
@@ -2779,6 +2822,10 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
     }
     if (args.wal_durability_timing && (args.server_mode != ServerMode::kSpawn || !args.system_stats))
         throw std::invalid_argument("--wal-durability-timing requires --server-mode spawn and --system-stats");
+    if (args.background_maintenance && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--background-maintenance requires --server-mode spawn");
+    if (args.foreground_relaxed_checkpoints && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--foreground-relaxed-checkpoints requires --server-mode spawn");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
         args.with_metadata != "schema" && args.with_metadata != "both") throw std::invalid_argument("invalid --with value");
     if (args.watch_mode != "ordinary" && args.watch_mode != "progress" &&
@@ -2958,6 +3005,8 @@ std::string UsageText() {
         << "  --shared-durability-log          opt into shared durability for fsync-wal in spawn mode\n"
         << "  --no-shared-durability-log       use native WAL for fsync-wal in spawn mode (default)\n"
         << "  --wal-durability-timing          time WAL syncs and shared-group queueing with --system-stats\n"
+        << "  --background-maintenance        enable background maintenance on the spawned server\n"
+        << "  --foreground-relaxed-checkpoints run due relaxed checkpoints inline in spawn mode\n"
         << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
         << "                                   idle until it ends; an external server's\n"
@@ -3168,6 +3217,14 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             args.wal_durability_timing = true;
             continue;
         }
+        if (arg == "--background-maintenance") {
+            args.background_maintenance = true;
+            continue;
+        }
+        if (arg == "--foreground-relaxed-checkpoints") {
+            args.foreground_relaxed_checkpoints = true;
+            continue;
+        }
         if (arg == "--idle-connections") {
             args.idle_connections = ParseSize(require_value("--idle-connections"), "--idle-connections");
             continue;
@@ -3283,6 +3340,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.pipeline = args.pipeline;
     report.pipeline_burst = args.pipeline_burst;
     report.request_timing_every = args.request_timing_every;
+    report.background_maintenance = args.background_maintenance;
     report.server_recv_spin_us = args.server_recv_spin_us;
     report.client_recv_spin_us = args.client_recv_spin_us;
     report.io_timeout_ms = args.io_timeout_ms;
@@ -3374,6 +3432,10 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
         catalog_config.shared_durability_log_for_new_tables = args.shared_durability_log_for_new_tables;
+        catalog_config.prime_relaxed_clock = true;
+        catalog_config.measure_io_phases = args.system_stats;
+        catalog_config.background_maintenance = args.background_maintenance;
+        catalog_config.background_relaxed_checkpoints = !args.foreground_relaxed_checkpoints;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);
@@ -3448,7 +3510,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
 #else
         report.commit_time_mode = "wall-clock";
 #endif
-        report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
+        report.durability_mode = DurabilityModeName(store_config.durability_mode);
+        report.background_relaxed_checkpoints = store_config.durability_mode == DurabilityMode::kRelaxed &&
+            !args.foreground_relaxed_checkpoints;
         stats_catalog = catalog.get();
         report.archive_dir = args.archive_dir;
         if (!args.archive_dir.empty()) report.archive_interval_ms = args.archive_interval_ms;
@@ -3556,6 +3620,9 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.server_close_s) out << "report_only server_close_s=" << std::fixed << std::setprecision(4) << *report.server_close_s << "\n";
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
     if (report.request_timing_every) out << "request_timing_every=" << report.request_timing_every << "\n";
+    if (report.background_maintenance) out << "background_maintenance=on\n";
+    if (report.spawned_server && report.durability_mode == "relaxed")
+        out << "background_relaxed_checkpoints=" << (report.background_relaxed_checkpoints ? "on" : "off") << "\n";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
     if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
@@ -3628,6 +3695,17 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
             << "\n";
         if (result.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *result.client_recv_spin, false);
         WriteRequestStages(out, result.request_stages);
+        if (!result.storage_phase_totals_us.empty()) {
+            out << "Sampled storage totals (us):";
+            for (const auto& [phase, time] : result.storage_phase_totals_us) out << ' ' << phase << '=' << time;
+            out << '\n';
+        }
+        for (const auto& slow : result.slow_request_storage) {
+            out << "Slow request client=" << slow.client << " request=" << slow.request
+                << " kind=" << slow.kind << " latency_us=" << slow.latency_us << " execution_us=" << slow.execution_us;
+            for (const auto& [phase, time] : slow.phases) out << ' ' << phase << '=' << time;
+            out << '\n';
+        }
         out << "Percentile Distribution (ms):\n";
         for (const auto& [p, value] : result.percentiles_ms) {
             out << "  p" << std::fixed << std::setprecision((p < 100.0 && std::fmod(p, 1.0) != 0.0) ? 1 : 0)
@@ -3655,6 +3733,9 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     if (report.tls) out << "\"tls_version\":\"1.3\",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
+    if (report.background_maintenance) out << "\"background_maintenance\":true,";
+    if (report.spawned_server && report.durability_mode == "relaxed")
+        out << "\"background_relaxed_checkpoints\":" << (report.background_relaxed_checkpoints ? "true" : "false") << ",";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
             << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";
@@ -3774,8 +3855,23 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         if (r.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *r.client_recv_spin, true);
         if (!r.request_stages.empty()) {
             out << "\"request_stages\":";
-            WriteStagesJson(out, r.request_stages);
-            out << ",";
+            WriteStagesJson(out, r.request_stages, /*include_maximum=*/true);
+            out << ",\"storage_phase_totals_us\":{";
+            for (std::size_t j = 0; j < r.storage_phase_totals_us.size(); ++j) {
+                const auto& [phase, time] = r.storage_phase_totals_us[j];
+                out << (j ? "," : "") << "\"" << phase << "\":" << time;
+            }
+            out << "},\"slow_request_storage\":[";
+            for (std::size_t j = 0; j < r.slow_request_storage.size(); ++j) {
+                const auto& slow = r.slow_request_storage[j];
+                if (j) out << ',';
+                out << "{\"client\":" << slow.client << ",\"request\":" << slow.request
+                    << ",\"kind\":\"" << JsonEscape(slow.kind)
+                    << "\",\"latency_us\":" << slow.latency_us << ",\"execution_us\":" << slow.execution_us;
+                for (const auto& [phase, time] : slow.phases) out << ",\"" << phase << "\":" << time;
+                out << '}';
+            }
+            out << "],";
         }
         out << "\"latency_ms\":{";
         out << "\"avg\":" << std::fixed << std::setprecision(6) << r.latency_avg_ms << ",";

@@ -6,6 +6,8 @@ New `fsync-wal` tables use native WAL by default. A single-process primary with 
 
 ALTER TABLE and MIGRATE refuse to set a marked table to `relaxed`. If startup encounters that combination in a stored manifest, it fences the table before opening it.
 
+The server runs due relaxed checkpoints on maintenance workers by default. Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
 ## Contents
