@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1237,6 +1238,7 @@ struct ReplicationCatchUpFixture {
     const std::filesystem::path password = temp.path() / "peer-password";
     const std::filesystem::path child_log = temp.path() / "receiver-exit.log";
     const RosterListener listener{};
+    const RosterListener receiver_listener{};
     std::string genesis;
     std::vector<std::uint8_t> original_users;
     chunkdb::CatalogRevisionRecord catalog;
@@ -1282,11 +1284,9 @@ struct ReplicationCatchUpFixture {
     }
 
     void WriteRoster(const std::filesystem::path& path, std::string_view digest) const {
-        const auto port = listener.port();
-        const auto receiver_port = port == 4242U ? 4243U : 4242U;
         WriteFile(path, "group " + std::string(kGroup) + "\ngenesis " + std::string(digest) +
-            "\nvoter a chunks://127.0.0.1:" + std::to_string(port) + "/ peer_a\nvoter b chunks://127.0.0.1:" +
-            std::to_string(receiver_port) + "/ peer_b\n");
+            "\nvoter a chunks://127.0.0.1:" + std::to_string(listener.port()) +
+            "/ peer_a\nvoter b chunks://127.0.0.1:" + std::to_string(receiver_listener.port()) + "/ peer_b\n");
     }
 
     void CopySeed(const std::filesystem::path& destination) const {
@@ -1311,18 +1311,22 @@ struct ReplicationCatchUpFixture {
             "--tls-cert", cert.string(), "--tls-key", key.string()};
     }
 
-    [[nodiscard]] std::vector<std::string> CatchUp(std::uint64_t term) const {
+    [[nodiscard]] std::vector<std::string> CatchUp(std::uint64_t term, std::string_view member = "a",
+                                                   const std::filesystem::path& ca = {}) const {
         auto options = Listen();
-        options.insert(options.end(), {"--replication-catch-up-from", "a", "--replication-catch-up-term",
+        options.insert(options.end(), {"--replication-catch-up-from", std::string(member), "--replication-catch-up-term",
             std::to_string(term), "--replication-peer-password-file", password.string(),
-            "--replication-peer-ca-file", cert.string()});
+            "--replication-peer-ca-file", (ca.empty() ? cert : ca).string()});
         return options;
     }
 
     [[nodiscard]] std::string Refused(const std::string& binary, const std::filesystem::path& directory,
-                                      std::uint64_t term, std::optional<std::string> timeout = std::nullopt) const {
-        auto options = CatchUp(term);
-        if (timeout) options.insert(options.end(), {"--replication-catch-up-timeout-ms", *timeout});
+                                      std::uint64_t term) const {
+        return Refused(binary, directory, CatchUp(term));
+    }
+
+    [[nodiscard]] std::string Refused(const std::string& binary, const std::filesystem::path& directory,
+                                      std::vector<std::string> options) const {
         // If catch-up regresses to allowing startup, the audit path still
         // makes this child exit before listening.
         options.insert(options.end(), {"--data-dir", directory.string(), "--audit-log",
@@ -1357,11 +1361,16 @@ struct ReplicationCatchUpFixture {
 
     void Commit(chunkdb::DirectoryLogPosition previous, std::span<const chunkdb::DirectoryLogEntry> entries,
                 std::uint64_t index) const {
+        CommitTo(source, previous, entries, index);
+    }
+
+    static void CommitTo(const std::filesystem::path& directory, chunkdb::DirectoryLogPosition previous,
+                         std::span<const chunkdb::DirectoryLogEntry> entries, std::uint64_t index) {
         using namespace chunkdb;
-        const ProcessLock owner(source);
-        const ProcessLock publication(source, ProcessLock::Mode::kServingManaged);
-        const auto manifest = ReadDataDirManifest(source).value();
-        auto log = ReplicationDirectoryLog::Read(source, manifest, std::nullopt).value();
+        const ProcessLock owner(directory);
+        const ProcessLock publication(directory, ProcessLock::Mode::kServingManaged);
+        const auto manifest = ReadDataDirManifest(directory).value();
+        auto log = ReplicationDirectoryLog::Read(directory, manifest, std::nullopt).value();
         assert(log.Append(previous, entries, index) == entries.back().position);
     }
 
@@ -1398,7 +1407,7 @@ struct ReplicationCatchUpFixture {
             {'$', std::string(reinterpret_cast<const char*>(digest.data()), digest.size()), {}});
     }
 
-    [[nodiscard]] std::array<std::optional<std::string>, 4U> ReceiverCut() const {
+    [[nodiscard]] std::array<std::optional<std::string>, 5U> ReceiverCut() const {
         using namespace chunkdb;
         const auto read = [&](std::string_view name) -> std::optional<std::string> {
             const auto path = receiver / name;
@@ -1406,7 +1415,7 @@ struct ReplicationCatchUpFixture {
             return ReadFile(path);
         };
         return {read(kReplicationDirectoryLogName), read(kReplicationAppliedName),
-            read(kUsersFileName), read(kCatalogRevisionFileName)};
+            read(kUsersFileName), read(kCatalogRevisionFileName), read(kReplicationApplyName)};
     }
 };
 
@@ -1491,6 +1500,69 @@ void TestReplicationCatchUp(const std::string& binary) {
     }
 }
 
+void TestReplicationCatchUpBoundsAndSource(const std::string& binary) {
+    using namespace chunkdb;
+    ReplicationCatchUpFixture fixture;
+    const std::array entries{fixture.RevokeReader(), fixture.Entry({1U, 2U}, fixture.original_users)};
+    fixture.Commit({}, entries, entries.back().position.index);
+    const auto genesis_cut = fixture.ReceiverCut();
+
+    for (const auto member : {"b", "missing"}) {
+        const auto refused = fixture.Refused(binary, fixture.receiver, fixture.CatchUp(1U, member));
+        assert(refused.find("source must be a different member in the local roster") != std::string::npos);
+        assert(fixture.ReceiverCut() == genesis_cut);
+    }
+
+    for (const auto& [hook, diagnostic] : std::array{
+             std::pair{"CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE", "outside the fetch bound"},
+             std::pair{"CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE", "exceeds the log bound"},
+             std::pair{"CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE", "exceeds the log bound"}}) {
+        ServerProcess source(binary, fixture.source, fixture.Listen(), {}, 0, hook);
+        const RosterRelay relay(fixture.listener, source.port());
+        const auto refused = fixture.Refused(binary, fixture.receiver, 1U);
+        assert(refused.find(diagnostic) != std::string::npos);
+        assert(fixture.ReceiverCut() == genesis_cut);
+    }
+
+    const auto wrong_ca = fixture.temp.path() / "unrelated-ca.pem";
+    WriteFile(wrong_ca, test::NewTestTls().cert_pem);
+    ServerProcess source(binary, fixture.source, fixture.Listen());
+    const RosterRelay relay(fixture.listener, source.port());
+    const auto refused = fixture.Refused(binary, fixture.receiver, fixture.CatchUp(1U, "a", wrong_ca));
+    assert(refused.find("the server certificate is not trusted") != std::string::npos);
+    assert(fixture.ReceiverCut() == genesis_cut);
+
+    // The same source and receiver succeed with the source's certificate trusted.
+    ServerProcess receiver(binary, fixture.receiver, fixture.CatchUp(1U));
+    fixture.CheckReads(receiver.port(), entries.back().position, true);
+}
+
+void TestReplicationCatchUpNoMatch(const std::string& binary) {
+    using namespace chunkdb;
+    ReplicationCatchUpFixture fixture;
+    const std::array entries{fixture.RevokeReader(), fixture.Entry({2U, 2U}, fixture.original_users)};
+    fixture.Commit({}, entries, entries.back().position.index);
+    // The receiver's term at index 1 differs from the source's retained term.
+    // The source's committed end is in term 2, so it still passes the term pin.
+    auto local = entries.front();
+    local.position.term = 2U;
+    ReplicationCatchUpFixture::CommitTo(fixture.receiver, {}, std::span(&local, 1U), local.position.index);
+    {
+        ServerProcess receiver(binary, fixture.receiver, fixture.Listen());
+        fixture.CheckReads(receiver.port(), local.position, false);
+    }
+    const auto local_cut = fixture.ReceiverCut();
+    {
+        ServerProcess source(binary, fixture.source, fixture.Listen());
+        const RosterRelay relay(fixture.listener, source.port());
+        const auto refused = fixture.Refused(binary, fixture.receiver, entries.back().position.term);
+        assert(refused.find("source does not match the local cut") != std::string::npos);
+        assert(fixture.ReceiverCut() == local_cut);
+    }
+    ServerProcess receiver(binary, fixture.receiver, fixture.Listen());
+    fixture.CheckReads(receiver.port(), local.position, false);
+}
+
 void TestReplicationCatchUpRateLimit(const std::string& binary) {
     using namespace chunkdb;
     ReplicationCatchUpFixture fixture(1U);
@@ -1502,7 +1574,9 @@ void TestReplicationCatchUpRateLimit(const std::string& binary) {
         const RosterRelay relay(fixture.listener, source.port());
         // Admission, the fragments and the final proof need at least four
         // statement credits. At one credit per second they need at least 3s.
-        const auto refused = fixture.Refused(binary, fixture.receiver, 1U, "2000");
+        auto options = fixture.CatchUp(1U);
+        options.insert(options.end(), {"--replication-catch-up-timeout-ms", "2000"});
+        const auto refused = fixture.Refused(binary, fixture.receiver, std::move(options));
         assert(refused.find("peer transfer deadline") != std::string::npos ||
             refused.find("the server did not answer in time") != std::string::npos);
         assert(fixture.ReceiverCut() == genesis_cut);
@@ -2328,6 +2402,8 @@ int main(int argc, char** argv) {
 #ifdef CHUNKDB_WITH_OPENSSL
     TestReplicationLogFetch(argv[1]);
     TestReplicationCatchUp(argv[1]);
+    TestReplicationCatchUpBoundsAndSource(argv[1]);
+    TestReplicationCatchUpNoMatch(argv[1]);
     TestReplicationCatchUpRateLimit(argv[1]);
 #endif
     TestTlsReloadsOnHangup(argv[1]);

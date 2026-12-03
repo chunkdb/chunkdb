@@ -1,0 +1,1 @@
+- Test that managed startup catch-up preserves the receiver's applied cut when it rejects an oversized entry count, an oversized first entry or cumulative payload, a mismatched log position, an invalid source member or an untrusted TLS certificate. (#155)

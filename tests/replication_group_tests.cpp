@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -725,6 +727,38 @@ void LogPrefixReconciliation() {
         assert(log.committed() == 4U);
     }
     Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "unsupported committed directory-log payload");
+}
+
+void FetchReplyFailpointsAreOneShot() {
+    const auto view = std::make_shared<const ReplicationLogFetchView>(ReplicationLogFetchView{
+        .entries = {{{1U, 1U}, {0x41U}}, {{1U, 2U}, {0x42U}}},
+        .prefixes = {{}, {}, {}},
+    });
+    const ReplicationGroup unarmed(std::nullopt, view);
+    const auto check = [&](const char* flag, DirectoryLogPosition preceding) {
+        std::unique_ptr<ReplicationGroup> armed;
+        {
+            txn_test::ScopedEnv enabled(flag, "1");
+            armed = std::make_unique<ReplicationGroup>(std::nullopt, view);
+        }
+        // The switch has already been removed from the environment when the requests run.
+        const auto normal = unarmed.FetchLog(preceding.term, preceding.index, 0U);
+        std::barrier start(2);
+        std::string first;
+        std::thread worker([&] {
+            start.arrive_and_wait();
+            first = armed->FetchLog(preceding.term, preceding.index, 0U);
+        });
+        start.arrive_and_wait();
+        const auto second = armed->FetchLog(preceding.term, preceding.index, 0U);
+        worker.join();
+        assert((first == normal) != (second == normal));
+        assert(armed->FetchLog(preceding.term, preceding.index, 0U) == normal);
+    };
+    check("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE", {});
+    check("CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE", {});
+    check("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE", {1U, 1U});
+    check("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE", {1U, 2U});
 }
 
 std::array<ManagedCatalogEntry, 2U> PrepareCatalogHistory(const std::filesystem::path& root) {
@@ -1627,6 +1661,7 @@ int main(int argc, char** argv) {
     InterruptedUpgradeFencesAppend();
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
+    FetchReplyFailpointsAreOneShot();
     StartupCatalogReplay();
     SnapshotPayloadCountsTowardCompaction();
     AppendCompactsVerifiedCut();
