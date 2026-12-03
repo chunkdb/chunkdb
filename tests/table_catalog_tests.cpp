@@ -1331,10 +1331,10 @@ void TestSetOptionsRefusesFailClosedTable() {
     options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     (void)catalog.Create("p", kDefaultGeometry, options);
     WriteBits(catalog, "p", 0, 0, "0001");
-    SetFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    SetFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
     SetFailpoint("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
     assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
-    ClearFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    ClearFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
     ClearFailpoint("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
     chunkdb::TableOptionsUpdate interval;
     interval.checkpoint_update_interval = 50;
@@ -1359,9 +1359,9 @@ void TestFailedDropCannotReopenAfterSyncError() {
     options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     (void)catalog.Create("p", kDefaultGeometry, options);
     WriteBits(catalog, "p", 0, 0, "0001");
-    SetFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    SetFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE");
     assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
-    ClearFailpoint("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+    ClearFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE");
     SetFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
     assert(!ErrorOf([&] { catalog.Drop("p"); }).empty());
     ClearFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");

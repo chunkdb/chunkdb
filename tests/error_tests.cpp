@@ -356,18 +356,18 @@ int main() {
             assert(engine.Execute(session, "HELLO 3\r\n").rfind("%15\r\n", 0) == 0);
             assert(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'0001'\r\n").rfind(":", 0) == 0);
 #ifdef _WIN32
-            _putenv_s("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
+            _putenv_s("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
             _putenv_s("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
 #else
-            setenv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1", 1);
+            setenv("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1", 1);
             setenv("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1", 1);
 #endif
             const auto reply = engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'0010'\r\n");
 #ifdef _WIN32
-            _putenv_s("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "");
+            _putenv_s("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "");
             _putenv_s("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "");
 #else
-            unsetenv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+            unsetenv("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
             unsetenv("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
 #endif
             assert(reply.rfind("-ERR OUTCOME_UNKNOWN stage=wal_append_repair reason=outcome_unknown write outcome unknown", 0) == 0);

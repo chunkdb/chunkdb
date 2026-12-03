@@ -53,6 +53,7 @@ struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
 class SharedDurabilityLog;
+struct WalDurabilityTiming;
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -203,6 +204,17 @@ struct StoreCoordinateStats {
     std::uint64_t retained_deletion_floor = 0U;
 };
 
+struct WalDurabilityTimingStats {
+    std::uint64_t sync_calls = 0U;
+    std::uint64_t sync_ns = 0U;
+    std::uint64_t shared_groups = 0U;
+    std::uint64_t shared_writes = 0U;
+    std::uint64_t shared_append_ns = 0U;
+    std::uint64_t shared_queue_wait_ns = 0U;
+    std::uint64_t shared_log_bytes = 0U;
+    std::uint64_t shared_native_frame_bytes = 0U;
+};
+
 struct StoreRuntimeStats {
     std::uint64_t evictions = 0;
     std::uint64_t checkpoints = 0;
@@ -238,6 +250,7 @@ struct StoreRuntimeStats {
     // one sync per shared-log group that includes an ordinary append.
     std::uint64_t wal_batch_syncs = 0;
     std::uint64_t wal_batch_synced_updates = 0;
+    std::optional<WalDurabilityTimingStats> wal_durability_timing{};
 };
 
 // Random identity of a data directory, recorded in its manifest.
@@ -455,6 +468,7 @@ struct StoreConfig {
     // Honor even a default-valued interval as an override. Other values are
     // always explicit. Otherwise the worker chooses a default for the mode.
     bool slot_sync_interval_explicit = false;
+    bool measure_wal_durability = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -1834,6 +1848,7 @@ class ChunkStore {
     // preserved for the error surfaced to callers.
     std::atomic<bool> durability_poisoned_{false};
     std::unique_ptr<DurabilitySyncState> durability_sync_state_;
+    std::unique_ptr<WalDurabilityTiming> wal_durability_timing_{};
     std::unique_ptr<SharedDurabilityLog> shared_durability_log_;
     bool shared_log_close_certified_ = false;
     mutable std::mutex poison_mutex_;

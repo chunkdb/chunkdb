@@ -153,7 +153,8 @@ struct CatalogConfig {
     std::function<void()> replication_transport_check{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
-    bool shared_durability_log_for_new_tables = true;
+    bool shared_durability_log_for_new_tables = false;
+    bool measure_wal_durability = false;
 };
 
 // A catalog configuration whose new-table options and shared budgets come

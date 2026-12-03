@@ -148,7 +148,8 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--data-dir` | `data` | Directory containing manifests, users and `tables/`; a fresh directory starts with no tables. |
 | `--backup-dir` | unset | Enables BACKUP TO and RESTORE TABLE. Supply a directory path with safe relative destinations and sources below its resolved root. |
 | `--read-only` | off | Boolean switch serving a live data directory or a completed backup without accepting changes; see [Read-only](#read-only). |
-| `--no-shared-durability-log` | off | Use native WAL durability for new tables in `fsync-wal`. The flag affects creation defaults. Tables that already carry the bit keep using the log, and explicit feature activation can still mark eligible tables. |
+| `--shared-durability-log` | off | Opt eligible new single-process `fsync-wal` primary tables into shared durability when WAL archiving is off. |
+| `--no-shared-durability-log` | on | Use native WAL for new `fsync-wal` tables. Tables that already carry the bit keep using the log. ENABLE FEATURE can still mark eligible tables. |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
 | `--background-maintenance` | off | Boolean switch running checkpoint and eviction work on shared workers; acknowledgement durability is unchanged. |

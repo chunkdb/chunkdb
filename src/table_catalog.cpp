@@ -242,6 +242,7 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.slot_sync_interval_explicit = config.slot_sync_interval_explicit;
     catalog.byte_limits = config.byte_limits;
     catalog.query_limits = config.query_limits;
+    catalog.measure_wal_durability = config.measure_wal_durability;
     return catalog;
 }
 
@@ -1986,6 +1987,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.slot_sync_interval = config_.slot_sync_interval;
     store_config.slot_sync_interval_explicit = config_.slot_sync_interval_explicit;
     store_config.wal_archive = config_.wal_archive.enabled();
+    store_config.measure_wal_durability = config_.measure_wal_durability;
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
     store_config.bootstrap_process_lock = process_lock_.get();
@@ -3816,7 +3818,7 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                         store.shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                             store.data_dir_, store.geometry_, store.store_id_, features, store.durability_poisoned_,
                             store.stats_wal_batch_syncs_, store.stats_wal_batch_synced_updates_, std::nullopt,
-                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); });
+                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); }, store.wal_durability_timing_.get());
                         store.feed_slots_->UseSharedDurability();
                     }
                     store.features_ = features;

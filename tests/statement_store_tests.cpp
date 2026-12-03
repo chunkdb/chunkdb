@@ -598,7 +598,9 @@ void CancellationInterruptsBackupAdmission() {
         test::ScopedTempDir dir("chunkdb-cancel-backup-admission");
         const auto root = std::filesystem::canonical(dir.path());
         const auto config = Config(root / "source", DurabilityMode::kFsyncWal);
-        TableCatalog catalog(CatalogConfigFromStoreConfig(config));
+        auto catalog_config = CatalogConfigFromStoreConfig(config);
+        catalog_config.shared_durability_log_for_new_tables = true;
+        TableCatalog catalog(catalog_config);
         auto table = test::CreateBitsTable(catalog, config.geometry);
         auto lease = table->Acquire();
         auto& store = lease->store();

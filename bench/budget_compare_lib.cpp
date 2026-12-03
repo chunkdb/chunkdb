@@ -1830,6 +1830,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
                                         "--output",
                                         "json"};
     if (request.native_wal) command.push_back("--no-shared-durability-log");
+    else if (wal_world) command.push_back("--shared-durability-log");
     if (wal_world) command.push_back("--system-stats");
     if (request.watch && !request.watch->empty()) {
         command.push_back("--watch");

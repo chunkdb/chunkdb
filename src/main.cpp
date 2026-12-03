@@ -138,8 +138,9 @@ void PrintUsage() {
         << "  --read-only\n"
         << "      Serve a live directory or a completed backup with data changes disabled.\n"
         << "      A live directory requires a shared serving lease.\n"
-        << "  --no-shared-durability-log\n"
-        << "      Use native WAL syncs for new fsync-wal tables.\n"
+        << "  --shared-durability-log | --no-shared-durability-log\n"
+        << "      Choose shared durability or native WAL for eligible new fsync-wal tables.\n"
+        << "      Native WAL is the default.\n"
         << "  --backup-dir <path>\n"
         << "      BACKUP destinations must be relative to this directory; unset disables BACKUP.\n"
         << "  --archive-dir <path>\n"
@@ -182,7 +183,7 @@ int main(int argc, char** argv) {
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
         bool print_replication_genesis = false;
-        bool shared_durability_log_for_new_tables = true;
+        bool shared_durability_log_for_new_tables = false;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -340,6 +341,8 @@ int main(int argc, char** argv) {
                 if (replication_member.empty()) throw std::invalid_argument("--replication-member must not be empty");
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
+            } else if (arg == "--shared-durability-log") {
+                shared_durability_log_for_new_tables = true;
             } else if (arg == "--no-shared-durability-log") {
                 shared_durability_log_for_new_tables = false;
             } else if (arg == "--archive-dir") {

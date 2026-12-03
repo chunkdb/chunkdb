@@ -114,6 +114,7 @@ void StreamRoundTrip(bool tls) {
     Harness harness(tls, false);
     auto writer = harness.Connect();
     writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'");
+    writer->Ok("ENABLE FEATURE 'shared_durability_log'");
     (void)Number(writer->Command("SET BLOCK 4 0 IN t n = 9"));
     {
         const auto lease = harness.catalog->Require("t")->Acquire();

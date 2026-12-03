@@ -18,6 +18,7 @@
 
 #include "checkpoint.hpp"
 #include "chunk_check.hpp"
+#include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "shared_file_input.hpp"
@@ -834,10 +835,11 @@ MaterializedDurabilityCut BuildMaterializedDurabilityCut(const StoreId& epoch, s
 SharedDurabilityLog::SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
     const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
     std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-    std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation)
+    std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation,
+    WalDurabilityTiming* timing)
     : directory_(table / kSharedDurabilityDirectory), epoch_(epoch), dims_(geometry.dims()),
       fenced_(fenced), syncs_(syncs), synced_writes_(synced_writes), request_reclamation_(std::move(request_reclamation)),
-      segment_target_(SegmentTargetBytes()), next_notice_(segment_target_) {
+      timing_(timing), segment_target_(SegmentTargetBytes()), next_notice_(segment_target_) {
     if (previous_snapshot) {
         SharedDurabilityRecovery recovery(table, geometry, epoch, features, previous_snapshot);
         end_ = recovery.Recover();
@@ -1027,16 +1029,22 @@ void SharedDurabilityLog::Cover(const ChunkCoord& coord) {
     Submit(request);
 }
 
-bool SharedDurabilityLog::WriteGroup(Request* first) {
+bool SharedDurabilityLog::WriteGroup(Request* first, std::chrono::steady_clock::time_point detached_at) {
     if (kGroupHeaderBytes + kGroupFooterBytes > kMaxSegmentBytes - end_)
         BadLog(path_, "segment size limit exceeded");
     const auto remaining = kMaxSegmentBytes - end_ - kGroupHeaderBytes - kGroupFooterBytes;
-    std::uint64_t body_bytes = 0U, writes = 0U;
+    std::uint64_t body_bytes = 0U, writes = 0U, frame_bytes = 0U, queue_wait_ns = 0U;
     for (auto* request = first; request != nullptr; request = request->next) {
         const auto extent = kRecordHeaderBytes + request->frame.size();
         if (extent > remaining - body_bytes) BadLog(path_, "segment size limit exceeded");
         body_bytes += extent;
-        if (!request->frame.empty()) ++writes;
+        if (!request->frame.empty()) {
+            ++writes;
+            if (timing_) {
+                frame_bytes += request->frame.size();
+                queue_wait_ns += WalDurabilityTiming::Nanoseconds(request->enqueued_at, detached_at);
+            }
+        }
     }
     std::array<std::uint8_t, kGroupHeaderBytes> header;
     std::copy(kGroupMagic.begin(), kGroupMagic.end(), header.begin());
@@ -1070,12 +1078,27 @@ bool SharedDurabilityLog::WriteGroup(Request* first) {
     PutLe(std::span(footer).last(kChecksumBytes), Crc32(footer.data(), 16U));
     AppendBytes(stream_, path_, footer);
     FlushBytes(stream_, path_);
+    const bool measure = timing_ && writes != 0U;
+    const auto append_finished = measure ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
 #ifdef CHUNKDB_FAILPOINTS
     if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeSync();
-    SyncFilePath(path_, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE"));
+    const bool inject_sync_failure = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+#endif
+    const auto sync_started = measure ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
+#ifdef CHUNKDB_FAILPOINTS
+    SyncFilePath(path_, inject_sync_failure);
 #else
     SyncFilePath(path_);
 #endif
+    if (measure) {
+        timing_->RecordSync(sync_started, WalDurabilityTiming::Clock::now());
+        timing_->shared_groups.fetch_add(1U, std::memory_order_relaxed);
+        timing_->shared_writes.fetch_add(writes, std::memory_order_relaxed);
+        timing_->shared_append_ns.fetch_add(WalDurabilityTiming::Nanoseconds(detached_at, append_finished), std::memory_order_relaxed);
+        timing_->shared_queue_wait_ns.fetch_add(queue_wait_ns, std::memory_order_relaxed);
+        timing_->shared_log_bytes.fetch_add(kGroupHeaderBytes + body_bytes + kGroupFooterBytes, std::memory_order_relaxed);
+        timing_->shared_native_frame_bytes.fetch_add(frame_bytes, std::memory_order_relaxed);
+    }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_AFTER_SYNC_ONCE");
     end_ += kGroupHeaderBytes + body_bytes + kGroupFooterBytes;
     if (writes != 0U) {
@@ -1091,6 +1114,7 @@ void SharedDurabilityLog::Submit(Request& request) {
     std::unique_lock lock(mutex_);
     bool notify_reclamation = false;
     if (!failure_) {
+        if (timing_ && !request.frame.empty()) request.enqueued_at = WalDurabilityTiming::Clock::now();
         *pending_end_ = &request;
         pending_end_ = &request.next;
 #ifdef CHUNKDB_FAILPOINTS
@@ -1107,11 +1131,12 @@ void SharedDurabilityLog::Submit(Request& request) {
         auto* first = pending_;
         pending_ = nullptr;
         pending_end_ = &pending_;
+        const auto detached_at = timing_ ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
         lock.unlock();
         std::exception_ptr failure;
         bool rollback_failed = false;
         try {
-            notify_reclamation = WriteGroup(first);
+            notify_reclamation = WriteGroup(first, detached_at);
         } catch (const std::exception&) {
             failure = std::current_exception();
             fenced_.store(true, std::memory_order_release);

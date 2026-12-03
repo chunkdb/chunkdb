@@ -271,6 +271,16 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
     c.emplace_back("engine_wal_batch_flushes", static_cast<double>(e.wal_batch_flushes));
     c.emplace_back("engine_wal_batch_syncs", static_cast<double>(e.wal_batch_syncs));
     c.emplace_back("engine_wal_batch_synced_updates", static_cast<double>(e.wal_batch_synced_updates));
+    if (const auto& timing = e.wal_durability_timing) {
+        c.emplace_back("engine_wal_durability_sync_calls", static_cast<double>(timing->sync_calls));
+        c.emplace_back("engine_wal_durability_sync_s", static_cast<double>(timing->sync_ns) / 1e9);
+        c.emplace_back("engine_wal_shared_groups", static_cast<double>(timing->shared_groups));
+        c.emplace_back("engine_wal_shared_group_writes", static_cast<double>(timing->shared_writes));
+        c.emplace_back("engine_wal_shared_group_append_s", static_cast<double>(timing->shared_append_ns) / 1e9);
+        c.emplace_back("engine_wal_shared_queue_wait_s", static_cast<double>(timing->shared_queue_wait_ns) / 1e9);
+        c.emplace_back("engine_wal_shared_log_bytes", static_cast<double>(timing->shared_log_bytes));
+        c.emplace_back("engine_wal_shared_native_frame_bytes", static_cast<double>(timing->shared_native_frame_bytes));
+    }
     c.emplace_back("engine_wal_barriers", static_cast<double>(e.wal_barriers));
     c.emplace_back("engine_version_clock_extensions", static_cast<double>(e.version_clock_extensions));
     c.emplace_back("engine_version_clock_extension_s", static_cast<double>(e.version_clock_extension_us) / 1e6);

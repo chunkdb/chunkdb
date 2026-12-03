@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -537,6 +538,46 @@ void TestSharedWalWorldProfileGatesRegressions() {
     }
 }
 
+void TestMeasuredWalWorldRegression() {
+    constexpr std::string_view profile = "fsync-wal-world";
+    const double native_rates[]{7394.31, 7641.18, 7620.41};
+    const double shared_rates[]{5379.78, 6701.98, 6923.83};
+    const double native_p99[]{5.7403, 5.2213, 5.2121};
+    const double shared_p99[]{7.6592, 6.0062, 5.9225};
+    const int native_syncs[]{14490, 14486, 14482};
+    const int shared_syncs[]{2048, 2085, 2063};
+    const int shared_writes[]{14482, 14488, 14480};
+    std::vector<Value> before, after;
+    for (std::size_t i = 0U; i < std::size(native_rates); ++i) {
+        auto native = Sample("before", "fsync-wal", 20000, 16, 2048, 1337, F(native_rates[i]), profile);
+        auto shared = Sample("after", "fsync-wal", 20000, 16, 2048, 1337, F(shared_rates[i]), profile);
+        const auto pair = static_cast<std::int64_t>(i) + 1;
+        native.Set("pair", I(pair));
+        shared.Set("pair", I(pair));
+        native.Set("order", I(pair % 2 == 1 ? 1 : 2));
+        shared.Set("order", I(pair % 2 == 1 ? 2 : 1));
+        auto& native_row = Row(At(native, "report"), 0);
+        auto& shared_row = Row(At(shared, "report"), 0);
+        At(native_row, "latency_ms").Set("p99", F(native_p99[i]));
+        At(shared_row, "latency_ms").Set("p99", F(shared_p99[i]));
+        At(native_row, "system").Set("engine_wal_batch_syncs", I(native_syncs[i]));
+        At(native_row, "system").Set("engine_wal_batch_synced_updates", I(native_syncs[i]));
+        At(shared_row, "system").Set("engine_wal_batch_syncs", I(shared_syncs[i]));
+        At(shared_row, "system").Set("engine_wal_batch_synced_updates", I(shared_writes[i]));
+        before.push_back(std::move(native));
+        after.push_back(std::move(shared));
+    }
+    const auto report = bc::SummarizeProfile(S(std::string(profile)), S("fsync-wal"), I(20000), I(16), I(2048),
+        Value::Bool(true), Samples(before, after), I(5), Value(), false, false, true);
+    const auto& row = At(report, "results").Items().front();
+    const auto& targets = At(row, "shared_durability_targets");
+    assert(At(targets, "native_baseline").AsBool() && At(targets, "shared_durability_candidate").AsBool());
+    assert(At(targets, "at_least_four_writes_per_sync").AsBool());
+    assert(!At(targets, "at_least_double_throughput").AsBool() && !At(targets, "p99_no_worse").AsBool());
+    assert(At(At(row, "paired"), "regression").AsBool());
+    assert(At(row, "verdict").AsString() == "OVER BUDGET" && !At(report, "passed").AsBool());
+}
+
 void TestDefaultFifteenAlternatingPairsAndWatch() {
     const MainResult result = RunMain({"--profiles", "relaxed", "--watch", "default"});
     assert(result.status == 0);
@@ -985,6 +1026,7 @@ void TestRunOnceWalWorldCommandAndValidation() {
     (void)bc::RunOnce(request, environment());
     assert(Option(run->command, "--tests", "") == "world" && run->command.back() == "--system-stats");
     assert(std::find(run->command.begin(), run->command.end(), "--no-shared-durability-log") == run->command.end());
+    assert(std::find(run->command.begin(), run->command.end(), "--shared-durability-log") != run->command.end());
     std::filesystem::remove_all(directory);
 }
 
@@ -1089,6 +1131,7 @@ int main() {
     TestReportOnlyExitZeroAndRelaxedDropExitOne();
     TestWalWorldProfileGatesThroughput();
     TestSharedWalWorldProfileGatesRegressions();
+    TestMeasuredWalWorldRegression();
     TestDefaultFifteenAlternatingPairsAndWatch();
     TestSubscriberBudgetUsesMatchedWatchesAndControl();
     TestJsonAndMarkdownUseOneMeasurementSet();

@@ -470,7 +470,7 @@ void RefusedDropDiscardsJournalAndKeepsDurabilityFence() {
     users->Grant("admin", "t", Right::kWrite);
     {
         auto lease = catalog.Require("t")->Acquire();
-        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
         Throws([&] { lease->store().SetBlockBits(8, 0, "00000010"); });
     }
     {

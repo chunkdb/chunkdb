@@ -601,7 +601,10 @@ void ChunkStore::FlushWalBatch(
             chunk->wal_boundary_durable = false;
         }
         if (force_sync && !share_sync) {
+            auto* const timing = mode == WalFlushMode::kOrdinary ? wal_durability_timing_.get() : nullptr;
+            const auto sync_started = timing ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
             SyncWalAppend(chunk->wal_path, first_create ? &wal_parent : nullptr);
+            if (timing) timing->RecordSync(sync_started, WalDurabilityTiming::Clock::now());
             stats_wal_batch_synced_updates_.fetch_add(chunk->pending_wal_flush_updates, std::memory_order_relaxed);
             stats_wal_batch_syncs_.fetch_add(1, std::memory_order_relaxed);
         } else {

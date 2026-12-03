@@ -95,7 +95,8 @@ struct Args {
     // Report-only: process, machine and engine counters of each measured
     // window (except takeover) and the spawned server's close time.
     bool system_stats = false;
-    bool shared_durability_log_for_new_tables = true;
+    bool shared_durability_log_for_new_tables = false;
+    bool wal_durability_timing = false;
     // Report-only: process, client and watch CPU time of each timed run.
     bool report_cpu = false;
     // Connections that log in before each scenario and send nothing until it

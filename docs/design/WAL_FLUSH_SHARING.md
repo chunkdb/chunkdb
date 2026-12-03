@@ -6,7 +6,7 @@ Every regular chunk has its own WAL. Before shared durability, both synced modes
 
 ## Scope and rollout
 
-One log belongs to one table data directory and its epoch. Table incompat bit `0x10000`, `shared_durability_log`, owns the format. New single-process `fsync-wal` primary catalog tables use it by default with archiving off. The catalog can activate existing eligible tables under the feature journal. A marked writer uses the log in both `fsync-wal` and `fsync-checkpoint`, which have the same per-write durability rule. Relaxed, follower and multiple-process writers refuse marked tables. [Feature activation](../reference/tables/feature-activation.md)
+One log belongs to one table data directory and its epoch. Table incompat bit `0x10000`, `shared_durability_log`, owns the format. New `fsync-wal` tables use native WAL by default. Use `--shared-durability-log` to opt in eligible new tables, or ENABLE FEATURE to activate it on existing eligible tables under the feature journal. A marked writer uses the log in both `fsync-wal` and `fsync-checkpoint`, which have the same per-write durability rule. Relaxed, follower, archive and multiple-process writers refuse marked tables. [Feature activation](../reference/tables/feature-activation.md)
 
 ## Format
 
@@ -60,26 +60,45 @@ The recursive disk sampler and table totals include segment bytes. A table at it
 
 Expiry uses the ordinary whole-chunk mutation path and shares its durability decision on a marked writer.
 
+## Measured regression
+
+Release builds at `9f27d575` (native) and `e9cfa0b0` (shared) ran on a Ryzen 5 4600H with a SATA SSD, write-back caching and ext4 on Linux. Each side ran three alternating runs at pipeline depth one, with 20,000 requests per scenario, a 2048-block keyspace per axis and the same number of server workers as clients. Each cell shows the median across runs as native → shared.
+
+| Clients | Scenario | Requests/s | p50 ms | p99 ms | Changed writes per engine sync | Device flush count | Device flush seconds |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | world | 7,620 → 6,702 | 2.307 → 2.607 | 5.221 → 6.006 | 1.00 → 7.02 | 4,160 → 4,126 | 2.105 → 2.003 |
+| 16 | canvas | 6,250 → 5,792 | 2.488 → 2.728 | 4.534 → 4.816 | 1.00 → 7.97 | 4,741 → 4,740 | 2.495 → 2.221 |
+| 16 | simulation | 12,068 → 10,294 | 0.633 → 0.466 | 3.931 → 4.421 | 1.00 → 7.96 | 2,518 → 2,528 | 1.288 → 1.163 |
+| 1 | canvas | 746 → 337 | 1.285 → 1.298 | 2.523 → 3.182 | 1.00 → 1.00 | 37,851 → 37,927 | 18.432 → 48.977 |
+
+The 16-client world ratios were 0.728, 0.877 and 0.909. The paired median was 0.877 and the upper bootstrap bound for these three pairs was about 0.909, below the 0.95 regression threshold. The four-writes-per-sync target passes. The 2× throughput and p99 targets fail. Single-client shared canvas rates ranged from 147 to 378 requests/s. Process-attributed write bytes for that case increased from a median of 74.3 MiB to 130.9 MiB, while device write sectors rose from 635,200 to 985,984. At 16 clients the measured device sectors fell in all three scenarios. Those counters include filesystem and checkpoint I/O and do not isolate WAL frame bytes.
+
+Native syncs for different chunk files can overlap. Their much higher engine sync count with a similar number of device flushes is consistent with ext4 and the device coalescing concurrent work. The shared leader serializes appending and syncing a group, and a writer arriving during its sync waits for the next group to start. Each shared write also copies its frame into both files, so a full chunk image contributes its payload twice to the logical appends. The single-client canvas runs have no ordinary-write batching benefit and show the extra write traffic alongside a large increase in device flush time. The device totals and thread off-CPU counters cannot isolate time in the engine sync call, group append or queue. [Chunk WAL path](../../src/wal_writer.cpp) · [Shared leader path](../../src/shared_durability_log.cpp)
+
+The first candidate to test is to keep native data-file syncs concurrent and measure how much first-file directory and metadata work could be combined. If the shared append and byte counters indicate the larger cost, test deferring native frame materialization while keeping the shared group durable at acknowledgement. That change must supply the same WAL prefixes to live readers, transactions, slots, barriers, checkpoints and backup. Pipelining another group would still pay for the duplicate append. Keep native WAL as the default until a candidate beats it on the same workload and passes durability tests.
+
 ## Remeasurement
 
-Use benchmark binaries that report `wal_durability_path` from the spawned table and accept `--no-shared-durability-log`. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both sides. On Linux, point `TMPDIR` at an existing directory on the test device. Keep the drive's cache and flush settings the same across runs.
+Use benchmark binaries that report `wal_durability_path` and accept both creation flags. Use the same persistent filesystem, geometry, pipeline depth and failpoint build setting for both sides. On Linux, point `TMPDIR` at an existing directory on the test device. Keep the drive's cache and flush settings the same across runs.
 
 The 2× target measures the benefit of saving durability syncs on the test device. A drive with cheap flushes can deliver a smaller throughput gain even when the same number of writes share a sync. Calibrate on the intended device with an alternating same-binary native WAL control, then use that binary on both sides of the native-vs-shared comparison to isolate the effect of the log. Compare the 16-connection result with a single-connection run on each durability path. Record requests/s, p50, p99, changed writes per sync and device flush counts and times when available. Use the measured variation and flush cost to interpret whether the device can demonstrate the fixed 2× target.
 
-To isolate the counter cost, also compare the raw workload from `f1bdea20` and `5fdbb4e9` under the same conditions. The pre-counter build cannot supply the WAL counters required by the paired profile.
+To isolate the original counter cost, compare the raw workload from `f1bdea20` and `5fdbb4e9` under the same conditions with the flags those builds support. The pre-counter build cannot supply the WAL counters required by the paired profile. To isolate the cost of the opt-in timing counters, repeat with timing off and on using the same build and durability path.
 
 ```sh
 for writers in 16 1; do
-  BEFORE_BUILD_DIR/chunkdb_server_bench --server-mode spawn --tests world --keyspace 2048 \
+  BEFORE_BUILD_DIR/chunkdb_server_bench --server-mode spawn --tests world,canvas,simulation --keyspace 2048 \
     --clients "$writers" --server-workers "$writers" --pipeline 1 --durability-mode fsync-wal \
-    --no-shared-durability-log --requests 5000 --system-stats --output json
-  AFTER_BUILD_DIR/chunkdb_server_bench --server-mode spawn --tests world --keyspace 2048 \
+    --no-shared-durability-log --requests 20000 --system-stats --output json
+  AFTER_BUILD_DIR/chunkdb_server_bench --server-mode spawn --tests world,canvas,simulation --keyspace 2048 \
     --clients "$writers" --server-workers "$writers" --pipeline 1 --durability-mode fsync-wal \
-    --requests 5000 --system-stats --output json
+    --shared-durability-log --requests 20000 --system-stats --output json
 done
 ```
 
-Use `fsync-wal-world` for the calibration and fixed targets. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The same-binary control uses native WAL on both sides. The source comparison checks the following targets in addition to the paired throughput check.
+Alternate the order across pairs. Repeat with `--wal-durability-timing` on both sides to collect engine timing separately from throughput. Divide `engine_wal_durability_sync_s` by `engine_wal_durability_sync_calls` for mean successful sync service time. Native time includes the required directory sync for a new WAL. For shared writes, divide `engine_wal_shared_group_writes` and `engine_wal_shared_group_append_s` by `engine_wal_shared_groups` to get mean group size and append time. Divide `engine_wal_shared_queue_wait_s` by `engine_wal_shared_group_writes` for mean time from linking a request until its group is detached. Queue wait excludes mutex acquisition and the request's own group append and sync. The byte counters distinguish shared-log bytes, including framing, from ordinary frame bytes copied into native WALs. The saved runs predate these engine timing counters.
+
+Use `fsync-wal-world` for the 5,000-request world profile and fixed targets. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The same-binary control uses native WAL on both sides. The source comparison checks the following targets in addition to the paired throughput check.
 
 - Every before run reports `native-wal` and every after run reports `shared-durability-log`.
 - The after median has at least four changed writes per counted sync.

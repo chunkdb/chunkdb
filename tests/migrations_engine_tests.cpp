@@ -60,9 +60,15 @@ void GrammarAndRecords() {
 
 void SharedDurabilityOptionsRefuseRelaxedMigration() {
     test::ScopedTempDir dir("chunkdb-migrations-shared-durability");
-    Engine e(dir.path());
-    Reply(e.Run("CREATE TABLE realm (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
-    const auto table = e.catalog->Require("realm");
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = true;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view text) { return engine.Execute(session, text); };
+    assert(run("HELLO 3").starts_with('%'));
+    Reply(run("CREATE TABLE realm (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
+    const auto table = catalog->Require("realm");
     const auto manifest = StoreManifestPath(dir.path() / "tables/realm");
     const auto original = LoadFile(manifest);
     assert((ParseStoreManifest(original).features.incompat & kFeatureSharedDurabilityLog) != 0U);
@@ -73,23 +79,24 @@ void SharedDurabilityOptionsRefuseRelaxedMigration() {
              "MIGRATE 'unit' ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE realm SET durability_mode = 'relaxed'",
              "MIGRATE 'create' CREATE TABLE fresh (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'; "
              "ALTER TABLE fresh SET durability_mode = 'relaxed'"}) {
-        const auto reply = e.Run(statement);
+        const auto reply = run(statement);
         Error(reply, "INVALID_ARGUMENT");
         assert(reply.find("shared_durability_log requires synced table durability") != std::string::npos);
-        assert(!ReadMigrationJournal(dir.path()) && e.catalog->Migrations().empty());
+        assert(!ReadMigrationJournal(dir.path()) && catalog->Migrations().empty());
         assert(!std::filesystem::exists(dir.path() / "tables/fresh"));
         assert(LoadFile(manifest) == original);
-        assert(e.catalog->Find("realm") == table && !e.catalog->Fence("realm"));
+        assert(catalog->Find("realm") == table && !catalog->Fence("realm"));
     }
-    assert(e.Run("SET BLOCK 0 0 IN realm v = 7").starts_with(':'));
-    Reply(e.Run("MIGRATE 'alter' ALTER TABLE realm SET durability_mode = 'fsync-checkpoint'"), "+applied\r\n");
+    assert(run("SET BLOCK 0 0 IN realm v = 7").starts_with(':'));
+    Reply(run("MIGRATE 'alter' ALTER TABLE realm SET durability_mode = 'fsync-checkpoint'"), "+applied\r\n");
     assert(table->Info().options.durability_mode == DurabilityMode::kFsyncCheckpoint);
-    Reply(e.Run("GET BLOCK 0 0 FROM realm"), "*1\r\n:7\r\n");
+    Reply(run("GET BLOCK 0 0 FROM realm"), "*1\r\n:7\r\n");
 }
 
 void IncompatibleStoredOptionsFenceOnlyTheirTable() {
     test::ScopedTempDir dir("chunkdb-startup-shared-durability-options");
     auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = true;
     const auto damaged_dir = dir.path() / "tables/damaged";
     {
         TableCatalog catalog(config);
@@ -202,7 +209,7 @@ void ConditionalColumnsRefusePoisonedStore() {
     Reply(e.Run(std::string(kCreate) + " WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
     assert(e.Run("SET BLOCK 0 0 IN realm v=1").front() == ':');
     {
-        txn_test::ScopedEnv sync_failure("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync_failure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv rollback_failure("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN");
     }

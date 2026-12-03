@@ -459,7 +459,6 @@ void SharedDurabilityActivation(const std::string& executable) {
         test::ScopedTempDir dir("chunkdb-shared-log-feature");
         CatalogConfig config;
         config.data_dir = dir.path();
-        config.shared_durability_log_for_new_tables = false;
         const GeometryConfig geometry{1U, 1U, 2U, 2U, 8U};
         TableOptions synced;
         synced.durability_mode = DurabilityMode::kFsyncWal;

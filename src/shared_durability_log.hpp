@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -74,7 +75,8 @@ class SharedDurabilityLog {
     SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-        std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation);
+        std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation,
+        WalDurabilityTiming* timing);
 
     // Called with exclusive table ownership and no active writers.
     void PublishRecovered(std::uint64_t revision);
@@ -100,10 +102,11 @@ class SharedDurabilityLog {
         Request* next = nullptr;
         bool committed = false;
         bool record_attempted = false;
+        std::chrono::steady_clock::time_point enqueued_at{};
     };
 
     void Submit(Request& request);
-    [[nodiscard]] bool WriteGroup(Request* first);
+    [[nodiscard]] bool WriteGroup(Request* first, std::chrono::steady_clock::time_point detached_at);
     void PublishSettled(std::uint64_t end, std::uint64_t revision, std::uint64_t snapshot);
     void RemoveRetiredSegments(bool sync_cut);
 
@@ -114,6 +117,7 @@ class SharedDurabilityLog {
     std::atomic<std::uint64_t>& syncs_;
     std::atomic<std::uint64_t>& synced_writes_;
     const std::function<void()> request_reclamation_;
+    WalDurabilityTiming* const timing_;
     const std::uint64_t segment_target_;
     // Accessed by the leader, or during rotation with the leader excluded.
     std::filesystem::path path_;

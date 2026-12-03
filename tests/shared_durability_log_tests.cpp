@@ -75,6 +75,12 @@ StoreConfig Config(const std::filesystem::path& path, DurabilityMode mode = Dura
     return config;
 }
 
+CatalogConfig SharedCatalogConfig(const StoreConfig& config) {
+    auto catalog = CatalogConfigFromStoreConfig(config);
+    catalog.shared_durability_log_for_new_tables = true;
+    return catalog;
+}
+
 std::filesystem::path Segment(const StoreConfig& config, std::string_view name = kSharedDurabilitySegment) {
     return config.data_dir / kSharedDurabilityDirectory / name;
 }
@@ -135,7 +141,8 @@ struct FirstGroupGate final : SharedDurabilityLogTestHook {
 
 void TestConcurrentWriters() {
     test::ScopedTempDir dir("chunkdb-shared-log-concurrent");
-    const auto config = Config(dir.path());
+    auto config = Config(dir.path());
+    config.measure_wal_durability = true;
     PrepareMarkedStore(config);
     {
         ChunkStore store(config);
@@ -164,6 +171,10 @@ void TestConcurrentWriters() {
         assert(stats.wal_batch_syncs == 2U);
         assert(stats.wal_batch_synced_updates == static_cast<std::uint64_t>(writers));
         assert(stats.wal_batch_flushes == static_cast<std::uint64_t>(writers));
+        assert(stats.wal_durability_timing);
+        assert(stats.wal_durability_timing->sync_calls == 2U);
+        assert(stats.wal_durability_timing->shared_groups == 2U);
+        assert(stats.wal_durability_timing->shared_writes == static_cast<std::uint64_t>(writers));
         store.SetBlockBits(0, 0, kBefore);
         assert(store.RuntimeStats().wal_batch_syncs == 2U);
     }
@@ -339,7 +350,7 @@ void TestCatalogBackupAndRestore() {
     const auto source = root / "source";
     const auto backup = root / "backup";
     const auto target = root / "restored";
-    auto config = CatalogConfigFromStoreConfig(Config(source));
+    auto config = SharedCatalogConfig(Config(source));
     StoreId epoch{};
     {
         TableCatalog writer(config);
@@ -521,7 +532,7 @@ void TestCatalogRotationRetry() {
              "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_TEMP_SYNC_FAIL_ONCE"}) {
         test::ScopedTempDir dir("chunkdb-shared-log-catalog-rotation");
         const auto config = Config(dir.path());
-        const auto catalog_config = CatalogConfigFromStoreConfig(config);
+        const auto catalog_config = SharedCatalogConfig(config);
         {
             SmallSegments small;
             TableCatalog catalog(catalog_config);
@@ -569,7 +580,7 @@ void TestCatalogDiskPressureRetiresSmallSegment() {
     config.geometry.chunk_width_blocks = 1U;
     config.geometry.chunk_height_blocks = 1U;
     config.geometry.block_bits = 65'528U;
-    auto catalog_config = CatalogConfigFromStoreConfig(config);
+    auto catalog_config = SharedCatalogConfig(config);
     catalog_config.disk_check_interval = std::chrono::hours(1);
     auto options = catalog_config.default_options;
     // Leave room for the 128 KiB snapshot change ring and the checkpoint.
@@ -784,7 +795,6 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
     if (scenario == kActivationAcknowledged || scenario == kBeforeFirstActivationManifest ||
         scenario == kBeforeActivationJournalRemoval) {
         auto config = CatalogConfigFromStoreConfig(Config(table));
-        config.shared_durability_log_for_new_tables = false;
         auto catalog = std::make_shared<TableCatalog>(config);
         if (scenario != kActivationAcknowledged) {
             const std::string point(scenario);
@@ -804,7 +814,7 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
     }
     if (scenario == "catalog-acknowledged") {
         const auto config = Config(table);
-        TableCatalog catalog(CatalogConfigFromStoreConfig(config));
+        TableCatalog catalog(SharedCatalogConfig(config));
         const auto created = catalog.Create("world", config.geometry, catalog.default_options());
         created->Acquire()->store().SetBlockBits(0, 0, kBefore);
         ExitAbruptly(86);
@@ -1327,7 +1337,6 @@ void TestOnlineActivationCrash(const std::string& executable) {
     for (std::string_view point : {kBeforeFirstActivationManifest, kBeforeActivationJournalRemoval, kActivationAcknowledged}) {
         test::ScopedTempDir dir("chunkdb-shared-log-online-activation-crash");
         auto config = CatalogConfigFromStoreConfig(Config(dir.path()));
-        config.shared_durability_log_for_new_tables = false;
         const auto table_config = Config(dir.path() / "tables" / "alpha");
         const auto wal = Wal(table_config, 0);
         {
