@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 #include "chunk_store_internal.hpp"
@@ -48,6 +49,7 @@ bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path);
 // The optional crash failpoint ends the process before the directory sync.
 // The directory sync failpoint injects an I/O error into that sync.
 // Background writers can opt out of consuming the replacement test failures.
+// A nonempty temporary_stem reserves a distinct temp basename in the same parent.
 void AtomicWrite(
     const std::filesystem::path& path,
     const std::vector<std::uint8_t>& bytes,
@@ -59,6 +61,7 @@ void AtomicWrite(
     const std::function<void()>& before_replace = {},
     const char* after_replace_crash_failpoint = nullptr,
     bool enable_replace_failpoints = true,
+    std::string_view temporary_stem = {},
     const char* directory_sync_failpoint = nullptr);
 // Installs an already prepared file with AtomicWrite's replacement policy.
 [[nodiscard]] std::error_code ReplaceAtomicFile(

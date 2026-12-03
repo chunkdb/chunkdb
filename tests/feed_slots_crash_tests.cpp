@@ -287,6 +287,30 @@ int PartitionCrash(const std::filesystem::path& path, const char* point, std::st
     return 3;
 }
 
+int CrashPublishingFastFrontier(const std::filesystem::path& path, const char* point) {
+    struct NoBatchSweep final : FeedSlotTestHook {
+        void Run(Point phase, std::uint64_t) override {
+            assert(phase != Point::kBeforeFlush && "periodic fsync-wal pass swept resident chunks");
+        }
+    } hook;
+    auto config = Config(path);
+    config.default_options.durability_mode = DurabilityMode::kFsyncWal;
+    TableCatalog catalog(config);
+    auto table = CreateDefault(catalog);
+    (void)table->CreateFeedSlot("consumer");
+    FeedSlotTestAccess::SetHook(*table, &hook);
+    txn_test::ScopedEnv armed(point, "1");
+    {
+        ScopedWriteUser identity("alice");
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, Bits(11U));
+    }
+    // Only the periodic worker can publish the next frontier and exit.
+    std::promise<void> pending;
+    (void)pending.get_future().wait_for(10s);
+    return 3;
+}
+
 // After the crash the records hold the change for every partition or for none.
 void PartitionCase(const std::string& executable, const char* point, std::string_view step) {
     test::ScopedTempDir directory("chunkdb-feed-slot-partition-crash");
@@ -378,6 +402,34 @@ std::vector<FeedPosition> Rows(Table& table, FeedPosition start, const std::vect
     }
     assert(!reader.Next());  // No extra event for the collection maintenance frame.
     return positions;
+}
+
+void FastFrontierRecordCrash(const std::string& executable, const char* point, bool replaced) {
+    test::ScopedTempDir directory("chunkdb-fast-frontier-crash");
+    const auto exit_code = RunChild(executable, {"--crash-fast-frontier", directory.path().string(), point});
+    if (exit_code != kCrashExit)
+        throw std::runtime_error("fast frontier child did not reach " + std::string(point) + " exit=" + std::to_string(exit_code));
+    // Leave the recovered frontier untouched while checking its replay.
+    TableCatalog catalog(CrashConfig(directory.path(), DurabilityMode::kFsyncWal));
+    auto table = catalog.Require("default");
+    const auto slots = table->ListFeedSlots();
+    assert(slots.size() == 1U && slots.front().name == "consumer");
+    const auto start = slots.front().position;
+    std::uint64_t revision;
+    {
+        const auto lease = table->Acquire();
+        const auto state = lease->store().ReadChunkState(0, 0);
+        assert(txn_test::CounterOf(state) == 11U);
+        revision = state.version;
+    }
+    assert(revision > start.revision);
+    assert(slots.front().durable_watermark == (replaced ? revision : start.revision));
+    const std::vector<Row> expected{{std::nullopt, 11U}};
+    if (!replaced) {
+        assert(Rows(*table, start, {}).empty());
+        FeedSlotTestAccess::Sync(*table);
+    }
+    assert(Rows(*table, start, expected).front().revision == revision);
 }
 
 std::map<std::filesystem::path, std::vector<std::uint8_t>> Bases(const std::filesystem::path& root) {
@@ -609,6 +661,8 @@ int main(int argc, char** argv) {
         if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
             return CrashPublishingTransaction(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         if (argc == 5 && std::string_view(argv[1]) == "--partition-crash") return PartitionCrash(argv[2], argv[3], argv[4]);
+        if (argc == 4 && std::string_view(argv[1]) == "--crash-fast-frontier")
+            return CrashPublishingFastFrontier(argv[2], argv[3]);
         if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
             return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
@@ -625,6 +679,8 @@ int main(int argc, char** argv) {
         for (const auto* point : kRecordPoints)
             for (const std::string_view step : {"create", "ack"}) PartitionCase(std::filesystem::absolute(argv[0]).string(), point, step);
         std::cout << "partition record crash scenarios passed\n";
+        FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[0], false);
+        FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[1], true);
         BlockBatchMessageFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
     } catch (const std::exception& error) {
         std::cerr << "FAIL feed_slots_crash: " << error.what() << '\n';

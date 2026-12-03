@@ -1,6 +1,6 @@
 # Backup stream file
 
-The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](../protocol/backup-stream.md#backup-stream), in order. The server sends each encoded buffer under its own output progress deadline. Integers are little-endian.
+The file is the concatenation of the nonempty [BACKUP STREAM bulk payloads](../protocol/backup-stream.md#backup-stream), in order. The server reads one fragment at a time from a validated private copy. Integers are little-endian.
 The file begins only after a successful BACKUP STREAM start reply. A [connection-closing reply](../protocol/connection-closing-replies.md#connection-closing-replies) sent at admission is a protocol error frame outside the file.
 
 1. Header `CKST`, version `1:u16`, reserved zero `u16`, creation Unix milliseconds `u64`, table count `u32`, file count `u32`.

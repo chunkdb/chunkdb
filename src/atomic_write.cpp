@@ -221,6 +221,7 @@ void AtomicWriteImpl(
     const std::function<void()>& before_replace,
     const char* after_replace_crash_failpoint,
     bool enable_replace_failpoints,
+    std::string_view temporary_stem,
     const char* directory_sync_failpoint) {
     if (out_replaced != nullptr) {
         *out_replaced = false;
@@ -229,7 +230,7 @@ void AtomicWriteImpl(
     if (fsync_directory) ScopedDurabilitySync::Check();
     EnsureDirectoryPathExists(parent, fsync_directory);
 
-    const std::filesystem::path tmp_path = BuildAtomicTmpPath(path);
+    const auto tmp_path = BuildAtomicTmpPath(temporary_stem.empty() ? path : parent / temporary_stem);
 
     WriteAtomicTempFile(
         tmp_path, bytes, fsync_file, enable_generic_failpoints);
@@ -301,10 +302,11 @@ void AtomicWriteImpl(
 void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
     bool enable_generic_failpoints, const std::function<void()>& before_replace,
-    const char* after_replace_crash_failpoint, bool enable_replace_failpoints, const char* directory_sync_failpoint) {
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints,
+    std::string_view temporary_stem, const char* directory_sync_failpoint) {
     AtomicWriteImpl(path, bytes, fsync_file, fsync_directory, out_replaced,
         after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
-        enable_replace_failpoints, directory_sync_failpoint);
+        enable_replace_failpoints, temporary_stem, directory_sync_failpoint);
 }
 
 void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
@@ -313,7 +315,7 @@ void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProduc
     const char* after_replace_crash_failpoint, bool enable_replace_failpoints, const char* directory_sync_failpoint) {
     AtomicWriteImpl(path, produce, fsync_file, fsync_directory, out_replaced,
         after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
-        enable_replace_failpoints, directory_sync_failpoint);
+        enable_replace_failpoints, {}, directory_sync_failpoint);
 }
 
 bool PublishNewFile(

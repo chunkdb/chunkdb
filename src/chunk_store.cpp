@@ -610,7 +610,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         InitializeSecondaryIndexes(manifest);
         FinishSnapshotGenerationRecovery();
         feed_slots_ = std::make_shared<FeedSlots>(*this, config.slot_max_bytes, config.slot_sync_interval,
-            config.wal_archive && access_mode_ == AccessMode::kReadWrite);
+            config.slot_sync_interval_explicit, config.wal_archive && access_mode_ == AccessMode::kReadWrite);
         if (shared_durability_log_) {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_->PublishRecovered(version_clock_.load(std::memory_order_relaxed) - 1U);

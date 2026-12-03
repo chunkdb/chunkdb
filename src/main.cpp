@@ -94,6 +94,8 @@ void PrintUsage() {
         << "  --max-watches <n>\n"
         << "  --slot-max-bytes <n>\n"
         << "  --slot-sync-ms <ms>\n"
+        << "      Durable slot frontier interval (default 5 for native fsync-wal tables,\n"
+        << "      100 otherwise).\n"
         << "  --txn-history-bytes <n>\n"
         << "      Transactions: how long one stays open (5000), the bytes of the\n"
         << "      chunks one writes (16 MiB) and all open ones write (256 MiB), and\n"
@@ -130,12 +132,12 @@ void PrintUsage() {
         << "      (also CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD).\n"
         << "  --data-dir <path>\n"
         << "  --print-replication-genesis\n"
-        << "      Print the genesis SHA-256 of a stopped standalone data directory and exit.\n"
+        << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --read-only\n"
-        << "      Serve the data directory, or a completed backup, without writing to it;\n"
-        << "      statements that change anything are refused.\n"
+        << "      Serve a live directory or a completed backup with data changes disabled.\n"
+        << "      A live directory requires a shared serving lease.\n"
         << "  --backup-dir <path>\n"
         << "      BACKUP destinations must be relative to this directory; unset disables BACKUP.\n"
         << "  --archive-dir <path>\n"
@@ -257,6 +259,7 @@ int main(int argc, char** argv) {
                 store_config.slot_max_bytes = number();
             } else if (arg == "--slot-sync-ms") {
                 store_config.slot_sync_interval = std::chrono::milliseconds(number(1U, kMaxIntervalMs));
+                store_config.slot_sync_interval_explicit = true;
             } else if (arg == "--max-handshakes-per-ip") {
                 server_config.max_handshakes_per_ip = number(0U);
             } else if (arg == "--max-line-bytes") {

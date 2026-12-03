@@ -203,7 +203,7 @@ void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& e
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
     AtomicWrite(path, bytes, true, true, nullptr, before_dir_sync_failure, false,
         [before_replace_crash] { CrashAtFailpoint(before_replace_crash); }, after_replace_crash, false,
-        directory_sync_failure);
+        {}, directory_sync_failure);
 }
 
 void CheckSettledBoundary(const std::filesystem::path& path, SharedFileHandle& segment, std::uint64_t size,

@@ -143,9 +143,11 @@ void CleanupWhileMigrationHoldsAdmission(bool stream) {
     const auto destination = std::filesystem::canonical(target.path());
     auto backup = std::async(std::launch::async, [&] {
         if (stream) {
-            e.catalog->BackupStream({.write = [&](std::span<const std::uint8_t>, bool last) {
-                if (last) trailer.set_value();
-            }});
+            auto staged = e.catalog->BackupStream({});
+            while (!staged->Next().last) {}
+            assert(!std::filesystem::is_empty(source.path() / kBackupStagingName));
+            trailer.set_value();
+            staged.reset();
             return;
         }
         try {

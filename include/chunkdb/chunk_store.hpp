@@ -318,6 +318,7 @@ struct TableOptions {
 };
 
 class StoreResources;
+class ReplicationGenesis;
 class MaintenancePool;
 class MaintenanceTask;
 
@@ -450,6 +451,9 @@ struct StoreConfig {
     // holder has published, and refuses while its creation is unfinished, so a
     // caller that holds its own lock passes it here.
     const ProcessLock* bootstrap_process_lock = nullptr;
+    // Honor even a default-valued interval as an override. Other values are
+    // always explicit. Otherwise the worker chooses a default for the mode.
+    bool slot_sync_interval_explicit = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -843,6 +847,11 @@ enum class CachePausePoint {
     kColdChunkBeforeLoad,
     kCount,
 };
+
+#ifdef CHUNKDB_FAILPOINTS
+enum class CacheLockTestPoint { kBeforeWait, kBeforeWake, kPointReadContainerBusy };
+using CacheLockTestHook = std::function<void(CacheLockTestPoint)>;
+#endif
 
 class ChunkStore {
   public:
@@ -1460,6 +1469,7 @@ class ChunkStore {
     friend class FeedSlots;
     friend struct FeedSlotTestAccess;
     friend struct BackupTestAccess;
+    friend struct ChunkMapBenchAccess;
     friend struct FeatureActivationTestAccess;
     friend struct UnsyncedTestAccess;
     friend class WalArchiver;
@@ -1643,7 +1653,10 @@ class ChunkStore {
         std::condition_variable changed;
         void Wake() noexcept;
 #ifdef CHUNKDB_FAILPOINTS
-        std::atomic<const std::function<void()>*> before_wait_for_tests{nullptr};
+        void RunTestHook(CacheLockTestPoint point) const {
+            if (const auto* hook = test_hook.load(std::memory_order_acquire)) (*hook)(point);
+        }
+        std::atomic<const CacheLockTestHook*> test_hook{nullptr};
 #endif
     };
     class CacheMutex {
@@ -1652,8 +1665,13 @@ class ChunkStore {
         void lock() { mutex_.lock(); }
         bool try_lock() { return mutex_.try_lock(); }
         void unlock() noexcept {
+            if (UnlockAndCheckWaiters()) wait_.Wake();
+        }
+        // The caller must keep this mutex alive through the waiter check and
+        // wake the store's wait channel if this returns true.
+        [[nodiscard]] bool UnlockAndCheckWaiters() noexcept {
             mutex_.unlock();
-            if (waiters_.load() != 0U) wait_.Wake();
+            return waiters_.load() != 0U;
         }
         [[nodiscard]] bool lock_wait(std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stop);
 
@@ -2027,6 +2045,7 @@ class ChunkStore {
     [[nodiscard]] std::shared_ptr<RegularChunk> GetOrLoadRegularChunk(const ChunkCoord& chunk_coord,
         const std::function<void()>& read_checkpoint = kNoChunkLoadCheckpoint,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, std::stop_token stop = {});
+    [[nodiscard]] std::shared_ptr<RegularChunk> GetPointReadChunk(const ChunkCoord& chunk_coord);
     // Loads a read-only store's cached chunk again when the table changed
     // since it was read (chunk_cache.cpp).
     void RefreshReadOnlyChunk(const ChunkCoord& chunk_coord, RegularChunk& chunk);
@@ -2706,6 +2725,8 @@ class StoreResources {
     std::shared_ptr<MaintenancePool> maintenance_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
+    // Set during managed catalog admission, before the process serves reads.
+    std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
 
     struct WalStreamState {
         std::weak_ptr<ChunkStore::RegularChunk> chunk;

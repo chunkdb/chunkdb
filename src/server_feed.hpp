@@ -14,6 +14,7 @@
 struct ssl_st;
 namespace chunkdb {
 struct PipelineReply;
+struct BackupOutput;
 class RequestTimingConnection;
 struct ConnectionRecord {
     std::mutex mutex;
@@ -33,7 +34,7 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::size_t completed_replies = 0U;
     std::chrono::steady_clock::time_point idle_deadline{};
     std::optional<std::size_t> recv_timeout_ms;
-    enum class Phase { kStarting, kProxy, kTls, kInput, kReady, kReply };
+    enum class Phase { kStarting, kProxy, kTls, kInput, kReady, kReply, kBackup };
     Phase phase = Phase::kStarting;
     short io_wait = POLLIN;
     std::chrono::steady_clock::time_point handshake_deadline{};
@@ -55,6 +56,7 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::size_t response_offset = 0U;
     std::size_t response_replies = 1U; // Logical replies in the current output buffer.
     std::shared_ptr<PipelineReply> response_prefix{}; // A batch, possibly followed by a standalone reply.
+    std::shared_ptr<BackupOutput> backup_output{};
     bool worker_admission_refusal = false; // Check its deadline when the I/O owner takes it back.
     int response_write_size = 0;
     std::unique_ptr<ReplyContinuation> reply_continuation;
@@ -109,6 +111,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
         struct Output { std::shared_ptr<const std::string> bytes; std::optional<std::uint64_t> revision{}; bool charged = false, excess = false; };
         std::deque<Output> output;
         std::size_t offset = 0, bytes = 0;
+        bool observe_writes = false;
         int write_size = 0; // TLS retries pin the front buffer and this length.
         short write_wait = POLLOUT, read_wait = POLLIN;
         std::array<char, 4096> input{};
@@ -150,6 +153,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     void Pull(Watch& watch, std::size_t share);
     void Read(Watch& watch);
     void Write(Watch& watch);
+    void WriteObserved(Watch& watch);
     void WritePlain(Watch& watch);
     void Advance(Watch& watch, std::size_t bytes);
     void Queue(Watch& watch, std::shared_ptr<const std::string> bytes, std::optional<std::uint64_t> revision = {}, bool charged = false, bool excess = false);

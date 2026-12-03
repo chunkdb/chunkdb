@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -20,6 +21,7 @@
 namespace chunkdb {
 
 class SharedFileInput;
+struct StatementLogInfo;
 
 inline constexpr std::string_view kBackupMarkerName = "chunkdb.backup";
 inline constexpr std::string_view kBackupIncompleteName = ".chunkdb.backup.incomplete";
@@ -72,12 +74,21 @@ struct BackupResult {
     std::uint64_t bytes = 0;
     std::vector<BackupSkippedChunk> skipped{};
 };
-// Each call supplies one bounded container fragment; the last is its trailer.
-using BackupStreamWrite = std::function<void(std::span<const std::uint8_t>, bool last)>;
+struct BackupStreamFragment {
+    std::span<const std::uint8_t> bytes{};
+    bool last = false;
+};
+class BackupStreamSource {
+  public:
+    virtual ~BackupStreamSource() = default;
+    // The fragment remains valid until the next call or destruction.
+    virtual BackupStreamFragment Next() = 0;
+};
 class BackupStreamTransport {
   public:
     virtual ~BackupStreamTransport() = default;
-    virtual void Run(const std::function<void(const BackupStreamWrite&)>& produce) = 0;
+    virtual void Prepare(const std::function<std::unique_ptr<BackupStreamSource>()>& prepare) = 0;
+    virtual bool DeferCompletion(std::chrono::steady_clock::time_point started, StatementLogInfo&& info) = 0;
 };
 using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::uint64_t copied_bytes,
     std::uint64_t total_files, std::uint64_t total_bytes)>;
@@ -91,6 +102,7 @@ struct BackupTestHook {
         kAfterArchiveTableList, kAfterCopySourceOpen };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
+    virtual void StreamStagingCleanupAttempt(const std::filesystem::path&) noexcept {}
 };
 #ifdef CHUNKDB_FAILPOINTS
 void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept;
@@ -110,8 +122,8 @@ struct BackupOptions {
 };
 struct BackupStreamRequest {
     BackupCancel cancelled{};
-    BackupStreamWrite write{};
     BackupCopyProgress progress{};
+    BackupCancel shutdown{};
 };
 class BackupBusyError : public std::runtime_error {
   public:
@@ -206,8 +218,8 @@ void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::p
 // Offline extraction helper; the caller already checked the destination.
 void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& target);
 // The source is a private, validated copy with exactly this inventory.
-void WriteBackupStream(const std::filesystem::path& root, const BackupRecord& record,
-    const BackupCancel& cancelled, const BackupStreamWrite& write, const BackupCopyProgress& progress);
+std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root, BackupRecord record,
+    BackupCancel cancelled, BackupCopyProgress progress);
 struct TableRestoreRequest;
 struct TableRestoreResult;
 [[nodiscard]] TableRestoreResult RestoreTableOffline(const std::filesystem::path& data_dir,

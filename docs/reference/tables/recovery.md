@@ -14,4 +14,6 @@ Watches of a table that leaves service end with INTERNAL; watch it again after R
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
 
+This build creates INACTIVE commit-group owners. RECOVER TABLE and startup refuse unresolved GROUP WAL frames. See [commit-group recovery discovery](../../durability/transaction-inputs.md#commit-group-recovery-discovery).
+
 [Table reference index](../TABLES.md)
