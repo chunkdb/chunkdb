@@ -880,7 +880,8 @@ void AddSlotStats(WatcherResult& watcher, const OwnedWatchSlot& slot) {
         "durable_waits", "discovery_waits", "discovery_ns", "archive_scan_ns", "queue_full", "watch_credit_waits",
         "table_credit_waits", "pool_waits", "admissions", "socket_wakes", "pulls", "pulled_frames", "writes",
         "offered_frames", "write_blocked", "written_bytes", "acks", "window_waits", "progress_waits",
-        "turn_ns", "runnable_ns", "durable_wait_ns", "discovery_wait_ns", "credit_wait_ns", "window_wait_ns", "progress_wait_ns", "idle_ns"
+        "turn_ns", "runnable_ns", "durable_wait_ns", "discovery_wait_ns", "credit_wait_ns", "window_wait_ns", "progress_wait_ns", "idle_ns",
+        "ready_batches", "ready_live_changes", "ready_archive_changes"
     });
     static_assert(names.size() == SlotDeliveryMetrics::kCount);
     for (std::size_t i = 0U; i < names.size(); ++i) {

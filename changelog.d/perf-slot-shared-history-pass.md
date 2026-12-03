@@ -3,3 +3,4 @@
 - Reuse replay state across consecutive oversized changes and limit memory used for projected slot changes. (#140)
 - Keep shared slot replay batched after the window fills and let distant watches start catch-up nearer their cursors. (#140)
 - Deliver ready slot changes during ACK persistence and coalesce socket wakes for batches of ready changes. (#140)
+- Admit ready live and archived changes in one batch for unfiltered slot watches. (#140)

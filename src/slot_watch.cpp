@@ -1218,7 +1218,68 @@ bool SlotWatch::WorkArchive(std::uint64_t durable, std::size_t* replay_budget,
     archive_.reset();
     return true;
 }
-bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
+std::size_t SlotWatch::WorkReadyChanges(std::uint64_t durable) {
+    // A batch uses the same checked status, schema and output credit for a
+    // ready prefix. Control frames, projection and WAL reads go through Work.
+    if (Filtered() || options_.ack_timeout_ms || !member_generation_.empty() ||
+        resync_ || !live_ || pending_ || prepared_ || queued_ || archive_exact_through_)
+        return 0U;
+    const auto table_budget = budget();
+    std::array<FeedSubscription::SlotFrames::Frame, kDeliveryBatch> frames{};
+    FeedSubscription::SlotFrames batch{.frames = frames, .room = std::min(table_budget, kDeliveryBatchBytes),
+        .through = durable, .schema = schema_};
+    if (joined_) {
+        live_->CopySlotChanges(cursor_.revision, batch);
+    } else {
+        if (!archive_pass_ || !archive_next_ || archive_after_live_resync_ || archive_ || archive_continuation_ ||
+            !archive_pass_->Covers(cursor_, live_->feed_, false) || *archive_next_ < archive_pass_->first_record)
+            return 0U;
+        const auto first = *archive_next_ - archive_pass_->first_record;
+        const auto& records = archive_pass_->records;
+        for (std::size_t i = first; i < records.size(); ++i) {
+            const auto& record = records[i];
+            const auto& change = record.change;
+            if (record.revision <= cursor_.revision || !change.rows_complete || !change.entry || !batch.Append(*change.entry))
+                break;
+        }
+    }
+    if (batch.count < 2U) return 0U;
+
+    std::size_t count = 0U;
+    {
+        std::lock_guard lock(mutex_);
+        if (cancelled_ || unwatch_ || takeover_) return 0U;
+        if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+        const auto used = table_bytes_->load(std::memory_order_acquire);
+        const auto room = std::min(quota_ - std::min(quota_, unsent_), table_budget - std::min(table_budget, used));
+        const auto limit = std::min(batch.count, kDeliveryBatch - std::min(kDeliveryBatch, output_.size()));
+        std::size_t bytes = 0U;
+        while (count < limit && frames[count].size <= room - bytes) bytes += frames[count++].size;
+        if (count < 2U) return 0U;
+        std::list<Output> ready;
+        for (std::size_t i = 0U; i < count; ++i)
+            ready.push_back({std::move(frames[i].bytes), frames[i].revision});
+        if (!Charge(*table_bytes_, bytes, table_budget)) return 0U;
+        if (output_.empty()) socket_wake_pending_ = true;
+        output_.splice(output_.end(), ready);
+        bytes_ += bytes;
+        unsent_ += bytes;
+    }
+    cursor_.revision = frames[count - 1U].revision;
+    if (joined_) {
+        live_->position_ = cursor_;
+        live_->Track(cursor_.revision);
+    } else *archive_next_ += count;
+    Count(SlotDeliveryMetrics::kAdmissions, count);
+    Count(SlotDeliveryMetrics::kReadyBatches);
+    Count(joined_ ? SlotDeliveryMetrics::kReadyLiveChanges : SlotDeliveryMetrics::kReadyArchiveChanges, count);
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        for (std::size_t i = 0U; i < count; ++i) hook->Run(FeedDeliveryTestHook::Point::kAfterAdmission, frames[i].size);
+    next_progress_ = std::chrono::steady_clock::now() + options_.progress_interval;
+    return count;
+}
+bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
+    std::size_t* batch_steps) {
     bool cancelled, unwatch, takeover, admitted, expired;
     {
         std::lock_guard lock(mutex_);
@@ -1276,6 +1337,13 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         // The table's frontier worker persists periodic ACKs. A watch's
         // delivery turn only stages them, so retention and fsync do not run here.
         StageAck(false);
+        if (batch_steps) {
+            const auto ready = WorkReadyChanges(slot.durable_watermark);
+            if (ready != 0U) {
+                *batch_steps = ready;
+                return true;
+            }
+        }
     }
     if (resync_) {
         auto entry = std::make_shared<FeedEntry>();
@@ -1387,10 +1455,11 @@ bool SlotWatch::WorkBatch() {
     Count(SlotDeliveryMetrics::kTurns);
     bool more = true;
     std::size_t steps = 0U;
-    for (std::size_t step = 0U; step < kDeliveryBatch; ++step) {
+    while (steps < kDeliveryBatch) {
         if (metrics_) measured_wait_ = SlotDeliveryMetrics::kIdleNs;
-        more = WorkStep(step == 0U, &replay_budget, deadline);
-        ++steps;
+        std::size_t batch_steps = 1U;
+        more = WorkStep(steps == 0U, &replay_budget, deadline, &batch_steps);
+        steps += batch_steps;
         if (!more) break;
         if (replay_budget == 0U) {
             Count(SlotDeliveryMetrics::kReplayLimit);
@@ -1417,7 +1486,8 @@ bool SlotWatch::WorkBatch() {
     return more;
 }
 bool SlotWatch::WorkStep() { return WorkStep(true, nullptr, std::chrono::steady_clock::time_point::max()); }
-bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline) {
+bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
+    std::size_t* batch_steps) {
     progress_wait_.reset();
     waiting_table_credit_ = false;
     waiting_pool_turn_ = false;
@@ -1473,7 +1543,7 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
         }
         finish_failure(code, error.what(), error);
     };
-    try { return Work(stage_ack, replay_budget, deadline); }
+    try { return Work(stage_ack, replay_budget, deadline, batch_steps); }
     catch (const FeatureRecoveryRequiredError& error) { finish_failure("INTERNAL", error.what(), error); }
     catch (const MigrationRecoveryRequiredError& error) { finish_failure("INTERNAL", kMigrationRecoveryRequiredMessage, error); }
     catch (const TableNotFoundError& error) { fail("NO_TABLE", error); }

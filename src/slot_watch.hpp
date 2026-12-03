@@ -40,7 +40,8 @@ struct SlotDeliveryMetrics {
         kArchiveScanNs, kQueueFull, kWatchCreditWaits, kTableCreditWaits, kPoolWaits,
         kAdmissions, kSocketWakes, kPulls, kPulledFrames, kWrites, kOfferedFrames,
         kWriteBlocked, kWrittenBytes, kAcks, kWindowWaits, kProgressWaits, kTurnNs,
-        kRunnableNs, kDurableWaitNs, kDiscoveryWaitNs, kCreditWaitNs, kWindowWaitNs, kProgressWaitNs, kIdleNs, kCount
+        kRunnableNs, kDurableWaitNs, kDiscoveryWaitNs, kCreditWaitNs, kWindowWaitNs, kProgressWaitNs, kIdleNs,
+        kReadyBatches, kReadyLiveChanges, kReadyArchiveChanges, kCount
     };
     std::array<std::atomic<std::uint64_t>, kCount> values{};
 };
@@ -397,10 +398,14 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
     void ReleaseMember() noexcept;
     static constexpr std::size_t kDeliveryBatch = 64U;
+    static constexpr std::size_t kDeliveryBatchBytes = 64U * 1024U;
     // True when the worker must schedule another turn without an external wake.
     bool WorkBatch();
-    bool WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
-    bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    bool WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
+        std::size_t* batch_steps = nullptr);
+    bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
+        std::size_t* batch_steps);
+    std::size_t WorkReadyChanges(std::uint64_t durable);
     [[nodiscard]] bool OpenArchive();
     void StartArchive(std::shared_ptr<ArchiveOpen>& request, std::string name, FeedPosition after,
         std::shared_ptr<FeedArchiveReader::Continuation> continuation);

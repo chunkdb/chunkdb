@@ -22,7 +22,6 @@ namespace chunkdb {
 using namespace server_detail;
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t kSlotWriteBytes = 64U * 1024U;
 
 bool WouldBlock(int error) {
 #ifdef _WIN32
@@ -849,7 +848,7 @@ void FeedIo::Write(Watch& watch) {
     watch.write_blocked = false;
 #ifdef CHUNKDB_WITH_OPENSSL
     if (!watch.connection->tls) { WritePlain(watch); return; }
-    auto remaining = watch.connection->session.slot_watch ? kSlotWriteBytes : std::numeric_limits<std::size_t>::max();
+    auto remaining = watch.connection->session.slot_watch ? SlotWatch::kDeliveryBatchBytes : std::numeric_limits<std::size_t>::max();
     for (std::size_t i = 0; i < 64U && remaining != 0U && !watch.output.empty(); ++i) {
         const auto& bytes = *watch.output.front().bytes;
         // One TLS record per call: every completed call is write progress.
@@ -923,7 +922,7 @@ void FeedIo::WritePlain(Watch& watch) {
 #endif
     const auto& slot = watch.connection->session.slot_watch;
     auto* hook = slot ? hook_.load(std::memory_order_acquire) : nullptr;
-    auto limit = slot ? kSlotWriteBytes : static_cast<std::size_t>(INT_MAX);
+    auto limit = slot ? SlotWatch::kDeliveryBatchBytes : static_cast<std::size_t>(INT_MAX);
     if (hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
     std::size_t count = 0U, total = 0U;
     for (const auto& frame : watch.output) {

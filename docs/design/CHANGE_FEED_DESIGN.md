@@ -70,11 +70,15 @@ New admission waits until charged output fits the current table budget.
 
 An unfiltered change requires one delivery per slot. The live sender decodes and encodes its retained entry once. Each slot checks its claim and frontier through a table lease, and its slot record lookup takes `O(log S)` comparisons for `S` slots using an in-memory name index. A short status lock covers that lookup and the in-memory publication of persisted records and their index. The ACK and retention lock covers filesystem work. A frontier pass runs on the table worker at `--slot-sync-ms` (100 ms by default), flushes pending WAL batches, syncs the captured prefix and persists the frontier. Retention may scan the slot records and archived segments. A socket push performs no WAL sync.
 
+A turn can admit a ready prefix for an unfiltered slot without ACK TIMEOUT under one status check, one output-queue lock and one table credit charge. It considers up to 64 consecutive encoded changes of the watch's current schema and up to 64 KiB. The live path takes one ring lock for the prefix. The archive path uses only changes already decoded in the shared window. Each individual frame retains its revision. The admitted prefix advances the cursor and the transport still advances the ACK bound only through completely sent frames. A shortfall in credit leaves later revisions at their source. Schema transitions, projections, receipt deadlines, excess credit and further WAL reads use the individual delivery path. Each admitted revision counts against the same 64-step turn limit.
+
 A replay pass below the live ring opens one reader through a captured durable frontier. Opening can seed cold WAL boundaries and list archive segments. The merge heap costs `O(log C)` per advancing cursor among `C` WAL segments. Once a watch finds its position in the decoded window, its next entry is indexed directly. Cache misses can replay earlier frames to reconstruct each chunk's state.
 
 ### Catch-up measurements
 
 The Release Linux run of `0ee0da2c` on the Ryzen 5 4600H took 0.27 s for one slot, 4.26–4.32 s for 10 slots and 44.1–44.4 s for 100 slots after the last write. Writes ran at 41,371–48,554 requests/s. The 100-slot CPU run delivered about 9.16 million changes and 1.21 GB. The readers used 80.6 CPU seconds over 47.5 s, or about 8.8 µs of reader CPU per change. The 15.2 process CPU seconds in that run cover the 2.31 s write window. Spawn mode runs the server and benchmark clients in the same process, so that sample does not give server CPU during catch-up. A single delivery thread can saturate even with spare cores.
+
+With periodic ACK persistence off the ready-delivery path, `9a15185b` took 1.90–1.91 s for 10 slots and 21.14–21.15 s for 100 slots. The 10-slot report shows no archive transition. The 100-slot report logs archive replay with a durable cut of 72,176 and readers near revision 2,600–2,900. Neither run enabled per-slot stage diagnostics. Both live and replay delivery at that revision ran the full claim lookup, queue admission and credit charge for each ready change on one catch-up worker. The ready-prefix change reduces that serialized work on both paths. `ready_batches`, `ready_live_changes` and `ready_archive_changes` report its actual use.
 
 | Stage | What the baseline establishes | Per-slot diagnostic |
 | --- | --- | --- |
@@ -93,4 +97,4 @@ for n in 1 10 100; do
 done
 ```
 
-Repeat with `--report-cpu --system-stats` to attribute the waits. The targets are under 1 s for 10 slots and under 10 s for 100 slots. The new counters have yet to be collected for this workload.
+Repeat with `--report-cpu --system-stats` to attribute the waits. Compare `drain_turn_ns`, `drain_status_ns`, `drain_runnable_ns` and `drain_ready_batches` alongside the live and archive counts. The targets are under 1 s for 10 slots and under 10 s for 100 slots.

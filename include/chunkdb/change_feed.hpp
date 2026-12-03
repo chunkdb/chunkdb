@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <stdexcept>
@@ -176,6 +177,22 @@ class FeedSubscription {
     // Nonblocking read for the shared I/O loop. Each ring entry inspected
     // spends one unit of the budget, including entries rejected by filters.
     [[nodiscard]] std::shared_ptr<const FeedEntry> NextAvailable(std::size_t& scan_budget);
+    struct SlotFrames {
+        struct Frame {
+            std::shared_ptr<const std::string> bytes{};
+            std::uint64_t revision = 0U;
+            std::size_t size = 0U;
+        };
+        std::span<Frame> frames{};
+        std::size_t count = 0U;
+        std::size_t room = 0U;
+        std::uint64_t through = 0U;
+        std::uint64_t schema = 0U;
+        bool Append(const FeedEntry& entry);
+    };
+    // Snapshot only encoded, same-schema changes. Commit the cursor after
+    // queue admission, not when copying frames out of the live ring.
+    void CopySlotChanges(std::uint64_t after, SlotFrames& batch) const;
     // Records a read through `revision` in the projection group.
     void Track(std::uint64_t revision);
     std::shared_ptr<ChangeFeed> feed_;
