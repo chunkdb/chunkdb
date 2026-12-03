@@ -206,7 +206,18 @@ void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,
             std::shared_lock admission(backup_maintenance_mutex_, std::try_to_lock);
             if (admission.owns_lock()) {
                 QueueRelaxedCheckpointLocked(coord, chunk);
-                std::rethrow_exception(chunk.checkpoint_error);
+                // The retry can replace the stored exception once this
+                // writer unwinds its chunk lock. Give the caller its own
+                // I/O exception object, including its code and subtype.
+                try {
+                    std::rethrow_exception(chunk.checkpoint_error);
+                } catch (const SyncFailedError& error) {
+                    throw SyncFailedError(error);
+                } catch (const std::filesystem::filesystem_error& error) {
+                    throw std::filesystem::filesystem_error(error);
+                } catch (const std::system_error& error) {
+                    throw std::system_error(error);
+                }
             }
         } else {
             (void)CheckpointChunk(coord, owner);

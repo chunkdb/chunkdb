@@ -1610,6 +1610,7 @@ class ChunkStore {
         // Commit time (Unix ms) of the mutation that produced `version`; zero
         // when unknown.
         std::uint64_t commit_time_ms = 0;
+        // Checkpoint failure state is read and updated with mutex held.
         std::exception_ptr checkpoint_error{};
         bool ordinary_checkpoint_queued = false;
         // The worker advances this under both the chunk and admission gate
@@ -2699,6 +2700,7 @@ class ChunkStore {
         bool new_wal,
         bool& artifact_touched);
 
+    // The caller holds the chunk lock.
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2712,7 +2714,8 @@ class ChunkStore {
     // committed, safe to roll back) from a post-replace durability failure.
     // A maintenance worker passes `release` (the chunk lock) while it owns
     // shared backup admission. A relaxed checkpoint of a populated chunk
-    // without a feed archive temporarily drops that chunk lock.
+    // without a feed archive temporarily drops that chunk lock and retakes
+    // it before returning or propagating a failure.
     bool CheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,

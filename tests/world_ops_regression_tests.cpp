@@ -2324,6 +2324,49 @@ void TestReportsPersistentRelaxedCheckpointError(bool background) {
     assert(store.GetBlockBits(0, 0) == "10011");
 }
 
+void TestReportsRelaxedCheckpointErrorDuringRetry() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-bg-checkpoint-error-retry");
+    auto config = BaseConfig(dir.path());
+    config.background_relaxed_checkpoints = true;
+    config.checkpoint_update_interval = 1U;
+    chunkdb::ChunkStore store(config);
+    for (const auto bits : {"11111", "00001", "10001", "01010"}) {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE", "1");
+        store.SetBlockBits(0, 0, bits);
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    }
+    const auto version = store.GetChunkVersion(0, 0);
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal_bytes = ReadFileBytes(wal);
+    const auto failures = store.RuntimeStats().background_checkpoint_failures;
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    ScopedEnv fail_retry("CHUNKDB_FAILPOINT_CHECKPOINT_WAL_REMOVE_FAIL_ONCE", "1");
+    std::atomic<int> handled{0};
+    std::thread writer([&] {
+        try {
+            store.SetBlockBits(0, 0, "10011");
+            assert(false && "write at the backlog bound must report the checkpoint error");
+        } catch (const std::system_error& error) {
+            assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+            assert(error.code() == std::errc::no_space_on_device);
+        }
+        // Wait for the handler to exit before replacing the saved error.
+        // Use relaxed ordering so this gate adds no happens-before edge
+        // from the error read to the maintenance worker's replacement.
+        handled.store(1, std::memory_order_relaxed);
+        handled.notify_one();
+    });
+    handled.wait(0, std::memory_order_relaxed);
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    writer.join();
+
+    assert(store.RuntimeStats().background_checkpoint_failures == failures + 1U);
+    assert(store.GetChunkVersion(0, 0) == version);
+    assert(store.GetBlockBits(0, 0) == "01010");
+    assert(ReadFileBytes(wal) == wal_bytes);
+}
+
 // A background checkpoint that fails after taking its image, with the WAL
 // kept or already removed, keeps the writes made while it synced; a barrier
 // issued meanwhile waits for it and every write survives a reopen.
@@ -2713,6 +2756,7 @@ int main() {
     TestRelaxedServerDefersCompactionOnEviction();
     TestReportsPersistentRelaxedCheckpointError(false);
     TestReportsPersistentRelaxedCheckpointError(true);
+    TestReportsRelaxedCheckpointErrorDuringRetry();
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();
     TestBackgroundCheckpointsKeepConcurrentWrites();
     TestEmptyChunkGcOrderingAndRecovery();

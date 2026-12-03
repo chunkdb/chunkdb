@@ -1,0 +1,1 @@
+- Fix a race when a write reports a relaxed checkpoint I/O error while a background retry replaces it. (#437)
