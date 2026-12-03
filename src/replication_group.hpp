@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,8 @@ namespace chunkdb {
 class ProcessLock;
 class ReplicationGenesis;
 struct DataDirManifest;
+struct DirectoryLogEntry;
+class ReplicationDirectoryLog;
 struct ReplicationLogFetchView;
 
 inline constexpr std::string_view kReplicationGenesisFileName = "chunkdb.replication.pending";
@@ -46,6 +49,7 @@ struct ReplicationMembership {
 [[nodiscard]] ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path, std::string member);
 [[nodiscard]] bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership);
 [[nodiscard]] std::string ReplicationDigestHex(const crypto::Sha256Digest& digest);
+[[nodiscard]] std::string ReplicationRosterDigest(const ReplicationMembership& membership);
 [[nodiscard]] std::string PrintReplicationGenesis(const std::filesystem::path& root, bool convert_shared_logs = false);
 void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReplicationMembership& requested);
@@ -65,7 +69,9 @@ struct AdmittedReplicationMembership {
 
 [[nodiscard]] AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
-    const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending);
+    const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending,
+    const std::function<std::vector<DirectoryLogEntry>(
+        const ReplicationMembership&, const ReplicationDirectoryLog&)>& startup_fetch);
 
 class ReplicationGroup {
   public:

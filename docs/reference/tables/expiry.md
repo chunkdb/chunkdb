@@ -28,6 +28,7 @@ A sweep reads every populated chunk in coordinate order, at most 64 chunks per w
 Each chunk with expired blocks is one ordinary commit, decided under its chunk lock, so a write that moves the time ahead first keeps its block.
 Its change event has user `@expire`, and the WAL, slots and backups see it as any other delete.
 A sweep never waits for a schema change, drop or reopen of its table; it skips the table instead, and those wait at most for the running turn.
+When an indexed writer holds index admission, the sweep leaves the chunk for a later sweep so the worker can continue.
 Expiry deletions follow the table's [durability mode](../../durability/write-acknowledgements.md).
 In `relaxed` mode a crash can lose a deletion whose WAL entry was still batched or unsynced.
 After a restart the next sweep starts from the first chunk.

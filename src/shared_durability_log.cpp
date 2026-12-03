@@ -580,7 +580,7 @@ std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
     CommitGroupWalSchema schema(geometry);
     const auto scan = ScanCommitGroupWal(*wal, bytes.extent, schema, coord, epoch, features,
         [&](const CommitGroupWalFrame&) { BadLog(path, "shared durability requires an inactive group owner"); },
-        [&](auto at, auto revision, auto flags) {
+        [&](auto at, auto revision, auto flags, std::uint64_t) {
             if (tentative_tail) BadLog(path, "unlogged shared frame precedes a later native frame");
             if (matched_redo < redo.frames.size() && at == redo.frames[matched_redo].wal_at) {
                 if (flags != kWalFrameSharedDurability || revision != redo.frames[matched_redo].revision)

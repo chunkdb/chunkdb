@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "chunkdb/table_catalog.hpp"
+#include "maintenance_pool.hpp"
 
 namespace chunkdb {
 struct BackupTestAccess {
@@ -46,6 +47,39 @@ struct BackupTestAccess {
     }
     static void WaitForGateWaiter(ChunkStore& store) {
         WaitGate(store.backup_maintenance_mutex_, false, nullptr);
+    }
+    static void WaitForDeferredCheckpoint(ChunkStore& store) {
+        auto& gate = store.backup_maintenance_mutex_;
+        std::unique_lock lock(gate.mutex_);
+        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_notify_ != nullptr; }));
+    }
+    static void WaitForQueuedWriters(ChunkStore& store, std::size_t count) {
+        auto& gate = store.backup_maintenance_mutex_;
+        std::unique_lock lock(gate.mutex_);
+        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.shared_waiters_ >= count; }));
+    }
+    static std::shared_ptr<MaintenancePool> MaintenanceWorkers(ChunkStore& store) {
+        std::lock_guard lock(store.maintenance_mutex_);
+        return store.maintenance_pool_;
+    }
+    static void StopMaintenance(ChunkStore& store) { store.StopMaintenanceThread(); }
+    static void StartMaintenance(ChunkStore& store) { store.StartMaintenanceThread(); }
+    static void WaitForMaintenance(ChunkStore& store) {
+        std::shared_ptr<MaintenancePool> pool;
+        std::shared_ptr<MaintenanceTask> task;
+        {
+            std::lock_guard lock(store.maintenance_mutex_);
+            pool = store.maintenance_pool_;
+            task = store.maintenance_task_;
+        }
+        assert(pool && task && !pool->Wait(task));
+    }
+    static void CheckEvictionRunsWhileCheckpointDeferred(ChunkStore& store) {
+        assert(store.EnqueueBackgroundEviction());
+        WaitForMaintenance(store);
+        std::lock_guard lock(store.maintenance_mutex_);
+        assert(!store.maintenance_eviction_requested_);
+        assert(!store.maintenance_checkpoint_queue_.empty());
     }
     static void WaitMetadata(TableCatalog& catalog, bool shared, const std::exception_ptr* failure = nullptr) {
         WaitGate(catalog.backup_metadata_gate_, shared, failure);

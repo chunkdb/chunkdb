@@ -1220,6 +1220,8 @@ std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& sessi
     // A dropped user's connection gets the lost-user reply from Execute,
     // which logs it as a refused statement and closes the connection.
     if (result.status == UserAdmissionStatus::kAllowed || result.status == UserAdmissionStatus::kStale) return std::nullopt;
+    if (result.status == UserAdmissionStatus::kHistoryMemory)
+        return Protocol::Error("BUSY", "cannot allocate the user's admission history", {{"reason", "user_admission_memory"}});
     return Protocol::Error("RATE_LIMITED", "the user's statement limit is reached",
         {{"reason", "statements_per_sec"}, {"retry_after_ms", std::to_string(result.retry_after_ms)}});
 }

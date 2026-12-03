@@ -1,7 +1,7 @@
 # Server flags
 
 `chunkdb_server --help` (or `-h`) prints the accepted options.
-`--background-maintenance`, `--read-only`, `--print-replication-genesis`, `--convert-shared-durability-log` and `--help` take no value. Other flags take the following argument as their value.
+`--background-maintenance`, `--foreground-relaxed-checkpoints`, `--shared-durability-log`, `--no-shared-durability-log`, `--read-only`, `--print-replication-genesis`, `--help` and `--convert-shared-durability-log` take no value. Other flags take the following argument as their value.
 Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
 ## Connection and authentication
@@ -59,9 +59,14 @@ A successful login from a source address clears the failures of its own user nam
 | Flag | Default | Meaning |
 |---|---|---|
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
-| `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
+| `--replication-catch-up-from` | unset | Fetch retained committed catalog entries from this roster member before serving reads. Supply with the catch-up term and peer password file. |
+| `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |
+| `--replication-catch-up-timeout-ms` | 30000 | One peer transfer deadline in milliseconds, from 1 to 3600000. It covers name resolution, connection setup, login, and committed log fetch. |
+| `--replication-peer-password-file` | unset | First line supplies the receiving roster user's SCRAM password for startup catch-up. POSIX requires an owner-only file. |
+| `--replication-peer-ca-file` | system trust store | File with CA certificates for the source's TLS certificate. Used by startup catch-up. |
+| `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
 
 Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. The server validates TLS before publishing or recovering membership. Managed members serve reads with writes and elections fenced even when the bootstrap flags are omitted. [Bootstrap a group](reference/server/replication-group.md)
 
@@ -151,15 +156,16 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--read-only` | off | Boolean switch serving a live data directory or a completed backup without accepting changes; see [Read-only](#read-only). |
 | `--shared-durability-log` | on | Use shared durability for new single-process `fsync-wal` primary tables when WAL archiving is off. Existing tables retain their recorded durability path. |
 | `--no-shared-durability-log` | off | Use native WAL for new `fsync-wal` tables. Tables that already carry the bit keep using the log. ENABLE FEATURE can still mark eligible tables. |
-| `--shared-durability-segment-bytes` | `16777216` | Per-segment rotation target in bytes, `1048576`–`67108864`. Tables using shared durability without `max_disk_bytes` reserve this much disk per newly prepared segment. A new table normally reserves 16 MiB, and rotation can hold two reservations at once. Quota-limited tables grow segments from header size. Changing the flag applies the target on the next writer open and affects the size of subsequent reservations. |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
-| `--background-maintenance` | off | Boolean switch running checkpoint and eviction work on shared workers; acknowledgement durability is unchanged. |
+| `--background-maintenance` | off | Use shared workers for cache eviction, indexed WAL compaction after eviction, and due checkpoints in synced durability modes. |
+| `--foreground-relaxed-checkpoints` | off | Run due relaxed write checkpoints on the calling thread. Cache eviction and indexed WAL compaction can still use shared workers with `--background-maintenance`. |
 | `--maintenance-workers` | `8` | Positive worker count shared by background maintenance and parallel per-table `FLUSH WAL` barriers. |
-| `--background-checkpoint-queue-limit` | `4096` | Per-table queue; overflow and excessive WAL growth force inline checkpointing. |
+| `--background-checkpoint-queue-limit` | `4096` | Per-table queue saturation threshold. With default relaxed scheduling, due writes retain at most one queued checkpoint per resident chunk even after this threshold. Deferred compaction of an evicted chunk uses the bounded queue. |
 | `--cache-max-bytes` | `0` | Shared cache limit in bytes across all tables, beside `--max-loaded-chunks`; `0` sets none. |
 | `--min-free-disk-bytes` | `0` | Data writes answer `DISK_FULL` while the file system of `--data-dir` has fewer bytes available; `0` turns the check off. |
 | `--disk-check-ms` | `1000` | 1–86400000 ms between samples of free space and of the files of tables with `max_disk_bytes`. |
+| `--shared-durability-segment-bytes` | `16777216` | Per-segment rotation target in bytes, `1048576`–`67108864`. Tables using shared durability without `max_disk_bytes` reserve this much disk per newly prepared segment. A new table normally reserves 16 MiB, and rotation can hold two reservations at once. Quota-limited tables grow segments from header size. Changing the flag applies the target on the next writer open and affects the size of subsequent reservations. |
 
 To size `--max-loaded-chunks`, divide the server's resident memory growth after a warm-up with your own data and durability mode by `chunkdb_loaded_chunks` from SHOW METRICS.
 The resident memory sample includes open WAL streams and memory retained by the allocator. Larger chunks, more or wider columns and variable values can increase the cost per chunk. See [Performance](PERFORMANCE.md#your-workload).

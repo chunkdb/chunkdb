@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -11,6 +12,7 @@
 namespace chunkdb {
 
 struct DataDirManifest;
+struct DirectoryLogEntry;
 struct DirectoryLogCatalogGenesis;
 class ReplicationDirectoryLog;
 class ReplicationGenesis;
@@ -28,6 +30,11 @@ struct ManagedCatalogEntry {
 };
 
 [[nodiscard]] std::vector<std::uint8_t> EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry);
+
+// Before committing a received suffix, verify the supported payloads and
+// continuity from the already confirmed live cut under startup admission.
+void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataDirManifest& manifest,
+    std::span<const DirectoryLogEntry> entries);
 
 // Startup owns the exclusive member lock and has not opened client or peer
 // service. Verify-only admission performs the same checks without mutation.

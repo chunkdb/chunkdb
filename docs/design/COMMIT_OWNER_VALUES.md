@@ -85,7 +85,7 @@ Classes are distinct even when they retain the same group and coordinate.
 | Current producer, 1 | Coverage key 41, seven zero bytes | Exact coverage value and changed target ordinal |
 | Covered member, 2 | Coverage key 41, seven zero bytes | Exact coverage value, its committed covered set and target ordinal |
 | Rollback anchor, 3 | Dependent group identity 16, source ordinal u64, 24 zero bytes | Exact dependent decision/member incarnation and bound earlier anchor |
-| Feed history, 4 | Selected feed-root SHA 32, source edge ordinal u64, eight zero bytes | Exact checked CKSL epoch/slot context and complete retained archive/group witness |
+| Feed history, 4 | Selected CKSL SHA 32, slot ordinal u64, eight zero bytes | Exact checked CKSL epoch/slot context and complete retained archive/group witness |
 | Retained ID, 5 | Length-delimited principal/ID key SHA 32, 16 zero bytes | Exact selected CKID generation, entry extent and raw binding |
 | Recovery transition, 6 | Plan/provenance SHA 32, participant ordinal u64, eight zero bytes | Exact checked replacement-plan or restore-provenance context |
 
@@ -93,7 +93,7 @@ Each edge binds its complete target group identity and decision SHA, derived key
 Source locators and full target bindings are checked separately from the key hash.
 A duplicate key or a colliding key with a different typed source is damage, never an overwrite or merged owner.
 Native closure must prove every selected edge has its actual source and every actual source owner appears in the selected commitment.
-Feed admission depends on complete checked slot records, retained archive framing and group witnesses, not a slot name or watermark alone.
+The feed ordinal is the zero-based position in the serialized CKSL slot records. The record at that position must have the edge's slot name. The archive frame separately binds the target decision's member ordinal. Feed admission also checks the retained archive framing and group witnesses.
 Transition/provenance admission depends on their complete checked payloads and original/destination mappings; unsupported native sources refuse.
 No source reference may form a recursive raw-hash dependency on its selecting root or containing value.
 The selected cut commits explicit acyclic edges, while newer admitted decisions and the current checked PENDING plan remain additional implicit owners until processed or completed.
@@ -131,8 +131,8 @@ Internal recovery reads the selected name through the pinned native owner direct
 
 ## Remaining native admission and tests
 
-The native closure still needs pinned complete source reads, streamed journal/seal/ID admission, complete tree traversal and both-direction owner joins.
-Its original table/schema inventory, full WAL discovery, rollback planning, pending replacement and restore provenance remain separate prerequisites.
+The [joined recovery pass](COMMIT_GROUP_COORDINATOR.md#recovery-inputs) consumes these values for managed checkpoints, rollback and feed edges, retained IDs and observations.
+Native transition participants and history-only epoch inventories still need checked payloads and artifact readers. Whole-group rollback planning and crash-safe replacement also remain separate prerequisites.
 No constructor ticket, writer permit or recovery capability can be constructed from these codec results.
 
 Tests cover golden layouts, both dimensions and negative coordinates, every truncation cut, appended bytes, reserved fields, unknown kinds, checksums and wrong scope/generation/key bindings.

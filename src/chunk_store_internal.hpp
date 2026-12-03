@@ -65,6 +65,26 @@ struct WalDurabilityTiming {
     std::atomic<std::uint64_t> shared_rotations{0U};
 };
 
+class ScopedIoPhaseTimer {
+public:
+    explicit ScopedIoPhaseTimer(std::atomic<std::uint64_t>* total) noexcept : total_(total) {
+        if (total_) started_ = std::chrono::steady_clock::now();
+    }
+    ~ScopedIoPhaseTimer() {
+        if (total_) {
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started_).count();
+            total_->fetch_add(static_cast<std::uint64_t>(us), std::memory_order_relaxed);
+        }
+    }
+    ScopedIoPhaseTimer(const ScopedIoPhaseTimer&) = delete;
+    ScopedIoPhaseTimer& operator=(const ScopedIoPhaseTimer&) = delete;
+
+private:
+    std::atomic<std::uint64_t>* total_;
+    std::chrono::steady_clock::time_point started_{};
+};
+
 // Called inside a handler: names the exception being handled.
 [[nodiscard]] inline std::string CurrentExceptionMessage() {
     try {

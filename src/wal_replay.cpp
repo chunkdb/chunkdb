@@ -849,7 +849,8 @@ void wal_detail::ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const
 
 CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked) {
+    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked,
+    const CommitGroupWalBoundaryVisitor& visit_boundary) {
     const auto& geometry = schema.geometry();
     const auto& header = source.Header();
     const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
@@ -867,6 +868,7 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
         return {CommitGroupWalEnd::kInterruptedCreation, 0U, prefix.Finish()};
     }
     prefix.Update(std::span(header).first(header_bytes));
+    if (visit_boundary) visit_boundary(header_bytes, prefix);
 
     const FeatureFlags file_features{
         .incompat = ReadLe32(header, 16U),
@@ -917,13 +919,14 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
         const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
         prefix.Update(raw);
         if (visit_checked)
-            visit_checked(offset, frame.revision, ReadLe16(window.bytes, window.offset + 20U));
+            visit_checked(offset, frame.revision, ReadLe16(window.bytes, window.offset + 20U), frame.schema_version);
         if (frame.group) {
             visit({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *frame.group,
                 .revision = frame.revision, .commit_time_ms = frame.commit_time_ms, .schema_version = frame.schema_version,
                 .offset = offset, .bytes = frame.size, .sha256 = crypto::Sha256Of(raw)});
         }
         offset += frame.size;
+        if (visit_boundary) visit_boundary(offset, prefix);
     }
     return {CommitGroupWalEnd::kComplete, offset, prefix.Finish()};
 }

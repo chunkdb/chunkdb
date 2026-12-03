@@ -34,6 +34,7 @@
 #include "scram.hpp"
 #include "secret_file.hpp"
 #include "replication_group.hpp"
+#include "replication_receiver.hpp"
 #include "user_registry.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
@@ -132,10 +133,15 @@ void PrintUsage() {
         << "      (also CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD).\n"
         << "  --data-dir <path>\n"
         << "  --print-replication-genesis\n"
-        << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
         << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
+        << "  --replication-catch-up-from <member> --replication-catch-up-term <term>\n"
+        << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
+        << "  --replication-catch-up-timeout-ms <ms>\n"
+        << "      Fetch the pinned member's committed catalog log before serving reads.\n"
+        << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
+        << "      Convert the stopped directory's shared-log tables to native WAL before printing genesis.\n"
         << "  --read-only\n"
         << "      Serve a live directory or a completed backup with data changes disabled.\n"
         << "      A live directory requires a shared serving lease.\n"
@@ -165,6 +171,8 @@ void PrintUsage() {
         << "  --max-loaded-chunks <n>\n"
         << "  --max-open-wal-streams <n>\n"
         << "  --background-maintenance\n"
+        << "  --foreground-relaxed-checkpoints\n"
+        << "      Run due relaxed checkpoints on the calling thread. Default: background.\n"
         << "  --maintenance-workers <n>\n"
         << "  --background-checkpoint-queue-limit <n>\n"
         << "  --listen-uri <chunk://host:port/>\n"
@@ -185,6 +193,7 @@ int main(int argc, char** argv) {
         chunkdb::WalArchiveConfig wal_archive;
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
+        chunkdb::ReplicationCatchUpOptions catch_up;
         bool print_replication_genesis = false;
         bool convert_shared_logs = false;
         std::optional<bool> shared_durability_log_for_new_tables;
@@ -194,6 +203,7 @@ int main(int argc, char** argv) {
 
         store_config.data_dir = "data";
         store_config.durability_mode = chunkdb::DurabilityMode::kRelaxed;
+        store_config.background_relaxed_checkpoints = true;
         store_config.checkpoint_update_interval = 256;
         store_config.checkpoint_wal_bytes = 1024 * 1024;
 
@@ -337,14 +347,29 @@ int main(int argc, char** argv) {
                 store_config.data_dir = require_value("--data-dir");
             } else if (arg == "--print-replication-genesis") {
                 print_replication_genesis = true;
-            } else if (arg == "--convert-shared-durability-log") {
-                convert_shared_logs = true;
             } else if (arg == "--replication-bootstrap") {
                 replication_bootstrap = require_value("--replication-bootstrap");
                 if (replication_bootstrap.empty()) throw std::invalid_argument("--replication-bootstrap must not be empty");
             } else if (arg == "--replication-member") {
                 replication_member = require_value("--replication-member");
                 if (replication_member.empty()) throw std::invalid_argument("--replication-member must not be empty");
+            } else if (arg == "--replication-catch-up-from") {
+                catch_up.source = require_value("--replication-catch-up-from");
+                chunkdb::RequireValidTableName(catch_up.source);
+            } else if (arg == "--replication-catch-up-term") {
+                catch_up.term = chunkdb::ParseBounded<std::uint64_t>(require_value("--replication-catch-up-term"),
+                    "--replication-catch-up-term", 1U, std::numeric_limits<std::uint64_t>::max());
+            } else if (arg == "--replication-catch-up-timeout-ms") {
+                catch_up.timeout = std::chrono::milliseconds(number(1U, 3600000U));
+            } else if (arg == "--replication-peer-password-file") {
+                catch_up.password_file = require_value("--replication-peer-password-file");
+                if (catch_up.password_file.empty())
+                    throw std::invalid_argument("--replication-peer-password-file must not be empty");
+            } else if (arg == "--replication-peer-ca-file") {
+                catch_up.ca_file = require_value("--replication-peer-ca-file");
+                if (catch_up.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
+            } else if (arg == "--convert-shared-durability-log") {
+                convert_shared_logs = true;
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
             } else if (arg == "--shared-durability-log") {
@@ -391,6 +416,8 @@ int main(int argc, char** argv) {
                 option_fields |= chunkdb::kOptionFieldCheckpointCompression;
             } else if (arg == "--background-maintenance") {
                 store_config.background_maintenance = true;
+            } else if (arg == "--foreground-relaxed-checkpoints") {
+                store_config.background_relaxed_checkpoints = false;
             } else if (arg == "--maintenance-workers") {
                 store_config.maintenance_workers = number();
             } else if (arg == "--background-checkpoint-queue-limit") {
@@ -424,11 +451,16 @@ int main(int argc, char** argv) {
         chunkdb::SetLogLevel(log_level);
 
         engine_config.require_auth = auth_mode == "scram";
+        const bool receive_replication = !catch_up.source.empty() || catch_up.term != 0U ||
+            !catch_up.password_file.empty() || !catch_up.ca_file.empty() || catch_up.timeout.has_value();
+        if (receive_replication && (catch_up.source.empty() || catch_up.term == 0U || catch_up.password_file.empty()))
+            throw std::invalid_argument("replication catch-up requires a source member, term and peer password file");
         if (convert_shared_logs && !print_replication_genesis)
             throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");
         if (convert_shared_logs && store_config.access_mode == chunkdb::AccessMode::kReadOnly)
             throw std::invalid_argument("--convert-shared-durability-log requires write access");
         if (print_replication_genesis) {
+            if (receive_replication) throw std::invalid_argument("print the replication genesis before catch-up");
             if (!replication_bootstrap.empty() || !replication_member.empty())
                 throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
             chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
@@ -440,6 +472,8 @@ int main(int argc, char** argv) {
         // users yet.
         std::optional<std::pair<std::string, chunkdb::scram::Verifier>> first_admin;
         const bool read_only = store_config.access_mode == chunkdb::AccessMode::kReadOnly;
+        if (read_only && receive_replication)
+            throw std::invalid_argument("replication catch-up requires the exclusive writer lock");
         if (read_only && engine_config.require_auth &&
             !std::filesystem::exists(store_config.data_dir / chunkdb::kUsersFileName)) {
             throw std::invalid_argument(
@@ -594,6 +628,7 @@ int main(int argc, char** argv) {
             store_config);
 
         auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(store_config, option_fields);
+        catalog_config.prime_relaxed_clock = true;
         if (shared_durability_log_for_new_tables.has_value())
             catalog_config.shared_durability_log_for_new_tables = *shared_durability_log_for_new_tables;
         catalog_config.feed_buffer_bytes = server_config.feed_buffer_bytes;
@@ -603,6 +638,16 @@ int main(int argc, char** argv) {
         catalog_config.wal_archive = wal_archive;
         catalog_config.replication_bootstrap = std::move(replication_bootstrap);
         catalog_config.replication_member = std::move(replication_member);
+        if (receive_replication) {
+#ifndef _WIN32
+            // Outgoing TLS also needs the usual broken-pipe handling before
+            // the listener and signal watcher have started.
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            catalog_config.replication_startup_fetch = [&](const auto& membership, const auto& log) {
+                return chunkdb::FetchReplicationSuffix(catch_up, membership, log);
+            };
+        }
         std::shared_ptr<ssl_ctx_st> prepared_tls;
         catalog_config.replication_transport_check = [&] {
             if (!engine_config.require_auth || !server_config.tls_enabled)

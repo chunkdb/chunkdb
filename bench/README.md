@@ -63,6 +63,7 @@ A spawned run also reports `server_close_s`, the time from stopping the server u
 If a measured client fails, the benchmark prints the collected system counters with the error on stderr and exits with status 1.
 `process_*` comes from `getrusage` on POSIX and includes byte counters from `/proc/self/io` on Linux.
 On Linux, `threads_*` sums the benchmark process's threads alive at both snapshots, with off-CPU time including idle waits and `threads_blkio_s` requiring `kernel.task_delayacct=1`.
+The `maintenance_threads_*` subset reports the count, CPU and runnable wait time of named shared maintenance workers observed at both snapshots.
 Process and thread counters include the server in spawn mode and cover the benchmark client process in external mode.
 On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover the host running the benchmark, with disk counters reported for devices with activity in the window.
 `engine_*` covers the spawned store's checkpoints, evictions, WAL batch flushes and barriers, completed foreground and background version clock ceiling writes and their time, and the time each writer spent obtaining a ceiling at the limit, including failed attempts.
@@ -70,6 +71,9 @@ On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover 
 `engine_wal_changed_writes_per_sync` divides the mutations whose ordinary WAL batches reached durability (`engine_wal_batch_synced_updates`) by their durability operations (`engine_wal_batch_syncs`). One operation covers a native WAL file sync and any required new-file directory sync, or one shared redo group containing an ordinary write. The counters exclude coverage-only groups, unsynced appends, barriers syncing previously appended WAL bytes, transaction appends and checkpoint image syncs. No-op requests contribute no mutations. The ratio is omitted when engine counters are unavailable or no counted sync completed.
 
 Spawned benchmarks use the server's WAL default. Eligible `fsync-wal` tables use the shared log. Pass `--shared-durability-log` to select it explicitly or `--no-shared-durability-log` for a native WAL control. `--shared-durability-segment-bytes` changes the segment target from 16 MiB. With `--system-stats`, add `--wal-durability-timing` to report successful ordinary sync calls and total sync time, plus shared groups, writes, append time, queue wait, bytes and rotations. Use separate runs for these diagnostics so the timing clock reads stay outside the throughput comparison. [Counter definitions and paired commands](../docs/design/WAL_FLUSH_SHARING.md#remeasurement)
+
+Spawned runs with `--system-stats` time checkpoint attempts using `engine_inline_checkpoint_s` and `engine_background_checkpoint_s`. The latter counts work using the maintenance checkpoint path. `engine_background_checkpoint_attempts` counts attempts when they start and `engine_background_checkpoints` counts successful completions. `engine_checkpoint_publish_wait_s` is the time those attempts spent acquiring the publication lock.
+`engine_wal_batch_flush_s` measures nonempty batch drains and includes `engine_wal_batch_append_s`, which covers writing and flushing bytes through stdio or the Windows file stream before any requested durability sync. Times sum across threads, include failed attempts and are charged when each phase ends.
 `requests_over_100ms` counts requests of 100 ms or more, and `requests_over_100ms_s` sums their latencies.
 `sampler_max_gap_ms` is the longest interval between wakes of a 10 ms timer thread, including the intervals from the initial snapshot to its first wake and from its last wake to the end of sampling.
 
@@ -84,6 +88,32 @@ The process total includes benchmark overhead and any failed-login client work d
 When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
 
 See [artifact formats](artifacts/README.md) for stored results.
+
+### Relaxed world latency budget
+
+Run on the paired benchmark machine with `TMPDIR` on the filesystem being measured. Start with an identical-binary noise floor, then compare the two builds with the same window and profile settings. The comparator saves the raw reports and fails if any candidate run exceeds 100 ms. The noise floor applies that limit to both sides and is retained even if it exceeds the limit.
+
+```bash
+export TMPDIR=/path/on/benchmark-volume
+build/chunkdb_budget_compare before/build before/build --noise-floor --window-id WINDOW \
+  --profiles relaxed-world-tail,relaxed-world-sustained --runs 12 --json noise.json
+build/chunkdb_budget_compare before/build after/build --noise-reference noise.json --window-id WINDOW \
+  --profiles relaxed-world-tail,relaxed-world-sustained --runs 12 --json latency.json --markdown latency.md
+```
+
+`relaxed-world-tail` reproduces the 200,000-request workload. `relaxed-world-sustained` runs 1,600,000 requests to cross the candidate's first reserved ceiling after warm-up. Both use 16 clients and workers, and the sustained profile requires a completed revision extension inside each measured window.
+
+The spawned server uses background checkpoints by default for relaxed tables. On the world workload, check that `engine_inline_checkpoint_s` is near zero, and use `engine_background_checkpoint_s` and `engine_background_checkpoints` to track moved work. Repeat the same command with `--foreground-relaxed-checkpoints` on the same build to isolate scheduling. The report records the selected policy as `background_relaxed_checkpoints`.
+
+For diagnosis, capture every request with the command below. `slow_request_storage` reports the operation and the pre-execution, execution and reply phases for sampled requests of at least 100 ms. The execution breakdown charges nested storage phases only once. A server stage can begin before the client's send returns, so that cross-thread interval is signed. `storage_phase_totals_us` sums each storage phase across all execution samples, including requests under 100 ms.
+
+```bash
+build/chunkdb_server_bench --server-mode spawn --port 0 --tests world --keyspace 2048 \
+  --clients 16 --server-workers 16 --pipeline 1 --durability-mode relaxed \
+  --requests 200000 --system-stats --report-cpu --request-timing 1 --output json
+```
+
+To isolate scheduling cost, alternate the same binary with and without `--foreground-relaxed-checkpoints`. Use the same seeds and omit `--request-timing` and `--system-stats` for the throughput pairs. Repeat separately with system stats for worker CPU, then with identical request sampling for storage lock waits.
 
 ## WAL archive
 
@@ -163,7 +193,7 @@ Latency percentiles use linear interpolation between sorted samples at rank `(n 
 `chunkdb_maintenance_bench --data-dir NEW_PATH` runs separate 1, 100 and 1,000 table cases with background maintenance enabled.
 `--tables N` selects one case, `--requests N` sets its write count, and `--maintenance-workers N` sets the shared pool size.
 `--flushes N` sets the number of timed barriers after one write to every table and of timed barriers with nothing to sync.
-`--background-maintenance off` measures the default server configuration, where only barriers use the pool.
+`--background-maintenance off` measures the standalone driver's foreground checkpoint configuration. Its barriers still use the pool.
 The defaults are 200,000 writes, 20 flushes and two workers.
 Record the hardware, operating system and `chunkdb_maintenance_bench` command. Run one `--tables` case per process to measure each case's memory use independently.
 The executable creates only a new data-directory path and leaves its data for inspection.

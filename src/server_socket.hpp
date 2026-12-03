@@ -81,11 +81,6 @@ std::string PeerEndpointForSocket(SocketHandle socket_fd);
 // A configuration error alone is not evidence that the client has closed.
 bool SocketTimeoutFailureIsPeerClose(SocketHandle socket_fd, int socket_error_code);
 
-bool PendingClientExpired(
-    std::chrono::steady_clock::time_point accepted_at,
-    std::chrono::steady_clock::time_point now,
-    std::size_t timeout_ms);
-
 bool SetSocketNonBlocking(
     SocketHandle socket_fd,
     bool enabled,

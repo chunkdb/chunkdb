@@ -1,6 +1,10 @@
 #include "server_bench_system.hpp"
 #include "server_bench_cpu.hpp"
 
+#ifdef __linux__
+#include "maintenance_pool.hpp"
+#endif
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -109,13 +113,15 @@ void ReadProcessIo(SystemSample* sample) {
 struct ThreadStat {
     std::uint64_t start_ticks = 0U;
     std::optional<double> blkio_s{};
+    bool maintenance = false;
 };
 
 std::optional<ThreadStat> ReadThreadStat(const std::filesystem::path& path, double ticks) {
     const auto stat = ReadText(path);
     if (!stat) return std::nullopt;
+    const auto open = stat->find('(');
     const auto paren = stat->rfind(')');
-    if (paren == std::string::npos) return std::nullopt;
+    if (open == std::string::npos || paren == std::string::npos || open >= paren) return std::nullopt;
     const auto fields = Words(std::string_view(*stat).substr(paren + 1U));
     // The remaining fields begin at field 3. Fields 22 and 42 are the
     // thread's start time and block I/O delay, both in clock ticks.
@@ -124,6 +130,7 @@ std::optional<ThreadStat> ReadThreadStat(const std::filesystem::path& path, doub
     ThreadStat result;
     const auto parsed = std::from_chars(start.data(), start.data() + start.size(), result.start_ticks);
     if (parsed.ec != std::errc{} || parsed.ptr != start.data() + start.size()) return std::nullopt;
+    result.maintenance = std::string_view(*stat).substr(open + 1U, paren - open - 1U) == kMaintenanceThreadName;
     if (fields.size() > 39U) result.blkio_s = Number(fields[39]) / ticks;
     return result;
 }
@@ -164,6 +171,7 @@ std::optional<SystemSample::Thread> ReadThreadTiming(const std::filesystem::path
         .runqueue_s = Number(times[1]) / 1e9,
         .blkio_s = after->blkio_s.value_or(0.0),
         .start_ticks = after->start_ticks,
+        .maintenance = before->maintenance && after->maintenance,
     };
 }
 
@@ -267,6 +275,7 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
     auto& c = sample->counters;
     c.emplace_back("engine_checkpoints", static_cast<double>(e.checkpoints));
     c.emplace_back("engine_background_checkpoints", static_cast<double>(e.background_checkpoints));
+    c.emplace_back("engine_background_checkpoint_attempts", static_cast<double>(e.background_checkpoint_attempts));
     c.emplace_back("engine_evictions", static_cast<double>(e.evictions));
     c.emplace_back("engine_wal_batch_flushes", static_cast<double>(e.wal_batch_flushes));
     c.emplace_back("engine_wal_batch_syncs", static_cast<double>(e.wal_batch_syncs));
@@ -286,6 +295,11 @@ void ReadEngine(const SystemWindow::EngineStats& engine, SystemSample* sample) {
     c.emplace_back("engine_version_clock_extensions", static_cast<double>(e.version_clock_extensions));
     c.emplace_back("engine_version_clock_extension_s", static_cast<double>(e.version_clock_extension_us) / 1e6);
     c.emplace_back("engine_version_clock_wait_s", static_cast<double>(e.version_clock_wait_us) / 1e6);
+    c.emplace_back("engine_inline_checkpoint_s", static_cast<double>(e.inline_checkpoint_us) / 1e6);
+    c.emplace_back("engine_background_checkpoint_s", static_cast<double>(e.background_checkpoint_us) / 1e6);
+    c.emplace_back("engine_checkpoint_publish_wait_s", static_cast<double>(e.checkpoint_publish_wait_us) / 1e6);
+    c.emplace_back("engine_wal_batch_flush_s", static_cast<double>(e.wal_batch_flush_us) / 1e6);
+    c.emplace_back("engine_wal_batch_append_s", static_cast<double>(e.wal_batch_append_us) / 1e6);
 }
 
 SystemSample Read(const SystemWindow::EngineStats& engine) {
@@ -476,7 +490,9 @@ std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
         // Threads alive at both ends of the window; off-CPU time includes
         // idle waits for work as well as lock and I/O waits.
         std::size_t measured = 0;
+        std::size_t maintenance_measured = 0;
         double cpu_s = 0.0, runqueue_s = 0.0, blkio_s = 0.0, off_cpu_s = 0.0;
+        double maintenance_cpu_s = 0.0, maintenance_runqueue_s = 0.0;
         for (const auto& [tid, thread] : end.threads) {
             const auto before = std::find_if(start.threads.begin(), start.threads.end(), [&](const auto& entry) {
                 return entry.first == tid && entry.second.start_ticks == thread.start_ticks;
@@ -489,12 +505,20 @@ std::vector<std::pair<std::string, std::string>> SystemStatsBetween(
             runqueue_s += runqueue;
             blkio_s += thread.blkio_s - before->second.blkio_s;
             off_cpu_s += std::max(0.0, window_s - cpu - runqueue);
+            if (thread.maintenance && before->second.maintenance) {
+                ++maintenance_measured;
+                maintenance_cpu_s += cpu;
+                maintenance_runqueue_s += runqueue;
+            }
         }
         add("threads_measured", static_cast<double>(measured));
         add("threads_cpu_s", cpu_s);
         add("threads_runqueue_s", runqueue_s);
         add("threads_off_cpu_s", off_cpu_s);
         add("threads_blkio_s", blkio_s);
+        add("maintenance_threads_measured", static_cast<double>(maintenance_measured));
+        add("maintenance_threads_cpu_s", maintenance_cpu_s);
+        add("maintenance_threads_runqueue_s", maintenance_runqueue_s);
     }
     return out;
 }

@@ -8,6 +8,7 @@ A table with `shared_durability_log` owns checked redo segments under `.chunkdb.
 
 While offline genesis conversion is publishing a native WAL cut, `chunkdb.native-wal.pending` holds the checked replacement table manifest. The decision is retired after the native manifest is durable and log removal has been synced. [Native WAL conversion](storage-format/shared-durability-log.md#native-wal-conversion)
 See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQL](CQL.md), and [backup](BACKUP.md) for their user-visible contracts.
+See [Live-WAL recovery](storage-format/wal-recovery.md) for checkpoint replay, including WALs awaiting a background checkpoint, and how the relaxed server durably reserves revisions before the recovery session.
 
 ## Contents
 
@@ -31,7 +32,7 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="coordinate-index-and-tombstones"></a>[Coordinate index and tombstones](storage-format/coordinate-index.md)
 - <a name="secondary-indexes"></a>[Secondary index definitions, run encoding and read-only admission](storage-format/secondary-indexes.md)
 - <a name="conditional-and-transaction-intents"></a>[Conditional and transaction intents](storage-format/transaction-intents.md)
-- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage) · [Retained-ID ownership](storage-format/commit-group-owner.md#retained-id-ownership)
+- <a name="commit-group-owner"></a>[Commit group owner](storage-format/commit-group-owner.md) · [Transaction counter](storage-format/commit-group-owner.md#transaction-counter) · [Observation proofs](storage-format/commit-group-owner.md#observation-proofs) · [Checkpoint coverage](storage-format/commit-group-owner.md#checkpoint-coverage) · [Rollback proofs](storage-format/commit-group-owner.md#native-rollback-proofs) · [Rollback and feed ownership](storage-format/commit-group-owner.md#additional-owner-sources) · [Retained-ID ownership](storage-format/commit-group-owner.md#retained-id-ownership)
 - <a name="feed-slots-and-archives"></a>[Feed slots and archives](storage-format/feed-slots.md)
 - [Durable slot frontier publication](storage-format/feed-slots.md#durable-frontier-publication)
 - [Slot record publication, deferred ACK retention and recovery](durability/slot-handoffs.md#periodic-acks)
@@ -45,6 +46,6 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - <a name="checkpoint-and-verification-boundaries"></a>[Checkpoint and verification boundaries](storage-format/verification.md)
 - [Shared durability log, segment rotation and retirement](storage-format/shared-durability-log.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
-- [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch](protocol/replication-group.md#fetch-committed-log-entries)
+- [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch and startup catch-up](protocol/replication-group.md#fetch-committed-log-entries)
 - [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

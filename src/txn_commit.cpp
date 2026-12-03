@@ -618,24 +618,36 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     locks.held.reserve(targets.size());
     ReserveThreadChunkLocks(targets.size());
     const auto stop = StatementStopToken();
-    for (const auto& target : targets) {
-        const bool exclusive = target.write != kNoWrite || target.sparse_write;
-        auto& mutex = target.chunk->mutex;
-        const bool locked = exclusive ? mutex.lock_until(snapshot.deadline_, stop)
-                                      : mutex.lock_shared_until(snapshot.deadline_, stop);
-        if (!locked) {
-            CheckStatementCancellation();
-            throw TransactionConflictError(TxnConflictReason::kDuration,
-                "the transaction's duration limit passed while waiting for a chunk lock");
+    for (;;) {
+        bool waited_for_queue = false;
+        for (const auto& target : targets) {
+            const bool exclusive = target.write != kNoWrite || target.sparse_write;
+            auto& mutex = target.chunk->mutex;
+            const bool locked = exclusive ? mutex.lock_until(snapshot.deadline_, stop)
+                                          : mutex.lock_shared_until(snapshot.deadline_, stop);
+            if (!locked) {
+                CheckStatementCancellation();
+                throw TransactionConflictError(TxnConflictReason::kDuration,
+                    "the transaction's duration limit passed while waiting for a chunk lock");
+            }
+            if (exclusive) {
+                std::unique_lock files(mutex, std::adopt_lock);
+                // A transaction writes the chunk's WAL itself.
+                AwaitStatementChunkFilesLocked(files, *target.chunk, snapshot.deadline_);
+                if (QueuedCheckpointBlocksLocked(*target.chunk)) {
+                    // The same worker may first need an earlier chunk in
+                    // this lock set. Reacquire in order before validation.
+                    locks.Release();
+                    AwaitQueuedCheckpointLocked(files, target.coord, *target.chunk, snapshot.deadline_);
+                    waited_for_queue = true;
+                    break;
+                }
+                (void)files.release();
+            }
+            locks.held.emplace_back(target.chunk.get(), exclusive);
+            NoteThreadHoldsChunkLock(target.chunk.get());
         }
-        if (exclusive) {
-            std::unique_lock files(mutex, std::adopt_lock);
-            // A transaction writes the chunk's WAL itself.
-            AwaitStatementChunkFilesLocked(files, *target.chunk, snapshot.deadline_);
-            (void)files.release();
-        }
-        locks.held.emplace_back(target.chunk.get(), exclusive);
-        NoteThreadHoldsChunkLock(target.chunk.get());
+        if (!waited_for_queue) break;
     }
 
     ThrowIfDurabilityPoisoned();
@@ -818,6 +830,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         }
         if (changes.empty()) throw std::logic_error("a transaction's message has no written chunk");
     }
+
+    if (BackgroundRelaxedCheckpoints())
+        for (const auto& change : changes)
+            CheckChunkCheckpointFailureLocked(change.target->coord, change.target->chunk);
 
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     if (replicated != nullptr) ReserveReplicatedRevision(replicated->revision);
@@ -1228,14 +1244,14 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         try {
             const auto& chunk = change.target->chunk;
             std::unique_lock lock(chunk->mutex);
-            AwaitChunkFilesLocked(lock, *chunk);
+            if (!BackgroundRelaxedCheckpoints()) AwaitChunkFilesLocked(lock, *chunk);
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_AFTER_COMMIT_THROW_ONCE")) {
                 // Not a std::exception: whatever is thrown is contained.
                 throw 86;
             }
             MaybeCheckpointChunk(change.target->coord, chunk, flush_indexes);
         } catch (...) {
-            log_contained("transaction committed in WAL but inline checkpoint failed; retaining WAL for retry", version);
+            log_contained("transaction committed in WAL but checkpoint handling failed; retaining WAL for retry", version);
         }
     }
     return version;

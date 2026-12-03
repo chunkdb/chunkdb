@@ -37,6 +37,9 @@ class WalArchiver;
 
 struct StoreManifest;
 class ReplicationGroup;
+class ReplicationDirectoryLog;
+struct ReplicationMembership;
+struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
@@ -151,10 +154,16 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    // Fetches a checked committed suffix under exclusive startup admission.
+    std::function<std::vector<DirectoryLogEntry>(
+        const ReplicationMembership&, const ReplicationDirectoryLog&)> replication_startup_fetch{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = true;
     bool measure_wal_durability = false;
+    bool prime_relaxed_clock = false;
+    bool measure_io_phases = false;
+    std::optional<bool> background_relaxed_checkpoints{};
     std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
 };
 

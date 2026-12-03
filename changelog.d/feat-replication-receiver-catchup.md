@@ -1,0 +1,2 @@
+- Allow fenced replication group members to catch up retained committed catalog entries from a pinned peer before serving reads, with a single transfer deadline and support for peer statement rate limits. (#155)
+- Allocate per-user statement history as users spend admission credits, so opening a user registry does not reserve every user's configured limit in memory. (#155)

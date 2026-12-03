@@ -10,6 +10,8 @@ A shared-log rotation can retry with a header-only successor when preparation of
 
 Offline genesis conversion recovers each marked table, completes native WAL barriers and durably checkpoints every live chunk. It syncs retained WALs in native form and closes the shared writer before recording its conversion decision. The native manifest and its directory are durable before the shared log can be removed. The decision remains through the durable removal, so another conversion invocation can resume after an interruption. [Native WAL conversion format](storage-format/shared-durability-log.md#native-wal-conversion)
 
+The server runs due relaxed checkpoints on maintenance workers by default. Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
 ## Contents
@@ -17,12 +19,12 @@ To save a [backup stream](durability/backup-and-name-changes.md), the receiver n
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
 - [Message durability](durability/messages.md)
 - [Write tag durability](durability/write-tags.md)
-- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery) · [Retained-ID ownership](durability/transaction-inputs.md#retained-id-ownership)
+- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery) · [Retained-ID ownership](durability/transaction-inputs.md#retained-id-ownership) · [Joined recovery evidence](durability/transaction-inputs.md#joined-recovery-evidence)
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
 - [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
-- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and peer fetch](durability/replication-group.md)
+- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and startup catch-up](durability/replication-group.md)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)

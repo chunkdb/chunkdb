@@ -44,6 +44,7 @@ struct Args {
     bool pipeline_burst = false;
     // Spawned depth-one benchmark: one timing sample per N requests per client.
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     std::size_t requests = 5000;
@@ -110,6 +111,8 @@ struct Args {
     std::string tls_ca_file{};
     bool create_default = false;
     bool show_help = false;
+    bool background_maintenance = false;
+    bool foreground_relaxed_checkpoints = false;
 };
 
 struct RequestStageResult {
@@ -117,6 +120,7 @@ struct RequestStageResult {
     std::size_t samples = 0U;
     double p50_us = 0.0;
     double p99_us = 0.0;
+    double max_us = 0.0;
 };
 
 struct WatchWriteDelivery {
@@ -155,6 +159,15 @@ struct WatcherResult {
     double slot_create_ms = 0.0;
     // Opt-in delivery counters, in both human and JSON reports.
     std::vector<std::pair<std::string, std::uint64_t>> delivery_stats{};
+};
+
+struct SlowRequestStorage {
+    std::size_t client = 0U;
+    std::size_t request = 0U;
+    double latency_us = 0.0;
+    double execution_us = 0.0;
+    std::string kind{};
+    std::vector<std::pair<std::string, double>> phases{};
 };
 
 struct ReceiveSpinReport {
@@ -209,6 +222,8 @@ struct ScenarioResult {
     double latency_max_ms = 0.0;
     std::vector<std::pair<double, double>> percentiles_ms;
     std::vector<RequestStageResult> request_stages{};
+    std::vector<std::pair<std::string, double>> storage_phase_totals_us{};
+    std::vector<SlowRequestStorage> slow_request_storage{};
     std::optional<ReceiveSpinReport> client_recv_spin{};
     std::size_t payload_bytes = 0;
     std::string payload_label;
@@ -226,6 +241,7 @@ struct BenchmarkReport {
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     // The whole spawned-server lifetime, including setup and teardown.
@@ -268,6 +284,8 @@ struct BenchmarkReport {
     // --system-stats in spawn mode: seconds from Stop until the store closed.
     std::optional<double> server_close_s;
     bool report_cpu = false;
+    bool background_maintenance = false;
+    bool background_relaxed_checkpoints = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
     std::size_t request_gap_ms = 0;

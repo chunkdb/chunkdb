@@ -565,6 +565,16 @@ void TestCatalogRotationRetry() {
         test::ScopedTempDir dir("chunkdb-shared-log-catalog-rotation");
         const auto config = Config(dir.path());
         const auto catalog_config = SharedCatalogConfig(config);
+        // The hook outlives the catalog, whose maintenance threads may still call it.
+        std::atomic<unsigned> attempts{0U};
+        std::promise<void> retry_entered, release_retry;
+        auto retry = retry_entered.get_future();
+        auto resume = release_retry.get_future();
+        const std::function<void(BarrierTestPoint)> pause_retry = [&](BarrierTestPoint point) {
+            if (point != BarrierTestPoint::kBeforeLock || attempts.fetch_add(1U) != 1U) return;
+            retry_entered.set_value();
+            resume.wait();
+        };
         {
             SmallSegments small;
             TableCatalog catalog(catalog_config);
@@ -574,15 +584,6 @@ void TestCatalogRotationRetry() {
             const auto log_dir = store.data_dir() / kSharedDurabilityDirectory;
             const auto old = log_dir / kSharedDurabilitySegment;
             const auto original_cut = LoadFile(log_dir / kSharedDurabilitySettled);
-            std::atomic<unsigned> attempts{0U};
-            std::promise<void> retry_entered, release_retry;
-            auto retry = retry_entered.get_future();
-            auto resume = release_retry.get_future();
-            const std::function<void(BarrierTestPoint)> pause_retry = [&](BarrierTestPoint point) {
-                if (point != BarrierTestPoint::kBeforeLock || attempts.fetch_add(1U) != 1U) return;
-                retry_entered.set_value();
-                resume.wait();
-            };
             MaintenanceTurn turns(2U);
             txn_test::ScopedEnv fault(fault_name, "1");
             SetBarrierHookForTests(&pause_retry);
@@ -595,9 +596,9 @@ void TestCatalogRotationRetry() {
             assert(std::filesystem::file_size(old) > old_size);
             release_retry.set_value();
             turns.Wait();
-            SetBarrierHookForTests(nullptr);
             assert(!catalog.Fence("world") && !std::filesystem::exists(old));
         }
+        SetBarrierHookForTests(nullptr);
         TableCatalog reopened(catalog_config);
         const auto lease = reopened.Require("world")->Acquire();
         assert(lease->store().GetBlockBits(0, 0) == kBefore && lease->store().GetBlockBits(4, 0) == kAfter);

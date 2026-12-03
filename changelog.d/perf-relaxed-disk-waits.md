@@ -1,0 +1,5 @@
+- Reserve relaxed server revisions before opening the recovery session and leave more headroom for a slow revision-clock sync. (#437)
+- Run due relaxed checkpoints on maintenance workers by default on the server and in embedded stores with `background_maintenance` enabled. At the per-chunk backlog limit writes wait for queued work or receive the checkpoint error. Backup capture lets writes continue through the WAL. Use `--foreground-relaxed-checkpoints` to opt the server out. (#437)
+- Quiesce table maintenance without draining queued checkpoints. Clean close persists the WAL, and dropping a table discards its queued checkpoints. (#437)
+- Report maintenance worker CPU, background checkpoint starts and request storage timing in the server benchmark. (#437)
+- Defer expiry when index write admission is busy so a shared worker can run the checkpoint an indexed writer is waiting for. (#437)
