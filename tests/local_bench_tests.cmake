@@ -66,8 +66,8 @@ if(MINGW)
     endif()
 endif()
 
-function(check_heap_samples durability warm_streams)
-    execute_process(COMMAND "${LARGE_HEAP_BENCH}" --data-dir "${large}" --cache 8 --repeats 2
+function(check_heap_samples durability warm_streams cache result)
+    execute_process(COMMAND "${LARGE_HEAP_BENCH}" --data-dir "${large}" --cache "${cache}" --repeats 2
         --durability "${durability}" --heap-accounting --max-open-wal-streams 1 --log-level info
         RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
     string(REGEX MATCHALL "[^\r\n]+" rows "${output}")
@@ -77,6 +77,7 @@ function(check_heap_samples durability warm_streams)
     endif()
 
     set(expected_run 0)
+    set(warm_only_path_bytes "")
     foreach(row IN LISTS rows)
         math(EXPR expected_run "${expected_run} + 1")
         string(JSON run GET "${row}" run)
@@ -110,16 +111,22 @@ function(check_heap_samples durability warm_streams)
             string(JSON path_bytes GET "${row}" ${phase} by_tag wal_path live_heap_bytes)
             string(JSON pool_allocations GET "${row}" ${phase} by_tag wal_stream_pool live_allocations)
             string(JSON parent_bytes GET "${row}" ${phase} by_tag wal_parent_cache live_heap_bytes)
-            if(open_wal_streams GREATER 0)
-                if(path_bytes LESS_EQUAL 0 OR pool_allocations LESS 3 OR parent_bytes LESS_EQUAL 0)
-                    message(FATAL_ERROR "Expected tagged WAL allocations with an open stream: ${row}")
+            if(phase STREQUAL "after_load")
+                set(warm_path_bytes "${path_bytes}")
+                if(open_wal_streams GREATER 0)
+                    if(pool_allocations LESS 3 OR parent_bytes LESS_EQUAL 0)
+                        message(FATAL_ERROR "Expected tagged WAL pool and parent allocations: ${row}")
+                    endif()
+                    # The stream object, map node and LRU node must all go away.
+                    math(EXPR closed_pool_limit "${pool_allocations} - 3")
                 endif()
-                # The stream object, map node and LRU node must all go away.
-                math(EXPR closed_pool_limit "${pool_allocations} - 3")
-            elseif(NOT path_bytes EQUAL 0 OR
-                   (phase STREQUAL "after_checkpoint" AND warm_streams GREATER 0 AND
-                    pool_allocations GREATER closed_pool_limit))
-                message(FATAL_ERROR "Closed streams retained tagged WAL paths or pool nodes: ${row}")
+            elseif(phase STREQUAL "after_checkpoint")
+                if(warm_streams GREATER 0 AND pool_allocations GREATER closed_pool_limit)
+                    message(FATAL_ERROR "Closed streams retained tagged WAL pool nodes: ${row}")
+                endif()
+                # Long roots may leave reusable per-thread scratch at both samples.
+                math(EXPR warm_only "${warm_path_bytes} - ${path_bytes}")
+                list(APPEND warm_only_path_bytes "${warm_only}")
             endif()
 
             if(phase STREQUAL "baseline")
@@ -137,15 +144,15 @@ function(check_heap_samples durability warm_streams)
                 set(expected_checkpoints 0)
             else()
                 set(expected_streams 0)
-                set(expected_checkpoints 8)
+                set(expected_checkpoints "${cache}")
             endif()
-            if(NOT loaded_chunks EQUAL 8 OR NOT checkpoints EQUAL expected_checkpoints
+            if(NOT loaded_chunks EQUAL cache OR NOT checkpoints EQUAL expected_checkpoints
                OR NOT open_wal_streams EQUAL expected_streams OR live_heap_bytes LESS_EQUAL baseline_bytes)
                 message(FATAL_ERROR "Unexpected resident chunks, checkpoints or streams at ${phase}: ${row}")
             endif()
 
-            # A denominator of eight gives an exact result with three decimal places.
-            math(EXPR thousandths "(${live_heap_bytes} - ${baseline_bytes}) * 125")
+            # The fixtures use one or eight chunks, so three decimal places suffice.
+            math(EXPR thousandths "(${live_heap_bytes} - ${baseline_bytes}) * 1000 / ${cache}")
             math(EXPR whole "${thousandths} / 1000")
             math(EXPR remainder "${thousandths} % 1000")
             set(fraction "00${remainder}")
@@ -157,10 +164,16 @@ function(check_heap_samples durability warm_streams)
             endif()
         endforeach()
     endforeach()
+    set(${result} "${warm_only_path_bytes}" PARENT_SCOPE)
 endfunction()
 
-check_heap_samples(relaxed 0)
-check_heap_samples(fsync-wal 1)
+check_heap_samples(relaxed 0 8 relaxed_paths)
+check_heap_samples(fsync-wal 1 1 single_paths)
+check_heap_samples(fsync-wal 1 8 retired_paths)
+if(NOT single_paths STREQUAL retired_paths OR NOT single_paths STREQUAL relaxed_paths OR
+   NOT single_paths STREQUAL "0;0")
+    message(FATAL_ERROR "WAL streams or retired chunks retained paths: single=${single_paths}, retired=${retired_paths}")
+endif()
 
 set(failed_heap "${fixture}/failed-heap")
 file(MAKE_DIRECTORY "${failed_heap}")

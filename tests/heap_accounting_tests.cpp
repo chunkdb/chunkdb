@@ -1,16 +1,105 @@
 #include "heap_accounting.hpp"
+#include "bench_data_dir.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "../src/wal_path.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <latch>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace chunkdb::bench {
 
 namespace {
+
+std::uint64_t WalPathAllocations() {
+    return ReadHeapSnapshot().by_tag[static_cast<std::size_t>(HeapTag::kWalPath)].total_allocations;
+}
+
+void CheckNativeWalPath() {
+    const Geometry two_dimensions(GeometryConfig{});
+    const Geometry three_dimensions(GeometryConfig{.dims = 3});
+    const auto root = std::filesystem::temp_directory_path();
+    const auto long_root = root / std::string(600, 'a');
+    const ChunkCoord extreme{std::numeric_limits<std::int64_t>::min(), -20, 91};
+    const auto with_separator = root / "";
+    const ChunkCoord negative{-7, 4};
+    const WalPathBuffer two(with_separator, two_dimensions, negative);
+    const auto expected_two = ChunkWalPath(with_separator, two_dimensions, negative);
+    if (two.name().native() != expected_two.native())
+        throw std::runtime_error("native WAL path diverged for a negative coordinate");
+#ifdef _WIN32
+    const auto narrow_root = with_separator.string();
+    if (two.name(narrow_root, with_separator.native().size()).string() != expected_two.string())
+        throw std::runtime_error("native WAL path changed the pending-sync key");
+#endif
+    const auto expected = ChunkWalPath(long_root, three_dimensions, extreme);
+    const HeapAccountingScope accounting;
+    {
+        const WalPathBuffer first(long_root, three_dimensions, extreme);
+        const WalPathBuffer nested(long_root, three_dimensions, {9, -1, 2});
+        if (first.name().path() != expected ||
+            nested.name().path() != ChunkWalPath(long_root, three_dimensions, {9, -1, 2}))
+            throw std::runtime_error("long or nested 3D native WAL path diverged");
+    }
+    const auto before = WalPathAllocations();
+    const WalPathBuffer reused(long_root, three_dimensions, extreme);
+    if (reused.name().path() != expected || WalPathAllocations() != before)
+        throw std::runtime_error("long WAL path did not reuse overflow storage");
+}
+
+void CheckWalPathAllocations() {
+    const OwnedDataDir directory(WorkspacePath(std::filesystem::temp_directory_path(), "chunkdb-wal-path"));
+    ChunkStore store(StoreConfig{
+        .geometry = {},
+        .data_dir = directory.path(),
+        .durability_mode = DurabilityMode::kFsyncWal,
+        .max_loaded_chunks = 8,
+        .max_open_wal_streams = 1,
+    });
+    const auto second = static_cast<std::int64_t>(store.geometry().config().chunk_width_blocks);
+    const HeapAccountingScope accounting;
+    store.SetBlockBits(0, 0, "1111000011110000");
+    store.SetBlockBits(second, 0, "1111000011110000");
+    const auto before_reopens = WalPathAllocations();
+    const auto opens = store.WalOpenCountForTests();
+    store.SetBlockBits(0, 0, "0000111100001111");
+    store.SetBlockBits(second, 0, "0000111100001111");
+    store.SetBlockBits(0, 0, "1111000011110000");
+    if (WalPathAllocations() != before_reopens || store.WalOpenCountForTests() != opens + 3U ||
+        store.ApproxLoadedChunkCount() != 2U)
+        throw std::runtime_error("alternating resident WALs allocated another path or did not reopen");
+
+    const ChunkCoord conditional_coord{0, 1};
+    auto conditional = store.ReadChunkState(conditional_coord);
+    conditional.payload.front() = 1U;
+    conditional.presence_bitmap.front() = 1U;
+    const auto before_reference = WalPathAllocations();
+    const auto reference = ChunkWalPath(store.data_dir(), store.geometry(), conditional_coord);
+    const auto one_path = WalPathAllocations() - before_reference;
+    if (reference.empty() || one_path == 0)
+        throw std::runtime_error("expected a counted owning WAL path");
+    const auto before_conditional = WalPathAllocations();
+    const auto result = store.WriteChunkState(conditional_coord, std::move(conditional), std::nullopt, true);
+    if (!result.ok || WalPathAllocations() - before_conditional != one_path)
+        throw std::runtime_error("conditional write did not share one owning WAL path");
+
+    const ChunkCoord txn_coord{0, 2};
+    auto state = store.ReadChunkState(txn_coord);
+    state.payload.front() = 2U;
+    state.presence_bitmap.front() = 1U;
+    auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+    const auto before_txn = WalPathAllocations();
+    const auto revision = store.CommitTransaction(*snapshot, {}, {{.coord = txn_coord, .state = std::move(state)}});
+    if (revision == 0U || WalPathAllocations() - before_txn != one_path)
+        throw std::runtime_error("transaction did not share one owning WAL path");
+}
 
 template <typename Allocate, typename Deallocate, typename... Options>
 void CheckAllocationVariant(const char* name, std::size_t alignment, Allocate allocate, Deallocate deallocate,
@@ -118,6 +207,8 @@ void CheckHeapAccounting() {
         static_cast<AlignedNew>(&::operator new), static_cast<AlignedDelete>(&::operator delete), over_aligned);
     CheckAllocationVariant("over-aligned array new/delete", kOverAlignment,
         static_cast<AlignedNew>(&::operator new[]), static_cast<AlignedDelete>(&::operator delete[]), over_aligned);
+    CheckNativeWalPath();
+    CheckWalPathAllocations();
 }
 
 }  // namespace chunkdb::bench

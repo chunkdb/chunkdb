@@ -461,6 +461,9 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
     // The configured root may be an alias; child paths remain symlink-free.
     data_dir_ = std::filesystem::weakly_canonical(data_dir_);
+#ifdef _WIN32
+    data_dir_narrow_ = data_dir_.string();
+#endif
     if (checkpoint_update_interval_ == 0) {
         throw std::invalid_argument("checkpoint_update_interval must be > 0");
     }

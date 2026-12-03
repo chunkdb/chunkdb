@@ -143,7 +143,7 @@ Set `EXT4_PARENT` to the same existing writable directory on the measured filesy
 
 `live_heap_bytes_per_chunk` subtracts the baseline live bytes and divides by the sample's resident chunk count. The baseline ratio is `null` because the cache is empty. Checkpoint ratios still use the empty-store baseline.
 
-Each sample also includes `by_tag` with the same heap counters. `wal_path` covers allocations made by `ChunkWalPath`, `wal_stream_pool` covers pooled stream objects and their map and LRU storage, and `wal_parent_cache` covers the WAL parent-directory sets. `other` covers all remaining C++ allocations. The per-chunk value for each tag subtracts that tag's own baseline. The tags are compiled into the heap benchmark alone.
+Each sample also includes `by_tag` with the same heap counters. `wal_path` covers allocations made by `ChunkWalPath` and overflow storage for long native flush paths. `wal_stream_pool` covers pooled stream objects and their map and LRU storage, and `wal_parent_cache` covers the WAL parent-directory sets. `other` covers all remaining C++ allocations. The per-chunk value for each tag subtracts that tag's own baseline. The tags are compiled into the heap benchmark alone.
 
 The counters exclude allocator bookkeeping, freed heap pages, file mappings and direct C allocations such as POSIX stdio buffers. Use the stock benchmark's RSS and external profiles to account for those costs. [Resident chunk memory inventory](../docs/design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
 

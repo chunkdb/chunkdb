@@ -7,7 +7,6 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
-#include <vector>
 
 #include "checkpoint.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -55,9 +54,10 @@ struct UnsyncedTestAccess {
     // What a rollback boundary does before it syncs its chunk's artifacts.
     static ChunkStore::UnsyncedArtifacts Forget(ChunkStore& store, const std::string& file,
                                                 const std::string& dir = {}) {
-        std::vector<std::filesystem::path> dirs;
-        if (!dir.empty()) dirs.emplace_back(dir);
-        return store.ForgetUnsynced({std::filesystem::path(file)}, dirs);
+        const std::filesystem::path file_path(file);
+        if (dir.empty()) return store.ForgetUnsynced({file_path}, {});
+        const std::filesystem::path dir_path(dir);
+        return store.ForgetUnsynced({file_path}, {dir_path});
     }
     static void FinishSynced(ChunkStore& store, const ChunkStore::UnsyncedArtifacts& forgotten) {
         store.FinishForgottenUnsynced(forgotten, /*restore=*/false);

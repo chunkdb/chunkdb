@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <vector>
+#include "native_file_path.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -23,8 +24,8 @@ namespace chunkdb {
 #ifndef _WIN32
 // Verify the actual mode, not just a successful creation/chmod result. Some
 // filesystems ignore mode requests. Existing files are not changed by open.
-void RequireOwnerOnlyDescriptor(int fd, const std::filesystem::path& path, bool directory = false);
-[[nodiscard]] int OpenOwnerOnlyFile(const std::filesystem::path& path, int flags);
+void RequireOwnerOnlyDescriptor(int fd, NativeFilePath path, bool directory = false);
+[[nodiscard]] int OpenOwnerOnlyFile(NativeFilePath path, int flags);
 #endif
 
 #ifdef _WIN32
@@ -33,11 +34,14 @@ void RequireOwnerOnlyDescriptor(int fd, const std::filesystem::path& path, bool 
 class OwnerOnlySecurity {
   public:
     explicit OwnerOnlySecurity(const std::filesystem::path& path, bool directory = false);
+    OwnerOnlySecurity(NativeFilePath path, const std::filesystem::path* known_parent);
     OwnerOnlySecurity(const OwnerOnlySecurity&) = delete;
     OwnerOnlySecurity& operator=(const OwnerOnlySecurity&) = delete;
     SECURITY_ATTRIBUTES* attributes() noexcept { return &attributes_; }
 
   private:
+    void InitializeForParent(const std::filesystem::path& parent, bool directory);
+
     std::vector<unsigned char> user_;
     std::vector<unsigned char> acl_;
     SECURITY_DESCRIPTOR descriptor_{};

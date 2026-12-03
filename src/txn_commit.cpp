@@ -333,7 +333,8 @@ void ChunkStore::AppendTxnFrameLocked(
     }
     constexpr auto kind = WalAppendKind::kTransaction;
     WalAppendStream stream;
-    OpenWalAppendFile(chunk_coord, stream, wal_path, new_wal, kind, artifact_touched, header);
+    OpenWalAppendFile(chunk_coord, stream, wal_path, new_wal, kind, artifact_touched, header,
+        new_wal ? &wal_parent : nullptr);
     AppendWalRecords(stream, wal_path, bytes, kind);
     SyncWalAppend(wal_path, new_wal ? &wal_parent : nullptr);
     if (new_wal) chunk->wal_header_written = true;
@@ -818,12 +819,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         auto& change = changes[i];
         const auto& chunk = change.target->chunk;
         // The shared pool may be full of streams of chunks this commit holds.
-        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true);
+        change.wal_path = ChunkWalPath(data_dir_, geometry_, change.target->coord);
+        MakeWalBoundaryDurableLocked(change.target->coord, chunk, /*own_stream=*/true, change.wal_path);
         // The commit appends through a stream of its own, and the pool gets
-        // the slot back. Keep its path until this commit's append.
-        change.wal_path = WalAppendStreamOpen(*chunk)
-            ? std::move(chunk->wal_append_stream->path)
-            : ChunkWalPath(data_dir_, geometry_, change.target->coord);
+        // the slot back.
         CloseWalAppendStream(chunk);
         change.boundary = CurrentWalFileSize(*chunk, change.wal_path);
         change.before_count = chunk->present_blocks;
@@ -1036,7 +1035,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
             }
             try {
                 TruncateWalTail(change.target->coord, change.target->chunk, change.boundary, /*force_sync=*/true,
-                    &change.wal_path);
+                    change.wal_path);
             } catch (const std::exception& truncate_error) {
                 repair_error = truncate_error.what();
                 break;

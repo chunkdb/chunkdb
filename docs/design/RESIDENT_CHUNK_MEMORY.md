@@ -19,7 +19,7 @@ The fsync-wal success path bypasses the unsynced file and directory tracking use
 
 ## Retained bytes in the sparse-write workload
 
-This inventory describes the reference build before paths moved into open streams. The estimates use 64-bit types and the 16,384-chunk workload with 256 populated large-chunk directories. Actual container sizes and path capacities depend on the C++ library. [Counting benchmark commands and fields](../../bench/README.md#resident-chunk-heap)
+This inventory describes the reference build with cached per-chunk paths. The estimates use 64-bit types and the 16,384-chunk workload with 256 populated large-chunk directories. Actual container sizes and path capacities depend on the C++ library. [Counting benchmark commands and fields](../../bench/README.md#resident-chunk-heap)
 
 | State | Difference at the sample boundaries | Estimated bytes and source |
 | --- | --- | --- |
@@ -41,11 +41,11 @@ The checkpointed fsync-wal runs held 49,154 more live allocations than relaxed, 
 
 The pool keeps the POSIX stdio buffer for reuse by the next `fwrite`. `fflush` drains it on each completed append, and closing the stream frees it. The WAL batch vector is separate and belongs to the chunk in both modes. It grows to encode actual frames and clears on a successful flush or synchronous checkpoint while retaining capacity for the next frame. [Buffered writes and flush](../../src/wal_stream_pool.cpp#L237), [append sequence](../../src/wal_writer.cpp#L703), [batch clear](../../src/wal_writer.cpp#L637), [checkpoint reset](../../src/checkpoint.cpp#L529)
 
-## WAL paths owned by open streams
+## WAL path storage during a flush
 
-A pooled append stream owns its path. Closing the stream for pool replacement or checkpoint frees its path, stream object and stdio buffer. Pool close also erases the stream's map and LRU nodes. The shared map retains reusable bucket capacity, and prepared WAL directories retain their keys. With a closed stream, the chunk keeps a flag for whether the rollback baseline needs a WAL size probe. That lets a reopened stream preserve an existing committed prefix even after the path has been freed. [Chunk state](../../include/chunkdb/chunk_store.hpp), [WAL flush and rollback](../../src/wal_writer.cpp), [stream pool](../../src/wal_stream_pool.cpp), [pool erase](../../src/store_resources.cpp)
+Chunks and pooled streams hold no path objects. Closing a stream for pool replacement or checkpoint frees its stream object and stdio buffer and erases its map and LRU nodes. The shared map retains reusable bucket capacity, and prepared WAL directories retain their keys. With a closed stream, the chunk keeps a flag for whether the rollback baseline needs a WAL size probe. The probe preserves the acknowledged prefix when a reopened stream fails after a partial append. [Chunk state](../../include/chunkdb/chunk_store.hpp), [WAL flush and rollback](../../src/wal_writer.cpp), [stream pool](../../src/wal_stream_pool.cpp), [pool erase](../../src/store_resources.cpp)
 
-Flushes with a pooled stream already open use its existing path. Flushes that open or reopen a stream construct one path from the table root and chunk coordinates and move it into the pooled stream object. A workload that exceeds the pool cap pays that construction again on a miss, including transient allocations in the filesystem library. A temporary append uses a local path. The size probe, parent preparation, append and sync use the same canonical WAL name. Reads and writes that only enqueue a batch need no additional path construction.
+An ordinary flush copies the table root and formats the large-chunk and chunk coordinates into 512 native characters of stack storage. Longer names grow one reusable buffer per writing thread. The size probe, stream open, append and file sync borrow the same name. Stream hits and misses both format the name, and repeated misses require no new pathname allocation. The parent-directory preparation still runs on stream opens. A conditional write or transaction uses one owning path per affected chunk for its boundary, size probe, append and rollback. Reads and writes that only enqueue a batch do not format a flush path. [Path builder](../../src/file_layout.cpp), [flush](../../src/wal_writer.cpp), [conditional writes](../../src/chunk_ops.cpp), [transactions](../../src/txn_commit.cpp)
 
 ### Tagged heap comparison
 
@@ -67,14 +67,14 @@ done
 
 Record `by_tag.<tag>.live_heap_bytes_per_chunk` at load and checkpoint for each mode. Each row's tag values sum to its aggregate `live_heap_bytes_per_chunk`.
 
-| Tag | Expected live bytes in the reference workload | Expected live bytes with stream-owned paths |
+| Tag | Expected live bytes in the reference workload | Expected live bytes with native flush paths |
 | --- | --- | --- |
-| `wal_path` | One name and its parsed components per fsync-wal chunk at both samples. Zero retained paths in relaxed. | At load, one path per open stream, or 1/16 of a path per resident chunk at the default cap in fsync-wal. At checkpoint, 0 B/chunk in both modes. |
-| `wal_stream_pool` | About 8 B/chunk at load in fsync-wal and up to about 0.5 B/chunk in reusable buckets after checkpoint. Zero in this relaxed run. | About 11 B/chunk at load in fsync-wal using a roughly 40 B inline path in each stream object. The bucket cost is shared and can survive checkpoint. |
+| `wal_path` | One name and its parsed components per fsync-wal chunk at both samples. Zero retained paths in relaxed. | 0 B/chunk in both modes for paths that fit the flush stack buffer. Longer roots can retain one overflow buffer per writer thread, independent of the stream cap and the resident chunk count. |
+| `wal_stream_pool` | About 8 B/chunk at load in fsync-wal and about 0.5 B/chunk in reusable buckets after checkpoint. Zero in this relaxed run. | The same per-stream objects, map and LRU nodes and bucket capacity apply. |
 | `wal_parent_cache` | Roughly 2–3 B/chunk in fsync-wal with 64 chunks per directory and a roughly 100 B key, at both samples. | The same directory cache and bucket capacity apply. |
 | `other` | Includes chunk objects, batch capacity and pending-sync tracking. | Includes the smaller chunk object in both modes. |
 
-The tag rows are layout estimates. The tagged reference and current measurements are pending. The heap counter excludes direct C allocations, including POSIX stdio, and process mappings. Repeat fsync-wal with `--max-open-wal-streams 1` to verify that the current live path and stream allocations follow the cap. [Benchmark fields](../../bench/README.md#resident-chunk-heap)
+The tag rows are layout estimates. The tagged reference and current measurements are pending. The heap counter excludes direct C allocations, including POSIX stdio, and process mappings. Repeat fsync-wal with `--max-open-wal-streams 1` to check the stream-pool cost at a lower open count. Path bytes should stay flat as more resident chunks retire their streams. [Benchmark fields](../../bench/README.md#resident-chunk-heap)
 
 ## Reproduce and attribute
 

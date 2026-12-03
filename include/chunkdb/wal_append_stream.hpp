@@ -10,6 +10,8 @@
 
 namespace chunkdb {
 
+class NativeFilePath;
+
 // Append-only owner-private file. Windows handles have delete sharing so a
 // staged hard link can be removed while the live WAL remains open. POSIX
 // writes are buffered until flush; durable sync stays in the existing paths.
@@ -24,6 +26,8 @@ class WalAppendStream {
     // `existing`: the file is expected to exist, so it is opened as it is
     // and created only when missing.
     void open(const std::filesystem::path& path, std::ios_base::openmode mode, bool existing = false);
+    void open(NativeFilePath path, std::ios_base::openmode mode, bool existing,
+        const std::filesystem::path* known_parent);
     void close() noexcept;
     void clear() noexcept { error_ = 0; }
     [[nodiscard]] bool is_open() const noexcept { return handle_ != nullptr; }

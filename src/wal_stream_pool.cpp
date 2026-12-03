@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <utility>
 
 #include "checkpoint.hpp"
 #include "file_permissions.hpp"
@@ -35,10 +34,51 @@
 
 namespace chunkdb {
 
+std::uintmax_t WalFileSize(NativeFilePath path, std::error_code& error) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) == 0) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            error = std::make_error_code(std::errc::no_such_file_or_directory);
+        } else {
+            error = std::error_code(static_cast<int>(code), std::system_category());
+        }
+        return static_cast<std::uintmax_t>(-1);
+    }
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
+        // Match filesystem::file_size when it needs to resolve a link.
+        return std::filesystem::file_size(path.path(), error);
+    }
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+        error = std::make_error_code(std::errc::is_a_directory);
+        return static_cast<std::uintmax_t>(-1);
+    }
+    error.clear();
+    return (static_cast<std::uintmax_t>(data.nFileSizeHigh) << 32U) | data.nFileSizeLow;
+#else
+    struct stat info {};
+    if (::stat(path.c_str(), &info) != 0) {
+        error = std::error_code(errno, std::generic_category());
+        return static_cast<std::uintmax_t>(-1);
+    }
+    if (!S_ISREG(info.st_mode)) {
+        error = std::make_error_code(S_ISDIR(info.st_mode) ? std::errc::is_a_directory : std::errc::not_supported);
+        return static_cast<std::uintmax_t>(-1);
+    }
+    error.clear();
+    return static_cast<std::uintmax_t>(info.st_size);
+#endif
+}
+
 namespace {
 std::atomic<std::size_t> g_open_wal_append_streams{0};
 std::atomic<std::size_t> g_peak_open_wal_append_streams{0};
 }  // namespace
+
+void WalAppendStream::open(const std::filesystem::path& path, std::ios_base::openmode mode, bool existing) {
+    open(NativeFilePath(path), mode, existing, nullptr);
+}
 
 void WalAppendStream::NoteOpened() noexcept {
     const std::size_t open = g_open_wal_append_streams.fetch_add(1, std::memory_order_acq_rel) + 1U;
@@ -86,7 +126,8 @@ WalAppendStream::WalAppendStream(const std::filesystem::path& path, std::ios_bas
 }
 WalAppendStream::~WalAppendStream() { close(); }
 
-void WalAppendStream::open(const std::filesystem::path& path, std::ios_base::openmode mode, bool existing) {
+void WalAppendStream::open(
+    NativeFilePath path, std::ios_base::openmode mode, bool existing, const std::filesystem::path* known_parent) {
     // OPEN_ALWAYS creates or opens in one call either way.
     (void)existing;
     if (is_open() || mode != (std::ios::binary | std::ios::app)) {
@@ -95,7 +136,7 @@ void WalAppendStream::open(const std::filesystem::path& path, std::ios_base::ope
         return;
     }
     try {
-        OwnerOnlySecurity security(path);
+        OwnerOnlySecurity security(path, known_parent);
         const auto handle = CreateFileW(path.c_str(), FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, security.attributes(),
             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -197,7 +238,9 @@ WalAppendStream::WalAppendStream(const std::filesystem::path& path, std::ios_bas
 }
 WalAppendStream::~WalAppendStream() { close(); }
 
-void WalAppendStream::open(const std::filesystem::path& path, std::ios_base::openmode mode, bool existing) {
+void WalAppendStream::open(
+    NativeFilePath path, std::ios_base::openmode mode, bool existing,
+    [[maybe_unused]] const std::filesystem::path* known_parent) {
     if (is_open() || mode != (std::ios::binary | std::ios::app)) {
         if (error_ == 0) error_ = EINVAL;
         errno = error_;
@@ -362,11 +405,12 @@ void ChunkStore::InvalidateWalParentDirectoryCache(const std::filesystem::path& 
 void ChunkStore::OpenWalAppendFile(
     const ChunkCoord& chunk_coord,
     WalAppendStream& stream,
-    const std::filesystem::path& path,
+    NativeFilePath path,
     bool first_create,
     WalAppendKind kind,
     bool& artifact_touched,
-    std::span<const std::uint8_t> inline_header) {
+    std::span<const std::uint8_t> inline_header,
+    const std::filesystem::path* known_parent) {
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE")) {
         throw std::runtime_error("injected WAL open failure: " + path.string());
     }
@@ -375,14 +419,14 @@ void ChunkStore::OpenWalAppendFile(
     PauseWalOpenForTests(chunk_coord);
     // The open itself may create the WAL before returning an error.
     artifact_touched = true;
-    stream.open(path, std::ios::binary | std::ios::app, !first_create);
+    stream.open(path, std::ios::binary | std::ios::app, !first_create, known_parent);
     const bool transaction = kind == WalAppendKind::kTransaction;
     if (!stream.is_open() && (!transaction || first_create)) {
         const auto parent = path.parent_path();
         InvalidateWalParentDirectoryCache(parent);
         EnsureWalParentDirectoryCached(parent, true, transaction || durability_mode_ != DurabilityMode::kRelaxed);
         stream.clear();
-        stream.open(path, std::ios::binary | std::ios::app);
+        stream.open(path, std::ios::binary | std::ios::app, false, &parent);
     }
     if (!stream.is_open()) throw BuildWalOpenError(path, stream.error());
 
@@ -411,7 +455,7 @@ void ChunkStore::OpenWalAppendFile(
 void ChunkStore::EnsureWalAppendStream(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    std::filesystem::path& path_for_open,
+    NativeFilePath path,
     bool& first_create,
     std::filesystem::path& wal_parent,
     bool& artifact_touched) {
@@ -425,7 +469,7 @@ void ChunkStore::EnsureWalAppendStream(
     // shared by other chunks: the pool's mutex is held only to reserve a
     // place, and a stream closed to make room is closed after it is released.
     chunk->wal_size_needs_probe = true;
-    wal_parent = path_for_open.parent_path();
+    wal_parent = path.parent_path();
     EnsureWalParentDirectoryCached(
         wal_parent,
         false,
@@ -451,12 +495,11 @@ void ChunkStore::EnsureWalAppendStream(
 #ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
         const bench::HeapTagScope tag(bench::HeapTag::kWalStreamPool);
 #endif
-        chunk->wal_append_stream = std::make_unique<RegularChunk::PooledWalAppend>();
+        chunk->wal_append_stream = std::make_unique<WalAppendStream>();
     }
-    auto& append = *chunk->wal_append_stream;
     first_create = !chunk->wal_header_written;
-    OpenWalAppendFile(chunk_coord, append.stream, path_for_open, first_create,
-        WalAppendKind::kPooledBatch, artifact_touched);
+    OpenWalAppendFile(chunk_coord, *chunk->wal_append_stream, path, first_create,
+        WalAppendKind::kPooledBatch, artifact_touched, {}, &wal_parent);
     if (first_create) chunk->wal_header_written = true;
 
     chunk->wal_stream_initialized.store(true, std::memory_order_release);
@@ -490,7 +533,6 @@ void ChunkStore::EnsureWalAppendStream(
                 });
         }
     }
-    append.path = std::move(path_for_open);
     registered = true;
     if (wake) {
         resources_->wal_stream_cv_.notify_all();
@@ -502,7 +544,7 @@ void ChunkStore::CloseWalAppendStream(const std::shared_ptr<RegularChunk>& chunk
         return;
     }
     if (chunk->wal_append_stream != nullptr) {
-        auto& stream = chunk->wal_append_stream->stream;
+        auto& stream = *chunk->wal_append_stream;
         if (stream.is_open()) {
             stream.flush();
             stream.close();

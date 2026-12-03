@@ -79,7 +79,8 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // applied. A relaxed write, or a process that crashed, may also have
     // left the image this frame's value records apply over without a sync.
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
-    MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false);
+    const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
+    MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false, wal_path);
 
     // Reserve the version token before anything about this mutation can become
     // visible. Reserving (and, if needed, persisting a higher ceiling) up front
@@ -99,9 +100,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // Snapshot every component needed for a full rollback. CurrentWalFileSize
     // throws on an inspection error rather than reporting an empty WAL, so a
     // failed rollback can never silently drop the truncation baseline.
-    std::filesystem::path local_wal_path;
-    const std::uint64_t committed_wal_size =
-        CurrentWalFileSize(*chunk, WalPathLocked(chunk_coord, *chunk, local_wal_path));
+    const std::uint64_t committed_wal_size = CurrentWalFileSize(*chunk, wal_path);
     const bool sync_required = durability_mode_ != DurabilityMode::kRelaxed;
     const auto saved_wal_batch = chunk->wal_batch;
     const auto saved_pending_updates = chunk->pending_updates;
@@ -164,7 +163,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         // One mutation, whatever its record count.
         chunk->pending_wal_flush_updates += 1;
         if (sync_required || chunk->pending_wal_flush_updates >= wal_group_commit_updates_) {
-            FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kConditional);
+            FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kConditional, &wal_path);
         }
 
         chunk->pending_updates += 1;
@@ -208,8 +207,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
             ThrowIfDurabilityPoisoned();
             // Synced in every mode before the intent goes: once it is gone,
             // nothing else would cut the rejected frame off after a crash.
-            TruncateWalTail(chunk_coord, chunk, committed_wal_size, /*force_sync=*/true,
-                local_wal_path.empty() ? nullptr : &local_wal_path);
+            TruncateWalTail(chunk_coord, chunk, committed_wal_size, /*force_sync=*/true, wal_path);
             std::error_code remove_intent_ec;
             std::filesystem::remove(rollback_intent_path, remove_intent_ec);
             if (remove_intent_ec) {

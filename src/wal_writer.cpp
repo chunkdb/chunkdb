@@ -25,6 +25,7 @@
 #include "durability_io.hpp"
 #include "shared_durability_log.hpp"
 #include "wal_stream_pool.hpp"
+#include "wal_path.hpp"
 #include "feed_slots.hpp"
 #include "feed_prefix.hpp"
 
@@ -76,7 +77,7 @@ bool ResizeWalPreservingLinks(const std::filesystem::path& path, std::uint64_t s
 }
 
 [[nodiscard]] std::system_error BuildWalOpenError(
-    const std::filesystem::path& path,
+    NativeFilePath path,
     int err) {
     return std::system_error(err, std::generic_category(),
         "failed to open WAL file for append: " + path.string() +
@@ -385,21 +386,14 @@ std::size_t WalFrameBuilder::Finish(std::uint64_t revision, std::uint64_t commit
     finished_ = true;
     return batch_->size() - header_index_;
 }
-const std::filesystem::path& ChunkStore::WalPathLocked(
-    const ChunkCoord& chunk_coord, const RegularChunk& chunk, std::filesystem::path& scratch) const {
-    if (WalAppendStreamOpen(chunk)) return chunk.wal_append_stream->path;
-    scratch = ChunkWalPath(data_dir_, geometry_, chunk_coord);
-    return scratch;
-}
-
 std::uint64_t ChunkStore::CurrentWalFileSize(
-    const RegularChunk& chunk, const std::filesystem::path& wal_path) const {
+    const RegularChunk& chunk, NativeFilePath wal_path) const {
     // While the chunk's append stream is open it is the only writer of the
     // WAL: whatever truncates, replaces or removes the file closes the stream
     // first. Its size then needs no lookup of the path, which every
     // group-commit flush would otherwise pay.
     if (chunk.wal_append_stream != nullptr) {
-        if (const auto size = chunk.wal_append_stream->stream.size()) {
+        if (const auto size = chunk.wal_append_stream->size()) {
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_SIZE_STAT_FAIL_ONCE")) {
                 throw std::runtime_error(
                     "injected WAL size inspection failure: " + wal_path.string());
@@ -409,7 +403,7 @@ std::uint64_t ChunkStore::CurrentWalFileSize(
     }
     stats_chunk_file_probes_.fetch_add(1, std::memory_order_relaxed);
     std::error_code ec;
-    const auto size = std::filesystem::file_size(wal_path, ec);
+    const auto size = WalFileSize(wal_path, ec);
     if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) {
         // Definitively absent: there is no committed WAL to preserve.
         return 0;
@@ -434,18 +428,11 @@ void ChunkStore::TruncateWalTail(
     const std::shared_ptr<RegularChunk>& chunk,
     std::uint64_t committed_size,
     bool force_sync,
-    const std::filesystem::path* known_path) {
+    const std::filesystem::path& wal_path) {
     if (chunk->checkpoint_io) {
         throw std::logic_error("chunk files are owned by a running background checkpoint");
     }
     SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
-    std::filesystem::path local_path;
-    if (known_path == nullptr) {
-        local_path = WalAppendStreamOpen(*chunk)
-            ? std::move(chunk->wal_append_stream->path)
-            : ChunkWalPath(data_dir_, geometry_, chunk_coord);
-    }
-    const auto& wal_path = known_path != nullptr ? *known_path : local_path;
     chunk->wal_size_needs_probe = true;
     chunk->wal_boundary_durable = false;
 
@@ -537,7 +524,8 @@ void ChunkStore::FlushWalBatch(
     const std::shared_ptr<RegularChunk>& chunk,
     bool force_sync,
     bool allow_pool,
-    WalFlushMode mode) {
+    WalFlushMode mode,
+    const std::filesystem::path* known_path) {
     if (chunk->wal_batch.empty()) {
         return;
     }
@@ -553,14 +541,23 @@ void ChunkStore::FlushWalBatch(
     // can flush through a temporary one when the pool has no slot to spare.
     const bool stream_open = WalAppendStreamOpen(*chunk);
     const bool temporary = !allow_pool && !stream_open;
-    auto path_for_open = stream_open ? std::filesystem::path{} : ChunkWalPath(data_dir_, geometry_, chunk_coord);
+    std::optional<WalPathBuffer> path_buffer;
+    const auto buffered_path = [&] {
+        const auto& buffer = path_buffer.emplace(data_dir_, geometry_, chunk_coord);
+#ifdef _WIN32
+        return buffer.name(data_dir_narrow_, data_dir_.native().size());
+#else
+        return buffer.name();
+#endif
+    };
+    const NativeFilePath wal_path = known_path ? NativeFilePath(*known_path) : buffered_path();
     if (temporary) chunk->wal_size_needs_probe = true;
     // Captured before any file mutation: on a failed or torn append the WAL
     // is truncated back to this boundary, so a later retry of the retained
     // batch can never duplicate records behind partial bytes, and a rejected
     // ordinary mutation cannot leave its records durable.
     const std::uint64_t pre_flush_size = chunk->wal_size_needs_probe
-        ? CurrentWalFileSize(*chunk, stream_open ? chunk->wal_append_stream->path : path_for_open)
+        ? CurrentWalFileSize(*chunk, wal_path)
         : 0U;
     const bool share_sync = mode == WalFlushMode::kOrdinary && force_sync && shared_durability_log_ != nullptr;
     if (share_sync) {
@@ -595,16 +592,15 @@ void ChunkStore::FlushWalBatch(
         const auto kind = temporary ? WalAppendKind::kTemporaryBatch : WalAppendKind::kPooledBatch;
         if (temporary) {
             first_create = !chunk->wal_header_written;
-            wal_parent = path_for_open.parent_path();
+            wal_parent = wal_path.parent_path();
             EnsureWalParentDirectoryCached(wal_parent, false, durability_mode_ != DurabilityMode::kRelaxed);
             output = &local.emplace();
-            OpenWalAppendFile(chunk_coord, *output, path_for_open, first_create, kind, stream_artifact_touched);
+            OpenWalAppendFile(chunk_coord, *output, wal_path, first_create, kind, stream_artifact_touched, {}, &wal_parent);
             if (first_create) chunk->wal_header_written = true;
         } else {
-            EnsureWalAppendStream(chunk_coord, chunk, path_for_open, first_create, wal_parent, stream_artifact_touched);
-            output = &chunk->wal_append_stream->stream;
+            EnsureWalAppendStream(chunk_coord, chunk, wal_path, first_create, wal_parent, stream_artifact_touched);
+            output = chunk->wal_append_stream.get();
         }
-        const auto& wal_path = temporary ? path_for_open : chunk->wal_append_stream->path;
         batch_write_started = true;
         AppendWalRecords(*output, wal_path, chunk->wal_batch, kind);
 
@@ -625,11 +621,7 @@ void ChunkStore::FlushWalBatch(
             if (share_sync) shared_durability_log_->Append(chunk_coord, pre_flush_size, chunk->wal_batch);
         }
     } catch (const std::exception&) {
-        // Keep the name for repair before releasing a pooled stream.
-        if (!temporary) {
-            if (WalAppendStreamOpen(*chunk)) path_for_open = std::move(chunk->wal_append_stream->path);
-            CloseWalAppendStream(chunk);
-        }
+        if (!temporary) CloseWalAppendStream(chunk);
         if (!stream_artifact_touched && !batch_write_started) {
             // Capacity and injected pre-open failures have not changed image,
             // WAL, or intent state. They can close this generation normally
@@ -647,7 +639,11 @@ void ChunkStore::FlushWalBatch(
             // clears the fence nor credits any earlier bytes as durable.
             const ScopedDurabilitySync rollback_sync(
                 durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
-            TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, &path_for_open);
+            if (known_path) {
+                TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, *known_path);
+            } else {
+                TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, wal_path.path());
+            }
             snapshot_write.Finish();
         } catch (const std::exception& repair_error) {
             // A conditional caller still holds the chunk lock and owns a
@@ -713,7 +709,7 @@ void ChunkStore::SyncRemovedWalDirectory(
 
 void ChunkStore::AppendWalRecords(
     WalAppendStream& stream,
-    const std::filesystem::path& path,
+    NativeFilePath path,
     std::span<const std::uint8_t> bytes,
     WalAppendKind kind) {
     if constexpr (kFailpointsCompiled) {
@@ -764,12 +760,12 @@ void ChunkStore::AppendWalRecords(
 }
 
 void ChunkStore::SyncWalAppend(
-    const std::filesystem::path& path,
+    NativeFilePath path,
     const std::filesystem::path* new_wal_parent) {
 #ifdef CHUNKDB_FAILPOINTS
-    SyncFilePath(path, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE"));
+    SyncNativeFilePath(path, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE"));
 #else
-    SyncFilePath(path);
+    SyncNativeFilePath(path);
 #endif
     if (new_wal_parent == nullptr) return;
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_AFTER_FILE_SYNC_BEFORE_DIR_SYNC_ONCE")) {
@@ -780,21 +776,19 @@ void ChunkStore::SyncWalAppend(
 }
 
 ChunkStore::UnsyncedArtifacts ChunkStore::ForgetUnsynced(
-    const std::vector<std::filesystem::path>& files,
-    const std::vector<std::filesystem::path>& dirs) {
+    std::initializer_list<std::reference_wrapper<const std::filesystem::path>> files,
+    std::initializer_list<std::reference_wrapper<const std::filesystem::path>> dirs) {
     UnsyncedArtifacts forgotten;
     std::lock_guard lock(unsynced_mutex_);
     // Everything that can throw comes before the first erase, so a failure
     // (out of memory) leaves every entry tracked.
     for (const auto& file : files) {
-        if (unsynced_files_.contains(file.string())) {
-            forgotten.files.insert(file.string());
-        }
+        auto key = file.get().string();
+        if (unsynced_files_.contains(key)) forgotten.files.insert(std::move(key));
     }
     for (const auto& dir : dirs) {
-        if (unsynced_dirs_.contains(dir.string())) {
-            forgotten.dirs.insert(dir.string());
-        }
+        auto key = dir.get().string();
+        if (unsynced_dirs_.contains(key)) forgotten.dirs.insert(std::move(key));
     }
     std::vector<std::unordered_multiset<std::string>::iterator> added_files;
     std::vector<std::unordered_multiset<std::string>::iterator> added_dirs;
@@ -847,7 +841,8 @@ void ChunkStore::FinishForgottenUnsynced(const UnsyncedArtifacts& forgotten, boo
 void ChunkStore::MakeWalBoundaryDurableLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    bool own_stream) try {
+    bool own_stream,
+    const std::filesystem::path& wal_path) try {
     ThrowIfDurabilityPoisoned();
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     // A boundary starts a commit that syncs what it writes: a transaction,
@@ -864,7 +859,7 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     // fsync while the generation is odd.
     const bool synced_mode = durability_mode_ != DurabilityMode::kRelaxed;
     try {
-        FlushWalBatch(chunk_coord, chunk, synced_mode, /*allow_pool=*/!own_stream);
+        FlushWalBatch(chunk_coord, chunk, synced_mode, /*allow_pool=*/!own_stream, WalFlushMode::kLive, &wal_path);
     } catch (const WriteOutcomeUnknownError& error) {
         // The flush has already fenced the store. Its uncertainty concerns
         // earlier acknowledgements. This write has yet to append anything.
@@ -875,8 +870,6 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
         ThrowIfDurabilityPoisoned();
         return;
     }
-    std::filesystem::path local_path;
-    const auto& wal_path = WalPathLocked(chunk_coord, *chunk, local_path);
     const auto sync_wal = [&]([[maybe_unused]] bool inject_failure = false) {
         // Exercise the completion gate before a fence is visible. The
         // separate WAL_BOUNDARY_SYNC_FAIL_ONCE hook fails the native sync.

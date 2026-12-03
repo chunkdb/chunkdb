@@ -6,7 +6,9 @@
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -428,6 +430,47 @@ void TestRelaxedFlushesTakeTheWalSizeFromTheStream() {
     RemoveAllWithRetry(data_dir);
 }
 
+void TestFailedWalReopenPreservesAcknowledgedPrefix() {
+    const auto data_dir = TempDataDir("failed-reopen-prefix");
+    auto config = BaseConfig(data_dir);
+    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+    config.max_open_wal_streams = 1;
+    const auto other_chunk = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+
+    {
+        chunkdb::ChunkStore store(config);
+        const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {-1, 0});
+        const auto read_wal = [&] {
+            std::ifstream input(wal, std::ios::binary);
+            assert(input.is_open());
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        };
+        store.SetBlockBits(-1, 0, MakeBits(1));
+        const auto prefix = read_wal();
+        assert(!prefix.empty());
+        store.SetBlockBits(other_chunk, 0, MakeBits(2));  // Retires the negative chunk's stream.
+        const auto opens = store.WalOpenCountForTests();
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE");
+        bool rejected = false;
+        try {
+            store.SetBlockBits(-2, 0, MakeBits(3));
+        } catch (const std::system_error& error) {
+            rejected = error.code() == std::errc::no_space_on_device;
+        }
+        assert(rejected);
+        assert(store.WalOpenCountForTests() == opens + 1U);
+        assert(read_wal() == prefix);
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(-1, 0) == MakeBits(1));
+        assert(!recovered.GetBlock(-2, 0).has_value());
+        assert(recovered.GetBlockBits(other_chunk, 0) == MakeBits(2));
+    }
+
+    RemoveAllWithRetry(data_dir);
+}
+
 // A stream that fails before the file is opened, after it is opened, or
 // while its header is written closes what it opened and gives its place
 // back: with a cap of one, the next chunk opens without a capacity timeout,
@@ -805,6 +848,7 @@ int main() {
     TestWalStreamPoolClosesLeastRecentlyUsed();
     TestWalOpenDoesNotBlockOtherChunks();
     TestRelaxedFlushesTakeTheWalSizeFromTheStream();
+    TestFailedWalReopenPreservesAcknowledgedPrefix();
     TestFailedWalOpenReleasesItsPlace();
     TestConcurrentWalOpensKeepTheCap(chunkdb::DurabilityMode::kRelaxed, 128);
     TestConcurrentWalOpensKeepTheCap(chunkdb::DurabilityMode::kFsyncWal, 32);

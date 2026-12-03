@@ -172,9 +172,9 @@ Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
 ### WAL streams and resident chunk memory
 
-Budget about 170 B of C++ heap per open WAL stream on Linux x86-64 for the stream object, its inline path and pool entries. Add the path's dynamic storage, which depends on the table directory and the C++ library. A typical glibc stream on ext4 also uses a 4 KiB stdio buffer and a few hundred bytes of stdio state. The shared `--max-open-wal-streams` cap defaults to 1,024 across all tables and can be lowered by the POSIX descriptor limit. [Stream memory breakdown](design/RESIDENT_CHUNK_MEMORY.md#wal-paths-owned-by-open-streams)
+Budget about 130 B of C++ heap per open WAL stream on Linux x86-64 for the stream object and pool entries. A typical glibc stream on ext4 also uses a 4 KiB stdio buffer and a few hundred bytes of stdio state. The shared `--max-open-wal-streams` cap defaults to 1,024 across all tables and can be lowered by the POSIX descriptor limit. [Stream memory breakdown](design/RESIDENT_CHUNK_MEMORY.md#wal-path-storage-during-a-flush)
 
-Before WAL paths were moved into open streams, `98346d78` (Release, GCC 15.2, Linux, Ryzen 5 4600H, ext4) measured the following heap costs with one sparse write per chunk over 16,384 chunks. Heap bytes and live allocations are relative to the empty-store baseline.
+With per-chunk WAL path caching, `98346d78` (Release, GCC 15.2, Linux, Ryzen 5 4600H, ext4) measured the following heap costs with one sparse write per chunk over 16,384 chunks. Heap bytes and live allocations are relative to the empty-store baseline.
 
 | Durability | After load (B/chunk) | After checkpoint (B/chunk) | Live allocations per chunk after load | Open WAL streams after load |
 |---|---:|---:|---:|---:|
@@ -190,7 +190,7 @@ for mode in relaxed fsync-wal; do
 done
 ```
 
-In this warm-up, `relaxed` keeps the first write in each chunk's WAL batch and pays zero stream and path bytes per chunk. Each first write flushes in `fsync-wal`, which fills the pool to one stream per 16 chunks at the default cap. That is about 11 B/chunk for the stream objects and pool entries. Divide the additional per-stream path and stdio costs by 16 for their cost per resident chunk in this workload. A chunk with a closed stream retains zero WAL path bytes in either mode. Both modes use the same pool when they flush. The heap counter covers C++ allocations on the workload thread. Size production memory from your mode's resident memory growth to include stdio and allocator retention. [Benchmark method and attribution](design/RESIDENT_CHUNK_MEMORY.md#tagged-heap-comparison)
+In this warm-up, `relaxed` keeps the first write in each chunk's WAL batch and opens zero streams. Each first write flushes in `fsync-wal`, which fills the pool to one stream per 16 chunks at the default cap. That is about 8 B/chunk in stream objects and pool entries plus roughly 270–290 B/chunk in glibc stdio state. Both modes use the same pool when they flush. Chunks and streams retain zero WAL path bytes. Long table directory names can add one reusable path buffer per writing thread. Size production memory from your mode's resident memory growth to include stdio and allocator retention. [Benchmark method and attribution](design/RESIDENT_CHUNK_MEMORY.md#tagged-heap-comparison)
 
 ## Disk space
 

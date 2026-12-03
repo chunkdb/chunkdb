@@ -7,6 +7,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "wal_replay.hpp"
+#include "wal_path.hpp"
 
 #ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
 #include "heap_accounting.hpp"
@@ -15,6 +16,25 @@
 namespace chunkdb {
 
 namespace {
+
+thread_local std::filesystem::path::string_type wal_path_overflow;
+
+constexpr std::size_t kCoordinateNameBytes = 1U + 3U * (1U + 20U);
+
+std::string_view FormatCoordinateName(
+    std::array<char, kCoordinateNameBytes>& buffer, char prefix,
+    std::int64_t x, std::int64_t y, std::int64_t z, std::uint8_t dims) {
+    char* out = buffer.data();
+    *out++ = prefix;
+    const auto number = [&](std::int64_t value) {
+        *out++ = '_';
+        out = std::to_chars(out, buffer.data() + buffer.size(), value).ptr;
+    };
+    number(x);
+    number(y);
+    if (dims == 3U) number(z);
+    return {buffer.data(), static_cast<std::size_t>(out - buffer.data())};
+}
 
 void RequireDimensions(std::uint8_t dims, std::int64_t z) {
     if (dims != 2 && dims != 3) throw std::invalid_argument("coordinate dimensions must be 2 or 3");
@@ -54,16 +74,14 @@ std::filesystem::path LargeChunkDirectory(
 std::filesystem::path LargeChunkDirectory(
     const std::filesystem::path& data_dir, const LargeChunkCoord& coord, std::uint8_t dims) {
     RequireDimensions(dims, coord.z);
-    auto name = "L_" + std::to_string(coord.x) + "_" + std::to_string(coord.y);
-    if (dims == 3) name += "_" + std::to_string(coord.z);
-    return data_dir / name;
+    std::array<char, kCoordinateNameBytes> name;
+    return data_dir / FormatCoordinateName(name, 'L', coord.x, coord.y, coord.z, dims);
 }
 
 std::string ChunkFileStem(const ChunkCoord& coord, std::uint8_t dims) {
     RequireDimensions(dims, coord.z);
-    auto name = "C_" + std::to_string(coord.x) + "_" + std::to_string(coord.y);
-    if (dims == 3) name += "_" + std::to_string(coord.z);
-    return name;
+    std::array<char, kCoordinateNameBytes> name;
+    return std::string(FormatCoordinateName(name, 'C', coord.x, coord.y, coord.z, dims));
 }
 
 bool ParseChunkFileStem(std::string_view name, std::uint8_t dims, ChunkCoord* out) {
@@ -119,6 +137,43 @@ std::filesystem::path ChunkWalPath(
     const LargeChunkCoord large_coord = geometry.ChunkToLarge(chunk_coord);
     return LargeChunkDirectory(data_dir, large_coord, geometry.dims()) /
            (ChunkFileStem(chunk_coord, geometry.dims()) + ".wal");
+}
+
+WalPathBuffer::WalPathBuffer(
+    const std::filesystem::path& data_dir, const Geometry& geometry, const ChunkCoord& coord) {
+    const auto dims = geometry.dims();
+    RequireDimensions(dims, coord.z);
+    const auto large = geometry.ChunkToLarge(coord);
+    const auto& root = data_dir.native();
+    constexpr auto separator = std::filesystem::path::preferred_separator;
+    constexpr std::string_view extension = ".wal";
+    constexpr std::size_t max_suffix = 2U * kCoordinateNameBytes + 2U + extension.size() + 1U;
+    auto* out = inline_.data();
+    if (root.size() > inline_.size() - max_suffix) {
+#ifdef CHUNKDB_BENCH_HEAP_ACCOUNTING
+        const bench::HeapTagScope tag(bench::HeapTag::kWalPath);
+#endif
+        overflow_.swap(wal_path_overflow);
+        overflow_.reserve(root.size() + max_suffix);
+        overflow_.resize(root.size() + max_suffix);
+        out = overflow_.data();
+    }
+    out = std::copy(root.begin(), root.end(), out);
+    if (data_dir.has_filename() || (!data_dir.has_root_directory() && data_dir.is_absolute())) *out++ = separator;
+    std::array<char, kCoordinateNameBytes> name;
+    const auto directory = FormatCoordinateName(name, 'L', large.x, large.y, large.z, dims);
+    out = std::copy(directory.begin(), directory.end(), out);
+    *out++ = separator;
+    const auto file = FormatCoordinateName(name, 'C', coord.x, coord.y, coord.z, dims);
+    out = std::copy(file.begin(), file.end(), out);
+    out = std::copy(extension.begin(), extension.end(), out);
+    *out = 0;
+    if (!overflow_.empty()) overflow_.resize(static_cast<std::size_t>(out - overflow_.data()));
+}
+
+WalPathBuffer::~WalPathBuffer() {
+    if (!overflow_.empty() && overflow_.capacity() > wal_path_overflow.capacity())
+        overflow_.swap(wal_path_overflow);
 }
 
 std::vector<std::uint8_t> RewriteChunkImageStoreId(

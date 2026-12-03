@@ -361,7 +361,7 @@ void ChunkStore::InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts) {
     LimitUnsyncedLocked();
 }
 
-void ChunkStore::NoteUnsyncedFile(const std::filesystem::path& path) {
+void ChunkStore::NoteUnsyncedFile(NativeFilePath path) {
     std::lock_guard lock(unsynced_mutex_);
     if (unsynced_overflow_) {
         return;
