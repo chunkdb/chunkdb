@@ -1,0 +1,1 @@
+- Compact the applied managed catalog log into a checked local snapshot base and replay retained entries after restart (#155)

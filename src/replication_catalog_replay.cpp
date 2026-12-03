@@ -100,37 +100,50 @@ struct ReplayPlan {
 
 ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manifest, const ReplicationDirectoryLog& log) {
     ReplayPlan plan;
+    const auto& snapshot = log.snapshot();
+    const auto base = snapshot.entry.position.index;
     if (const auto guard = ReadOptionalRegularFile(root / kReplicationApplyName, kGuardBytes, "replication apply decision")) {
         if (guard->size() != kGuardBytes) BadReplay("invalid apply decision length");
         plan.pending = ReadLe64(*guard, 32U);
-        if (plan.pending == 0U || plan.pending < log.applied() || plan.pending > log.applied() + 1U ||
-                plan.pending > log.committed() || *guard != Guard(manifest, log.entries()[plan.pending - 1U]))
+        if (plan.pending <= base || plan.pending < log.applied() || plan.pending - log.applied() > 1U ||
+                plan.pending > log.committed() || *guard != Guard(manifest, log.entries()[plan.pending - base - 1U]))
             BadReplay("apply decision does not match the committed prefix");
     }
     if (log.committed() == 0U) return plan;
     if (!manifest.replication_membership || (manifest.features.incompat & kFeatureCatalogRevision) == 0U)
         BadReplay("catalog replay requires membership and catalog_revision");
-    for (const auto& entry : log.entries().first(static_cast<std::size_t>(log.committed()))) {
+    std::optional<Change> compacted;
+    if (base != 0U) {
+        compacted = Decode(snapshot.entry, *manifest.replication_membership);
+        if (base == 1U && (compacted->before_users != snapshot.genesis.users ||
+                compacted->before_catalog != snapshot.genesis.catalog))
+            BadReplay("snapshot entry does not start at genesis");
+    }
+    for (const auto& entry : log.entries().first(static_cast<std::size_t>(log.committed() - base))) {
         auto change = Decode(entry, *manifest.replication_membership);
-        if (!plan.committed.empty() && (change.before_users != plan.committed.back().after_users ||
-                change.before_catalog != plan.committed.back().after_catalog))
+        const auto* preceding = compacted ? &*compacted : nullptr;
+        if (!plan.committed.empty()) preceding = &plan.committed.back();
+        if (preceding && (change.before_users != preceding->after_users || change.before_catalog != preceding->after_catalog))
             BadReplay("catalog entry does not extend the preceding cut");
         plan.committed.push_back(std::move(change));
     }
-    const auto& first = plan.committed.front();
+    const auto genesis_users = compacted ? snapshot.genesis.users : plan.committed.front().before_users;
+    const auto genesis_catalog = compacted ? snapshot.genesis.catalog : plan.committed.front().before_catalog;
     plan.metadata = {
-        ReplicationMetadataCut{.name = kUsersFileName, .genesis = first.before_users, .live = first.before_users,
+        ReplicationMetadataCut{.name = kUsersFileName, .genesis = genesis_users,
+            .live = compacted ? compacted->after_users : genesis_users,
             .max_bytes = kMaxUsersFileBytes},
-        ReplicationMetadataCut{.name = kCatalogRevisionFileName, .genesis = first.before_catalog, .live = first.before_catalog,
+        ReplicationMetadataCut{.name = kCatalogRevisionFileName, .genesis = genesis_catalog,
+            .live = compacted ? std::optional<Digest>(compacted->after_catalog) : genesis_catalog,
             .max_bytes = kCatalogRevisionFileSize},
     };
-    if (log.applied() != 0U) {
-        const auto& applied = plan.committed[log.applied() - 1U];
+    if (log.applied() > base) {
+        const auto& applied = plan.committed[log.applied() - base - 1U];
         plan.metadata[0].live = applied.after_users;
         plan.metadata[1].live = applied.after_catalog;
     }
     if (plan.pending > log.applied()) {
-        const auto& successor = plan.committed[plan.pending - 1U];
+        const auto& successor = plan.committed[plan.pending - base - 1U];
         plan.metadata[0].pending = successor.after_users;
         plan.metadata[1].pending = successor.after_catalog;
     }
@@ -139,7 +152,7 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
 
 std::shared_ptr<const ReplicationGenesis> VerifyCut(const std::filesystem::path& root,
     const DataDirManifest& manifest, const ReplicationDirectoryLog& log, const ReplayPlan& plan, bool full) {
-    const auto metadata = plan.committed.empty() ? std::span<const ReplicationMetadataCut>{}
+    const auto metadata = log.committed() == 0U ? std::span<const ReplicationMetadataCut>{}
         : std::span<const ReplicationMetadataCut>(plan.metadata);
     return ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata);
 }
@@ -198,28 +211,36 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
     const DataDirManifest& manifest, ReplicationDirectoryLog& log) {
     const auto plan = Plan(root, manifest, log);
     auto inventory = VerifyCut(root, manifest, log, plan, false);
+    const auto base = log.snapshot().entry.position.index;
     const auto guard = root / kReplicationApplyName;
     if (plan.pending != 0U) {
         SyncFilePath(guard);
         SyncDirectoryPath(root);
         CleanupAtomicTmpArtifacts(root / kReplicationApplyUsersTempStem);
         CleanupAtomicTmpArtifacts(root / kReplicationApplyCatalogTempStem);
-        if (plan.pending > log.applied())
-            Apply(root, log, log.entries()[plan.pending - 1U], plan.committed[plan.pending - 1U]);
+        if (plan.pending > log.applied()) {
+            const auto offset = plan.pending - base - 1U;
+            Apply(root, log, log.entries()[offset], plan.committed[offset]);
+        }
         Retire(root);
     }
     while (log.applied() < log.committed()) {
-        const auto index = log.applied();
-        const auto& entry = log.entries()[index];
+        const auto offset = log.applied() - base;
+        const auto& entry = log.entries()[offset];
         AtomicWrite(guard, Guard(manifest, entry), true, true, nullptr, nullptr, false, [] {
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_GUARD_ONCE");
         }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_GUARD_RENAME_ONCE");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_GUARD_SYNC_ONCE");
-        Apply(root, log, entry, plan.committed[index]);
+        Apply(root, log, entry, plan.committed[offset]);
         Retire(root);
     }
     CleanupAtomicTmpArtifacts(guard);
     CleanupAtomicTmpArtifacts(root / kReplicationAppliedName);
+    if (!plan.committed.empty()) {
+        log.CompactApplied({
+            .users = plan.metadata[0].genesis.value(), .catalog = plan.metadata[1].genesis,
+        });
+    }
     return inventory;
 }
 

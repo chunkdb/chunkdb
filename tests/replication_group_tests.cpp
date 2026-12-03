@@ -1182,6 +1182,139 @@ void LogCrashBoundaries(const std::filesystem::path& executable) {
     }
 }
 
+void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto manifest = *ReadDataDirManifest(fixture.root);
+    const auto open = [&] { return ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value(); };
+    const auto log_path = fixture.root / kReplicationDirectoryLogName;
+    const auto applied_path = fixture.root / kReplicationAppliedName;
+    const auto history = PrepareCatalogHistory(fixture.root);
+    auto cut = history.back();
+    const auto next = [&](DirectoryLogPosition position) {
+        cut.before_catalog = cut.after_catalog;
+        cut.before_users = crypto::Sha256Of(cut.after_users);
+        ++cut.after_catalog.revision;
+        return DirectoryLogEntry{position, EncodeManagedCatalogEntry(cut)};
+    };
+    std::vector<DirectoryLogEntry> batch{
+        {{1U, 1U}, EncodeManagedCatalogEntry(history.front())},
+        {{1U, 2U}, EncodeManagedCatalogEntry(cut)},
+    };
+    const DirectoryLogPosition base{1U, 64U};
+    for (std::uint64_t index = 3U; index <= base.index; ++index)
+        batch.push_back(next({base.term, index}));
+    const DirectoryLogEntry speculative{{1U, 65U}, {42U}};
+    batch.push_back(speculative);
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.Append({}, batch, base.index) == speculative.position);
+    }
+    const auto original_log = ReadTestFile(log_path);
+    const auto restart = Quoted(executable) + " --startup-child " + Quoted(fixture.root);
+    const auto crash = Quoted(executable) + " --apply-child " + Quoted(fixture.root) + ' ';
+    struct Boundary { const char* point; bool compacted; };
+    const Boundary points[]{
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_SYNC_ONCE", true},
+    };
+    for (const auto& point : points) {
+        if (point.compacted) {
+            // Restore the equivalent v2 log to test a different crash
+            // boundary with the already durable catalog and applied record.
+            AtomicWrite(log_path, original_log, true, true);
+        }
+        assert(Child(crash + point.point) == 86);
+        const auto log = open();
+        assert(log.snapshot().entry.position == (point.compacted ? base : DirectoryLogPosition{}));
+        assert(log.applied() == base.index && log.committed() == base.index && log.last() == speculative.position);
+        assert(log.entries().back() == speculative);
+        assert(!std::filesystem::exists(fixture.root / kReplicationApplyName));
+        assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
+        assert(ReadUsersFileImage(fixture.root) == cut.after_users);
+        const auto applied = ReadTestFile(applied_path);
+        assert(Child(restart) == 0);
+        assert(ReadTestFile(applied_path) == applied);
+        assert(open().snapshot().entry == batch[63U]);
+    }
+    const auto compacted = ReadTestFile(log_path);
+    const auto base_applied = ReadTestFile(applied_path);
+    std::ostringstream verified;
+    assert(VerifyDataDirectory(fixture.root, verified).errors == 0U);
+    assert(verified.str().find("replication_apply_pending") == std::string::npos);
+
+    // Compaction must still bind the live metadata and applied prefix.
+    auto foreign = manifest;
+    foreign.replication_membership->genesis.front() ^= 1U;
+    Reject([&] { (void)ReplicationDirectoryLog::Read(fixture.root, foreign, std::nullopt); },
+        "file belongs to another directory or membership");
+    assert(std::filesystem::remove(applied_path));
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "snapshot requires an applied position");
+    AtomicWrite(applied_path, base_applied, true, true);
+    auto wrong_prefix = compacted;
+    wrong_prefix[116U] ^= 1U;
+    wrong_prefix.resize(wrong_prefix.size() - 4U);
+    WriteLe32(wrong_prefix, Crc32(wrong_prefix));
+    AtomicWrite(log_path, wrong_prefix, true, true);
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "applied position does not match the committed prefix");
+    AtomicWrite(log_path, compacted, true, true);
+    AtomicWrite(fixture.root / kUsersFileName, history.front().after_users, true, true);
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "metadata differs from the applied or guarded cut");
+    AtomicWrite(fixture.root / kUsersFileName, cut.after_users, true, true);
+
+    const std::array successor{next({2U, 65U})};
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(!log.Append({1U, 63U}, {}, 65U));
+        assert(!log.Append({2U, 64U}, {}, 65U));
+        const std::array gap{DirectoryLogEntry{{2U, 66U}, successor.front().payload}};
+        Reject([&] { (void)log.Append(base, gap, 66U); }, "out of order");
+        assert(ReadTestFile(log_path) == compacted);
+        assert(log.Append(base, {}, 65U) == base);
+        assert(log.committed() == base.index && log.entries().front() == speculative);
+        assert(log.Append(base, successor, 65U) == successor.front().position);
+    }
+    assert(Child(crash + "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_CATALOG_SYNC_ONCE") == 86);
+    assert(open().applied() == base.index);
+    assert(Child(restart) == 0);
+    assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
+    const auto after_suffix = ReadTestFile(applied_path);
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.applied() == 65U && log.committed() == 65U);
+        assert(log.Append(base, successor, 64U) == successor.front().position);
+        assert(log.committed() == 65U && log.entries().size() == 1U && log.snapshot().entry == batch[63U]);
+    }
+    assert(Child(restart) == 0);
+    assert(ReadTestFile(applied_path) == after_suffix);
+
+    const DirectoryLogPosition later_base{2U, 128U};
+    std::vector<DirectoryLogEntry> continuation;
+    for (std::uint64_t index = 66U; index <= later_base.index; ++index)
+        continuation.push_back(next({later_base.term, index}));
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.Append(successor.front().position, continuation, later_base.index) == later_base);
+    }
+    assert(Child(restart) == 0);
+    assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
+    {
+        const ProcessLock lock(fixture.root);
+        auto log = open();
+        assert(log.snapshot().entry == continuation.back());
+        assert(log.last() == later_base && log.applied() == later_base.index && log.entries().empty());
+        assert(!log.Append(successor.front().position, {}, later_base.index));
+        assert(!log.Append({base.term, later_base.index}, {}, later_base.index));
+        assert(log.Append(later_base, {}, later_base.index) == later_base);
+    }
+    assert(Child(restart) == 0);
+}
+
 void StartupRefusesMismatchedPublishedCatalog(const Fixture& fixture, const ManagedCatalogEntry& entry) {
     const auto root = std::filesystem::weakly_canonical(fixture.root);
     const auto path = root / kCatalogRevisionFileName;
@@ -1265,6 +1398,12 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--startup-child") {
+        CatalogConfig config;
+        config.data_dir = argv[2];
+        TableCatalog catalog(std::move(config));
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--apply-child") {
         txn_test::ScopedEnv failpoint(argv[3], "1");
         CatalogConfig config;
@@ -1295,6 +1434,7 @@ int main(int argc, char** argv) {
         BootstrapRefusesUngrouped();
         CrashBoundaries(argv[0]);
         LogCrashBoundaries(argv[0]);
+        CatalogCompactionAndSuffixReplay(argv[0]);
         CatalogApplyCrashBoundaries(argv[0]);
         return 0;
     }

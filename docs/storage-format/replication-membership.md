@@ -44,7 +44,27 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 
 Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed the entry count. The log stores payloads as bytes. Startup recognizes the managed catalog payload below.
 
-Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published version 2 membership requires a valid log, including at genesis. Appends require completed version 2 membership with a version 2 log, no pending bootstrap decision and distinct normalized peer endpoints.
+Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published version 2 membership requires a valid log, including at genesis. Appends require completed version 2 membership, a valid log, no pending bootstrap decision and distinct normalized peer endpoints.
+
+### Compacted catalog snapshot base
+
+Version 3 of `CKRL` uses the version 2 common header with version set to 3 and the reserved `u64` after the committed index replaced by the nonzero snapshot base index. The count covers only retained entries. These fields follow the count, before the retained entries and final CRC32.
+
+| Order | Field |
+|---|---|
+| 1 | Snapshot base term (nonzero `u64`) |
+| 2 | Applied-prefix SHA-256 immediately before the base entry (32 bytes) |
+| 3 | SHA-256 of the genesis users file (32 bytes) |
+| 4 | Genesis catalog file present (`u8`, 0 or 1), then its SHA-256 (32 bytes, all zero when absent) |
+| 5 | Base payload length (`u32`), then the complete applied `CKMC` payload at the base |
+
+The snapshot represents the original sealed files with the catalog revision and users after-images from the base payload. The log binds the original genesis inventory, receiving directory and local membership. The base retains those two after-images even after later entries replace the live copies.
+
+Retained entries start at the base index plus one. The base term and retained terms are nondecreasing. The last durable index is the base index plus the retained count, with at most 65,536 retained entries. The committed index falls between the base and last durable indexes. The 64 MiB file limit includes the base. An append can match the base by term and index, and previous positions below the base return no match.
+
+A compacted log requires the unchanged version 1 applied-position record at or beyond the base. To verify its proof, extend the stored preceding-prefix digest using the base term, index and payload, then extend it through the retained entries up to the applied index. At base index 1 the preceding digest is all zero. The first retained committed entry must name the base after-images as its predecessors. An apply decision must name a retained entry above the base.
+
+New members start with log version 2. Previous binaries that only recognize version 2 refuse version 3 logs.
 
 ## Managed catalog replay
 
