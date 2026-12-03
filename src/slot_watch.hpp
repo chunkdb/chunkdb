@@ -58,7 +58,7 @@ struct FeedDeliveryTestHook {
         kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
         kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
         kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted, kSlotArchiveWindowMiss,
-        kSlotArchiveWaiting };
+        kSlotArchiveWaiting, kSlotArchiveEvicted };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
@@ -284,6 +284,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         void Read();
     };
     struct ArchivePass {
+        static constexpr std::uint64_t kMaxJoinLead = 64U;
         struct Record {
             std::uint64_t sequence = 0U;
             std::uint64_t revision = 0U;
@@ -291,10 +292,12 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
             FeedArchiveReader::SharedChange change{};
         };
         ArchivePass(FeedPosition after, const std::shared_ptr<ChangeFeed>& source)
-            : feed(source), floor(after), covered(after.revision) {}
+            : feed(source), floor(after), covered(after.revision), latest_start(after.revision) {}
         const std::weak_ptr<ChangeFeed> feed{};
         FeedPosition floor{};
         std::uint64_t covered = 0U;
+        // Greatest attached cursor while discovery can still move its start.
+        std::uint64_t latest_start = 0U;
         bool can_lower_start = true;
         bool retry_own_cursor = false;
         std::optional<std::uint64_t> forms_after{};
@@ -325,7 +328,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
         [[nodiscard]] std::shared_ptr<ArchivePass> Find(FeedPosition after, const std::shared_ptr<ChangeFeed>& source,
             bool chunks, bool join = false);
         [[nodiscard]] bool Append(const std::shared_ptr<ArchivePass>& pass, FeedArchiveReader::SharedChange change, std::size_t limit);
-        void PublishStaged();
+        std::size_t PublishStaged();
       private:
         [[nodiscard]] std::size_t Bytes() const;
         void Store(ArchivePass& pass, ArchivePass::Record record);

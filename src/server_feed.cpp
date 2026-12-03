@@ -476,7 +476,10 @@ void FeedIo::CatchUp() {
         for (const auto& history : offers) {
             history->offering = false;
             if (!history->offer_more) {
-                history->PublishStaged();
+                const auto evicted = history->PublishStaged();
+                if (evicted != 0U)
+                    if (auto* hook = hook_.load(std::memory_order_acquire))
+                        hook->Run(FeedDeliveryTestHook::Point::kSlotArchiveEvicted, evicted);
                 history->resume_offer = true;
             }
             batch_exhausted = true;

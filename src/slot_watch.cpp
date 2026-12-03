@@ -815,6 +815,7 @@ bool SlotWatch::ArchivePass::Covers(FeedPosition after, const std::shared_ptr<Ch
     if (after.epoch != floor.epoch || after.revision < floor.revision) return false;
     if (chunks && forms_after && after.revision < *forms_after) return false;
     if (chunks && !forms_after && after.revision < covered) return false;
+    if (after.revision > covered && after.revision - covered > kMaxJoinLead) return false;
     if (!error && (opening || can_lower_start)) return true;
     return after.revision <= (reader ? reader->through().revision : covered);
 }
@@ -834,11 +835,16 @@ std::shared_ptr<SlotWatch::ArchivePass> SlotWatch::ArchiveHistory::Find(FeedPosi
         if (pass->Covers(after, source, chunks)) {
             if (!best || pass->covered > best->covered) best = pass;
         } else if (join && pass->can_lower_start && !pass->reader && after.revision < pass->floor.revision &&
+            pass->latest_start - after.revision <= ArchivePass::kMaxJoinLead &&
             after.epoch == pass->floor.epoch && !pass->feed.owner_before(source) && !source.owner_before(pass->feed)) {
-            pending = pass;
+            if (!pending || pass->floor.revision < pending->floor.revision) pending = pass;
         }
     }
-    if (best || !pending) return best;
+    if (best) {
+        if (best->can_lower_start) best->latest_start = std::max(best->latest_start, after.revision);
+        return best;
+    }
+    if (!pending) return {};
     pending->floor = after;
     pending->covered = after.revision;
     if (pending->opening)
@@ -872,21 +878,26 @@ bool SlotWatch::ArchiveHistory::Append(const std::shared_ptr<ArchivePass>& pass,
     Store(*pass, std::move(record));
     return true;
 }
-void SlotWatch::ArchiveHistory::PublishStaged() {
+std::size_t SlotWatch::ArchiveHistory::PublishStaged() {
     auto next = std::move(*staged);
     staged.reset();
     const auto pass = next.pass.lock();
-    if (!pass) return;
+    if (!pass) return 0U;
     auto total = Bytes();
-    while (total > next.limit - next.record.bytes) {
+    std::size_t evicted = 0U;
+    // Ready watches have had a chance to take the retained entries. Reclaim
+    // a batch now so the next decode turn can append several revisions.
+    while (total > next.limit - next.record.bytes || (evicted < kDeliveryBatch && total > next.limit / 2U)) {
         std::shared_ptr<ArchivePass> oldest;
         for (const auto& weak : passes) if (const auto candidate = weak.lock(); candidate && !candidate->records.empty()) {
             if (!oldest || candidate->records.front().sequence < oldest->records.front().sequence) oldest = candidate;
         }
         total -= oldest->records.front().bytes;
         oldest->Evict();
+        ++evicted;
     }
     Store(*pass, std::move(next.record));
+    return evicted;
 }
 void SlotWatch::ArchiveReadHook() {
     if (auto* hook = hook_.load(std::memory_order_acquire))

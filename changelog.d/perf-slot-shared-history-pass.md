@@ -1,3 +1,4 @@
 - Share durable WAL catch-up across slot watches on the same table and let a slow watch replay from its own position when it falls behind the shared window. (#140)
 - Coalesce pending slot replay from the earliest requested position, let ready watchers consume cached changes before eviction, and isolate archive failures to the history each slot needs. (#140)
 - Reuse replay state across consecutive oversized changes and limit memory used for projected slot changes. (#140)
+- Keep shared slot replay batched after the window fills and let distant watches start catch-up nearer their cursors. (#140)
