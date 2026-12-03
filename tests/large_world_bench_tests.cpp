@@ -1,9 +1,12 @@
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <latch>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -88,10 +91,15 @@ void TestWriterCpuWithoutSchedulerAccounting() {
     using chunkdb::server_bench::WriterThreadSample;
     const auto base = std::chrono::steady_clock::time_point{} + 1s;
     const WriterThreadSample before{.started = base, .at = base, .cpu_s = 0.25, .runqueue_s = 0.0};
-    const WriterThreadSample after{.started = base + 1s, .at = base + 1s, .cpu_s = 1.25, .runqueue_s = 0.0};
+    WriterThreadSample after{.started = base + 1s, .at = base + 1s, .cpu_s = 1.25, .runqueue_s = 0.0};
     const auto timing = chunkdb::server_bench::WriterTimingBetween(before, after);
     assert(timing.cpu_s == 1.0);
     assert(!timing.runqueue_s && !timing.off_cpu_s && !timing.blkio_s);
+
+    // Accounting enabled only at the end cannot supply a delay delta.
+    after.scheduler_accounting = true;
+    const auto changed = chunkdb::server_bench::WriterTimingBetween(before, after);
+    assert(changed.cpu_s == 1.0 && !changed.runqueue_s && !changed.off_cpu_s);
 }
 
 void TestWriterTimingUsesSampleInterval() {
@@ -111,6 +119,26 @@ void TestWriterTimingUsesSampleInterval() {
     assert(timing.off_cpu_s && std::abs(*timing.off_cpu_s - 0.05) < 1e-9);
     assert(timing.blkio_s == 0.03125);
     assert(std::abs(timing.sampling_skew_ms - 100.0) < 1e-9);
+}
+
+void TestWriterTimingReport() {
+    using chunkdb::server_bench::WriterThreadTiming;
+    const WriterThreadTiming complete{.cpu_s = 1.25, .runqueue_s = 0.5, .off_cpu_s = 0.25, .sampling_skew_ms = 2.0};
+    const WriterThreadTiming incomplete{.cpu_s = 1.25, .sampling_skew_ms = 2.0};
+    std::array<std::optional<WriterThreadTiming>, 2> writers{complete, complete};
+    const auto report = [&] {
+        std::ostringstream out;
+        chunkdb::server_bench::AppendWriterTiming(out, writers);
+        return out.str();
+    };
+    assert(report() == " writers_measured=2 writer_cpu_s=2.500000 writer_sampling_skew_ms=2.000000"
+                       " writer_runqueue_s=1.000000 writer_off_cpu_s=0.500000");
+
+    constexpr std::string_view cpu_only = " writers_measured=2 writer_cpu_s=2.500000 writer_sampling_skew_ms=2.000000";
+    writers[1] = incomplete;
+    assert(report() == cpu_only);
+    writers[0] = incomplete;
+    assert(report() == cpu_only);
 }
 
 #if defined(__linux__)
@@ -160,6 +188,7 @@ int main() {
     TestWriteFailureJoinsBeforeStoreCloses();
     TestWriterCpuWithoutSchedulerAccounting();
     TestWriterTimingUsesSampleInterval();
+    TestWriterTimingReport();
 #if defined(__linux__)
     TestWarmupHeapProfileFiles();
 #endif

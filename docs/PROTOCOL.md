@@ -9,7 +9,7 @@ In `fsync-wal`, new tables use native WAL by default. An ordinary write on a tab
 ALTER TABLE and MIGRATE return `INVALID_ARGUMENT` when asked to set a marked table to `relaxed`. SHOW STATUS lists any table fenced at startup for that stored combination. [Migration statements](reference/migrations/migrate.md) · [Feature activation](reference/tables/feature-activation.md)
 [CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 
-For managed groups, [peer admission](protocol/replication-group.md) and PING are the control protocol. The directory log, sealed genesis inventory and startup catalog replay are [local storage](storage-format/replication-membership.md#managed-directory-log).
+For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of retained committed directory log entries. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and startup catalog replay belong to local storage.
 
 ## Contents
 
@@ -20,7 +20,7 @@ For managed groups, [peer admission](protocol/replication-group.md) and PING are
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
-- [Replication group membership, startup replay and peer admission](protocol/replication-group.md)
+- [Replication group membership, peer admission and committed log fetch](protocol/replication-group.md)
 - <a name="wal-archive-restore"></a>[WAL archive restore](protocol/wal-archive-restore.md)
 - <a name="parameters"></a>[Parameters](protocol/parameters.md)
 - <a name="read-metadata"></a>[Read metadata](protocol/read-metadata.md)

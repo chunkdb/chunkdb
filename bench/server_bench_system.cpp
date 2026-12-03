@@ -354,6 +354,39 @@ WriterThreadTiming WriterTimingBetween(const WriterThreadSample& start, const Wr
     return result;
 }
 
+void AppendWriterTiming(std::ostream& out, std::span<const std::optional<WriterThreadTiming>> writers) {
+    struct CounterTotal {
+        double seconds = 0.0;
+        bool complete = true;
+
+        void Add(const std::optional<double>& sample) {
+            seconds += sample.value_or(0.0);
+            complete = complete && sample.has_value();
+        }
+    };
+    std::size_t sampled = 0;
+    double cpu_s = 0.0;
+    double sampling_skew_ms = 0.0;
+    CounterTotal runqueue, off_cpu, blkio;
+    for (const auto& writer : writers) {
+        if (!writer) continue;
+        ++sampled;
+        cpu_s += writer->cpu_s;
+        sampling_skew_ms = std::max(sampling_skew_ms, writer->sampling_skew_ms);
+        runqueue.Add(writer->runqueue_s);
+        off_cpu.Add(writer->off_cpu_s);
+        blkio.Add(writer->blkio_s);
+    }
+    out << " writers_measured=" << sampled;
+    if (sampled != 0U) {
+        out << std::fixed << std::setprecision(6)
+            << " writer_cpu_s=" << cpu_s << " writer_sampling_skew_ms=" << sampling_skew_ms;
+        if (runqueue.complete) out << " writer_runqueue_s=" << runqueue.seconds;
+        if (off_cpu.complete) out << " writer_off_cpu_s=" << off_cpu.seconds;
+        if (blkio.complete) out << " writer_blkio_s=" << blkio.seconds;
+    }
+}
+
 void SystemSamplerGaps::Observe(Clock::time_point at) {
     const double gap_ms = std::chrono::duration<double, std::milli>(at - last_).count();
     last_ = at;

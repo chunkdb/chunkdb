@@ -1595,6 +1595,7 @@ void TestWatchDeliveryMeasure() {
         auto args = chunkdb::server_bench::ParseArgs({"bench", "--watch", slots ? "default:2:slots" : "default:3",
             "--watch-delivery", "measure", "--report-cpu"});
         assert(args.report_cpu);
+        args.system_stats = slots;
         args.server_mode = chunkdb::server_bench::ServerMode::kSpawn;
         args.port = 0; args.clients = 2; args.requests = 200; args.keyspace = 64;
         args.tests = {chunkdb::server_bench::Scenario::kCanvas, chunkdb::server_bench::Scenario::kSimulation};
@@ -1610,6 +1611,19 @@ void TestWatchDeliveryMeasure() {
                 assert(watcher.events == watcher.changes + watcher.chunks + watcher.progress + watcher.other + watcher.resyncs);
                 assert(watcher.changes + watcher.resyncs > 0U && watcher.bytes > 0U);
                 assert((watcher.slot_create_ms > 0.0) == slots && watcher.catch_up_s >= 0.0);
+                assert(watcher.delivery_stats.empty() == !slots);
+                if (slots) {
+                    const auto stat = [&](std::string_view name) -> std::uint64_t {
+                        const auto it = std::find_if(watcher.delivery_stats.begin(), watcher.delivery_stats.end(),
+                            [&](const auto& entry) { return entry.first == name; });
+                        assert(it != watcher.delivery_stats.end());
+                        return it->second;
+                    };
+                    assert(stat("turns") > 0U && stat("steps") >= stat("turns"));
+                    assert(stat("writes") > 0U && stat("offered_frames") >= stat("writes"));
+                    assert(stat("drain_writes") <= stat("writes"));
+                    assert(stat("written_bytes") >= watcher.bytes);
+                }
                 changes += watcher.changes;
             }
             assert(changes == result.watch_changes);
@@ -1619,6 +1633,7 @@ void TestWatchDeliveryMeasure() {
         assert(json.find("\"watchers\":[{\"index\":0,\"slot\":" + std::string(slots ? "true" : "false")) != std::string::npos);
         assert(json.find("\"lag_revisions_at_end\":") != std::string::npos);
         assert(json.find("\"commit_lag_p99_ms\":") != std::string::npos);
+        assert((json.find("\"delivery\":{") != std::string::npos) == slots);
         for (const auto& result : report.results) {
             assert(result.cpu_s >= 0.0 && result.client_cpu_s >= 0.0 && result.watch_cpu_s >= 0.0);
 #ifdef __linux__

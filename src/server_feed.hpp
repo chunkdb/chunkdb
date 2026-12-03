@@ -120,6 +120,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
         bool closing = false; // Wait for the slot worker to release its claim before closing the socket.
         bool right_lost = false;
         bool read_again = true, pull_again = false, write_blocked = false;
+        std::optional<SlotWatch::WorkSignal> slot_work{};
         std::size_t share = 0U, buffer_bytes = 0U;
         std::chrono::steady_clock::time_point next_progress{};
         // The deadline covers every member frame and manual excess-pool frames.
@@ -146,6 +147,7 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     void WakeCatchUp() noexcept;
     void WakeSlotSocket(SlotWatch& slot) noexcept override;
     void WakeSlotWork(const SlotWatch& slot, SlotWatch::WorkSignal reason) noexcept override;
+    static std::size_t PlainSlotBatchSize() noexcept;
     void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<SlotWatch::ArchiveOpen>& request) override;
     void RetireSlotFeed(std::list<SlotWatch::RetiredFeed>& feed) noexcept override;
     void OpenSlotArchives(std::size_t worker);
@@ -170,6 +172,8 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     bool Permitted(Watch& watch);
     ChunkServer& server_;
     server_detail::ReadinessPoller poller_;
+    const std::size_t plain_slot_batch_ = PlainSlotBatchSize();
+    std::array<SlotWatch::Output, SlotWatch::kReadyBatch> pulled_slot_output_{};
     std::atomic<bool> io_scan_{false};
     std::mutex mutex_;
     std::vector<std::shared_ptr<ServerConnection>> incoming_;
@@ -190,6 +194,8 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
         std::size_t watches = 0U;
         bool credit = false;
         bool pool_turn = false;
+        bool archive_ready = false;
+        std::shared_ptr<SlotWatch::ArchiveHistory> history{};
     };
     std::map<std::uint64_t, SlotWork> slots_;
     std::map<const Table*, SlotTableWork> slot_tables_;

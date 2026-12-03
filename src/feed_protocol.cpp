@@ -192,7 +192,7 @@ std::string EncodeChunkForm(
 
 std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     const Geometry& geometry, std::span<const FeedArea> areas,
-    const std::optional<std::vector<std::uint32_t>>& ids) {
+    const std::optional<std::vector<std::uint32_t>>& ids, bool keep_message_only) {
     if (entry->kind != FeedEntry::Kind::kChange && entry->kind != FeedEntry::Kind::kChunks) return entry;
     ValidateArea(entry->dims, areas);
     if (entry->dims != geometry.dims()) throw std::logic_error("feed entry dimensions differ from table");
@@ -234,7 +234,7 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
         }
         result->chunk_forms.push_back(std::move(chunk));
     }
-    if (result->chunk_forms.empty()) return nullptr;
+    if (result->chunk_forms.empty() && !keep_message_only) return nullptr;
     result->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*result));
     return result;
 }
@@ -614,9 +614,9 @@ std::size_t FeedChangeItemMinimumEncodedBytes(std::uint8_t dims,
     const std::optional<std::vector<ColumnValue>>& before, const std::optional<std::vector<ColumnValue>>& after) {
     return 4U + 4U * static_cast<std::size_t>(dims) + FeedRowMinimumEncodedBytes(before) + FeedRowMinimumEncodedBytes(after);
 }
-std::size_t FeedChunkFormMinimumEncodedBytes(std::uint8_t dims, const std::shared_ptr<const std::string>& form) {
+std::size_t FeedChunkFormMinimumEncodedBytes(std::uint8_t dims, std::optional<std::size_t> form_bytes) {
     // The array header, the coordinates and version, then the form as a bulk string or a null.
-    return 4U + 3U * (static_cast<std::size_t>(dims) + 1U) + (form ? form->size() + 5U : 3U);
+    return 4U + 3U * (static_cast<std::size_t>(dims) + 1U) + (form_bytes ? *form_bytes + 5U : 3U);
 }
 void SortFeedAreas(std::vector<FeedArea>& areas) {
     std::sort(areas.begin(), areas.end(), [](const FeedArea& a, const FeedArea& b) {

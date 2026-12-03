@@ -114,6 +114,8 @@ class FeedSlots {
     void UseAckState(const std::shared_ptr<FeedSlotAckState>& state) noexcept { acknowledgements_ = state; }
     // For the given partitions of a partitioned slot; empty for all of them.
     void StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
+    // A delivery turn can retry staging after the current records operation.
+    bool TryStageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     // Force a retiring member's accepted position without exposing a newly
     // staged ACK to the background batch before this handoff sees its result.
     bool PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
@@ -148,6 +150,7 @@ class FeedSlots {
     [[nodiscard]] const FeedSlotRecord* LookupSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
+    void StageAckLocked(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     bool Persist(FeedSlotRecords next, bool rebuild_index = false, bool defer_unpublished = false);
     void Run();
     void Sync(std::uint64_t completed, bool fast_pass);
@@ -160,6 +163,10 @@ class FeedSlots {
     bool fast_frontier_;
     std::chrono::milliseconds interval_;
     mutable std::mutex mutex_;
+    // Changes to the published records and name index hold both mutexes, in
+    // this order. Status readers need only status_mutex_, with no filesystem
+    // work under it.
+    mutable std::mutex status_mutex_;
     FeedSlotRecords records_;
     // Indices into records_.slots in name order. Record rewrites preserve
     // vector order except for CREATE and DROP, which publish a new index.

@@ -509,8 +509,11 @@ bool FeedSlots::Persist(FeedSlotRecords next, bool rebuild_index, bool defer_unp
         }
         throw;
     }
-    records_ = std::move(next);
-    if (rebuild_index) slot_index_.swap(next_index);
+    {
+        std::lock_guard lock(status_mutex_);
+        std::swap(records_, next);
+        if (rebuild_index) slot_index_.swap(next_index);
+    }
     store_.feed_slots_active_.store(
         std::any_of(records_.slots.begin(), records_.slots.end(), [](const auto& slot) { return !slot.lost; }),
         std::memory_order_release);
@@ -614,6 +617,16 @@ const FeedSlotRecord& FeedSlots::SlotForAck(std::string_view name, FeedPosition 
 void FeedSlots::StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
     store_.ThrowIfDurabilityPoisoned();
     std::lock_guard lock(mutex_);
+    StageAckLocked(name, position, partitions);
+}
+bool FeedSlots::TryStageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
+    store_.ThrowIfDurabilityPoisoned();
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
+    StageAckLocked(name, position, partitions);
+    return true;
+}
+void FeedSlots::StageAckLocked(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions) {
     const auto& slot = SlotForAck(name, position);
     if (position.revision <= slot.written) return;
     if (slot.partitions.empty()) {
@@ -788,7 +801,7 @@ FeedSlot FeedSlots::Get(std::string_view name) const {
 }
 FeedSlotStatus FeedSlots::GetStatus(std::string_view name, const std::vector<std::uint16_t>& held) const {
     store_.ThrowIfDurabilityPoisoned();
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(status_mutex_);
     const auto& record = FindSlot(name);
     RequireLiveSlot(record);
     auto written = record.written;
@@ -825,7 +838,9 @@ FeedArchiveReader FeedSlots::ReaderCompletedPrefix(std::string_view slot_name, F
     {
         std::lock_guard publish_lock(store_.checkpoint_publish_mutex_);
         std::lock_guard lock(mutex_);
-        RequireLiveSlot(FindSlot(slot_name));
+        // Shared discovery belongs to the table. Every watch checks its own
+        // claim and slot status before consuming the captured range.
+        if (!slot_name.empty()) RequireLiveSlot(FindSlot(slot_name));
         if (after.epoch != records_.epoch || after.revision > records_.durable_watermark)
             throw std::invalid_argument("archive position has wrong epoch or exceeds durable watermark");
         auto earliest = records_.durable_watermark;
@@ -993,9 +1008,14 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_
     std::lock_guard lock(mutex_);
     const bool advanced = completed > records_.durable_watermark;
     if (advanced) {
-        auto next = records_;
-        next.durable_watermark = completed;
-        if (next.slots.empty()) records_ = std::move(next); else Persist(std::move(next));
+        if (records_.slots.empty()) {
+            std::lock_guard status_lock(status_mutex_);
+            records_.durable_watermark = completed;
+        } else {
+            auto next = records_;
+            next.durable_watermark = completed;
+            Persist(std::move(next));
+        }
     }
     timing.persist = now() - synced;
     return advanced;

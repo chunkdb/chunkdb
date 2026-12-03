@@ -31,7 +31,7 @@ namespace chunkdb {
 namespace {
 
 #ifdef CHUNKDB_FAILPOINTS
-std::atomic<const std::function<void()>*> barrier_before_lock_hook_for_tests{nullptr};
+std::atomic<const std::function<void(BarrierTestPoint)>*> barrier_hook_for_tests{nullptr};
 #endif
 
 // A durable sync mostly waits for the device. On Linux a journaling file
@@ -363,7 +363,7 @@ void ChunkStore::InsertUnsyncedLocked(const UnsyncedArtifacts& artifacts) {
     LimitUnsyncedLocked();
 }
 
-void ChunkStore::NoteUnsyncedFile(const std::filesystem::path& path) {
+void ChunkStore::NoteUnsyncedFile(NativeFilePath path) {
     std::lock_guard lock(unsynced_mutex_);
     if (unsynced_overflow_) {
         return;
@@ -853,8 +853,8 @@ void ChunkStore::PauseReadOnlySnapshotForTests(
 }
 
 #ifdef CHUNKDB_FAILPOINTS
-void SetBarrierBeforeLockHookForTests(const std::function<void()>* hook) noexcept {
-    barrier_before_lock_hook_for_tests.store(hook, std::memory_order_release);
+void SetBarrierHookForTests(const std::function<void(BarrierTestPoint)>* hook) noexcept {
+    barrier_hook_for_tests.store(hook, std::memory_order_release);
 }
 #endif
 
@@ -879,9 +879,14 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     // acknowledged before its own call began. A preceding barrier may have
     // poisoned the store while this one was waiting.
 #ifdef CHUNKDB_FAILPOINTS
-    if (auto* hook = barrier_before_lock_hook_for_tests.load(std::memory_order_acquire)) (*hook)();
-#endif
+    auto* hook = barrier_hook_for_tests.load(std::memory_order_acquire);
+    if (hook) (*hook)(BarrierTestPoint::kBeforeLock);
+    std::unique_lock barrier_lock(wal_barrier_mutex_, std::defer_lock);
+    if (hook && !barrier_lock.try_lock()) (*hook)(BarrierTestPoint::kLockContended);
+    if (!barrier_lock.owns_lock()) barrier_lock.lock();
+#else
     std::lock_guard barrier_lock(wal_barrier_mutex_);
+#endif
     ThrowIfDurabilityPoisoned();
 
     const auto fail_sync = [this](const SyncFailedError& error, UnsyncedArtifacts* drained = nullptr) {
@@ -1041,13 +1046,15 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     // has to sync.
     {
         std::unique_lock hook_lock(durability_hook_mutex_);
-        if (barrier_before_sync_armed_) {
+        if (std::exchange(barrier_before_sync_armed_, false)) {
             barrier_before_sync_reached_ = true;
+#ifdef CHUNKDB_FAILPOINTS
+            if (hook) (*hook)(BarrierTestPoint::kBeforeSyncPause);
+#endif
             durability_hook_cv_.notify_all();
             durability_hook_cv_.wait(
                 hook_lock,
                 [this] { return barrier_before_sync_resumed_; });
-            barrier_before_sync_armed_ = false;
         }
     }
 

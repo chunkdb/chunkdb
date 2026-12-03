@@ -435,7 +435,9 @@ bool IdleIo::ReadInput(ServerConnection& connection, FeedDeliveryTestHook* hook,
     if (hook) received = std::min(hook->ClientReadChunk(connection.session.connection_id, buffer, received), buffer.size());
     connection.pending.append(buffer.data(), received);
 #ifdef CHUNKDB_WITH_OPENSSL
-    if (connection.tls && SSL_pending(connection.tls) != 0) connection.read_ready = true;
+    // OpenSSL can also hold unprocessed records. Only schedule another
+    // attempt after progress: WANT_READ/WRITE above waits for socket readiness.
+    if (connection.tls && SSL_has_pending(connection.tls) != 0) connection.read_ready = true;
 #endif
     return true;
 }
@@ -1210,6 +1212,13 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
     connection.idle_deadline = clock() +
         std::chrono::milliseconds(server_.config_.idle_connection_timeout_ms);
     if (!connection.pending.empty()) connection.read_ready = true;
+#ifdef CHUNKDB_WITH_OPENSSL
+    else if (connection.tls) {
+        // A successful write can expose TLS input that the socket poller
+        // cannot see. Refresh the hint as we leave the reply phase.
+        connection.read_ready = SSL_has_pending(connection.tls) != 0;
+    }
+#endif
     if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
         hook->Run(FeedDeliveryTestHook::Point::kBeforeClientIdleRead, connection.completed_replies);
     return true;
@@ -1310,6 +1319,7 @@ bool IdleIo::Progress(ServerConnection& connection) {
             }
             // A bound login is checked against this connection's own session.
             connection.session.channel_bindings = TlsChannelBindings(connection.tls);
+            if (SSL_has_pending(connection.tls) != 0) connection.read_ready = true;
         }
 #endif
         connection.phase = Phase::kInput;

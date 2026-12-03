@@ -1,0 +1,1 @@
+- Batch more ready archive changes for slot watches, reuse their circular output queues and coalesce socket credit notifications. (#140)

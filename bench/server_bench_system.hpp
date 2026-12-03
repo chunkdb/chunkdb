@@ -5,8 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -59,6 +61,7 @@ struct WriterThreadTiming {
 // A worker that exits before the final process snapshot can sample itself.
 [[nodiscard]] std::optional<WriterThreadSample> ReadCurrentThreadTiming();
 [[nodiscard]] WriterThreadTiming WriterTimingBetween(const WriterThreadSample& start, const WriterThreadSample& end);
+void AppendWriterTiming(std::ostream& out, std::span<const std::optional<WriterThreadTiming>> writers);
 
 class SystemSamplerGaps {
   public:
