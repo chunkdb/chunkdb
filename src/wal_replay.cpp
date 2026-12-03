@@ -85,12 +85,37 @@ struct ParsedFrame {
     std::optional<std::pair<std::size_t, std::size_t>> write_tag{};
     bool gc = false;
     std::size_t size = 0;
-    std::vector<PendingSpan> spans;
     // Ascending key order; empty when var_replace is set.
     std::vector<PendingVar> var_ops;
     std::optional<ChunkVars> var_replace;
     std::size_t record_count = 0;
     std::shared_ptr<const ChunkColumnState> chunk_columns{};
+
+    void ClearSpans() noexcept {
+        inline_count = 0U;
+        heap_spans.clear();
+    }
+    void AddSpan(PendingSpan span) {
+        if (inline_count < inline_spans.size()) {
+            inline_spans[inline_count++] = span;
+            return;
+        }
+        if (heap_spans.empty()) {
+            heap_spans.reserve(2U * inline_spans.size());
+            heap_spans.assign(inline_spans.begin(), inline_spans.end());
+        }
+        heap_spans.push_back(span);
+    }
+    [[nodiscard]] std::span<const PendingSpan> Spans() const noexcept {
+        if (!heap_spans.empty()) return heap_spans;
+        return std::span{inline_spans}.first(inline_count);
+    }
+
+  private:
+    // The usual point write has a payload span and a presence span.
+    std::array<PendingSpan, 2U> inline_spans{};
+    std::size_t inline_count = 0U;
+    std::vector<PendingSpan> heap_spans;
 };
 
 struct FrameShape {
@@ -371,7 +396,7 @@ template <bool KeepReplay = true>
     const std::size_t state_size = shape.state_size;
 
     if constexpr (KeepReplay) {
-        frame->spans.clear();
+        frame->ClearSpans();
         frame->var_ops.clear();
         frame->var_replace.reset();
         frame->chunk_columns.reset();
@@ -411,7 +436,7 @@ template <bool KeepReplay = true>
             }
             const PendingSpan span{offset, body_at + kWalSpanOffsetSize, data_size};
             if constexpr (KeepReplay) {
-                frame->spans.push_back(span);
+                frame->AddSpan(span);
             } else if (frame->gc) {
                 if (gc_span_count < gc_spans.size()) gc_spans[gc_span_count] = span;
                 ++gc_span_count;
@@ -459,7 +484,7 @@ template <bool KeepReplay = true>
         // Otherwise suppressing it in catch-up would hide a user mutation.
         const auto spans = [&]() -> std::span<const PendingSpan> {
             if constexpr (KeepReplay)
-                return frame->spans;
+                return frame->Spans();
             else
                 return gc_span_count == gc_spans.size() ? std::span<const PendingSpan>(gc_spans) : std::span<const PendingSpan>{};
         }();
@@ -788,7 +813,7 @@ void ApplyCapturedFrame(const std::vector<std::uint8_t>& bytes, const Geometry& 
         ChunkColumnsPopulatedAt(geometry, frame.schema_version, state->chunk_columns.get()))) {
         throw std::runtime_error("invalid captured feed frame: frame_gc_present_state");
     }
-    for (const auto& span : frame.spans) {
+    for (const auto& span : frame.Spans()) {
         const auto payload_end = state->payload.size();
         const auto first = std::min(span.offset, payload_end);
         const auto last = std::min(span.offset + span.size, payload_end);
@@ -1088,7 +1113,7 @@ WalReplayResult wal_detail::ReplayFromSource(
             return e.what();
         }
         const auto payload_bytes = layout.payload_bytes();
-        for (const auto& span : changed.spans) {
+        for (const auto& span : changed.Spans()) {
             for (auto at = std::max(span.offset, payload_bytes); at < span.offset + span.size; ++at) {
                 const auto byte = presence[at - payload_bytes];
                 for (std::uint32_t bit = 0; bit < 8U; ++bit) {
@@ -1204,7 +1229,7 @@ WalReplayResult wal_detail::ReplayFromSource(
         if (!frame.var_ops.empty() || frame.var_replace.has_value()) {
             ApplyFrameVars(frame_bytes, &frame, vars);
         }
-        for (const auto& span : frame.spans) {
+        for (const auto& span : frame.Spans()) {
             std::copy(
                 frame_bytes.data() + span.source,
                 frame_bytes.data() + span.source + span.size,

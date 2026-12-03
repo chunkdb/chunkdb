@@ -165,6 +165,32 @@ jq '.results[0] | {throughput_req_s, latency_ms, system, watch: .watchers[0]}' \
    baseline-stages.json updated-stages.json
 ```
 
+## Delivery rates at `517b304b`
+
+Four repeats of the tagged relaxed `world` workload used the same settings as the batching comparison.
+
+| Requests/s | Send-to-receipt p50 (ms) | Send-to-receipt p99 (ms) |
+| ---: | ---: | ---: |
+| 98,408 | 7.4 | 61.9 |
+| 107,015 | 160.7 | 241.7 |
+| 107,496 | 243.0 | 312.0 |
+| 35,701 (write stall) | 80.0 | 171.6 |
+
+The jump between 98,408 and 107,015 requests/s is consistent with queueing near delivery capacity for this workload. Request rate includes reads and no-op writes, so use the matched change counts and observation rates to estimate capacity. These four runs did not supply per-thread CPU or stage samples. The 80 ms median in the stalled run could include the tagged request waiting before it commits, or the watch waiting behind another write that has a reserved revision. A threshold append still holds that revision through WAL open, append and any failure repair. The ceiling fix removes an earlier, conservative bound when a writer is still waiting for a token.
+
+The sender already encodes one shared RESP frame outside the ring lock. Live WAL replay now keeps the usual payload and presence spans in two inline entries, using a vector when more spans must be applied in record order. The benchmark reader still verifies RESP framing, depth and size limits for every value, but consumes the contents of ordinary before/after rows without copying bulk values or retaining their subtrees. It keeps the position, tag, and row types used for delivery validation.
+
+On Linux, the benchmark now samples the sender, feed I/O and reader CPU clocks from the coordinator. In the `system` object, `watch_sender_cpu_s`, `watch_feed_io_cpu_s` and `watch_reader_cpu_s` cover the timed requests. The corresponding `*_through_drain_cpu_s` fields cover the requests and catch-up through the write frontier. Divide each CPU value by `duration_s` or `system.watch_through_drain_s` for its own window. A thread first encountered after launch uses its first CPU sample as the start. Unavailable samples are omitted. Compare these fractions with `cut_to_decode` for eligible sender work, `ring_to_queue` and `queue_to_socket` for feed I/O, and `socket_to_recv` and `recv_to_observed` for the transport and reader. For a stall, compare `send_to_write_reply` and `write_reply_to_cut` with the producer cut and the maxima of `version_clock_wait`, `wal_batch_flush` and `inline_checkpoint`. A single slow operation can stall later revisions while its own phase p99 stays low.
+
+Use the `tagged` arguments above on `517b304b` and the updated build. Apply the CPU and stage reporting changes to the baseline to obtain the same counters there. Keep reports for the run near 98,000 requests/s, the runs above 107,000 requests/s and a stalled run if it reproduces. Also collect runs without stage timing for the latency gate so probe overhead does not determine the gate result.
+
+```bash
+"$BASELINE_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch-stage-timing > capacity-before.json
+"$AFTER_BUILD_DIR/chunkdb_server_bench" "${tagged[@]}" --watch-stage-timing > capacity-after.json
+jq '.results[0] | {duration_s, throughput_req_s, latency_ms, system, watch: .watchers[0]}' \
+   capacity-before.json capacity-after.json
+```
+
 ## Fsync-wal slot frontier
 
 The old worker checked frontier work on its ACK and retention schedule. With the default `--slot-sync-ms` of 100 ms, a commit arriving just after the cut waited nearly 100 ms plus the next pass's storage and scheduling time. Ordinary watches do not use this frontier. The separate 100 ms catch-up scheduler sweep handles deferred work. A published frontier signals the slot worker immediately.

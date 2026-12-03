@@ -2,3 +2,4 @@
 - Resync ordinary and replication watches from potentially lost relaxed revisions without advancing the version clock on recovery (#431)
 - Batch live watch publication and plain TCP output to reduce delivery overhead (#431)
 - Let watches drain already committed revisions while a writer waits for the next durable clock range (#431)
+- Avoid a heap allocation for short WAL span lists and reduce value copying in the watch benchmark (#431)

@@ -199,7 +199,8 @@ class WatchWriteAudit {
             auto& samples = stages[i];
             std::sort(samples.begin(), samples.end());
             result.stages.push_back({.name = names[i], .samples = samples.size(),
-                .p50_us = bench::PercentileFromSorted(samples, 50.0), .p99_us = bench::PercentileFromSorted(samples, 99.0)});
+                .p50_us = bench::PercentileFromSorted(samples, 50.0), .p99_us = bench::PercentileFromSorted(samples, 99.0),
+                .max_us = samples.empty() ? std::nullopt : std::optional{samples.back()}});
         }
         return result;
     }

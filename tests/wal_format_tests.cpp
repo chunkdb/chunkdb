@@ -863,6 +863,28 @@ void TestSlotCollectionCannotDeletePresentState() {
     assert(rejected && state.version == 7U && state.payload == payload && state.presence_bitmap == presence);
 }
 
+void TestSpanReplayOrderAcrossFrames() {
+    const auto several = BuildFrame(7U, 99U, {},
+        {Span(0U, {1U, 2U}), Span(1U, {3U}), Span(0U, {4U}), Span(kPayloadBytes, {3U})});
+    const auto single = BuildFrame(8U, 100U, {}, {Span(1U, {5U})});
+
+    chunkdb::ChunkState state;
+    state.payload.assign(kPayloadBytes, 0U);
+    state.presence_bitmap.assign(kPresenceBytes, 0U);
+    assert(chunkdb::ReplayFeedFrame(several, kGeometry, &state, kBaseFeatures).revision == 7U);
+    assert(state.payload[0] == 4U && state.payload[1] == 3U && state.presence_bitmap[0] == 3U);
+    assert(chunkdb::ReplayFeedFrame(single, kGeometry, &state, kBaseFeatures).revision == 8U);
+    assert(state.payload[0] == 4U && state.payload[1] == 5U);
+
+    auto wal = Header();
+    Append(&wal, several);
+    Append(&wal, single);
+    Bytes payload, presence;
+    const auto replay = Replay(wal, &payload, &presence);
+    assert(replay.applied_frames == 2U && replay.applied_records == 5U && replay.revision == 8U);
+    assert(payload == state.payload && presence == state.presence_bitmap);
+}
+
 void TestSlotFrameGuards() {
     const chunkdb::FeatureFlags slots{.incompat = chunkdb::kFeatureChunkModel | chunkdb::kFeatureFeedSlots};
     const auto first = BuildFrame(7U, 99U, {}, {Span(0U, {0xAA})});
@@ -1108,6 +1130,7 @@ int main(int argc, char** argv) {
     }
     TestWalIoErrorCauses();
     TestFrameRoundTripAndTornCuts();
+    TestSpanReplayOrderAcrossFrames();
     TestRevisionOrderAndBaseSkip();
     TestCrashTailClassification();
     TestFrameFieldGuards();

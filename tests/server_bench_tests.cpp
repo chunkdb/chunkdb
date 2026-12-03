@@ -2207,6 +2207,7 @@ void TestWatchProducerCutAndWritePhases() {
     assert(wal.name == "wal_batch_flush" && wal.samples == 1U && wal.p50_us == 25.0);
     assert(checkpoint.name == "inline_checkpoint" && checkpoint.samples == 1U && checkpoint.p99_us == 50.0);
     assert(clock.name == "version_clock_wait" && clock.samples == 1U && clock.p99_us == 75.0);
+    assert(clock.max_us && *clock.max_us == 75.0);
 }
 
 void TestTrackedWatchDelivery() {
@@ -2236,11 +2237,15 @@ void TestTrackedWatchDelivery() {
     args.keyspace = 32U;
     args.requests = 120U;
     args.watch_stage_timing = true;
+    args.report_cpu = true;
+    args.system_stats = true;
     const auto world = Run(args);
     check_delivery(world); // Exercises TAG after the SET CHUNK payload parameter.
     const auto& watch = world.results.front().watchers.front();
     assert(world.watch_stage_timing && watch.write_delivery->stages.size() == 15U);
     for (const auto& stage : watch.write_delivery->stages) {
+        assert(stage.max_us.has_value() == (stage.samples != 0U));
+        assert(!stage.max_us || *stage.max_us >= stage.p99_us);
         if (stage.name == "wal_batch_flush") assert(stage.samples > 0U && stage.samples <= watch.changes);
         else if (stage.name == "inline_checkpoint" || stage.name == "version_clock_wait") assert(stage.samples <= watch.changes);
         else assert(stage.samples == watch.changes);
@@ -2249,10 +2254,29 @@ void TestTrackedWatchDelivery() {
     const auto stages_json = RenderJsonReport(world);
     assert(stages_json.find("\"write_reply_to_cut\":{\"samples\":") != std::string::npos);
     assert(stages_json.find("\"producer_cut\":{\"samples\":") != std::string::npos);
+    assert(stages_json.find("\"max_us\":") != std::string::npos);
+#ifdef __linux__
+    const auto& cpu_stats = world.results.front().system_stats;
+    const auto stat = [&](const std::string& key) -> std::optional<double> {
+        for (const auto& [name, value] : cpu_stats)
+            if (name == key) return std::stod(value);
+        return std::nullopt;
+    };
+    const auto drain_window = stat("watch_through_drain_s");
+    assert(drain_window && *drain_window + 0.000001 >= world.results.front().duration_s);
+    for (std::string_view thread : {"watch_sender", "watch_feed_io", "watch_reader"}) {
+        const auto during = stat(std::string(thread) + "_cpu_s");
+        const auto through_drain = stat(std::string(thread) + "_through_drain_cpu_s");
+        assert(through_drain && *through_drain >= 0.0);
+        assert(!during || (*during >= 0.0 && *during <= *through_drain));
+    }
+#endif
     const auto& mix = world.results.front().request_mix;
     assert(std::any_of(mix.begin(), mix.end(), [](const auto& entry) { return entry.first == "set_chunk" && entry.second > 0U; }));
 
     args.watch_stage_timing = false;
+    args.report_cpu = false;
+    args.system_stats = false;
     args.watch_slots = true;
     args.durability_mode = "fsync-wal";
     const auto slot = Run(args);
@@ -2328,6 +2352,13 @@ void TestCompatibleWatchReplies() {
         "\r\n" + later_change, false, false, false, "", "", "", "", "measure");
     assert(batched && batched->results.front().watchers.front().changes == 1U);
     assert(batched->results.front().watchers.front().other == 1U);
+    // The reader discards values inside rows but still consumes their full
+    // wire bodies. A 20,000-byte value cannot fit in a single watch receive.
+    const auto row = ">10\r\n$6\r\nchange\r\n$32\r\n" + epoch +
+        "\r\n:1\r\n:1000\r\n_\r\n:1\r\n*1\r\n*4\r\n:0\r\n:0\r\n_\r\n*1\r\n$20000\r\n" + payload;
+    const auto discarded = TestScriptedWatch(map + row + "\r\n_\r\n_\r\n*0\r\n" + later_change, false, false);
+    assert(discarded && discarded->results.front().watchers.front().changes == 2U);
+    TestScriptedWatch(map + row + "xx_\r\n_\r\n*0\r\n", false, true, false, "", "", "invalid bulk terminator");
     TestScriptedWatch("%3\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551615\r\n"
         "$7\r\nunknown\r\n*2\r\n*-1\r\n$-1\r\n", false, false);
     TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n",
