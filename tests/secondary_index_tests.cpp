@@ -1270,7 +1270,9 @@ void TableWritesAndRecovery() {
     const std::vector<ChunkCoord> coords{{0, 0}, {1, 0}};
     std::filesystem::path run;
     {
-        TableFixture fixture(directory.path());
+        auto config = TableFixture::Config(directory.path(), 1024U);
+        config.shared_durability_log_for_new_tables = false;
+        TableFixture fixture(config);
         assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
         assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, expires = 1").starts_with(":"));
         assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
@@ -1937,7 +1939,9 @@ void IndexedLookupCandidateBounds() {
 
 void IndexedWritesReserveBeforeEncoding() {
     test::ScopedTempDir directory("chunkdb-index-write-budget");
-    TableFixture fixture(directory.path());
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    config.shared_durability_log_for_new_tables = false;
+    TableFixture fixture(config);
     assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
     assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
     const auto root = directory.path() / "tables" / "t";

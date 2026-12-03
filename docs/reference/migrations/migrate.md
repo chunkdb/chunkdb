@@ -48,6 +48,7 @@ The steps of a migration apply in order as one unit, with one record for the who
 A failure before the decision is published leaves every step unapplied and records nothing.
 If a published decision survives a failure or crash, restarting the writer finishes the unit and records it.
 Each step sees the table as the steps before it left it, so a later step can name a column an earlier step added, and IF NOT EXISTS and IF EXISTS test that state.
+A step that sets `durability_mode` to `relaxed` on a table with `shared_durability_log` returns `INVALID_ARGUMENT` before publication. [Feature activation](../tables/feature-activation.md)
 Each step needs its own rights. SHOW MIGRATIONS includes the whole record only when every step is within your rights.
 `statement` keeps the full text used to compare retries. Each entry in `steps` omits spaces and tabs around that step and preserves the original text inside it, including any quoted semicolon.
 When a migration includes a table or slot change, every step names the same table; DROP TABLE runs as a migration of its own.

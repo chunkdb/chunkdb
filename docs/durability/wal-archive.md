@@ -4,6 +4,8 @@ With `--archive-dir` or `--archive-command`, checkpoints sync their images in ev
 
 A published seal certifies that the sealed table's WAL through its recorded revision S is durable in segments listed by that record or earlier records in its chain.
 
+WAL archive startup refuses tables with `shared_durability_log` because archive seals certify native WAL ranges. Keep shared durability off on tables that will be archived. [WAL archive flags](../SERVER_FLAGS.md#wal-archive)
+
 A format-5 seal can certify a positive time bound B. The archive advances the table clock and checks for outstanding leases before sampling S. WAL frames above S have a commit time at or above B, including after a writer restart. The writer persists the time floor before staging the seal and checks it against the published chain and staged seals before reopening tables. A pass that finds an active lease can still seal the revision and report a zero time bound. Followers use zero because APPLY retains commit times from the primary.
 
 Feed retention removes the originals only after the archiver has synced the staging links and their directory's parent, including after a failed sync on a previous pass.

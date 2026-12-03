@@ -457,6 +457,7 @@ void FrontierRunsBeforeAckCheck(bool explicit_interval) {
     } pause(explicit_interval);
     ScopedTempDir directory("chunkdb-feed-slots-fast-frontier");
     auto config = Config(directory.path());
+    config.shared_durability_log_for_new_tables = false;
     config.default_options.durability_mode = DurabilityMode::kFsyncWal;
     if (explicit_interval) config.slot_sync_interval = 150ms;
     TableCatalog catalog(config);
@@ -517,7 +518,8 @@ void FrontierDeadlineSurvivesRestart() {
         // A default-valued override uses the full pass. Other non-default
         // values remain valid for callers that only assign the duration.
         store_config.slot_sync_interval_explicit = interval == 100ms;
-        const auto config = CatalogConfigFromStoreConfig(store_config);
+        auto config = CatalogConfigFromStoreConfig(store_config);
+        config.shared_durability_log_for_new_tables = false;
         assert(config.slot_sync_interval.count() == store_config.slot_sync_interval.count());
         TableCatalog catalog(config);
         auto table = feed_test::CreateDefault(catalog);
@@ -547,6 +549,7 @@ void FastFrontierPublicationDoesNotHoldWriterLocks() {
         SyncPause pause(FeedSlotTestHook::Point::kBeforePersist);
         ScopedTempDir directory("chunkdb-feed-slots-frontier-publish");
         auto config = Config(directory.path());
+        config.shared_durability_log_for_new_tables = false;
         config.default_options.durability_mode = DurabilityMode::kFsyncWal;
         config.default_options.checkpoint_update_interval = 2U;
         config.background_maintenance = false;
@@ -864,6 +867,7 @@ void PassWaitsForFailedBoundarySync() {
         ScopedTempDir directory("chunkdb-failed-boundary-overlap");
         auto config = Configuration(directory.path());
         if (fast_slot) {
+            config.shared_durability_log_for_new_tables = false;
             config.default_options.durability_mode = DurabilityMode::kFsyncWal;
             config.slot_sync_interval = kDefaultSlotSyncInterval;
         }

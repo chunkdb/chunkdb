@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
@@ -11,12 +12,14 @@
 #endif
 
 #include "chunk_store_internal.hpp"
+#include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
+#include "shared_durability_log.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -143,7 +146,7 @@ void RuntimeActivation() {
         SessionState session;
         (void)engine.Execute(session, "HELLO 3\r\n");
         assert(engine.Execute(session, "ENABLE FEATURE 'shared_durability_log'\r\n").starts_with(
-            "-ERR INVALID_ARGUMENT reason=feature_unavailable feature=shared_durability_log "));
+            "-ERR INVALID_ARGUMENT reason=feature_required feature=feature_activation "));
         assert(!ReadFeatureActivationJournal(dir.path()));
         assert(catalog->EnableFeature("feature_activation"));
         assert(catalog->EnableFeature("table_lineage"));
@@ -450,6 +453,144 @@ int RunChild(const std::string& executable, const std::filesystem::path& root, c
 #endif
 }
 
+void SharedDurabilityActivation(const std::string& executable) {
+    for (const auto* point : {"", "CHUNKDB_FAILPOINT_CRASH_FEATURE_AFTER_DECISION_ONCE",
+             "CHUNKDB_FAILPOINT_FEATURE_TABLE_0_AFTER_PUBLISH_ONCE"}) {
+        test::ScopedTempDir dir("chunkdb-shared-log-feature");
+        CatalogConfig config;
+        config.data_dir = dir.path();
+        const GeometryConfig geometry{1U, 1U, 2U, 2U, 8U};
+        TableOptions synced;
+        synced.durability_mode = DurabilityMode::kFsyncWal;
+        {
+            TableCatalog catalog(config);
+            const auto alpha = catalog.Create("alpha", geometry, synced);
+            (void)catalog.Create("beta", geometry, {});
+            (void)catalog.Create("follower", [&] {
+                return TableDefinition{.geometry = geometry, .options = synced,
+                    .schema = std::nullopt, .follower_epoch = NewStoreId()};
+            });
+            {
+                const auto lease = alpha->Acquire();
+                assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+                lease->store().SetBlockBits(0, 0, "10101010");
+            }
+            if (*point == '\0') {
+                {
+                    auto read_only = config;
+                    read_only.access_mode = AccessMode::kReadOnly;
+                    TableCatalog reader(read_only);
+                    Reject([&] { (void)catalog.EnableFeature("shared_durability_log"); }, "serving lease");
+                    assert(!ReadFeatureActivationJournal(dir.path()));
+                }
+                assert(catalog.EnableFeature("shared_durability_log"));
+                assert(!catalog.EnableFeature("shared_durability_log"));
+                const auto lease = alpha->Acquire();
+                assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+                lease->store().SetBlockBits(1, 0, "01010101");
+                assert(lease->store().UnsyncedTrackedCountForTests() > 0U);
+            }
+        }
+        if (*point != '\0') {
+            const std::string command = "\"" + executable + "\" --shared-log \"" + dir.path().string() + "\" \"" + point + "\"";
+#ifdef _WIN32
+            assert(std::system(("\"" + command + "\"").c_str()) == 86);
+#else
+            const auto status = std::system(command.c_str());
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == 86);
+#endif
+            const auto pending = ReadFeatureActivationJournal(dir.path());
+            assert(pending && pending->feature == kFeatureSharedDurabilityLog && pending->tables.size() == 3U);
+            auto reader = config;
+            reader.access_mode = AccessMode::kReadOnly;
+            Reject([&] { TableCatalog catalog(reader); }, "feature activation recovery");
+        }
+        {
+            TableCatalog catalog(config);
+            assert(!ReadFeatureActivationJournal(dir.path()));
+            const auto status = catalog.FeatureStatus();
+            assert((status.directory.incompat & kFeatureSharedDurabilityLog) == 0U);
+            for (const auto& entry : status.tables) {
+                assert(entry.features);
+                assert(((entry.features->incompat & kFeatureSharedDurabilityLog) != 0U) == (entry.name == "alpha"));
+            }
+            const auto lease = catalog.Require("alpha")->Acquire();
+            assert(lease->store().GetBlockBits(0, 0) == "10101010");
+            if (*point == '\0') assert(lease->store().GetBlockBits(1, 0) == "01010101");
+        }
+        if (*point == '\0') {
+            const auto path = StoreManifestPath(dir.path() / "tables" / "follower");
+            auto follower = ParseStoreManifest(LoadFile(path));
+            follower.features.incompat |= kFeatureSharedDurabilityLog;
+            Save(path, SerializeStoreManifest(follower));
+            Reject([&] { TableCatalog catalog(config); }, "APPLY requires native WAL durability");
+        }
+    }
+}
+
+void SharedDurabilityPreparationAndDecisionSync(bool obstruct_preparation) {
+    test::ScopedTempDir dir("chunkdb-shared-log-feature-preparation");
+    CatalogConfig config;
+    config.data_dir = std::filesystem::canonical(dir.path());
+    config.shared_durability_log_for_new_tables = false;
+    const auto alpha = config.data_dir / "tables" / "alpha";
+    const auto beta = config.data_dir / "tables" / "beta";
+    const auto decision = config.data_dir / kFeaturePendingFileName;
+    const auto obstruction = beta / kSharedDurabilityDirectory;
+    const GeometryConfig geometry{1U, 1U, 2U, 2U, 8U};
+    TableOptions options;
+    options.durability_mode = DurabilityMode::kFsyncWal;
+    {
+        TableCatalog catalog(config);
+        const auto first = catalog.Create("alpha", geometry, options);
+        const auto second = catalog.Create("beta", geometry, options);
+        if (obstruct_preparation) {
+            Save(obstruction, {1U});
+            Reject([&] { (void)catalog.EnableFeature("shared_durability_log"); }, kSharedDurabilityDirectory);
+            assert(!std::filesystem::exists(decision));
+            assert(std::filesystem::exists(alpha / kSharedDurabilityDirectory / kSharedDurabilitySegment));
+            assert((ReadStoreManifest(alpha)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+            assert((ReadStoreManifest(beta)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+            assert(std::filesystem::remove(obstruction));
+        }
+        for (const auto& table : {first, second}) {
+            const auto lease = table->Acquire();
+            assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+            lease->store().SetBlockBits(0, 0, "10101010");
+        }
+        txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", "1");
+        Reject([&] { (void)catalog.EnableFeature("shared_durability_log"); }, "feature activation may be applied");
+        assert(std::filesystem::exists(decision));
+        assert((ReadStoreManifest(alpha)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+        assert((ReadStoreManifest(beta)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
+    }
+    std::atomic<bool> file_synced{false};
+    std::atomic<bool> decision_synced{false};
+    struct ResetObservers {
+        ~ResetObservers() {
+            SetDirectorySyncObserverForTests({});
+            SetFileSyncObserverForTests({});
+        }
+    } reset;
+    SetFileSyncObserverForTests([&](const auto& path) {
+        if (path == decision) file_synced = true;
+    });
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == config.data_dir && file_synced) decision_synced = true;
+        if ((path == alpha || path == beta) && (ReadStoreManifest(path)->features.incompat & kFeatureSharedDurabilityLog) != 0U)
+            assert(decision_synced);
+    });
+    TableCatalog catalog(config);
+    SetDirectorySyncObserverForTests({});
+    SetFileSyncObserverForTests({});
+    assert(decision_synced && !std::filesystem::exists(decision));
+    for (const auto* name : {"alpha", "beta"}) {
+        const auto lease = catalog.Require(name)->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+        assert(lease->store().GetBlockBits(0, 0) == "10101010");
+    }
+}
+
 void BootstrapCrashRecovery(const std::string& executable) {
     for (const char* point : {"CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_BEFORE_PUBLISH_ONCE",
         "CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_AFTER_PUBLISH_ONCE", "CHUNKDB_FAILPOINT_FEATURE_ACTIVATION_SYNC_FAIL_ONCE"}) {
@@ -556,6 +697,9 @@ int main(int argc, char** argv) {
             if (std::string_view(argv[1]) == "--groups") {
                 CatalogConfig config; config.data_dir = argv[2]; TableCatalog catalog(config);
                 (void)catalog.EnableFeature("commit_groups");
+            } else if (std::string_view(argv[1]) == "--shared-log") {
+                CatalogConfig config; config.data_dir = argv[2]; TableCatalog catalog(config);
+                (void)catalog.EnableFeature("shared_durability_log");
             } else if (std::string_view(argv[1]) == "--bootstrap") {
                 CatalogConfig config; config.data_dir = argv[2]; TableCatalog catalog(config);
                 try { (void)catalog.EnableFeature("feature_activation"); }
@@ -583,4 +727,7 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); WriteTagsActivation(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
+    SharedDurabilityActivation(argv[0]);
+    SharedDurabilityPreparationAndDecisionSync(false);
+    SharedDurabilityPreparationAndDecisionSync(true);
 }

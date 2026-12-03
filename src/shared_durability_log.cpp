@@ -18,6 +18,7 @@
 
 #include "checkpoint.hpp"
 #include "chunk_check.hpp"
+#include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "shared_file_input.hpp"
@@ -183,11 +184,7 @@ SettledPrefix ReadSettledPrefix(const std::filesystem::path& path, const StoreId
     return prefix;
 }
 
-void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& epoch, const SettledPrefix& prefix,
-    const char* before_replace_crash = nullptr, const char* after_replace_crash = nullptr,
-    const char* before_dir_sync_failure = nullptr, const char* directory_sync_failure = nullptr) {
-    const auto path = directory / kSharedDurabilitySettled;
-    (void)CleanupAtomicTmpArtifacts(path);
+std::vector<std::uint8_t> EncodeSettledPrefix(const StoreId& epoch, const SettledPrefix& prefix) {
     std::vector<std::uint8_t> bytes(kSettledMagic.begin(), kSettledMagic.end());
     WriteLe16(bytes, prefix.active == 1U ? 1U : 2U);
     WriteLe16(bytes, 0U);
@@ -201,7 +198,15 @@ void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& e
         WriteLe64(bytes, prefix.sealed_end);
     }
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
-    AtomicWrite(path, bytes, true, true, nullptr, before_dir_sync_failure, false,
+    return bytes;
+}
+
+void WriteSettledPrefix(const std::filesystem::path& directory, const StoreId& epoch, const SettledPrefix& prefix,
+    const char* before_replace_crash = nullptr, const char* after_replace_crash = nullptr,
+    const char* before_dir_sync_failure = nullptr, const char* directory_sync_failure = nullptr) {
+    const auto path = directory / kSharedDurabilitySettled;
+    (void)CleanupAtomicTmpArtifacts(path);
+    AtomicWrite(path, EncodeSettledPrefix(epoch, prefix), true, true, nullptr, before_dir_sync_failure, false,
         [before_replace_crash] { CrashAtFailpoint(before_replace_crash); }, after_replace_crash, false,
         {}, directory_sync_failure);
 }
@@ -795,24 +800,47 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
     const auto path = directory / kSharedDurabilitySegment;
     (void)CleanupAtomicTmpArtifacts(path);
     const auto header = SegmentHeader(epoch, dims, 1U);
+    // An unmarked table can only have preparation artifacts.
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.path().filename() != path.filename())
+            BadLog(entry.path(), "unexpected shared durability preparation entry");
+    }
     if (PublishNewFile(path, header)) return;
 
+    RequirePlainPath(path);
     SharedFileHandle input(path);
     if (std::filesystem::hard_link_count(path) != 1U ||
         input.Size() != header.size() || input.ReadAt(0U, header.size()) != header)
         BadLog(path, "preparation found a different or nonempty segment");
+    input.Close();
+    WalAppendStream append;
+    append.open(path, std::ios::binary | std::ios::app, true);
+    if (!append.is_open()) throw BuildWalOpenError(path, append.error());
+    append.close();
+    if (!append.good()) throw BuildErrnoError("close prepared shared durability segment", path, append.error());
     SyncFilePath(path);
     SyncDirectoryPath(directory);
+}
+
+MaterializedDurabilityCut BuildMaterializedDurabilityCut(const StoreId& epoch, std::uint8_t dims,
+    std::uint64_t revision, std::uint64_t snapshot) {
+    // A nonzero cut may already contain marked WAL frames. Use the retired
+    // prefix representation so later clean closes still admit those frames
+    // during offline verification, even after new groups have been appended.
+    const std::uint64_t segment = revision == 0U ? 1U : 2U;
+    return {SegmentPath({}, segment).filename().string(), SegmentHeader(epoch, dims, segment),
+        EncodeSettledPrefix(epoch, {.segment = segment, .revision = revision, .snapshot = snapshot, .active = segment})};
 }
 
 SharedDurabilityLog::SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
     const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
     std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-    std::uint64_t previous_snapshot, std::function<void()> request_reclamation)
+    std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation,
+    WalDurabilityTiming* timing)
     : directory_(table / kSharedDurabilityDirectory), epoch_(epoch), dims_(geometry.dims()),
       fenced_(fenced), syncs_(syncs), synced_writes_(synced_writes), request_reclamation_(std::move(request_reclamation)),
-      segment_target_(SegmentTargetBytes()), next_notice_(segment_target_) {
-    {
+      timing_(timing), segment_target_(SegmentTargetBytes()), next_notice_(segment_target_) {
+    if (previous_snapshot) {
         SharedDurabilityRecovery recovery(table, geometry, epoch, features, previous_snapshot);
         end_ = recovery.Recover();
         path_ = recovery.active_path();
@@ -823,6 +851,17 @@ SharedDurabilityLog::SharedDurabilityLog(const std::filesystem::path& table, con
         settled_revision_ = settled.revision;
         settled_snapshot_ = settled.snapshot;
         recovery_needs_publication_ = !recovery.has_clean_close();
+    } else {
+        // No marked frame could have been written before activation. Do not
+        // reconcile native WALs behind an already-open store's streams.
+        const SharedDurabilityRecovery recovery(table, geometry, epoch, features);
+        path_ = recovery.active_path();
+        const auto& state = *recovery.state_;
+        if (state.settled.active != 1U || state.size != kSegmentHeaderBytes ||
+            state.settled.revision != 0U || state.settled.snapshot != 0U || !state.prepared.empty())
+            BadLog(path_, "activation requires an empty segment");
+        end_ = settled_end_ = kSegmentHeaderBytes;
+        recovery_needs_publication_ = false;
     }
     stream_.open(path_, std::ios::binary | std::ios::app, true);
     if (!stream_.is_open()) throw BuildWalOpenError(path_, stream_.error());
@@ -892,7 +931,7 @@ void SharedDurabilityLog::PublishCleanClose(std::uint64_t revision, std::uint64_
     PublishSettled(end_, revision, snapshot);
 }
 
-bool SharedDurabilityLog::BeginReclamation() {
+bool SharedDurabilityLog::BeginReclamation(bool under_pressure) {
     if (first_required_ != segment_) return true;
 
     std::unique_lock lock(mutex_);
@@ -905,7 +944,9 @@ bool SharedDurabilityLog::BeginReclamation() {
     try {
         completed_.wait(lock, [this] { return !leader_active_; });
         if (failure_) std::rethrow_exception(failure_);
-        if (end_ >= segment_target_) {
+        // The table quota stops user writes. The small successor and cut
+        // publications can still use filesystem space to retire existing redo.
+        if (end_ >= segment_target_ || (under_pressure && end_ > kSegmentHeaderBytes)) {
             if (segment_ == std::numeric_limits<std::uint64_t>::max()) BadLog(path_, "segment numbers exhausted");
             const auto next = segment_ + 1U;
             successor = SegmentPath(directory_, next);
@@ -924,7 +965,8 @@ bool SharedDurabilityLog::BeginReclamation() {
                     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE");
                     rename_attempted = true;
                 }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false,
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE");
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE",
+                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_TEMP_SYNC_FAIL_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE");
             WriteSettledPrefix(directory_, epoch_, {first_required_, settled_end_, settled_revision_, settled_snapshot_, next, end_},
                 "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_ROTATION_CUT_ONCE",
@@ -987,16 +1029,22 @@ void SharedDurabilityLog::Cover(const ChunkCoord& coord) {
     Submit(request);
 }
 
-bool SharedDurabilityLog::WriteGroup(Request* first) {
+bool SharedDurabilityLog::WriteGroup(Request* first, std::chrono::steady_clock::time_point detached_at) {
     if (kGroupHeaderBytes + kGroupFooterBytes > kMaxSegmentBytes - end_)
         BadLog(path_, "segment size limit exceeded");
     const auto remaining = kMaxSegmentBytes - end_ - kGroupHeaderBytes - kGroupFooterBytes;
-    std::uint64_t body_bytes = 0U, writes = 0U;
+    std::uint64_t body_bytes = 0U, writes = 0U, frame_bytes = 0U, queue_wait_ns = 0U;
     for (auto* request = first; request != nullptr; request = request->next) {
         const auto extent = kRecordHeaderBytes + request->frame.size();
         if (extent > remaining - body_bytes) BadLog(path_, "segment size limit exceeded");
         body_bytes += extent;
-        if (!request->frame.empty()) ++writes;
+        if (!request->frame.empty()) {
+            ++writes;
+            if (timing_) {
+                frame_bytes += request->frame.size();
+                queue_wait_ns += WalDurabilityTiming::Nanoseconds(request->enqueued_at, detached_at);
+            }
+        }
     }
     std::array<std::uint8_t, kGroupHeaderBytes> header;
     std::copy(kGroupMagic.begin(), kGroupMagic.end(), header.begin());
@@ -1030,12 +1078,27 @@ bool SharedDurabilityLog::WriteGroup(Request* first) {
     PutLe(std::span(footer).last(kChecksumBytes), Crc32(footer.data(), 16U));
     AppendBytes(stream_, path_, footer);
     FlushBytes(stream_, path_);
+    const bool measure = timing_ && writes != 0U;
+    const auto append_finished = measure ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
 #ifdef CHUNKDB_FAILPOINTS
     if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeSync();
-    SyncFilePath(path_, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE"));
+    const bool inject_sync_failure = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE");
+#endif
+    const auto sync_started = measure ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
+#ifdef CHUNKDB_FAILPOINTS
+    SyncFilePath(path_, inject_sync_failure);
 #else
     SyncFilePath(path_);
 #endif
+    if (measure) {
+        timing_->RecordSync(sync_started, WalDurabilityTiming::Clock::now());
+        timing_->shared_groups.fetch_add(1U, std::memory_order_relaxed);
+        timing_->shared_writes.fetch_add(writes, std::memory_order_relaxed);
+        timing_->shared_append_ns.fetch_add(WalDurabilityTiming::Nanoseconds(detached_at, append_finished), std::memory_order_relaxed);
+        timing_->shared_queue_wait_ns.fetch_add(queue_wait_ns, std::memory_order_relaxed);
+        timing_->shared_log_bytes.fetch_add(kGroupHeaderBytes + body_bytes + kGroupFooterBytes, std::memory_order_relaxed);
+        timing_->shared_native_frame_bytes.fetch_add(frame_bytes, std::memory_order_relaxed);
+    }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_AFTER_SYNC_ONCE");
     end_ += kGroupHeaderBytes + body_bytes + kGroupFooterBytes;
     if (writes != 0U) {
@@ -1051,6 +1114,7 @@ void SharedDurabilityLog::Submit(Request& request) {
     std::unique_lock lock(mutex_);
     bool notify_reclamation = false;
     if (!failure_) {
+        if (timing_ && !request.frame.empty()) request.enqueued_at = WalDurabilityTiming::Clock::now();
         *pending_end_ = &request;
         pending_end_ = &request.next;
 #ifdef CHUNKDB_FAILPOINTS
@@ -1067,11 +1131,12 @@ void SharedDurabilityLog::Submit(Request& request) {
         auto* first = pending_;
         pending_ = nullptr;
         pending_end_ = &pending_;
+        const auto detached_at = timing_ ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
         lock.unlock();
         std::exception_ptr failure;
         bool rollback_failed = false;
         try {
-            notify_reclamation = WriteGroup(first);
+            notify_reclamation = WriteGroup(first, detached_at);
         } catch (const std::exception&) {
             failure = std::current_exception();
             fenced_.store(true, std::memory_order_release);
@@ -1118,6 +1183,9 @@ void SharedDurabilityLog::Submit(Request& request) {
 #ifdef CHUNKDB_FAILPOINTS
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept {
     log_test_hook.store(hook, std::memory_order_release);
+}
+void RunSharedDurabilityReadOnlyCertificateHook() {
+    if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeReadOnlyCertificate();
 }
 #endif
 

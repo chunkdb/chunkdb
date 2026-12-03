@@ -15,7 +15,10 @@ A directory keeps its recorded bits. Enable `feature_activation` first to add ot
 Starting a writer with WAL archiving also enables the directory's `wal_archive` bit.
 `secondary_indexes` activation records a directory bit even before a table has an index. A table carries the bit while it has one or more indexes.
 `quorum_failover` is activated by [explicit replication bootstrap at startup](../server/replication-group.md#bootstrap-a-group). A writable single-process catalog returns `startup_required` for this name before checking the directory's activation prerequisite or any table fence.
-The storage name `shared_durability_log` is reserved for explicitly prepared standalone writer stores. A writable single-process catalog returns `feature_unavailable` for this name before checking the directory's activation prerequisite or any table fence. See [Shared durability log](../../storage-format/shared-durability-log.md) for its standalone storage behavior.
+New `fsync-wal` tables use native WAL by default. Start the server with `--shared-durability-log` to opt eligible new single-process primary tables into shared durability when WAL archiving is off. The creation flag leaves existing table features in place.
+`ENABLE FEATURE 'shared_durability_log'` marks existing `fsync-wal` primary tables. It is a no-op when all eligible tables already have the bit or there are no eligible tables. SHOW STATUS reports the bit in each marked table's `enabled` list. A marked table can use either synced mode. ALTER TABLE and MIGRATE reject a switch to `relaxed`. If a stored manifest already has that combination, startup fences the table and reports it in SHOW STATUS.
+Activation needs the exclusive writer lock and takes the exclusive serving lease while publishing, so close independent read-only servers first. With WAL archiving configured, the command returns `feature_unavailable` before checking the directory's activation prerequisite or table fences. Follower tables retain native WAL durability for APPLY. [Shared durability log](../../storage-format/shared-durability-log.md)
+Activation prepares every eligible log before recording its decision. If preparation fails, the tables remain available with their current feature bits. Recovery syncs the journal and its parent before publishing table manifests.
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
 A fenced table refuses activation with its fenced message until RECOVER TABLE.
 An incomplete published activation fences serving until writer startup completes recovery.
@@ -26,7 +29,7 @@ An incomplete published activation fences serving until writer startup completes
 | INVALID_ARGUMENT reason=feature_required | Enable the prerequisite named by `feature` first. |
 | INVALID_ARGUMENT reason=unknown_feature | The feature name is not registered. |
 | INVALID_ARGUMENT reason=startup_required | The named feature requires explicit replication bootstrap at startup. |
-| INVALID_ARGUMENT reason=feature_unavailable | The named storage feature cannot be activated on a server directory. |
+| INVALID_ARGUMENT reason=feature_unavailable | The current server configuration prevents activation of the named feature. |
 | OUTCOME_UNKNOWN stage=feature_activation | Publication may have happened; restart to finish recovery. |
 
 [Table reference index](../TABLES.md)

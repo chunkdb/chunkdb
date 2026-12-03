@@ -67,9 +67,9 @@ void ScopedDurabilitySync::Fail() noexcept {
 }
 
 void WriteAtomicTempFile(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
-    bool durable_sync, bool enable_generic_failpoints) {
+    bool durable_sync, bool enable_generic_failpoints, const char* temp_sync_failpoint) {
     const AtomicFileProducer produce = [&](const AtomicFileSink& sink) { sink(bytes); };
-    WriteAtomicTempFile(path, produce, durable_sync, enable_generic_failpoints);
+    WriteAtomicTempFile(path, produce, durable_sync, enable_generic_failpoints, temp_sync_failpoint);
 }
 
 namespace {
@@ -281,7 +281,8 @@ void WriteAtomicTempFile(
     const std::filesystem::path& tmp_path,
     const AtomicFileProducer& produce,
     bool durable_sync,
-    bool enable_generic_failpoints) {
+    bool enable_generic_failpoints,
+    const char* temp_sync_failpoint) {
     OwnerOnlySecurity security(tmp_path);
     const std::wstring tmp_w = tmp_path.wstring();
     // CREATE_NEW (not CREATE_ALWAYS) so an existing name is an error rather than a
@@ -326,7 +327,8 @@ void WriteAtomicTempFile(
 
         if (durable_sync) {
             FlushHandleChecked(handle, tmp_path, "failed to flush temporary file", false,
-                enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE"));
+                (enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE")) ||
+                    (temp_sync_failpoint != nullptr && ConsumeFailpointEnv(temp_sync_failpoint)));
         }
 
         if (enable_generic_failpoints &&
@@ -608,7 +610,8 @@ void WriteAtomicTempFile(
     const std::filesystem::path& tmp_path,
     const AtomicFileProducer& produce,
     bool durable_sync,
-    bool enable_generic_failpoints) {
+    bool enable_generic_failpoints,
+    const char* temp_sync_failpoint) {
     // O_EXCL: BuildAtomicTmpPath already makes the name unique per attempt, so an
     // existing name means either a stale artifact or a planted file — either way,
     // fail rather than silently truncate it. O_NOFOLLOW: never write through a
@@ -648,7 +651,8 @@ void WriteAtomicTempFile(
 
         if (durable_sync) {
             SyncFdDurably(fd, tmp_path, false, false,
-                enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE"));
+                (enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE")) ||
+                    (temp_sync_failpoint != nullptr && ConsumeFailpointEnv(temp_sync_failpoint)));
         }
 
         if (enable_generic_failpoints &&

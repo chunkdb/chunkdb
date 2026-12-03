@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -27,6 +29,17 @@ inline constexpr std::string_view kSharedDurabilitySettled = "settled";
 // exclusive table ownership. May resume a matching empty segment left by
 // interrupted preparation. A marked table requires its segment at open.
 void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+
+struct MaterializedDurabilityCut {
+    std::string segment_name{};
+    std::vector<std::uint8_t> segment{};
+    std::vector<std::uint8_t> settled{};
+};
+
+// A private copy whose native files already cover the cut starts with an
+// empty log, a settled native frontier and a clean-close certificate.
+[[nodiscard]] MaterializedDurabilityCut BuildMaterializedDurabilityCut(const StoreId& epoch,
+    std::uint8_t dims, std::uint64_t revision, std::uint64_t snapshot);
 
 struct SharedDurabilityWal {
     std::unique_ptr<std::istream> input{};
@@ -57,11 +70,13 @@ class SharedDurabilityRecovery {
 
 class SharedDurabilityLog {
   public:
-    // Recovers native WALs before making the segment available for append.
+    // Recovers native WALs before admitting appends. With no previous snapshot,
+    // the caller has just activated an empty log under exclusive admission.
     SharedDurabilityLog(const std::filesystem::path& table, const Geometry& geometry,
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
-        std::uint64_t previous_snapshot, std::function<void()> request_reclamation);
+        std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation,
+        WalDurabilityTiming* timing);
 
     // Called with exclusive table ownership and no active writers.
     void PublishRecovered(std::uint64_t revision);
@@ -69,7 +84,7 @@ class SharedDurabilityLog {
 
     // One maintenance task, or exclusive close, owns reclamation. Between
     // these calls it completes producers and syncs their WALs in the barrier.
-    [[nodiscard]] bool BeginReclamation();
+    [[nodiscard]] bool BeginReclamation(bool under_pressure);
     void RetirePrefix(std::uint64_t revision);
     void FinishRetiredUnlinks();
 
@@ -87,10 +102,11 @@ class SharedDurabilityLog {
         Request* next = nullptr;
         bool committed = false;
         bool record_attempted = false;
+        std::chrono::steady_clock::time_point enqueued_at{};
     };
 
     void Submit(Request& request);
-    [[nodiscard]] bool WriteGroup(Request* first);
+    [[nodiscard]] bool WriteGroup(Request* first, std::chrono::steady_clock::time_point detached_at);
     void PublishSettled(std::uint64_t end, std::uint64_t revision, std::uint64_t snapshot);
     void RemoveRetiredSegments(bool sync_cut);
 
@@ -101,6 +117,7 @@ class SharedDurabilityLog {
     std::atomic<std::uint64_t>& syncs_;
     std::atomic<std::uint64_t>& synced_writes_;
     const std::function<void()> request_reclamation_;
+    WalDurabilityTiming* const timing_;
     const std::uint64_t segment_target_;
     // Accessed by the leader, or during rotation with the leader excluded.
     std::filesystem::path path_;
@@ -135,10 +152,12 @@ struct SharedDurabilityLogTestHook {
     virtual void BeforeSync() noexcept = 0;
     virtual void BeforeWalReplace(const std::filesystem::path&) {}
     virtual void RecoveryScan(std::uint64_t) {}
+    virtual void BeforeReadOnlyCertificate() {}
     virtual void RecoveryWal(const ChunkCoord&) {}
     virtual std::uint64_t SegmentTargetBytes(std::uint64_t target) const noexcept { return target; }
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;
+void RunSharedDurabilityReadOnlyCertificateHook();
 #endif
 
 }  // namespace chunkdb

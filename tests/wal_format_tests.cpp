@@ -618,6 +618,8 @@ void TestDamageBeforeTheEndFailsClosed(const std::string& verify) {
     const auto config = StoreConfig(table_dir, chunkdb::DurabilityMode::kFsyncWal);
     auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
     catalog_config.data_dir = dir.path();
+    // Exercise damage in a native WAL with no surviving shared redo.
+    catalog_config.shared_durability_log_for_new_tables = false;
     {
         chunkdb::TableCatalog catalog(catalog_config);
         (void)chunkdb::test::CreateBitsTable(catalog, kGeometryConfig);

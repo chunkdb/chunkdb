@@ -294,6 +294,7 @@ int CrashPublishingFastFrontier(const std::filesystem::path& path, const char* p
         }
     } hook;
     auto config = Config(path);
+    config.shared_durability_log_for_new_tables = false;
     config.default_options.durability_mode = DurabilityMode::kFsyncWal;
     TableCatalog catalog(config);
     auto table = CreateDefault(catalog);

@@ -170,8 +170,7 @@ void WhileFenced(Engine& e, const std::string& state) {
     // Feature activation takes every table: a fenced one refuses it.
     if (Retired(state)) {
         assert(e.Run("ENABLE FEATURE 'slot_filters'").rfind(fenced, 0U) == 0U);
-        assert(e.Run("ENABLE FEATURE 'shared_durability_log'").starts_with(
-            "-ERR INVALID_ARGUMENT reason=feature_unavailable feature=shared_durability_log "));
+        assert(e.Run("ENABLE FEATURE 'shared_durability_log'").rfind(fenced, 0U) == 0U);
     }
     const auto read = e.Run("GET BLOCK 0 0 FROM realm");
     if (Retired(state)) {

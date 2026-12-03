@@ -8,6 +8,7 @@
 #include "catalog_test_utils.hpp"
 #include "backup.hpp"
 #include "chunk_vars_storage.hpp"
+#include "feature_flags.hpp"
 #include "txn_test_utils.hpp"
 
 #include <atomic>
@@ -597,10 +598,13 @@ void CancellationInterruptsBackupAdmission() {
         test::ScopedTempDir dir("chunkdb-cancel-backup-admission");
         const auto root = std::filesystem::canonical(dir.path());
         const auto config = Config(root / "source", DurabilityMode::kFsyncWal);
-        TableCatalog catalog(CatalogConfigFromStoreConfig(config));
+        auto catalog_config = CatalogConfigFromStoreConfig(config);
+        catalog_config.shared_durability_log_for_new_tables = true;
+        TableCatalog catalog(catalog_config);
         auto table = test::CreateBitsTable(catalog, config.geometry);
         auto lease = table->Acquire();
         auto& store = lease->store();
+        assert((store.features().incompat & kFeatureSharedDurabilityLog) != 0U);
         store.SetBlockBits(0, 0, "1000");
         const auto resident = FeatureActivationTestAccess::Resident(store);
         auto next = store.ReadChunkState(0, 0);
