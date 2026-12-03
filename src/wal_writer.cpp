@@ -23,6 +23,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "durability_io.hpp"
+#include "shared_durability_log.hpp"
 #include "wal_stream_pool.hpp"
 #include "feed_slots.hpp"
 #include "feed_prefix.hpp"
@@ -530,7 +531,8 @@ void ChunkStore::FlushWalBatch(
     if (chunk->wal_batch.empty()) {
         return;
     }
-    if (mode == WalFlushMode::kLive || mode == WalFlushMode::kConditional) ThrowIfDurabilityPoisoned();
+    if (mode == WalFlushMode::kLive || mode == WalFlushMode::kOrdinary || mode == WalFlushMode::kConditional)
+        ThrowIfDurabilityPoisoned();
     if (mode == WalFlushMode::kEviction &&
         (durability_poisoned_.load(std::memory_order_acquire) || SnapshotGenerationFailed())) return;
     if (chunk->checkpoint_io) {
@@ -548,6 +550,19 @@ void ChunkStore::FlushWalBatch(
     // batch can never duplicate records behind partial bytes, and a rejected
     // ordinary mutation cannot leave its records durable.
     const std::uint64_t pre_flush_size = CurrentWalFileSize(chunk);
+    const bool share_sync = mode == WalFlushMode::kOrdinary && force_sync && shared_durability_log_ != nullptr;
+    if (share_sync) {
+        if (chunk->pending_wal_flush_updates != 1U)
+            throw std::logic_error("shared durability requires one ordinary mutation per chunk append");
+        auto& frame = chunk->wal_batch;
+        frame[20U] |= static_cast<std::uint8_t>(kWalFrameSharedDurability);
+        const auto crc_at = kWalFrameFixedHeaderSize + ReadLe16(frame, 22U);
+        auto crc = Crc32(frame.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize);
+        for (std::size_t byte = 0U; byte < kWalFrameHeaderCrcSize; ++byte) {
+            frame[crc_at + byte] = static_cast<std::uint8_t>(crc);
+            crc >>= 8U;
+        }
+    }
 
     std::optional<FeedWalPrefixIndex::Prepared> prefix;
     if (feed_slots_ && feed_slots_->ArchiveRequired())
@@ -582,10 +597,10 @@ void ChunkStore::FlushWalBatch(
 
         // A new WAL's directory's own entry, or bytes written without a
         // sync, are not known durable.
-        if (!force_sync || first_create) {
+        if (!force_sync || share_sync || first_create) {
             chunk->wal_boundary_durable = false;
         }
-        if (force_sync) {
+        if (force_sync && !share_sync) {
             SyncWalAppend(chunk->wal_path, first_create ? &wal_parent : nullptr);
             stats_wal_batch_synced_updates_.fetch_add(chunk->pending_wal_flush_updates, std::memory_order_relaxed);
             stats_wal_batch_syncs_.fetch_add(1, std::memory_order_relaxed);
@@ -594,6 +609,7 @@ void ChunkStore::FlushWalBatch(
             if (first_create) {
                 NoteUnsyncedDir(wal_parent);
             }
+            if (share_sync) shared_durability_log_->Append(chunk_coord, pre_flush_size, chunk->wal_batch);
         }
     } catch (const std::exception&) {
         // Reset a cached stream so the next write can reopen cleanly.
@@ -640,7 +656,8 @@ void ChunkStore::FlushWalBatch(
     stats_wal_batch_flushes_.fetch_add(1, std::memory_order_relaxed);
     chunk->wal_batch.clear();
     chunk->pending_wal_flush_updates = 0;
-    // The batch is appended and cleared, with durability set by force_sync.
+    // The batch is appended and cleared. If durability was required, the
+    // native WAL or its shared-log record has been synced.
     // Publishing the even snapshot generation is post-commit bookkeeping: if
     // it fails, the generation stays odd, which fail-closes the store on the
     // next transition (the designed recovery path). Surfacing that failure as

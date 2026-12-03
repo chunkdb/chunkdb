@@ -44,3 +44,4 @@ BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 - [Disk-full replies](protocol/disk-full.md)
 - [Client URIs](protocol/client-uris.md)
 - <a name="connection-closing-replies"></a>[Connection-closing replies](protocol/connection-closing-replies.md)
+- [ENABLE FEATURE replies and error precedence](reference/tables/feature-activation.md)

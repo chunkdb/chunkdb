@@ -186,6 +186,7 @@ add_library(chunkdb_core STATIC
     src/wal_stream_pool.cpp
     src/wal_durability_pin.cpp
     src/wal_writer.cpp
+    src/shared_durability_log.cpp
     src/world_read.cpp
     src/world_read_3d.cpp
     src/zrle.cpp
@@ -996,6 +997,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_wal_group_commit_test PRIVATE chunkdb_core)
     add_test(NAME wal_group_commit COMMAND chunkdb_wal_group_commit_test)
 
+    add_executable(chunkdb_shared_durability_log_test tests/shared_durability_log_tests.cpp)
+    target_link_libraries(chunkdb_shared_durability_log_test PRIVATE chunkdb_core)
+    add_test(NAME shared_durability_log COMMAND chunkdb_shared_durability_log_test)
+    chunkdb_add_crash_test(shared_durability_log_crash chunkdb_shared_durability_log_test --crash)
+    set_tests_properties(shared_durability_log_crash PROPERTIES TIMEOUT 300)
+
     add_executable(
         chunkdb_security_regression_test
         tests/security_regression_tests.cpp
@@ -1594,6 +1601,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_server_slots_process_test
         chunkdb_server_slots_protocol_test
         chunkdb_server_socket_test
+        chunkdb_shared_durability_log_test
         chunkdb_shared_file_input_test
         chunkdb_shared_mutex_first_use_test
         chunkdb_snapshot_generation_linger_test
@@ -1779,6 +1787,7 @@ if(CHUNKDB_BUILD_TESTS)
         wal_recovery_scenarios
         wal_checkpoint_cycle
         wal_group_commit
+        shared_durability_log
         world_ops
         world_ops_regression
         version_clock

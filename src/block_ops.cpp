@@ -198,7 +198,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
             if (sync_required ||
                 (chunk->pending_wal_flush_updates >= wal_group_commit_updates_ && !chunk->checkpoint_io)) {
                 // The caller rolls back memory, batch, and counters on failure.
-                FlushWalBatch(chunk_coord, chunk, sync_required);
+                FlushWalBatch(chunk_coord, chunk, sync_required, /*allow_pool=*/true, WalFlushMode::kOrdinary);
             }
             publish();
         });

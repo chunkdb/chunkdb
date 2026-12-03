@@ -29,6 +29,7 @@
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
 #include "feature_flags.hpp"
+#include "shared_durability_log.hpp"
 #include "feature_activation_records.hpp"
 #include "feed_archive.hpp"
 #include "feed_prefix.hpp"
@@ -313,43 +314,15 @@ CheckedIndex VerifyIndex(const std::filesystem::path& root, const chunkdb::Geome
 }
 
 std::map<chunkdb::ChunkCoord, std::uint64_t> VisibilityCuts(const std::filesystem::path& root,
-    const chunkdb::Geometry& geometry, const chunkdb::StoreManifest& manifest) {
-    std::map<chunkdb::ChunkCoord, std::uint64_t> cuts;
-    const auto directory = chunkdb::ConditionalIntentDirectory(root);
-    if (!std::filesystem::exists(directory)) return cuts;
-    const auto admit_cut = [&](const chunkdb::ChunkCoord& coord, std::uint64_t cut) {
-        const auto path = chunkdb::ChunkWalPath(root, geometry, coord);
-        if (cut != 0U) {
+    const chunkdb::Geometry& geometry, const chunkdb::StoreManifest& manifest, bool use_shared_redo) {
+    auto cuts = chunkdb::ReadWalRollbackCuts(root, geometry, manifest.store_id);
+    if (!use_shared_redo) {
+        for (const auto& [coord, cut] : cuts) {
+            if (cut == 0U) continue;
+            const auto path = chunkdb::ChunkWalPath(root, geometry, coord);
             chunkdb::RequirePlainPath(path);
-            if (std::filesystem::file_size(path) < cut) throw std::runtime_error("rollback WAL is shorter than its committed cut");
-        }
-        const auto [at, inserted] = cuts.emplace(coord, cut);
-        if (!inserted && at->second != cut)
-            throw std::runtime_error("conflicting pending rollback boundaries for one chunk");
-    };
-    for (const auto& file : chunkdb::backup_detail::DirectoryEntries(directory)) {
-        const auto name = file.path().filename().string();
-        if (IsTmpArtifactName(name) || file.path().extension() != ".rollback") continue;
-        chunkdb::RequirePlainPath(file.path());
-        const bool transaction = chunkdb::IsTxnIntentArtifactName(name);
-        const auto bytes = transaction
-            ? chunkdb::LoadRecoveryTxnIntent(file.path(), geometry.dims(), manifest.store_id)
-            : ReadSmallRecord(file.path(), 16U);
-        if (transaction) {
-            chunkdb::TxnIntent intent;
-            if (!chunkdb::IsTxnIntentFileName(name) || !chunkdb::TryParseTxnIntent(bytes, &intent, geometry.dims(), manifest.store_id) ||
-                file.path().filename() != chunkdb::TxnIntentPath(root, intent.version).filename())
-                throw std::runtime_error("malformed transaction visibility record");
-            if (intent.state == chunkdb::TxnIntentState::kRollback)
-                for (const auto& member : intent.entries) admit_cut(member.coord, member.wal_boundary);
-        } else {
-            chunkdb::ConditionalIntentState state;
-            std::uint64_t cut;
-            chunkdb::ChunkCoord coord;
-            if (!chunkdb::TryParseConditionalIntent(bytes, &state, &cut) ||
-                !chunkdb::ParseConditionalIntentFileName(name, geometry, &coord))
-                throw std::runtime_error("malformed conditional visibility record");
-            if (state == chunkdb::ConditionalIntentState::kRollback) admit_cut(coord, cut);
+            if (std::filesystem::file_size(path) < cut)
+                throw std::runtime_error("rollback WAL is shorter than its committed cut");
         }
     }
     return cuts;
@@ -368,7 +341,8 @@ void ApplyBoundary(const chunkdb::Geometry& geometry, const chunkdb::ChunkIndexR
 
 chunkdb::ChunkFileCheck VerifyChunkArtifacts(const std::filesystem::path& root, const chunkdb::Geometry& geometry,
     const chunkdb::StoreManifest& manifest, const chunkdb::ChunkCoord& coord,
-    CheckedIndex* index, VerifyCounters* counters, chunkdb::ChunkState* state = nullptr) {
+    CheckedIndex* index, VerifyCounters* counters, chunkdb::ChunkState* state = nullptr,
+    const chunkdb::SharedDurabilityRecovery* shared_redo = nullptr) {
     std::optional<chunkdb::ChunkIndexRecord> retained;
     std::optional<std::uint64_t> wal_cut;
     if (index != nullptr) {
@@ -393,7 +367,7 @@ chunkdb::ChunkFileCheck VerifyChunkArtifacts(const std::filesystem::path& root, 
     // Without an index, retained-base admission failed independently: only
     // the image is checked.
     const auto check = chunkdb::CheckChunkFiles(root, geometry, manifest.store_id, manifest.features, coord,
-        retained, wal_cut, index != nullptr, std::nullopt, {}, check_count, state);
+        retained, wal_cut, index != nullptr, std::nullopt, {}, check_count, state, shared_redo);
     counters->checked += check.files;
     for (const auto revision : check.revisions) ObserveRevision(counters, revision);
     for (const auto& finding : check.findings) Report(counters, finding.error, finding.code, finding.path, finding.detail);
@@ -657,7 +631,12 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             if ((manifest->features.incompat & chunkdb::kFeatureActivation) != 0U ||
                 (manifest->features.incompat & chunkdb::kFeatureMigrations) != 0U)
                 Report(counters, true, "table_directory_feature", manifest_path, "directory-only feature on table");
-            const auto unknown = chunkdb::UnknownFeatures(manifest->features);
+            const bool supports_shared_redo = (manifest->features.incompat & chunkdb::kFeatureSharedDurabilityLog) != 0U &&
+                context == TableVerifyContext::kStandalone && owner_scope &&
+                owner_scope->role == chunkdb::CommitOwnerRole::kStandalone && !manifest->follower &&
+                chunkdb::DecodeTableOptions(manifest->options).durability_mode != chunkdb::DurabilityMode::kRelaxed;
+            const auto unknown = chunkdb::UnknownFeatures(manifest->features,
+                supports_shared_redo ? chunkdb::kKnownFeatures : chunkdb::kCommonOpenFeatures);
             if (unknown.incompat != 0U) {
                 Report(
                     counters,
@@ -717,6 +696,20 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         }
     }
 
+    std::optional<chunkdb::SharedDurabilityRecovery> shared_redo;
+    if (store_manifest && (store_manifest->features.incompat & chunkdb::kFeatureSharedDurabilityLog) != 0U) {
+        const auto path = data_dir / chunkdb::kSharedDurabilityDirectory / chunkdb::kSharedDurabilitySegment;
+        ++counters->checked;
+        try {
+            shared_redo.emplace(data_dir, *store_geometry, store_manifest->store_id, store_manifest->features);
+            if (shared_redo->has_torn_group())
+                Report(counters, false, "shared_durability_group_torn", path, "writer recovery will remove the last group");
+        } catch (const std::runtime_error& error) {
+            Report(counters, true, "shared_durability_log_invalid", path, error.what());
+            return;
+        }
+    }
+
     std::optional<CheckedIndex> index;
     if (store_geometry && store_manifest) {
         try { index = VerifyIndex(data_dir, *store_geometry, *store_manifest, counters); }
@@ -724,7 +717,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             Report(counters, true, "coordinate_index_invalid", data_dir / chunkdb::kChunkIndexFileName, error.what());
         }
         if (index) {
-            try { index->wal_cuts = VisibilityCuts(data_dir, *store_geometry, *store_manifest); }
+            try { index->wal_cuts = VisibilityCuts(data_dir, *store_geometry, *store_manifest, shared_redo.has_value()); }
             catch (const std::exception& error) {
                 Report(counters, true, "rollback_visibility_invalid", chunkdb::ConditionalIntentDirectory(data_dir), error.what());
                 index.reset();
@@ -853,6 +846,15 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
     const bool verify_secondary = counters->damage == nullptr && index && !store_manifest->indexes.empty();
     std::map<chunkdb::ChunkCoord, std::pair<std::uint64_t, bool>> secondary_chunks;
     std::map<chunkdb::ChunkCoord, std::uint64_t> secondary_checkpoints;
+    const auto check_coord = [&](const chunkdb::ChunkCoord& coord) {
+        if (!checked_coords.insert(coord).second) return;
+        const auto check = VerifyChunkArtifacts(data_dir, *store_geometry, *store_manifest, coord,
+            index ? &*index : nullptr, counters, nullptr, shared_redo ? &*shared_redo : nullptr);
+        if (verify_secondary && check.complete && check.revision != 0U)
+            secondary_chunks.emplace(coord, std::pair{check.revision, check.populated});
+        if (verify_secondary && check.checkpoint_revision != 0U)
+            secondary_checkpoints.emplace(coord, check.checkpoint_revision);
+    };
     for (const auto& entry : chunkdb::backup_detail::DirectoryEntries(data_dir)) {
         const auto name = entry.path().filename().string();
 
@@ -974,14 +976,7 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                         "expected_dir=" + chunkdb::LargeChunkDirectory({}, expected, geometry.dims()).string());
                     continue;
                 }
-                if (checked_coords.insert(coord).second) {
-                    const auto check = VerifyChunkArtifacts(data_dir, geometry, *store_manifest, coord,
-                        index ? &*index : nullptr, counters);
-                    if (verify_secondary && check.complete && check.revision != 0U)
-                        secondary_chunks.emplace(coord, std::pair{check.revision, check.populated});
-                    if (verify_secondary && check.checkpoint_revision != 0U)
-                        secondary_checkpoints.emplace(coord, check.checkpoint_revision);
-                }
+                check_coord(coord);
             } else if (chunkdb::IsChunkCountFileName(file.path())) {
                 // Verified with the shard's coordinate index.
             } else if (file_name == chunkdb::kChunkIndexFileName || file_name == std::string(chunkdb::kChunkIndexFileName) + ".compact") {
@@ -1004,6 +999,13 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             }
         }
     }
+    if (shared_redo) {
+        for (const auto& coord : shared_redo->RedoCoordinates()) check_coord(coord);
+        if (index) {
+            for (const auto& [coord, cut] : index->wal_cuts)
+                if (cut != 0U) check_coord(coord);
+        }
+    }
     if (verify_secondary) {
         // A durable tombstone can be the entire replay base: checkpoint
         // removes both chunk files once the empty boundary is published.
@@ -1019,7 +1021,8 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             },
             .read = [&](const chunkdb::ChunkCoord& coord) {
                 chunkdb::ChunkState state;
-                VerifyChunkArtifacts(data_dir, *store_geometry, *store_manifest, coord, &*index, counters, &state);
+                VerifyChunkArtifacts(data_dir, *store_geometry, *store_manifest, coord, &*index, counters, &state,
+                    shared_redo ? &*shared_redo : nullptr);
                 if (state.version != secondary_chunks.at(coord).first)
                     throw std::runtime_error("chunk changed while verifying its secondary index");
                 return state;
@@ -1239,7 +1242,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 (void)chunkdb::CommitOwnerBootstrap::ReadInactiveRoot(data_dir, *pending->commit_owner);
             }
             ReportFeatures(counters, manifest_path, manifest->features);
-            const auto unknown = chunkdb::UnknownFeatures(manifest->features);
+            const auto unknown = chunkdb::UnknownFeatures(manifest->features, chunkdb::kCommonOpenFeatures);
             if (unknown.incompat != 0U) {
                 Report(
                     counters, true, "data_dir_manifest_unknown_features", manifest_path,
@@ -1713,7 +1716,7 @@ chunkdb::ChunkFileCheck chunkdb::CheckChunkFiles(const std::filesystem::path& ro
     const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord,
     const std::optional<ChunkIndexRecord>& retained, std::optional<std::uint64_t> wal_cut, bool check_wal,
     std::optional<std::uint64_t> wal_bytes, const std::function<void()>& read_checkpoint,
-    const ChunkPresenceVisitor& visit_presence, ChunkState* state) {
+    const ChunkPresenceVisitor& visit_presence, ChunkState* state, const SharedDurabilityRecovery* shared_redo) {
     ChunkFileCheck result;
     const auto report = [&result](bool error, std::string code, const std::filesystem::path& path, std::string detail) {
         result.findings.push_back({error, std::move(code), path, std::move(detail)});
@@ -1746,19 +1749,28 @@ chunkdb::ChunkFileCheck chunkdb::CheckChunkFiles(const std::filesystem::path& ro
     const auto image_revision = revision;
     try {
         if (retained) ApplyBoundary(geometry, *retained, revision, time, schema, payload, presence, vars, columns);
-        if (std::filesystem::exists(wal_path)) {
+        auto view = shared_redo ? shared_redo->OpenWal(coord, wal_cut) : SharedDurabilityWal{};
+        std::optional<SharedFileInput> native;
+        if (view.input) {
             ++result.files;
-            chunkdb::RequirePlainPath(wal_path);
-            SharedFileInput input(wal_path);
-            auto measured = Measure(input, wal_path);
+        } else if (!shared_redo && std::filesystem::exists(wal_path)) {
+            ++result.files;
+            RequirePlainPath(wal_path);
+            native.emplace(wal_path);
+            view.bytes = Measure(*native, wal_path);
+        }
+        if (view.needs_repair)
+            report(false, "shared_durability_wal_repair_pending", wal_path, "writer recovery will reconcile the native WAL");
+        if (auto* input = view.input ? view.input.get() : (native ? &*native : nullptr)) {
+            auto measured = view.bytes;
             if (wal_bytes) {
                 if (*wal_bytes > measured) throw std::runtime_error("WAL shorter than its pinned prefix");
                 measured = *wal_bytes;
             }
             const auto admitted = wal_cut.value_or(measured);
             if (admitted > measured) throw std::runtime_error("rollback WAL shortened before verification");
-            if (admitted != 0U || !wal_cut) {
-                const auto replay = ReplayWalStream(input, admitted, geometry, coord, epoch, features,
+            if (admitted != 0U || (!wal_cut && !shared_redo)) {
+                const auto replay = ReplayWalStream(*input, admitted, geometry, coord, epoch, features,
                     revision, schema, &payload, &presence, &vars, nullptr, &columns, read_checkpoint, time, retained ?
                         std::optional{WalKnownIdentity{retained->revision, retained->commit_time_ms}} : std::nullopt);
                 if (replay.torn_creation) {
@@ -1784,6 +1796,8 @@ chunkdb::ChunkFileCheck chunkdb::CheckChunkFiles(const std::filesystem::path& ro
                 }
                 if (revision != 0U) schema = geometry.layout().schema().version;
             }
+        } else if (shared_redo && wal_cut.value_or(0U) != 0U) {
+            throw std::runtime_error("rollback WAL is absent from the checked shared durability view");
         }
         if (visit_presence && revision != image_revision) visit_presence(wal_path, revision, time, presence);
         BringChunkColumnsToSchema(geometry, schema, geometry.chunk_schema().version, &columns);

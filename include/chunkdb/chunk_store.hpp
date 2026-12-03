@@ -52,6 +52,7 @@ struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
+class SharedDurabilityLog;
 
 #if defined(__MINGW32__) && \
     (!defined(CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS) || CHUNKDB_MINGW_SERIAL_CHUNK_LOCKS)
@@ -233,7 +234,8 @@ struct StoreRuntimeStats {
     std::uint64_t version_clock_extensions = 0;
     std::uint64_t version_clock_extension_us = 0;
     std::uint64_t version_clock_wait_us = 0;
-    // Successful durability steps for appended WAL batches and the mutations they covered.
+    // Successful WAL batch syncs and the mutations they covered, including
+    // one sync per shared-log group that includes an ordinary append.
     std::uint64_t wal_batch_syncs = 0;
     std::uint64_t wal_batch_synced_updates = 0;
 };
@@ -1813,6 +1815,7 @@ class ChunkStore {
     // preserved for the error surfaced to callers.
     std::atomic<bool> durability_poisoned_{false};
     std::unique_ptr<DurabilitySyncState> durability_sync_state_;
+    std::unique_ptr<SharedDurabilityLog> shared_durability_log_;
     mutable std::mutex poison_mutex_;
     std::string poison_reason_;
 
@@ -2245,8 +2248,8 @@ class ChunkStore {
     void RecoverConditionalRollbackIntents(bool validate_only = false);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
-    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner);
-    void InitializeSnapshotGeneration(bool store_preexisting);
+    [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config);
+    [[nodiscard]] std::uint64_t InitializeSnapshotGeneration(bool store_preexisting);
     void FinishSnapshotGenerationRecovery();
     void BeginSnapshotGenerationWrite();
     void FinishSnapshotGenerationWrite();
@@ -2319,7 +2322,7 @@ class ChunkStore {
     // it; a failed preparation is not recorded.
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
-    enum class WalFlushMode { kLive, kConditional, kEviction, kClose };
+    enum class WalFlushMode { kLive, kOrdinary, kConditional, kEviction, kClose };
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,

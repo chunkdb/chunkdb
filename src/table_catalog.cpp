@@ -3658,6 +3658,8 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
+    if (feature->incompat == kFeatureSharedDurabilityLog)
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log activation is unavailable");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);
