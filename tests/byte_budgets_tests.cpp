@@ -2,6 +2,7 @@
 // --txn-history-total-bytes), the free-disk floor, the max_disk_bytes table
 // option, and the outcome of ENOSPC in each durability mode.
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "change_feed.hpp"
 #include "chunk_store_internal.hpp"
+#include "feed_protocol.hpp"
 #include "maintenance_pool.hpp"
 #include "store_manifest.hpp"
 #include "txn_test_utils.hpp"
@@ -234,48 +237,98 @@ void BarrierSyncFailureFailsClosed() {
     assert(f.Run("GET BLOCK 4 0 FROM t") == "*1\r\n:2\r\n");
 }
 
-void QueuedBarrierObservesSyncFailure() {
+class BarrierArrival {
+    enum class State { kPending, kArrived, kFinished };
+
+  public:
+    void Arrive() noexcept { Signal(State::kArrived); }
+
+    std::future<void> Launch(ChunkStore& store) {
+        return std::async(std::launch::async, [this, &store] {
+            const struct Completion {
+                BarrierArrival& arrival;
+                ~Completion() { arrival.Signal(State::kFinished); }
+            } completion{*this};
+            store.WalBarrier();
+        });
+    }
+
+    void Wait(std::future<void>& worker, const char* missing_event) {
+        state_.wait(State::kPending, std::memory_order_acquire);
+        if (state_.load(std::memory_order_relaxed) == State::kArrived) return;
+        // Surface the worker's exception even if it never reached the hook.
+        worker.get();
+        throw std::runtime_error(missing_event);
+    }
+
+  private:
+    void Signal(State state) noexcept {
+        auto pending = State::kPending;
+        if (state_.compare_exchange_strong(pending, state, std::memory_order_release, std::memory_order_relaxed))
+            state_.notify_one();
+    }
+
+    std::atomic<State> state_{State::kPending};
+};
+
+void QueuedBarrierObservesSyncFailure(bool fail_before_sync = false) {
     Fixture f;
+    f.config.default_options.wal_group_commit_updates = 8U;
     f.Open();
     assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
     Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
     auto lease = f.catalog->Require("t")->Acquire();
     auto& store = lease->store();
     txn_test::ScopedEnv failed("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
-    std::latch before_lock{1};
-    const std::function<void()> hook = [&] { before_lock.count_down(); };
-    std::future<bool> first;
-    std::future<bool> second;
+    std::optional<txn_test::ScopedEnv> append_failure;
+    if (fail_before_sync) append_failure.emplace("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE", "1");
+    BarrierArrival before_sync;
+    BarrierArrival contended;
+    const std::function<void(BarrierTestPoint)> pause_hook = [&](BarrierTestPoint point) {
+        if (point == BarrierTestPoint::kBeforeSyncPause) before_sync.Arrive();
+    };
+    const std::function<void(BarrierTestPoint)> contention_hook = [&](BarrierTestPoint point) {
+        if (point == BarrierTestPoint::kLockContended) contended.Arrive();
+    };
+    std::future<void> first;
+    std::future<void> second;
     const struct ResetBarrierHooks {
         ChunkStore& store;
         ~ResetBarrierHooks() {
-            SetBarrierBeforeLockHookForTests(nullptr);
+            SetBarrierHookForTests(nullptr);
             store.ResumeBarrierBeforeSyncForTests();
         }
     } reset{store};
+    SetBarrierHookForTests(&pause_hook);
     store.ArmBarrierBeforeSyncPauseForTests();
-    first = std::async(std::launch::async, [&] {
-        try {
-            store.WalBarrier();
-        } catch (const WriteOutcomeUnknownError& error) {
-            return error.stage() == "barrier_sync";
-        }
-        return false;
-    });
-    assert(store.WaitForBarrierBeforeSyncForTests(std::nullopt));
-    SetBarrierBeforeLockHookForTests(&hook);
-    second = std::async(std::launch::async, [&] {
-        try {
-            store.WalBarrier();
-        } catch (const std::runtime_error& error) {
-            return std::string_view(error.what()).starts_with("store is fail-closed");
-        }
-        return false;
-    });
-    before_lock.wait();
+    first = before_sync.Launch(store);
+    before_sync.Wait(first, "first WAL barrier finished before its sync pause");
+    SetBarrierHookForTests(&contention_hook);
+    second = contended.Launch(store);
+    contended.Wait(second, "second WAL barrier finished without contending for the serialization lock");
     store.ResumeBarrierBeforeSyncForTests();
-    assert(first.get());
-    assert(second.get());
+    try {
+        first.get();
+        assert(false);
+    } catch (const WriteOutcomeUnknownError& error) {
+        assert(error.stage() == "barrier_sync");
+    }
+    try {
+        second.get();
+        assert(false);
+    } catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).starts_with("store is fail-closed"));
+    }
+}
+
+void BarrierFailureBeforePauseReachesCaller() {
+    try {
+        QueuedBarrierObservesSyncFailure(/*fail_before_sync=*/true);
+        assert(false);
+    } catch (const std::system_error& error) {
+        assert(error.code() == std::errc::no_space_on_device);
+        assert(std::string_view(error.what()).starts_with("injected ENOSPC while appending to WAL"));
+    }
 }
 
 void BarrierBatchSyncFailureFailsClosed() {
@@ -541,31 +594,36 @@ class ParkFeedSender final : public FeedTestHook {
     bool entered_ = false;
 };
 
-// The live feeds of all tables share --feed-total-bytes; a capture that does
-// not fit is lost for that table's readers, who resync.
-void FeedTotal() {
-    {
-        std::latch published{1};
-        Fixture f;
-        f.config.byte_limits.feed_total_bytes = 1U;
-        f.Open();
-        assert(f.Run("CREATE TABLE a (n u32) CHUNK 4 x 4") == "+OK\r\n");
-        const auto table = f.catalog->Require("a");
-        FeedOptions options;
-        options.notify = [&published, notified = false]() mutable {
-            if (!std::exchange(notified, true)) published.count_down();
-        };
-        auto watch = table->SubscribeFeed(options);
-        Expect(f.Run("SET BLOCK 0 0 IN a n=1"), ":");
-        published.wait();
-        const auto entry = watch->Next();
-        assert(entry && entry->kind == FeedEntry::Kind::kResync);
-        watch.reset();
-        table->StopFeed();
-        assert(f.catalog->resources()->feed_budget()->used() == 0U);
-    }
+FeedOptions NotifyFeedPublication(std::latch& published) {
+    FeedOptions options;
+    options.notify = [&published, notified = false]() mutable {
+        if (!std::exchange(notified, true)) published.count_down();
+    };
+    return options;
+}
+
+void TinyFeedBudgetForcesResync() {
+    std::latch published{1};
+    Fixture f;
+    f.config.byte_limits.feed_total_bytes = 1U;
+    f.Open();
+    assert(f.Run("CREATE TABLE a (n u32) CHUNK 4 x 4") == "+OK\r\n");
+    const auto table = f.catalog->Require("a");
+    auto watch = table->SubscribeFeed(NotifyFeedPublication(published));
+    Expect(f.Run("SET BLOCK 0 0 IN a n=1"), ":");
+    published.wait();
+    const auto entry = watch->Next();
+    assert(entry && entry->kind == FeedEntry::Kind::kResync);
+    watch.reset();
+    table->StopFeed();
+    assert(f.catalog->resources()->feed_budget()->used() == 0U);
+}
+
+void FeedsShareBudget(bool saturate) {
     std::latch parked{2};
     std::latch release{1};
+    std::latch a_published{1};
+    std::latch b_published{1};
     ParkFeedSender a_sender(parked, release);
     ParkFeedSender b_sender(parked, release);
     Fixture f;
@@ -576,11 +634,10 @@ void FeedTotal() {
     const auto& budget = *f.catalog->resources()->feed_budget();
     const auto a = f.catalog->Require("a");
     const auto b = f.catalog->Require("b");
+    auto a_watch = a->SubscribeFeed(NotifyFeedPublication(a_published));
+    auto b_watch = b->SubscribeFeed(NotifyFeedPublication(b_published));
+    std::size_t raw_bytes = 0U;
     {
-        // Keep both senders out of the queues so the same writes compete
-        // for the shared budget regardless of when each sender is scheduled.
-        auto a_watch = a->SubscribeFeed();
-        auto b_watch = b->SubscribeFeed();
         const struct ReleaseSenders {
             std::latch& release;
             ~ReleaseSenders() { release.count_down(); }
@@ -588,17 +645,34 @@ void FeedTotal() {
         FeedTestAccess::SetHook(*a, &a_sender);
         FeedTestAccess::SetHook(*b, &b_sender);
         parked.wait();
+        // Measure the raw captures before either sender can decode them.
         const std::string note(200, 'x');
-        for (int i = 0; i < 400; ++i) {
+        const int writes = saturate ? 400 : 2;
+        for (int i = 0; i < writes; ++i) {
             Expect(f.Run("SET BLOCK " + std::to_string(i % 64) + " 0 IN " + (i % 2 == 0 ? "a" : "b") +
                 " n=" + std::to_string(i) + ", note='" + note + "'"), ":");
             assert(budget.used() <= budget.limit());
         }
-        assert(budget.used() > budget.limit() / 2U);
         const auto a_bytes = FeedTestAccess::BufferedBytes(*a);
         const auto b_bytes = FeedTestAccess::BufferedBytes(*b);
-        assert(a_bytes > 0U && b_bytes > 0U && a_bytes + b_bytes == budget.used());
+        raw_bytes = budget.used();
+        assert(a_bytes > 0U && b_bytes > 0U && a_bytes + b_bytes == raw_bytes);
+        if (saturate) assert(raw_bytes > budget.limit() / 2U);
     }
+    if (!saturate) {
+        // One change per table leaves headroom to keep both the recycled
+        // captures and the decoded entries. Reading the entries leaves them in the rings.
+        a_published.wait();
+        b_published.wait();
+        const auto a_entry = a_watch->Next();
+        const auto b_entry = b_watch->Next();
+        assert(a_entry && a_entry->kind == FeedEntry::Kind::kChange);
+        assert(b_entry && b_entry->kind == FeedEntry::Kind::kChange);
+        assert(budget.used() == raw_bytes + FeedEntryRetainedBytes(*a_entry) + FeedEntryRetainedBytes(*b_entry));
+        assert(budget.used() <= budget.limit());
+    }
+    a_watch.reset();
+    b_watch.reset();
     a->StopFeed();
     b->StopFeed();
     assert(budget.used() == 0U);
@@ -840,6 +914,7 @@ int main() {
     CheckpointGrowthQueuesEviction(true);
     BarrierSyncFailureFailsClosed();
     QueuedBarrierObservesSyncFailure();
+    BarrierFailureBeforePauseReachesCaller();
     BarrierBatchSyncFailureFailsClosed();
     MultiTableBarrierFailures("FLUSH WAL", false);
     MultiTableBarrierFailures("FLUSH WAL", true);
@@ -858,7 +933,9 @@ int main() {
     ConditionalWalRepairIsDefinite();
     FencedReadAndRecoveryKeepUnrelatedBatch();
     TxnHistoryTotal();
-    FeedTotal();
+    TinyFeedBudgetForcesResync();
+    FeedsShareBudget(/*saturate=*/true);
+    FeedsShareBudget(/*saturate=*/false);
     DiskFloor();
     TableMaxDiskBytes();
     IncompleteDiskScanKeepsRefusal();

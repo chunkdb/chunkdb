@@ -1,1 +1,2 @@
-- Synchronize byte-budget checks with worker events and use suite-level watchdogs for benchmark and shared-mutex probes (#130)
+- Synchronize byte-budget checks with observed worker events, verify shared charges for retained feed entries, and identify benchmark subprocesses in test output (#130)
+- Use suite-level watchdogs for benchmark and shared-mutex probes and verify benchmark scheduler-delay reporting with controlled samples (#130)

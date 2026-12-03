@@ -1,9 +1,12 @@
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <latch>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -118,6 +121,26 @@ void TestWriterTimingUsesSampleInterval() {
     assert(std::abs(timing.sampling_skew_ms - 100.0) < 1e-9);
 }
 
+void TestWriterTimingReport() {
+    using chunkdb::server_bench::WriterThreadTiming;
+    const WriterThreadTiming complete{.cpu_s = 1.25, .runqueue_s = 0.5, .off_cpu_s = 0.25, .sampling_skew_ms = 2.0};
+    const WriterThreadTiming incomplete{.cpu_s = 1.25, .sampling_skew_ms = 2.0};
+    std::array<std::optional<WriterThreadTiming>, 2> writers{complete, complete};
+    const auto report = [&] {
+        std::ostringstream out;
+        chunkdb::server_bench::AppendWriterTiming(out, writers);
+        return out.str();
+    };
+    assert(report() == " writers_measured=2 writer_cpu_s=2.500000 writer_sampling_skew_ms=2.000000"
+                       " writer_runqueue_s=1.000000 writer_off_cpu_s=0.500000");
+
+    constexpr std::string_view cpu_only = " writers_measured=2 writer_cpu_s=2.500000 writer_sampling_skew_ms=2.000000";
+    writers[1] = incomplete;
+    assert(report() == cpu_only);
+    writers[0] = incomplete;
+    assert(report() == cpu_only);
+}
+
 #if defined(__linux__)
 void TestWarmupHeapProfileFiles() {
     const chunkdb::bench::OwnedDataDir workspace(chunkdb::bench::WorkspacePath({}, "chunkdb-bench-profiles"));
@@ -165,6 +188,7 @@ int main() {
     TestWriteFailureJoinsBeforeStoreCloses();
     TestWriterCpuWithoutSchedulerAccounting();
     TestWriterTimingUsesSampleInterval();
+    TestWriterTimingReport();
 #if defined(__linux__)
     TestWarmupHeapProfileFiles();
 #endif
