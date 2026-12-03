@@ -173,6 +173,9 @@ class ChunkServer {
     // so the check before a bounded receive needs no mutex.
     std::atomic<bool> workers_short_{false};
     std::vector<std::shared_ptr<WorkerState>> worker_states_;
+    // Under pending_clients_mutex_. Each selected waiter yields one worker.
+    std::vector<WorkerState*> tls_waiters_;
+    std::size_t tls_yielding_workers_ = 0U;
     std::atomic<bool> pending_queue_overload_warned_{false};
     // Connections before HELLO, by source address key.
     std::mutex handshakes_mutex_;
@@ -206,7 +209,10 @@ class ChunkServer {
     enum class NextRequest { kRead, kReturn, kClose };
     // Permit one bounded plain POSIX receive or TLS readiness wait.
     // `replied` is the clock reading before the send that set the idle deadline.
-    NextRequest PrepareWorkerReceive(ServerConnection& connection, std::chrono::steady_clock::time_point replied);
+    NextRequest PrepareWorkerReceive(WorkerState& worker, ServerConnection& connection,
+        std::chrono::steady_clock::time_point replied);
+    NextRequest AwaitTlsWorkerInput(WorkerState& worker, const ServerConnection& connection);
+    void RemoveTlsWaiterLocked(WorkerState& worker) noexcept;
     // The worker holds no connection any more: it counts for queued requests.
     void FreeWorker(WorkerState& worker) noexcept;
     // Stores workers_short_; the caller holds pending_clients_mutex_.

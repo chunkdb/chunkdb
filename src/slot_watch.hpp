@@ -77,6 +77,7 @@ struct FeedDeliveryTestHook {
     virtual std::optional<int> PlainReplySendError(std::uint64_t, int) { return std::nullopt; }
     virtual std::optional<int> ListenerPollError() { return std::nullopt; }
     virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
+    virtual int TlsWorkerWaitTimeout(std::uint64_t, int timeout_ms) const noexcept { return timeout_ms; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }
