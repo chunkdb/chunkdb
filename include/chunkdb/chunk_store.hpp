@@ -434,8 +434,7 @@ struct StoreConfig {
     std::size_t txn_history_bytes = kDefaultTxnHistoryBytes;
     // Per durable change-feed slot, including archived base images.
     std::size_t slot_max_bytes = 1024ULL * 1024ULL * 1024ULL;
-    // An unset interval uses the slot worker's default for the table's durability mode.
-    std::optional<std::chrono::milliseconds> slot_sync_interval{};
+    std::chrono::milliseconds slot_sync_interval{100};
     // Every checkpoint seals its WAL into the feed archive, which keeps each
     // segment until the WAL archiver has staged it (docs/design/WAL_ARCHIVE.md).
     bool wal_archive = false;
@@ -451,6 +450,9 @@ struct StoreConfig {
     // holder has published, and refuses while its creation is unfinished, so a
     // caller that holds its own lock passes it here.
     const ProcessLock* bootstrap_process_lock = nullptr;
+    // Honor even a default-valued interval as an override. Other values are
+    // always explicit. Otherwise the worker chooses a default for the mode.
+    bool slot_sync_interval_explicit = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.

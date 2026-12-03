@@ -259,6 +259,7 @@ int main(int argc, char** argv) {
                 store_config.slot_max_bytes = number();
             } else if (arg == "--slot-sync-ms") {
                 store_config.slot_sync_interval = std::chrono::milliseconds(number(1U, kMaxIntervalMs));
+                store_config.slot_sync_interval_explicit = true;
             } else if (arg == "--max-handshakes-per-ip") {
                 server_config.max_handshakes_per_ip = number(0U);
             } else if (arg == "--max-line-bytes") {

@@ -128,7 +128,7 @@ struct CatalogConfig {
     // Per table: the chunk states kept for open transactions.
     std::size_t txn_history_bytes = kDefaultTxnHistoryBytes;
     std::size_t slot_max_bytes = kDefaultSlotMaxBytes;
-    std::optional<std::chrono::milliseconds> slot_sync_interval{};
+    std::chrono::milliseconds slot_sync_interval = kDefaultSlotSyncInterval;
     std::size_t feed_buffer_bytes = kDefaultFeedBufferBytes;
     std::chrono::milliseconds feed_linger{30000};
     QueryLimits query_limits{};
@@ -150,6 +150,7 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    bool slot_sync_interval_explicit = false;
 };
 
 // A catalog configuration whose new-table options and shared budgets come

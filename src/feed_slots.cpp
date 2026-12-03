@@ -252,12 +252,13 @@ void FeedSlotTestAccess::SetHook(Table& table, FeedSlotTestHook* hook) {
     lease->store().feed_slots_->hook_.store(hook, std::memory_order_release);
 }
 
-FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::optional<std::chrono::milliseconds> interval,
-    bool wal_archive)
+FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval,
+    bool interval_explicit, bool wal_archive)
     : store_(store), max_bytes_(max_bytes),
-      fast_frontier_(!interval && store.durability_mode_ == DurabilityMode::kFsyncWal &&
+      fast_frontier_(!interval_explicit && interval == kDefaultSlotSyncInterval &&
+          store.durability_mode_ == DurabilityMode::kFsyncWal &&
           !store.follower() && !store.shared_durability_log_),
-      interval_(interval.value_or(fast_frontier_ ? kFsyncWalSlotSyncInterval : kDefaultSlotSyncInterval)),
+      interval_(fast_frontier_ ? kFsyncWalSlotSyncInterval : interval),
       records_(ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims()).value_or(
           FeedSlotRecords{store.store_id_, 0U, {}, false, store.geometry_.dims()})),
       slot_index_(BuildSlotIndex(records_)),
@@ -405,44 +406,48 @@ void FeedSlots::Stop() {
     feed_.reset();
 }
 void FeedSlots::Run() {
+    using Clock = std::chrono::steady_clock;
     const auto ack_time = [&](std::chrono::steady_clock::time_point now) {
         if (const auto* hook = hook_.load(std::memory_order_acquire)) return hook->AckWorkerTime(now);
         return now;
     };
+    const auto sync_time = [&](Clock::time_point now) {
+        if (const auto* hook = hook_.load(std::memory_order_acquire)) return hook->SyncWorkerTime(now);
+        return now;
+    };
     std::unique_lock lock(worker_mutex_);
-    auto next_sync = std::chrono::steady_clock::now() + interval_;
+    if (!next_sync_) next_sync_ = sync_time(Clock::now()) + interval_;
     const auto ack_tick = fast_frontier_ ? kDefaultSlotSyncInterval : std::min(interval_, kDefaultSlotSyncInterval);
     while (!stop_) {
-        const auto wall_now = std::chrono::steady_clock::now();
+        const auto wall_now = Clock::now();
         const auto now = ack_time(wall_now);
+        const auto sync_now = sync_time(wall_now);
         const bool ack_due = now >= acknowledgements_->next_check;
-        const bool fast_sync = fast_frontier_ && active();
-        if (!ack_due && (!fast_sync || wall_now < next_sync)) {
+        const bool slots_active = active();
+        const bool sync_due = slots_active && sync_now >= *next_sync_;
+        if (!ack_due && !sync_due) {
             if (auto* hook = hook_.load(std::memory_order_acquire))
                 hook->Run(FeedSlotTestHook::Point::kBeforeAckWorkerWait, 0U);
             auto wake_at = wall_now + (acknowledgements_->next_check - now);
-            if (fast_sync) wake_at = std::min(wake_at, next_sync);
+            if (slots_active) wake_at = std::min(wake_at, wall_now + (*next_sync_ - sync_now));
             worker_cv_.wait_until(lock, wake_at, [this] { return stop_; });
             continue;
         }
         lock.unlock();
         try {
-            auto sync_now = std::chrono::steady_clock::now();
-            if (const auto* hook = hook_.load(std::memory_order_acquire)) sync_now = hook->SyncWorkerTime(sync_now);
-            const bool sync_due = active() && sync_now >= next_sync;
             if (sync_due) {
                 Sync(feed_->CompletedWatermark(), fast_frontier_);
-                next_sync = std::chrono::steady_clock::now() + interval_;
+                next_sync_ = sync_time(Clock::now()) + interval_;
             }
-            if (!ack_due) {
+            if (!ack_due && fast_frontier_) {
                 lock.lock();
                 continue;
             }
-            const auto acks = std::chrono::steady_clock::now();
-            const auto acknowledgements = FlushAcks(false, ack_time(acks), true);
+            const auto acks = Clock::now();
+            const auto acknowledgements = ack_due ? FlushAcks(false, ack_time(acks), true) : AckFlush::kIdle;
             if (fast_frontier_ || sync_due || acknowledgements == AckFlush::kPublished || !active()) Retain();
             // The next pass waits for these steps on this thread.
-            auto elapsed = std::chrono::steady_clock::now() - acks;
+            auto elapsed = Clock::now() - acks;
             if (auto* hook = hook_.load(std::memory_order_acquire)) elapsed = hook->AckRetentionElapsed(elapsed);
             if (elapsed >= kSlowFeedSlotOperation) {
                 const auto slots = size();
@@ -458,7 +463,7 @@ void FeedSlots::Run() {
                     hook->Run(FeedSlotTestHook::Point::kFeedDisabled, 0U);
             }
             if (!WorkerRequired()) return;
-            acknowledgements_->next_check = ack_time(std::chrono::steady_clock::now()) + ack_tick;
+            if (ack_due) acknowledgements_->next_check = ack_time(Clock::now()) + ack_tick;
         } catch (const std::exception& error) {
             store_.PoisonDurability("feed slot sync failed: " + std::string(error.what()));
             LogMessage(LogLevel::kError, LogComponent::kStore, "feed slot durability frozen", {{"error", error.what()}});
@@ -965,6 +970,15 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_
         if (!store_.durability_poisoned_.load(std::memory_order_acquire))
             store_.RestoreUnsynced(std::move(drained));
         throw;
+    }
+    if (fast_pass) {
+        // The captured prefix is durable and all overlapping boundary syncs
+        // have cleared the fence. Strict checkpoints and later rollback
+        // boundaries preserve that prefix while the slot file is published.
+        boundary_syncs.unlock();
+#ifdef _WIN32
+        publish_lock.unlock();
+#endif
     }
     synced_ = true;
     const auto synced = now();

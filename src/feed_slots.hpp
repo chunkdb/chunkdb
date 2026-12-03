@@ -86,8 +86,8 @@ class FeedSlots {
   public:
     // With `wal_archive`, every checkpoint archives its WAL and retention
     // removes only segments the WAL archiver has staged.
-    FeedSlots(ChunkStore& store, std::size_t max_bytes, std::optional<std::chrono::milliseconds> interval,
-        bool wal_archive = false);
+    FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval,
+        bool interval_explicit, bool wal_archive);
     // Read-only admission before rollback/tail repair or alias removal.
     static void ValidateRecoveryAliases(const ChunkStore& store);
     ~FeedSlots();
@@ -168,6 +168,8 @@ class FeedSlots {
     std::mutex worker_mutex_;
     std::condition_variable worker_cv_;
     bool stop_ = true;
+    // Owned by the current worker. Stop joins it before Start uses the saved deadline.
+    std::optional<std::chrono::steady_clock::time_point> next_sync_{};
     std::thread worker_;
     std::atomic<FeedSlotTestHook*> hook_{nullptr};
     // Whether this store prepared the archive directory, syncing its parent.
