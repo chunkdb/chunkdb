@@ -130,6 +130,48 @@ void MetadataCutAndCopyProgress() {
     assert(ReadStoreManifest(second.path()/"tables/realm")->schema.version == 2U);
 }
 
+void CleanupWhileMigrationHoldsAdmission(bool stream) {
+    test::ScopedTempDir source("chunkdb-backup-cleanup-migration"), target("chunkdb-backup-cleanup-target");
+    Engine e(source.path()); Reply(e.Run(kCreate), "+OK\r\n");
+    BackupPause paused(stream ? BackupTestHook::Point::kBeforePublish : BackupTestHook::Point::kBeforeCopy);
+    MigrationPause prepared(MigrationTestHook::Point::kPrepared, "during_cleanup");
+    e.catalog->SetBackupHookForTests(&paused);
+    e.catalog->SetMigrationTestHook(&prepared);
+    std::stop_source cancelled;
+    std::promise<void> trailer;
+    auto trailer_sent = trailer.get_future();
+    const auto destination = std::filesystem::canonical(target.path());
+    auto backup = std::async(std::launch::async, [&] {
+        if (stream) {
+            auto staged = e.catalog->BackupStream({});
+            while (!staged->Next().last) {}
+            assert(!std::filesystem::is_empty(source.path() / kBackupStagingName));
+            trailer.set_value();
+            staged.reset();
+            return;
+        }
+        try {
+            (void)e.catalog->BackupTo(destination, {.cancelled = cancelled.get_token()});
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()) == "backup cancelled");
+            return;
+        }
+        assert(false && "cancelled backup succeeded");
+    });
+    paused.Wait();
+    auto migration = std::async(std::launch::async, [&] { return e.catalog->Migrate(Add("during_cleanup", "extra"), nullptr); });
+    prepared.Wait();
+    if (!stream) cancelled.request_stop();
+    paused.Release();
+    // Keep the migration in shared metadata admission until the backup has returned.
+    if (stream) { Ready(trailer_sent); trailer_sent.get(); }
+    Ready(backup); backup.get();
+    assert(std::filesystem::is_empty(source.path() / kBackupStagingName));
+    if (!stream) assert(std::filesystem::exists(destination / kBackupIncompleteName));
+    prepared.Release(); Ready(migration); assert(migration.get());
+    e.catalog->SetMigrationTestHook(nullptr); e.catalog->SetBackupHookForTests(nullptr);
+}
+
 void GrantCoherence() {
     test::ScopedTempDir source("chunkdb-backup-migrations-grant"), target("chunkdb-backup-migrations-grant-copy");
     Engine e(source.path(), true);
@@ -434,5 +476,6 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     RestoreHistory(); MetadataCutAndCopyProgress(); GrantCoherence(); DropWaitsForBackupMetadata(); CancelAdmission(); InvalidLedgerAndFencedBackup(); PoisonWhileOrdinaryDdlWaits(); OrdinaryDdlAndMigration(); ReleaseDropsStore();
-    std::puts("backup migrations: 10 groups passed");
+    CleanupWhileMigrationHoldsAdmission(false); CleanupWhileMigrationHoldsAdmission(true);
+    std::puts("backup migrations: 12 groups passed");
 }

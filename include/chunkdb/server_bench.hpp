@@ -96,6 +96,11 @@ struct Args {
     // Connections that log in before each scenario and send nothing until it
     // ends: the open connections the server carries beside the measured ones.
     std::size_t idle_connections = 0;
+    // Timed depth-one requests wait this long after validating the previous reply.
+    std::size_t request_gap_ms = 0;
+    bool tls = false;
+    std::string tls_ca_file{};
+    bool create_default = false;
     bool show_help = false;
 };
 
@@ -233,6 +238,8 @@ struct BenchmarkReport {
     bool report_cpu = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
+    std::size_t request_gap_ms = 0;
+    bool tls = false;
     std::vector<ScenarioResult> results;
 };
 

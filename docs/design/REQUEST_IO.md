@@ -109,81 +109,38 @@ chunkdb_server_bench --server-mode spawn --port 0 --tests ping,set,get,world,can
 The third run needs a descriptor limit above 10100 for the bench process (`ulimit -n`), since it holds both ends of every connection.
 Depth 1 is the sequential regression control. Compare depth 16 `ping` and `get` across revisions for gathering. Record absolute requests/s, blocks/s and p50/p99, including the `world`, `canvas` and `simulation` rows. The idle-connection run measures readiness costs and the `set` and `world` rows can also measure larger reads.
 
-For the handoff comparison, use `0036448d` as the baseline and the candidate server revision as the second build. Add a depth-one plain TCP run with a fixed 10 ms gap after each complete reply to exercise quiet handoffs. Also pair depth-one TLS runs with the same certificate, TLS version, client driver, and operation sequence on both servers. The checked-in benchmark uses plain TCP and its idle-connection option leaves those clients silent, so run the paced and TLS cases with a driver that can send the same workload with those settings. Report throughput over wall time and per-request latency from send to complete reply, excluding the deliberate gap from the latency sample. Confirm the handoffs in a separate socket trace so tracing stays out of the timed runs.
+### Depth-one handoff pairs
 
-### Depth-one handoff controls
+Run the same TLS-enabled Release `chunkdb_server_bench` against the baseline `0036448d` and the candidate. Set `BENCH` to that driver, `SERVER` to the server binary for the revision under test, and `LABEL` to `baseline` or `candidate`. Use the same compiler, machine, certificate, seed, workload and run count for each pair.
 
-Run the first benchmark command above with a Release binary from each revision. For a focused handoff control, also run the commands below on each revision. Use a fresh data directory for each server invocation and reuse the same certificate and key. Run one server at a time and start the client after the server reports that it is listening.
-
-```sh
-"$BUILD/chunkdb_server" --data-dir "$PLAIN_DIR" --auth none --workers 1 \
-  --listen-uri chunk://127.0.0.1:4242/
-"$BUILD/chunkdb_server" --data-dir "$TLS_DIR" --auth none --workers 1 \
-  --listen-uri chunks://127.0.0.1:4243/ --tls-min-version 1.3 \
-  --tls-cert "$CERT" --tls-key "$KEY"
-```
-
-`CA` is the PEM file the client uses to verify `CERT`. The certificate needs an IP subject alternative name for `127.0.0.1`. This control uses one outstanding PING per connection and prints wall-clock requests/s and p50/p99 latency in microseconds.
+Start a fresh plain server in a separate terminal for each of the plain and paced commands. Wait for the server to report that it is listening before starting the benchmark.
 
 ```sh
-depth_one_ping() {
-  python3 - "$@" <<'PY'
-import socket
-import ssl
-import sys
-import time
-
-port, gap_ms, count = map(int, sys.argv[1:4])
-ca = sys.argv[4]
-sock = socket.create_connection(("127.0.0.1", port), timeout=10)
-sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-if ca != "-":
-    context = ssl.create_default_context(cafile=ca)
-    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
-    sock = context.wrap_socket(sock, server_hostname="127.0.0.1")
-with sock, sock.makefile("rb") as replies:
-    def take():
-        line = replies.readline()
-        if not line.endswith(b"\r\n") or line.startswith(b"-"):
-            raise RuntimeError(f"unexpected reply {line!r}")
-        marker, data = line[:1], line[1:-2]
-        if marker == b"$" and int(data) >= 0:
-            size = int(data)
-            frame = replies.read(size + 2)
-            if len(frame) != size + 2 or not frame.endswith(b"\r\n"):
-                raise RuntimeError("incomplete bulk")
-        elif marker in (b"%", b"*"):
-            for _ in range(int(data) * (2 if marker == b"%" else 1)):
-                take()
-        return line
-
-    sock.sendall(b"HELLO 3\r\n")
-    if not take().startswith(b"%"):
-        raise RuntimeError("HELLO did not return a map")
-    samples = []
-    wall = time.perf_counter_ns()
-    for i in range(count):
-        if gap_ms and i:
-            time.sleep(gap_ms / 1000)
-        start = time.perf_counter_ns()
-        sock.sendall(b"PING\r\n")
-        if take() != b"+PONG\r\n":
-            raise RuntimeError("expected PONG")
-        samples.append(time.perf_counter_ns() - start)
-    elapsed = (time.perf_counter_ns() - wall) / 1e9
-samples.sort()
-print(f"requests/s={count / elapsed:.3f} "
-      f"p50_us={samples[(count * 50 - 1) // 100] / 1e3:.3f} "
-      f"p99_us={samples[(count * 99 - 1) // 100] / 1e3:.3f}")
-PY
-}
-
-depth_one_ping 4242 0 20000 -
-depth_one_ping 4242 10 2000 -
-depth_one_ping 4243 0 20000 "$CA"
+"$SERVER" --data-dir "$(mktemp -d)" --listen-uri chunk://127.0.0.1:4242/ \
+  --auth none --workers 50 --durability relaxed --client-io-timeout-ms 5000
 ```
 
-The PING pairs isolate the transport handoffs and report no blocks/s. The paced plain TCP and TLS depth-one pairs for world, canvas and simulation are outstanding. The #138 benchmark follow-up needs a workload driver for both transports and paired blocks/s and p50/p99 on the baseline and candidate.
+Start a fresh TLS server for the TLS command. Use the same `CERT` and `KEY` on both revisions. Set `CA` to the PEM file that verifies `CERT`. The certificate must identify `127.0.0.1` in its IP subject alternative names.
+
+```sh
+"$SERVER" --data-dir "$(mktemp -d)" --listen-uri chunks://127.0.0.1:4243/ \
+  --auth none --workers 50 --durability relaxed --client-io-timeout-ms 5000 \
+  --tls-min-version 1.3 --tls-cert "$CERT" --tls-key "$KEY"
+```
+
+Run the corresponding benchmark command against each fresh server. The driver creates the same table before collecting measurements.
+
+```bash
+workload=(--server-mode external --create-default --tests world,canvas,simulation
+          --clients 50 --requests 200000 --pipeline 1 --keyspace 512 --seed 1337
+          --io-timeout-ms 5000 --log-level error --output json)
+
+"$BENCH" "${workload[@]}" --uri chunk://127.0.0.1:4242/ > "${LABEL}-plain.json"
+"$BENCH" "${workload[@]}" --uri chunk://127.0.0.1:4242/ --request-gap-ms 10 > "${LABEL}-paced.json"
+"$BENCH" "${workload[@]}" --uri chunks://127.0.0.1:4243/ --tls-ca-file "$CA" > "${LABEL}-tls.json"
+```
+
+Record `throughput_blocks_s`, `latency_ms.p50` and `latency_ms.p99` for each workload. The 10 ms delay starts after validating a complete reply. It counts toward wall time and falls outside the per-request latency sample. Confirm the handoffs with a separate socket trace.
 
 ### Socket traces and feed delivery
 
