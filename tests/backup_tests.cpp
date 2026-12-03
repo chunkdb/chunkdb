@@ -1533,7 +1533,7 @@ void DeferredCheckpointResumesAfterBackup() {
     ScopedTempDir temp("chunkdb-backup-resume-checkpoint");
     const auto root = std::filesystem::canonical(temp.path());
     auto config = Config(root / "source");
-    config.background_maintenance = true;
+    config.background_relaxed_checkpoints = true;
     config.default_options.checkpoint_update_interval = 2U;
     TableCatalog catalog(config);
     (void)feed_test::CreateDefault(catalog);

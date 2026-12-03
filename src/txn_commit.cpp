@@ -809,6 +809,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         if (changes.empty()) throw std::logic_error("a transaction's message has no written chunk");
     }
 
+    if (BackgroundRelaxedCheckpoints())
+        for (const auto& change : changes)
+            CheckChunkCheckpointFailureLocked(change.target->coord, change.target->chunk);
+
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     if (replicated != nullptr) ReserveReplicatedRevision(replicated->revision);
 
@@ -1214,14 +1218,14 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         try {
             const auto& chunk = change.target->chunk;
             std::unique_lock lock(chunk->mutex);
-            AwaitChunkFilesLocked(lock, *chunk);
+            if (!BackgroundRelaxedCheckpoints()) AwaitChunkFilesLocked(lock, *chunk);
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TXN_AFTER_COMMIT_THROW_ONCE")) {
                 // Not a std::exception: whatever is thrown is contained.
                 throw 86;
             }
             MaybeCheckpointChunk(change.target->coord, chunk, flush_indexes);
         } catch (...) {
-            log_contained("transaction committed in WAL but inline checkpoint failed; retaining WAL for retry", version);
+            log_contained("transaction committed in WAL but checkpoint handling failed; retaining WAL for retry", version);
         }
     }
     return version;

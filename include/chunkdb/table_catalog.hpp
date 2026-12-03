@@ -152,6 +152,7 @@ struct CatalogConfig {
     std::function<void()> replication_transport_check{};
     bool prime_relaxed_clock = false;
     bool measure_io_phases = false;
+    std::optional<bool> background_relaxed_checkpoints{};
 };
 
 // A catalog configuration whose new-table options and shared budgets come

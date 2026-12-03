@@ -1,2 +1,2 @@
 - Reserve relaxed server revisions before opening the recovery session and leave more headroom for a slow revision-clock sync. (#437)
-- With background maintenance enabled, keep relaxed checkpoints queued through saturation and backup admission while writes continue through the WAL. Report persistent checkpoint failures before applying a new write at the backlog limit. (#437)
+- Run due relaxed server checkpoints on maintenance workers by default. Keep work queued through saturation and backup admission while writes continue through the WAL, and report persistent checkpoint failures before applying a new write at the backlog limit. Use `--foreground-relaxed-checkpoints` to opt out. (#437)

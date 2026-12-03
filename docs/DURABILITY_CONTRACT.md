@@ -1,7 +1,7 @@
 # Durability contract
 
 Durability means an acknowledged change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
-Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
+Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. The server runs due relaxed checkpoints on maintenance workers by default. A write rejected before a mutation because of a failed checkpoint applies nothing.
 
 ## Contents
 

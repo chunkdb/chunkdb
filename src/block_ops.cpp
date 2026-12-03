@@ -239,7 +239,7 @@ void ChunkStore::FinishOrdinaryMutationLocked(
         }
     }
     try {
-        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes, /*ordinary_write=*/true);
+        MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
         try {
             LogMessage(

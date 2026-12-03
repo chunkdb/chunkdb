@@ -98,6 +98,7 @@ struct Args {
     std::size_t idle_connections = 0;
     bool show_help = false;
     bool background_maintenance = false;
+    bool foreground_relaxed_checkpoints = false;
 };
 
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,
@@ -243,6 +244,7 @@ struct BenchmarkReport {
     std::optional<double> server_close_s;
     bool report_cpu = false;
     bool background_maintenance = false;
+    bool background_relaxed_checkpoints = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
     std::vector<ScenarioResult> results;

@@ -439,6 +439,8 @@ ChunkStore::ChunkStore(StoreConfig config)
       acquire_process_lock_(config.acquire_process_lock),
       initial_version_floor_(config.initial_version_floor),
       background_maintenance_(config.background_maintenance),
+      background_relaxed_checkpoints_(config.durability_mode == DurabilityMode::kRelaxed &&
+          config.background_relaxed_checkpoints.value_or(config.background_maintenance)),
       background_checkpoint_queue_limit_(config.background_checkpoint_queue_limit),
       prime_relaxed_clock_(config.prime_relaxed_clock &&
           config.durability_mode == DurabilityMode::kRelaxed),
@@ -461,7 +463,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     if (wal_group_commit_updates_ == 0) {
         throw std::invalid_argument("wal_group_commit_updates must be > 0");
     }
-    if (background_maintenance_ && background_checkpoint_queue_limit_ == 0) {
+    if ((background_maintenance_ || BackgroundRelaxedCheckpoints()) && background_checkpoint_queue_limit_ == 0) {
         throw std::invalid_argument("background_checkpoint_queue_limit must be > 0");
     }
     RequireValidVarLimit(var_max_chunk_bytes_);
@@ -631,6 +633,7 @@ ChunkStore::ChunkStore(StoreConfig config)
             {"max_loaded_chunks", std::to_string(resources_->max_loaded_chunks())},
             {"max_open_wal_streams", std::to_string(resources_->max_open_wal_streams())},
             {"background_maintenance", background_maintenance_ ? "on" : "off"},
+            {"background_relaxed_checkpoints", BackgroundRelaxedCheckpoints() ? "on" : "off"},
         });
 
     owner_admission_.reset();

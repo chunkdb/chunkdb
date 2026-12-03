@@ -268,7 +268,7 @@ bool ChunkStore::TryEvictCandidate(
         regular_chunk = it->second;
     }
 
-    bool defer_index_checkpoint = false;
+    bool defer_checkpoint = false;
     {
         std::unique_lock chunk_lock(regular_chunk->mutex);
         AwaitChunkFilesLocked(chunk_lock, *regular_chunk);
@@ -295,7 +295,11 @@ bool ChunkStore::TryEvictCandidate(
         // are still evicted, keeping their WAL for the next load.
         if (regular_chunk->deferred_wal_compaction && IsCheckpointDue(regular_chunk) &&
             !durability_poisoned_.load(std::memory_order_acquire) && !SnapshotGenerationFailed()) {
-            if (!secondary_indexes_) {
+            if (BackgroundRelaxedCheckpoints()) {
+                // The flushed WAL is replayable. Let the worker compact it
+                // after removal, even if the cache miss was on another table.
+                defer_checkpoint = !SecondaryIndexRecoveryRequired();
+            } else if (!secondary_indexes_) {
                 CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr,
                     CheckpointFailureLog::kCheckpoint, &ChunkStore::SkipSecondaryIndexFlush);
             } else if (!SecondaryIndexRecoveryRequired()) {
@@ -305,7 +309,7 @@ bool ChunkStore::TryEvictCandidate(
                     CheckpointChunk(candidate.chunk_coord, regular_chunk, nullptr, nullptr,
                         CheckpointFailureLog::kCheckpoint, &ChunkStore::FlushKnownSecondaryIndexes);
                 } else {
-                    defer_index_checkpoint = true;
+                    defer_checkpoint = true;
                 }
             }
         }
@@ -346,12 +350,12 @@ bool ChunkStore::TryEvictCandidate(
         if (regular_chunk.use_count() != 2) {
             return false;
         }
+        // A resident chunk has at most one retained entry; a cold chunk can
+        // request compaction through the bounded queue after removal.
+        if (regular_chunk->ordinary_checkpoint_queued) ForgetQueuedCheckpoint(candidate.chunk_coord);
         eviction_removals_.fetch_add(1, std::memory_order_release);
     }
 
-    // Relaxed maintenance retains at most one queued entry per resident
-    // chunk. The flushed WAL carries the state of an evicted one.
-    if (BackgroundRelaxedCheckpoints()) ForgetQueuedCheckpoint(candidate.chunk_coord);
     regular_chunk.reset();
     large_chunk->chunks.erase_at(it);
     if (removed != nullptr) {
@@ -360,9 +364,9 @@ bool ChunkStore::TryEvictCandidate(
     if (maybe_empty_large_chunks != nullptr) {
         maybe_empty_large_chunks->push_back(candidate.large_coord);
     }
-    if (defer_index_checkpoint) {
+    if (defer_checkpoint) {
         large_lock.unlock();
-        DeferEvictedIndexCheckpoint(candidate.chunk_coord);
+        DeferEvictedCheckpoint(candidate.chunk_coord);
     }
     return true;
 }

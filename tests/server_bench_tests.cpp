@@ -1270,6 +1270,29 @@ void TestSpawnModeReportsDurability() {
            std::string::npos);
 }
 
+void TestSpawnedRelaxedCheckpointDefaults() {
+    using namespace chunkdb::server_bench;
+    auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--clients", "1",
+        "--tests", "set", "--keyspace", "1", "--requests", "800", "--system-stats"});
+    const auto engine_counter = [](const BenchmarkReport& report, std::string_view name) {
+        for (const auto& [key, value] : report.results.at(0).system_stats)
+            if (key == name) return std::stod(value);
+        throw std::logic_error("missing benchmark counter " + std::string(name));
+    };
+    const auto deferred = Run(args);
+    assert(deferred.background_relaxed_checkpoints);
+    assert(engine_counter(deferred, "engine_inline_checkpoint_s") == 0.0);
+
+    // One client alternates two values on one block. This crosses the
+    // 768-update trigger and makes the opt-out checkpoint before replying.
+    args.foreground_relaxed_checkpoints = true;
+    const auto foreground = Run(args);
+    assert(!foreground.background_relaxed_checkpoints);
+    assert(engine_counter(foreground, "engine_checkpoints") >= 1.0);
+    assert(engine_counter(foreground, "engine_background_checkpoints") == 0.0);
+    assert(engine_counter(foreground, "engine_inline_checkpoint_s") > 0.0);
+}
+
 void TestSystemSamplerGaps() {
     using Clock = std::chrono::steady_clock;
     using std::chrono::milliseconds;
@@ -2244,6 +2267,7 @@ int main(int argc, char** argv) {
     TestChunkFormsRetainDescribedStableColumnId();
     TestChunkReadsCoverNullAndForms();
     TestSpawnModeReportsDurability();
+    TestSpawnedRelaxedCheckpointDefaults();
     TestSystemSamplerGaps();
     TestSystemStatsMatchThreadLifetimes();
     TestSystemStats();

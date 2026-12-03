@@ -236,6 +236,7 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.maintenance_workers = config.maintenance_workers;
     catalog.prime_relaxed_clock = config.prime_relaxed_clock;
     catalog.measure_io_phases = config.measure_io_phases;
+    catalog.background_relaxed_checkpoints = config.background_relaxed_checkpoints;
     catalog.txn_history_bytes = config.txn_history_bytes;
     catalog.slot_max_bytes = config.slot_max_bytes;
     catalog.slot_sync_interval = config.slot_sync_interval;
@@ -1956,6 +1957,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.background_checkpoint_queue_limit = config_.background_checkpoint_queue_limit;
     store_config.prime_relaxed_clock = config_.prime_relaxed_clock;
     store_config.measure_io_phases = config_.measure_io_phases;
+    store_config.background_relaxed_checkpoints = config_.background_relaxed_checkpoints;
     store_config.txn_history_bytes = config_.txn_history_bytes;
     store_config.slot_max_bytes = options.slot_max_bytes.value_or(config_.slot_max_bytes);
     store_config.slot_sync_interval = config_.slot_sync_interval;

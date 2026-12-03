@@ -2465,6 +2465,8 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         throw std::invalid_argument("--archive-dir requires --server-mode spawn");
     if (args.background_maintenance && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--background-maintenance requires --server-mode spawn");
+    if (args.foreground_relaxed_checkpoints && args.server_mode != ServerMode::kSpawn)
+        throw std::invalid_argument("--foreground-relaxed-checkpoints requires --server-mode spawn");
     if (args.with_metadata != "none" && args.with_metadata != "version" &&
         args.with_metadata != "schema" && args.with_metadata != "both") throw std::invalid_argument("invalid --with value");
     if (args.watch_mode != "ordinary" && args.watch_mode != "progress" &&
@@ -2622,8 +2624,9 @@ std::string UsageText() {
         << "  --failed-logins <N>              report-only: N clients log in with a wrong password\n"
         << "                                   beside the measured clients; requires --user\n"
         << "  --system-stats                   report-only: process and machine counters of each window\n"
-        << "  --background-maintenance        enable background maintenance on the spawned server\n"
         << "                                   except takeover, plus engine counters and close time in spawn mode\n"
+        << "  --background-maintenance        enable background maintenance on the spawned server\n"
+        << "  --foreground-relaxed-checkpoints run due relaxed checkpoints inline in spawn mode\n"
         << "  --report-cpu                     report-only: process, client and watch CPU seconds\n"
         << "  --idle-connections <N>           N more connections log in before each scenario and stay\n"
         << "                                   idle until it ends; an external server's\n"
@@ -2811,6 +2814,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--background-maintenance") {
             args.background_maintenance = true;
+            continue;
+        }
+        if (arg == "--foreground-relaxed-checkpoints") {
+            args.foreground_relaxed_checkpoints = true;
             continue;
         }
         if (arg == "--idle-connections") {
@@ -3002,6 +3009,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         catalog_config.prime_relaxed_clock = true;
         catalog_config.measure_io_phases = args.system_stats;
         catalog_config.background_maintenance = args.background_maintenance;
+        catalog_config.background_relaxed_checkpoints = !args.foreground_relaxed_checkpoints;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);
@@ -3070,7 +3078,9 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
 #else
         report.commit_time_mode = "wall-clock";
 #endif
-        report.durability_mode = DurabilityModeName(ParseDurabilityMode(args.durability_mode));
+        report.durability_mode = DurabilityModeName(store_config.durability_mode);
+        report.background_relaxed_checkpoints = store_config.durability_mode == DurabilityMode::kRelaxed &&
+            !args.foreground_relaxed_checkpoints;
         stats_catalog = catalog.get();
         report.archive_dir = args.archive_dir;
         if (!args.archive_dir.empty()) report.archive_interval_ms = args.archive_interval_ms;
@@ -3174,6 +3184,8 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.idle_connections != 0U) out << "idle_connections=" << report.idle_connections << "\n";
     if (report.request_timing_every) out << "request_timing_every=" << report.request_timing_every << "\n";
     if (report.background_maintenance) out << "background_maintenance=on\n";
+    if (report.spawned_server && report.durability_mode == "relaxed")
+        out << "background_relaxed_checkpoints=" << (report.background_relaxed_checkpoints ? "on" : "off") << "\n";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
     if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
@@ -3261,6 +3273,8 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
     if (report.background_maintenance) out << "\"background_maintenance\":true,";
+    if (report.spawned_server && report.durability_mode == "relaxed")
+        out << "\"background_relaxed_checkpoints\":" << (report.background_relaxed_checkpoints ? "true" : "false") << ",";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
             << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";

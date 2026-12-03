@@ -5,7 +5,7 @@ One TCP read or TLS read can contain several replies or part of a reply. Parse e
 WATCH changes the connection into a push stream, where a successful ACK has no reply.
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames.
 [CQL](CQL.md) defines statements; [users](USERS.md) defines rights.
-See [write acknowledgements](durability/write-acknowledgements.md) for the meaning of a successful write reply. Chunk revisions are ordered tokens and can have gaps after a restart.
+See [write acknowledgements](durability/write-acknowledgements.md) for the meaning of a successful write reply. In relaxed mode it can arrive before the server's background checkpoint. Chunk revisions are ordered tokens and can have gaps after a restart.
 
 ## Contents
 

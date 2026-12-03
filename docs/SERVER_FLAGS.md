@@ -1,7 +1,7 @@
 # Server flags
 
 `chunkdb_server --help` (or `-h`) prints the accepted options.
-`--background-maintenance`, `--read-only`, `--print-replication-genesis` and `--help` take no value. Other flags take the following argument as their value.
+`--background-maintenance`, `--foreground-relaxed-checkpoints`, `--read-only`, `--print-replication-genesis` and `--help` take no value. Other flags take the following argument as their value.
 Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
 ## Connection and authentication
@@ -150,9 +150,10 @@ On Windows, rename the file and restart the server; until then it keeps writing 
 | `--read-only` | off | Boolean switch serving the data directory, or a completed backup, without writing to it; see [Read-only](#read-only). |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
-| `--background-maintenance` | off | Run checkpoint and eviction work on shared workers. |
+| `--background-maintenance` | off | Use shared workers for cache eviction and for due checkpoints in synced durability modes. |
+| `--foreground-relaxed-checkpoints` | off | Run due relaxed checkpoints on the calling thread. Applies even with `--background-maintenance`. |
 | `--maintenance-workers` | `8` | Positive worker count shared by background maintenance and parallel per-table `FLUSH WAL` barriers. |
-| `--background-checkpoint-queue-limit` | `4096` | Per-table queue saturation threshold for write paths that can checkpoint inline. With background maintenance enabled, ordinary relaxed writes retain at most one queued checkpoint per resident chunk even after this threshold. |
+| `--background-checkpoint-queue-limit` | `4096` | Per-table queue saturation threshold. With default relaxed scheduling, due writes retain at most one queued checkpoint per resident chunk even after this threshold. Deferred compaction of an evicted chunk uses the bounded queue. |
 | `--cache-max-bytes` | `0` | Shared cache limit in bytes across all tables, beside `--max-loaded-chunks`; `0` sets none. |
 | `--min-free-disk-bytes` | `0` | Data writes answer `DISK_FULL` while the file system of `--data-dir` has fewer bytes available; `0` turns the check off. |
 | `--disk-check-ms` | `1000` | 1–86400000 ms between samples of free space and of the files of tables with `max_disk_bytes`. |

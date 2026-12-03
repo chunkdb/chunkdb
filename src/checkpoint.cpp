@@ -140,6 +140,12 @@ void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lo
                    chunk.pending_updates - chunk.checkpoint_io_updates,
                    chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
     });
+    CheckChunkCheckpointFailureLocked(coord, owner);
+}
+
+void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,
+    const std::shared_ptr<RegularChunk>& owner) {
+    auto& chunk = *owner;
     if (chunk.checkpoint_error && durability_mode_ == DurabilityMode::kRelaxed && !chunk.checkpoint_io &&
         CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes)) {
         if (BackgroundRelaxedCheckpoints()) {
@@ -159,8 +165,7 @@ void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lo
 void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    IndexCheckpoint flush_indexes,
-    bool ordinary_write) {
+    IndexCheckpoint flush_indexes) {
     // A background checkpoint owns the files; it schedules the next one for
     // the writes made meanwhile when it ends (RunBackgroundCheckpoint).
     if (chunk->checkpoint_io) {
@@ -170,16 +175,16 @@ void ChunkStore::MaybeCheckpointChunk(
         return;
     }
 
-    if (ordinary_write && BackgroundRelaxedCheckpoints()) {
+    if (BackgroundRelaxedCheckpoints()) {
         QueueRelaxedCheckpointLocked(chunk_coord, *chunk);
         return;
     }
-    if (background_maintenance_ && !chunk->checkpoint_error) {
+    if (durability_mode_ != DurabilityMode::kRelaxed && background_maintenance_ && !chunk->checkpoint_error) {
         // Bounded deferral: while checkpoints run in the background the WAL
         // may keep growing, but only up to a hard multiple of the configured
         // thresholds. Past that the writer checkpoints inline (backpressure).
         const bool hard_bound_exceeded = CheckpointHardBoundReached(chunk->pending_updates, chunk->wal_bytes);
-        if (!hard_bound_exceeded && EnqueueBackgroundCheckpoint(chunk_coord)) {
+        if (!hard_bound_exceeded && EnqueueBackgroundCheckpoint(chunk_coord, CheckpointQueuePolicy::kInlineOnFull)) {
             return;
         }
     }
@@ -188,7 +193,7 @@ void ChunkStore::MaybeCheckpointChunk(
     try {
         (void)CheckpointChunk(chunk_coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes);
     } catch (const std::exception&) {
-        if (ordinary_write && durability_mode_ == DurabilityMode::kRelaxed)
+        if (durability_mode_ == DurabilityMode::kRelaxed)
             chunk->checkpoint_error = std::current_exception();
         throw;
     }

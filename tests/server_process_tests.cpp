@@ -1143,14 +1143,16 @@ void TestReadOnlyOldSchemaImages(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-read-only-old-schema");
     const auto data = dir.path() / "data";
     const auto backups = dir.path() / "backups";
+    const auto log = dir.path() / "writer.log";
     {
-        ServerProcess writer(binary, data, {"--auth", "none", "--backup-dir", backups.string()});
+        ServerProcess writer(binary, data, {"--auth", "none", "--backup-dir", backups.string()}, log);
         assert(Command(writer.port(), "CREATE TABLE default (a u8) CHUNK 2 x 2 WITH checkpoint_updates = 1") == "+OK\r\n");
         assert(Command(writer.port(), "SET BLOCK 0 0 IN default a = 7").rfind(":", 0) == 0);
         assert(Command(writer.port(), "SET BLOCK 1 1 IN default a = 9").rfind(":", 0) == 0);
         // Clean close drains the queued checkpoints before the schema change.
         const int status = writer.Terminate();
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(ReadFile(log).find("background_relaxed_checkpoints=on") != std::string::npos);
     }
     bool image = false;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(data / "tables" / "default")) {

@@ -78,6 +78,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // WAL can be gone after a power loss, leaving an intent that cannot be
     // applied. A relaxed write, or a process that crashed, may also have
     // left the image this frame's value records apply over without a sync.
+    if (BackgroundRelaxedCheckpoints()) CheckChunkCheckpointFailureLocked(chunk_coord, chunk);
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false);
 
@@ -309,7 +310,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
         log_committed(
-            "conditional mutation committed in WAL but inline checkpoint failed; "
+            "conditional mutation committed in WAL but checkpoint handling failed; "
             "retaining committed mutation for retry");
     }
     try {

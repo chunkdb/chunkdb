@@ -455,6 +455,9 @@ struct StoreConfig {
     bool prime_relaxed_clock = false;
     // Diagnostic wall time for checkpoint and batch I/O phases.
     bool measure_io_phases = false;
+    // Server policy for relaxed checkpoints. Embedded callers inherit
+    // background_maintenance unless they choose a policy explicitly.
+    std::optional<bool> background_relaxed_checkpoints{};
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -1933,6 +1936,7 @@ class ChunkStore {
 
     // Background maintenance (checkpoints + eviction) state.
     bool background_maintenance_ = false;
+    const bool background_relaxed_checkpoints_ = false;
     std::size_t background_checkpoint_queue_limit_ = 4096;
     mutable std::mutex maintenance_mutex_;
     std::list<ChunkCoord> maintenance_checkpoint_queue_;
@@ -2301,14 +2305,15 @@ class ChunkStore {
     bool MaintenanceStep();
     [[nodiscard]] bool CanRunBackgroundEviction() const;
     [[nodiscard]] bool EnqueueBackgroundEviction(bool defer_while_stopped = false);
-    [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool retain_if_full = false);
+    enum class CheckpointQueuePolicy { kInlineOnFull, kRetainResident, kBestEffort };
+    [[nodiscard]] bool EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, CheckpointQueuePolicy policy);
     [[nodiscard]] bool BackgroundRelaxedCheckpoints() const noexcept {
-        return background_maintenance_ && durability_mode_ == DurabilityMode::kRelaxed;
+        return background_relaxed_checkpoints_;
     }
     void QueueRelaxedCheckpointLocked(const ChunkCoord& coord, RegularChunk& chunk);
     void ForgetQueuedCheckpoint(const ChunkCoord& chunk_coord);
     void WakeBackgroundCheckpoints();
-    void DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept;
+    void DeferEvictedCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     // The caller owns shared backup maintenance admission.
     void RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept;
     // Waits, releasing `lock`, while a background checkpoint owns the
@@ -2324,6 +2329,7 @@ class ChunkStore {
     // the checkpoint and can report its error before a new mutation.
     void AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
         const std::shared_ptr<RegularChunk>& owner);
+    void CheckChunkCheckpointFailureLocked(const ChunkCoord& coord, const std::shared_ptr<RegularChunk>& owner);
     template <typename Ready>
     void AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
@@ -2627,8 +2633,7 @@ class ChunkStore {
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        IndexCheckpoint flush_indexes,
-        bool ordinary_write = false);
+        IndexCheckpoint flush_indexes);
     // A caller that fences a table can take responsibility for the diagnostic.
     enum class CheckpointFailureLog { kCheckpoint, kCaller };
     // Writes/removes the on-disk image for the chunk and drops the WAL. When

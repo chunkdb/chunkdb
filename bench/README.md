@@ -74,7 +74,9 @@ build/chunkdb_budget_compare before/build after/build --noise-reference noise.js
 
 `relaxed-world-tail` reproduces the 200,000-request workload. `relaxed-world-sustained` runs 1,600,000 requests to cross the candidate's first reserved ceiling after warm-up. Both use 16 clients and workers, and the sustained profile requires a completed revision extension inside each measured window.
 
-For diagnosis, append `--request-timing 1 --output json` to the command below. `slow_request_storage` reports sampled requests of at least 100 ms with separate wall times for file writes, syncs, checkpoint publication, clock waits, storage lock waits, other WAL drain work, and unmeasured execution. The counters charge nested phases only once. To isolate checkpoint scheduling, repeat with `--background-maintenance` on the same build and retain both reports. Keep full sampling out of the uninstrumented throughput comparison.
+The spawned server uses background checkpoints by default for relaxed tables. On the world workload, check that `engine_inline_checkpoint_s` is near zero, and use `engine_background_checkpoint_s` and `engine_background_checkpoints` to track moved work. Repeat the same command with `--foreground-relaxed-checkpoints` on the same build to isolate scheduling. The report records the selected policy as `background_relaxed_checkpoints`.
+
+For diagnosis, append `--request-timing 1 --output json` to the command below. `slow_request_storage` reports sampled requests of at least 100 ms with separate wall times for file writes, syncs, checkpoint publication, clock waits, storage lock waits, other WAL drain work, and unmeasured execution. The counters charge nested phases only once. Keep full sampling out of the uninstrumented throughput comparison.
 
 ```bash
 build/chunkdb_server_bench --server-mode spawn --port 0 --tests world --keyspace 2048 \

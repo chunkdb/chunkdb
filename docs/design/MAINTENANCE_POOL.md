@@ -9,13 +9,13 @@ Read-only opening starts no maintenance work.
 
 ## Scheduling and ownership
 
-Each writable store registers one reusable job when background maintenance or the cache byte limit requires it.
+Each writable store registers one reusable job when background maintenance, relaxed checkpoint scheduling or the cache byte limit requires it.
 A ready job appears once in a FIFO queue and runs on at most one worker.
 One turn processes one checkpoint or one eviction pass, then joins the queue tail if work remains.
 A busy table therefore cannot repeatedly run ahead of another ready table.
 A table with an `expire_column` also has an expiry job, whether or not background maintenance is enabled; the catalog requests a sweep of it about a second after the previous one ended, never two at once, and one turn is one pass over at most 64 populated chunks.
 An expiry turn takes its table lease without waiting and skips the table while it is busy, so a sweep never waits for a schema change, drop or reopen; they wait at most for the lease of the running turn, a pass over at most 64 chunks.
-The queue limit governs paths that can fall back to an inline checkpoint. With background maintenance enabled, ordinary relaxed writes retain one queued entry per resident chunk even when that queue is full. The chunk remembers its queued entry under its own lock, so later writes skip queue admission. Eviction removes the queued entry after draining the chunk's WAL batch.
+The queue limit governs synced paths that can fall back to an inline checkpoint and compaction requests for evicted chunks. Relaxed writes using the default server policy retain one queued entry per resident chunk even when that queue is full. The chunk remembers its queued entry under its own lock, so later writes skip queue admission. Eviction removes the queued entry after draining the chunk's WAL batch.
 Ready-queue publication allocates no memory after job registration.
 
 A store publishes its queue change and scheduling notification under its maintenance mutex.
@@ -26,6 +26,8 @@ Scheduler locks are never held while a callback takes store, chunk or catalog lo
 Pool destruction drains accepted jobs and joins its workers.
 
 ## Checkpoint file work
+
+The server queues due relaxed checkpoints by default. This policy also moves due compaction of a replayed WAL off the eviction caller. An evicted chunk can use the bounded queue for compaction. Its flushed WAL remains replayable if that queue is full. `--foreground-relaxed-checkpoints` switches back to inline scheduling without changing eviction admission or clock reservation.
 
 In relaxed mode a background checkpoint writes and syncs the chunk image and removes the WAL without holding the chunk lock.
 It takes the image, closes the WAL stream and marks the chunk under the lock, and clears the mark when it has retaken the lock.

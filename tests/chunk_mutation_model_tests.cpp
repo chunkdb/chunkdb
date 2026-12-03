@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "backup_metadata_test_access.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_columns.hpp"
@@ -371,6 +372,38 @@ StoreConfig BackgroundCheckpointConfig(const std::filesystem::path& path, std::u
 }
 }  // namespace
 
+void RelaxedDecisionsDeferDueCheckpoints() {
+    test::ScopedTempDir directory("chunkdb-relaxed-decision-checkpoints");
+    auto config = Config(directory.path());
+    config.durability_mode = DurabilityMode::kRelaxed;
+    config.checkpoint_update_interval = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    const ChunkCoord coord{0, 0};
+    std::uint64_t version = 0U;
+    {
+        ChunkStore store(config);
+        assert(store.TransformChunkState(coord, {}, true, [](ChunkState& state) {
+            state.payload[0] = 7U;
+            state.presence_bitmap[0] = 1U;
+        }).ok);
+        BackupTestAccess::WaitForMaintenance(store);
+        assert(store.RuntimeStats().background_checkpoints == 1U);
+
+        auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+        auto state = store.ReadChunkStateAt(*snapshot, coord);
+        state.payload[0] = 9U;
+        version = store.CommitTransaction(*snapshot, {coord}, {{.coord = coord, .state = std::move(state)}});
+        assert(version != 0U);
+        BackupTestAccess::WaitForMaintenance(store);
+        const auto stats = store.RuntimeStats();
+        assert(stats.background_checkpoints == 2U && stats.inline_checkpoint_us == 0U);
+    }
+    ChunkStore reopened(config);
+    const auto state = reopened.ReadChunkState(coord);
+    assert(state.version == version && state.payload[0] == 9U && state.presence_bitmap[0] == 1U);
+}
+
 // While a background checkpoint writes a chunk's files without its lock,
 // Intent-backed writes and transactions wait for the checkpoint's files.
 // Ordinary block and whole-state writes return while the checkpoint is paused.
@@ -517,6 +550,7 @@ int main() {
     RelaxedUnconditionalWritesSyncNothing();
     FailedFirstWriteStaysNeverWritten();
     ChunkColumnsOnlyWriteRollsBackAndReplays();
+    RelaxedDecisionsDeferDueCheckpoints();
     ChunkStateWritesWaitForBackgroundCheckpointFiles();
     EmptyingWriteDuringBackgroundCheckpointIsCollected();
 }

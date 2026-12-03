@@ -377,7 +377,7 @@ void TestCheckpointTempSyncFailureKeepsAcknowledgedWrite(const std::string& exec
     auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kRelaxed);
     config.checkpoint_update_interval = 2U;
     config.wal_group_commit_updates = 100U;
-    config.background_maintenance = true;
+    config.background_relaxed_checkpoints = true;
     chunkdb::ChunkStore store(config);
     store.SetBlockBits(0, 0, "00000001");
     store.WalBarrier();  // Keep an older frame in the live WAL.

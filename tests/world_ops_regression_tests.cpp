@@ -2108,7 +2108,8 @@ void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
     config.checkpoint_update_interval = 1U;
     config.checkpoint_wal_bytes = wal_threshold;
     config.background_checkpoint_queue_limit = 1U;
-    config.background_maintenance = true;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
     const auto width = config.geometry.chunk_width_blocks;
     {
         chunkdb::ChunkStore store(config);
@@ -2136,6 +2137,7 @@ void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
         assert(checkpoint_started && trigger_returned && other_returned);
         store.WalBarrier();
         assert(store.RuntimeStats().background_queue_full_inline == 0U);
+        assert(store.RuntimeStats().inline_checkpoint_us == 0U);
     }
     // Shutdown drains the worker queue. All three idle chunks made progress.
     const chunkdb::Geometry geometry(config.geometry);
@@ -2148,10 +2150,38 @@ void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
     assert(reopened.GetBlockBits(2 * width, 0) == "11100");
 }
 
+void TestRelaxedServerDefersCompactionOnEviction() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-eviction");
+    auto config = BaseConfig(dir.path());
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+        store.WalBarrier();
+    }
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto image = chunkdb::ChunkDataPath(dir.path(), geometry, {0, 0});
+    assert(!std::filesystem::exists(image));
+    config.checkpoint_wal_bytes = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    {
+        chunkdb::ChunkStore store(config);
+        assert(store.GetBlockBits(0, 0) == "10101");
+        chunkdb::BackupTestAccess::Evict(store, {0, 0});
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+        const auto stats = store.RuntimeStats();
+        assert(stats.background_checkpoints == 1U && stats.inline_checkpoint_us == 0U);
+        assert(std::filesystem::exists(image));
+    }
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+}
+
 void TestReportsPersistentRelaxedCheckpointError(bool background) {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-bg-checkpoint-error");
     auto config = BaseConfig(dir.path());
-    config.background_maintenance = background;
+    config.background_maintenance = !background;
+    config.background_relaxed_checkpoints = background;
     config.checkpoint_update_interval = 1U;
     chunkdb::ChunkStore store(config);
     constexpr const char* failpoint = "CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE";
@@ -2565,6 +2595,7 @@ int main() {
     TestWritesDoNotWaitForBackgroundCheckpointSyncs();
     TestRelaxedServerQueuesOrdinaryCheckpoints(1U << 20U);
     TestRelaxedServerQueuesOrdinaryCheckpoints(std::numeric_limits<std::size_t>::max() / 4U + 1U);
+    TestRelaxedServerDefersCompactionOnEviction();
     TestReportsPersistentRelaxedCheckpointError(false);
     TestReportsPersistentRelaxedCheckpointError(true);
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();

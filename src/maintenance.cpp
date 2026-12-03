@@ -31,7 +31,7 @@ void LogBestEffort(LogAction&& action) noexcept {
 
 bool ChunkStore::NeedsMaintenanceTask() const noexcept {
     return access_mode_ != AccessMode::kReadOnly &&
-        (background_maintenance_ || resources_->max_cache_bytes() != 0U);
+        (background_maintenance_ || BackgroundRelaxedCheckpoints() || resources_->max_cache_bytes() != 0U);
 }
 
 void ChunkStore::StartMaintenanceThread() {
@@ -172,7 +172,7 @@ bool ChunkStore::MaintenanceStep() {
         (maintenance_eviction_requested_ && !maintenance_stop_.load(std::memory_order_relaxed));
 }
 
-bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool retain_if_full) {
+bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, CheckpointQueuePolicy policy) {
     {
         std::lock_guard lock(maintenance_mutex_);
         if (maintenance_stop_.load(std::memory_order_relaxed) || !maintenance_task_) {
@@ -181,8 +181,10 @@ bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool
         if (maintenance_checkpoint_queued_keys_.contains(chunk_coord)) {
             return true;
         }
-        if (!retain_if_full && maintenance_checkpoint_queue_.size() >= background_checkpoint_queue_limit_) {
-            stats_background_queue_full_inline_.fetch_add(1, std::memory_order_relaxed);
+        if (policy != CheckpointQueuePolicy::kRetainResident &&
+            maintenance_checkpoint_queue_.size() >= background_checkpoint_queue_limit_) {
+            if (policy == CheckpointQueuePolicy::kInlineOnFull)
+                stats_background_queue_full_inline_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         const auto queued = maintenance_checkpoint_queue_.insert(maintenance_checkpoint_queue_.end(), chunk_coord);
@@ -203,7 +205,7 @@ bool ChunkStore::EnqueueBackgroundCheckpoint(const ChunkCoord& chunk_coord, bool
 
 void ChunkStore::QueueRelaxedCheckpointLocked(const ChunkCoord& coord, RegularChunk& chunk) {
     if (!chunk.ordinary_checkpoint_queued)
-        chunk.ordinary_checkpoint_queued = EnqueueBackgroundCheckpoint(coord, /*retain_if_full=*/true);
+        chunk.ordinary_checkpoint_queued = EnqueueBackgroundCheckpoint(coord, CheckpointQueuePolicy::kRetainResident);
 }
 
 void ChunkStore::ForgetQueuedCheckpoint(const ChunkCoord& chunk_coord) {
@@ -222,13 +224,15 @@ void ChunkStore::WakeBackgroundCheckpoints() {
     }
 }
 
-void ChunkStore::DeferEvictedIndexCheckpoint(const ChunkCoord& chunk_coord) noexcept {
-    if (!background_maintenance_) return;
+void ChunkStore::DeferEvictedCheckpoint(const ChunkCoord& chunk_coord) noexcept {
+    const bool enabled =
+        durability_mode_ == DurabilityMode::kRelaxed ? BackgroundRelaxedCheckpoints() : background_maintenance_;
+    if (!enabled) return;
     try {
-        (void)EnqueueBackgroundCheckpoint(chunk_coord);
+        (void)EnqueueBackgroundCheckpoint(chunk_coord, CheckpointQueuePolicy::kBestEffort);
     } catch (const std::exception& error) {
         LogBestEffort([&] {
-            LogMessage(LogLevel::kWarn, LogComponent::kStore, "cannot queue evicted indexed chunk; keeping its WAL",
+            LogMessage(LogLevel::kWarn, LogComponent::kStore, "cannot queue evicted chunk; keeping its WAL",
                 {{"error", error.what()}});
         });
     }
@@ -238,7 +242,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
     std::shared_ptr<RegularChunk> chunk;
     try {
         chunk = TryGetLoadedChunk(chunk_coord);
-        if (!chunk && secondary_indexes_ && !SecondaryIndexRecoveryRequired() &&
+        if (!chunk && (BackgroundRelaxedCheckpoints() || secondary_indexes_) && !SecondaryIndexRecoveryRequired() &&
             std::filesystem::exists(ChunkWalPath(data_dir_, geometry_, chunk_coord))) {
             // Inline eviction kept a replayable WAL. Checkpoint it from a
             // normal cache entry so concurrent writes still share its lock.
@@ -276,7 +280,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
         return;
     }
     if (chunk == nullptr) {
-        // Eviction flushed the batch. There is no usable cold indexed WAL
+        // Eviction flushed the batch. There is no usable cold WAL
         // to compact from this task.
         return;
     }
@@ -318,7 +322,7 @@ void ChunkStore::RunBackgroundCheckpoint(const ChunkCoord& chunk_coord) noexcept
         }
         if (IsCheckpointDue(chunk)) {
             if (BackgroundRelaxedCheckpoints()) QueueRelaxedCheckpointLocked(chunk_coord, *chunk);
-            else (void)EnqueueBackgroundCheckpoint(chunk_coord);
+            else (void)EnqueueBackgroundCheckpoint(chunk_coord, CheckpointQueuePolicy::kBestEffort);
         }
     } catch (const std::exception& e) {
         stats_background_checkpoint_failures_.fetch_add(1, std::memory_order_relaxed);

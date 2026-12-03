@@ -73,7 +73,7 @@ edit:
 ## Notes
 
 SET CHUNK with a full form replaces both column domains, including text and bytes.
-With background maintenance enabled, an ordinary relaxed full-form or BLOCKS write can proceed within the checkpoint backlog limit while a worker publishes a populated checkpoint with the chunk lock released. Checkpoints for tables with durable feed slots or WAL archiving keep the chunk lock during publication. See [write acknowledgements](../../durability/write-acknowledgements.md).
+With the server's default relaxed checkpoint scheduling, an ordinary full-form or BLOCKS write can proceed within the checkpoint backlog limit while a worker publishes a populated checkpoint with the chunk lock released. Checkpoints for tables with durable feed slots or WAL archiving keep the chunk lock during publication. See [write acknowledgements](../../durability/write-acknowledgements.md).
 A projected write replaces presence and selected block columns while preserving metadata.
 Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
 Absent positions lose all block values.
