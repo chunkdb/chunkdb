@@ -6,8 +6,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -340,6 +342,28 @@ void BootstrapAndPeerAdmission() {
 
 std::vector<std::uint8_t> ReadTestFile(const std::filesystem::path& path) {
     return ReadOptionalRegularFile(path, 1024U * 1024U, "test artifact").value();
+}
+
+auto ReplayFiles(const std::filesystem::path& root) {
+    std::map<std::filesystem::path, std::optional<std::vector<std::uint8_t>>> files;
+    for (auto it = std::filesystem::recursive_directory_iterator(root);
+            it != std::filesystem::recursive_directory_iterator(); ++it) {
+        // Writer-lock diagnostics can change even when startup refuses the cut.
+        if (it->path().parent_path().filename() == ".chunkdb.lock" &&
+                it->path().filename().string().starts_with("writer.meta")) {
+            continue;
+        }
+        const auto path = it->path().lexically_relative(root);
+        if (it->is_directory()) files.emplace(path, std::nullopt);
+        else files.emplace(path, ReadTestFile(it->path()));
+    }
+    return files;
+}
+
+void RejectReplayWithoutChanges(const Fixture& fixture, std::string_view detail) {
+    const auto before = ReplayFiles(fixture.root);
+    Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, detail);
+    assert(ReplayFiles(fixture.root) == before);
 }
 
 void RestartRejectsOlderWal() {
@@ -686,12 +710,10 @@ void LogPrefixReconciliation() {
     Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "unsupported committed directory-log payload");
 }
 
-std::array<ManagedCatalogEntry, 2U> CommitCatalogHistory(const Fixture& fixture, bool discontinuous = false) {
-    { TableCatalog member(fixture.Config(fixture.root, "a")); }
-    const auto manifest = *ReadDataDirManifest(fixture.root);
-    const auto before_users = ReadUsersFileImage(fixture.root).value();
+std::array<ManagedCatalogEntry, 2U> PrepareCatalogHistory(const std::filesystem::path& root) {
+    const auto before_users = ReadUsersFileImage(root).value();
     auto users = DecodeUsers(before_users);
-    const auto before_catalog = ReadCatalogRevision(fixture.root).value();
+    const auto before_catalog = ReadCatalogRevision(root).value();
     assert(!before_catalog.in_progress);
     auto after_catalog = before_catalog;
     ++after_catalog.revision;
@@ -706,15 +728,27 @@ std::array<ManagedCatalogEntry, 2U> CommitCatalogHistory(const Fixture& fixture,
         .before_users = crypto::Sha256Of(first.after_users), .before_catalog = first.after_catalog,
         .after_catalog = after_catalog, .after_users = EncodeUsers(users),
     };
-    if (discontinuous) second.before_users.front() ^= 1U;
-    const std::array entries{
-        DirectoryLogEntry{{1U, 1U}, EncodeManagedCatalogEntry(first)},
-        DirectoryLogEntry{{1U, 2U}, EncodeManagedCatalogEntry(second)},
-    };
-    const ProcessLock lock(fixture.root);
-    auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
-    assert(log.Append({}, entries, 2U) == entries.back().position);
     return {std::move(first), std::move(second)};
+}
+
+void AppendCatalogHistory(const std::filesystem::path& root, std::span<const ManagedCatalogEntry> history) {
+    std::vector<DirectoryLogEntry> entries;
+    entries.reserve(history.size());
+    std::uint64_t index = 0U;
+    for (const auto& entry : history) {
+        entries.push_back({{1U, ++index}, EncodeManagedCatalogEntry(entry)});
+    }
+    const ProcessLock lock(root);
+    auto log = ReplicationDirectoryLog::Read(root, *ReadDataDirManifest(root), std::nullopt).value();
+    assert(log.Append({}, entries, index) == entries.back().position);
+}
+
+std::array<ManagedCatalogEntry, 2U> CommitCatalogHistory(const Fixture& fixture, bool discontinuous = false) {
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    auto history = PrepareCatalogHistory(fixture.root);
+    if (discontinuous) history.back().before_users.front() ^= 1U;
+    AppendCatalogHistory(fixture.root, history);
+    return history;
 }
 
 void CheckReplayedCatalog(const Fixture& fixture, const ManagedCatalogEntry& expected) {
@@ -831,6 +865,94 @@ void StartupRefusesDiscontinuousCatalogReplay() {
     assert(crypto::Sha256Of(ReadUsersFileImage(fixture.root).value()) == history.front().before_users);
     assert(ReadCatalogRevision(fixture.root) == history.front().before_catalog);
     assert(ReadTestFile(log_path) == before_log && !std::filesystem::exists(fixture.root / kReplicationApplyName));
+}
+
+void StartupRefusesInvalidCatalogHistory() {
+    using History = std::array<ManagedCatalogEntry, 2U>;
+    const struct {
+        std::string_view detail{};
+        void (*invalidate)(History&) = nullptr;
+        std::size_t entry_count = 1U;
+    } cases[]{
+        {"catalog after-image is not settled", [](History& history) {
+            history.front().after_catalog.in_progress = true;
+        }},
+        {"invalid absent catalog baseline", [](History& history) {
+            history.back().before_catalog = {};
+        }, 2U},
+        {"catalog epoch or revision would regress or change lineage", [](History& history) {
+            history.front().after_catalog.revision = history.front().before_catalog.revision;
+        }},
+        {"users image removes a peer identity", [](History& history) {
+            auto users = DecodeUsers(history.front().after_users);
+            assert(users.users.erase("peer_b") == 1U);
+            history.front().after_users = EncodeUsers(users);
+        }},
+        {"users image removes the last user manager", [](History& history) {
+            auto users = DecodeUsers(history.front().after_users);
+            users.users.at("admin").manages_users = false;
+            history.front().after_users = EncodeUsers(users);
+        }},
+        {"metadata history does not start at genesis", [](History& history) {
+            history.front().before_users.front() ^= 1U;
+        }},
+    };
+    for (const auto& test : cases) {
+        Fixture fixture(false);
+        { TableCatalog member(fixture.Config(fixture.root, "a")); }
+        auto history = PrepareCatalogHistory(fixture.root);
+        test.invalidate(history);
+        AppendCatalogHistory(fixture.root, std::span(history).first(test.entry_count));
+        RejectReplayWithoutChanges(fixture, test.detail);
+    }
+}
+
+void StartupRefusesReplayWithoutCatalogRevision() {
+    Fixture fixture(false);
+    (void)CommitCatalogHistory(fixture);
+    // The log still matches the directory ID and membership, so startup
+    // reaches the catalog feature check before checking the sealed cut.
+    auto manifest = *ReadDataDirManifest(fixture.root);
+    manifest.features.incompat &= ~kFeatureCatalogRevision;
+    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
+    RejectReplayWithoutChanges(fixture, "catalog replay requires membership and catalog_revision");
+}
+
+void StartupRefusesAppliedPositionWithoutLog() {
+    Fixture fixture(false);
+    (void)CommitCatalogHistory(fixture);
+    { TableCatalog member(fixture.Config(fixture.root)); }
+    assert(std::filesystem::exists(fixture.root / kReplicationAppliedName));
+    assert(std::filesystem::remove(fixture.root / kReplicationDirectoryLogName));
+    RejectReplayWithoutChanges(fixture, "applied position requires a committed directory log");
+}
+
+void StartupRefusesAppliedPositionBeyondCommit() {
+    Fixture fixture(false);
+    (void)CommitCatalogHistory(fixture);
+    { TableCatalog member(fixture.Config(fixture.root)); }
+    const auto path = fixture.root / kReplicationDirectoryLogName;
+    auto log = ReadTestFile(path);
+    constexpr std::size_t kCommittedIndexOffset = 88U;
+    assert(ReadLe64(log, kCommittedIndexOffset) == 2U);
+    // Restore an older commit bound with a valid checksum and the same entries.
+    log[kCommittedIndexOffset] = 1U;
+    log.resize(log.size() - 4U);
+    WriteLe32(log, Crc32(log));
+    AtomicWrite(path, log, true, true);
+    RejectReplayWithoutChanges(fixture, "applied position is outside the committed prefix");
+}
+
+void StartupRefusesApplyDecisionWithoutLog() {
+    Fixture fixture(false);
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    auto manifest = *ReadDataDirManifest(fixture.root);
+    // Version 1 membership permits a missing directory log during upgrade.
+    manifest.replication_log_required = false;
+    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
+    assert(std::filesystem::remove(fixture.root / kReplicationDirectoryLogName));
+    AtomicWrite(fixture.root / kReplicationApplyName, {1U}, true, true);
+    RejectReplayWithoutChanges(fixture, "apply decision requires a committed directory log");
 }
 
 int Child(const std::string& command) {
@@ -1060,6 +1182,30 @@ void LogCrashBoundaries(const std::filesystem::path& executable) {
     }
 }
 
+void StartupRefusesMismatchedPublishedCatalog(const Fixture& fixture, const ManagedCatalogEntry& entry) {
+    const auto root = std::filesystem::weakly_canonical(fixture.root);
+    const auto path = root / kCatalogRevisionFileName;
+    const auto before = ReadTestFile(path);
+    const auto after = EncodeCatalogRevision(entry.after_catalog);
+    assert(before != after);
+    bool restored = false;
+    struct ResetObserver {
+        ~ResetObserver() { SetDirectorySyncObserverForTests({}); }
+    } reset_observer;
+    SetDirectorySyncObserverForTests([&](const auto& synced) {
+        if (synced != root || restored || ReadTestFile(path) != after) return;
+        restored = true;
+        // Simulate the old image reappearing after the replacement was synced.
+        // The observer holds the directory-sync hook mutex.
+        AtomicWrite(path, before, /*fsync_file=*/true, /*fsync_directory=*/false);
+    });
+    // The interrupted apply already published the users after-image. The
+    // hook restores the catalog's old bytes so the entire guarded cut can be
+    // compared across the failed restart, including the unapplied position.
+    RejectReplayWithoutChanges(fixture, "published files differ from the prepared after-images");
+    assert(restored);
+}
+
 void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
     const char* points[]{
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_BEFORE_GUARD_ONCE",
@@ -1108,6 +1254,7 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
             assert(ReadUsersFileImage(fixture.root) == history.front().after_users);
             assert(ReadCatalogRevision(fixture.root) == history.front().before_catalog);
             AtomicWrite(path, guard, true, true);
+            StartupRefusesMismatchedPublishedCatalog(fixture, history.front());
         }
         CheckReplayedCatalog(fixture, history.back());
         CheckReplayedCatalog(fixture, history.back());
@@ -1169,6 +1316,11 @@ int main(int argc, char** argv) {
     BootstrapSettlesCatalogBaseline();
     ReplayLegacyCatalogBaseline();
     StartupRefusesDiscontinuousCatalogReplay();
+    StartupRefusesInvalidCatalogHistory();
+    StartupRefusesReplayWithoutCatalogRevision();
+    StartupRefusesAppliedPositionWithoutLog();
+    StartupRefusesAppliedPositionBeyondCommit();
+    StartupRefusesApplyDecisionWithoutLog();
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();
 }

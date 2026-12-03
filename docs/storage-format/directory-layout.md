@@ -14,7 +14,9 @@ data_dir/
   chunkdb.replication.log             checked managed directory log, required by membership version 2
   chunkdb.replication.inventory       sealed genesis artifact inventory, bound by directory log version 2
   chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
-  .chunkdb.lock/                      writer-process lock
+  chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
+  .chunkdb.lock/                      process locks and writer diagnostics
+  .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog
