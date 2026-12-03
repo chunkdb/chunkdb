@@ -97,4 +97,4 @@ for n in 1 10 100; do
 done
 ```
 
-Repeat with `--report-cpu --system-stats` to attribute the waits. Compare `drain_turn_ns`, `drain_status_ns`, `drain_runnable_ns` and `drain_ready_batches` alongside the live and archive counts. The targets are under 1 s for 10 slots and under 10 s for 100 slots.
+Repeat with `--report-cpu --system-stats` to attribute the waits. Compare `drain_turn_ns`, `drain_status_ns`, `drain_runnable_ns` and `drain_ready_batches` alongside the live and archive counts.
