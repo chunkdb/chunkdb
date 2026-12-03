@@ -1003,6 +1003,32 @@ void TestOutputContainsPercentilesAndJsonFields() {
     assert(report.results.front().max_in_flight >= 2);
 }
 
+void TestSpawnReportsActualWalPath() {
+    using namespace chunkdb::server_bench;
+    for (const auto* flag : {"--shared-durability-log", "--no-shared-durability-log", "--wal-durability-timing"}) {
+        bool refused = false;
+        try {
+            (void)ParseArgs({"bench", "--system-stats", flag});
+        } catch (const std::invalid_argument& error) {
+            refused = std::string_view(error.what()).starts_with(std::string(flag) + " requires --server-mode spawn");
+        }
+        assert(refused);
+    }
+    const std::vector<std::string> flags{"bench", "--server-mode", "spawn", "--port", "0", "--tests", "ping",
+        "--clients", "1", "--requests", "1", "--durability-mode", "fsync-wal", "--log-level", "error"};
+    auto disabled = flags;
+    disabled.insert(disabled.end(), {"--shared-durability-log", "--no-shared-durability-log"});
+    assert(!ParseArgs(disabled).shared_durability_log_for_new_tables);
+    for (const bool shared : {true, false}) {
+        auto argv = flags;
+        if (shared) argv.push_back("--shared-durability-log");
+        const auto report = Run(ParseArgs(argv));
+        const std::string expected = shared ? "shared-durability-log" : "native-wal";
+        assert(report.wal_durability_path == expected);
+        assert(RenderJsonReport(report).find("\"wal_durability_path\":\"" + expected + '"') != std::string::npos);
+    }
+}
+
 void TestIdleClientsNoteWhenRequestsLessThanClients() {
     const auto report = chunkdb::server_bench::Run(chunkdb::server_bench::Args{
         .server_mode = chunkdb::server_bench::ServerMode::kSpawn,
@@ -1450,22 +1476,37 @@ void TestSystemStatsWalWritesPerFlush() {
 
 void TestNoOpWritesDoNotInflateWalSharing() {
     using namespace chunkdb::server_bench;
-    const auto args = ParseArgs({"bench", "--server-mode", "spawn", "--port", "0", "--tests", "world",
-                                 "--durability-mode", "fsync-wal", "--chunk-blocks", "1", "--keyspace", "1",
-                                 "--clients", "16", "--server-workers", "16", "--requests", "48", "--system-stats"});
+    const std::vector<std::string> flags{"bench", "--server-mode", "spawn", "--port", "0", "--tests", "world",
+        "--durability-mode", "fsync-wal", "--chunk-blocks", "1", "--keyspace", "1",
+        "--clients", "16", "--server-workers", "16", "--requests", "48", "--system-stats", "--wal-durability-timing"};
     // The fill seeds a zero block. Each client reads twice and then writes the
     // same nonzero value to that block. Only the first write stages a mutation.
-    const auto report = Run(args);
-    assert(report.results.size() == 1U && report.results.front().completed_requests == 48U);
-    const auto& stats = report.results.front().system_stats;
-    const auto has = [&](std::string name, std::string value) {
-        return std::find(stats.begin(), stats.end(), std::pair{std::move(name), std::move(value)}) != stats.end();
-    };
-    assert(has("engine_wal_batch_flushes", "1"));
-    assert(has("engine_wal_writes_per_flush", "16.000"));
-    assert(has("engine_wal_batch_syncs", "1"));
-    assert(has("engine_wal_batch_synced_updates", "1"));
-    assert(has("engine_wal_changed_writes_per_sync", "1.000"));
+    for (const bool shared : {false, true}) {
+        auto argv = flags;
+        if (shared) argv.push_back("--shared-durability-log");
+        const auto report = Run(ParseArgs(argv));
+        assert(report.results.size() == 1U && report.results.front().completed_requests == 48U);
+        const auto& stats = report.results.front().system_stats;
+        const auto value = [&](std::string_view key) -> const std::string& {
+            const auto it = std::find_if(stats.begin(), stats.end(), [&](const auto& entry) { return entry.first == key; });
+            assert(it != stats.end());
+            return it->second;
+        };
+        assert(value("engine_wal_batch_flushes") == "1");
+        assert(value("engine_wal_writes_per_flush") == "16.000");
+        assert(value("engine_wal_batch_syncs") == "1");
+        assert(value("engine_wal_batch_synced_updates") == "1");
+        assert(value("engine_wal_changed_writes_per_sync") == "1.000");
+        assert(value("engine_wal_durability_sync_calls") == "1");
+        assert(std::stod(value("engine_wal_durability_sync_s")) >= 0.0);
+        assert(value("engine_wal_shared_groups") == (shared ? "1" : "0"));
+        assert(value("engine_wal_shared_group_writes") == (shared ? "1" : "0"));
+        const auto log_bytes = std::stoull(value("engine_wal_shared_log_bytes"));
+        const auto frame_bytes = std::stoull(value("engine_wal_shared_native_frame_bytes"));
+        if (shared) assert(log_bytes > frame_bytes && frame_bytes > 0U);
+        else assert(log_bytes == 0U && frame_bytes == 0U);
+        assert(std::stod(value("engine_wal_shared_queue_wait_s")) >= 0.0);
+    }
 }
 
 // --system-stats adds window counters and server close time alongside the
@@ -1501,6 +1542,7 @@ void TestSystemStats() {
                              "engine_version_clock_wait_s", "sampler_max_gap_ms", "requests_over_100ms",
                              "requests_over_100ms_s", "engine_wal_batch_flushes", "engine_wal_writes_per_flush"})
         assert(value(name));
+    assert(!value("engine_wal_durability_sync_calls"));
     std::size_t completed_writes = 0U;
     for (const auto& [request, count] : report.results[0].request_mix) {
         if (request == "set_block" || request == "set_chunk") completed_writes += count;
@@ -2520,6 +2562,7 @@ int main(int argc, char** argv) {
     TestSpawnModeWithUser();
     TestFailedLoginClients();
     TestSpawnModeStartsAndStops();
+    TestSpawnReportsActualWalPath();
     TestOutputContainsPercentilesAndJsonFields();
     {
         chunkdb::server_bench::BenchmarkReport report{};

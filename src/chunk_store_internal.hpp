@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +27,41 @@
 
 namespace chunkdb {
 struct ChunkIndexRecord;
+
+struct WalDurabilityTiming {
+    using Clock = std::chrono::steady_clock;
+
+    [[nodiscard]] static std::uint64_t Nanoseconds(Clock::time_point start, Clock::time_point end) noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    }
+
+    void RecordSync(Clock::time_point start, Clock::time_point end) noexcept {
+        sync_ns.fetch_add(Nanoseconds(start, end), std::memory_order_relaxed);
+        sync_calls.fetch_add(1U, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] WalDurabilityTimingStats Snapshot() const noexcept {
+        return {
+            .sync_calls = sync_calls.load(std::memory_order_relaxed),
+            .sync_ns = sync_ns.load(std::memory_order_relaxed),
+            .shared_groups = shared_groups.load(std::memory_order_relaxed),
+            .shared_writes = shared_writes.load(std::memory_order_relaxed),
+            .shared_append_ns = shared_append_ns.load(std::memory_order_relaxed),
+            .shared_queue_wait_ns = shared_queue_wait_ns.load(std::memory_order_relaxed),
+            .shared_log_bytes = shared_log_bytes.load(std::memory_order_relaxed),
+            .shared_native_frame_bytes = shared_native_frame_bytes.load(std::memory_order_relaxed),
+        };
+    }
+
+    std::atomic<std::uint64_t> sync_calls{0U};
+    std::atomic<std::uint64_t> sync_ns{0U};
+    std::atomic<std::uint64_t> shared_groups{0U};
+    std::atomic<std::uint64_t> shared_writes{0U};
+    std::atomic<std::uint64_t> shared_append_ns{0U};
+    std::atomic<std::uint64_t> shared_queue_wait_ns{0U};
+    std::atomic<std::uint64_t> shared_log_bytes{0U};
+    std::atomic<std::uint64_t> shared_native_frame_bytes{0U};
+};
 
 // Called inside a handler: names the exception being handled.
 [[nodiscard]] inline std::string CurrentExceptionMessage() {

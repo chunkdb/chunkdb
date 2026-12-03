@@ -112,6 +112,12 @@ void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options);
 // ParseStoreManifest has already checked that the manifest's features allow
 // them.
 [[nodiscard]] TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options);
+class IncompatibleTableOptionsError : public std::invalid_argument {
+  public:
+    using std::invalid_argument::invalid_argument;
+};
+// Checks whether the options can be used with the table's stored features.
+void RequireCompatibleTableOptions(FeatureFlags features, const TableOptions& options);
 // Throws std::invalid_argument unless the expire_column of `options`, when
 // set, is a u64 block column of `schema` that no narrowing changes.
 void RequireValidExpireColumn(const TableOptions& options, const TableSchema& schema);

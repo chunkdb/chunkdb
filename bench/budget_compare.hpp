@@ -199,7 +199,7 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
 [[nodiscard]] Value SummarizeProfile(const Value& name, const Value& mode, const Value& requests, const Value& clients,
                                      const Value& keyspace, const Value& gates, const Value& samples,
                                      const Value& budget, const Value& watch, bool watch_both = false,
-                                     bool commit_time_experiment = false);
+                                     bool commit_time_experiment = false, bool gate_shared_durability = false);
 [[nodiscard]] Value ProfileSettings(const Value& profile);
 // started_micros: UTC microseconds since the epoch.
 [[nodiscard]] Value ReadNoiseReference(const std::string& filename, const std::string& window_id,
@@ -226,6 +226,7 @@ struct RunRequest {
     // the output is parsed.
     std::string record_prefix;
     std::string_view profile{};
+    bool native_wal = false;
 };
 
 struct ExitStatus {

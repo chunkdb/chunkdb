@@ -66,6 +66,8 @@ A compacted log requires the version 1 applied-position record at or beyond the 
 
 New members start with log version 2. Previous binaries that only recognize version 2 refuse version 3 logs.
 
+An authenticated [peer fetch](../protocol/replication-group.md#fetch-committed-log-entries) serves individual fields and payload fragments from the confirmed committed range. The local log header, inventory and applied-position record stay local. The base position is available as a match boundary. Requests below it receive the snapshot-required state.
+
 ## Managed catalog replay
 
 The `CKMC` payload contains these fields in order. Integer fields are little-endian.

@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -8,6 +9,7 @@
 #include <future>
 #include <map>
 #include <new>
+#include <numeric>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -46,6 +48,7 @@ struct SlotAckDeadlineTestAccess {
     static auto Deadline(const SlotWatch& watch) { return watch.AckDeadline(); }
     static std::size_t Count(const SlotWatch& watch) { std::lock_guard lock(watch.mutex_); return watch.receipts_.size(); }
     static std::size_t Charged(const SlotWatch& watch) { return watch.table_bytes_->load(std::memory_order_acquire); }
+    static std::size_t Unsent(const SlotWatch& watch) { std::lock_guard lock(watch.mutex_); return watch.unsent_; }
     static std::size_t Excess(const SlotWatch& watch) { return watch.pool_->bytes.load(std::memory_order_acquire); }
     static constexpr std::size_t kReceipt = SlotWatch::kReceiptBytes;
     static std::size_t PreparedSize(const SlotWatch& watch) { return watch.prepared_ ? watch.prepared_->size : 0U; }
@@ -55,14 +58,22 @@ struct SlotAckDeadlineTestAccess {
     static std::uint64_t BatchChanges(const SlotWatch& watch, bool archived) {
         return watch.metrics_->values[archived ? SlotDeliveryMetrics::kReadyArchiveChanges : SlotDeliveryMetrics::kReadyLiveChanges].load();
     }
-    static std::vector<std::size_t> CacheArchive(SlotWatch& watch, FeedArchiveReader& reader) {
+    static std::size_t TakeBatch(SlotWatch& watch, std::span<SlotWatch::Output> batch, std::size_t quota) {
+        return watch.TakeBatch(batch, quota);
+    }
+    static const SlotWatch::Output* QueuedOutput(const SlotWatch& watch, std::size_t offset) {
+        std::lock_guard lock(watch.mutex_);
+        return offset < watch.output_size_ ? &watch.output_[watch.OutputIndex(offset)] : nullptr;
+    }
+    static std::vector<std::size_t> CacheArchive(SlotWatch& watch, FeedArchiveReader& reader, std::string* wire = nullptr) {
         assert(!watch.joined_);
-        watch.archive_history_ = std::make_shared<SlotWatch::ArchiveHistory>();
+        if (!watch.archive_history_) watch.archive_history_ = std::make_shared<SlotWatch::ArchiveHistory>();
         watch.StartSharedPass();
         std::vector<std::size_t> sizes;
         while (auto entry = reader.Next()) {
             assert(entry->protocol_frame);
             sizes.push_back(entry->protocol_frame->size());
+            if (wire) wire->append(*entry->protocol_frame);
             const bool stored = watch.archive_history_->Append(watch.archive_pass_, {std::move(entry)}, watch.budget());
             assert(stored);
         }
@@ -122,7 +133,7 @@ struct AckDeadlineIoTestAccess {
         assert(later->WorkStep() && later->Finished());
     }
     static void SharedArchiveJoinLead(ChunkServer& server, const std::shared_ptr<SlotWatch>& older,
-        const std::shared_ptr<SlotWatch>& near, const std::shared_ptr<SlotWatch>& far, bool adopt_first, bool descending,
+        const std::shared_ptr<SlotWatch>& near_watch, const std::shared_ptr<SlotWatch>& far_watch, bool adopt_first, bool descending,
         std::uint64_t expected) {
         const auto io = std::make_shared<FeedIo>(server);
         const auto attach = [&](const std::shared_ptr<SlotWatch>& state) {
@@ -133,8 +144,8 @@ struct AckDeadlineIoTestAccess {
             return state->WorkStep();
         };
         if (descending) {
-            assert(!attach(far));
-            assert(!attach(near) && io->archive_jobs_.size() == 1U);
+            assert(!attach(far_watch));
+            assert(!attach(near_watch) && io->archive_jobs_.size() == 1U);
             // The oldest cursor is within 64 of the lowered start. It
             // would leave the first watch more than 64 revisions ahead.
             assert(!attach(older) && io->archive_jobs_.size() == 2U);
@@ -144,23 +155,23 @@ struct AckDeadlineIoTestAccess {
                 OpenQueuedArchives(*io);
                 assert(older->WorkStep() && !older->Finished());
             }
-            assert(attach(near) == adopt_first);
+            assert(attach(near_watch) == adopt_first);
             assert(io->archive_jobs_.size() == (adopt_first ? 0U : 1U));
-            assert(!attach(far));
+            assert(!attach(far_watch));
             OpenQueuedArchives(*io, adopt_first ? 1U : 2U);
-            assert(far->WorkStep() && !far->Finished());
+            assert(far_watch->WorkStep() && !far_watch->Finished());
             bool delivered = false;
-            while (auto output = far->Take(4096U)) {
+            while (auto output = far_watch->Take(4096U)) {
                 assert(!output->close);
                 if (output->revision) {
                     assert(!delivered && output->revision == expected);
                     delivered = true;
                 }
-                far->Consumed(output->bytes->size());
+                far_watch->Consumed(output->bytes->size());
             }
             assert(delivered);
         }
-        for (const auto& state : {older, near, far}) {
+        for (const auto& state : {older, near_watch, far_watch}) {
             state->Cancel();
             assert(state->WorkStep() && state->Finished());
         }
@@ -172,17 +183,132 @@ struct AckDeadlineIoTestAccess {
         watch.connection = std::make_shared<ServerConnection>();
         watch.connection->session.slot_watch = slot;
         const auto bytes = std::make_shared<const std::string>("frame");
-        io.Queue(watch, bytes, first);
-        io.Queue(watch, bytes, second);
+        for (const auto revision : {first, second}) {
+            auto progress = std::make_shared<FeedEntry>();
+            progress->kind = FeedEntry::Kind::kProgress;
+            progress->position = {slot->position().epoch, revision};
+            progress->protocol_frame = bytes;
+            assert(SlotAckDeadlineTestAccess::Publish(*slot, progress));
+            io.Pull(watch, slot->budget());
+        }
+        assert(SlotAckDeadlineTestAccess::Unsent(*slot) == 2U * bytes->size());
         io.Advance(watch, bytes->size() + 1U);
         assert(watch.offset == 1U && slot->Ack(first) == SlotWatch::AckResult::kAccepted);
+        assert(SlotAckDeadlineTestAccess::Unsent(*slot) == bytes->size() - 1U);
         bool rejected = false;
         try { (void)slot->Ack(second); }
         catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
         io.Advance(watch, watch.bytes);
+        assert(SlotAckDeadlineTestAccess::Unsent(*slot) == 0U);
         assert(slot->Ack(second) == SlotWatch::AckResult::kAccepted);
     }
+#ifndef _WIN32
+    static void ArchiveScatter(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot, FeedArchiveReader& reader,
+        std::uint64_t last, int socket, int peer) {
+        struct ObserveWrite : FeedDeliveryTestHook {
+            std::size_t offered = 0U, limit = 64U * 1024U;
+            std::size_t PlainSlotWriteLimit(std::size_t) const noexcept override { return limit; }
+            void Run(Point point, std::size_t count) override {
+                if (point == Point::kBeforePlainFeedWrite) offered = count;
+            }
+        } hook;
+        const auto io = std::make_shared<FeedIo>(server);
+        auto reservation = io->ReserveSlot();
+        assert(reservation);
+        reservation->Publish(slot);
+        assert(slot->Activate());
+        std::string expected_wire;
+        const auto sizes = SlotAckDeadlineTestAccess::CacheArchive(*slot, reader, &expected_wire);
+        assert(slot->WorkStep()); // Establish the schema before queuing the wide prefix.
+        while (const auto output = slot->Take(kDefaultFeedBufferBytes)) slot->Consumed(output->bytes->size());
+
+        constexpr std::size_t queued = 80U;
+        assert(sizes.size() > queued + 1U);
+        const auto prefix = std::span{sizes}.subspan(1U, queued);
+        const auto quota = std::accumulate(prefix.begin(), prefix.end(), std::size_t{0U});
+        expected_wire.erase(0U, sizes.front());
+        slot->SetQuota(quota);
+        assert(SlotAckDeadlineTestAccess::WorkBatch(*slot));
+        assert(!SlotAckDeadlineTestAccess::WorkBatch(*slot)); // Exhausted byte credit.
+        assert(SlotAckDeadlineTestAccess::Unsent(*slot) == quota);
+        assert(SlotAckDeadlineTestAccess::Cursor(*slot) < last);
+
+        FeedIo::Watch watch;
+        watch.connection = std::make_shared<ServerConnection>();
+        watch.connection->socket = socket;
+        watch.connection->record = std::make_shared<ConnectionRecord>();
+        watch.connection->session.slot_watch = slot;
+        watch.read_again = false;
+        watch.share = quota + 128U;
+        io->hook_.store(&hook, std::memory_order_release);
+        auto& [token, work] = *io->slots_.begin();
+        auto& table = io->slot_tables_.begin()->second;
+        const auto run_notified = [&](bool credit) {
+            // Drive the worker only on Serve's signal. This isolated feed
+            // owner has no publication, timer or sweep to rescue a missed wake.
+            assert(io->catchup_pending_ && work.pending && table.credit == credit);
+            io->catchup_pending_ = work.pending = table.credit = false;
+            return SlotAckDeadlineTestAccess::WorkBatch(*slot);
+        };
+        std::array<char, 4096U> buffer{};
+        const auto read_bytes = [&](std::size_t bytes, std::string* destination = nullptr) {
+            while (bytes != 0U) {
+                const auto got = recv(peer, buffer.data(), std::min(bytes, buffer.size()), 0);
+                if (got < 0 && errno == EINTR) continue;
+                assert(got > 0);
+                const auto size = static_cast<std::size_t>(got);
+                if (destination) destination->append(buffer.data(), size);
+                bytes -= size;
+            }
+        };
+
+        const int small = 4096;
+        assert(setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+        std::size_t filled = 0U;
+        for (const auto size : {buffer.size(), std::size_t{1U}}) {
+            // Fill any space left by the large sends with single bytes.
+            for (;;) {
+                const auto sent = send(socket, buffer.data(), size, 0);
+                if (sent < 0 && errno == EINTR) continue;
+                if (sent < 0) { assert(errno == EAGAIN || errno == EWOULDBLOCK); break; }
+                assert(sent > 0);
+                filled += static_cast<std::size_t>(sent);
+            }
+        }
+        assert(filled > 0U && io->Serve(watch, token, 0));
+        const auto maximum = sysconf(_SC_IOV_MAX);
+        const auto expected = maximum > 0 ? std::min(queued, static_cast<std::size_t>(maximum)) : 64U;
+        assert(hook.offered == expected && watch.write_blocked && watch.offset == 0U);
+        assert(SlotAckDeadlineTestAccess::Unsent(*slot) == quota);
+        assert(!run_notified(false)); // Pulled queue space, with every byte still charged.
+
+        read_bytes(filled);
+        const int large = 65536;
+        assert(setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &large, sizeof(large)) == 0);
+        hook.limit = 1U;
+        assert(io->Serve(watch, token, POLLOUT) && watch.offset == 1U);
+        assert(SlotAckDeadlineTestAccess::Unsent(*slot) == quota - 1U);
+        std::string received;
+        read_bytes(1U, &received);
+        assert(!run_notified(true));
+
+        hook.limit = 64U * 1024U;
+        while (received.size() < expected_wire.size()) {
+            const auto before = SlotAckDeadlineTestAccess::Unsent(*slot);
+            assert(io->Serve(watch, token, POLLOUT));
+            const auto after = SlotAckDeadlineTestAccess::Unsent(*slot);
+            assert(after < before);
+            read_bytes(before - after, &received);
+            (void)run_notified(true);
+        }
+        assert(received == expected_wire && SlotAckDeadlineTestAccess::Unsent(*slot) == 0U);
+        assert(SlotAckDeadlineTestAccess::Cursor(*slot) == last);
+        assert(slot->Ack(last) == SlotWatch::AckResult::kAccepted);
+        slot->Unwatch();
+        assert(slot->WorkStep() && slot->Finished());
+    }
+#endif
     static void RebalancingMember(ChunkServer& server, const std::shared_ptr<SlotWatch>& slot,
         const std::function<void()>& fence) {
         FeedIo io(server);
@@ -2179,6 +2305,11 @@ void SlotPushBatching(bool tls) {
     // Any push here would be from beyond the fixed durable frontier.
     watch->Ok("UNWATCH");
     assert(Number(Field(Slot(writer->Command("SHOW SLOTS ON t"), "t", "consumer"), "acked")) == revisions.back());
+    // A different watch's terminal reply can still be charged when the
+    // synthetic slot starts its partial-write check.
+    constexpr std::size_t terminal_bytes = std::string_view("+OK\r\n").size();
+    SlotAckDeadlineTestAccess::ChargeTable(*partial, terminal_bytes);
+    Cleanup release([&] { SlotAckDeadlineTestAccess::ReleaseTable(*partial, terminal_bytes); });
     AckDeadlineIoTestAccess::PartialSlotBatch(harness.server(), partial, revisions[0], revisions[1]);
     partial->Cancel();
     assert(partial->WorkStep());
@@ -2250,7 +2381,8 @@ void SlotReadyChangeBatches(bool tls, bool archived) {
     auto witness = table->SubscribeFeed();
     std::vector<std::uint64_t> revisions;
     std::vector<std::size_t> sizes;
-    for (unsigned n = 1U; n <= 5U; ++n) {
+    const unsigned changes = archived ? 96U : 5U;
+    for (unsigned n = 1U; n <= changes; ++n) {
         revisions.push_back(Set(*writer, n));
         const auto entry = feed_test::Next(*witness);
         assert(entry->position.revision == revisions.back() && entry->protocol_frame);
@@ -2263,40 +2395,75 @@ void SlotReadyChangeBatches(bool tls, bool archived) {
         sizes = SlotAckDeadlineTestAccess::CacheArchive(*watch, reader);
         assert(sizes.size() == revisions.size());
     }
-    const auto future = Set(*writer, 6U);
+    const auto future = Set(*writer, changes + 1U);
     assert(feed_test::Next(*witness)->position.revision == future);
     assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark < future);
     SlotAckDeadlineTestAccess::ObserveBatches(*watch);
-    const auto drain = [&] {
+    const auto drain = [&](std::size_t quota) {
         std::vector<std::uint64_t> sent;
-        while (auto output = watch->Take(kDefaultFeedBufferBytes)) {
-            if (output->revision) {
-                watch->Sent(*output->revision);
-                sent.push_back(*output->revision);
+        std::array<SlotWatch::Output, 64U> output;
+        for (;;) {
+            const auto charge = SlotAckDeadlineTestAccess::Charged(*watch);
+            const auto* suffix = SlotAckDeadlineTestAccess::QueuedOutput(*watch, output.size());
+            const auto count = SlotAckDeadlineTestAccess::TakeBatch(*watch, output, quota);
+            assert(SlotAckDeadlineTestAccess::Charged(*watch) == charge);
+            if (suffix) assert(count == output.size() && SlotAckDeadlineTestAccess::QueuedOutput(*watch, 0U) == suffix);
+            if (count == 0U) break;
+            for (const auto& frame : std::span{output}.first(count)) {
+                if (frame.revision) {
+                    watch->Sent(*frame.revision);
+                    sent.push_back(*frame.revision);
+                }
+                watch->Consumed(frame.bytes->size());
             }
-            watch->Consumed(output->bytes->size());
         }
+        assert(SlotAckDeadlineTestAccess::Charged(*watch) == 0U);
         return sent;
     };
     // The first revision establishes the schema outside the batch path.
-    assert(watch->WorkStep() && drain() == std::vector<std::uint64_t>{revisions[0]});
-    watch->SetQuota(sizes[1] + sizes[2]);
+    assert(watch->WorkStep() && drain(kDefaultFeedBufferBytes) == std::vector<std::uint64_t>{revisions[0]});
+    const auto quota = sizes[1] + sizes[2];
+    watch->SetQuota(quota);
     (void)SlotAckDeadlineTestAccess::WorkBatch(*watch);
     assert(SlotAckDeadlineTestAccess::BatchChanges(*watch, archived) == 2U);
     bool rejected = false;
     try { (void)watch->Ack(revisions[2]); } catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected); // Queued changes are not yet eligible for ACK.
-    assert((drain() == std::vector<std::uint64_t>{revisions[1], revisions[2]}));
+    assert((drain(quota) == std::vector<std::uint64_t>{revisions[1], revisions[2]}));
     assert(watch->Ack(revisions[2]) == SlotWatch::AckResult::kAccepted);
 
     watch->SetQuota(kDefaultFeedBufferBytes);
+    const auto admitted = SlotAckDeadlineTestAccess::BatchChanges(*watch, archived);
     (void)SlotAckDeadlineTestAccess::WorkBatch(*watch);
-    assert((drain() == std::vector<std::uint64_t>{revisions[3], revisions[4]}));
-    assert(watch->Ack(revisions[4]) == SlotWatch::AckResult::kAccepted);
+    if (archived) assert(SlotAckDeadlineTestAccess::BatchChanges(*watch, true) - admitted > 64U);
+    assert(drain(kDefaultFeedBufferBytes) == std::vector<std::uint64_t>(revisions.begin() + 3, revisions.end()));
+    assert(watch->Ack(revisions.back()) == SlotWatch::AckResult::kAccepted);
     watch->Unwatch();
     assert(watch->WorkStep() && watch->Finished());
-    assert(FeedSlotTestAccess::GetStatus(*table, "consumer").position.revision == revisions[4]);
+    assert(FeedSlotTestAccess::GetStatus(*table, "consumer").position.revision == revisions.back());
 }
+
+#ifndef _WIN32
+void SlotArchiveScatter(bool tls) {
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 1h, kDefaultFeedBufferBytes, {}, 1h);
+    auto writer = harness.Connect(); Create(*writer);
+    const auto table = harness.catalog->Find("t");
+    auto witness = table->SubscribeFeed();
+    std::uint64_t last = 0U;
+    for (unsigned n = 1U; n <= 96U; ++n) {
+        last = Set(*writer, n);
+        assert(feed_test::Next(*witness)->position.revision == last);
+    }
+    FeedSlotTestAccess::Sync(*table);
+    auto slot = SlotWatch::Create(table, "consumer", {.progress_interval = 1h});
+    auto reader = table->ReadFeedArchive(slot->position());
+    int sockets[2]{};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    Cleanup close_pair([&] { for (const int socket : sockets) server_detail::CloseSocket(socket); });
+    for (const int socket : sockets) assert(server_detail::SetSocketNonBlocking(socket, true, nullptr));
+    AckDeadlineIoTestAccess::ArchiveScatter(harness.server(), slot, reader, last, sockets[0], sockets[1]);
+}
+#endif
 
 struct PauseSlotDiscovery : FeedWalPrefixTestHook {
     std::mutex mutex;
@@ -2854,10 +3021,10 @@ void SharedArchiveBoundsJoinLead(bool tls) {
     FeedSlotTestAccess::Sync(*table);
     for (const auto& [adopt_first, descending] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
         auto older = SlotWatch::Create(table, "consumer", {});
-        auto near = SlotWatch::Create(table, "near", {.after = FeedPosition{table->store_id(), revisions[63U]}});
-        auto far = SlotWatch::Create(table, "far", {.after = FeedPosition{table->store_id(), revisions.back()}});
-        assert(near->position().revision - older->position().revision == 64U);
-        AckDeadlineIoTestAccess::SharedArchiveJoinLead(harness.server(), older, near, far, adopt_first, descending, expected);
+        auto near_watch = SlotWatch::Create(table, "near", {.after = FeedPosition{table->store_id(), revisions[63U]}});
+        auto far_watch = SlotWatch::Create(table, "far", {.after = FeedPosition{table->store_id(), revisions.back()}});
+        assert(near_watch->position().revision - older->position().revision == 64U);
+        AckDeadlineIoTestAccess::SharedArchiveJoinLead(harness.server(), older, near_watch, far_watch, adopt_first, descending, expected);
     }
 }
 
@@ -6319,6 +6486,9 @@ int main(int argc, char** argv) {
         run("slot-push-batching", SlotPushBatching);
         run("slot-batch-ready-live-changes", [](bool tls) { SlotReadyChangeBatches(tls, false); });
         run("slot-batch-ready-archive-changes", [](bool tls) { SlotReadyChangeBatches(tls, true); });
+#ifndef _WIN32
+        if (!tls) run("slot-wide-archive-scatter", SlotArchiveScatter);
+#endif
         run("slot-delivery-during-ack-persistence", SlotDeliveryDuringAckPersistence);
         run("slot-archive-read-keeps-ready-push", SlotArchiveReadDoesNotHoldReadyPush);
         run("slot-archive-open-keeps-live-delivery", SlotArchiveOpenDoesNotHoldLiveDelivery);

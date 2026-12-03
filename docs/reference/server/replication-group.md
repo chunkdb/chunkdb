@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed replication currently supports bootstrap, startup replay of committed catalog metadata and authenticated peer admission. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
+Managed replication currently supports bootstrap, startup replay of committed catalog metadata, and authenticated peer admission. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
 
 ## Bootstrap a group
 
@@ -33,6 +33,8 @@ Managed replication currently supports bootstrap, startup replay of committed ca
    chunkdb_server --data-dir /srv/chunkdb/member-a --replication-bootstrap ./voters.txt --replication-member a \
      --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key
    ```
+
+Managed replication genesis requires tables with native WAL durability, the default for new `fsync-wal` tables. [Server flags](../../SERVER_FLAGS.md#directory-and-shared-resources)
 
 The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each voter. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Voter lines can appear in any order. Each server stores them in member-ID order.
 

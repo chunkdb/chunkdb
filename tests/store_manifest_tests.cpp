@@ -519,12 +519,14 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
     const auto table_dir = CreateDataDir(data_dir, kDefaultGeometry, [](chunkdb::ChunkStore& store) {
         store.SetBlockBits(5, 5, "1100110011001100");
     });
-    const auto baseline = chunkdb::ParseStoreManifest(ReadBytes(chunkdb::StoreManifestPath(table_dir))).features;
+    const auto baseline = chunkdb::ParseStoreManifest(ReadBytes(chunkdb::StoreManifestPath(table_dir)));
+    auto extended_options = baseline.options;
+    extended_options.insert(extended_options.end(), foreign_option.begin(), foreign_option.end());
     const auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(Config(data_dir));
     const auto log = dir.path() / "child.log";
     std::string output;
 
-    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, incompat), foreign_option);
+    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline.features, incompat), extended_options);
     auto before = Tree(data_dir);
     const auto expect_unchanged = [&](bool writable) {
         auto after = Tree(data_dir);
@@ -548,7 +550,7 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY error manifest_unknown_features"));
 
-    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, ro_compat), foreign_option);
+    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline.features, ro_compat), extended_options);
     before = Tree(data_dir);
     {
         const auto message =
@@ -579,7 +581,7 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
     assert(Contains(output, "VERIFY warning manifest_unknown_features"));
     assert(Contains(output, " errors=0"));
 
-    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, compat), foreign_option);
+    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline.features, compat), extended_options);
     {
         chunkdb::test::OwnedTableStore store(catalog_config, "default");
         assert(store.store().features().compat == compat.compat);

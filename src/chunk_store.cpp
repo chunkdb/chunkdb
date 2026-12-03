@@ -158,13 +158,17 @@ std::optional<StoreManifest> ReadManifestOrRequireNewStore(
 }
 
 FeatureFlags StoreOpenFeatures(const StoreConfig& config, const StoreManifest& manifest) {
-    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U &&
-        config.access_mode == AccessMode::kReadWrite && config.acquire_process_lock &&
-        !config.allow_multiple_processes && !config.commit_owner_context && !config.wal_archive &&
-        config.durability_mode != DurabilityMode::kRelaxed && !manifest.follower &&
-        manifest.commit_owner && manifest.commit_owner->role == CommitOwnerRole::kStandalone &&
-        DecodeTableOptions(manifest.options).durability_mode != DurabilityMode::kRelaxed)
-        return kKnownFeatures;
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
+        if (manifest.follower)
+            throw std::invalid_argument("follower tables cannot use shared_durability_log; APPLY requires native WAL durability");
+        if (config.wal_archive)
+            throw std::invalid_argument("WAL archiving cannot open tables with shared_durability_log; archive seals require native WAL ranges");
+        RequireCompatibleTableOptions(manifest.features, DecodeTableOptions(manifest.options));
+        if (config.access_mode == AccessMode::kReadOnly ||
+            (!config.allow_multiple_processes && (config.acquire_process_lock || config.bootstrap_process_lock) &&
+                config.durability_mode != DurabilityMode::kRelaxed))
+            return kKnownFeatures;
+    }
     return kCommonOpenFeatures;
 }
 
@@ -455,6 +459,8 @@ ChunkStore::ChunkStore(StoreConfig config)
     RequireValidQueryLimits(query_limits_);
     if (access_mode_ == AccessMode::kReadWrite)
         durability_sync_state_ = std::make_unique<DurabilitySyncState>(durability_poisoned_);
+    if (config.measure_wal_durability && access_mode_ == AccessMode::kReadWrite)
+        wal_durability_timing_ = std::make_unique<WalDurabilityTiming>();
     write_producers_ = std::make_shared<FeedProducerRegistry>();
     if (data_dir_.empty()) {
         throw std::invalid_argument("data_dir must not be empty");
@@ -549,7 +555,8 @@ ChunkStore::ChunkStore(StoreConfig config)
         }
         // Initialize the checked inventory and manifest before chunk data.
         const auto manifest = InitializeStoreManifest(bootstrap_owner, config);
-        const bool recover_shared_log = (features_.incompat & kFeatureSharedDurabilityLog) != 0U;
+        const bool marked = (features_.incompat & kFeatureSharedDurabilityLog) != 0U;
+        const bool recover_shared_log = marked && access_mode_ == AccessMode::kReadWrite;
         if (access_mode_ == AccessMode::kReadWrite && allow_multiple_processes_ && !manifest.indexes.empty())
             throw std::invalid_argument("secondary indexes require a single writer");
         if (owner_admission_) {
@@ -590,7 +597,7 @@ ChunkStore::ChunkStore(StoreConfig config)
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
                 data_dir_, geometry_, store_id_, features_, durability_poisoned_,
                 stats_wal_batch_syncs_, stats_wal_batch_synced_updates_, previous_snapshot,
-                [this] { RequestSharedLogReclamation(); });
+                [this] { RequestSharedLogReclamation(); }, wal_durability_timing_.get());
             prepare_native_recovery();
         }
         if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
@@ -762,6 +769,7 @@ void ChunkStore::SyncUnsyncedOnClose() noexcept {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_->PublishCleanClose(
                 version_clock_.load(std::memory_order_relaxed) - 1U, snapshot_generation_ + 1U);
+            shared_log_close_certified_ = true;
         }
     } catch (const std::exception& e) {
         log_failure(e.what());
@@ -793,7 +801,7 @@ ChunkStore::~ChunkStore() {
     // instead of when the chunks are destroyed.
     CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
-    CloseSnapshotGeneration();
+    if (!shared_durability_log_ || shared_log_close_certified_) CloseSnapshotGeneration();
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {
@@ -856,6 +864,7 @@ StoreRuntimeStats ChunkStore::RuntimeStats() const noexcept {
         .version_clock_wait_us = stats_version_clock_wait_us_.load(std::memory_order_relaxed),
         .wal_batch_syncs = stats_wal_batch_syncs_.load(std::memory_order_relaxed),
         .wal_batch_synced_updates = stats_wal_batch_synced_updates_.load(std::memory_order_relaxed),
+        .wal_durability_timing = wal_durability_timing_ ? std::optional{wal_durability_timing_->Snapshot()} : std::nullopt,
     };
 }
 

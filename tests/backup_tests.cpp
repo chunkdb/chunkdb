@@ -611,10 +611,12 @@ void ColdRecovery(unsigned defect) {
     ScopedTempDir temp("chunkdb-backup-cold");
     const auto root = std::filesystem::canonical(temp.path());
     const auto source = root / "source";
+    auto config = Config(source, DurabilityMode::kFsyncWal);
+    config.shared_durability_log_for_new_tables = false;
     std::filesystem::path wal;
     std::uint64_t boundary = 0, version = 0;
     {
-        TableCatalog catalog(Config(source, DurabilityMode::kFsyncWal));
+        TableCatalog catalog(config);
         (void)feed_test::CreateDefault(catalog);
         auto lease = catalog.Find("default")->Acquire(); auto& store = lease->store();
         WriteCounter(store, {0, 0}, 11); store.WalBarrier();
@@ -635,12 +637,12 @@ void ColdRecovery(unsigned defect) {
     if (defect == 4) std::filesystem::rename(wal, wal.parent_path() / "C_00_0.wal");
     if (defect == 2 || defect == 4) {
         assert(!Error([&] {
-            TableCatalog catalog(Config(source, DurabilityMode::kFsyncWal));
+            TableCatalog catalog(config);
             (void)catalog.BackupTo(root / "backup", {});
         }).empty());
         assert(!std::filesystem::exists(root / "backup" / kBackupMarkerName));
     } else {
-        TableCatalog catalog(Config(source, DurabilityMode::kFsyncWal));
+        TableCatalog catalog(config);
         auto lease = catalog.Find("default")->Acquire();
         assert(!lease->store().IsChunkLoadedForTests(0, 0));
         (void)catalog.BackupTo(root / "backup", {});

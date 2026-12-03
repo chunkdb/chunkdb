@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -79,6 +80,7 @@ const Value kMachine = bc::ParseJson(R"({
 
 const std::vector<std::string> kScenarios = {"world", "canvas", "simulation"};
 const std::vector<std::string> kKinds = {"ping", "set_block", "get_block", "set_chunk", "get_chunk", "get_area"};
+constexpr std::string_view kSharedWalWorld = "fsync-wal-world-shared";
 
 // The synthetic sample of the earlier test suite: rates are kept as given, so
 // integer and float rates both appear, as they may in a report.
@@ -86,8 +88,9 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
              std::int64_t clients = 2, std::int64_t keyspace = 64, std::int64_t seed = 1337, const Value& rate = I(100),
              std::string_view profile = {}) {
     Value rows = Value::Array();
+    const bool wal_world = profile == "fsync-wal-world" || profile == kSharedWalWorld;
     for (const std::string& scenario : kScenarios) {
-        if (profile == "fsync-wal-world" && scenario != "world") continue;
+        if (wal_world && scenario != "world") continue;
         Value mix = Value::Object();
         for (const std::string& kind : kKinds) {
             mix.Set(kind, I(0));
@@ -105,8 +108,9 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                          {"blocks_per_request", F(static_cast<double>(blocks) / static_cast<double>(requests))},
                          {"throughput_blocks_s", F(static_cast<double>(blocks) * r / static_cast<double>(requests))},
                          {"latency_ms", Obj({{"p50", F(0.25)}, {"p99", F(0.75)}})}}));
-        if (profile == "fsync-wal-world") {
-            rows.Items().back().Set("system", Obj({{"engine_wal_batch_flushes", I(requests)}}));
+        if (wal_world) {
+            rows.Items().back().Set("system", Obj({{"engine_wal_batch_flushes", I(requests)},
+                {"engine_wal_batch_syncs", I(requests)}, {"engine_wal_batch_synced_updates", I(requests)}}));
         }
     }
     Value report = Obj({{"server_mode", S("spawn")},
@@ -127,6 +131,8 @@ Value Sample(const std::string& build = "before", const std::string& mode = "rel
                         {"chunk_width_blocks", I(3)},
                         {"chunk_height_blocks", I(3)},
                         {"results", rows}});
+    if (wal_world)
+        report.Set("wal_durability_path", S(profile == kSharedWalWorld || build == "after" ? "shared-durability-log" : "native-wal"));
     return Obj({{"pair", I(seed - 1336)},
                 {"order", I((seed % 2 == 1) == (build == "before") ? 1 : 2)},
                 {"report", report},
@@ -180,7 +186,8 @@ struct Profile {
 };
 const std::vector<Profile> kProfiles = {{"relaxed", "relaxed", 200000, 4, 2048, true},
                                         {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
-                                        {"fsync-wal-world", "fsync-wal", 5000, 16, 2048, true}};
+                                        {"fsync-wal-world", "fsync-wal", 5000, 16, 2048, true},
+                                        {std::string(kSharedWalWorld), "fsync-wal", 5000, 16, 2048, true}};
 
 Value Samples(const std::vector<Value>& before, const std::vector<Value>& after) {
     return Obj({{"before", Value::Array(before)}, {"after", Value::Array(after)}});
@@ -255,7 +262,8 @@ bc::Hooks FakeHooks(MainResult& result, const Value& after_rate) {
 
 // run_main of the earlier suite: a matching control, then the comparison.
 MainResult RunMain(const std::vector<std::string>& arguments, const Value& after_rate = I(100),
-                   std::string_view constant_side = {}, bool matching_source = false) {
+                   std::string_view constant_side = {}, bool matching_source = false,
+                   const std::function<void(const bc::RunRequest&, Value&)>& adjust = {}) {
     const std::int64_t runs = std::stoll(Option(arguments, "--runs", "15"));
     std::vector<std::string> wanted;
     const std::string profiles = Option(arguments, "--profiles", "relaxed,fsync-wal");
@@ -289,10 +297,11 @@ MainResult RunMain(const std::vector<std::string>& arguments, const Value& after
     std::ostringstream out;
     std::ostringstream err;
     auto hooks = FakeHooks(result, after_rate);
-    hooks.run_once = [run = hooks.run_once, constant_side, matching_source](const bc::RunRequest& request) {
+    hooks.run_once = [run = hooks.run_once, constant_side, matching_source, &adjust](const bc::RunRequest& request) {
         auto sample = run(request);
         if (request.build_dir == constant_side) At(sample, "report").Set("commit_time_mode", S("constant"));
         if (matching_source) At(sample, "report").Set("source_commit", S(std::string(40, 'a')));
+        if (adjust) adjust(request, At(sample, "report"));
         return sample;
     };
     result.status = bc::Main(args, hooks, out, err);
@@ -465,6 +474,108 @@ void TestWalWorldProfileGatesThroughput() {
     const auto& rows = At(profile, "results").Items();
     assert(rows.size() == 1U && At(rows.front(), "scenario").AsString() == "world");
     assert(At(rows.front(), "verdict").AsString() == "OVER BUDGET");
+
+    const auto check = [](int rate, int syncs, double p99, bool passes) {
+        const auto result = RunMain({"--runs", "2", "--profiles", "fsync-wal-world", "--json", "-"},
+            I(rate), {}, false, [=](const bc::RunRequest& request, Value& report) {
+                assert(request.native_wal == (request.build_dir == "before"));
+                if (request.build_dir != "after") return;
+                auto& row = Row(report, 0);
+                At(row, "system").Set("engine_wal_batch_syncs", I(syncs));
+                At(row, "latency_ms").Set("p99", F(p99));
+            });
+        assert(result.status == (passes ? 0 : 1));
+        const auto report = bc::ParseJson(result.out);
+        const auto& profile = At(report, "profiles").Items().front();
+        const auto& targets = At(At(profile, "results").Items().front(), "shared_durability_targets");
+        assert(At(targets, "native_baseline").AsBool());
+        assert(At(targets, "at_least_four_writes_per_sync").AsBool() == (syncs <= 1250));
+        assert(At(targets, "at_least_double_throughput").AsBool() == (rate >= 200));
+        assert(At(targets, "p99_no_worse").AsBool() == (p99 <= 0.75));
+    };
+    check(200, 1250, 0.75, true);
+    check(199, 1250, 0.75, false);
+    check(200, 1251, 0.75, false);
+    check(200, 1250, 0.76, false);
+
+    for (const auto* wrong_side : {"before", "after"}) {
+        const auto mislabeled = RunMain({"--runs", "2", "--profiles", "fsync-wal-world", "--json", "-"},
+            I(200), {}, false, [=](const bc::RunRequest& request, Value& report) {
+                if (request.build_dir == "after") At(Row(report, 0), "system").Set("engine_wal_batch_syncs", I(1250));
+                if (request.build_dir == wrong_side)
+                    report.Set("wal_durability_path", S(request.build_dir == "before" ? "shared-durability-log" : "native-wal"));
+            });
+        assert(mislabeled.status == 1);
+        const auto report = bc::ParseJson(mislabeled.out);
+        const auto& row = At(At(report, "profiles").Items().front(), "results").Items().front();
+        const auto& targets = At(row, "shared_durability_targets");
+        assert(At(targets, "native_baseline").AsBool() == (std::string_view(wrong_side) != "before"));
+        assert(At(targets, "shared_durability_candidate").AsBool() == (std::string_view(wrong_side) != "after"));
+    }
+}
+
+void TestSharedWalWorldProfileGatesRegressions() {
+    const std::vector<std::string> args{"--runs", "2", "--profiles", std::string(kSharedWalWorld), "--json", "-"};
+    for (const int rate : {94, 96}) {
+        const auto result = RunMain(args, I(rate), {}, false, [](const bc::RunRequest& request, Value& report) {
+            assert(!request.native_wal && request.profile == kSharedWalWorld);
+            assert(request.clients == 16 && request.requests == 5000 && request.keyspace == 2048);
+            if (request.build_dir == "after") At(Row(report, 0), "latency_ms").Set("p99", F(0.80));
+        });
+        assert(result.status == (rate < 95 ? 1 : 0) && result.calls.size() == 4U);
+        const auto report = bc::ParseJson(result.out);
+        const auto& profile = At(report, "profiles").Items().front();
+        const auto& rows = At(profile, "results").Items();
+        assert(rows.size() == 1U && At(rows.front(), "scenario").AsString() == "world");
+        assert(rows.front().Find("shared_durability_targets") == nullptr);
+        assert(At(At(rows.front(), "paired"), "regression").AsBool() == (rate < 95));
+    }
+    for (const auto* side : {"before", "after"}) {
+        const auto result = RunMain(args, I(100), {}, false, [=](const bc::RunRequest& request, Value& report) {
+            if (request.build_dir == side) report.Set("wal_durability_path", S("native-wal"));
+        });
+        assert(result.status == 1 && Contains(result.err, "requires shared durability on both sides"));
+    }
+}
+
+void TestMeasuredWalWorldRegression() {
+    constexpr std::string_view profile = "fsync-wal-world";
+    const double native_rates[]{7394.31, 7641.18, 7620.41};
+    const double shared_rates[]{5379.78, 6701.98, 6923.83};
+    const double native_p99[]{5.7403, 5.2213, 5.2121};
+    const double shared_p99[]{7.6592, 6.0062, 5.9225};
+    const int native_syncs[]{14490, 14486, 14482};
+    const int shared_syncs[]{2048, 2085, 2063};
+    const int shared_writes[]{14482, 14488, 14480};
+    std::vector<Value> before, after;
+    for (std::size_t i = 0U; i < std::size(native_rates); ++i) {
+        auto native = Sample("before", "fsync-wal", 20000, 16, 2048, 1337, F(native_rates[i]), profile);
+        auto shared = Sample("after", "fsync-wal", 20000, 16, 2048, 1337, F(shared_rates[i]), profile);
+        const auto pair = static_cast<std::int64_t>(i) + 1;
+        native.Set("pair", I(pair));
+        shared.Set("pair", I(pair));
+        native.Set("order", I(pair % 2 == 1 ? 1 : 2));
+        shared.Set("order", I(pair % 2 == 1 ? 2 : 1));
+        auto& native_row = Row(At(native, "report"), 0);
+        auto& shared_row = Row(At(shared, "report"), 0);
+        At(native_row, "latency_ms").Set("p99", F(native_p99[i]));
+        At(shared_row, "latency_ms").Set("p99", F(shared_p99[i]));
+        At(native_row, "system").Set("engine_wal_batch_syncs", I(native_syncs[i]));
+        At(native_row, "system").Set("engine_wal_batch_synced_updates", I(native_syncs[i]));
+        At(shared_row, "system").Set("engine_wal_batch_syncs", I(shared_syncs[i]));
+        At(shared_row, "system").Set("engine_wal_batch_synced_updates", I(shared_writes[i]));
+        before.push_back(std::move(native));
+        after.push_back(std::move(shared));
+    }
+    const auto report = bc::SummarizeProfile(S(std::string(profile)), S("fsync-wal"), I(20000), I(16), I(2048),
+        Value::Bool(true), Samples(before, after), I(5), Value(), false, false, true);
+    const auto& row = At(report, "results").Items().front();
+    const auto& targets = At(row, "shared_durability_targets");
+    assert(At(targets, "native_baseline").AsBool() && At(targets, "shared_durability_candidate").AsBool());
+    assert(At(targets, "at_least_four_writes_per_sync").AsBool());
+    assert(!At(targets, "at_least_double_throughput").AsBool() && !At(targets, "p99_no_worse").AsBool());
+    assert(At(At(row, "paired"), "regression").AsBool());
+    assert(At(row, "verdict").AsString() == "OVER BUDGET" && !At(report, "passed").AsBool());
 }
 
 void TestDefaultFifteenAlternatingPairsAndWatch() {
@@ -862,6 +973,7 @@ void TestRunOnceWalWorldCommandAndValidation() {
     request.seed = 1337;
     request.record_prefix = (directory / "fsync-wal-world-pair01-before").string();
     request.profile = "fsync-wal-world";
+    request.native_wal = true;
     auto run = std::make_shared<FakeRun>();
     const Value report = At(Sample("before", "fsync-wal", 5000, 16, 2048, 1337, I(100), request.profile), "report");
     run->stdout_text = bc::DumpJson(report);
@@ -876,6 +988,13 @@ void TestRunOnceWalWorldCommandAndValidation() {
     assert(Option(run->command, "--clients", "") == "16");
     assert(Option(run->command, "--server-workers", "") == "16");
     assert(run->command.back() == "--system-stats");
+    assert(std::find(run->command.begin(), run->command.end(), "--no-shared-durability-log") != run->command.end());
+
+    auto no_path = report;
+    no_path.Erase("wal_durability_path");
+    run->stdout_text = bc::DumpJson(no_path);
+    assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),
+        "requires wal_durability_path from the spawned table"));
 
     const auto reject_stats = [&](const Value& invalid) {
         run->stdout_text = bc::DumpJson(invalid);
@@ -891,10 +1010,23 @@ void TestRunOnceWalWorldCommandAndValidation() {
         At(Row(invalid, 0), "system").Set("engine_wal_batch_flushes", flushes);
         reject_stats(invalid);
     }
+    for (const auto metric : {"engine_wal_batch_syncs", "engine_wal_batch_synced_updates"}) {
+        invalid = report;
+        At(Row(invalid, 0), "system").Erase(metric);
+        run->stdout_text = bc::DumpJson(invalid);
+        assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(), metric));
+    }
 
     run->stdout_text = bc::DumpJson(At(Sample("before", "fsync-wal", 5000, 16, 2048), "report"));
     assert(Contains(Throws([&] { (void)bc::RunOnce(request, environment()); }).what(),
                     "Benchmark scenario set is incomplete or duplicated"));
+    request.profile = kSharedWalWorld;
+    request.native_wal = false;
+    run->stdout_text = bc::DumpJson(At(Sample("before", "fsync-wal", 5000, 16, 2048, 1337, I(100), request.profile), "report"));
+    (void)bc::RunOnce(request, environment());
+    assert(Option(run->command, "--tests", "") == "world" && run->command.back() == "--system-stats");
+    assert(std::find(run->command.begin(), run->command.end(), "--no-shared-durability-log") == run->command.end());
+    assert(std::find(run->command.begin(), run->command.end(), "--shared-durability-log") != run->command.end());
     std::filesystem::remove_all(directory);
 }
 
@@ -998,6 +1130,8 @@ int main() {
     TestCommitTimeExperimentRequiresOptInAndDirection();
     TestReportOnlyExitZeroAndRelaxedDropExitOne();
     TestWalWorldProfileGatesThroughput();
+    TestSharedWalWorldProfileGatesRegressions();
+    TestMeasuredWalWorldRegression();
     TestDefaultFifteenAlternatingPairsAndWatch();
     TestSubscriberBudgetUsesMatchedWatchesAndControl();
     TestJsonAndMarkdownUseOneMeasurementSet();

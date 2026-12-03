@@ -4,7 +4,7 @@
 | --- | --- |
 | Multi-table backup | One cut across the table data includes committed transactions whole. Later writes can proceed while pinned files are copied. |
 | BACKUP TO | Success publishes synced data and a verified inventory. SKIP DAMAGED explicitly omits and records damaged chunks. |
-| BACKUP STREAM | Uses the same cut and inventory rules. The receiver needs a validated container and the complete stream terminator. Durability of a locally saved file depends on the receiver syncing it and its parent directory. |
+| BACKUP STREAM | Uses the same cut and represents shared durability tables as native WAL. The receiver needs a validated container and the complete stream terminator. Durability of a locally saved file depends on the receiver syncing it and its parent directory. |
 | Offline restore and RESTORE TABLE | Publish complete data with fresh table epochs after staging, including `chunkdb_restore --table`. An interrupted or unconfirmed publication requires checking the destination. A failed online restore can fence the new name. |
 | SWAP TABLES | Flushes both tables before exchanging the names and persists the exchange before success. Linux and macOS require an atomic directory exchange. On Windows the writer syncs a swap guard before moving either table and startup finishes a surviving guard before serving. |
 | ALTER TABLE ... RENAME TO | Flushes the table before durably moving it. After crash recovery it has one of the two names, with the grants on that name. |

@@ -17,6 +17,7 @@
 #endif
 #ifndef _WIN32
 #include <sys/uio.h>
+#include <unistd.h>
 #endif
 namespace chunkdb {
 using namespace server_detail;
@@ -36,6 +37,13 @@ std::shared_ptr<const std::string> Frame(const std::shared_ptr<const FeedEntry>&
 }
 }
 FeedIo::FeedIo(ChunkServer& server) : server_(server), poller_(server.config_.max_watches) {}
+std::size_t FeedIo::PlainSlotBatchSize() noexcept {
+#ifndef _WIN32
+    const auto maximum = sysconf(_SC_IOV_MAX);
+    if (maximum > 0) return std::min(static_cast<std::size_t>(maximum), SlotWatch::kReadyBatch);
+#endif
+    return SlotWatch::kDeliveryBatch;
+}
 void FeedDeliveryTestAccess::SetHook(ChunkServer& server, FeedDeliveryTestHook* hook) {
     InstallHook(server, hook, true);
 }
@@ -414,10 +422,12 @@ void FeedIo::CatchUp() {
                 if (catchup_pending_ || archive_delivery) {
                     for (auto& [token, slot] : slots_) {
                         const auto& state = *slot.state;
-                        const auto& table = slot_tables_.at(state.table_.get());
-                        bool selected = std::exchange(slot.pending, false) || table.history->offering || table.history->resume_offer;
-                        if (!selected && (state.waiting_table_credit_ || state.waiting_pool_turn_ || state.waiting_archive_)) {
-                            selected = (state.waiting_table_credit_ && table.credit) ||
+                        bool selected = std::exchange(slot.pending, false);
+                        if (!selected && (archive_delivery || state.waiting_table_credit_ ||
+                            state.waiting_pool_turn_ || state.waiting_archive_)) {
+                            const auto& table = slot_tables_.at(state.table_.get());
+                            selected = table.history->offering || table.history->resume_offer ||
+                                (state.waiting_table_credit_ && table.credit) ||
                                 (state.waiting_pool_turn_ && table.pool_turn) ||
                                 (state.waiting_archive_ && table.archive_ready);
                         }
@@ -618,19 +628,20 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         // already holds, and frames accepted before another watch reduced the
         // share. Take accepted output whenever it is ready; Read bounds the
         // uncharged replies queued beside it.
-        auto batch = slot->TakeBatch(share > 128U ? share - 128U : share);
-        const auto taken = batch.size();
+        const auto limit = watch.connection->tls ? SlotWatch::kDeliveryBatch : plain_slot_batch_;
+        const auto batch = std::span{pulled_slot_output_}.first(limit);
+        const auto taken = slot->TakeBatch(batch, share > 128U ? share - 128U : share);
         if (taken != 0U) {
             slot->Count(SlotDeliveryMetrics::kPulls);
             slot->Count(SlotDeliveryMetrics::kPulledFrames, taken);
+            if (!watch.slot_work) watch.slot_work = SlotWatch::WorkSignal::kLocal;
         }
-        for (auto& entry : batch) {
+        for (auto& entry : batch.first(taken)) {
             watch.close = entry.close;
             watch.return_ready = entry.resume;
             Queue(watch, std::move(entry.bytes), entry.revision, entry.charged, entry.excess);
         }
-        if (taken != 0U) WakeSlotWork(*slot, SlotWatch::WorkSignal::kLocal);
-        watch.pull_again = taken == SlotWatch::kDeliveryBatch && !watch.close && !watch.return_ready;
+        watch.pull_again = taken == limit && !watch.close && !watch.return_ready;
         return;
     }
     if (watch.unwatch) return;
@@ -822,7 +833,7 @@ void FeedIo::Read(Watch& watch) {
                     catch (const std::invalid_argument& error) {
                         Queue(watch, std::make_shared<const std::string>(Protocol::Error("INVALID_ARGUMENT", error.what())));
                     }
-                    WakeSlotWork(*connection.session.slot_watch, SlotWatch::WorkSignal::kCredit);
+                    watch.slot_work = SlotWatch::WorkSignal::kCredit;
                     continue;
                 }
                 if (const auto* replace = std::get_if<cql::Watch>(&parsed.statement); replace && !replace->catalog && replace->table.empty()) {
@@ -941,11 +952,8 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
         else watch.write_progress.reset();
     }
     // The worker must see the receipt's send time as well as the released bytes.
-    if (sent) slot->Sent(*sent);
-    if (released != 0U) {
-        slot->Consumed(released);
-        WakeSlotWork(*slot, SlotWatch::WorkSignal::kCredit);
-    }
+    if (released != 0U || sent) slot->AdvanceOutput(released, sent);
+    if (released != 0U) watch.slot_work = SlotWatch::WorkSignal::kCredit;
     if (watch.offset != 0U)
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterPartialFeedWrite, watch.offset);
@@ -953,16 +961,19 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
 void FeedIo::WritePlain(Watch& watch) {
     if (watch.output.empty()) return;
 #ifdef _WIN32
-    std::array<WSABUF, 64> buffers{};
+    std::array<WSABUF, SlotWatch::kDeliveryBatch> buffers;
 #else
-    std::array<iovec, 64> buffers{};
+    std::array<iovec, SlotWatch::kReadyBatch> buffers;
 #endif
     const auto& slot = watch.connection->session.slot_watch;
+    const auto frame_limit = slot ? plain_slot_batch_ : SlotWatch::kDeliveryBatch;
     auto* hook = slot ? hook_.load(std::memory_order_acquire) : nullptr;
     auto limit = slot ? SlotWatch::kDeliveryBatchBytes : static_cast<std::size_t>(INT_MAX);
     if (hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
     std::size_t count = 0U, total = 0U;
-    for (const auto& frame : watch.output) {
+    auto next = watch.output.begin();
+    do {
+        const auto& frame = *next;
         const auto offset = count == 0U ? watch.offset : 0U;
         const auto size = std::min(frame.bytes->size() - offset, limit - total);
 #ifdef _WIN32
@@ -971,9 +982,9 @@ void FeedIo::WritePlain(Watch& watch) {
         buffers[count] = {const_cast<char*>(frame.bytes->data() + offset), size};
 #endif
         total += size;
-        if (++count == buffers.size() || total == limit) break;
-    }
-    // Send shared frames directly, preserving the same fair 64-frame batch.
+        if (++count == frame_limit || total == limit) break;
+    } while (++next != watch.output.end());
+    // Send shared frames directly, up to the socket turn's frame and byte limits.
     // A partial scatter write advances across complete frames and pins only
     // the actually started front frame for subsequent resync.
     if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforePlainFeedWrite, count);
@@ -1080,6 +1091,10 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
             if (watch.observe_writes) WriteObserved(watch);
             else Write(watch);
         }
+        // One worker wake covers ACKs, producer queue space and returned
+        // byte credit. A blocked send still reports the space freed by Pull.
+        if (slot)
+            if (const auto signal = std::exchange(watch.slot_work, std::nullopt)) WakeSlotWork(*slot, *signal);
         // A hangup with neither readable input nor a writable output path
         // cannot make progress. Avoid polling it repeatedly on blocked output.
         if (hangup && watch.write_blocked && !(ready & watch.write_wait) && !can_read()) watch.dead = true;
