@@ -1,2 +1,2 @@
 - Report open WAL streams after sparse-write warm-up and allow labeled heap profiles and RSS breakdowns on Linux. Large-world CSV keeps diagnostics on stderr. Successful POSIX durability closes avoid allocating an error label (#325)
-- Replace retained WAL paths with reusable flush storage and break down WAL path, stream and directory allocations in the resident heap benchmark (#325)
+- Replace retained WAL paths with reusable pathname storage for ordinary and conditional writes and transactions, and break down WAL path, stream and directory allocations in the resident heap benchmark (#325)

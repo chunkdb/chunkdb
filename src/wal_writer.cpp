@@ -428,7 +428,7 @@ void ChunkStore::TruncateWalTail(
     const std::shared_ptr<RegularChunk>& chunk,
     std::uint64_t committed_size,
     bool force_sync,
-    const std::filesystem::path& wal_path) {
+    NativeFilePath wal_path) {
     if (chunk->checkpoint_io) {
         throw std::logic_error("chunk files are owned by a running background checkpoint");
     }
@@ -446,7 +446,7 @@ void ChunkStore::TruncateWalTail(
     }
 
     std::error_code exists_ec;
-    const bool present = std::filesystem::exists(wal_path, exists_ec);
+    const bool present = WalFileExists(wal_path, exists_ec);
     if (exists_ec) {
         // An errored stat is not proof of absence. Treating it as "nothing to
         // neutralize" would leave the rejected record on disk while the caller
@@ -462,7 +462,7 @@ void ChunkStore::TruncateWalTail(
                     "injected WAL removal failure during rollback: " + wal_path.string());
             }
             std::error_code remove_ec;
-            std::filesystem::remove(wal_path, remove_ec);
+            std::filesystem::remove(wal_path.path(), remove_ec);
             if (remove_ec) {
                 throw std::runtime_error(
                     "failed to remove WAL during rollback: " + wal_path.string() +
@@ -501,16 +501,16 @@ void ChunkStore::TruncateWalTail(
         // acknowledged prefix in the one a power loss keeps.
         std::lock_guard publish_lock(checkpoint_publish_mutex_);
         const bool strict = force_sync || barrier_durability_floor_.load(std::memory_order_acquire);
-        if (ResizeWalPreservingLinks(wal_path, committed_size, strict) && !strict) {
+        if (ResizeWalPreservingLinks(wal_path.path(), committed_size, strict) && !strict) {
             NoteUnsyncedDir(wal_path.parent_path());
         }
     }
     chunk->wal_header_written = committed_size >= ChunkWalHeaderBytes(geometry_.dims());
     if (force_sync) {
 #ifdef CHUNKDB_FAILPOINTS
-        SyncFilePath(wal_path, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE"));
+        SyncNativeFilePath(wal_path, ConsumeFailpointEnv("CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE"));
 #else
-        SyncFilePath(wal_path);
+        SyncNativeFilePath(wal_path);
 #endif
     } else {
         NoteUnsyncedFile(wal_path);
@@ -525,7 +525,7 @@ void ChunkStore::FlushWalBatch(
     bool force_sync,
     bool allow_pool,
     WalFlushMode mode,
-    const std::filesystem::path* known_path) {
+    const NativeFilePath* known_path) {
     if (chunk->wal_batch.empty()) {
         return;
     }
@@ -542,15 +542,8 @@ void ChunkStore::FlushWalBatch(
     const bool stream_open = WalAppendStreamOpen(*chunk);
     const bool temporary = !allow_pool && !stream_open;
     std::optional<WalPathBuffer> path_buffer;
-    const auto buffered_path = [&] {
-        const auto& buffer = path_buffer.emplace(data_dir_, geometry_, chunk_coord);
-#ifdef _WIN32
-        return buffer.name(data_dir_narrow_, data_dir_.native().size());
-#else
-        return buffer.name();
-#endif
-    };
-    const NativeFilePath wal_path = known_path ? NativeFilePath(*known_path) : buffered_path();
+    const NativeFilePath wal_path = known_path ? *known_path
+        : WalPathName(path_buffer.emplace(data_dir_, geometry_, chunk_coord));
     if (temporary) chunk->wal_size_needs_probe = true;
     // Captured before any file mutation: on a failed or torn append the WAL
     // is truncated back to this boundary, so a later retry of the retained
@@ -639,11 +632,7 @@ void ChunkStore::FlushWalBatch(
             // clears the fence nor credits any earlier bytes as durable.
             const ScopedDurabilitySync rollback_sync(
                 durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
-            if (known_path) {
-                TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, *known_path);
-            } else {
-                TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, wal_path.path());
-            }
+            TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, wal_path);
             snapshot_write.Finish();
         } catch (const std::exception& repair_error) {
             // A conditional caller still holds the chunk lock and owns a
@@ -693,7 +682,7 @@ void ChunkStore::FlushWalBatch(
 }
 
 void ChunkStore::SyncRemovedWalDirectory(
-    const std::filesystem::path& wal_path,
+    NativeFilePath wal_path,
     [[maybe_unused]] bool inject_failure) {
     const auto directory = wal_path.parent_path();
     // An absent entry may be an unlink whose previous sync failed. If the
@@ -776,14 +765,15 @@ void ChunkStore::SyncWalAppend(
 }
 
 ChunkStore::UnsyncedArtifacts ChunkStore::ForgetUnsynced(
-    std::initializer_list<std::reference_wrapper<const std::filesystem::path>> files,
+    std::initializer_list<NativeFilePath> files,
     std::initializer_list<std::reference_wrapper<const std::filesystem::path>> dirs) {
     UnsyncedArtifacts forgotten;
     std::lock_guard lock(unsynced_mutex_);
     // Everything that can throw comes before the first erase, so a failure
     // (out of memory) leaves every entry tracked.
     for (const auto& file : files) {
-        auto key = file.get().string();
+        if (unsynced_files_.empty()) break;
+        auto key = file.string();
         if (unsynced_files_.contains(key)) forgotten.files.insert(std::move(key));
     }
     for (const auto& dir : dirs) {
@@ -842,7 +832,7 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     bool own_stream,
-    const std::filesystem::path& wal_path) try {
+    NativeFilePath wal_path) try {
     ThrowIfDurabilityPoisoned();
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     // A boundary starts a commit that syncs what it writes: a transaction,
@@ -877,9 +867,9 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
             throw SyncFailedError(std::system_error(EIO, std::generic_category(), "injected WAL boundary fsync failure"));
         }
 #ifdef CHUNKDB_FAILPOINTS
-        SyncFilePath(wal_path, inject_failure);
+        SyncNativeFilePath(wal_path, inject_failure);
 #else
-        SyncFilePath(wal_path);
+        SyncNativeFilePath(wal_path);
 #endif
     };
     const auto sync_boundary = [&](const auto& sync) {
@@ -894,16 +884,17 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
             throw;
         }
     };
-    if (chunk->wal_boundary_durable) {
+    const auto wal_exists = [&] {
         std::error_code ec;
-        const bool present = std::filesystem::exists(wal_path, ec);
+        const bool present = WalFileExists(wal_path, ec);
         if (ec) {
             throw std::runtime_error(
                 "failed to inspect " + wal_path.string() + " before a rollback boundary: " + ec.message());
         }
-        if (present) {
-            sync_boundary(sync_wal);
-        }
+        return present;
+    };
+    if (chunk->wal_boundary_durable) {
+        if (wal_exists()) sync_boundary(sync_wal);
         ThrowIfDurabilityPoisoned();
         return;
     }
@@ -940,7 +931,7 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
                 SyncFilePath(image_path);
 #endif
             }
-            if (exists(wal_path)) {
+            if (wal_exists()) {
 #ifdef CHUNKDB_FAILPOINTS
                 sync_wal(std::exchange(inject_failure, false));
 #else

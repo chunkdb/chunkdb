@@ -46,6 +46,7 @@
 namespace chunkdb {
 
 class NativeFilePath;
+class WalPathBuffer;
 
 class ChangeFeed;
 class SnapshotGenerationMapping;
@@ -2340,15 +2341,16 @@ class ChunkStore {
     void EnsureImageDirectoryPrepared(const std::filesystem::path& directory);
 
     enum class WalFlushMode { kLive, kOrdinary, kConditional, kEviction, kClose };
+    [[nodiscard]] NativeFilePath WalPathName(const WalPathBuffer& buffer) const noexcept;
     void FlushWalBatch(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool force_sync,
         bool allow_pool = true,
         WalFlushMode mode = WalFlushMode::kLive,
-        const std::filesystem::path* known_path = nullptr);
+        const NativeFilePath* known_path = nullptr);
     static void SyncRemovedWalDirectory(
-        const std::filesystem::path& wal_path,
+        NativeFilePath wal_path,
         bool inject_failure = false);
     // Before a conditional write or a transaction names the WAL's size as a
     // rollback boundary: writes the chunk's batch with a sync and, unless
@@ -2363,12 +2365,12 @@ class ChunkStore {
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
         bool own_stream,
-        const std::filesystem::path& wal_path);
+        NativeFilePath wal_path);
     // Removes `files` and `dirs` from the unsynced set for a caller that
     // syncs them itself; returns those that were in it. They stay in flight,
     // and every barrier drain includes them, until FinishForgottenUnsynced.
     [[nodiscard]] UnsyncedArtifacts ForgetUnsynced(
-        std::initializer_list<std::reference_wrapper<const std::filesystem::path>> files,
+        std::initializer_list<NativeFilePath> files,
         std::initializer_list<std::reference_wrapper<const std::filesystem::path>> dirs);
     // Ends the caller's own sync of `forgotten`: they are no longer in
     // flight and, if `restore` is set, are tracked again.
@@ -2385,7 +2387,7 @@ class ChunkStore {
         const std::shared_ptr<RegularChunk>& chunk,
         std::uint64_t committed_size,
         bool force_sync,
-        const std::filesystem::path& wal_path);
+        NativeFilePath wal_path);
     [[nodiscard]] std::filesystem::path WriteConditionalRollbackIntent(
         const ChunkCoord& chunk_coord,
         RegularChunk& chunk,
@@ -2629,7 +2631,6 @@ class ChunkStore {
     void AppendTxnFrameLocked(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        const std::filesystem::path& wal_path,
         const std::vector<std::uint8_t>& bytes,
         bool new_wal,
         bool& artifact_touched);

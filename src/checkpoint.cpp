@@ -236,10 +236,11 @@ bool ChunkStore::CheckpointChunk(
     flush_indexes(*this);
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
+    const NativeFilePath wal_name(wal_path);
     // WAL offsets may be reused after removal. Persist coverage before any
     // checkpoint publication can make this WAL generation obsolete.
     if (shared_durability_log_ && chunk->wal_header_written) {
-        MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false, wal_path);
+        MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false, wal_name);
         shared_durability_log_->Cover(chunk_coord);
     }
     // The image and the WAL change, in relaxed mode without a sync.
@@ -247,13 +248,13 @@ bool ChunkStore::CheckpointChunk(
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {
         // The retained producing boundary replaces the image as replay base.
         // Make the producing WAL durable before publishing that authority.
-        FlushWalBatch(chunk_coord, chunk, true, /*allow_pool=*/true, WalFlushMode::kLive, &wal_path);
+        FlushWalBatch(chunk_coord, chunk, true, /*allow_pool=*/true, WalFlushMode::kLive, &wal_name);
     }
     if (feed_slots_->ArchiveRequired()) {
         // Nonempty checkpoints must not publish an image ahead of staged
         // history. The archive keeps each individual frame, including relaxed
         // group-commit frames that ordinary checkpoints absorb into the image.
-        FlushWalBatch(chunk_coord, chunk, false, /*allow_pool=*/true, WalFlushMode::kLive, &wal_path);
+        FlushWalBatch(chunk_coord, chunk, false, /*allow_pool=*/true, WalFlushMode::kLive, &wal_name);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_FLUSH_ONCE");
     }
     SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);

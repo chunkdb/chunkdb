@@ -23,6 +23,7 @@
 #include "chunkdb/logging.hpp"
 #include "txn_history.hpp"
 #include "wal_writer.hpp"
+#include "wal_path.hpp"
 #include "change_feed.hpp"
 
 namespace chunkdb {
@@ -79,7 +80,8 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // applied. A relaxed write, or a process that crashed, may also have
     // left the image this frame's value records apply over without a sync.
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
-    const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
+    const WalPathBuffer wal_buffer(data_dir_, geometry_, chunk_coord);
+    const auto wal_path = WalPathName(wal_buffer);
     MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false, wal_path);
 
     // Reserve the version token before anything about this mutation can become

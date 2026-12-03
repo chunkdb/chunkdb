@@ -3,7 +3,7 @@
 #include <array>
 #include <string>
 
-#include "chunkdb/geometry.hpp"
+#include "chunkdb/chunk_store.hpp"
 #include "native_file_path.hpp"
 
 namespace chunkdb {
@@ -31,5 +31,13 @@ private:
     std::array<NativeFilePath::Char, 512U> inline_;
     std::filesystem::path::string_type overflow_{};
 };
+
+inline NativeFilePath ChunkStore::WalPathName(const WalPathBuffer& buffer) const noexcept {
+#ifdef _WIN32
+    return buffer.name(data_dir_narrow_, data_dir_.native().size());
+#else
+    return buffer.name();
+#endif
+}
 
 }  // namespace chunkdb

@@ -82,23 +82,35 @@ void CheckWalPathAllocations() {
     conditional.presence_bitmap.front() = 1U;
     const auto before_reference = WalPathAllocations();
     const auto reference = ChunkWalPath(store.data_dir(), store.geometry(), conditional_coord);
-    const auto one_path = WalPathAllocations() - before_reference;
-    if (reference.empty() || one_path == 0)
+    if (reference.empty() || WalPathAllocations() == before_reference)
         throw std::runtime_error("expected a counted owning WAL path");
     const auto before_conditional = WalPathAllocations();
     const auto result = store.WriteChunkState(conditional_coord, std::move(conditional), std::nullopt, true);
-    if (!result.ok || WalPathAllocations() - before_conditional != one_path)
-        throw std::runtime_error("conditional write did not share one owning WAL path");
+    if (!result.ok || WalPathAllocations() != before_conditional)
+        throw std::runtime_error("conditional write allocated a WAL path or failed");
+    auto replacement = store.ReadChunkState(conditional_coord);
+    replacement.payload.front() ^= 1U;
+    const auto before_replacement = WalPathAllocations();
+    const auto replaced = store.WriteChunkState(conditional_coord, std::move(replacement), result.version);
+    if (!replaced.ok || WalPathAllocations() != before_replacement)
+        throw std::runtime_error("conditional replacement allocated a WAL path or failed");
 
     const ChunkCoord txn_coord{0, 2};
     auto state = store.ReadChunkState(txn_coord);
     state.payload.front() = 2U;
     state.presence_bitmap.front() = 1U;
+    // This WAL already exists, but its append stream was retired at the cap.
+    const ChunkCoord existing_coord{1, 0};
+    auto existing = store.ReadChunkState(existing_coord);
+    existing.payload.front() ^= 1U;
     auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
     const auto before_txn = WalPathAllocations();
-    const auto revision = store.CommitTransaction(*snapshot, {}, {{.coord = txn_coord, .state = std::move(state)}});
-    if (revision == 0U || WalPathAllocations() - before_txn != one_path)
-        throw std::runtime_error("transaction did not share one owning WAL path");
+    const auto revision = store.CommitTransaction(*snapshot, {}, {
+        {.coord = txn_coord, .state = std::move(state)},
+        {.coord = existing_coord, .state = std::move(existing)},
+    });
+    if (revision == 0U || WalPathAllocations() != before_txn)
+        throw std::runtime_error("transaction allocated a WAL path or failed");
 }
 
 template <typename Allocate, typename Deallocate, typename... Options>

@@ -34,9 +34,9 @@
 
 namespace chunkdb {
 
-std::uintmax_t WalFileSize(NativeFilePath path, std::error_code& error) {
 #ifdef _WIN32
-    WIN32_FILE_ATTRIBUTE_DATA data{};
+namespace {
+bool ReadWalFileAttributes(NativeFilePath path, WIN32_FILE_ATTRIBUTE_DATA& data, std::error_code& error) {
     if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) == 0) {
         const DWORD code = GetLastError();
         if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
@@ -44,8 +44,18 @@ std::uintmax_t WalFileSize(NativeFilePath path, std::error_code& error) {
         } else {
             error = std::error_code(static_cast<int>(code), std::system_category());
         }
-        return static_cast<std::uintmax_t>(-1);
+        return false;
     }
+    error.clear();
+    return true;
+}
+}  // namespace
+#endif
+
+std::uintmax_t WalFileSize(NativeFilePath path, std::error_code& error) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!ReadWalFileAttributes(path, data, error)) return static_cast<std::uintmax_t>(-1);
     if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
         // Match filesystem::file_size when it needs to resolve a link.
         return std::filesystem::file_size(path.path(), error);
@@ -54,7 +64,6 @@ std::uintmax_t WalFileSize(NativeFilePath path, std::error_code& error) {
         error = std::make_error_code(std::errc::is_a_directory);
         return static_cast<std::uintmax_t>(-1);
     }
-    error.clear();
     return (static_cast<std::uintmax_t>(data.nFileSizeHigh) << 32U) | data.nFileSizeLow;
 #else
     struct stat info {};
@@ -69,6 +78,27 @@ std::uintmax_t WalFileSize(NativeFilePath path, std::error_code& error) {
     error.clear();
     return static_cast<std::uintmax_t>(info.st_size);
 #endif
+}
+
+bool WalFileExists(NativeFilePath path, std::error_code& error) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (ReadWalFileAttributes(path, data, error)) {
+        // The attribute read itself does not follow a reparse point.
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
+            return std::filesystem::exists(path.path(), error);
+        return true;
+    }
+#else
+    struct stat info {};
+    if (::stat(path.c_str(), &info) == 0) {
+        error.clear();
+        return true;
+    }
+    error = std::error_code(errno, std::generic_category());
+#endif
+    if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory) error.clear();
+    return false;
 }
 
 namespace {

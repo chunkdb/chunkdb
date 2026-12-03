@@ -33,48 +33,41 @@ This inventory describes the reference build with cached per-chunk paths. The es
 
 Successful flushes clear the live batch and keep its capacity for the next append. The parent directory cache records completed preparation, pending-sync sets preserve the next barrier's work, and the revision state and mapped publication ring support recovery and readers.
 
-## What the counting run isolates
-
-At `98346d78`, the difference between the mode medians was 908.3 B/chunk after load (14.88 MB over 16,384 chunks). After the checkpoints all streams were closed, and the difference was still 898.2 B/chunk (14.72 MB). This leaves about 99% of the gap with the stream objects, list nodes and map nodes gone. Checkpoints also populate the image directory cache in both modes and add pending directory syncs in relaxed, so the net heap change at checkpoint includes those costs. [Measurement settings and ranges](../SERVER_FLAGS.md#wal-streams-and-resident-chunk-memory), [stream close](../../src/checkpoint.cpp#L430), [image directory cache](../../src/checkpoint.cpp#L405), [pending directory sync](../../src/checkpoint.cpp#L474)
-
-The checkpointed fsync-wal runs held 49,154 more live allocations than relaxed, or about three per resident chunk. At `98346d78` the first pooled WAL flush cached a path in the chunk and the parent cache kept one key per large-chunk directory. That makes the native path string and parsed components the main candidate. The recorded measurements aggregate all C++ allocations.
-
-The pool keeps the POSIX stdio buffer for reuse by the next `fwrite`. `fflush` drains it on each completed append, and closing the stream frees it. The WAL batch vector is separate and belongs to the chunk in both modes. It grows to encode actual frames and clears on a successful flush or synchronous checkpoint while retaining capacity for the next frame. [Buffered writes and flush](../../src/wal_stream_pool.cpp#L237), [append sequence](../../src/wal_writer.cpp#L703), [batch clear](../../src/wal_writer.cpp#L637), [checkpoint reset](../../src/checkpoint.cpp#L529)
-
 ## WAL path storage during a flush
 
 Chunks and pooled streams hold no path objects. Closing a stream for pool replacement or checkpoint frees its stream object and stdio buffer and erases its map and LRU nodes. The shared map retains reusable bucket capacity, and prepared WAL directories retain their keys. With a closed stream, the chunk keeps a flag for whether the rollback baseline needs a WAL size probe. The probe preserves the acknowledged prefix when a reopened stream fails after a partial append. [Chunk state](../../include/chunkdb/chunk_store.hpp), [WAL flush and rollback](../../src/wal_writer.cpp), [stream pool](../../src/wal_stream_pool.cpp), [pool erase](../../src/store_resources.cpp)
 
-An ordinary flush copies the table root and formats the large-chunk and chunk coordinates into 512 native characters of stack storage. Longer names grow one reusable buffer per writing thread. The size probe, stream open, append and file sync borrow the same name. Stream hits and misses both format the name, and repeated misses require no new pathname allocation. The parent-directory preparation still runs on stream opens. A conditional write or transaction uses one owning path per affected chunk for its boundary, size probe, append and rollback. Reads and writes that only enqueue a batch do not format a flush path. [Path builder](../../src/file_layout.cpp), [flush](../../src/wal_writer.cpp), [conditional writes](../../src/chunk_ops.cpp), [transactions](../../src/txn_commit.cpp)
+The flush formats the table root and coordinates into 512 native characters of stack storage. Longer names grow a reusable overflow buffer per writing thread. The size probe, stream open, append and file sync borrow the native name. A conditional write also shares that buffer with its durability boundary. A transaction formats one path at a time at the boundary and again for the append, so its write set holds no WAL paths. Reads and writes that only enqueue a batch do not format a flush path. Directory preparation and pending-sync keys retain their existing storage costs. Rollback operations that remove or resize an artifact still use an owning path for those filesystem calls. [Path builder](../../src/file_layout.cpp), [flush](../../src/wal_writer.cpp), [conditional writes](../../src/chunk_ops.cpp), [transactions](../../src/txn_commit.cpp)
 
 ### Tagged heap comparison
 
-The reference run at `98346d78` used a Ryzen 5 4600H with Linux, GCC and libstdc++ 15.2, a Release build, ext4 and a soft limit of 65,536 descriptors. It interleaved three independent runs per mode with 16,384 chunks, one sparse write per chunk and the default 1,024-stream cap. Bytes are live C++ heap growth from the empty-store baseline, divided by the number of resident chunks.
+The paired comparison used main at `d206a4fe` and the native WAL path build at `fd8331f1` on an AMD Ryzen 5 4600H with Linux, GCC 15 and Release builds. Each revision ran three times per mode with 16,384 resident chunks, one sparse write per chunk and the default 1,024-stream cap. The benchmark samples live requested C++ heap after loading and after checkpointing every chunk, subtracts the empty-store baseline and divides by the resident chunk count.
 
-| Durability | Before, after load (B/chunk) | Before, after checkpoint (B/chunk) |
-| --- | ---: | ---: |
-| `relaxed` | 1,757.8–1,758.1 | 1,762.9–1,763.2 |
-| `fsync-wal` | 2,664.7–2,667.8 | 2,659.7–2,662.8 |
+| Durability | Main after load (B/chunk) | Native paths after load (B/chunk) | Main after checkpoint (B/chunk) | Native paths after checkpoint (B/chunk) |
+| --- | ---: | ---: | ---: | ---: |
+| `relaxed` | 1,749.9–1,750.3 | 1,709.9–1,710.1 | 1,755.0–1,755.4 | 1,715.0–1,715.2 |
+| `fsync-wal` | 2,654.1–2,660.2 | 1,720.5–1,721.2 | 2,649.1–2,655.2 | 1,715.6–1,716.3 |
 
-Repeat with the same command, filesystem, data-directory parent and descriptor limit on the reference and current builds. For a tagged reference build, apply the benchmark and build wiring and the same tag scopes in `ChunkWalPath` and the stream pool to the reference sources, keeping the reference path lifetime. The original aggregate run provides the before values above.
+The column pairs compare the two builds at the same sampling point. Checkpointed `fsync-wal` dropped by 933.1–939.4 B/chunk. The gap between modes after checkpoint fell from 894.1–900.0 B/chunk on main to 0.40–1.15 B/chunk on the native-path build.
 
 ```sh
 for mode in relaxed fsync-wal; do
   ./build-bench/chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
-    --cache 16384 --repeats 1 --durability "$mode" --data-dir "$EXT4_PARENT"
+    --cache 16384 --repeats 1 --durability "$mode"
 done
 ```
 
-Record `by_tag.<tag>.live_heap_bytes_per_chunk` at load and checkpoint for each mode. Each row's tag values sum to its aggregate `live_heap_bytes_per_chunk`.
+Main reported aggregate totals. The native-path build also reported the following measured differences between modes. Each row subtracts the paired `relaxed` value from `fsync-wal` using `by_tag.<tag>.live_heap_bytes_per_chunk`.
 
-| Tag | Expected live bytes in the reference workload | Expected live bytes with native flush paths |
-| --- | --- | --- |
-| `wal_path` | One name and its parsed components per fsync-wal chunk at both samples. Zero retained paths in relaxed. | 0 B/chunk in both modes for paths that fit the flush stack buffer. Longer roots can retain one overflow buffer per writer thread, independent of the stream cap and the resident chunk count. |
-| `wal_stream_pool` | About 8 B/chunk at load in fsync-wal and about 0.5 B/chunk in reusable buckets after checkpoint. Zero in this relaxed run. | The same per-stream objects, map and LRU nodes and bucket capacity apply. |
-| `wal_parent_cache` | Roughly 2–3 B/chunk in fsync-wal with 64 chunks per directory and a roughly 100 B key, at both samples. | The same directory cache and bucket capacity apply. |
-| `other` | Includes chunk objects, batch capacity and pending-sync tracking. | Includes the smaller chunk object in both modes. |
+| Source | Difference after load (B/chunk) | Difference after checkpoint (B/chunk) |
+| --- | ---: | ---: |
+| WAL path (`wal_path`) | 0 | 0 |
+| WAL stream pool (`wal_stream_pool`) | +8.042 | +0.542 |
+| Prepared WAL directory cache (`wal_parent_cache`) | +2.556 | +2.556 |
+| Other C++ allocations (`other`) | −0.149 to +0.598 | −2.699 to −1.952 |
+| Total | +10.448 to +11.196 | +0.398 to +1.146 |
 
-The tag rows are layout estimates. The tagged reference and current measurements are pending. The heap counter excludes direct C allocations, including POSIX stdio, and process mappings. Repeat fsync-wal with `--max-open-wal-streams 1` to check the stream-pool cost at a lower open count. Path bytes should stay flat as more resident chunks retire their streams. [Benchmark fields](../../bench/README.md#resident-chunk-heap)
+Both modes had zero live allocations tagged `wal_path` at both samples. At load, `fsync-wal` held 131,752 B in the stream pool at 1,024 open streams. Checkpoint closed them all and left the 8,872 B reusable bucket array. The prepared-directory cache kept 41,876 B at both samples. Relaxed had zero bytes in both categories. The `other` tag includes the relaxed checkpoint's pending directory syncs, which contribute to the offset after checkpoint. The benchmark groups those allocations with the rest of `other`. Direct C allocations such as POSIX stdio buffers, process mappings, and allocator retention are outside the heap figures. [Benchmark fields](../../bench/README.md#resident-chunk-heap)
 
 ## Reproduce and attribute
 
