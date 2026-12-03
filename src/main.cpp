@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
         std::string replication_member;
         bool print_replication_genesis = false;
         bool convert_shared_logs = false;
-        bool shared_durability_log_for_new_tables = true;
+        std::optional<bool> shared_durability_log_for_new_tables;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -594,7 +594,8 @@ int main(int argc, char** argv) {
             store_config);
 
         auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(store_config, option_fields);
-        catalog_config.shared_durability_log_for_new_tables = shared_durability_log_for_new_tables;
+        if (shared_durability_log_for_new_tables.has_value())
+            catalog_config.shared_durability_log_for_new_tables = *shared_durability_log_for_new_tables;
         catalog_config.feed_buffer_bytes = server_config.feed_buffer_bytes;
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;

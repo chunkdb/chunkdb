@@ -90,7 +90,18 @@ At `438c7fcb`, the same Release build ran native WAL and shared WAL with 64 MiB 
 
 Shared world at 16 clients grouped about 7.0 writes per sync. In the reported native world range, mean sync service time was 2.40–2.50 ms, compared with 0.61–0.63 ms for shared. The corresponding p99 ranges were 5.48–6.06 ms and 2.74–2.79 ms. One additional native world sample was 2,213 requests/s with a p99 of 397.83 ms and is outside the reported range. The shared world measurement wrote about 1.67 MB of redo per timed run, below the rotation threshold.
 
-The new writer default is 16 MiB, one quarter of the reservation in those runs. Use the command below to compare 8 MiB and 16 MiB with a same-binary native control on the same filesystem and device. Start at one million requests and increase the count if either shared case records fewer than three successful rotations during the measured window. Use fresh benchmark tables and alternate the order across seeds. Record requests/s, p50, p99 and writes per sync. Run with timing for the sync, append, queue and rotation counters, and with timing off for the throughput comparison.
+### 16 MiB segments with rotation
+
+At `84e110c0`, the Release build ran `world` in `fsync-wal` mode with a keyspace of 2,048, 16 clients and 400,000 requests per run. Each path ran three times on a Ryzen 5 4600H with a SATA SSD with write-back caching and ext4. The runs selected the WAL paths explicitly with `--shared-durability-log` and `--no-shared-durability-log`.
+
+| WAL path | Requests/s | p50 ms | p99 ms | Requests ≥100 ms | Machine iowait s |
+| --- | --- | --- | --- | --- | --- |
+| Shared, 16 MiB | 13,980–14,556 | 1.21–1.22 | 3.37–3.38 | 0 in each run | 26.8–28.0 |
+| Native | 2,569, 2,569, 7,883 | 2.37–2.38 | 296.8, 263.9, 5.0 | 4,194 and 4,310 in two runs | 128–427 |
+
+Each shared run rotated twice, grouped 7.62–7.63 writes per sync and completed 52–53 checkpoints. Shared throughput was 1.77–1.85× the fastest native run. The other two native runs had p99 latencies above 260 ms. A run at this revision without either WAL path flag reported 1.0 writes per sync and zero shared rotations because spawn mode overrode the server default with native WAL. Spawn mode now inherits the catalog default when neither flag is supplied.
+
+Use the command below to compare 8 MiB and 16 MiB with a same-binary native control on the same filesystem and device. Start at one million requests and increase the count if either shared case records fewer than three successful rotations during the measured window. Use fresh benchmark tables and alternate the order across seeds. Record requests/s, p50, p99 and writes per sync. Run with timing for the sync, append, queue and rotation counters, and with timing off for the throughput comparison.
 
 ```sh
 wal_world() {
@@ -105,7 +116,7 @@ wal_world AFTER_BUILD_DIR --shared-durability-log 1337 1000000 --shared-durabili
 wal_world AFTER_BUILD_DIR --shared-durability-log 1337 1000000 --shared-durability-segment-bytes 16777216 --wal-durability-timing
 ```
 
-The 8 MiB and 16 MiB rotation comparison remains pending. Check `system.engine_wal_shared_rotations` in the timing runs before using their results to confirm the smaller target sustains about twice native throughput. The comparison above isolates the resizing decision. Build `d1dfd5da` for a separate growing-shared comparison if needed.
+The head-to-head 8 MiB and 16 MiB comparison remains pending. Use `system.engine_wal_shared_rotations` to check rotation coverage. Build `d1dfd5da` for a separate growing-shared comparison if needed.
 
 
 ## Remeasurement
@@ -127,7 +138,7 @@ for writers in 16 1; do
 done
 ```
 
-Alternate the order across pairs. Repeat with `--wal-durability-timing` on both sides to collect engine timing separately from throughput. Divide `engine_wal_durability_sync_s` by `engine_wal_durability_sync_calls` for mean successful sync service time. Native time includes the required directory sync for a new WAL. For shared writes, divide `engine_wal_shared_group_writes` and `engine_wal_shared_group_append_s` by `engine_wal_shared_groups` to get mean group size and append time. Divide `engine_wal_shared_queue_wait_s` by `engine_wal_shared_group_writes` for mean time from linking a request until its group is detached. Queue wait excludes mutex acquisition and the request's own group append and sync. The byte counters distinguish shared-log bytes, including framing, from ordinary frame bytes copied into native WALs. The saved runs predate these engine timing counters.
+Alternate the order across pairs. Repeat with `--wal-durability-timing` on both sides to collect engine timing separately from throughput. Divide `engine_wal_durability_sync_s` by `engine_wal_durability_sync_calls` for mean successful sync service time. Native time includes the required directory sync for a new WAL. For shared writes, divide `engine_wal_shared_group_writes` and `engine_wal_shared_group_append_s` by `engine_wal_shared_groups` to get mean group size and append time. Divide `engine_wal_shared_queue_wait_s` by `engine_wal_shared_group_writes` for mean time from linking a request until its group is detached. Queue wait excludes mutex acquisition and the request's own group append and sync. The byte counters distinguish shared-log bytes, including framing, from ordinary frame bytes copied into native WALs. The growing-segment runs under Measured regression predate these engine timing counters.
 
 Use `fsync-wal-world` for the 5,000-request world profile and fixed targets. Each raw result needs positive `system.engine_wal_batch_flushes`, `system.engine_wal_batch_synced_updates` and `system.engine_wal_batch_syncs`. The same-binary control uses native WAL on both sides. The source comparison checks the following targets in addition to the paired throughput check.
 

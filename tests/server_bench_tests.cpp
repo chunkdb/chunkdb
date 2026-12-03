@@ -944,12 +944,14 @@ void TestSpawnReportsActualWalPath() {
     }
     auto disabled = flags;
     disabled.insert(disabled.end(), {"--shared-durability-log", "--no-shared-durability-log"});
-    assert(!ParseArgs(disabled).shared_durability_log_for_new_tables);
-    for (const bool shared : {true, false}) {
+    assert(ParseArgs(disabled).shared_durability_log_for_new_tables == false);
+    assert(!ParseArgs(flags).shared_durability_log_for_new_tables.has_value());
+    for (const std::string_view flag : {"", "--shared-durability-log", "--no-shared-durability-log"}) {
         auto argv = flags;
-        if (shared) argv.insert(argv.end(), {"--shared-durability-log", "--shared-durability-segment-bytes", "1048576"});
+        if (!flag.empty()) argv.emplace_back(flag);
+        if (flag == "--shared-durability-log") argv.insert(argv.end(), {"--shared-durability-segment-bytes", "1048576"});
         const auto report = Run(ParseArgs(argv));
-        const std::string expected = shared ? "shared-durability-log" : "native-wal";
+        const std::string expected = flag == "--no-shared-durability-log" ? "native-wal" : "shared-durability-log";
         assert(report.wal_durability_path == expected);
         assert(RenderJsonReport(report).find("\"wal_durability_path\":\"" + expected + '"') != std::string::npos);
     }
@@ -1409,7 +1411,7 @@ void TestNoOpWritesDoNotInflateWalSharing() {
     // same nonzero value to that block. Only the first write stages a mutation.
     for (const bool shared : {false, true}) {
         auto argv = flags;
-        if (shared) argv.push_back("--shared-durability-log");
+        argv.push_back(shared ? "--shared-durability-log" : "--no-shared-durability-log");
         const auto report = Run(ParseArgs(argv));
         assert(report.results.size() == 1U && report.results.front().completed_requests == 48U);
         const auto& stats = report.results.front().system_stats;
