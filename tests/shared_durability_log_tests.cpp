@@ -27,6 +27,7 @@
 #include <windows.h>
 #endif
 
+#include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -65,6 +66,7 @@ constexpr std::string_view kSecondSegment = "segment-0000000000000002";
 constexpr std::string_view kThirdSegment = "segment-0000000000000003";
 constexpr const char* kCrashAfterActivation = "CHUNKDB_FAILPOINT_CRASH_SHARED_ROTATION_CUT_SYNCED_ONCE";
 constexpr const char* kCrashAfterRetirement = "CHUNKDB_FAILPOINT_CRASH_SHARED_RETIREMENT_CUT_SYNCED_ONCE";
+constexpr const char* kCrashBeforeSuccessorRename = "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE";
 constexpr const char* kActivationAcknowledged = "catalog-activation-acknowledged";
 constexpr const char* kBeforeFirstActivationManifest = "CHUNKDB_FAILPOINT_FEATURE_TABLE_0_BEFORE_PUBLISH_ONCE";
 constexpr const char* kBeforeActivationJournalRemoval = "CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE";
@@ -89,6 +91,22 @@ std::filesystem::path Segment(const StoreConfig& config, std::string_view name =
 
 std::filesystem::path Settled(const StoreConfig& config) {
     return config.data_dir / kSharedDurabilityDirectory / kSharedDurabilitySettled;
+}
+
+bool LegacySegmentHeaderMatches(const StoreConfig& config, std::string_view name, std::uint64_t number) {
+    // The pre-padding reader compares every byte against its generated v2 header.
+    const auto manifest = ReadStoreManifest(config.data_dir);
+    assert(manifest);
+    std::vector<std::uint8_t> expected{'C', 'K', 'D', 'L'};
+    WriteLe16(expected, 2U);
+    expected.push_back(manifest->geometry.dims);
+    expected.push_back(0U);
+    expected.insert(expected.end(), manifest->store_id.begin(), manifest->store_id.end());
+    WriteLe64(expected, number);
+    WriteLe32(expected, 0U);
+    WriteLe32(expected, Crc32(expected.data(), expected.size()));
+    const auto segment = LoadFile(Segment(config, name));
+    return segment.size() >= expected.size() && std::equal(expected.begin(), expected.end(), segment.begin());
 }
 
 std::filesystem::path Wal(const StoreConfig& config, std::int64_t block_x) {
@@ -745,6 +763,30 @@ void TestSuccessorHeaderNoSpaceKeepsActiveSegment() {
     assert(reopened.GetBlockBits(4, 0) == kAfter);
 }
 
+void TestSuccessorPaddingNoSpaceRetiresWithGrowingSegment() {
+    test::ScopedTempDir dir("chunkdb-shared-log-padding-no-space");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        SmallSegments small(kSegmentHeader + 2U);
+        ChunkStore store(config);
+        MaintenanceTurn turn;
+        txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_PADDING_ENOSPC_ONCE", "1");
+        store.SetBlockBits(0, 0, kBefore);
+        turn.Wait();
+        // The first maintenance turn retires the old segment despite the
+        // failure after some padding was written. It publishes a checked v2.
+        assert(!std::filesystem::exists(Segment(config)));
+        assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSegmentHeader);
+        assert(LegacySegmentHeaderMatches(config, kSecondSegment, 2U));
+        assert(ReadLe64(LoadFile(Settled(config)), 24U) == 2U);
+        assert(store.RuntimeStats().wal_barriers == 1U);
+        assert(store.GetBlockBits(0, 0) == kBefore);
+    }
+    ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == kBefore);
+}
+
 void TestStaleReclamationSkipsNativeBarrier() {
     test::ScopedTempDir dir("chunkdb-shared-log-stale-reclamation");
     const auto config = Config(dir.path());
@@ -775,7 +817,7 @@ void TestStaleReclamationSkipsNativeBarrier() {
     assert(store.RuntimeStats().wal_barriers == 1U);
 }
 
-void TestWritersContinueDuringSuccessorPreparation() {
+void TestWritersAndBarrierContinueDuringSuccessorPreparation() {
     test::ScopedTempDir dir("chunkdb-shared-log-prepare-concurrent");
     const auto config = Config(dir.path());
     PrepareMarkedStore(config);
@@ -797,6 +839,10 @@ void TestWritersContinueDuringSuccessorPreparation() {
     assert(write.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     write.get();
     assert(std::filesystem::file_size(Segment(config)) > old_size);
+    auto barrier = std::async(std::launch::async, [&] { store.WalBarrier(); });
+    assert(barrier.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    barrier.get();
+    assert(store.RuntimeStats().wal_barriers == 1U);
     assert(!std::filesystem::exists(Segment(config, kSecondSegment)));
     pause.release.count_down();
     turns.Wait();
@@ -1047,6 +1093,8 @@ void TestPaddedSegment() {
     const auto first = LoadFile(segment);
     const auto first_end = NextGroup(first, kSegmentHeader);
     assert(first_end == ReadLe64(LoadFile(Settled(config)), 32U));
+    assert(ReadLe16(first, 4U) == 3U);
+    assert(!LegacySegmentHeaderMatches(config, kSharedDurabilitySegment, 1U));
     std::ostringstream findings;
     assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
     assert(findings.str().find("shared_durability_group_torn") == std::string::npos);
@@ -1075,6 +1123,27 @@ void TestPaddedSegment() {
     assert(store.GetBlockBits(0, 0) == kBefore && store.GetBlockBits(4, 0) == kAfter);
 }
 
+void TestLegacySegmentZeroTailIsTorn() {
+    test::ScopedTempDir dir("chunkdb-shared-log-legacy-zero-tail");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, kBefore);
+    }
+    const auto segment = Segment(config);
+    const auto end = std::filesystem::file_size(segment);
+    assert(LegacySegmentHeaderMatches(config, kSharedDurabilitySegment, 1U));
+    std::filesystem::resize_file(segment, end + 16U);
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+    assert(findings.str().find("shared_durability_group_torn") != std::string::npos);
+    assert(std::filesystem::file_size(segment) == end + 16U);
+    ChunkStore recovered(config);
+    assert(std::filesystem::file_size(segment) == end);
+    assert(recovered.GetBlockBits(0, 0) == kBefore);
+}
+
 void TestCatalogQuotaTrimsPadding() {
     test::ScopedTempDir dir("chunkdb-shared-log-quota-padding");
     const auto config = Config(dir.path());
@@ -1098,6 +1167,46 @@ void TestCatalogQuotaTrimsPadding() {
     assert(lease->store().GetBlockBits(0, 0) == kBefore);
     lease->store().SetBlockBits(4, 0, kAfter);
     assert(std::filesystem::file_size(segment) > log.size());
+}
+
+void TestActivationRetryTrimsPreparedQuotaSegment() {
+    test::ScopedTempDir dir("chunkdb-shared-log-activation-quota");
+    const auto config = Config(dir.path());
+    auto catalog_config = CatalogConfigFromStoreConfig(config);
+    catalog_config.disk_check_interval = std::chrono::hours(1);
+    constexpr std::uint64_t reservation = 2U * 1024U * 1024U;
+    SmallSegments small(reservation);
+    TableCatalog catalog(catalog_config);
+    const auto alpha = catalog.Create("alpha", config.geometry, catalog_config.default_options);
+    const auto beta = catalog.Create("beta", config.geometry, catalog_config.default_options);
+    const auto segment = alpha->Acquire()->store().data_dir() / kSharedDurabilityDirectory / kSharedDurabilitySegment;
+    const auto obstruction = beta->Acquire()->store().data_dir() / kSharedDurabilityDirectory;
+    {
+        std::ofstream file(obstruction, std::ios::binary);
+        file.put('x');
+        file.close();
+        assert(file.good());
+    }
+    Refuses([&] { (void)catalog.EnableFeature("shared_durability_log"); }, kSharedDurabilityDirectory);
+    assert(!ReadFeatureActivationJournal(dir.path()));
+    assert(std::filesystem::file_size(segment) == reservation);
+    assert((alpha->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+    TableOptionsUpdate update;
+    update.max_disk_bytes = 1024U * 1024U;
+    catalog.SetOptions("alpha", update);
+    catalog.SampleDisk();
+    Refuses([&] { catalog.RequireDiskRoom(alpha.get()); }, "max_disk_bytes");
+    assert(std::filesystem::remove(obstruction));
+
+    assert(catalog.EnableFeature("shared_durability_log"));
+    assert(!ReadFeatureActivationJournal(dir.path()));
+    assert(std::filesystem::file_size(segment) == kSegmentHeader);
+    catalog.SampleDisk();
+    catalog.RequireDiskRoom(alpha.get());
+    const auto lease = alpha->Acquire();
+    assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+    lease->store().SetBlockBits(0, 0, kBefore);
+    assert(lease->store().GetBlockBits(0, 0) == kBefore);
 }
 
 std::uint32_t FirstFrameBytes(const std::vector<std::uint8_t>& log, std::uint64_t group) {
@@ -1503,11 +1612,28 @@ void TestReclamationCrash(const std::string& executable, const char* point,
     const auto config = Config(dir.path());
     PrepareMarkedStore(config);
     assert(RunCrashChild(executable, config.data_dir, point) == 86);
+    const auto has_temporary = [&] {
+        const auto prefix = std::string(kSecondSegment) + ".tmp.";
+        for (const auto& entry : std::filesystem::directory_iterator(Segment(config).parent_path())) {
+            if (entry.path().filename().string().starts_with(prefix)) {
+                assert(std::filesystem::file_size(entry.path()) == kSmallSegmentTarget);
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool crashed_before_rename = std::string_view(point) == kCrashBeforeSuccessorRename;
+    assert(has_temporary() == crashed_before_rename);
     const auto marker = LoadFile(Settled(config));
     assert(ReadLe64(marker, 24U) == (first_retired ? 2U : 1U));
     assert(std::filesystem::exists(Segment(config)) == !first_unlinked);
-    if (std::filesystem::exists(Segment(config, kSecondSegment)))
+    if (std::filesystem::exists(Segment(config, kSecondSegment))) {
         assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSmallSegmentTarget);
+        assert(ReadLe16(LoadFile(Segment(config, kSecondSegment)), 4U) == 3U);
+        assert(!LegacySegmentHeaderMatches(config, kSecondSegment, 2U));
+    }
+    if (std::filesystem::exists(Segment(config)))
+        assert(LegacySegmentHeaderMatches(config, kSharedDurabilitySegment, 1U));
     if (lose_successor_rename) assert(std::filesystem::remove(Segment(config, kSecondSegment)));
     if (!native_durable) assert(std::filesystem::remove(Wal(config, 0)));
     std::ostringstream findings;
@@ -1515,6 +1641,7 @@ void TestReclamationCrash(const std::string& executable, const char* point,
     assert((findings.str().find("shared_durability_wal_repair_pending") != std::string::npos) == !native_durable);
     {
         ChunkStore recovered(config);
+        assert(!has_temporary());
         assert(recovered.GetBlockBits(0, 0) == kBefore);
         assert(std::filesystem::exists(Wal(config, 0)));
         if (ReadLe16(marker, 4U) == 2U) assert(!std::filesystem::exists(Segment(config)));
@@ -1610,7 +1737,7 @@ int main(int argc, char** argv) {
         TestSettledPrefix(argv[0]);
         for (const bool tear_header : {false, true}) TestFullLengthTornGroup(argv[0], tear_header);
         for (const bool linked : {false, true}) TestCoalescedRedo(argv[0], linked);
-        for (const auto* point : {"CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE",
+        for (const auto* point : {kCrashBeforeSuccessorRename,
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE",
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE",
                  "CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_ROTATION_CUT_ONCE",
@@ -1640,14 +1767,17 @@ int main(int argc, char** argv) {
         TestCatalogRotationRetry();
         TestCatalogDiskPressureRetiresSmallSegment();
         TestCatalogQuotaTrimsPadding();
+        TestActivationRetryTrimsPreparedQuotaSegment();
         TestForegroundEviction();
         TestOfflineVerifier();
         TestInvalidSettledPrefix();
         TestSegmentRetirement();
         TestSuccessorHeaderNoSpaceKeepsActiveSegment();
+        TestSuccessorPaddingNoSpaceRetiresWithGrowingSegment();
         TestStaleReclamationSkipsNativeBarrier();
-        TestWritersContinueDuringSuccessorPreparation();
+        TestWritersAndBarrierContinueDuringSuccessorPreparation();
         TestPaddedSegment();
+        TestLegacySegmentZeroTailIsTorn();
         TestSmallLogCloseSyncsNativeWal();
         for (const auto* fault : {"CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE",
                  "CHUNKDB_FAILPOINT_SHARED_ROTATION_CUT_BEFORE_DIR_SYNC_FAIL_ONCE"})

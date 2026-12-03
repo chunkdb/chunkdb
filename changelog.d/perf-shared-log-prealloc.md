@@ -1,1 +1,2 @@
-- Zero-fill shared durability log segments for tables without a disk quota before publishing them, and recover at the last checked group boundary. (#430)
+- Zero-fill new version 3 shared durability log segments before publishing them, and recover at the last checked group boundary. (#430)
+- Keep WAL barriers available during private successor preparation, retry rotation with a header-only successor on low space, and reclaim abandoned reservations during recovery or quota-limited activation. (#430)

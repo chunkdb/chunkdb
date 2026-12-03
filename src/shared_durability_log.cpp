@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
@@ -46,6 +47,8 @@ constexpr std::uint64_t kSegmentTargetBytes = 64U * 1024U * 1024U;
 constexpr std::array<std::uint8_t, 64U * 1024U> kSegmentZeros{};
 constexpr std::string_view kSegmentPrefix = "segment-";
 constexpr std::size_t kSegmentDigits = 16U;
+
+enum class SegmentFormat : std::uint16_t { kGrowing = 2U, kPadded = 3U };
 
 #ifdef CHUNKDB_FAILPOINTS
 std::atomic<SharedDurabilityLogTestHook*> log_test_hook{nullptr};
@@ -91,9 +94,9 @@ std::optional<std::uint64_t> SegmentNumber(std::string_view name) {
     return number;
 }
 
-std::vector<std::uint8_t> SegmentHeader(const StoreId& epoch, std::uint8_t dims, std::uint64_t number) {
+std::vector<std::uint8_t> SegmentHeader(const StoreId& epoch, std::uint8_t dims, std::uint64_t number, SegmentFormat format) {
     std::vector<std::uint8_t> bytes(kSegmentMagic.begin(), kSegmentMagic.end());
-    WriteLe16(bytes, 2U);
+    WriteLe16(bytes, static_cast<std::uint16_t>(format));
     bytes.push_back(dims);
     bytes.push_back(0U);
     bytes.insert(bytes.end(), epoch.begin(), epoch.end());
@@ -311,7 +314,7 @@ struct GroupScan {
 };
 
 GroupScan ScanGroups(const std::unique_ptr<SharedFileHandle>& segment, const std::filesystem::path& path, std::uint64_t size,
-    std::uint64_t start, std::uint64_t min_revision, const Geometry& geometry, FeatureFlags features,
+    SegmentFormat format, std::uint64_t start, std::uint64_t min_revision, const Geometry& geometry, FeatureFlags features,
     std::map<ChunkCoord, ChunkRedo>& redo) {
     std::vector<std::uint8_t> header(kRecordHeaderBytes), frame;
     auto& input = *segment;
@@ -319,7 +322,8 @@ GroupScan ScanGroups(const std::unique_ptr<SharedFileHandle>& segment, const std
     while (at < size) {
         const auto group = ReadGroupExtent(input, path, at, size);
         if (!group || GroupChecksum(input, path, at, group->records_end) != group->checksum) {
-            if (!group && size <= kSegmentTargetBytes && IsZeroTail(input, path, at, size)) return {at, false};
+            if (!group && format == SegmentFormat::kPadded && size <= kSegmentTargetBytes && IsZeroTail(input, path, at, size))
+                return {at, false};
             if (HasLaterGroup(input, path, group ? group->end : at + 1U, size))
                 BadLog(path, "damaged group precedes a later checked group boundary");
             return {at, true};
@@ -637,16 +641,28 @@ void RepairWal(const std::filesystem::path& table, RecoveryWal& wal) {
     SyncDirectoryPath(table);
 }
 
-void CheckSegment(const std::filesystem::path& path, SharedFileHandle& input,
+SegmentFormat CheckSegment(const std::filesystem::path& path, SharedFileHandle& input,
     const StoreId& epoch, std::uint8_t dims, std::uint64_t number, std::uint64_t size) {
     if (std::filesystem::hard_link_count(path) != 1U) BadLog(path, "segment has another link");
-    if (size < kSegmentHeaderBytes || size > kMaxSegmentBytes ||
-        input.ReadAt(0U, kSegmentHeaderBytes) != SegmentHeader(epoch, dims, number))
-        BadLog(path, "invalid segment header or size");
+    if (size < kSegmentHeaderBytes || size > kMaxSegmentBytes) BadLog(path, "invalid segment header or size");
+    const auto header = input.ReadAt(0U, kSegmentHeaderBytes);
+    if (header.size() != kSegmentHeaderBytes) BadLog(path, "invalid segment header or size");
+    const auto format = static_cast<SegmentFormat>(ReadLe16(header, 4U));
+    if (format != SegmentFormat::kGrowing && format != SegmentFormat::kPadded)
+        BadLog(path, "unsupported segment version");
+    if (header != SegmentHeader(epoch, dims, number, format)) BadLog(path, "invalid segment header or size");
+    return format;
 }
 
-void CheckLogDirectory(const std::filesystem::path& directory, const SettledPrefix& prefix) {
+bool EmptySegment(SharedFileHandle& input, const std::filesystem::path& path, std::uint64_t size, SegmentFormat format) {
+    return size == kSegmentHeaderBytes || (format == SegmentFormat::kPadded && size <= kSegmentTargetBytes &&
+        IsZeroTail(input, path, kSegmentHeaderBytes, size));
+}
+
+void CheckLogDirectory(const std::filesystem::path& directory, const SettledPrefix& prefix,
+    std::set<std::uint64_t>& temporary_segments) {
     const auto temporary_prefix = std::string(kSharedDurabilitySettled) + ".tmp.";
+    constexpr auto name_bytes = kSegmentPrefix.size() + kSegmentDigits;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name == kSharedDurabilitySettled) continue;
@@ -660,9 +676,12 @@ void CheckLogDirectory(const std::filesystem::path& directory, const SettledPref
             BadLog(entry.path(), "unexpected segment number");
         }
         if (name.starts_with(temporary_prefix)) continue;
-        if (name.size() > kSegmentPrefix.size() + kSegmentDigits &&
-            SegmentNumber(std::string_view(name).substr(0U, kSegmentPrefix.size() + kSegmentDigits)) &&
-            std::string_view(name).substr(kSegmentPrefix.size() + kSegmentDigits).starts_with(".tmp.")) continue;
+        if (name.size() > name_bytes && std::string_view(name).substr(name_bytes).starts_with(".tmp.")) {
+            if (const auto number = SegmentNumber(std::string_view(name).substr(0U, name_bytes))) {
+                temporary_segments.insert(*number);
+                continue;
+            }
+        }
         BadLog(entry.path(), "unexpected segment entry");
     }
 }
@@ -678,15 +697,15 @@ struct SharedDurabilityRecovery::State {
         settled = ReadSettledPrefix(directory / kSharedDurabilitySettled, epoch);
         if (previous_snapshot || settled.segment > 1U) use_settled_revision = settled.revision;
         path = SegmentPath(directory, settled.active);
-        CheckLogDirectory(directory, settled);
+        CheckLogDirectory(directory, settled, temporary_segments);
 
         if (settled.segment == settled.active && settled.active != std::numeric_limits<std::uint64_t>::max()) {
             const auto next = SegmentPath(directory, settled.active + 1U);
             if (std::filesystem::exists(next)) {
                 SharedFileHandle candidate(next);
                 const auto bytes = candidate.Size();
-                CheckSegment(next, candidate, epoch, geometry.dims(), settled.active + 1U, bytes);
-                if (bytes > kSegmentTargetBytes || !IsZeroTail(candidate, next, kSegmentHeaderBytes, bytes))
+                const auto format = CheckSegment(next, candidate, epoch, geometry.dims(), settled.active + 1U, bytes);
+                if (!EmptySegment(candidate, next, bytes, format))
                     BadLog(next, "unpublished successor is not empty");
                 prepared = next;
             }
@@ -700,7 +719,7 @@ struct SharedDurabilityRecovery::State {
             auto& segment = segments[number];
             segment = std::make_unique<SharedFileHandle>(file);
             const auto bytes = segment->Size();
-            CheckSegment(file, *segment, epoch, geometry.dims(), number, bytes);
+            const auto format = CheckSegment(file, *segment, epoch, geometry.dims(), number, bytes);
             if (number != settled.active && bytes != settled.sealed_end) BadLog(file, "sealed segment length mismatch");
             if (number == settled.segment) CheckSettledBoundary(file, *segment, bytes, settled);
             const auto start = previous_snapshot && number == settled.segment ? settled.end : kSegmentHeaderBytes;
@@ -713,7 +732,7 @@ struct SharedDurabilityRecovery::State {
                 if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->RecoveryScan(start);
             }
 #endif
-            const auto checked = ScanGroups(segment, file, bytes, start, min_revision, geometry, features, redo);
+            const auto checked = ScanGroups(segment, file, bytes, format, start, min_revision, geometry, features, redo);
             if (number == settled.active) {
                 size = bytes;
                 end = checked.end;
@@ -740,6 +759,7 @@ struct SharedDurabilityRecovery::State {
     const std::filesystem::path directory;
     std::filesystem::path path{};
     std::filesystem::path prepared{};
+    std::set<std::uint64_t> temporary_segments{};
     std::map<std::uint64_t, std::unique_ptr<SharedFileHandle>> segments{};
     std::uint64_t size = 0U;
     std::uint64_t end = 0U;
@@ -785,10 +805,10 @@ bool SharedDurabilityRecovery::has_clean_close() const noexcept {
 
 std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding) {
     auto& state = *state_;
-    if (!state.prepared.empty()) {
-        std::filesystem::remove(state.prepared);
-        SyncDirectoryPath(state.directory);
-    }
+    for (const auto number : state.temporary_segments)
+        (void)CleanupAtomicTmpArtifacts(SegmentPath(state.directory, number), /*exclusively_owned=*/true);
+    if (!state.prepared.empty()) std::filesystem::remove(state.prepared);
+    if (!state.temporary_segments.empty() || !state.prepared.empty()) SyncDirectoryPath(state.directory);
     const bool trim = has_torn_group() || (!keep_padding && state.size != state.end);
     const auto trim_tail = [&] {
         auto& segment = state.segments.at(state.settled.active);
@@ -840,8 +860,7 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
     // Also sync an empty directory left by interrupted preparation.
     SyncDirectoryPath(table);
     const auto path = directory / kSharedDurabilitySegment;
-    (void)CleanupAtomicTmpArtifacts(path);
-    const auto header = SegmentHeader(epoch, dims, 1U);
+    (void)CleanupAtomicTmpArtifacts(path, /*exclusively_owned=*/true);
     // An unmarked table can only have preparation artifacts.
     bool prepared = false;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
@@ -850,6 +869,7 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
         prepared = true;
     }
     if (!prepared && PublishNewFileStream(path, [&](const AtomicFileSink& sink) {
+        const auto header = SegmentHeader(epoch, dims, 1U, preallocate ? SegmentFormat::kPadded : SegmentFormat::kGrowing);
         sink(header);
         if (preallocate) WriteSegmentPadding(sink, SegmentTargetBytes());
     })) return;
@@ -857,10 +877,12 @@ void InitializeSharedDurabilityLog(const std::filesystem::path& table, const Sto
     RequirePlainPath(path);
     SharedFileHandle input(path);
     const auto size = input.Size();
-    if (std::filesystem::hard_link_count(path) != 1U || size > kSegmentTargetBytes ||
-        input.ReadAt(0U, header.size()) != header || !IsZeroTail(input, path, header.size(), size))
-        BadLog(path, "preparation found a different or nonempty segment");
+    const auto format = CheckSegment(path, input, epoch, dims, 1U, size);
+    if (!EmptySegment(input, path, size, format)) BadLog(path, "preparation found a nonempty segment");
     input.Close();
+    // A failed activation can leave an empty reservation while the table is
+    // still unmarked and can acquire a quota. Trim it before the decision.
+    if (!preallocate && size > kSegmentHeaderBytes) std::filesystem::resize_file(path, kSegmentHeaderBytes);
     WalAppendStream append;
     append.open(path, std::ios::binary | std::ios::app, true);
     if (!append.is_open()) throw BuildWalOpenError(path, append.error());
@@ -876,7 +898,7 @@ MaterializedDurabilityCut BuildMaterializedDurabilityCut(const StoreId& epoch, s
     // prefix representation so later clean closes still admit those frames
     // during offline verification, even after new groups have been appended.
     const std::uint64_t segment = revision == 0U ? 1U : 2U;
-    return {SegmentPath({}, segment).filename().string(), SegmentHeader(epoch, dims, segment),
+    return {SegmentPath({}, segment).filename().string(), SegmentHeader(epoch, dims, segment, SegmentFormat::kGrowing),
         EncodeSettledPrefix(epoch, {.segment = segment, .revision = revision, .snapshot = snapshot, .active = segment})};
 }
 
@@ -983,7 +1005,7 @@ void SharedDurabilityLog::PublishCleanClose(std::uint64_t revision, std::uint64_
     PublishSettled(end_, revision, snapshot);
 }
 
-bool SharedDurabilityLog::BeginReclamation(bool under_pressure) {
+bool SharedDurabilityLog::BeginReclamation(bool under_pressure, std::unique_lock<std::mutex>& barrier_lock) {
     if (first_required_ != segment_) return true;
 
     std::unique_lock lock(mutex_);
@@ -1000,37 +1022,65 @@ bool SharedDurabilityLog::BeginReclamation(bool under_pressure) {
         // still be published to retire existing redo.
         if (end_ >= segment_target_ || (under_pressure && end_ > kSegmentHeaderBytes)) {
             if (segment_ == std::numeric_limits<std::uint64_t>::max()) BadLog(path_, "segment numbers exhausted");
-            const auto next = segment_ + 1U;
+            const auto active = segment_;
+            const auto next = active + 1U;
             successor = SegmentPath(directory_, next);
-            const auto successor_size = preallocate_ && !under_pressure ? segment_target_ : kSegmentHeaderBytes;
-            // The barrier serializes reclamation. Writers can keep using the
-            // old segment while we write and sync the private successor.
+            auto successor_size = preallocate_ && !under_pressure ? segment_target_ : kSegmentHeaderBytes;
+            // The maintenance task or exclusive close owns rotation while
+            // writers, explicit barriers and slot passes use the old segment.
             rotation_waiting_ = false;
             completed_.notify_all();
             lock.unlock();
-            (void)CleanupAtomicTmpArtifacts(successor);
-            const auto header = SegmentHeader(epoch_, dims_, next);
-            AtomicWriteStream(successor, [&](const AtomicFileSink& sink) {
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_HEADER_ENOSPC_ONCE")) {
-                    sink(std::span(header).first(header.size() / 2U));
-                    throw BuildErrnoError("write shared durability successor header to", successor, ENOSPC);
-                }
-                sink(header);
+            barrier_lock.unlock();
+            bool preparing_padding = false;
+            const auto publish_successor = [&] {
+                (void)CleanupAtomicTmpArtifacts(successor, /*exclusively_owned=*/true);
+                const auto format = successor_size > kSegmentHeaderBytes ? SegmentFormat::kPadded : SegmentFormat::kGrowing;
+                const auto header = SegmentHeader(epoch_, dims_, next, format);
+                AtomicWriteStream(successor, [&](const AtomicFileSink& sink) {
+                    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_HEADER_ENOSPC_ONCE")) {
+                        sink(std::span(header).first(header.size() / 2U));
+                        throw BuildErrnoError("write shared durability successor header to", successor, ENOSPC);
+                    }
+                    sink(header);
+                    if (format == SegmentFormat::kPadded) {
+                        preparing_padding = true;
 #ifdef CHUNKDB_FAILPOINTS
-                if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeSuccessorPadding();
+                        if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->BeforeSuccessorPadding();
 #endif
-                WriteSegmentPadding(sink, successor_size);
-            }, true, true, &successor_published,
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE", false, [&] {
-                    lock.lock();
-                    rotation_waiting_ = true;
-                    completed_.wait(lock, [this] { return !leader_active_; });
-                    if (failure_) std::rethrow_exception(failure_);
-                    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE");
-                    rename_attempted = true;
-                }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false,
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE",
-                "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_TEMP_SYNC_FAIL_ONCE");
+                        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_PADDING_ENOSPC_ONCE")) {
+                            WriteSegmentPadding(sink, kSegmentHeaderBytes + (successor_size - kSegmentHeaderBytes) / 2U);
+                            throw BuildErrnoError("write shared durability successor padding to", successor, ENOSPC);
+                        }
+                        WriteSegmentPadding(sink, successor_size);
+                    }
+                }, true, true, &successor_published,
+                    "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_BEFORE_DIR_SYNC_FAIL_ONCE", false, [&] {
+                        preparing_padding = false;
+                        barrier_lock.lock();
+                        lock.lock();
+                        rotation_waiting_ = true;
+                        completed_.wait(lock, [this] { return !leader_active_; });
+                        if (failure_) std::rethrow_exception(failure_);
+                        if (fenced_.load(std::memory_order_acquire)) BadLog(path_, "table is fail-closed during rotation");
+                        if (segment_ != active || first_required_ != active)
+                            BadLog(path_, "active segment changed during successor preparation");
+                        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_BEFORE_SUCCESSOR_ONCE");
+                        rename_attempted = true;
+                    }, "CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_BEFORE_SYNC_ONCE", false,
+                    "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_DIR_SYNC_EIO_ONCE",
+                    "CHUNKDB_FAILPOINT_SHARED_SUCCESSOR_TEMP_SYNC_FAIL_ONCE");
+            };
+            try {
+                publish_successor();
+            } catch (const std::system_error& error) {
+                if (!preparing_padding || error.code() != std::errc::no_space_on_device) throw;
+                // The private padded file was never published. A small
+                // successor can still make retirement possible at low space.
+                preparing_padding = false;
+                successor_size = kSegmentHeaderBytes;
+                publish_successor();
+            }
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SHARED_SUCCESSOR_SYNCED_ONCE");
             stream_.close();
             if (!stream_.good()) throw BuildErrnoError("close sealed shared durability segment", path_, stream_.error());
@@ -1057,6 +1107,7 @@ bool SharedDurabilityLog::BeginReclamation(bool under_pressure) {
         }
     } catch (const std::exception&) {
         rotation_failure = std::current_exception();
+        if (!barrier_lock.owns_lock()) barrier_lock.lock();
         if (!lock.owns_lock()) lock.lock();
         if (rename_attempted && !successor_published) {
             // In particular, Windows can report a close error after renaming.

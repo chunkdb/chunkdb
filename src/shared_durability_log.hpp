@@ -83,9 +83,10 @@ class SharedDurabilityLog {
     void PublishRecovered(std::uint64_t revision);
     void PublishCleanClose(std::uint64_t revision, std::uint64_t snapshot);
 
-    // One maintenance task, or exclusive close, owns reclamation. Between
-    // these calls it completes producers and syncs their WALs in the barrier.
-    [[nodiscard]] bool BeginReclamation(bool under_pressure);
+    // One maintenance task, or exclusive close, owns reclamation. Private
+    // successor preparation drops the barrier lock and reacquires it before
+    // publication. The caller then completes producers and syncs their WALs.
+    [[nodiscard]] bool BeginReclamation(bool under_pressure, std::unique_lock<std::mutex>& barrier_lock);
     void RetirePrefix(std::uint64_t revision);
     void FinishRetiredUnlinks();
 

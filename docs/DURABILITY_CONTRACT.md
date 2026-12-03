@@ -6,6 +6,8 @@ New `fsync-wal` tables use native WAL by default. A single-process primary with 
 
 ALTER TABLE and MIGRATE refuse to set a marked table to `relaxed`. If startup encounters that combination in a stored manifest, it fences the table before opening it.
 
+A shared-log rotation can retry with a header-only successor when it runs out of space preparing a private reservation. The successor and active cut must still be synced before appends switch segments, and the existing native WAL barrier and durable retirement cut still precede deletion. [Shared durability log](storage-format/shared-durability-log.md#settled-prefix-and-segment-rotation)
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
 ## Contents
