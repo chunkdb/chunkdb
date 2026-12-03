@@ -8,6 +8,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "chunkdb/uri.hpp"
 
@@ -22,11 +23,19 @@ struct ChunkConnectionOptions {
     // Zero leaves the aggregate wire size unrestricted; each bulk value
     // still has the connection's default bulk-size bound.
     std::size_t max_reply_bytes = 0U;
+    // Startup is terminal on a timeout. A resolver stuck in a platform
+    // lookup can finish independently without keeping startup admission.
+    bool bound_resolution = false;
 };
 
 class ServerReplyError : public std::runtime_error {
   public:
-    using std::runtime_error::runtime_error;
+    ServerReplyError(std::string_view operation, std::string reply)
+        : std::runtime_error(std::string(operation) + ": " + reply), reply_(std::move(reply)) {}
+    [[nodiscard]] std::string_view reply() const noexcept { return reply_; }
+
+  private:
+    std::string reply_;
 };
 
 [[nodiscard]] std::string ReadPasswordFile(const std::string& path);

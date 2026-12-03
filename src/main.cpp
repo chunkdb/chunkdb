@@ -138,6 +138,7 @@ void PrintUsage() {
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --replication-catch-up-from <member> --replication-catch-up-term <term>\n"
         << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
+        << "  --replication-catch-up-timeout-ms <ms>\n"
         << "      Fetch the pinned member's committed catalog log before serving reads.\n"
         << "  --read-only\n"
         << "      Serve a live directory or a completed backup with data changes disabled.\n"
@@ -346,6 +347,8 @@ int main(int argc, char** argv) {
             } else if (arg == "--replication-catch-up-term") {
                 catch_up.term = chunkdb::ParseBounded<std::uint64_t>(require_value("--replication-catch-up-term"),
                     "--replication-catch-up-term", 1U, std::numeric_limits<std::uint64_t>::max());
+            } else if (arg == "--replication-catch-up-timeout-ms") {
+                catch_up.timeout = std::chrono::milliseconds(number(1U, 3600000U));
             } else if (arg == "--replication-peer-password-file") {
                 catch_up.password_file = require_value("--replication-peer-password-file");
                 if (catch_up.password_file.empty())
@@ -426,7 +429,7 @@ int main(int argc, char** argv) {
 
         engine_config.require_auth = auth_mode == "scram";
         const bool receive_replication = !catch_up.source.empty() || catch_up.term != 0U ||
-            !catch_up.password_file.empty() || !catch_up.ca_file.empty();
+            !catch_up.password_file.empty() || !catch_up.ca_file.empty() || catch_up.timeout.has_value();
         if (receive_replication && (catch_up.source.empty() || catch_up.term == 0U || catch_up.password_file.empty()))
             throw std::invalid_argument("replication catch-up requires a source member, term and peer password file");
         if (print_replication_genesis) {

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <future>
 #include <optional>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -56,6 +58,61 @@ struct Value {
     std::vector<Value> children;
 };
 
+struct EndpointAddress {
+    sockaddr_storage address{};
+    int size = 0;
+    int type = 0;
+    int protocol = 0;
+};
+
+std::vector<EndpointAddress> Resolve(const std::string& host, const std::string& port) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    addrinfo* found = nullptr;
+    const int result = getaddrinfo(host.c_str(), port.c_str(), &hints, &found);
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(found, freeaddrinfo);
+    if (result != 0 || !addresses) throw std::runtime_error("cannot resolve " + host);
+    std::vector<EndpointAddress> endpoints;
+    for (auto* address = addresses.get(); address != nullptr; address = address->ai_next) {
+        EndpointAddress endpoint;
+        if (address->ai_addrlen > sizeof(endpoint.address)) continue;
+        std::memcpy(&endpoint.address, address->ai_addr, address->ai_addrlen);
+        endpoint.size = static_cast<int>(address->ai_addrlen);
+        endpoint.type = address->ai_socktype;
+        endpoint.protocol = address->ai_protocol;
+        endpoints.push_back(endpoint);
+    }
+    return endpoints;
+}
+
+std::vector<EndpointAddress> ResolveByDeadline(const std::string& host, const std::string& port,
+    Clock::time_point deadline) {
+    std::packaged_task<std::vector<EndpointAddress>()> lookup([host, port] {
+#ifdef _WIN32
+        // A timed-out lookup can outlive the caller's Winsock session.
+        struct WinsockReference {
+            WinsockReference() {
+                WSADATA data{};
+                if (WSAStartup(MAKEWORD(2, 2), &data) != 0) throw std::runtime_error("WSAStartup failed");
+            }
+            ~WinsockReference() { WSACleanup(); }
+        };
+        const WinsockReference sockets;
+#endif
+        return Resolve(host, port);
+    });
+    auto result = lookup.get_future();
+    std::thread resolver(std::move(lookup));
+    if (result.wait_until(deadline) != std::future_status::ready) {
+        resolver.detach();
+        throw std::runtime_error("name resolution exceeded the peer transfer deadline");
+    }
+    resolver.join();
+    return result.get();
+}
+
 }  // namespace
 
 std::string ReadPasswordFile(const std::string& path) {
@@ -83,13 +140,18 @@ struct ChunkConnection::State {
         if (socket != kInvalidSocket) CloseSocket(socket);
     }
 
+    Clock::time_point CheckDeadline() const {
+        if (stop.stop_requested()) throw std::runtime_error("stopped");
+        const auto now = Clock::now();
+        if (now >= deadline) throw std::runtime_error("the server did not answer in time");
+        return now;
+    }
+
     // Waits for the socket until it is ready, the deadline passes or a stop
     // is requested; throws in the last two cases.
     void Wait(bool read, bool write) {
         for (;;) {
-            if (stop.stop_requested()) throw std::runtime_error("stopped");
-            const auto now = Clock::now();
-            if (now >= deadline) throw std::runtime_error("the server did not answer in time");
+            const auto now = CheckDeadline();
             const auto wait =
                 std::min(std::chrono::ceil<std::chrono::milliseconds>(deadline - now), kStopCheck);
             int error = 0;
@@ -99,18 +161,14 @@ struct ChunkConnection::State {
         }
     }
 
-    void Connect(const std::string& host, std::uint16_t port) {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* found = nullptr;
+    void Connect(const std::string& host, std::uint16_t port, bool bound_resolution) {
+        CheckDeadline();
         const std::string port_text = std::to_string(port);
-        if (const int error = getaddrinfo(host.c_str(), port_text.c_str(), &hints, &found); error != 0 || !found) {
-            throw std::runtime_error("cannot resolve " + host);
-        }
+        const auto addresses = bound_resolution ? ResolveByDeadline(host, port_text, deadline) : Resolve(host, port_text);
         std::string failure = "no address";
-        for (auto* address = found; address != nullptr; address = address->ai_next) {
-            const SocketHandle candidate = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        for (const auto& address : addresses) {
+            CheckDeadline();
+            const SocketHandle candidate = ::socket(address.address.ss_family, address.type, address.protocol);
             if (candidate == kInvalidSocket) continue;
             std::string error;
             if (!server_detail::SetSocketNonBlocking(candidate, true, &error)) {
@@ -124,7 +182,7 @@ struct ChunkConnection::State {
 #endif
             socket = candidate;
             try {
-                if (::connect(candidate, address->ai_addr, static_cast<int>(address->ai_addrlen)) != 0) {
+                if (::connect(candidate, reinterpret_cast<const sockaddr*>(&address.address), address.size) != 0) {
                     const int code = CurrentSocketErrorCode();
                     if (!WouldBlock(code)) throw std::runtime_error(FormatSocketError(code));
                     Wait(false, true);
@@ -138,7 +196,6 @@ struct ChunkConnection::State {
 #endif
                     if (result != 0) throw std::runtime_error(FormatSocketError(result));
                 }
-                freeaddrinfo(found);
                 return;
             } catch (const std::exception& error) {
                 failure = error.what();
@@ -147,7 +204,6 @@ struct ChunkConnection::State {
                 if (stop.stop_requested() || Clock::now() >= deadline) break;
             }
         }
-        freeaddrinfo(found);
         throw std::runtime_error("cannot connect to " + host + ":" + port_text + ": " + failure);
     }
 
@@ -199,6 +255,7 @@ struct ChunkConnection::State {
             (void)SSL_set_tlsext_host_name(tls, host.c_str());
         }
         for (;;) {
+            CheckDeadline();
             ERR_clear_error();
             const int result = SSL_connect(tls);
             if (result == 1) break;
@@ -257,6 +314,7 @@ struct ChunkConnection::State {
     void Send(std::string_view bytes) {
         std::size_t sent = 0;
         while (sent < bytes.size()) {
+            CheckDeadline();
 #ifdef CHUNKDB_WITH_OPENSSL
             if (tls != nullptr) {
                 ERR_clear_error();
@@ -297,6 +355,7 @@ struct ChunkConnection::State {
         }
         char buffer[16384];
         for (;;) {
+            CheckDeadline();
 #ifdef CHUNKDB_WITH_OPENSSL
             if (tls != nullptr) {
                 ERR_clear_error();
@@ -424,7 +483,7 @@ std::string Framed(std::string_view line, std::string_view frame) {
 }
 
 [[noreturn]] void Refused(const Value& value, std::string_view what) {
-    if (value.type == '-') throw ServerReplyError(std::string(what) + ": " + value.text);
+    if (value.type == '-') throw ServerReplyError(what, value.text);
     throw std::runtime_error(std::string(what) + ": unexpected reply");
 }
 
@@ -445,7 +504,7 @@ ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::t
     state_->deadline = deadline;
     state_->stop = std::move(stop);
     state_->max_reply_bytes = options.max_reply_bytes;
-    state_->Connect(options.uri.host, options.uri.port);
+    state_->Connect(options.uri.host, options.uri.port, options.bound_resolution);
     std::string binding_type;
     std::vector<std::uint8_t> binding_data;
     if (options.uri.secure) {
@@ -462,6 +521,7 @@ ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::t
     if (options.uri.user.empty()) {
         state_->Send("HELLO 3\r\n");
         const auto hello = state_->Read();
+        state_->CheckDeadline();
         if (hello.type != '%') Refused(hello, "HELLO refused");
         return;
     }
@@ -475,6 +535,7 @@ ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::t
         login, password, std::string_view(challenge.text).substr(kScram.size()), binding_data);
     state_->Send(Framed("AUTH $1", final_message.message));
     const auto hello = state_->Read();
+    state_->CheckDeadline();
     if (hello.type != '%') Refused(hello, "login refused");
     if (ServerSignature(hello) != final_message.server_signature) {
         throw std::runtime_error("the server did not prove that it knows the password verifier");
@@ -488,6 +549,7 @@ std::string ChunkConnection::Query(std::string_view statement, Clock::time_point
     state_->stop = std::move(stop);
     state_->Send(std::string(statement) + "\r\n");
     const auto reply = state_->Read();
+    state_->CheckDeadline();
     if (reply.type != '$' && reply.type != '+') Refused(reply, std::string(statement) + " refused");
     state_->Compact();
     return reply.text;
@@ -498,6 +560,8 @@ ChunkReplyMap ChunkConnection::QueryMap(std::string_view statement, Clock::time_
     state_->stop = std::move(stop);
     state_->Send(std::string(statement) + "\r\n");
     auto reply = state_->Read();
+    state_->CheckDeadline();
+    state_->Compact();
     if (reply.type != '%') Refused(reply, statement);
     ChunkReplyMap fields;
     for (std::size_t i = 0; i < reply.children.size(); i += 2U) {
@@ -507,7 +571,7 @@ ChunkReplyMap ChunkConnection::QueryMap(std::string_view statement, Clock::time_
             !fields.emplace(std::move(key.text), ChunkReplyField{value.type, std::move(value.text)}).second)
             throw std::runtime_error("invalid reply map");
     }
-    state_->Compact();
+    state_->CheckDeadline();
     return fields;
 }
 

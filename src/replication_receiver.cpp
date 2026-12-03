@@ -5,6 +5,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "chunk_connection.hpp"
@@ -36,8 +37,40 @@ std::uint64_t Number(const ChunkReplyMap& reply, std::string_view name) {
     Refuse("invalid peer reply number " + std::string(name));
 }
 
-Clock::time_point PeerDeadline() {
-    return Clock::now() + std::chrono::seconds(5);
+std::optional<std::chrono::milliseconds> StatementRetryDelay(std::string_view reply) {
+    constexpr std::string_view code = "ERR RATE_LIMITED ";
+    if (!reply.starts_with(code)) return std::nullopt;
+    reply.remove_prefix(code.size());
+    std::string_view reason;
+    std::optional<std::uint64_t> delay;
+    while (!reply.empty()) {
+        const auto end = reply.find(' ');
+        const auto field = reply.substr(0U, end);
+        const auto equals = field.find('=');
+        if (equals == std::string_view::npos) break;
+        const auto value = field.substr(equals + 1U);
+        const auto key = field.substr(0U, equals);
+        if (key == "reason") reason = value;
+        else if (key == "retry_after_ms") delay = ParseDecimal<std::uint64_t>(value);
+        if (end == std::string_view::npos) break;
+        reply.remove_prefix(end + 1U);
+    }
+    if (reason != "statements_per_sec" || !delay || *delay == 0U || *delay > 1000U) return std::nullopt;
+    return std::chrono::milliseconds(*delay);
+}
+
+ChunkReplyMap QueryPeer(ChunkConnection& peer, std::string_view statement, Clock::time_point deadline) {
+    for (;;) {
+        try {
+            return peer.QueryMap(statement, deadline, {});
+        } catch (const ServerReplyError& error) {
+            const auto delay = StatementRetryDelay(error.reply());
+            if (!delay) throw;
+            const auto retry = Clock::now() + *delay;
+            if (retry >= deadline) Refuse("statement rate limit exceeds the peer transfer deadline");
+            std::this_thread::sleep_until(retry);
+        }
+    }
 }
 
 #ifdef _WIN32
@@ -69,13 +102,15 @@ std::vector<DirectoryLogEntry> FetchReplicationSuffix(const ReplicationCatchUpOp
 #endif
     auto uri = ParseConnectionUri(source->endpoint);
     uri.user = local->user;
+    const auto deadline = Clock::now() + options.timeout.value_or(std::chrono::seconds(30));
     ChunkConnection peer({.uri = std::move(uri), .password_file = options.password_file,
-        .tls_ca_file = options.ca_file, .channel_binding = true, .max_reply_bytes = 64U * 1024U}, PeerDeadline(), {});
+        .tls_ca_file = options.ca_file, .channel_binding = true, .max_reply_bytes = 64U * 1024U,
+        .bound_resolution = true}, deadline, {});
     const auto group = StoreIdHex(membership.group);
     const auto genesis = ReplicationDigestHex(membership.genesis);
     const auto roster = ReplicationRosterDigest(membership);
-    const auto greeting = peer.QueryMap("REPLICATION HELLO '" + group + "' '" + membership.local_member +
-        "' '" + genesis + "' '" + roster + "'", PeerDeadline(), {});
+    const auto greeting = QueryPeer(peer, "REPLICATION HELLO '" + group + "' '" + membership.local_member +
+        "' '" + genesis + "' '" + roster + "'", deadline);
     if (Field(greeting, "state", '$') != "bootstrapped" || Field(greeting, "group_id", '$') != group ||
         Field(greeting, "member_id", '$') != source->member || Field(greeting, "genesis", '$') != genesis ||
         Field(greeting, "roster_digest", '$') != roster || Field(greeting, "writes_fenced", '#') != "t" ||
@@ -91,7 +126,7 @@ std::vector<DirectoryLogEntry> FetchReplicationSuffix(const ReplicationCatchUpOp
         const auto statement = "REPLICATION FETCH " + std::to_string(preceding.term) + " " +
             std::to_string(preceding.index);
         const auto fetch = [&](std::size_t offset) {
-            auto reply = peer.QueryMap(statement + " OFFSET " + std::to_string(offset), PeerDeadline(), {});
+            auto reply = QueryPeer(peer, statement + " OFFSET " + std::to_string(offset), deadline);
             const auto term = Number(reply, "commit_term");
             const auto commit = Number(reply, "commit_index");
             if (term != options.term) Refuse("source committed term differs from the pinned term");

@@ -264,23 +264,27 @@ void UnknownReplacementPublishesWholeImage() {
     assert(users.Snapshot() == published && ReadUsersFile(dir.path()) == published);
 }
 
-void HistoryAllocationPrecedesPublication() {
+void HistoryAllocationFollowsUse() {
     test::ScopedTempDir dir("chunkdb-user-rate-allocation");
     UserRegistry users(dir.path(), std::make_pair(std::string("admin"), Verifier()), {}, false,
         [] { return UserAdmissionTime{}; });
     users.SetLimits("admin", std::nullopt, 1U);
     auto ticket = Connect(users, "admin");
     assert(users.AdmitStatement(ticket).status == UserAdmissionStatus::kAllowed);
+    users.SetLimits("admin", std::nullopt, kMaxUserStatementsPerSecond);
     const auto before = users.Snapshot();
+    UserRegistry reopened(dir.path(), std::nullopt, {});
+    const auto fresh = *reopened.AuthenticationSnapshot("admin");
+    assert(fresh.state->history.empty());
+    assert(users.AuthenticationSnapshot("admin")->state->history.size() == 1U);
     {
         txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_USER_ADMISSION_HISTORY_ALLOC_FAIL_ONCE", "1");
-        bool refused = false;
-        try { users.SetLimits("admin", std::nullopt, 2U); }
-        catch (const std::bad_alloc&) { refused = true; }
-        assert(refused);
+        assert(users.AdmitStatement(ticket).status == UserAdmissionStatus::kHistoryMemory);
     }
+    assert(users.AuthenticationSnapshot("admin")->state->history_size == 1U);
+    assert(users.AdmitStatement(ticket).status == UserAdmissionStatus::kAllowed);
+    assert(users.AuthenticationSnapshot("admin")->state->history_size == 2U);
     assert(users.Snapshot() == before && ReadUsersFile(dir.path()) == before);
-    assert(users.AdmitStatement(ticket).status == UserAdmissionStatus::kRateLimit);
     bool refused = false;
     try { users.SetLimits("admin", std::nullopt, 65537U); }
     catch (const std::invalid_argument&) { refused = true; }
@@ -294,7 +298,7 @@ int main(int argc, char** argv) {
         {"credits", ConnectionCreditsAndIncarnations}, {"race", ConcurrentConnectionLimit},
         {"verifier", VerifierIdentityAndPublishedPair}, {"rate", RollingRateWindowAndLowering},
         {"growth", GrowthRetainsAdmissionsDuringPublication}, {"unknown", UnknownReplacementPublishesWholeImage},
-        {"allocation", HistoryAllocationPrecedesPublication},
+        {"allocation", HistoryAllocationFollowsUse},
         {"added_verifier", AddedVerifierGenerationAndRetry},
     };
     bool selected = false;

@@ -246,6 +246,11 @@ void TestUserLimitStatementsAndAdmissionHook() {
     ExpectReply(server.Run(bot, "BEGIN"), "+OK\r\n");
     auto* transaction = bot.transaction.get();
     server.users->SetLimits("bot", std::nullopt, 1U);
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_USER_ADMISSION_HISTORY_ALLOC_FAIL_ONCE", "1");
+        ExpectError(server.Run(bot, "PING"), "BUSY reason=user_admission_memory");
+        assert(bot.transaction.get() == transaction);
+    }
     assert(!server.engine->AdmitUserStatement(bot, "PING"));
     const auto limited = server.engine->AdmitUserStatement(bot, "SET BLOCK 0 0 IN default bits = b'1000'");
     assert(limited && limited->starts_with("-ERR RATE_LIMITED reason=statements_per_sec "));

@@ -51,4 +51,6 @@ Only `entry` adds the unsigned fields `entry_term`, `entry_index`, `entry_size` 
 
 The startup receiver selects an explicitly configured roster member and committed-end term. It authenticates with TLS certificate verification and channel-bound SCRAM, including verification of the server signature, then checks the source's peer admission fields. Every request must report the pinned term and the same committed end. Every matching reply must prove the requested prefix. The receiver also checks the prefix through the final entry with a `caught_up` reply before publishing the batch. An individual reply is limited to 64 KiB and a batch is subject to the local directory log bounds. Older source implementations can still serve fetch requests from peers that use the original fields. The startup receiver requires `commit_term` and `preceding_prefix` on matching replies.
 
+On `RATE_LIMITED reason=statements_per_sec`, the startup receiver resends the same peer statement after the advertised `retry_after_ms` if the wait fits its overall transfer deadline.
+
 `commit_term` identifies a committed log entry. Voting and election authority remain fenced. A source compacted beyond the receiver's applied position returns `snapshot_required` and the receiver refuses startup. [Managed directory log durability](../durability/replication-group.md)

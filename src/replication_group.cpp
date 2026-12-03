@@ -527,7 +527,11 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     number("commit_index", committed.index);
     number("commit_term", committed.term);
     if (matched) {
-        const auto& prefix = view.prefixes[static_cast<std::size_t>(index - base.index)];
+        auto prefix = view.prefixes[static_cast<std::size_t>(index - base.index)];
+#ifdef CHUNKDB_FAILPOINTS
+        if (state == "caught_up" && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE"))
+            prefix.front() ^= 1U;
+#endif
         Protocol::AppendBulk(reply, "preceding_prefix");
         Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(prefix.data()), prefix.size()});
     }

@@ -46,6 +46,8 @@ Startup completes any checked catalog replay before serving. A surviving `chunkd
 
 Choose a trusted source from the persisted roster. On that server, use `SHOW REPLICATION GROUP` to get the term of its committed end. Use that positive term and the source's member ID when starting the receiver. Supply the password for the receiving member's roster user in the first line of a file readable only by its owner on POSIX. The receiver uses the source's roster endpoint and validates its TLS certificate against the given CA file or the system trust store.
 
+At genesis the source reports term and index zero. Start without catch-up flags until the source has a committed entry.
+
 ```sh
 chunkdb_server --data-dir /srv/chunkdb/member-b \
   --listen-uri chunks://b.example:4242/ --tls-cert ./b.pem --tls-key ./b.key \
@@ -54,6 +56,8 @@ chunkdb_server --data-dir /srv/chunkdb/member-b \
 ```
 
 Catch-up holds startup admission until the receiver has fetched and durably applied the source's retained committed suffix. Reads begin at that cut and use the resulting local user registry. The source must be able to match the receiver's current applied position. An unavailable source, a mismatched term or prefix, or a compacted base ahead of the receiver prevents startup with these flags. These flags authorize a source for this startup only. Catch-up runs again on a subsequent start when the flags are supplied. [Managed directory log durability](../../durability/replication-group.md)
+
+The peer transfer has a single 30-second deadline. Use `--replication-catch-up-timeout-ms` to set a different budget. It includes DNS, TCP, TLS and SCRAM setup, all fragments and any waiting for the source's statement rate limit. Local validation and durable replay have their own storage work after transfer.
 
 ## Inspect membership
 
