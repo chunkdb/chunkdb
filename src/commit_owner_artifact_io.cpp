@@ -2898,6 +2898,10 @@ void CommitOwnerArtifactIo::VerifyRecoveryCut(std::string_view table, const Comm
             } else BindProof(bindings, image_path, image);
             if (index.boundary && ApplyRetainedEmptyBase(geometry, *index.boundary, state.version, state.commit_time_ms,
                     schema, state.payload, state.presence_bitmap, state.vars, state.chunk_columns)) state.written = true;
+            // Replay skips frames at or below the durable base. Removing a
+            // frame from the WAL cannot undo effects already in that base.
+            if (cut.first_removed_revision != 0U && state.version >= cut.first_removed_revision)
+                Damage("recovery cut would leave a durable base at or beyond the first removed WAL revision");
             if (cut.keep_bytes != 0U) {
                 NativeFileInput buffer(wal, cut.keep_bytes);
                 std::istream input(&buffer);

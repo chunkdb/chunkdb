@@ -171,6 +171,7 @@ The owner keeps seekable shared native handles and checked extents, not whole-WA
 Recovery streams at most one bounded frame at a time over the checked durable anchor.
 It verifies any certified pre-group prefix against its exact raw SHA-256 before admitting crash-shaped loss above that prefix.
 A missing or incomplete relaxed suffix can move the rollback cut only to the last admitted complete frame, never below its certificate or through interior damage.
+When a rollback cut removes a complete frame, the durable replay base must have a revision strictly below the first removed frame. An image or committed empty boundary at or beyond that revision refuses the plan because trimming the WAL would leave its effects in the base.
 The complete transitive dependent-group rollback set and all resulting cuts are validated before any file is shortened.
 An agreeing repeated cut is idempotent; incompatible cuts refuse without changing any member.
 

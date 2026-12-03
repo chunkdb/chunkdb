@@ -1,2 +1,3 @@
 - Admit commit-group transition and history witnesses and classify whole-group replay and rollback cuts under the internal recovery owner (#136)
 - Check both replacement root selections, paged restore source proofs, and observation loss before admitting a commit-group recovery plan (#136)
+- Refuse commit-group rollback cuts that would leave discarded revisions in a durable chunk base (#136)

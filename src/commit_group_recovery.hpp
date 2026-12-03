@@ -51,6 +51,7 @@ struct CommitGroupRecoveryCut {
     std::uint64_t measured_bytes = 0U;
     std::uint64_t keep_bytes = 0U;
     bool remove = false;  // interrupted creation, with no checked header
+    std::uint64_t first_removed_revision = 0U;  // zero when there is no complete discarded frame
 };
 
 // Native facts for a changed decision member. These facts do not resolve

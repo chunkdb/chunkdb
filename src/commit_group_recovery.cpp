@@ -28,7 +28,7 @@ using DecisionOrder = group_scratch::Index<8U, kIdBytes>;
 using ReplayCoordinates = group_scratch::Index<kCoverageKeyBytes, 32U>;
 using ReplayCuts = group_scratch::Index<kCoverageKeyBytes + 8U, crypto::Sha256Digest{}.size()>;
 using RollbackCoordinates = group_scratch::Index<kCoverageKeyBytes, 24U>;
-using RecoveryWals = group_scratch::Index<kCoverageKeyBytes, 25U>;
+using RecoveryWals = group_scratch::Index<kCoverageKeyBytes, 33U>;
 using GroupLinks = group_scratch::Index<kIdBytes, 8U>;
 using RetainedGroups = group_scratch::Index<kIdBytes, 1U>;
 using ImplicitRollback = group_scratch::Index<kIdBytes + 8U, kIdBytes>;
@@ -285,7 +285,7 @@ class Membership {
     void VisitRequiredObservations(const Visit& visit) const {
         EachDecisionMember([&](const Group& group, const CommitOwnerMemberKey& key, const CommitGroupMember& member, bool) {
             if ((!classify_ && !group.selected) || member.kind != CommitGroupMemberKind::kObserved || member.revision == 0U ||
-                (Proofs(key) & kCheckpoint) != 0U || group.evidence.outcome == CommitGroupRecoveryOutcome::kIncomplete) return;
+                (Proofs(key) & kCheckpoint) != 0U) return;
             const auto ref = observation_refs_.Find(OrdinalKey(key.group_id, key.ordinal));
             CommitOwnerObjectRef capsule{};
             if (ref) {
@@ -302,10 +302,10 @@ class Membership {
         if (!classify_ || wal.history_only) return;
         const auto key = EncodeCommitOwnerCoverageKey({wal.table_epoch, wal.dims, wal.coord});
         RecoveryWals::Value value{};
-        Store(value, 0U, wal.measured_bytes);
-        Store(value, 8U, wal.scan.complete_bytes);
-        Store(value, 16U, wal.scan.complete_bytes);
-        value[24] = wal.scan.end == CommitGroupWalEnd::kInterruptedCreation ? 1U : 0U;
+        Store(value, kWalMeasured, wal.measured_bytes);
+        Store(value, kWalComplete, wal.scan.complete_bytes);
+        Store(value, kWalKeep, wal.scan.complete_bytes);
+        value[kWalRemove] = wal.scan.end == CommitGroupWalEnd::kInterruptedCreation ? 1U : 0U;
         recovery_wals_.Put(key, value);
     }
 
@@ -344,7 +344,7 @@ class Membership {
                     } else {
                         missing = true;
                         const auto wal = recovery_wals_.Find(EncodeCommitOwnerCoverageKey({member.table_epoch, member.dims, member.coord}));
-                        if (wal && Load<std::uint64_t>(*wal, 8U) > member.frame_offset) group.live_mismatch = true;
+                        if (wal && Load<std::uint64_t>(*wal, kWalComplete) > member.frame_offset) group.live_mismatch = true;
                     }
                 } else if (member.revision != 0U) {
                     observed = true;
@@ -370,17 +370,18 @@ class Membership {
             std::copy_n(next.begin() + 8U, kIdBytes, id.begin());
             const auto group = FindGroup(id);
             for (auto link = group.frames; link != 0U;) {
-                const auto frame = records_.Read<kCoverageKeyBytes + 16U>(link);
+                const auto frame = records_.Read<kRollbackFrameBytes>(link);
                 RecoveryWals::Key key{};
                 std::copy_n(frame.begin(), key.size(), key.begin());
                 auto wal = recovery_wals_.Find(key);
                 if (!wal) Bad("rollback frame lacks a native WAL");
-                const auto offset = Load<std::uint64_t>(frame, kCoverageKeyBytes);
-                if (offset < Load<std::uint64_t>(*wal, 16U)) {
-                    Store(*wal, 16U, offset);
+                const auto offset = Load<std::uint64_t>(frame, kRollbackFrameOffset);
+                if (offset < Load<std::uint64_t>(*wal, kWalKeep)) {
+                    Store(*wal, kWalKeep, offset);
+                    Store(*wal, kWalFirstRemovedRevision, Load<std::uint64_t>(frame, kRollbackFrameRevision));
                     recovery_wals_.Put(key, *wal);
                 }
-                link = Load<std::uint64_t>(frame, kCoverageKeyBytes + 8U);
+                link = Load<std::uint64_t>(frame, kRollbackFrameNext);
             }
             for (auto link = dependents_.Find(id).value_or(GroupLinks::Value{}); Load<std::uint64_t>(link, 0U) != 0U;) {
                 const auto dependent = records_.Read<8U + kIdBytes>(Load<std::uint64_t>(link, 0U));
@@ -403,7 +404,7 @@ class Membership {
             RecoveryWals::Key key{};
             std::copy_n(cut.begin(), key.size(), key.begin());
             const auto wal = recovery_wals_.Find(key);
-            if (!wal || Load<std::uint64_t>(*wal, 16U) < Load<std::uint64_t>(cut, key.size()))
+            if (!wal || Load<std::uint64_t>(*wal, kWalKeep) < Load<std::uint64_t>(cut, key.size()))
                 Bad("dependent rollback cut crosses a certified WAL prefix");
         });
     }
@@ -438,10 +439,12 @@ class Membership {
     void VisitCuts(const std::function<void(const CommitGroupRecoveryCut&)>& visit) const {
         if (!visit) return;
         recovery_wals_.VisitLeaves([&](const RecoveryWals::Key& key, const RecoveryWals::Value& bytes) {
-            const auto measured = Load<std::uint64_t>(bytes, 0U);
-            const auto keep = Load<std::uint64_t>(bytes, 16U);
-            const bool remove = bytes[24] != 0U;
-            if (remove || keep < measured) visit({DecodeCommitOwnerCoverageKey(key), measured, keep, remove});
+            const auto measured = Load<std::uint64_t>(bytes, kWalMeasured);
+            const auto keep = Load<std::uint64_t>(bytes, kWalKeep);
+            const bool remove = bytes[kWalRemove] != 0U;
+            if (remove || keep < measured)
+                visit({DecodeCommitOwnerCoverageKey(key), measured, keep, remove,
+                    Load<std::uint64_t>(bytes, kWalFirstRemovedRevision)});
         });
     }
 
@@ -480,10 +483,11 @@ class Membership {
         }
         if (classify_ && !history) {
             const auto coordinate = EncodeCommitOwnerCoverageKey({frame.table_epoch, frame.dims, frame.coord});
-            std::array<std::uint8_t, kCoverageKeyBytes + 16U> entry{};
+            std::array<std::uint8_t, kRollbackFrameBytes> entry{};
             std::copy(coordinate.begin(), coordinate.end(), entry.begin());
-            Store(entry, kCoverageKeyBytes, frame.offset);
-            Store(entry, kCoverageKeyBytes + 8U, group.frames);
+            Store(entry, kRollbackFrameOffset, frame.offset);
+            Store(entry, kRollbackFrameRevision, frame.revision);
+            Store(entry, kRollbackFrameNext, group.frames);
             group.frames = records_.Append(entry);
             group.evidence.id = ref.id;
             if (prior != CommitGroupId{} && prior != ref.id) RecordDependency(prior, group);
@@ -635,6 +639,15 @@ class Membership {
     static constexpr std::size_t kReplayOrdinal = 8U;
     static constexpr std::size_t kReplayFrames = 16U;
     static constexpr std::size_t kReplayCuts = 24U;
+    static constexpr std::size_t kWalMeasured = 0U;
+    static constexpr std::size_t kWalComplete = 8U;
+    static constexpr std::size_t kWalKeep = 16U;
+    static constexpr std::size_t kWalFirstRemovedRevision = 24U;
+    static constexpr std::size_t kWalRemove = 32U;
+    static constexpr std::size_t kRollbackFrameOffset = kCoverageKeyBytes;
+    static constexpr std::size_t kRollbackFrameRevision = kCoverageKeyBytes + 8U;
+    static constexpr std::size_t kRollbackFrameNext = kCoverageKeyBytes + 16U;
+    static constexpr std::size_t kRollbackFrameBytes = kCoverageKeyBytes + 24U;
 
     bool Protected(const Group& group) const {
         return DurableBy(group.evidence) != 0U || group.evidence.complete_checkpoint ||
