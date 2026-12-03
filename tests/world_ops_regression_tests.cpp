@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -2324,6 +2326,66 @@ void TestReportsPersistentRelaxedCheckpointError(bool background) {
     assert(store.GetBlockBits(0, 0) == "10011");
 }
 
+void TestReportsRelaxedCheckpointErrorDuringRetry(bool disk_full_first) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-bg-checkpoint-error-retry");
+    auto config = BaseConfig(dir.path());
+    config.background_relaxed_checkpoints = true;
+    config.checkpoint_update_interval = 1U;
+    chunkdb::ChunkStore store(config);
+    constexpr const char* disk_full = "CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE";
+    constexpr const char* wal_remove = "CHUNKDB_FAILPOINT_CHECKPOINT_WAL_REMOVE_FAIL_ONCE";
+    for (const auto bits : {"11111", "00001", "10001", "01010"}) {
+        ScopedEnv fail(disk_full_first ? disk_full : wal_remove, "1");
+        store.SetBlockBits(0, 0, bits);
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    }
+    const auto version = store.GetChunkVersion(0, 0);
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto image = chunkdb::ChunkDataPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal_bytes = ReadFileBytes(wal);
+    assert(!wal_bytes.empty());
+    const auto failures = store.RuntimeStats().background_checkpoint_failures;
+    ScopedEnv fail_retry(disk_full_first ? wal_remove : disk_full, "1");
+    std::promise<void> retry_failed;
+    auto failure_logged = retry_failed.get_future();
+    std::atomic<int> writer_handled_error{0};
+    chunkdb::SetLogSinkForTests([&](const std::string& line) {
+        // The inner checkpoint catches and logs either failure before the
+        // worker's outer handler replaces the saved error.
+        if (line.find(" checkpoint failed ") == std::string::npos ||
+            line.find(" image_committed=") == std::string::npos) return;
+        retry_failed.set_value();
+        writer_handled_error.wait(0, std::memory_order_relaxed);
+    });
+    try {
+        store.SetBlockBits(0, 0, "10011");
+        assert(false && "write at the backlog bound must report the checkpoint error");
+    } catch (const std::system_error& error) {
+        assert(disk_full_first);
+        assert(failure_logged.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        const std::system_error expected(ENOSPC, std::generic_category(),
+            "injected ENOSPC while writing checkpoint image " + image.string());
+        assert(error.code() == std::errc::no_space_on_device);
+        assert(std::string_view(error.what()) == expected.what());
+    } catch (const std::runtime_error& error) {
+        assert(!disk_full_first);
+        assert(failure_logged.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        assert(std::string_view(error.what()) == "injected checkpoint WAL removal failure: " + wal.string());
+    }
+    // Let the retry replace the saved failure after the writer has finished
+    // reading and dropping it. The relaxed gate leaves those reads unordered
+    // with the worker's free under ThreadSanitizer.
+    writer_handled_error.store(1, std::memory_order_relaxed);
+    writer_handled_error.notify_one();
+    chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    chunkdb::ResetLogSinkForTests();
+
+    assert(store.RuntimeStats().background_checkpoint_failures == failures + 1U);
+    assert(store.GetChunkVersion(0, 0) == version);
+    assert(store.GetBlockBits(0, 0) == "01010");
+    assert(ReadFileBytes(wal) == wal_bytes);
+}
+
 // A background checkpoint that fails after taking its image, with the WAL
 // kept or already removed, keeps the writes made while it synced; a barrier
 // issued meanwhile waits for it and every write survives a reopen.
@@ -2713,6 +2775,8 @@ int main() {
     TestRelaxedServerDefersCompactionOnEviction();
     TestReportsPersistentRelaxedCheckpointError(false);
     TestReportsPersistentRelaxedCheckpointError(true);
+    TestReportsRelaxedCheckpointErrorDuringRetry(true);
+    TestReportsRelaxedCheckpointErrorDuringRetry(false);
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();
     TestBackgroundCheckpointsKeepConcurrentWrites();
     TestEmptyChunkGcOrderingAndRecovery();
