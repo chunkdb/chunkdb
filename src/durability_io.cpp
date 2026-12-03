@@ -68,9 +68,9 @@ void ScopedDurabilitySync::Fail() noexcept {
 }
 
 void WriteAtomicTempFile(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
-    bool durable_sync, bool enable_generic_failpoints) {
+    bool durable_sync, bool enable_generic_failpoints, const char* temp_sync_failpoint) {
     const AtomicFileProducer produce = [&](const AtomicFileSink& sink) { sink(bytes); };
-    WriteAtomicTempFile(path, produce, durable_sync, enable_generic_failpoints);
+    WriteAtomicTempFile(path, produce, durable_sync, enable_generic_failpoints, temp_sync_failpoint);
 }
 
 namespace {
@@ -96,13 +96,13 @@ std::atomic<bool> g_file_sync_observed{false};
 std::mutex g_file_sync_observer_mutex;
 std::function<void(const std::filesystem::path&)> g_file_sync_observer;
 
-void NoteFileSynced(const std::filesystem::path& path) {
+void NoteFileSynced(NativeFilePath path) {
     if (!g_file_sync_observed.load(std::memory_order_acquire)) {
         return;
     }
     std::lock_guard lock(g_file_sync_observer_mutex);
     if (g_file_sync_observer) {
-        g_file_sync_observer(path);
+        g_file_sync_observer(path.path());
     }
 }
 }  // namespace
@@ -154,19 +154,24 @@ void LogWindowsDirectorySyncUnavailableOnce(
         });
 }
 #endif
-[[nodiscard]] std::system_error BuildErrnoError(
+[[nodiscard]] static std::system_error BuildErrnoError(
     std::string_view action,
-    const std::filesystem::path& path,
+    NativeFilePath path,
     int err) {
     return std::system_error(err, std::generic_category(),
         std::string(action) + ": " + path.string() +
         " (errno=" + std::to_string(err) +
         ", msg='" + std::strerror(err) + "')");
 }
+
+std::system_error BuildErrnoError(std::string_view action, const std::filesystem::path& path, int err) {
+    return BuildErrnoError(action, NativeFilePath(path), err);
+}
+
 #ifdef _WIN32
-[[nodiscard]] std::system_error BuildWin32Error(
+[[nodiscard]] static std::system_error BuildWin32Error(
     std::string_view action,
-    const std::filesystem::path& path,
+    NativeFilePath path,
     DWORD code) {
     const auto cause = code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL
         ? std::error_code(ENOSPC, std::generic_category())
@@ -176,6 +181,10 @@ void LogWindowsDirectorySyncUnavailableOnce(
         " (win32=" + std::to_string(static_cast<unsigned long>(code)) +
         ", msg='" + std::system_category().message(static_cast<int>(code)) + "')");
 }
+
+std::system_error BuildWin32Error(std::string_view action, const std::filesystem::path& path, unsigned long code) {
+    return BuildWin32Error(action, NativeFilePath(path), code);
+}
 #endif
 // Entries live on the sync caller's stack. The store mutex protects only
 // registration, so a different inode never waits for this one's I/O.
@@ -184,14 +193,14 @@ void LogWindowsDirectorySyncUnavailableOnce(
 class DurabilitySyncState::Active {
   public:
 #ifdef _WIN32
-    Active(HANDLE handle, const std::filesystem::path&)
+    Active(HANDLE handle, NativeFilePath)
         : state_(ScopedDurabilitySync::Current()) {
         if (!state_) return;
         identity_ = ReadCommitOwnerNativeIdentity(handle);
         Enter();
     }
 #else
-    Active(int fd, const std::filesystem::path& path)
+    Active(int fd, NativeFilePath path)
         : state_(ScopedDurabilitySync::Current()) {
         if (!state_) return;
         struct stat info {};
@@ -254,14 +263,14 @@ class DurabilitySyncState::Active {
 #ifdef _WIN32
 // Closes `handle` once and marks it closed, also when CloseHandle fails, so
 // no caller closes it again.
-void CloseHandleChecked(HANDLE& handle, const std::filesystem::path& path, const char* action) {
+void CloseHandleChecked(HANDLE& handle, NativeFilePath path, const char* action) {
     const HANDLE closing = std::exchange(handle, INVALID_HANDLE_VALUE);
     if (CloseHandle(closing) == 0) {
         throw BuildWin32Error(action, path, GetLastError());
     }
 }
 
-void FlushHandleChecked(HANDLE handle, const std::filesystem::path& path, const char* action,
+void FlushHandleChecked(HANDLE handle, NativeFilePath path, const char* action,
     bool live = false, bool inject_failure = false) {
     const RequestStorageTimer sync(RequestStoragePhase::kSync);
     if (!inject_failure && FlushFileBuffers(handle) != 0) return;
@@ -274,7 +283,8 @@ void WriteAtomicTempFile(
     const std::filesystem::path& tmp_path,
     const AtomicFileProducer& produce,
     bool durable_sync,
-    bool enable_generic_failpoints) {
+    bool enable_generic_failpoints,
+    const char* temp_sync_failpoint) {
     OwnerOnlySecurity security(tmp_path);
     const std::wstring tmp_w = tmp_path.wstring();
     // CREATE_NEW (not CREATE_ALWAYS) so an existing name is an error rather than a
@@ -320,7 +330,8 @@ void WriteAtomicTempFile(
 
         if (durable_sync) {
             FlushHandleChecked(handle, tmp_path, "failed to flush temporary file", false,
-                enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE"));
+                (enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE")) ||
+                    (temp_sync_failpoint != nullptr && ConsumeFailpointEnv(temp_sync_failpoint)));
         }
 
         if (enable_generic_failpoints &&
@@ -475,7 +486,7 @@ void SyncDirectoryHandle(HANDLE handle, const std::filesystem::path& path, bool 
 }
 
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
-bool SyncFileAt(const std::filesystem::path& path, bool missing_ok, bool inject_failure) {
+bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -543,7 +554,7 @@ bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool in
 // failed close may still have released the descriptor (EINTR on Linux does),
 // and another thread may already own its number, so it is never closed
 // again; an interrupted close is reported like any other failure.
-void CloseFdChecked(int& fd, const std::filesystem::path& path, const char* action) {
+void CloseFdChecked(int& fd, NativeFilePath path, const char* action) {
     const int closing = std::exchange(fd, -1);
     int close_error = ::close(closing) == 0 ? 0 : errno;
     if (g_descriptor_close_observed.load(std::memory_order_acquire)) {
@@ -560,12 +571,12 @@ void CloseFdChecked(int& fd, const std::filesystem::path& path, const char* acti
     }
 }
 
-[[noreturn]] void ThrowFdSyncError(const char* action, const std::filesystem::path& path, int error, bool live) {
+[[noreturn]] void ThrowFdSyncError(const char* action, NativeFilePath path, int error, bool live) {
     if (live) ScopedDurabilitySync::Fail();
     throw SyncFailedError(BuildErrnoError(action, path, error), live && ScopedDurabilitySync::Current());
 }
 
-void SyncFdDurably(int fd, const std::filesystem::path& path, bool directory,
+void SyncFdDurably(int fd, NativeFilePath path, bool directory,
     bool live = false, bool inject_failure = false, bool sync_metadata = false) {
     const RequestStorageTimer sync(RequestStoragePhase::kSync);
 #ifdef CHUNKDB_FAILPOINTS
@@ -604,7 +615,8 @@ void WriteAtomicTempFile(
     const std::filesystem::path& tmp_path,
     const AtomicFileProducer& produce,
     bool durable_sync,
-    bool enable_generic_failpoints) {
+    bool enable_generic_failpoints,
+    const char* temp_sync_failpoint) {
     // O_EXCL: BuildAtomicTmpPath already makes the name unique per attempt, so an
     // existing name means either a stale artifact or a planted file — either way,
     // fail rather than silently truncate it. O_NOFOLLOW: never write through a
@@ -645,7 +657,8 @@ void WriteAtomicTempFile(
 
         if (durable_sync) {
             SyncFdDurably(fd, tmp_path, false, false,
-                enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE"));
+                (enable_generic_failpoints && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE")) ||
+                    (temp_sync_failpoint != nullptr && ConsumeFailpointEnv(temp_sync_failpoint)));
         }
 
         if (enable_generic_failpoints &&
@@ -788,7 +801,7 @@ std::error_code ExchangeDirectories(
 // drive to flush its cache as well (F_FULLFSYNC); plain fsync does not.
 namespace {
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
-bool SyncFileAt(const std::filesystem::path& path, bool missing_ok, bool inject_failure) {
+bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         const int open_error = errno;
@@ -893,8 +906,12 @@ void SyncOwnerDirectoryDescriptor(int fd, const std::filesystem::path& label, bo
 }
 #endif
 
+void SyncNativeFilePath(NativeFilePath path, bool inject_failure) {
+    if (SyncFileAt(path, false, inject_failure)) NoteFileSynced(path);
+}
+
 void SyncFilePath(const std::filesystem::path& path) {
-    if (SyncFileAt(path, false, false)) NoteFileSynced(path);
+    SyncNativeFilePath(path);
 }
 
 bool SyncFilePathIfPresent(const std::filesystem::path& path) {
@@ -915,7 +932,7 @@ bool SyncDirectoryPathIfPresent(const std::filesystem::path& path) {
 
 #ifdef CHUNKDB_FAILPOINTS
 void SyncFilePath(const std::filesystem::path& path, bool inject_failure) {
-    if (SyncFileAt(path, false, inject_failure)) NoteFileSynced(path);
+    SyncNativeFilePath(path, inject_failure);
 }
 
 bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failure) {

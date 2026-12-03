@@ -3,6 +3,7 @@
 // Usage: chunkdb_server_process_test <chunkdb_server>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -40,16 +41,25 @@
 #include "test_utils.hpp"
 
 #ifndef _WIN32
+#include "chunkdb/engine.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_activation_records.hpp"
+#include "login_helpers.hpp"
+#include "process_lock.hpp"
+#include "replication_catalog_replay.hpp"
+#include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "server_slots_test_utils.hpp"
 #include "store_manifest.hpp"
 #include "tls_test_utils.hpp"
 #include "txn_test_utils.hpp"
+#include "users.hpp"
 
 namespace {
+
+constexpr std::size_t kProcessWalGroupCommitUpdates = 100U;
 
 [[noreturn]] void ExecServer(const std::string& binary, std::vector<std::string> arguments) {
     // A stale bootstrap username must not affect a persisted registry.
@@ -272,7 +282,8 @@ class ServerProcess {
             assert(dup2(out, STDOUT_FILENO) >= 0);
             // The ready line naming the port is an INFO line.
             std::vector<std::string> arguments = {"--host", "127.0.0.1", "--port", "0", "--data-dir", dir,
-                "--log-level", "info", "--workers", "2", "--wal-group-commit-updates", "100"};
+                "--log-level", "info", "--workers", "2", "--wal-group-commit-updates",
+                std::to_string(kProcessWalGroupCommitUpdates)};
             arguments.insert(arguments.end(), options.begin(), options.end());
             ExecServer(binary, std::move(arguments));
         }
@@ -793,17 +804,29 @@ void TestTlsMinVersionFlag(const std::string& binary) {
 
 void TestReplicationTransport(const std::string& binary) {
     using namespace chunkdb;
+    constexpr std::string_view kReaderPassword = "reader-secret";
     test::ScopedTempDir dir("chunkdb-process-replication-transport");
     const auto data = dir.path() / "data";
     const auto log = dir.path() / "server.log";
     const auto roster = dir.path() / "roster";
     CatalogConfig config;
     config.data_dir = data;
+    config.default_options.wal_group_commit_updates = kProcessWalGroupCommitUpdates;
     {
-        TableCatalog seed(config);
-        (void)test::MakeUsers(data, "peer_a", "secret");
+        auto seed = std::make_shared<TableCatalog>(config);
+        const auto users = test::MakeUsers(data, "peer_a", "secret");
+        users->Create("reader", test::PrepareLoginVerifier(kReaderPassword, crypto::RandomBytes(16U),
+            scram::kMinIterations), false);
+        users->Grant("reader", "blocks", Right::kRead, 0U);
+        CommandEngine engine(EngineConfig{.require_auth = false}, seed);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        assert(engine.Execute(session, "CREATE TABLE blocks (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN blocks n = 42\r\n").starts_with(':'));
+        assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
     }
-    WriteFile(roster, "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(data) +
+    const auto genesis = PrintReplicationGenesis(data);
+    WriteFile(roster, "group a0123456789abcdef0123456789abcde\ngenesis " + genesis +
         "\nvoter a chunks://localhost:4242/ peer_a\n");
     const auto refuse_plaintext = [&] {
         // If the transport check regresses, this audit path still makes the
@@ -813,6 +836,27 @@ void TestReplicationTransport(const std::string& binary) {
         assert(reply.find("managed replication requires SCRAM authentication and a TLS listener") != std::string::npos);
     };
 #ifdef CHUNKDB_WITH_OPENSSL
+    const auto files_at_cut = [&] {
+        std::map<std::filesystem::path, std::optional<std::string>> files;
+        for (auto it = std::filesystem::recursive_directory_iterator(data);
+                it != std::filesystem::recursive_directory_iterator(); ++it) {
+            if (it->path().filename() == ".chunkdb.lock") {
+                it.disable_recursion_pending();
+                continue;
+            }
+            const auto name = it->path().lexically_relative(data);
+            if (name == kDataDirManifestFileName || name == kReplicationDirectoryLogName ||
+                name == kReplicationInventoryName) continue;
+            if (it->is_directory()) files.emplace(name, std::nullopt);
+            else {
+                assert(it->is_regular_file());
+                files.emplace(name, ReadFile(it->path()));
+            }
+        }
+        return files;
+    };
+    const auto seed_files = files_at_cut();
+    const auto seed_manifest = ReadFile(DataDirManifestPath(data));
     const auto cert = dir.path() / "cert.pem";
     const auto key = dir.path() / "key.pem";
     test::WriteTestTlsFiles(cert, key);
@@ -828,6 +872,23 @@ void TestReplicationTransport(const std::string& binary) {
         assert(!ReadFeatureActivationJournal(data) && !std::filesystem::exists(data / kReplicationGenesisFileName));
     }
     {
+        using namespace slot_socket_test;
+        ServerProcess reader(binary, data, {"--auth", "scram", "--read-only"});
+        Client client(reader.port());
+        ExpectType(client.LoginReply("reader", kReaderPassword), '%');
+        const Reply block{'*', "1", {{':', "42", {}}}};
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), block);
+        const auto refusal = RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
+            "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
+            "--tls-key", key.string(), "--audit-log", (dir.path() / "missing" / "audit.log").string()});
+        assert(refusal.find("replication serving lease is held") != std::string::npos);
+        assert(ReadFile(DataDirManifestPath(data)) == seed_manifest);
+        assert(!ReadFeatureActivationJournal(data) && !std::filesystem::exists(data / kReplicationGenesisFileName));
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), block);
+        const int status = reader.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    {
         txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", "1");
         (void)RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
             "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
@@ -838,9 +899,75 @@ void TestReplicationTransport(const std::string& binary) {
     refuse_plaintext();
     const auto after_refusal = *ReadDataDirManifest(data);
     assert(!after_refusal.replication_membership && ReadReplicationDecision(data, after_refusal));
+    const auto check_serving = [&](std::uint16_t port) {
+        using namespace slot_socket_test;
+        Client client(port, true);
+        const auto binding = client.ChannelBinding(scram::kTlsServerEndPoint);
+        assert(!binding.empty());
+        ExpectType(client.LoginReply("peer_a", "secret", scram::kTlsServerEndPoint, binding), '%');
+        const auto group = client.Command("SHOW REPLICATION GROUP");
+        assert(Field(group, "state").value == "bootstrapped" && Field(group, "member_id").value == "a");
+        assert(Field(group, "genesis").value == genesis && Boolean(Field(group, "writes_fenced")));
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), {'*', "1", {{':', "42", {}}}});
+        const auto fenced = client.Command("SET BLOCK 0 0 IN blocks n = 43");
+        assert(fenced.type == '-' && fenced.value.find("replication_fenced") != std::string::npos);
+    };
+    const std::vector<std::string> tls_options{"--listen-uri", "chunks://127.0.0.1:0/",
+        "--tls-cert", cert.string(), "--tls-key", key.string()};
     {
-        ServerProcess managed(binary, data, {"--listen-uri", "chunks://127.0.0.1:0/",
-            "--tls-cert", cert.string(), "--tls-key", key.string()});
+        ServerProcess managed(binary, data, tls_options);
+        check_serving(managed.port());
+        managed.Kill();
+    }
+    assert(files_at_cut() == seed_files);
+    const auto published_manifest = ReadFile(DataDirManifestPath(data));
+    const auto published_log = ReadFile(data / kReplicationDirectoryLogName);
+    const auto published_inventory = ReadFile(data / kReplicationInventoryName);
+    {
+        ServerProcess managed(binary, data, tls_options);
+        check_serving(managed.port());
+        const int status = managed.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    assert(files_at_cut() == seed_files);
+    assert(ReadFile(DataDirManifestPath(data)) == published_manifest);
+    assert(ReadFile(data / kReplicationDirectoryLogName) == published_log);
+    assert(ReadFile(data / kReplicationInventoryName) == published_inventory);
+    auto baseline = *ReadDataDirManifest(data);
+    baseline.features.incompat &= ~kFeatureQuorumFailover;
+    baseline.replication_membership.reset();
+    baseline.replication_log_required = false;
+    const auto normalized = SerializeDataDirManifest(baseline);
+    assert(std::string(normalized.begin(), normalized.end()) == seed_manifest);
+    {
+        const ProcessLock lock(data);
+        const auto manifest = ReadDataDirManifest(data).value();
+        const auto before_users = ReadUsersFileImage(data).value();
+        auto users = DecodeUsers(before_users);
+        ApplyGrant(users.users.at("reader"), "blocks", Right::kRead, 0U, /*revoke=*/true);
+        const auto before_catalog = ReadCatalogRevision(data).value();
+        auto after_catalog = before_catalog;
+        ++after_catalog.revision;
+        const std::array entries{DirectoryLogEntry{{1U, 1U}, EncodeManagedCatalogEntry({
+            .before_users = crypto::Sha256Of(before_users), .before_catalog = before_catalog,
+            .after_catalog = after_catalog, .after_users = EncodeUsers(users),
+        })}};
+        auto history = ReplicationDirectoryLog::Read(data, manifest, std::nullopt).value();
+        assert(history.Append({}, entries, 1U) == entries.back().position);
+    }
+    {
+        using namespace slot_socket_test;
+        ServerProcess managed(binary, data, tls_options);
+        Client client(managed.port(), true);
+        const auto binding = client.ChannelBinding(scram::kTlsServerEndPoint);
+        ExpectType(client.LoginReply("reader", kReaderPassword, scram::kTlsServerEndPoint, binding), '%');
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"),
+            {'-', "ERR NO_TABLE reason=no_table table 'blocks' does not exist; use SHOW TABLES to list accessible tables", {}});
+        const auto refusal = RunToExit(binary, dir.path() / "reader-refused.log",
+            {"--data-dir", data.string(), "--auth", "scram", "--read-only", "--audit-log",
+                (dir.path() / "missing" / "audit.log").string()});
+        assert(refusal.find("replication serving lease is held") != std::string::npos);
+        check_serving(managed.port());
         const int status = managed.Terminate();
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
@@ -858,6 +985,173 @@ void TestReplicationTransport(const std::string& binary) {
     refuse_plaintext();
     assert(ReadDataDirManifest(data).value().replication_membership == published);
 }
+
+#ifdef CHUNKDB_WITH_OPENSSL
+void TestReplicationLogFetch(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    test::ScopedTempDir dir("chunkdb-process-replication-fetch");
+    const auto data = dir.path() / "data";
+    const auto roster = dir.path() / "roster";
+    const auto cert = dir.path() / "cert.pem";
+    const auto key = dir.path() / "key.pem";
+    constexpr std::string_view group_id = "a0123456789abcdef0123456789abcde";
+    CatalogConfig config;
+    config.data_dir = data;
+    {
+        TableCatalog catalog(config);
+        const auto users = test::MakeUsers(data, "peer_a", "secret");
+        users->Create("peer_b", test::PrepareLoginVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations),
+            false);
+    }
+    const auto genesis = PrintReplicationGenesis(data);
+    WriteFile(roster, "group " + std::string(group_id) + "\ngenesis " + genesis +
+        "\nvoter a chunks://localhost:4242/ peer_a\nvoter b chunks://localhost:4243/ peer_b\n");
+    config.replication_bootstrap = roster;
+    config.replication_member = "a";
+    const auto roster_digest = [&] {
+        TableCatalog catalog(config);
+        return catalog.replication_group()->roster_digest;
+    }();
+    test::WriteTestTlsFiles(cert, key);
+    const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
+        "--tls-cert", cert.string(), "--tls-key", key.string()};
+    const auto manifest = ReadDataDirManifest(data).value();
+    const auto log_path = data / kReplicationDirectoryLogName;
+    const auto write_batch = [&](DirectoryLogPosition previous, std::span<const DirectoryLogEntry> entries,
+                                 std::uint64_t commit) {
+        const ProcessLock owner(data);
+        const ProcessLock serving(data, ProcessLock::Mode::kServingManaged);
+        auto log = ReplicationDirectoryLog::Read(data, manifest, std::nullopt).value();
+        const auto matched = log.Append(previous, entries, commit);
+        assert(matched == (entries.empty() ? previous : entries.back().position));
+    };
+    const auto original_users = ReadUsersFileImage(data).value();
+    auto before_users = crypto::Sha256Of(original_users);
+    auto catalog = ReadCatalogRevision(data).value();
+    const auto entry = [&](DirectoryLogPosition position, const std::vector<std::uint8_t>& users) {
+        auto after = catalog;
+        ++after.revision;
+        auto payload = EncodeManagedCatalogEntry({
+            .before_users = before_users, .before_catalog = catalog, .after_catalog = after, .after_users = users,
+        });
+        catalog = after;
+        before_users = crypto::Sha256Of(users);
+        return DirectoryLogEntry{position, std::move(payload)};
+    };
+    auto large_users = DecodeUsers(original_users);
+    for (std::size_t i = 0; i < 1100U; ++i)
+        ApplyGrant(large_users.users.at("peer_b"), "future_table_for_peer_fetch_" + std::to_string(i),
+            Right::kRead, 0U, false);
+    const std::array initial{entry({1U, 1U}, EncodeUsers(large_users)), entry({1U, 2U}, original_users),
+        DirectoryLogEntry{{1U, 3U}, {0xffU}}};
+    assert(initial.front().payload.size() > kReplicationFetchBytes);
+    write_batch({}, initial, 2U);
+    const auto initial_log = ReadFile(log_path);
+    const auto admit = [&](Client& peer, std::string_view group, std::string_view peer_genesis) {
+        return peer.Command("REPLICATION HELLO '" + std::string(group) + "' 'b' '" + std::string(peer_genesis) +
+            "' '" + roster_digest + "'");
+    };
+    const auto admit_fetch_peer = [&](Client& peer) {
+        const auto greeting = admit(peer, group_id, genesis);
+        assert(Field(greeting, "member_id").value == "a");
+        assert(Boolean(Field(greeting, "log_fetch")));
+    };
+    const auto login = [&](Client& client, std::string_view who) {
+        ExpectType(client.LoginReply(who, "secret", scram::kTlsServerEndPoint,
+            client.ChannelBinding(scram::kTlsServerEndPoint)), '%');
+    };
+    const auto check_entry = [&](const Reply& reply, const DirectoryLogEntry& expected, std::size_t offset,
+                                 std::uint64_t commit) {
+        assert(Field(reply, "state").value == "entry");
+        assert(Number(Field(reply, "commit_index")) == commit);
+        assert(Number(Field(reply, "entry_term")) == expected.position.term);
+        assert(Number(Field(reply, "entry_index")) == expected.position.index);
+        assert(Number(Field(reply, "entry_size")) == expected.payload.size());
+        assert(Number(Field(reply, "offset")) == offset);
+        const std::string_view payload(reinterpret_cast<const char*>(expected.payload.data()), expected.payload.size());
+        const auto& fragment = Field(reply, "data");
+        ExpectType(fragment, '$');
+        assert(fragment.value == payload.substr(offset, kReplicationFetchBytes));
+    };
+    {
+        ServerProcess source(binary, data, options);
+        Client ordinary(source.port(), true);
+        login(ordinary, "peer_a");
+        ExpectSameReply(ordinary.Command("REPLICATION FETCH 0 0"),
+            {'-', "ERR AUTH_FAILED reason=peer_required directory log fetch requires an admitted peer", {}});
+        Client peer(source.port(), true);
+        login(peer, "peer_b");
+        const auto foreign_genesis = admit(peer, group_id, std::string(64U, '1'));
+        assert(foreign_genesis.type == '-' && foreign_genesis.value.find("reason=peer_mismatch") != std::string::npos);
+        const auto foreign_group = admit(peer, std::string(32U, '1'), genesis);
+        assert(foreign_group.type == '-' && foreign_group.value.find("reason=peer_mismatch") != std::string::npos);
+        const auto refused = peer.Command("REPLICATION FETCH 0 0");
+        assert(refused.type == '-' && refused.value.find("reason=peer_required") != std::string::npos);
+        admit_fetch_peer(peer);
+        const auto fenced = peer.Command("SHOW TABLES");
+        assert(fenced.type == '-' && fenced.value.find("reason=peer_connection") != std::string::npos);
+        check_entry(peer.Command("REPLICATION FETCH 0 0"), initial.front(), 0U, 2U);
+        const auto invalid = peer.Command("REPLICATION FETCH 0 0 OFFSET " + std::to_string(initial.front().payload.size()));
+        assert(invalid.type == '-' && invalid.value.find("reason=replication_offset") != std::string::npos);
+        source.Kill();
+    }
+    {
+        ServerProcess restarted(binary, data, options);
+        Client peer(restarted.port(), true);
+        login(peer, "peer_b");
+        admit_fetch_peer(peer);
+        check_entry(peer.Command("REPLICATION FETCH 0 0"), initial.front(), 0U, 2U);
+        check_entry(peer.Command("REPLICATION FETCH 0 0 OFFSET " + std::to_string(kReplicationFetchBytes)),
+            initial.front(), kReplicationFetchBytes, 2U);
+        check_entry(peer.Command("REPLICATION FETCH 1 1"), initial[1U], 0U, 2U);
+        const auto caught_up = peer.Command("REPLICATION FETCH 1 2");
+        assert(Field(caught_up, "state").value == "caught_up" && Number(Field(caught_up, "commit_index")) == 2U);
+        assert(Field(peer.Command("REPLICATION FETCH 1 3"), "state").value == "no_match");
+        assert(Field(peer.Command("REPLICATION FETCH 0 2"), "state").value == "no_match");
+    }
+    assert(ReadFile(log_path) == initial_log);
+
+    std::vector<DirectoryLogEntry> suffix;
+    for (std::uint64_t index = 3U; index <= 65U; ++index) suffix.push_back(entry({2U, index}, original_users));
+    const DirectoryLogPosition base{2U, 64U};
+    write_batch({1U, 2U}, suffix, base.index - 1U);
+    {
+        // Leave just the last entry for the child to replay before it compacts.
+        const ProcessLock owner(data);
+        const ProcessLock serving(data, ProcessLock::Mode::kServingManaged);
+        auto log = ReplicationDirectoryLog::Read(data, manifest, std::nullopt).value();
+        log.Confirm();
+        (void)ReplayManagedCatalog(data, manifest, log);
+        assert(log.applied() == base.index - 1U && log.snapshot().entry.position == DirectoryLogPosition{});
+        assert(log.Append(base, {}, base.index) == base);
+    }
+    const auto check_compacted_base = [&](Client& peer, std::uint64_t commit) {
+        const auto snapshot = peer.Command("REPLICATION FETCH 1 2");
+        assert(Field(snapshot, "state").value == "snapshot_required");
+        assert(Number(Field(snapshot, "base_index")) == base.index && Number(Field(snapshot, "base_term")) == base.term);
+        assert(Number(Field(snapshot, "commit_index")) == commit);
+    };
+    {
+        ServerProcess compacting(binary, data, options);
+        assert(ReplicationDirectoryLog::Read(data, manifest, std::nullopt)->snapshot().entry.position == base);
+        Client peer(compacting.port(), true);
+        login(peer, "peer_b");
+        admit_fetch_peer(peer);
+        check_compacted_base(peer, base.index);
+    }
+    write_batch(suffix.back().position, {}, 65U);
+    {
+        ServerProcess compacted(binary, data, options);
+        Client peer(compacted.port(), true);
+        login(peer, "peer_b");
+        admit_fetch_peer(peer);
+        check_compacted_base(peer, 65U);
+        check_entry(peer.Command("REPLICATION FETCH 2 64"), suffix.back(), 0U, 65U);
+        assert(Field(peer.Command("REPLICATION FETCH 2 65"), "state").value == "caught_up");
+    }
+}
+#endif
 
 void TestPersistedUsersIgnoreBootstrap(const std::string& binary) {
     chunkdb::test::ScopedTempDir dir("chunkdb-process-bootstrap");
@@ -1038,7 +1332,7 @@ void TestReadOnlyNextToWriter(const std::string& binary) {
     assert(Command(reader.port(), "GET BLOCK 0 0 FROM default") == Bits(0xf0, 0xf0));
     assert(Command(reader.port(), "GET BLOCK 4 4 FROM default") == Bits(0x01, 0x00));
 
-    // The reader holds no lock: the writer stops and starts again beside it.
+    // The reader holds no writer lock: the writer stops and starts again beside it.
     const int status = writer->Terminate();
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(Command(reader.port(), "GET BLOCK 0 0 FROM default") == Bits(0xf0, 0xf0));
@@ -1616,6 +1910,9 @@ int main(int argc, char** argv) {
     TestAuditLogReopensOnHangup(argv[1]);
     TestTlsMinVersionFlag(argv[1]);
     TestReplicationTransport(argv[1]);
+#ifdef CHUNKDB_WITH_OPENSSL
+    TestReplicationLogFetch(argv[1]);
+#endif
     TestTlsReloadsOnHangup(argv[1]);
     TestUnsignedNumericFlags(argv[1]);
     if (argc == 3) {

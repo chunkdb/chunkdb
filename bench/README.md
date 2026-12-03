@@ -1,11 +1,27 @@
 # Protocol benchmark
 
+After [configuring a source build](../docs/INSTALL.md#build-from-source), build the benchmark targets used by the examples on this page:
+
+```sh
+cmake --build build --config Release --target chunkdb_server_bench chunkdb_bench \
+  chunkdb_large_world_bench chunkdb_maintenance_bench
+```
+
+Run a local protocol benchmark:
+
+```sh
+./build/chunkdb_server_bench --server-mode spawn --port 0 --tests ping,set,get --requests 5000
+```
+
 `chunkdb_server_bench --help` lists workload, connection and reporting options.
 Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for compiled-in test failure injection, and `commit_time_mode` (`wall-clock` or `constant`). For an external server, the two modes are `"unknown"` and `failpoints` is `null`.
 `--password-file` reads a password from the first line, accepting LF or CRLF endings and requiring a nonempty value.
 
 - With `--server-mode spawn`, `--chunk-blocks N` (1–1024, default 16) sets both chunk dimensions of `default`, and `--block-bits M` (1–65535, default 16) sets the width of its single `bits(M)` column.
 - The fixed chunk payload, `ceil(N * N * M / 8)` bytes, must fit in 64 MiB.
+- `--create-default` creates a `bits(16)` table with 16 × 16 chunks on a fresh external server before the timed workloads.
+- `--request-gap-ms N` puts a gap of at least N milliseconds between each client's validated reply and next depth-one request. The gap counts toward wall time and falls outside the latency sample.
+- An external `chunks://` URI uses TLS 1.3 and requires `--tls-ca-file PEM` to verify the certificate and endpoint name. Use depth one without burst, receive spin, watches or takeover.
 - In spawn mode, a `SET BLOCK` write uses a packed binary parameter when the inline bits literal would exceed the request-line limit.
 - `--with none|version|schema|both` defaults to `none`; GET BLOCK gets selected metadata, GET AREA gets schema metadata with `schema` or `both`, and GET CHUNK stays unchanged.
 - `--watch <table>[:N][:slots]` starts N subscriptions (default 1) after each untimed grid fill and consumes pushes through UNWATCH completion. With `slots`, each subscription creates a uniquely named durable slot, acknowledges what it reads, and counts its initial schema push in `watch_other`. A fresh connection drops the slots after the watchers close.
@@ -31,8 +47,13 @@ Report-only results add `response_bytes`, `metadata_envelopes`, `watch_bytes`, `
 Metadata or watches also add `enabled_config` with `report_only`, `with`, `watch` and `watch_mode`.
 In `measure` mode, `enabled_config` adds `watch_delivery`, and each result adds `watchers`, one entry per watch with `index`, `slot`, `events`, `changes`, `chunks`, `progress`, `other`, `resyncs`, `bytes`, `lag_revisions_at_end`, `catch_up_s` and `slot_create_ms`.
 An ordinary watch that falls behind its share of the feed buffer gets a resync and skips the changes before it; `resyncs` counts those, so `changes` can be lower than the writes.
-A drain in `measure` mode waits while pushes arrive and fails after `--io-timeout-ms` without one; a slot watch receives changes only up to the durable frontier, which the server advances every `--slot-sync-ms`, so its catch-up includes that wait.
-`lag_revisions_at_end` is the write frontier minus the watch position when the last write replied, and `catch_up_s` is the time from then until the watch reached the frontier; revisions can have gaps, so lag counts revisions, not changes.
+A drain in `measure` mode waits while pushes arrive and fails after `--io-timeout-ms` without one. Slot catch-up includes the wait for the table worker to publish its [durable frontier](../docs/durability/slot-handoffs.md#durable-slot-frontier).
+`lag_revisions_at_end` is the write frontier minus the watch position sampled after the request workers finish. `catch_up_s` measures how long it took the watch to first reach that frontier after the workers finished. Lag counts revision numbers, including gaps.
+For ordinary, unfiltered watches without a slot, commit lag measures the time from the server commit timestamp to watch validation. Use a wall-clock build and run client and server on the same host. Legacy pushes and missing, zero or future timestamps do not count toward `commit_lag_samples`. The first `--requests` samples of each watch (at least one) are retained for exact percentiles using the same interpolation as send lag. `commit_lag_percentile_samples` reports how many values contributed to p50 and p99 if the run had additional changes.
+`--track-write-delivery` tags timed writes in pipeline-depth-one runs. Use it with one unfiltered subscription, `--watch default --watch-delivery measure` or `--watch default:1:slots --watch-delivery measure`, or without a watch for a matched rate control. The spawned server uses a fresh store with write tags enabled by default. For an external run, use a dedicated `default` table with `write_tags` enabled. A slot run also needs `feed_slots` enabled on the table.
+Each tracked watch adds `write_delivery` with `expected_changes`, `matched_changes`, `send_lag_samples`, `send_lag_p50_ms` and `send_lag_p99_ms`. The expected count uses distinct successful write reply revisions above the watch's starting position, so repeated versions from no-ops count once. A push must match both the request tag and its reply revision. The latency starts immediately before the tagged request's socket send and ends when the benchmark processes the push. The tracking records are bounded by `--requests` and use the benchmark's steady clock.
+In spawn mode, add `--watch-stage-timing` to a tracked ordinary watch without a slot for `write_delivery.stages`. It reports sample counts and p50 and p99 in microseconds for write reply, the sender's completed revision cut, decode, push encoding, ring publication, feed I/O queueing, socket write, socket receive, and push observation. Stage values can be negative where operations overlap. Use the stage sample counts to check coverage and compare with a run without stage timing to check its cost.
+The [single-subscriber lag budget](../CONTRIBUTING.md#single-subscriber-lag) checks these measurements at full write rate.
 Takeover adds `report_only`, `ownership_cycles`, `ownership_cycles_s`, `latency_unit="ownership_cycle"` and `acks_sent=0`; `throughput_req_s` counts HELLO/WATCH requests plus AUTH when logging in, and `throughput_blocks_s` is zero.
 Compare matching workload settings and retain absolute requests/s, blocks/s and p50/p99 with the run count and configuration.
 
@@ -46,6 +67,11 @@ The `maintenance_threads_*` subset reports the count, CPU and runnable wait time
 Process and thread counters include the server in spawn mode and cover the benchmark client process in external mode.
 On Linux, `machine_cpu_*`, `psi_*`, `vm_*`, `mem_*` and `disk_<device>_*` cover the host running the benchmark, with disk counters reported for devices with activity in the window.
 `engine_*` covers the spawned store's checkpoints, evictions, WAL batch flushes and barriers, completed foreground and background version clock ceiling writes and their time, and the time each writer spent obtaining a ceiling at the limit, including failed attempts.
+`engine_wal_writes_per_flush` divides the completed `SET BLOCK` and `SET CHUNK` requests by the change in `engine_wal_batch_flushes` during the same window. This counts successful no-op writes as requests and uses logical WAL batch flushes as the denominator. Linux device cache flushes are reported separately as `disk_<device>_flushes`. The ratio is omitted if the run is incomplete, engine counters are unavailable or no WAL batches were flushed.
+`engine_wal_changed_writes_per_sync` divides the mutations whose ordinary WAL batches reached durability (`engine_wal_batch_synced_updates`) by their durability operations (`engine_wal_batch_syncs`). One operation covers a native WAL file sync and any required new-file directory sync, or one shared redo group containing an ordinary write. The counters exclude coverage-only groups, unsynced appends, barriers syncing previously appended WAL bytes, transaction appends and checkpoint image syncs. No-op requests contribute no mutations. The ratio is omitted when engine counters are unavailable or no counted sync completed.
+
+Spawned `fsync-wal` benchmarks use native WAL by default. Pass `--shared-durability-log` to measure the shared log. With `--system-stats`, add `--wal-durability-timing` to report successful ordinary sync calls and total sync time, plus shared groups, writes, append time, queue wait and bytes. Use separate runs for these diagnostics so the timing clock reads stay outside the throughput comparison. [Counter definitions and paired commands](../docs/design/WAL_FLUSH_SHARING.md#remeasurement)
+
 Spawned runs with `--system-stats` time checkpoint attempts using `engine_inline_checkpoint_s` and `engine_background_checkpoint_s`. The latter counts work using the maintenance checkpoint path. `engine_background_checkpoint_attempts` counts attempts when they start and `engine_background_checkpoints` counts successful completions. `engine_checkpoint_publish_wait_s` is the time those attempts spent acquiring the publication lock.
 `engine_wal_batch_flush_s` measures nonempty batch drains and includes `engine_wal_batch_append_s`, which covers writing and flushing bytes through stdio or the Windows file stream before any requested durability sync. Times sum across threads, include failed attempts and are charged when each phase ends.
 `requests_over_100ms` counts requests of 100 ms or more, and `requests_over_100ms_s` sums their latencies.
@@ -55,7 +81,9 @@ Spawned runs with `--system-stats` time checkpoint attempts using `engine_inline
 The process window covers measured worker launch through join, or the timed ownership cycles in takeover.
 `client_cpu_s` covers measured workers through validation of their final replies, or the benchmark thread during takeover cycles.
 `watch_cpu_s` covers watch-reader threads from their start after WATCH acceptance through UNWATCH completion, including any drain after the timed scenario.
-Unavailable counter samples contribute zero, including `context_switches` on Windows.
+`watch_drain_process_s` measures process CPU from measured worker join through the watch drain. In spawn mode, both process CPU windows include the server and benchmark threads.
+Slot runs with `--system-stats --watch-delivery measure` report per-watch reader readiness, parsing and ACK timings. Spawned runs also report the server's replay, credit, scheduling and socket counters for each slot. Server counters prefixed with `drain_` start at the end of the timed write or read phase and continue through UNWATCH.
+Unavailable counter samples contribute zero, including `context_switches` on Windows. The drain field appears when the process CPU sampler measured both ends of that window.
 The process total includes benchmark overhead and any failed-login client work during the timed window.
 When both flags are enabled, the CPU fields stay at the result's top level, and process CPU includes the `--system-stats` sampler's work during that window.
 
@@ -96,17 +124,26 @@ Compare it with the same command without `--archive-dir`, with matching `--durab
 
 ## Variable growth after a transaction
 
-For the block-rebase budget comparison, add a paired plain `SET BLOCK` case after a transaction has installed a variable section. The fixed-column workloads do not grow that storage.
+Measure variable buffer growth with a plain `SET BLOCK` after a transaction has installed a variable section.
 
-Use the same relaxed-mode settings and sample coordinates on both builds. In an untimed pass, create a table with `CHUNK 1 x 1` and columns `n u8, note text(4096) NULL`, seed each sampled chunk with `note = 'x'`, then change each sampled note to `'y'` in transactions within the written-chunk limit. Keep the sampled cohort resident and finish setup before timing. Use fresh chunks in each trial so the setup leaves a small variable buffer.
+Use relaxed durability. Before timing each trial, create a table with `CHUNK 1 x 1` and columns `n u8, note text(4096) NULL`. Seed fresh chunks with `note = 'x'`, then change each sampled note to `'y'` in transactions within the written-chunk limit. Keep the sampled chunks resident.
 
-Time one ordinary `SET BLOCK` per sampled chunk that replaces the note with a 4096-byte value, and validate every reply. Each sampled write grows the encoded variable buffer. Run the same paired repetitions and report requests/s and p50/p99 alongside the fixed-column cases.
+Time one ordinary `SET BLOCK` per sampled chunk that replaces the note with a 4096-byte value, and validate every reply. Each sampled write grows the encoded variable buffer. Repeat with the same coordinates and settings. Report requests/s, p50 and p99 latency, and the repeat count.
 
 After a rebase, that growth updates the buffer policy's byte bookkeeping and takes atomic references when allocating and when freeing a policy-backed buffer. The transaction account has already been released.
 
 ## Local benchmarks
 
 `chunkdb_bench`, `chunkdb_large_world_bench` and `chunkdb_chunk_map_bench` create a private workspace under `--data-dir PATH`, which defaults to the system temporary directory. On POSIX the parent must be owned by the running user or root, and a parent writable by other users must have the sticky bit. Windows workspaces use a protected owner-only ACL.
+
+Run `./build/chunkdb_bench --ops 20000` for direct storage scenarios. To measure steady-state sparse writes, run:
+
+```sh
+./build/chunkdb_large_world_bench --scenario sparse-writes --cache 16384 --chunks 5000 \
+  --threads 1 --repeats 5 --durability relaxed
+```
+
+The cache fill is outside the measured window. Compare `ops_s`, `ms_per_eviction`, and the actual eviction count across runs with the same cache, chunk, thread, and durability settings. Use `--scenario scan-pages` for per-page scan latency.
 
 Each store directory is checked and cleaned independently. The outer workspace is removed only when empty, so a replaced run directory is preserved. Pass `--keep-data` to retain the workspace at the reported path. `chunkdb_bench` places the raw and typed stores inside that workspace.
 
@@ -116,11 +153,36 @@ For `chunkdb_large_world_bench --scenario sparse-writes`, `--system-stats` suppo
 
 On Linux, every writer samples itself at both boundaries of its write loop. `writer_cpu_s` sums thread CPU-clock time for the writers counted in `writers_measured`. When scheduler accounting is enabled and readable at both boundaries for all sampled writers, `writer_runqueue_s` and `writer_off_cpu_s` report runnable delay and the remaining elapsed sample time after subtracting CPU time and runnable delay. `writer_sampling_skew_ms` reports the longest boundary sample across those writers, including time spent reading counters. A long sample can affect the residual. `writer_blkio_s` is available with task delay accounting and can overlap off-CPU time. Unavailable writer counters are omitted. The inherited `threads_*` totals cover threads present at both process snapshots. On other platforms use the available process and engine counters.
 
-The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record. See the [writer scaling investigation](../docs/releases/PERFORMANCE_HISTORY.md#writer-scaling-investigation-326) for commands and interpretation.
+The sampler and writer boundary reads add overhead to an instrumented run. Keep uninstrumented repeats for the throughput record.
 
 In `sparse-writes`, `wal_streams_after_warmup` counts the pooled WAL streams open at the warm-up boundary. Use `--max-open-wal-streams N` to change the pool cap for this scenario. Large-world CSV output sends diagnostics to stderr.
 
 On Linux, `--profile-warmup` writes a baseline and warm profile as `HEAPPROFILE.run-N.baseline.heap` and `HEAPPROFILE.run-N.warm.heap` using the configured `HEAPPROFILE` prefix and preloaded gperftools `libtcmalloc`. `--warmup-memory-details` reports anonymous, file-backed and shared RSS on stderr. With the stock glibc allocator, `--trim-warmup` adds an RSS sample after asking glibc to return free heap pages. [Paired measurement commands](../docs/design/RESIDENT_CHUNK_MEMORY.md#reproduce-and-attribute)
+
+### Resident chunk heap
+
+Build the counting executable from the same large-world benchmark source. The stock `chunkdb_large_world_bench` target uses the regular allocator for timing and RSS runs.
+
+```sh
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
+cmake --build build-bench --target chunkdb_large_world_heap_bench
+./build-bench/chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
+  --cache 16384 --repeats 1 --durability relaxed --data-dir "$EXT4_PARENT"
+./build-bench/chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
+  --cache 16384 --repeats 1 --durability fsync-wal --data-dir "$EXT4_PARENT"
+```
+
+Set `EXT4_PARENT` to the same existing writable directory on the measured filesystem for both commands. Use the same descriptor limit. Repeat the fsync-wal run with `--max-open-wal-streams 1` to see how much of the measured heap follows the stream cap.
+
+`--heap-accounting` fills the cache with one sparse write per chunk on the caller thread. Each repeat emits one JSON object on stdout with `baseline` after opening an empty store, `after_load` after loading `--cache N` chunks, and `after_checkpoint` after checkpointing each of those chunks with the store still open. Each sample includes the resident chunk, open WAL stream and completed checkpoint counts. The flag replaces the timed write window and its output options. It rejects `--chunks`, `--threads` and `--trim-warmup`. Logs go to stderr.
+
+`live_heap_bytes` sums the requested sizes of live C++ `operator new` allocations originating on the workload thread during the heap runs. `live_allocations` counts those outstanding allocations and `total_allocations` counts successful allocations since the benchmark began counting, across all repeats. A free on any thread removes the tracked allocation from the live counters. Allocations originating on background threads, such as writer heartbeat refreshes, are excluded.
+
+`live_heap_bytes_per_chunk` subtracts the baseline live bytes and divides by the sample's resident chunk count. The baseline ratio is `null` because the cache is empty. Checkpoint ratios still use the empty-store baseline.
+
+Each sample also includes `by_tag` with the same heap counters. `wal_path` covers allocations made by `ChunkWalPath` and overflow storage for long native flush paths. `wal_stream_pool` covers pooled stream objects and their map and LRU storage, and `wal_parent_cache` covers the WAL parent-directory sets. `other` covers all remaining C++ allocations. The per-chunk value for each tag subtracts that tag's own baseline. The tags are compiled into the heap benchmark alone.
+
+The counters exclude allocator bookkeeping, freed heap pages, file mappings and direct C allocations such as POSIX stdio buffers. Use the stock benchmark's RSS and external profiles to account for those costs. [Resident chunk memory inventory](../docs/design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
 
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
 
@@ -141,4 +203,3 @@ Each JSON row records the request count, write duration, writes per second and t
 It also records p50, p99 and maximum milliseconds of the dirty and idle barriers.
 Linux rows also report process threads and resident bytes after the write window, and threads and peak resident bytes after the barriers; other platforms report `null` for those counters.
 Table creation, initial population and the initial barrier are outside the measured windows.
-The same driver can compile against baseline public headers; `maintenance_workers: 0` identifies the earlier per-table scheduling model.

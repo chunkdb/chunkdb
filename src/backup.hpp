@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -20,6 +21,8 @@
 namespace chunkdb {
 
 class SharedFileInput;
+class SharedFileHandle;
+struct StatementLogInfo;
 
 inline constexpr std::string_view kBackupMarkerName = "chunkdb.backup";
 inline constexpr std::string_view kBackupIncompleteName = ".chunkdb.backup.incomplete";
@@ -72,12 +75,21 @@ struct BackupResult {
     std::uint64_t bytes = 0;
     std::vector<BackupSkippedChunk> skipped{};
 };
-// Each call supplies one bounded container fragment; the last is its trailer.
-using BackupStreamWrite = std::function<void(std::span<const std::uint8_t>, bool last)>;
+struct BackupStreamFragment {
+    std::span<const std::uint8_t> bytes{};
+    bool last = false;
+};
+class BackupStreamSource {
+  public:
+    virtual ~BackupStreamSource() = default;
+    // The fragment remains valid until the next call or destruction.
+    virtual BackupStreamFragment Next() = 0;
+};
 class BackupStreamTransport {
   public:
     virtual ~BackupStreamTransport() = default;
-    virtual void Run(const std::function<void(const BackupStreamWrite&)>& produce) = 0;
+    virtual void Prepare(const std::function<std::unique_ptr<BackupStreamSource>()>& prepare) = 0;
+    virtual bool DeferCompletion(std::chrono::steady_clock::time_point started, StatementLogInfo&& info) = 0;
 };
 using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::uint64_t copied_bytes,
     std::uint64_t total_files, std::uint64_t total_bytes)>;
@@ -85,11 +97,13 @@ using BackupCopyProgress = std::function<void(std::uint64_t copied_files, std::u
 struct BackupTestHook {
     // kWaitingForCompletion runs under the producer wait mutex. A producer
     // clearing its bound may need that mutex to exit its write scope.
+    // kAfterCopySourceOpen passes the relative file path instead of a table name.
     enum class Point { kBeforeTargetCreate, kBeforeCopyCreate, kBeforeStagingCreate, kAfterTargetGuard, kBeforeTablePin, kBeforeLargeChunkPin, kBeforeMaintenanceWait, kAfterCut, kWaitingForCompletion, kAfterFlush, kAfterPin, kBeforeCopy, kAfterCopy, kBeforePublish, kBeforeWalReplayRead, kAfterTargetValidation, kBeforeSourceDirectoryOpen,
         kBeforeRestoreManifestRead, kAfterRestoreGuardRemoval, kAfterStartupGuardCheck, kBeforeRestoreCleanupMove,
-        kAfterArchiveTableList };
+        kAfterArchiveTableList, kAfterCopySourceOpen };
     virtual ~BackupTestHook() = default;
     virtual void Run(Point point, std::string_view table, std::uint64_t revision) = 0;
+    virtual void StreamStagingCleanupAttempt(const std::filesystem::path&) noexcept {}
 };
 #ifdef CHUNKDB_FAILPOINTS
 void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept;
@@ -109,8 +123,8 @@ struct BackupOptions {
 };
 struct BackupStreamRequest {
     BackupCancel cancelled{};
-    BackupStreamWrite write{};
     BackupCopyProgress progress{};
+    BackupCancel shutdown{};
 };
 class BackupBusyError : public std::runtime_error {
   public:
@@ -170,9 +184,12 @@ void RequireNotBackupDirectory(const std::filesystem::path& path, AccessMode acc
     const std::filesystem::path& relative_path, const BackupCancel& cancelled = {});
 // Copies exactly size bytes in bounded blocks and returns their inventory.
 // The source may grow afterwards; shortening its required prefix is damage.
+using BackupFileProducer = std::function<void(SharedFileHandle&,
+    const std::function<void(std::span<const std::uint8_t>)>&)>;
 [[nodiscard]] BackupFileRecord CopyBackupFile(const std::filesystem::path& source,
     const std::filesystem::path& root, const std::filesystem::path& relative_path,
-    std::uint64_t size, const BackupCancel& cancelled = {}, BackupTestHook* hook = nullptr);
+    std::uint64_t size, const BackupCancel& cancelled = {}, BackupTestHook* hook = nullptr,
+    const BackupFileProducer& produce = {});
 // Reads only a pinned prefix, permitting replacement of its live name.
 [[nodiscard]] std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source,
     std::uint64_t size, const BackupCancel& cancelled = {});
@@ -205,8 +222,8 @@ void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::p
 // Offline extraction helper; the caller already checked the destination.
 void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& target);
 // The source is a private, validated copy with exactly this inventory.
-void WriteBackupStream(const std::filesystem::path& root, const BackupRecord& record,
-    const BackupCancel& cancelled, const BackupStreamWrite& write, const BackupCopyProgress& progress);
+std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root, BackupRecord record,
+    BackupCancel cancelled, BackupCopyProgress progress);
 struct TableRestoreRequest;
 struct TableRestoreResult;
 [[nodiscard]] TableRestoreResult RestoreTableOffline(const std::filesystem::path& data_dir,

@@ -26,6 +26,7 @@ Self-KILL returns its reply before closing the connection.
 These statements also run inside an open or aborted transaction and on a read-only server.
 
 Between requests, a parked connection releases its line and ordinary reply reservations. An incomplete request or a stalled reply holds its applicable reservation until it can proceed or its [transport deadline](../../protocol/deadlines.md) closes the connection.
-The server can greet new connections while all statement workers are busy. The shared I/O owner handles partial request bodies and continues ordinary replies that wait for the client to read. BACKUP STREAM occupies a worker for the transfer.
+Closely spaced requests can reuse the worker that sent the previous reply, including over TLS. A quiet TLS connection returns to the shared I/O owner after a brief readiness wait.
+The server can greet new connections while all statement workers are busy. The shared I/O owner handles partial request bodies and continues replies that wait for the client to read. BACKUP STREAM returns its statement worker after preparing the copy.
 
 [Server reference index](../SERVER.md)

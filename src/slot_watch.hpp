@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "chunkdb/table_catalog.hpp"
 #include "feed_protocol.hpp"
@@ -28,6 +30,21 @@ struct ServerConnection;
 namespace server_detail {
 struct ParameterFrameProgress;
 }
+
+// Optional per-slot counters for the in-process delivery benchmark. Normal
+// delivery has no counter storage and reads no diagnostic clocks.
+struct SlotDeliveryMetrics {
+    enum Metric : std::size_t {
+        kTurns, kSteps, kTurnStepLimit, kTurnTimeLimit, kReplayLimit,
+        kStatusNs, kAckStageDeferred, kDurableWaits, kDiscoveryWaits, kDiscoveryNs,
+        kArchiveScanNs, kQueueFull, kWatchCreditWaits, kTableCreditWaits, kPoolWaits,
+        kAdmissions, kSocketWakes, kPulls, kPulledFrames, kWrites, kOfferedFrames,
+        kWriteBlocked, kWrittenBytes, kAcks, kWindowWaits, kProgressWaits, kTurnNs,
+        kRunnableNs, kDurableWaitNs, kDiscoveryWaitNs, kCreditWaitNs, kWindowWaitNs, kProgressWaitNs, kIdleNs,
+        kReadyBatches, kReadyLiveChanges, kReadyArchiveChanges, kCount
+    };
+    std::array<std::atomic<std::uint64_t>, kCount> values{};
+};
 
 // Isolated delivery schedule hook. Install before test writes and retain it
 // until the server stops. Transport fixtures can script received chunks and
@@ -46,7 +63,7 @@ struct FeedDeliveryTestHook {
         kAfterPayloadCreditQueued, kAfterPayloadCreditGranted, kAfterPayloadCreditRefused, kAfterStatementTrackerScan,
         kAfterInputReadRegistered,
         kBeforeBufferedStatementPublication, kBeforeBufferedPointExecution, kBeforeTakeoverReservation,
-        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService,
+        kBeforeWorkerIdleHandoff, kBeforeWorkerReceive, kBeforeInputDeadlineService, kBeforeIdleTimeoutClose,
         kAfterSlotCancel, kAfterSlotSocketClose,
         kBeforeListenerPublication, kAfterListenerPublication, kAfterAcceptError, kBeforeListenerPoll,
         kBeforeHandshakeDeadlineService,
@@ -54,19 +71,32 @@ struct FeedDeliveryTestHook {
         kBeforeCatchUpWait, kBeforeIdleWatchAdoption, kAfterMemberWatchReply, kBeforeTimedReplyResume,
         kBeforeDeferredPipelineInsert, kBeforeDeferredPipelineDeadline, kAfterDeferredPipelineRegistered,
         kAfterPipelineReleaseQueued,
-        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork };
+        kSlotDeadlineDue, kSlotSweep, kSlotTargetedWork, kBeforePlainFeedWrite,
+        kBeforeSlotTerminalAllocation, kBeforeSlotArchiveRead, kSlotWaitingForDurable, kSlotReplayYield,
+        kBeforeSlotArchiveOpen, kSlotArchiveQueued, kSlotArchiveReady, kSlotArchiveAdopted,
+        kAfterOrdinaryFeedBatch, // Passes the number of queued frames.
+        kAfterBackupFailure, kAfterBackupPeerInput,
+        kBeforeBackupTerminalDecision, // Passes the socket handle.
+        kSlotArchiveWindowMiss, kSlotArchiveWaiting, kSlotArchiveEvicted,
+    };
     virtual ~FeedDeliveryTestHook() = default;
     virtual void Run(Point point, std::size_t bytes) = 0;
+    enum class OrdinaryFrameStage { kQueued, kSent };
+    virtual bool ObserveOrdinaryFrames() const noexcept { return false; }
+    virtual void ObserveOrdinaryFrame(OrdinaryFrameStage, std::uint64_t, std::chrono::steady_clock::time_point) noexcept {}
+    virtual std::shared_ptr<SlotDeliveryMetrics> ObserveSlot(std::string_view) noexcept { return {}; }
     virtual std::size_t ClientReadChunk(std::uint64_t, std::span<char>, std::size_t received) { return received; }
     // The snapshot is valid for this call. Null marks a normal end of framing; a frame that times out or fails to parse sends no null.
     virtual void ClientFrameProgress(std::uint64_t, const server_detail::ParameterFrameProgress*) {}
     virtual std::size_t ReplyWriteLimit(std::uint64_t, std::size_t, std::size_t offered) { return offered; }
+    virtual std::size_t PlainSlotWriteLimit(std::size_t limit) const noexcept { return limit; }
     // Leave this reply pending without socket readiness so the deadline drives its next step.
     virtual bool HoldReplyWrite(std::uint64_t) { return false; }
     // Inject the socket error for this send attempt, or use the real syscall.
     virtual std::optional<int> PlainReplySendError(std::uint64_t, int) { return std::nullopt; }
     virtual std::optional<int> ListenerPollError() { return std::nullopt; }
     virtual std::chrono::milliseconds PipelineFlushDelay(std::chrono::milliseconds delay) const noexcept { return delay; }
+    virtual int TlsWorkerWaitTimeout(std::uint64_t, int timeout_ms) const noexcept { return timeout_ms; }
     virtual auto StatementClock() const noexcept -> decltype(&std::chrono::steady_clock::now) { return nullptr; }
     // Only the archive open diagnostic uses this duration.
     virtual std::chrono::steady_clock::duration ArchiveOpenElapsed(std::chrono::steady_clock::duration elapsed) const noexcept { return elapsed; }
@@ -80,6 +110,8 @@ struct FeedDeliveryTestAccess {
     static void SetHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     // Observe existing scheduling without adding a wake before shutdown.
     static void SetObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
+    // Collect ordinary frame timings without installing hooks in request workers.
+    static void SetFeedIoObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static void SetPendingObserverHook(ChunkServer& server, FeedDeliveryTestHook* hook);
     static std::shared_ptr<StatementControl> CurrentStatement(ChunkServer& server, std::uint64_t id);
     static std::shared_ptr<SlotWatch> Member(ChunkServer& server, std::string_view name);
@@ -197,10 +229,10 @@ class FeedSlotGroup {
 
 // Socket operations only touch the bounded queue and control fields. A single
 // catch-up worker owns the archive and subscription, including their cleanup.
-class SlotWatch {
+class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
   public:
     struct Output {
-        std::shared_ptr<const std::string> bytes;
+        std::shared_ptr<const std::string> bytes{};
         std::optional<std::uint64_t> revision{};
         bool close = false;
         bool resume = false;
@@ -255,15 +287,116 @@ class SlotWatch {
     friend class Table;
     friend struct FeedDeliveryTestAccess;
     friend struct SlotAckDeadlineTestAccess;
+    [[nodiscard]] std::size_t TakeBatch(std::span<Output> batch, std::size_t quota);
+    // A non-timed socket write reports the last complete eligible frame
+    // together with the byte credit for both complete and partial frames.
+    void AdvanceOutput(std::size_t bytes, std::optional<std::uint64_t> sent);
+    // Reserve before charging credit, while holding the queue mutex.
+    void ReserveOutput(std::size_t additional);
+    [[nodiscard]] std::size_t OutputIndex(std::size_t offset) const noexcept;
+    void PushOutput(Output&& output) noexcept;
+    [[nodiscard]] Output PopOutput() noexcept;
     enum class WorkSignal { kLocal, kCredit, kPoolTurn };
+    struct RetiredFeed {
+        std::shared_ptr<Table> table{};
+        std::unique_ptr<FeedSubscription> subscription{};
+    };
+    struct ArchiveOpen {
+        const std::shared_ptr<Table> table{};
+        const std::string name{};
+        // Discovery snapshots the earliest requested start before opening.
+        std::atomic<std::uint64_t> requested_revision{0U};
+        FeedPosition after{};
+        std::atomic<bool> ready{false};
+        std::optional<FeedArchiveReader> reader{};
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation{};
+        std::size_t budget = 0U;
+        std::exception_ptr error{};
+        std::chrono::steady_clock::duration elapsed{};
+        ArchiveOpen(std::shared_ptr<Table> table, std::string name, FeedPosition after,
+            std::shared_ptr<FeedArchiveReader::Continuation> continuation, std::size_t budget)
+            : table(std::move(table)), name(std::move(name)), requested_revision(after.revision), after(after),
+              continuation(std::move(continuation)), budget(budget) {}
+        void Read();
+    };
+    struct ArchivePass {
+        static constexpr std::uint64_t kMaxJoinLead = 64U;
+        struct Record {
+            std::uint64_t sequence = 0U;
+            std::uint64_t revision = 0U;
+            std::size_t bytes = 0U;
+            FeedArchiveReader::SharedChange change{};
+        };
+        ArchivePass(FeedPosition after, const std::shared_ptr<ChangeFeed>& source)
+            : feed(source), floor(after), covered(after.revision), latest_start(after.revision) {}
+        const std::weak_ptr<ChangeFeed> feed{};
+        FeedPosition floor{};
+        std::uint64_t covered = 0U;
+        // Greatest attached cursor while discovery can still move its start.
+        std::uint64_t latest_start = 0U;
+        bool can_lower_start = true;
+        bool retry_own_cursor = false;
+        std::optional<std::uint64_t> forms_after{};
+        std::deque<Record> records{};
+        std::size_t first_record = 0U;
+        std::size_t bytes = 0U;
+        std::shared_ptr<ArchiveOpen> opening{};
+        std::optional<FeedArchiveReader> reader{};
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation{};
+        std::exception_ptr error{};
+        [[nodiscard]] bool Covers(FeedPosition after, const std::shared_ptr<ChangeFeed>& source, bool chunks) const noexcept;
+        void Evict() noexcept;
+    };
+    // Catch-up worker only. The latest completed window can be reused after
+    // its last reader has joined live delivery. It carries no retention pin.
+    struct ArchiveHistory {
+        struct Staged {
+            std::weak_ptr<ArchivePass> pass{};
+            ArchivePass::Record record{};
+            std::size_t limit = 0U;
+        };
+        std::vector<std::weak_ptr<ArchivePass>> passes{};
+        std::shared_ptr<ArchivePass> last_finished{};
+        std::uint64_t sequence = 0U;
+        // At most one decoded revision waits for a table delivery round.
+        std::optional<Staged> staged{};
+        bool offering = false, offer_more = false, resume_offer = false;
+        [[nodiscard]] std::shared_ptr<ArchivePass> Find(FeedPosition after, const std::shared_ptr<ChangeFeed>& source,
+            bool chunks, bool join = false);
+        [[nodiscard]] bool Append(const std::shared_ptr<ArchivePass>& pass, FeedArchiveReader::SharedChange change, std::size_t limit);
+        std::size_t PublishStaged();
+      private:
+        [[nodiscard]] std::size_t Bytes() const;
+        void Store(ArchivePass& pass, ArchivePass::Record record);
+    };
     // The server supplies these wakes at registration. Core-only users still
     // use FeedOptions::notify and need no socket transport.
     struct Notifier {
         virtual ~Notifier() = default;
         virtual void WakeSlotSocket(SlotWatch& slot) noexcept = 0;
         virtual void WakeSlotWork(const SlotWatch& slot, WorkSignal signal) noexcept = 0;
+        virtual void QueueSlotArchive(SlotWatch& slot, const std::shared_ptr<ArchiveOpen>& request) = 0;
+        virtual void RetireSlotFeed(std::list<RetiredFeed>& feed) noexcept = 0;
     };
     std::atomic<FeedDeliveryTestHook*> hook_{nullptr};
+    std::shared_ptr<SlotDeliveryMetrics> metrics_{};
+    std::chrono::steady_clock::time_point measured_turn_end_{};
+    SlotDeliveryMetrics::Metric measured_wait_ = SlotDeliveryMetrics::kIdleNs;
+    void Count(SlotDeliveryMetrics::Metric metric, std::uint64_t value = 1U) const noexcept {
+        if (metrics_) metrics_->values[metric].fetch_add(value, std::memory_order_relaxed);
+    }
+    [[nodiscard]] auto MetricStart() const noexcept {
+        return metrics_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    }
+    void CountTime(SlotDeliveryMetrics::Metric metric, std::chrono::steady_clock::time_point since) const noexcept {
+        if (metrics_) Count(metric, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - since).count()));
+    }
+    void CountWait(SlotDeliveryMetrics::Metric count, SlotDeliveryMetrics::Metric duration) noexcept {
+        if (!metrics_) return;
+        Count(count);
+        measured_wait_ = duration;
+    }
     std::atomic<bool> takeover_ready_{false};
     std::atomic<bool> io_ready_{false};
     std::atomic<bool> io_pending_{false};
@@ -282,8 +415,32 @@ class SlotWatch {
     void Finish(std::optional<Output> control, FeedSlotGroup::End end = FeedSlotGroup::End::kLeave);
     void CancelAt(std::chrono::steady_clock::time_point now) noexcept;
     void ReleaseMember() noexcept;
-    bool Work();
-    bool FlushAck(bool force);
+    static constexpr std::size_t kDeliveryBatch = 64U;
+    static constexpr std::size_t kReadyBatch = 256U;
+    static constexpr std::size_t kDeliveryBatchBytes = 64U * 1024U;
+    // True when the worker must schedule another turn without an external wake.
+    bool WorkBatch();
+    bool WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
+        std::size_t* batch_steps = nullptr);
+    bool Work(bool stage_ack, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline,
+        std::size_t* batch_steps);
+    [[nodiscard]] bool CanBatchReadyChanges() const noexcept;
+    std::size_t WorkReadyChanges(std::uint64_t durable);
+    [[nodiscard]] bool OpenArchive();
+    void StartArchive(std::shared_ptr<ArchiveOpen>& request, std::string name, FeedPosition after,
+        std::shared_ptr<FeedArchiveReader::Continuation> continuation);
+    void ArchiveAdopted(const ArchiveOpen& opened, const FeedArchiveReader& reader);
+    void LogArchiveResync(std::uint64_t through);
+    bool WorkArchive(std::uint64_t durable, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    bool WorkSharedArchive(std::uint64_t durable, std::size_t* replay_budget, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] bool HasArchiveOffer() const noexcept;
+    void StartSharedPass(bool retry_own_cursor = false);
+    bool DeliverArchiveRecord(const ArchivePass::Record& record, std::uint64_t durable);
+    bool ReplayYield(std::size_t* replay_budget);
+    void ArchiveReadHook();
+    std::shared_ptr<const FeedEntry> ProjectArchiveChange(const FeedArchiveReader::SharedChange& change) const;
+    void StageAck(bool wait);
+    bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
     bool Progress(std::uint64_t durable_watermark);
     // Publishes or merges `pending_`, which the archive reader already
@@ -299,6 +456,7 @@ class SlotWatch {
     bool AckDeadlineExpiredLocked(std::chrono::steady_clock::time_point now);
     void ClearReceipts() noexcept;
     void NotifySocket() noexcept;
+    void FlushSocketWake() noexcept;
     void NotifyWork(WorkSignal signal = WorkSignal::kLocal) noexcept;
     void Release(std::size_t shared, std::size_t excess) noexcept;
     void RequestTakeoverAndWait();
@@ -320,14 +478,14 @@ class SlotWatch {
         std::uint64_t schema_version;
         std::size_t size, receipt_bytes;
         std::shared_ptr<const FeedEntry> entry;
-        std::deque<Output> next;
+        std::list<Output> next;
         std::list<MutationReceipt> receipt;
         void Drop() noexcept { built = false; entry.reset(); next.clear(); receipt.clear(); }
     };
     void Build(Prepared& prepared) const;
     enum class Admission { kAdmitted, kWait, kBuild };
     // Sets left_head when this watch gave up the head of the pool queue.
-    Admission Admit(Prepared& prepared, bool& left_head);
+    Admission Admit(Prepared& prepared, bool& left_head, bool& wake_socket);
     // True when this watch was at the head of the pool queue.
     bool LeaveExcessQueue() noexcept;
     const std::shared_ptr<Table> table_;
@@ -355,7 +513,10 @@ class SlotWatch {
     bool member_finishing_ = false;
     FeedSlotGroup::End member_end_ = FeedSlotGroup::End::kAbandon;
     std::optional<std::chrono::steady_clock::time_point> disconnected_at_{};
-    std::deque<Output> output_;
+    // Only the catch-up worker appends. The ring uses output_.size() as its
+    // storage capacity, and pulls leave the queued suffix in place.
+    std::vector<Output> output_;
+    std::size_t output_head_ = 0U, output_size_ = 0U;
     std::size_t bytes_ = 0, unsent_ = 0;
     // The front of the unsent output charged to the pool: one frame above
     // the share, admitted only when nothing else was unsent.
@@ -363,18 +524,32 @@ class SlotWatch {
     bool queued_ = false;  // Worker-only; pool_->waiters itself is guarded by pool_->mutex.
     std::size_t quota_;
     std::uint64_t sent_, acknowledged_, written_;
+    std::uint64_t staged_ = 0U;
     std::list<MutationReceipt> receipts_;
     bool ack_expired_ = false;
     bool cancelled_ = false, unwatch_ = false, finished_ = false, active_ = false;
     // Worker-only fields.
+    bool batching_ = false;
+    bool socket_wake_pending_ = false;
     bool waiting_table_credit_ = false;
     bool waiting_pool_turn_ = false;
+    bool waiting_archive_ = false;
     bool resync_, joined_ = false;
     bool archive_after_live_resync_ = false;
     FeedPosition cursor_;
     std::uint64_t join_ = 0, schema_ = 0;
     std::unique_ptr<FeedSubscription> live_;
+    // Reserve the retirement node at attach, before Finish can need it.
+    std::list<RetiredFeed> retirement_{1U};
     std::optional<FeedArchiveReader> archive_;
+    std::shared_ptr<FeedArchiveReader::Continuation> archive_continuation_{};
+    std::shared_ptr<ArchiveOpen> archive_open_{};
+    // A filtered watch may need an exact reread of one revision whose full
+    // representation did not fit in the shared window.
+    std::optional<std::uint64_t> archive_exact_through_{};
+    std::shared_ptr<ArchiveHistory> archive_history_{};
+    std::shared_ptr<ArchivePass> archive_pass_{};
+    std::optional<std::size_t> archive_next_{};
     std::shared_ptr<const FeedEntry> pending_;
     // `pending_` holds the chunks push this watch sends.
     bool projected_ = false;

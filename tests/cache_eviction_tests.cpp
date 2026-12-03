@@ -75,6 +75,41 @@ std::size_t EvictionLowerWatermark(std::size_t max_loaded_chunks) {
     return max_loaded_chunks - hysteresis;
 }
 
+void TestWarmPointReadTouchesEvictionCandidate() {
+    const auto data_dir = TempDataDir();
+    chunkdb::StoreConfig config;
+    config.data_dir = data_dir;
+    config.geometry = {.large_chunk_width_chunks = 1, .large_chunk_height_chunks = 1,
+        .chunk_width_blocks = 1, .chunk_height_blocks = 1, .block_bits = 4};
+    config.max_loaded_chunks = 2;
+    config.checkpoint_update_interval = 10'000;
+    config.checkpoint_wal_bytes = 10'000'000;
+    config.wal_group_commit_updates = 10'000;
+
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1010");
+        store.SetBlockBits(1, 0, "0101");
+        const auto before = store.RuntimeStats();
+        constexpr auto pause = chunkdb::CachePausePoint::kEvictionBeforeRemoval;
+        store.ArmCachePauseForTests(pause, {0, 0});
+        auto evictor = std::async(std::launch::async, [&] { store.SetBlockBits(2, 0, "1110"); });
+        assert(store.WaitForCachePauseForTests(pause));
+        assert(store.GetBlockBits(0, 0) == "1010");
+        assert(store.RuntimeStats().unique_loaded_chunks == before.unique_loaded_chunks + 1U);
+        store.ResumeCachePauseForTests(pause);
+        evictor.get();
+
+        // The warm read invalidated the victim's recorded tick. A refill
+        // may offer it again with its new tick before the pass ends.
+        assert(store.RuntimeStats().eviction_recency_skips > before.eviction_recency_skips);
+        assert(!store.IsChunkLoadedForTests(1, 0));
+        assert(store.GetBlockBits(1, 0) == "0101");
+        assert(store.DuplicateChunkInstancesForTests() == 0U);
+    }
+    assert(RemoveAllWithRetry(data_dir));
+}
+
 // A transient failure in an eviction-driven WAL flush must remain a survivable
 // per-operation error: the store must keep serving reads and writes afterward,
 // not permanently fail-close (the audit found an eviction flush error could
@@ -601,6 +636,7 @@ void TestChunkLoadLooksUpFilesOnlyInAnExistingDirectory() {
 }
 
 int main() {
+    TestWarmPointReadTouchesEvictionCandidate();
     TestChunkLoadLooksUpFilesOnlyInAnExistingDirectory();
     TestChunkInstanceRegistryHoldsOnlyLiveInstances();
     TestRetainedIdentitiesWithInstanceRegistry();

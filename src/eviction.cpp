@@ -294,7 +294,8 @@ bool ChunkStore::TryEvictCandidate(
         // A poisoned store refuses checkpoints (CheckpointChunk); its chunks
         // are still evicted, keeping their WAL for the next load.
         if (regular_chunk->deferred_wal_compaction && IsCheckpointDue(regular_chunk) &&
-            !durability_poisoned_.load(std::memory_order_acquire) && !SnapshotGenerationFailed()) {
+            !durability_poisoned_.load(std::memory_order_acquire) && !SnapshotGenerationFailed() &&
+            (background || !shared_durability_log_)) {
             if (BackgroundRelaxedCheckpoints()) {
                 // The flushed WAL is replayable. Let the worker compact it
                 // after removal, even if the cache miss was on another table.

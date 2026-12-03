@@ -182,6 +182,15 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         served.incompat &= ~kFeatureCommitGroups;
         auto restored = TableScopedFeatures(manifest.features);
         restored.incompat &= ~kFeatureCommitGroups;
+        if ((restored.incompat & kFeatureSharedDurabilityLog) != 0U) {
+            if (config_.allow_multiple_processes)
+                throw std::invalid_argument("shared_durability_log restore requires a single-process catalog");
+            if (config_.wal_archive.enabled())
+                throw std::invalid_argument("WAL archiving cannot restore a table with shared_durability_log");
+        }
+        // Shared durability belongs to the restored table, not its new
+        // catalog. Preserve its materialized cut when rebinding the epoch.
+        restored.incompat &= ~kFeatureSharedDurabilityLog;
         const auto add_write_tags = (served.incompat & ~restored.incompat & kFeatureWriteTags) != 0U;
         const auto rebound_incompat = restored.incompat | (add_write_tags ? kFeatureWriteTags : 0U);
         if (rebound_incompat != served.incompat)

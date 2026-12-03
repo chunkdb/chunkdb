@@ -14,4 +14,6 @@ Watches of a table that leaves service end with INTERNAL; watch it again after R
 A table whose recovery fails stays fenced and out of service; a restart also recovers it.
 A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
 
+RECOVER TABLE and startup refuse unresolved GROUP WAL frames.
+
 [Table reference index](../TABLES.md)

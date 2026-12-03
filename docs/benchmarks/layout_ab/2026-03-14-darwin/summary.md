@@ -1,5 +1,7 @@
 # Layout A/B Summary
 
+Archived measurements for the [storage layout investigation](../../../releases/PERFORMANCE_LAYOUT_AB.md).
+
 - run_id: `20260314T115511Z-1adc1aa-darwin`
 - platform: `darwin`
 - region_span: `16`

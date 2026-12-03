@@ -183,6 +183,7 @@ template <bool KeepReplay = true>
     bool groups_enabled,
     bool messages_enabled,
     bool write_tags_enabled,
+    bool shared_durability_enabled,
     ParsedFrame* frame,
     std::string* stop_reason,
     bool* reaches_end,
@@ -255,7 +256,9 @@ template <bool KeepReplay = true>
         return false;
     }
     *intact = true;
-    if ((frame_flags & ~kWalFrameGc) != 0U || (frame_flags != 0U && !slots_enabled)) {
+    if (frame_flags != 0U &&
+        !((frame_flags == kWalFrameGc && slots_enabled) ||
+          (frame_flags == kWalFrameSharedDurability && shared_durability_enabled))) {
         *stop_reason = "frame_flags_unknown";
         return false;
     }
@@ -339,6 +342,10 @@ template <bool KeepReplay = true>
             return false;
         }
         at += kWalTlvHeaderSize + length;
+    }
+    if (frame_flags == kWalFrameSharedDurability && frame->group) {
+        *stop_reason = "shared_durability_group_frame";
+        return false;
     }
 
     // Records are laid out by the frame's schema version, which the table must
@@ -763,7 +770,9 @@ ParsedFrame ParseCapturedFrame(const std::vector<std::uint8_t>& bytes, const Geo
                     (features.incompat & kFeatureFeedSlots) != 0U,
                     (features.incompat & kFeatureCommitGroups) != 0U,
                     (features.incompat & kFeatureMessages) != 0U,
-                    (features.incompat & kFeatureWriteTags) != 0U, &frame, &reason, &reaches_end, &intact) ||
+                    (features.incompat & kFeatureWriteTags) != 0U,
+                    (features.incompat & kFeatureSharedDurabilityLog) != 0U,
+                    &frame, &reason, &reaches_end, &intact) ||
         frame.size != bytes.size()) {
         throw std::runtime_error(std::string(error_prefix) + reason);
     }
@@ -840,7 +849,8 @@ void wal_detail::ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const
 
 CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& source, CommitGroupWalSchema& schema,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void(const CommitGroupWalFrame&)>& visit) {
+    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked,
+    const CommitGroupWalBoundaryVisitor& visit_boundary) {
     const auto& geometry = schema.geometry();
     const auto& header = source.Header();
     const auto header_bytes = ChunkWalHeaderBytes(geometry.dims());
@@ -858,6 +868,7 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
         return {CommitGroupWalEnd::kInterruptedCreation, 0U, prefix.Finish()};
     }
     prefix.Update(std::span(header).first(header_bytes));
+    if (visit_boundary) visit_boundary(header_bytes, prefix);
 
     const FeatureFlags file_features{
         .incompat = ReadLe32(header, 16U),
@@ -877,6 +888,7 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
         if (!ParseFrame<false>(window.bytes, window.offset, geometry, may_skip_unknown,
                 (features.incompat & kFeatureFeedSlots) != 0U, (features.incompat & kFeatureCommitGroups) != 0U,
                 (features.incompat & kFeatureMessages) != 0U, (features.incompat & kFeatureWriteTags) != 0U,
+                (features.incompat & kFeatureSharedDurabilityLog) != 0U,
                 &frame, &reason, &reaches_end, &intact,
                 source.Size() - offset, &schema)) {
             if (reason == "partial_frame_trailer")
@@ -906,12 +918,15 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
         previous_schema = frame.schema_version;
         const auto raw = std::span(window.bytes).subspan(window.offset, frame.size);
         prefix.Update(raw);
+        if (visit_checked)
+            visit_checked(offset, frame.revision, ReadLe16(window.bytes, window.offset + 20U), frame.schema_version);
         if (frame.group) {
             visit({.table_epoch = table_id, .coord = coord, .dims = geometry.dims(), .group = *frame.group,
                 .revision = frame.revision, .commit_time_ms = frame.commit_time_ms, .schema_version = frame.schema_version,
                 .offset = offset, .bytes = frame.size, .sha256 = crypto::Sha256Of(raw)});
         }
         offset += frame.size;
+        if (visit_boundary) visit_boundary(offset, prefix);
     }
     return {CommitGroupWalEnd::kComplete, offset, prefix.Finish()};
 }
@@ -1105,6 +1120,7 @@ WalReplayResult wal_detail::ReplayFromSource(
                        (store_features.incompat & kFeatureCommitGroups) != 0U,
                        (store_features.incompat & kFeatureMessages) != 0U,
                        (store_features.incompat & kFeatureWriteTags) != 0U,
+                       (store_features.incompat & kFeatureSharedDurabilityLog) != 0U,
                        &frame, &stop_reason, &reaches_end, &intact, source.Size() - cursor);
         if (parsed && frame.group) {
             parsed = false;

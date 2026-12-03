@@ -1,4 +1,6 @@
-# Performance and Benchmarking
+# Performance measurement archive
+
+These figures describe the recorded builds and configurations. See the [2.0 performance page](../PERFORMANCE.md#measurement-method) for the measurement method.
 
 ## Benchmark Scope
 

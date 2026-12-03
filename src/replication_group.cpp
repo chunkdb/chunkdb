@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -28,6 +29,9 @@
 #include "feature_activation_records.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
+#include "replication_catalog_replay.hpp"
+#include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -58,15 +62,17 @@ std::array<std::uint8_t, Size> ParseHex(std::string_view text) {
     return result;
 }
 
-void CheckMembership(const ReplicationMembership& membership) {
+bool CheckMembership(const ReplicationMembership& membership) {
     if (membership.group == StoreId{} || membership.genesis == crypto::Sha256Digest{})
         Bad("zero group ID or genesis digest");
     if (membership.voters.empty() || membership.voters.size() > kMaxVoters)
         Bad("expected 1 to 64 voters");
     std::set<std::pair<std::string, std::uint16_t>> endpoints;
+    std::set<std::pair<std::string, std::uint16_t>> normalized;
     std::set<std::string_view> users;
     std::string_view previous;
     bool local = false;
+    bool distinct = true;
     for (const auto& voter : membership.voters) {
         if (!IsValidTableName(voter.member) || (!previous.empty() && previous >= voter.member))
             Bad("invalid, unordered or duplicate member ID");
@@ -80,14 +86,20 @@ void CheckMembership(const ReplicationMembership& membership) {
         const auto uri = ParseConnectionUri(voter.endpoint);
         if (!uri.secure || uri.path != "/") Bad("peer endpoints must be chunks:// server URIs");
         auto host = uri.host;
+        std::optional<std::string> mapped;
         in_addr ipv4{};
         in6_addr ipv6{};
         if (inet_pton(AF_INET, host.c_str(), &ipv4) == 1) {
             host.assign(reinterpret_cast<const char*>(&ipv4), sizeof(ipv4));
             host.insert(host.begin(), '4');
         } else if (inet_pton(AF_INET6, host.c_str(), &ipv6) == 1) {
-            host.assign(reinterpret_cast<const char*>(&ipv6), sizeof(ipv6));
+            const auto* bytes = reinterpret_cast<const char*>(&ipv6);
+            host.assign(bytes, sizeof(ipv6));
             host.insert(host.begin(), '6');
+            if (IN6_IS_ADDR_V4MAPPED(&ipv6)) {
+                mapped.emplace(bytes + 12U, sizeof(ipv4));
+                mapped->insert(mapped->begin(), '4');
+            }
         } else {
             if (host.find(':') != std::string::npos) Bad("invalid numeric IPv6 peer endpoint");
             for (auto& c : host) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -95,12 +107,14 @@ void CheckMembership(const ReplicationMembership& membership) {
             if (host.empty()) Bad("invalid peer endpoint");
             host.insert(host.begin(), 'd');
         }
-        if (!endpoints.emplace(std::move(host), uri.port).second)
+        if (!endpoints.emplace(host, uri.port).second)
             Bad("invalid or duplicate peer endpoint");
+        if (!normalized.emplace(mapped ? *mapped : host, uri.port).second) distinct = false;
         previous = voter.member;
         local = local || voter.member == membership.local_member;
     }
     if (!local) Bad("local member is missing from the voter roster");
+    return distinct;
 }
 
 void PutText(std::vector<std::uint8_t>& bytes, std::string_view text) {
@@ -147,78 +161,12 @@ void RequireSettledCut(const std::filesystem::path& root) {
         Bad("resolve pending directory recovery before sealing genesis");
 }
 
-bool ExcludeFromCut(const std::filesystem::path& relative, bool root_entry) {
-    const auto leaf = relative.filename().string();
-    if (leaf == ".chunkdb.lock") return true;
-    if (!root_entry) {
-        return leaf == "chunkdb.snapshot.live" || leaf == "chunkdb.snapshot.changes";
+void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
+    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName,
+            kReplicationAppliedName}) {
+        if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
+            Bad("replication artifact has no bootstrap or membership owner");
     }
-    return leaf == kDataDirManifestFileName || leaf == kReplicationGenesisFileName ||
-        leaf.starts_with("chunkdb.manifest.tmp.") || leaf.starts_with("chunkdb.feature.pending.tmp.") ||
-        leaf.starts_with("chunkdb.replication.pending.tmp.");
-}
-
-void HashNumber(crypto::Sha256& hash, std::uint64_t value) {
-    std::array<std::uint8_t, 8> bytes{};
-    for (auto& byte : bytes) {
-        byte = static_cast<std::uint8_t>(value);
-        value >>= 8U;
-    }
-    hash.Update(bytes);
-}
-
-crypto::Sha256Digest GenesisDigest(const std::filesystem::path& root, const DataDirManifest& manifest, bool sync) {
-    auto baseline = manifest;
-    baseline.features.incompat &= ~kFeatureQuorumFailover;
-    baseline.replication_membership.reset();
-    const auto envelope = SerializeDataDirManifest(baseline);
-    crypto::Sha256 hash;
-    hash.Update("chunkdb replication genesis v1");
-    HashNumber(hash, envelope.size());
-    hash.Update(envelope);
-    std::vector<std::filesystem::path> directories{root};
-    std::vector<std::pair<std::string, std::filesystem::file_type>> entries;
-    for (auto it = std::filesystem::recursive_directory_iterator(root);
-         it != std::filesystem::recursive_directory_iterator(); ++it) {
-        const auto relative = it->path().lexically_relative(root);
-        const auto name = relative.generic_string();
-        const auto type = it->symlink_status().type();
-        if (ExcludeFromCut(relative, relative.parent_path().empty())) {
-            if (type == std::filesystem::file_type::directory) it.disable_recursion_pending();
-            continue;
-        }
-        if (type != std::filesystem::file_type::directory && type != std::filesystem::file_type::regular)
-            Bad("genesis may contain only regular files and directories");
-        entries.emplace_back(name, type);
-        if (type == std::filesystem::file_type::directory) directories.push_back(it->path());
-    }
-    std::ranges::sort(entries);
-    HashNumber(hash, entries.size());
-    std::array<std::uint8_t, 65536> buffer{};
-    for (const auto& [name, type] : entries) {
-        HashNumber(hash, name.size());
-        hash.Update(name);
-        const bool file = type == std::filesystem::file_type::regular;
-        hash.Update(file ? "F" : "D");
-        if (!file) continue;
-        const auto path = root / name;
-        RequireNoPathLinks(root, name);
-        if (sync) SyncFilePath(path);
-        SharedFileHandle input(path, true);
-        const auto size = input.Size();
-        HashNumber(hash, size);
-        std::uint64_t left = size;
-        while (left != 0U) {
-            const auto got = input.Read(std::span(buffer).first(static_cast<std::size_t>(
-                std::min<std::uint64_t>(left, buffer.size()))));
-            if (got == 0U) Bad("file shortened during genesis verification");
-            hash.Update(std::span(buffer).first(got));
-            left -= got;
-        }
-        if (input.Read(std::span(buffer).first(1U)) != 0U) Bad("file grew during genesis verification");
-    }
-    if (sync) for (auto it = directories.rbegin(); it != directories.rend(); ++it) SyncDirectoryPath(*it);
-    return hash.Finish();
 }
 
 std::vector<std::uint8_t> EncodeDecision(const StoreId& directory, const ReplicationMembership& membership) {
@@ -234,9 +182,13 @@ std::vector<std::uint8_t> EncodeDecision(const StoreId& directory, const Replica
 
 }  // namespace
 
-std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership) {
-    CheckMembership(membership);
-    std::vector<std::uint8_t> bytes{1U};
+bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership) {
+    return CheckMembership(membership);
+}
+
+std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership, bool requires_log) {
+    (void)CheckMembership(membership);
+    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(requires_log ? 2U : 1U)};
     bytes.insert(bytes.end(), membership.group.begin(), membership.group.end());
     bytes.insert(bytes.end(), membership.genesis.begin(), membership.genesis.end());
     PutText(bytes, membership.local_member);
@@ -244,10 +196,11 @@ std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembershi
     return bytes;
 }
 
-ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes) {
+ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes, bool* requires_log) {
     if (bytes.size() > kMaxMembershipBytes) Bad("membership is too large");
     MembershipReader reader(bytes);
-    if (reader.Take(1U).front() != 1U) Bad("unknown membership version");
+    const auto version = reader.Take(1U).front();
+    if (version != 1U && (version != 2U || requires_log == nullptr)) Bad("unknown membership version");
     ReplicationMembership membership;
     reader.Copy(membership.group);
     reader.Copy(membership.genesis);
@@ -258,7 +211,8 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     for (std::size_t i = 0; i < count; ++i)
         membership.voters.push_back({reader.Text(), reader.Text(), reader.Text()});
     if (!reader.End()) Bad("trailing membership bytes");
-    CheckMembership(membership);
+    (void)CheckMembership(membership);
+    if (requires_log) *requires_log = version == 2U;
     return membership;
 }
 
@@ -270,15 +224,25 @@ ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path
     membership.local_member = std::move(member);
     std::string line;
     std::string key, value, extra;
-    if (!std::getline(input, line)) Bad("bootstrap group line is missing");
+    const auto next_record = [&] {
+        constexpr std::string_view whitespace = " \t\r\n\f\v";
+        while (std::getline(input, line)) {
+            const auto comment = line.find('#');
+            if (comment == 0U || (comment != line.npos && whitespace.find(line[comment - 1U]) != whitespace.npos))
+                line.resize(comment);
+            if (line.find_first_not_of(whitespace) != line.npos) return true;
+        }
+        return false;
+    };
+    if (!next_record()) Bad("bootstrap group line is missing");
     std::istringstream group(line);
     if (!(group >> key >> value) || key != "group" || group >> extra) Bad("expected group ID line");
     membership.group = ParseHex<StoreId{}.size()>(value);
-    if (!std::getline(input, line)) Bad("bootstrap genesis line is missing");
+    if (!next_record()) Bad("bootstrap genesis line is missing");
     std::istringstream genesis(line);
     if (!(genesis >> key >> value) || key != "genesis" || genesis >> extra) Bad("expected genesis digest line");
     membership.genesis = ParseHex<crypto::Sha256Digest{}.size()>(value);
-    while (std::getline(input, line)) {
+    while (next_record()) {
         std::istringstream voter_line(line);
         ReplicationVoter voter;
         if (!(voter_line >> key >> voter.member >> voter.endpoint >> voter.user) || key != "voter" || voter_line >> extra)
@@ -287,7 +251,7 @@ ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path
         if (membership.voters.size() > kMaxVoters) Bad("too many voters");
     }
     std::ranges::sort(membership.voters, {}, &ReplicationVoter::member);
-    CheckMembership(membership);
+    if (!CheckMembership(membership)) Bad("invalid or duplicate peer endpoint");
     return membership;
 }
 
@@ -312,22 +276,37 @@ std::string PrintReplicationGenesis(const std::filesystem::path& root) {
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest) Bad("directory manifest disappeared");
     RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
-    return ReplicationDigestHex(GenesisDigest(root, *manifest, false));
+    if ((manifest->features.incompat & kFeatureCatalogRevision) == 0U)
+        Bad("new replication seeds require catalog_revision");
+    const auto before = ReadCatalogRevision(root);
+    if (!before || before->in_progress || before->revision == std::numeric_limits<std::uint64_t>::max()) {
+        const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+        const auto baseline = before && before->revision < std::numeric_limits<std::uint64_t>::max()
+            ? CatalogRevisionRecord{.epoch = before->epoch, .revision = before->revision + 1U, .digest = before->digest}
+            : CatalogRevisionRecord{.epoch = NewStoreId()};
+        AtomicWrite(root / kCatalogRevisionFileName, EncodeCatalogRevision(baseline), true, true);
+    }
+    return ReplicationDigestHex(ReplicationGenesis::Digest(root, *manifest, false));
 }
 
 void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReplicationMembership& requested) {
     RequireSettledCut(root);
+    (void)ReplicationDirectoryLog::Read(root, manifest, std::nullopt);
     auto prospective = manifest;
     prospective.features.incompat |= kFeatureQuorumFailover;
     prospective.replication_membership = requested;
     (void)SerializeDataDirManifest(prospective);
+    const auto catalog = ReadCatalogRevision(root);
+    if ((manifest.features.incompat & kFeatureCatalogRevision) == 0U || !catalog || catalog->in_progress ||
+            catalog->revision == std::numeric_limits<std::uint64_t>::max())
+        Bad("settle the catalog baseline with --print-replication-genesis before bootstrapping");
     const auto users = ReadUsersFile(root);
     if (!users || std::ranges::any_of(requested.voters, [&](const auto& voter) {
             return !users->users.contains(voter.user);
         }))
         Bad("the genesis users file must contain every peer user");
-    if (GenesisDigest(root, manifest, false) != requested.genesis)
+    if (ReplicationGenesis::Digest(root, manifest, false) != requested.genesis)
         Bad("directory differs from the requested genesis cut");
 }
 
@@ -335,7 +314,10 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
     const std::filesystem::path& root, const DataDirManifest& directory) {
     const auto bytes = ReadOptionalRegularFile(root / kReplicationGenesisFileName, kMaxMembershipBytes + 28U,
         "replication bootstrap decision");
-    if (!bytes) return std::nullopt;
+    if (!bytes) {
+        if (!directory.replication_membership) RequireNoOrphanedReplicationArtifacts(root);
+        return std::nullopt;
+    }
     if (bytes->size() < 28U || !std::ranges::equal(kDecisionMagic, std::span(*bytes).first(4U)) ||
         ReadLe16(*bytes, 4U) != 1U || ReadLe16(*bytes, 6U) != 0U)
         Bad("invalid bootstrap decision header");
@@ -353,7 +335,10 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
 
 void RequireStandaloneMutation(const std::filesystem::path& root) {
     const auto manifest = ReadDataDirManifest(root);
-    if (!manifest) return;
+    if (!manifest) {
+        RequireNoOrphanedReplicationArtifacts(root);
+        return;
+    }
     const auto decision = ReadFeatureActivationJournal(root);
     if ((manifest->features.incompat & kFeatureQuorumFailover) != 0U ||
         (decision && decision->feature == kFeatureQuorumFailover) ||
@@ -377,7 +362,8 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
     CompleteFeatureActivationJournal(root, journal, &lock);
 }
 
-void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManifest& manifest,
+AdmittedReplicationMembership AdmitReplicationMembership(
+    const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending) {
     RequireSettledCut(root);
     const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
@@ -385,10 +371,17 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
     const auto& published = manifest.replication_membership;
     if (requested && ((published && published != requested) || (pending && pending != requested)))
         Bad("startup membership differs from the recorded bootstrap");
+    auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
+    if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
+        Bad("apply decision requires a committed directory log");
     const auto selected = published ? published : pending ? pending : requested;
-    if (!selected) return;
+    if (!selected) return {};
 
+    // Both exclusive locks are held. Reclaim an interrupted log replacement
+    // before replay or compaction needs space for a new temporary.
+    CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
     const bool publish = !published;
+    const bool upgrade = !manifest.replication_log_required;
     if (publish) {
         // Confirm the feature manifest and journal retirement before sealing,
         // including a restart that observed the journal removal after a crash.
@@ -396,17 +389,28 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
         SyncDirectoryPath(root);
         if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE");
     }
-    if (GenesisDigest(root, manifest, publish) != selected->genesis)
+    if (log && pending && ReplicationGenesis::Digest(root, manifest, publish) != selected->genesis)
         Bad("directory differs from the sealed genesis cut");
-    if (publish) {
-        auto replacement = manifest;
-        replacement.replication_membership = selected;
-        const auto manifest_bytes = SerializeDataDirManifest(replacement);
-        if (!pending) {
+    const auto digest = log ? log->inventory_digest()
+        : ReplicationGenesis::Seal(root, manifest, publish, selected->genesis, [&] {
+            if (!publish || pending) return;
             AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
                 true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
-        }
+        });
+    std::shared_ptr<const ReplicationGenesis> inventory;
+    if (log) {
+        log->Confirm();
+        inventory = ReplayManagedCatalog(root, manifest, *log);
+    } else {
+        log = ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
+        inventory = ReplicationGenesis::Read(root, manifest, digest);
+    }
+    if (upgrade) {
+        auto replacement = manifest;
+        replacement.replication_membership = selected;
+        replacement.replication_log_required = true;
+        const auto manifest_bytes = SerializeDataDirManifest(replacement);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
         AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false, {},
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE");
@@ -425,15 +429,19 @@ void AdmitReplicationMembership(const std::filesystem::path& root, DataDirManife
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE");
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
+    CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
+    return {.inventory = std::move(inventory), .fetch_view = HasDistinctReplicationEndpoints(*selected)
+        ? std::make_shared<const ReplicationLogFetchView>(std::move(*log).TakeFetchView()) : nullptr};
 }
 
-ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value)
+ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
+    std::shared_ptr<const ReplicationLogFetchView> view)
     : membership(std::move(value)), roster_digest([&] {
         if (!membership) return std::string{};
         std::vector<std::uint8_t> bytes;
         PutVoters(bytes, membership->voters);
         return ReplicationDigestHex(crypto::Sha256Of(bytes));
-    }()), live_(membership ? membership->voters.size() : 0U) {}
+    }()), fetch_view(std::move(view)), live_(membership ? membership->voters.size() : 0U) {}
 
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
     std::string_view member, std::string_view genesis, std::string_view roster,
@@ -454,7 +462,54 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     return Admission::kAccepted;
 }
 
-void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, bool include_voters) {
+std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
+    std::uint64_t index, std::uint64_t offset) {
+    const auto base = view.base;
+    const auto committed = view.entries.empty() ? base.index : view.entries.back().position.index;
+    const DirectoryLogEntry* next = nullptr;
+    std::string_view state;
+    if (index < base.index) state = "snapshot_required";
+    else if (index > committed || term != (index == base.index ? base.term
+            : view.entries[static_cast<std::size_t>(index - base.index - 1U)].position.term)) state = "no_match";
+    else if (index == committed) state = "caught_up";
+    else {
+        next = &view.entries[static_cast<std::size_t>(index - base.index)];
+        state = "entry";
+        if (offset >= next->payload.size())
+            return Protocol::Error("INVALID_ARGUMENT", "offset is outside the entry payload",
+                {{"reason", "replication_offset"}});
+    }
+    auto fragment = std::span<const std::uint8_t>{};
+    if (next) {
+        const auto start = static_cast<std::size_t>(offset);
+        fragment = std::span(next->payload).subspan(start, std::min(next->payload.size() - start, kReplicationFetchBytes));
+    }
+    // The server already admits a 64 KiB reply before dispatch. Keep both the
+    // encoded reply and its capacity within that reservation.
+    std::string reply;
+    reply.reserve(512U + fragment.size());
+    const auto number = [&](std::string_view key, std::uint64_t value) {
+        Protocol::AppendBulk(reply, key);
+        Protocol::AppendInteger(reply, value);
+    };
+    Protocol::AppendMapHeader(reply, next ? 9U : 4U);
+    Protocol::AppendBulk(reply, "state");
+    Protocol::AppendBulk(reply, state);
+    number("base_term", base.term);
+    number("base_index", base.index);
+    number("commit_index", committed);
+    if (next) {
+        number("entry_term", next->position.term);
+        number("entry_index", next->position.index);
+        number("entry_size", next->payload.size());
+        number("offset", offset);
+        Protocol::AppendBulk(reply, "data");
+        Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(fragment.data()), fragment.size()});
+    }
+    return reply;
+}
+
+void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind) {
     const auto text = [&](std::string_view key, std::string_view value) {
         Protocol::AppendBulk(reply, key);
         Protocol::AppendBulk(reply, value);
@@ -465,7 +520,9 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, b
         return;
     }
     const auto& membership = group->membership;
-    Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U));
+    const bool include_voters = kind == ReplicationGroupReply::kShow;
+    const bool offer_fetch = kind == ReplicationGroupReply::kPeerHello && group->fetch_view;
+    Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U) + (offer_fetch ? 1U : 0U));
     text("state", membership ? "bootstrapped" : "bootstrap_required");
     Protocol::AppendBulk(reply, "writes_fenced");
     Protocol::AppendBoolean(reply, true);
@@ -476,6 +533,10 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, b
         text("member_id", membership->local_member);
         text("genesis", ReplicationDigestHex(membership->genesis));
         text("roster_digest", group->roster_digest);
+    }
+    if (offer_fetch) {
+        Protocol::AppendBulk(reply, "log_fetch");
+        Protocol::AppendBoolean(reply, true);
     }
     if (!include_voters) return;
     Protocol::AppendBulk(reply, "voters");

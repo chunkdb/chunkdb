@@ -60,7 +60,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
 | `limits` | Map of area, transaction, watch, returning, expression and message ceilings. |
-| `replication` | Map holding the local `role` and Boolean `read_only`. |
+| `replication` | Map holding the local `role` and Boolean `read_only`. Managed directories also include `group` with the [replication group status](replication-group.md). |
 
 The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), and `max_message_bytes` (16384), in that order.
 
@@ -73,7 +73,7 @@ Keys are case-insensitive. Duplicates and invalid known values receive INVALID_A
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
-Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larger rectangular GET BLOCKS filters on this connection. It takes a Boolean literal or a one-byte Boolean frame. When supplied, its applied Boolean value appears in `options`. Omitting it or sending false keeps the existing rectangular scan behavior.
+Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larger rectangular GET BLOCKS filters on this connection. It takes a Boolean literal or a one-byte Boolean frame. When supplied, its applied Boolean value appears in `options`. When the option is omitted or false, a rectangle uses the coordinate scan path unless the request includes ALLOW SCAN. See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
 
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.

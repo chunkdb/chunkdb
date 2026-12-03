@@ -77,8 +77,8 @@ struct TableIndexTestAccess {
         std::lock_guard lock(large->mutex);
         action();
     }
-    static void BeforeCacheWait(ChunkStore& store, const std::function<void()>* hook) {
-        store.cache_lock_wait_.before_wait_for_tests.store(hook, std::memory_order_release);
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
     }
     static void WithEvictionRegistry(ChunkStore& store, const std::function<void()>& action) {
         std::shared_lock registry(store.resources_->stores_mutex_);
@@ -1272,7 +1272,9 @@ void TableWritesAndRecovery() {
     const std::vector<ChunkCoord> coords{{0, 0}, {1, 0}};
     std::filesystem::path run;
     {
-        TableFixture fixture(directory.path());
+        auto config = TableFixture::Config(directory.path(), 1024U);
+        config.shared_durability_log_for_new_tables = false;
+        TableFixture fixture(config);
         assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
         assert(fixture.Run("SET BLOCK 0 0 IN t n = 7, expires = 1").starts_with(":"));
         assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
@@ -1827,12 +1829,19 @@ void IndexedLookupConcurrentPublication() {
     } hook{fixture.engine, writer};
     fixture.engine.SetHookForTests(&hook);
     const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    const std::string rectangle = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
     assert(fixture.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
-    assert(fixture.Run("GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7")
-        .starts_with("-ERR BUSY reason=index_changed "));
+    assert(fixture.Run(rectangle).starts_with("-ERR BUSY reason=index_changed "));
+    for (const auto* hello : {"HELLO 3\r\n", "HELLO 3 WITH block_value_lookup=false\r\n"}) {
+        SessionState reader;
+        assert(fixture.engine.Execute(reader, hello).starts_with("%"));
+        assert(fixture.engine.Execute(reader, rectangle + "\r\n").starts_with("*"));
+        assert(fixture.engine.Execute(reader, rectangle + " ALLOW SCAN\r\n")
+            .starts_with("-ERR BUSY reason=index_changed "));
+    }
     fixture.engine.SetHookForTests(nullptr);
-    assert(hook.writes == 2U);
-    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    assert(hook.writes == 4U);
+    assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*5\r\n"));
 }
 
 void IndexedLookupChunkReadBound() {
@@ -1932,7 +1941,9 @@ void IndexedLookupCandidateBounds() {
 
 void IndexedWritesReserveBeforeEncoding() {
     test::ScopedTempDir directory("chunkdb-index-write-budget");
-    TableFixture fixture(directory.path());
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    config.shared_durability_log_for_new_tables = false;
+    TableFixture fixture(config);
     assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
     assert(fixture.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
     const auto root = directory.path() / "tables" / "t";
@@ -2342,8 +2353,10 @@ void DropCancelsColdIndexLoad() {
     locked.wait();
     std::promise<void> waiting;
     auto registered = waiting.get_future();
-    const std::function<void()> hook = [&] { waiting.set_value(); };
-    TableIndexTestAccess::BeforeCacheWait(*store, &hook);
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiting.set_value();
+    };
+    TableIndexTestAccess::SetCacheLockHook(*store, &hook);
     SessionState builder;
     assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
     auto create = std::async(std::launch::async,
@@ -2355,7 +2368,7 @@ void DropCancelsColdIndexLoad() {
     blocker.join();
     assert(drop.get() == "+OK\r\n");
     assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
-    TableIndexTestAccess::BeforeCacheWait(*store, nullptr);
+    TableIndexTestAccess::SetCacheLockHook(*store, nullptr);
     assert(contended && cancelled_while_locked);
     assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
 }

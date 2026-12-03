@@ -597,7 +597,8 @@ CommitIdInventoryHeader InspectCommitIdInventoryHeader(Bytes bytes, const Commit
     return header;
 }
 
-CommitIdInventory ParseCommitIdInventory(Bytes bytes, const CommitJournalContext& expected) {
+namespace {
+CommitIdInventoryHeader AdmitIdEntries(Bytes bytes, const CommitJournalContext& expected) {
     if (bytes.size() < kCommitIdInventoryHeaderBytes + 4U) Bad("ID inventory is truncated");
     const auto header = InspectCommitIdInventoryHeader(bytes.first(kCommitIdInventoryHeaderBytes), expected);
     if (header.record_bytes != bytes.size()) Bad("ID inventory complete extent");
@@ -610,15 +611,35 @@ CommitIdInventory ParseCommitIdInventory(Bytes bytes, const CommitJournalContext
         previous_user = entry.user; previous_id = entry.id;
     }
     if (admission.remaining() != 0U) Bad("ID inventory trailing bytes");
+    return header;
+}
+
+CommitIdEntry DecodeIdEntry(const IdEntryView& view) {
+    return {.user = std::string(reinterpret_cast<const char*>(view.user.data()), view.user.size()),
+        .id = std::vector<std::uint8_t>(view.id.begin(), view.id.end()), .group_id = view.group,
+        .decision_sha256 = view.decision, .fingerprint = view.fingerprint, .created_ms = view.created_ms};
+}
+}  // namespace
+
+CommitIdInventory ParseCommitIdInventory(Bytes bytes, const CommitJournalContext& expected) {
+    const auto header = AdmitIdEntries(bytes, expected);
     CommitIdInventory inventory{.context = header.context, .generation = header.generation, .replay = header.replay, .entries = {}};
-    inventory.entries.reserve(static_cast<std::size_t>(header.entry_count)); Reader entries(payload);
-    for (std::uint64_t i = 0U; i < header.entry_count; ++i) {
-        const auto view = ReadIdEntry(entries);
-        inventory.entries.push_back({.user = std::string(reinterpret_cast<const char*>(view.user.data()), view.user.size()),
-            .id = std::vector<std::uint8_t>(view.id.begin(), view.id.end()), .group_id = view.group,
-            .decision_sha256 = view.decision, .fingerprint = view.fingerprint, .created_ms = view.created_ms});
-    }
+    inventory.entries.reserve(static_cast<std::size_t>(header.entry_count));
+    Reader entries(bytes.subspan(kCommitIdInventoryHeaderBytes, static_cast<std::size_t>(header.payload_bytes)));
+    for (std::uint64_t i = 0U; i < header.entry_count; ++i) inventory.entries.push_back(DecodeIdEntry(ReadIdEntry(entries)));
     return inventory;
+}
+
+void VisitCommitIdEntries(Bytes bytes, const CommitJournalContext& expected, const CommitIdEntryVisitor& visit) {
+    const auto header = AdmitIdEntries(bytes, expected);
+    const auto payload = bytes.subspan(kCommitIdInventoryHeaderBytes, static_cast<std::size_t>(header.payload_bytes));
+    Reader entries(payload);
+    while (entries.remaining() != 0U) {
+        const auto offset = payload.size() - entries.remaining();
+        const auto entry = DecodeIdEntry(ReadIdEntry(entries));
+        visit(kCommitIdInventoryHeaderBytes + offset,
+            payload.subspan(offset, payload.size() - entries.remaining() - offset), entry);
+    }
 }
 
 void ValidateCommitIdInventoryCursor(const CommitIdInventory& inventory, const CommitJournalInventory& certified,

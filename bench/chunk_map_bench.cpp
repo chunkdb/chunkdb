@@ -12,7 +12,8 @@
 //   read    GetBlockBits
 //   write   SetBlockBits, each write changing its block
 //   lookup  the same two map lookups and mutexes on maps of the same types,
-//           hash, keys, sizes and insertion order, outside the store
+//           hash, keys, sizes and insertion order, outside the store, with
+//           the point read's container-to-regular-owner handoff
 //
 // on two sides: `many`, where each operation's chunk is drawn uniformly from
 // all loaded chunks, and `one`, where every operation is in one chunk. Both
@@ -65,9 +66,19 @@
 #include "chunk_map_bench_args.hpp"
 #include "chunk_map_bench_query.hpp"
 #include "chunkdb/bench_build.hpp"
+#include "chunkdb/bit_codec.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/detail/flat_chunk_registry.hpp"
 #include "chunkdb/logging.hpp"
+#include "statement_chunk_read.hpp"
+
+namespace chunkdb {
+struct ChunkMapBenchAccess {
+    static auto PinResident(const ChunkStore& store, const ChunkCoord& coord) {
+        return store.TryGetLoadedChunk(coord);
+    }
+};
+}  // namespace chunkdb
 
 namespace {
 
@@ -377,6 +388,16 @@ class ReplicaMaps {
     template <typename MakeLargeQuery = std::identity, typename MakeRegularQuery = std::identity>
     [[nodiscard]] std::uint64_t Find(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord,
         const MakeLargeQuery& large_query = {}, const MakeRegularQuery& regular_query = {}) {
+        if constexpr (Flat) {
+            if (const auto chunk = TryPinRegular(large_query(geometry.ChunkToLarge(coord)), regular_query(coord)))
+                return chunk->marker;
+        }
+        return FindPinned(geometry, coord, large_query, regular_query);
+    }
+
+    template <typename MakeLargeQuery = std::identity, typename MakeRegularQuery = std::identity>
+    [[nodiscard]] std::uint64_t FindPinned(const chunkdb::Geometry& geometry, const chunkdb::ChunkCoord& coord,
+        const MakeLargeQuery& large_query = {}, const MakeRegularQuery& regular_query = {}) {
         const auto large = FindLarge(large_query(geometry.ChunkToLarge(coord)));
         return FindRegular(*large, regular_query(coord))->marker;
     }
@@ -403,6 +424,16 @@ class ReplicaMaps {
     }
 
   private:
+    std::shared_ptr<ReplicaChunk> TryPinRegular(const auto& large_coord, const auto& coord) {
+        const std::lock_guard registry(mutex_);
+        const auto found = large_chunks_.find(large_coord);
+        if (found == large_chunks_.end()) throw std::logic_error("replica has no large chunk for a loaded chunk");
+        auto& large = *found->second;
+        const std::unique_lock container(large.mutex, std::try_to_lock);
+        if (!container.owns_lock()) return {};
+        return FindReplicaOwner(large.chunks, coord, "replica has no entry for a loaded chunk");
+    }
+
     RegularHash regular_hash_;
     std::mutex mutex_;
     Map large_chunks_;
@@ -514,6 +545,13 @@ constexpr std::array kQueryHashOrders{
 
 using LookupStageTimes = std::array<double, kLookupStageCount>;
 
+enum ReadStage { kSplitAddress, kCombinedAddress, kPinnedLookup, kHandoffLookup,
+    kStatementLockIdle, kPointLockIdle, kStatementLockActive, kPointLockActive, kExtractBits, kReadStageCount };
+constexpr const char* kReadStageNames[] = {
+    "point_address_split", "point_address_combined", "flat_lookup_pinned", "flat_lookup_handoff",
+    "statement_lock_no_statement", "point_read_lock_no_statement",
+    "statement_lock_active_statement", "point_read_lock_active_statement", "packed_bit_read"};
+
 struct MapBreakdown {
     LookupStageTimes times{};
     BucketPosition large_bucket{};
@@ -536,6 +574,7 @@ struct LookupBreakdown {
     std::array<double, kHashWindowCount> hashes{};
     std::array<QueryHashMeasurement, kQueryHashCount> query_hashes{};
     QueryHashOrder query_hash_order{};
+    std::array<double, kReadStageCount> read_stages{};
 };
 
 struct RunResult {
@@ -594,14 +633,23 @@ void WriteWindow(World& world, const Sequence& sequence, bool timed, WindowTimin
     }
 }
 
-template <typename Maps>
+enum class ReplicaLookup { kPinned, kHandoff };
+constexpr auto kSeedSweepLookup = ReplicaLookup::kPinned;
+
+template <ReplicaLookup mode = ReplicaLookup::kHandoff, typename Maps>
 void LookupWindow(Maps& replica, const chunkdb::Geometry& geometry, const Sequence& sequence, WindowTiming* timing) {
     std::uint64_t expected = 0;
     for (const auto chunk : sequence.chunk) {
         expected += chunk;
     }
     std::uint64_t markers = 0;
-    auto op = [&](std::size_t i) { markers += replica.Find(geometry, sequence.chunk_coord[i]); };
+    auto op = [&](std::size_t i) {
+        if constexpr (mode == ReplicaLookup::kPinned) {
+            markers += replica.FindPinned(geometry, sequence.chunk_coord[i]);
+        } else {
+            markers += replica.Find(geometry, sequence.chunk_coord[i]);
+        }
+    };
     if (timing != nullptr) {
         *timing = TimeWindow(sequence.chunk.size(), op);
     } else {
@@ -614,13 +662,13 @@ void LookupWindow(Maps& replica, const chunkdb::Geometry& geometry, const Sequen
     }
 }
 
-template <typename Maps>
+template <ReplicaLookup mode = ReplicaLookup::kHandoff, typename Maps>
 void TimeLookupWindows(Maps& replica, const chunkdb::Geometry& geometry, const Sequence (&sequences)[kSideCount],
     std::size_t run, std::array<WindowTiming, kSideCount>& timings) {
     const bool many_first = run % 2 == 0;
     for (int order = 0; order < kSideCount; ++order) {
         const int side = (order == 0) == many_first ? kMany : kOne;
-        LookupWindow(replica, geometry, sequences[side], &timings[side]);
+        LookupWindow<mode>(replica, geometry, sequences[side], &timings[side]);
     }
 }
 
@@ -628,6 +676,89 @@ template <typename Op>
 double TimeWarmWindow(std::size_t ops, const Op& op) {
     for (std::size_t i = 0; i < ops; ++i) op(i);
     return TimeWindow(ops, op).ns_per_op;
+}
+
+std::array<double, kReadStageCount> MeasureReadStages(World& world, const Sequence& one, std::size_t run) {
+    const auto& geometry = world.store->geometry();
+    const auto ops = one.chunk.size();
+    std::array<double, kReadStageCount> times{};
+    std::size_t mismatches = 0;
+    const auto check_address = [&](std::size_t i, const chunkdb::ChunkCoord& coord, std::size_t index) {
+        mismatches += (coord != one.chunk_coord[i] || index != one.local[i]) ? 1U : 0U;
+    };
+    const auto split = [&] {
+        times[kSplitAddress] = TimeWarmWindow(ops, [&](std::size_t i) {
+            const auto coord = geometry.BlockToChunk(one.block_x[i], one.block_y[i]);
+            const auto [x, y] = geometry.BlockToLocal(one.block_x[i], one.block_y[i]);
+            check_address(i, coord, geometry.LocalBlockIndex(x, y));
+        });
+    };
+    const auto combined = [&] {
+        times[kCombinedAddress] = TimeWarmWindow(ops, [&](std::size_t i) {
+            const auto [coord, index] = geometry.BlockToChunkAndIndex(one.block_x[i], one.block_y[i]);
+            check_address(i, coord, index);
+        });
+    };
+    const auto pin = [&] {
+        times[kPinnedLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
+            mismatches += world.replica.FindPinned(geometry, one.chunk_coord[i]) != one.chunk[i] ? 1U : 0U;
+        });
+    };
+    const auto handoff = [&] {
+        times[kHandoffLookup] = TimeWarmWindow(ops, [&](std::size_t i) {
+            mismatches += world.replica.Find(geometry, one.chunk_coord[i]) != one.chunk[i] ? 1U : 0U;
+        });
+    };
+    if (run % 2 == 0) {
+        split();
+        combined();
+        pin();
+        handoff();
+    } else {
+        combined();
+        split();
+        handoff();
+        pin();
+    }
+    const auto resident = chunkdb::ChunkMapBenchAccess::PinResident(*world.store, one.chunk_coord.front());
+    if (!resident) throw std::logic_error("point read breakdown requires a resident chunk");
+    const auto time_lock = [&](const auto& acquire) {
+        return TimeWarmWindow(ops, [&](std::size_t i) {
+            const auto lock = acquire(resident->mutex);
+            const auto index = one.local[i];
+            mismatches += (resident->presence_bitmap[index / 8U] & (1U << (index % 8U))) == 0U ? 1U : 0U;
+        });
+    };
+    const auto time_lock_pair = [&](ReadStage statement, ReadStage point) {
+        const auto time_statement = [&] {
+            times[statement] = time_lock([](auto& mutex) { return chunkdb::LockStatementChunkShared(mutex); });
+        };
+        const auto time_point = [&] {
+            times[point] = time_lock([](auto& mutex) { return chunkdb::LockPointReadChunk(mutex); });
+        };
+        if (run % 2 == 0) {
+            time_statement();
+            time_point();
+        } else {
+            time_point();
+            time_statement();
+        }
+    };
+    time_lock_pair(kStatementLockIdle, kPointLockIdle);
+    {
+        chunkdb::StatementControl control(chunkdb::StatementControl::Clock::now(), 0U);
+        if (!control.Start()) throw std::logic_error("point read breakdown failed to start a statement");
+        const chunkdb::ScopedStatementControl scope(&control);
+        time_lock_pair(kStatementLockActive, kPointLockActive);
+    }
+    const auto state = world.store->ReadChunkState(one.chunk_coord.front());
+    const auto expected = world.shadow.Values(one);
+    times[kExtractBits] = TimeWarmWindow(ops, [&](std::size_t i) {
+        const auto bits = chunkdb::BitCodec::ExtractBits(state.payload, one.local[i] * kBlockBits, kBlockBits);
+        mismatches += bits != kBits[expected[i]] ? 1U : 0U;
+    });
+    if (mismatches != 0U) throw std::logic_error("point read breakdown found an unexpected address or value");
+    return times;
 }
 
 template <typename Maps, typename MakeLargeQuery = std::identity, typename MakeRegularQuery = std::identity>
@@ -790,6 +921,7 @@ LookupBreakdown MeasureLookupBreakdown(World& world, const Sequence& one, const 
     }
 
     LookupBreakdown result;
+    result.read_stages = MeasureReadStages(world, one, run);
     result.maps[kSeededFull] = MeasureMaps(seeded, geometry, one, large_coords);
     result.maps[kLegacyFull] = MeasureMaps(legacy, geometry, one, large_coords);
 
@@ -1079,9 +1211,9 @@ template <typename Maps>
 void SampleLookupSeed(Maps& replica, const chunkdb::Geometry& geometry, const Sequence (&sequences)[kSideCount],
     const Args& args, std::size_t run, SeedLookupSamples& samples) {
     for (std::uint32_t index = 0; index < args.chunks; ++index) replica.Insert(geometry, ChunkOf(index), index);
-    for (const auto& sequence : sequences) LookupWindow(replica, geometry, sequence, nullptr);
+    for (const auto& sequence : sequences) LookupWindow<kSeedSweepLookup>(replica, geometry, sequence, nullptr);
     std::array<WindowTiming, kSideCount> timings{};
-    TimeLookupWindows(replica, geometry, sequences, run, timings);
+    TimeLookupWindows<kSeedSweepLookup>(replica, geometry, sequences, run, timings);
     for (int side = 0; side < kSideCount; ++side) samples.windows[side].push_back(timings[side].ns_per_op);
     if (run == 0) {
         const auto& key = sequences[kOne].chunk_coord.front();
@@ -1456,7 +1588,8 @@ void RunLookupSeedSweep(const Args& args, const Sequence (&sequences)[kSideCount
     std::vector<std::array<RegistrySamples<chunkdb::ChunkCoord>, 2>> regular_samples(seed_count);
     std::vector<TailGrowthSamples> tail_samples(seed_count);
     std::cout << "lookup_seed_sweep seeds=" << seed_count << " chunks=" << args.chunks << " ops=" << args.ops
-              << " segment_ops=" << kSegmentOps << " runs_per_seed=" << args.runs << " profile_seed=" << kSeed << '\n';
+              << " segment_ops=" << kSegmentOps << " runs_per_seed=" << args.runs << " profile_seed=" << kSeed
+              << " lookup_owners=" << (kSeedSweepLookup == ReplicaLookup::kPinned ? "pinned" : "handoff") << '\n';
     for (std::size_t run = 0; run < args.runs; ++run) {
         for (std::size_t offset = 0; offset < seed_count; ++offset) {
             const auto i = (run % seed_count + offset) % seed_count;
@@ -1573,6 +1706,7 @@ int main(int argc, char** argv) {
         std::array<std::array<std::vector<double>, kSideCount + 1>, kMetricCount> values;
         std::array<std::array<std::vector<double>, kLookupStageCount>, kMapVariantCount> lookup_values;
         std::array<std::vector<double>, kHashWindowCount> hash_values;
+        std::array<std::vector<double>, kReadStageCount> read_stage_values;
         QuerySamples query_samples;
         const chunkdb::Geometry geometry(args.mixed_3d ? kMixed3DGeometry : kBenchGeometry);
         std::set<chunkdb::LargeChunkCoord> large_chunks;
@@ -1636,6 +1770,9 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < kHashWindowCount; ++i) {
                     hash_values[i].push_back(result.lookup.hashes[i]);
                 }
+                for (int i = 0; i < kReadStageCount; ++i) {
+                    read_stage_values[i].push_back(result.lookup.read_stages[i]);
+                }
                 if (args.lookup_query_hash) RecordQueryHashes(query_samples, result.lookup, run);
             }
             std::cout << std::flush;
@@ -1657,6 +1794,9 @@ int main(int argc, char** argv) {
             PrintSpread("coord_hash", "one", args.runs, SpreadOf(hash_values[kSeededHash]), "seeded");
             PrintSpread("coord_hash", "one", args.runs, SpreadOf(hash_values[kLegacyHash]), "legacy");
             PrintSpread("coord_control", "one", args.runs, SpreadOf(hash_values[kHashControl]));
+            for (int i = 0; i < kReadStageCount; ++i) {
+                PrintSpread(kReadStageNames[i], "one", args.runs, SpreadOf(read_stage_values[i]));
+            }
             if (args.lookup_query_hash) PrintQueryHashes(query_samples, args.runs);
         }
         return 0;

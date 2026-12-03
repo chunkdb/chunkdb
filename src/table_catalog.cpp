@@ -28,6 +28,7 @@
 #include "feed_protocol.hpp"
 #include "backup.hpp"
 #include "slot_watch.hpp"
+#include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
 #include "replication_group.hpp"
@@ -57,6 +58,7 @@ constexpr std::array<std::string_view, 4> kWindowsDeviceNames = {"con", "prn", "
 constexpr const char* kFenceReopen = "a change could not reopen it";
 constexpr const char* kFenceIndexManifest = "index definition publication could not be made durable";
 constexpr const char* kFenceIndexLayers = "secondary index layers need recovery";
+constexpr const char* kFenceTableOptions = "its stored options conflict with its enabled features";
 constexpr const char* kFenceDropReopen = "a failed drop could not reopen it";
 constexpr const char* kFenceDropUnknown = "a failed drop could not confirm its directory state";
 constexpr const char* kFenceCreate = "a failed create could not remove it";
@@ -240,8 +242,10 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.txn_history_bytes = config.txn_history_bytes;
     catalog.slot_max_bytes = config.slot_max_bytes;
     catalog.slot_sync_interval = config.slot_sync_interval;
+    catalog.slot_sync_interval_explicit = config.slot_sync_interval_explicit;
     catalog.byte_limits = config.byte_limits;
     catalog.query_limits = config.query_limits;
+    catalog.measure_wal_durability = config.measure_wal_durability;
     return catalog;
 }
 
@@ -717,7 +721,7 @@ void Table::PrepareFeedSlotBaseline(ChunkStore& store) {
                 chunk->commit_time_ms = loaded.commit_time_ms;
                 chunk->wal_bytes = loaded.wal_bytes;
                 chunk->wal_header_written = loaded.wal_header_written;
-                chunk->wal_path = loaded.wal_path;
+                chunk->wal_size_needs_probe = loaded.wal_header_written;
                 if (loaded.revision != 0U) store.RaiseVersionClockAbove(loaded.revision);
             }
             std::unique_lock chunk_lock(chunk->mutex);
@@ -1045,8 +1049,16 @@ std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>
     return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
-FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim) {
-    auto lease = Acquire();
+FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim, SlotWatch* ready_slot) {
+    auto lease = [&]() -> std::optional<Lease> {
+        if (ready_slot) {
+            CheckStatementCancellation();
+            migration_health_->Check();
+            if (auto ready = TryAcquire()) return ready;
+            ready_slot->FlushSocketWake();
+        }
+        return Acquire();
+    }();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     return lease->store().feed_slots_->GetStatus(claim->name, claim->partitions);
@@ -1074,12 +1086,10 @@ void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     store.feed_slots_->Sync(feed_->CompletedWatermark());
 }
 
-FeedArchiveReader Table::ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after) {
+FeedArchiveReader Table::ReadFeedArchiveForSlot(std::string_view name, FeedPosition after) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    (void)lease->store().feed_slots_->GetStatus(claim->name);
-    return lease->store().feed_slots_->ReaderCompletedPrefix(claim->name, after);
+    return lease->store().feed_slots_->ReaderCompletedPrefix(name, after);
 }
 
 void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
@@ -1087,6 +1097,13 @@ void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim,
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions);
+}
+
+bool Table::TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
+    auto lease = Acquire();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    return lease->store().feed_slots_->TryStageAck(claim->name, position, claim->partitions);
 }
 
 void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {
@@ -1108,7 +1125,7 @@ void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& slots = *lease->store().feed_slots_;
     (void)slots.GetStatus(claim->name);
-    if (slots.FlushAcks(force)) slots.Retain();
+    if (slots.FlushAcks(force) == FeedSlots::AckFlush::kPublished) slots.Retain();
 }
 
 void Table::AdvanceFeedSlot(std::string_view name, FeedPosition position) {
@@ -1475,8 +1492,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     // A completed backup is read as it was published: its inventory names
     // every file, so a missing or changed chunk is refused instead of
     // reading as an absent one.
-    if (!writable && std::filesystem::symlink_status(config_.data_dir / kBackupMarkerName).type() !=
-                         std::filesystem::file_type::not_found) {
+    const bool read_only_backup = !writable && std::filesystem::symlink_status(
+        config_.data_dir / kBackupMarkerName).type() != std::filesystem::file_type::not_found;
+    if (read_only_backup) {
         try {
             ValidateBackupInventory(config_.data_dir, ReadBackupRecord(config_.data_dir));
         } catch (const std::exception& e) {
@@ -1496,6 +1514,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
     if (process_lock_) RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
+    if (!writable && !read_only_backup) {
+        if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir))) OpenDataDirManifest();
+        replication_serving_lease_ = std::make_unique<ProcessLock>(
+            config_.data_dir, ProcessLock::Mode::kServingReader);
+    }
 
     const auto publication_generation = writable ? std::optional<StoreId>{}
         : ReadTablePublicationGeneration(config_.data_dir);
@@ -1521,16 +1544,28 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
+    if (activation && activation->feature == kFeatureSharedDurabilityLog && config_.wal_archive.enabled())
+        throw std::runtime_error("finish shared_durability_log activation with WAL archiving off");
     const auto read_directory = [&] {
         auto manifest = ReadDataDirManifest(config_.data_dir);
         if (!manifest) throw std::runtime_error("data directory manifest disappeared during startup");
         return std::move(*manifest);
     };
     auto directory = read_directory();
-    if (config_.replication_transport_check && (bootstrap_group ||
-            (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
-            (activation && activation->feature == kFeatureQuorumFailover)))
-        config_.replication_transport_check();
+    const bool needs_managed_lease = bootstrap_group ||
+        (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
+        (activation && activation->feature == kFeatureQuorumFailover);
+    if (needs_managed_lease) {
+        if (!process_lock_ || config_.wal_archive.enabled())
+            throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
+        if (config_.replication_transport_check) config_.replication_transport_check();
+        replication_serving_lease_ = std::make_unique<ProcessLock>(
+            config_.data_dir, ProcessLock::Mode::kServingManaged);
+    } else if (writable) {
+        // Provision the lease even if no independent reader has opened yet,
+        // so an initialized directory can later be mounted read-only.
+        const ProcessLock provision(config_.data_dir, ProcessLock::Mode::kServingReader);
+    }
     config_.replication_transport_check = {};
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
     // Validate conflicting decisions before either recovery can publish files.
@@ -1539,17 +1574,17 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (activation) directory = read_directory();
     const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
     if (managed || bootstrap_group) {
-        if (!process_lock_ || config_.wal_archive.enabled())
-            throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
         // This stage has no group mutation admission. Keep the exclusive
         // process lock, but open stores and session admission read-only.
         config_.access_mode = AccessMode::kReadOnly;
     }
-    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode);
+    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, config_.wal_archive.enabled());
     RecoverMigrations(config_.data_dir, config_.access_mode);
     if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
+        // Migration recovery can have just published a staged table.
+        CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, true);
         auto manifest = read_directory();
         if ((manifest.features.incompat & kFeatureWalArchiveTime) != 0U)
             archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir, manifest.data_dir_id, true),
@@ -1590,8 +1625,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         } else if (requested_membership && !group_decision && !directory.replication_membership) {
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
-        AdmitReplicationMembership(config_.data_dir, directory, requested_membership, group_decision);
-        replication_group_ = std::make_unique<ReplicationGroup>(std::move(directory.replication_membership));
+        auto admitted = AdmitReplicationMembership(
+            config_.data_dir, directory, requested_membership, group_decision);
+        resources_->replication_genesis_ = std::move(admitted.inventory);
+        replication_group_ = std::make_unique<ReplicationGroup>(
+            std::move(directory.replication_membership), std::move(admitted.fetch_view));
     }
     if (!writable) {
         RequireNoPendingTableSwap(config_.data_dir);
@@ -1862,11 +1900,20 @@ void TableCatalog::OpenExistingTables() {
     std::set<StoreId> epochs;
     std::string mismatches;
     for (const auto& [name, dir] : found) {
-        tables.push_back(ReadTableToOpen(name, dir));
-        const auto& epoch = tables.back().manifest.store_id;
+        auto table = ReadTableToOpen(name, dir);
+        const auto& epoch = table.manifest.store_id;
         if (!epochs.insert(epoch).second)
             throw std::runtime_error("duplicate table epoch " + StoreIdHex(epoch) + " in tables/ (table '" + name + "')");
-        mismatches += OptionFlagMismatches(name, tables.back().options);
+        try {
+            RequireCompatibleTableOptions(table.manifest.features, table.options);
+        } catch (const IncompatibleTableOptionsError& error) {
+            fenced_.emplace(name, Fenced{nullptr, kFenceTableOptions, epoch});
+            LogMessage(LogLevel::kError, LogComponent::kRecovery, "incompatible stored options; table fenced",
+                {{"table", name}, {"error", error.what()}});
+            continue;
+        }
+        mismatches += OptionFlagMismatches(name, table.options);
+        tables.push_back(std::move(table));
     }
     if (!mismatches.empty()) throw std::runtime_error(OptionMismatchMessage(mismatches));
 
@@ -1961,9 +2008,12 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.txn_history_bytes = config_.txn_history_bytes;
     store_config.slot_max_bytes = options.slot_max_bytes.value_or(config_.slot_max_bytes);
     store_config.slot_sync_interval = config_.slot_sync_interval;
+    store_config.slot_sync_interval_explicit = config_.slot_sync_interval_explicit;
     store_config.wal_archive = config_.wal_archive.enabled();
+    store_config.measure_wal_durability = config_.measure_wal_durability;
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
+    store_config.bootstrap_process_lock = process_lock_.get();
     store_config.initial_version_floor = admitted_version_floor ? *admitted_version_floor : version_floor_;
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
@@ -2384,8 +2434,19 @@ StoreManifest TableCatalog::ReadOpenableManifest(const std::filesystem::path& di
     return std::move(*manifest);
 }
 
+FeatureFlags TableCatalog::NewTableFeatures(FeatureFlags directory_features, const TableOptions& options,
+    bool follower) const {
+    auto features = TableScopedFeatures(directory_features);
+    if (config_.shared_durability_log_for_new_tables && !follower && !config_.wal_archive.enabled() &&
+        !config_.allow_multiple_processes && options.durability_mode == DurabilityMode::kFsyncWal)
+        features.incompat |= kFeatureSharedDurabilityLog;
+    return features;
+}
+
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const {
-    RequireRecoverableOptions(name, DecodeTableOptions(manifest.options));
+    const auto options = DecodeTableOptions(manifest.options);
+    RequireCompatibleTableOptions(manifest.features, options);
+    RequireRecoverableOptions(name, options);
 }
 
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const TableOptions& options) const {
@@ -2444,7 +2505,7 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     RequireUnusedEpoch(epoch);
     const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
     if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
-    const auto features = TableScopedFeatures(directory_manifest->features);
+    const auto features = NewTableFeatures(directory_manifest->features, options, prepared.follower_epoch.has_value());
     if (prepared.follower_epoch) RequireFeature(features, *FindFeature("feed_slots"));
     const auto target = TablesDir() / table_name;
     // Made now, so that neither serving the table nor fencing it after a
@@ -2471,6 +2532,8 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     };
     std::shared_ptr<const CommitOwnerContext> owner_admission;
     try {
+        if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
+            InitializeSharedDurabilityLog(staging, epoch, geometry.dims);
         if (!ChunkCoordinateIndex::InitializeEmpty(staging, table_geometry, manifest.store_id))
             throw std::runtime_error("coordinate inventory appeared in table staging");
         if (!PublishNewFile(StoreManifestPath(staging), SerializeStoreManifest(manifest))) {
@@ -2900,8 +2963,10 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& u
     const auto info = table->Info();
     const TableOptions options = update.ApplyTo(info.options, &info.schema);
     RequireValidTableOptions(options);
-    RewriteManifest(
-        *table, options, [&](StoreManifest* manifest) { ReplaceTableOptions(manifest, options); },
+    RewriteManifest(*table, options, [&](StoreManifest* manifest) {
+        RequireCompatibleTableOptions(manifest->features, options);
+        ReplaceTableOptions(manifest, options);
+    },
         "CHUNKDB_FAILPOINT_TABLESET_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
     if (update.max_disk_bytes) WakeDiskSampler();
     LogMessage(
@@ -3680,6 +3745,9 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
+    const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
+    if (shared_log && config_.wal_archive.enabled())
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log requires WAL archiving off");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);
@@ -3696,14 +3764,17 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     }
     std::vector<FeatureActivationTarget> targets;
     targets.reserve(tables.size());
-    bool already_enabled = (directory->features.incompat & feature->incompat) != 0U;
+    const auto eligible = [shared_log](const ChunkStore& store) {
+        return !shared_log || (!store.follower() && store.durability_mode() == DurabilityMode::kFsyncWal);
+    };
+    bool already_enabled = shared_log || (directory->features.incompat & feature->incompat) != 0U;
     for (const auto& table : tables) {
         targets.push_back({table->name(), table->store_id()});
         const auto lease = table->Acquire();
         if (!lease) throw TableNotFoundError("table disappeared during feature activation");
         lease->store().ThrowIfDurabilityPoisoned();
         if (lease->store().SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
-        if (feature->table_scoped)
+        if (feature->table_scoped && eligible(lease->store()))
             already_enabled = already_enabled && (lease->store().features().incompat & feature->incompat) != 0U;
     }
     ValidateFeatureInventory(config_.data_dir, directory->data_dir_id, targets);
@@ -3713,6 +3784,10 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             (void)CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
         return false;
     }
+    // A running reader has the old feature mask. Keep out independent
+    // readers until new readers can open with the published table manifest.
+    std::unique_ptr<ProcessLock> serving;
+    if (shared_log) serving = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kServingManaged);
     struct Participant { std::shared_ptr<Table> table; TableOptions options; std::shared_ptr<ChunkStore> store; };
     std::vector<Participant> participants;
     participants.reserve(tables.size());
@@ -3743,10 +3818,10 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     FeatureActivationJournal journal{directory->data_dir_id, feature->incompat, {}};
     if (feature->incompat == kFeatureCommitGroups)
         journal.commit_owner = CommitOwnerScope{directory->data_dir_id, NewStoreId(), CommitOwnerRole::kCatalog};
-    bool enabled = (directory->features.incompat & feature->incompat) != 0U;
+    bool enabled = shared_log || (directory->features.incompat & feature->incompat) != 0U;
     for (const auto& participant : participants) {
         journal.tables.push_back({participant.table->name(), participant.table->store_id()});
-        if (feature->table_scoped)
+        if (feature->table_scoped && eligible(*participant.store))
             enabled = enabled && (participant.store->features().incompat & feature->incompat) != 0U;
     }
     ValidateFeatureInventory(config_.data_dir, directory->data_dir_id, journal.tables);
@@ -3770,8 +3845,22 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                 commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
                 for (auto& participant : participants) participant.store->commit_owner_context_ = commit_owner_context_;
             }
-            if (feature->table_scoped)
-                for (auto& participant : participants) participant.store->features_.incompat |= feature->incompat;
+            if (feature->table_scoped) {
+                for (auto& participant : participants) {
+                    auto& store = *participant.store;
+                    if (!eligible(store) || (store.features_.incompat & feature->incompat) != 0U) continue;
+                    auto features = store.features_;
+                    features.incompat |= feature->incompat;
+                    if (shared_log) {
+                        store.shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
+                            store.data_dir_, store.geometry_, store.store_id_, features, store.durability_poisoned_,
+                            store.stats_wal_batch_syncs_, store.stats_wal_batch_synced_updates_, std::nullopt,
+                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); }, store.wal_durability_timing_.get());
+                        store.feed_slots_->UseSharedDurability();
+                    }
+                    store.features_ = features;
+                }
+            }
             if (feature->incompat == kFeatureWriteTags)
                 write_tags_enabled_.store(true, std::memory_order_release);
         }

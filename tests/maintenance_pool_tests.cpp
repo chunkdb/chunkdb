@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -66,6 +67,10 @@ void CancelQueuedTurnsPreservesOtherTasks() {
     auto next = pool.MakeTask([&] { order.push_back(4); return false; });
     auto tail = pool.MakeTask([&] { order.push_back(5); return false; });
     auto last = pool.MakeTask([&] { order.push_back(6); return false; });
+    auto delayed = pool.MakeTask([] { assert(false); return false; });
+    const std::weak_ptr<MaintenanceTask> delayed_owner = delayed;
+    const auto due = std::chrono::steady_clock::now() + 1h;
+    assert(pool.NotifyAt(delayed, due));
     for (const auto& task : {head, keep, middle, next, tail}) assert(pool.Notify(task));
 
     auto cancel = std::async(std::launch::async, [&] {
@@ -73,6 +78,10 @@ void CancelQueuedTurnsPreservesOtherTasks() {
             assert(!pool.CancelAndWait(task));
             assert(!pool.Notify(task));
         }
+        assert(!pool.CancelAndWait(delayed));
+        assert(!pool.NotifyAt(delayed, due));
+        delayed.reset();
+        assert(delayed_owner.expired());
         assert(pool.Notify(last));
     });
     const bool cancelled_while_queued = cancel.wait_for(5s) == std::future_status::ready;

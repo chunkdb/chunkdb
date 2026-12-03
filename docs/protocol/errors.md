@@ -6,6 +6,7 @@ UNKNOWN_COMMAND identifies an unavailable statement.
 SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
 INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
 RESTORE TABLE returns INVALID_ARGUMENT naming the requested backup if its path under `--backup-dir` is missing.
+DROP TABLE returns INTERNAL if the file system refuses to move the table directory.
 PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `. Combined requirements use ` and ` with parentheses for grouping.
 `table` gives the table name, `*` for a wildcard grant, or an empty value when the check has no specific table scope. `MIGRATION ACCESS` refers to the permissions for a recorded migration and carries an empty `table` to keep its targets private.
 RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)` with the destination name in `table`. In that expression, `on table` refers to the named destination. If the user has BACKUP and lacks ADMIN on the destination, the reply gives `right=ADMIN` and the destination name.

@@ -19,6 +19,7 @@
 #include "user_registry.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "shared_durability_log.hpp"
 #include "cql.hpp"
 #include "statement_control.hpp"
 
@@ -325,9 +326,12 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
             EnsureDirectoryPathExists(StagingDir(), true);
             if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("migration stage already exists");
             staging_owned = true;
-            StoreManifest manifest{.features = TableScopedFeatures(root->features), .geometry = definition.geometry, .store_id = journal.table_id,
+            StoreManifest manifest{.features = NewTableFeatures(root->features, definition.options),
+                                   .geometry = definition.geometry, .store_id = journal.table_id,
                                    .options = EncodeTableOptions(definition.options), .schema = block_schema,
                                    .chunk_schema = geometry.chunk_schema(), .commit_owner = root->commit_owner};
+            if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
+                InitializeSharedDurabilityLog(staging, manifest.store_id, manifest.geometry.dims);
             if (!ChunkCoordinateIndex::InitializeEmpty(staging, geometry, journal.table_id))
                 throw std::runtime_error("coordinate inventory appeared in migration staging");
             const auto bytes = SerializeStoreManifest(manifest);
@@ -400,6 +404,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                 (void)Geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
                 next_options = DecodeTableOptions(manifest->options);
                 RequireValidTableOptions(next_options);
+                RequireCompatibleTableOptions(manifest->features, next_options);
                 add_file("tables/" + request.table + "/" + std::string(kStoreManifestFileName), SerializeStoreManifest(*manifest));
             } else {
                 RequireValidFeedSlotName(request.slot);
@@ -734,6 +739,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         (void)Geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
         next_options = DecodeTableOptions(manifest.options);
         RequireValidTableOptions(next_options);
+        RequireCompatibleTableOptions(manifest.features, next_options);
         return true;
     };
     try {
@@ -763,7 +769,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     const auto geometry = definition.chunk_schema ? Geometry(definition.geometry, block_schema, *definition.chunk_schema)
                                                                  : Geometry(definition.geometry, block_schema);
                     prepared_create.table_id = NewStoreId();
-                    staged_manifest = StoreManifest{.features = TableScopedFeatures(initial_root->features), .geometry = definition.geometry,
+                    staged_manifest = StoreManifest{.features = NewTableFeatures(initial_root->features, definition.options),
+                        .geometry = definition.geometry,
                         .store_id = prepared_create.table_id, .options = EncodeTableOptions(definition.options),
                         .schema = block_schema, .chunk_schema = geometry.chunk_schema(), .commit_owner = initial_root->commit_owner};
                     next_options = definition.options;
@@ -780,6 +787,8 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     EnsureDirectoryPathExists(StagingDir(), true);
                     if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("migration stage already exists");
                     staging_owned = true;
+                    if ((staged_manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
+                        InitializeSharedDurabilityLog(staging, staged_manifest.store_id, staged_manifest.geometry.dims);
                     const Geometry final_geometry(staged_manifest.geometry, staged_manifest.schema, *staged_manifest.chunk_schema);
                     if (!ChunkCoordinateIndex::InitializeEmpty(staging, final_geometry, prepared_create.table_id))
                         throw std::runtime_error("coordinate inventory appeared in migration staging");

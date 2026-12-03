@@ -23,6 +23,7 @@
 #include <set>
 #include <tuple>
 #include <system_error>
+#include <utility>
 
 #include "checkpoint.hpp"
 #include "durability_io.hpp"
@@ -35,6 +36,7 @@
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "store_manifest.hpp"
+#include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "wal_replay.hpp"
@@ -585,7 +587,10 @@ StoreManifest ReadBackupTableManifest(const std::filesystem::path& dir, const Ba
     auto manifest = ReadStoreManifest(dir);
     if (!manifest || manifest->store_id != cut.epoch) throw std::runtime_error("backup table epoch mismatch: " + cut.name);
     if (manifest->commit_owner != owner) throw std::runtime_error("backup table owner scope mismatch: " + cut.name);
-    RequireOpenableFeatures(manifest->features, AccessMode::kReadOnly);
+    RequireOpenableFeatures(manifest->features, AccessMode::kReadOnly, kKnownFeatures);
+    if ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U &&
+        (manifest->follower || DecodeTableOptions(manifest->options).durability_mode == DurabilityMode::kRelaxed))
+        throw std::runtime_error("backup shared_durability_log requires a synced primary table");
     return std::move(*manifest);
 }
 
@@ -614,6 +619,18 @@ void ValidateTableCut(const std::filesystem::path& dir, const BackupTableCut& cu
     }
     const auto prefix = "tables/" + cut.name + "/";
     std::set<std::string> allowed{"table.manifest", "chunkdb.version", "chunkdb.snapshot", ".chunkdb.initialized", "chunkdb.slots", "chunkdb.index"};
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
+        const auto log = BuildMaterializedDurabilityCut(cut.epoch, geometry.dims(), cut.revision, generation);
+        const auto segment = std::filesystem::path(kSharedDurabilityDirectory) / log.segment_name;
+        const auto settled = std::filesystem::path(kSharedDurabilityDirectory) / kSharedDurabilitySettled;
+        if (generation == 0U || std::find(files.begin(), files.end(), segment) == files.end() ||
+            std::find(files.begin(), files.end(), settled) == files.end() ||
+            LoadFile(dir / segment, log.segment.size()) != log.segment ||
+            LoadFile(dir / settled, log.settled.size()) != log.settled)
+            throw std::runtime_error("backup shared durability log does not certify its materialized cut");
+        allowed.insert(segment.generic_string());
+        allowed.insert(settled.generic_string());
+    }
     ChunkCoordinateIndex retained(dir, geometry, cut.epoch, true);
     if (retained.maximum_recovered_revision() > cut.revision || retained.retained_deletion_floor() > cut.revision)
         throw std::runtime_error("backup retained identity exceeds cut");
@@ -1160,7 +1177,7 @@ BackupFileRecord InspectBackupFile(const std::filesystem::path& root, const std:
 namespace {
 BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesystem::path& root,
     const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled,
-    bool exact_size = false) {
+    bool exact_size = false, const BackupFileProducer& produce = {}) {
     const auto changed = [&] {
         return std::runtime_error("backup inventory checksum or length mismatch: " + relative.generic_string());
     };
@@ -1174,7 +1191,15 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
     directory.Open(target.parent_path(), true);
     ExclusiveOutput output(directory, target.filename());
     std::array<std::uint8_t, 65536U> buffer{}; auto remaining = size; std::uint32_t crc = 0;
-    while (remaining != 0U) {
+    const auto write = [&](std::span<const std::uint8_t> bytes) {
+        Cancelled(cancelled);
+        if (bytes.size() > remaining) throw changed();
+        output.Write(bytes.data(), bytes.size());
+        remaining -= bytes.size();
+        crc = Crc32Extend(crc, bytes.data(), bytes.size());
+    };
+    if (produce) produce(input, write);
+    while (!produce && remaining != 0U) {
         Cancelled(cancelled); const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
         std::size_t read = 0U;
         while (read < count) {
@@ -1182,9 +1207,9 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
             if (n == 0U) throw std::runtime_error("backup required prefix was shortened");
             read += n;
         }
-        output.Write(buffer.data(), count);
-        remaining -= count; crc = Crc32Extend(crc, buffer.data(), count);
+        write(std::span(buffer).first(count));
     }
+    if (remaining != 0U) throw changed();
     if (exact_size && input.Read({buffer.data(), 1U}) != 0U) throw changed();
     output.Finish();
     directory.Sync();
@@ -1193,11 +1218,13 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
 }  // namespace
 
 BackupFileRecord CopyBackupFile(const std::filesystem::path& source, const std::filesystem::path& root,
-    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook) {
+    const std::filesystem::path& relative, std::uint64_t size, const BackupCancel& cancelled, BackupTestHook* hook,
+    const BackupFileProducer& produce) {
     RequirePath(source); RequirePath(root); RequireRelative(relative); RequireRegular(source); RequireNoPathLinks(CanonicalBackupPath(root), relative);
     if (hook) hook->Run(BackupTestHook::Point::kBeforeCopyCreate, {}, 0U);
     SharedFileHandle input(source, /*sequential=*/true);
-    return CopyOpenedBackupFile(input, root, relative, size, cancelled);
+    if (hook) hook->Run(BackupTestHook::Point::kAfterCopySourceOpen, relative.generic_string(), 0U);
+    return CopyOpenedBackupFile(input, root, relative, size, cancelled, false, produce);
 }
 std::vector<std::uint8_t> ReadBackupFile(const std::filesystem::path& source, std::uint64_t size, const BackupCancel& cancelled) {
     RequirePath(source); RequireRegular(source);
@@ -1496,6 +1523,9 @@ std::filesystem::path StreamInventoryPath(const std::string& spelling, const std
                 part == ".chunkdb.initialized" || part == kFeedSlotsFileName || part == kChunkIndexFileName) return path;
         } else if (std::next(it) == path.end()) {
             const auto& name = *it;
+            if (part == kSharedDurabilityDirectory &&
+                (name == kSharedDurabilitySettled || name == kSharedDurabilitySegment ||
+                 name == "segment-0000000000000002")) return path;
             for (const std::uint8_t dims : {std::uint8_t{2}, std::uint8_t{3}}) {
                 LargeChunkCoord large;
                 if (!ParseLargeChunkName(part.string(), dims, &large) || LargeChunkDirectory({}, large, dims) != part)
@@ -1570,76 +1600,122 @@ void UnpackBackupStream(SharedFileInput& input, const std::filesystem::path& roo
 }
 } // namespace
 
-void WriteBackupStream(const std::filesystem::path& root, const BackupRecord& record,
-    const BackupCancel& cancelled, const BackupStreamWrite& write, const BackupCopyProgress& progress) {
-    if (record.tables.size() > std::numeric_limits<std::uint32_t>::max() ||
-        record.files.size() > std::numeric_limits<std::uint32_t>::max())
-        throw std::length_error("too many backup stream inventory records");
-    std::uint64_t metadata_bytes = 28U, total_bytes = 0U;
-    for (const auto& table : record.tables) CountStreamMetadata(metadata_bytes, 28U + table.name.size());
-    for (const auto& file : record.files) {
-        Cancelled(cancelled);
-        const auto size = file.relative_path.generic_string().size();
-        if (size > kStreamPathBytes) throw std::length_error("backup stream path too long");
-        CountStreamMetadata(metadata_bytes, 16U + size);
-        if (file.size > std::numeric_limits<std::uint64_t>::max() - total_bytes)
-            throw std::length_error("backup stream byte count overflows");
-        total_bytes += file.size;
-    }
-    std::uint32_t digest = 0U;
-    const auto descriptor = [&](const std::vector<std::uint8_t>& bytes) {
-        Cancelled(cancelled);
-        digest = Crc32Extend(digest, bytes.data(), bytes.size());
-        write(bytes, false);
-    };
-    std::uint64_t files_done = 0U, bytes_done = 0U;
-    const auto report = [&] {
-        if (progress) progress(files_done, bytes_done, record.files.size(), total_bytes);
-    };
-    report();
-    std::vector<std::uint8_t> bytes(kStreamMagic.begin(), kStreamMagic.end());
-    WriteLe16(bytes, 1U);
-    WriteLe16(bytes, 0U);
-    WriteLe64(bytes, record.created_at_ms);
-    WriteLe32(bytes, static_cast<std::uint32_t>(record.tables.size()));
-    WriteLe32(bytes, static_cast<std::uint32_t>(record.files.size()));
-    descriptor(bytes);
-    for (const auto& table : record.tables) {
-        bytes.clear();
-        PutString(bytes, table.name);
-        bytes.insert(bytes.end(), table.epoch.begin(), table.epoch.end());
-        WriteLe64(bytes, table.revision);
-        descriptor(bytes);
-    }
-    std::array<std::uint8_t, kBackupStreamBlockBytes> buffer{};
-    for (const auto& file : record.files) {
-        bytes.clear();
-        PutString(bytes, file.relative_path.generic_string());
-        WriteLe64(bytes, file.size);
-        WriteLe32(bytes, file.crc32);
-        descriptor(bytes);
-        SharedFileInput input(root / file.relative_path);
-        std::uint32_t crc = 0U;
-        for (auto remaining = file.size; remaining != 0U;) {
-            Cancelled(cancelled);
-            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
-            const auto block = std::span(buffer).first(count);
-            ReadStreamBytes(input, block);
-            crc = Crc32Extend(crc, block.data(), block.size());
-            write(block, false);
-            remaining -= count;
-            bytes_done += count;
-            report();
+namespace {
+class BackupStreamEncoder final : public BackupStreamSource {
+  public:
+    BackupStreamEncoder(std::filesystem::path root, BackupRecord record, BackupCancel cancelled,
+        BackupCopyProgress progress)
+        : root_(std::move(root)), record_(std::move(record)), cancelled_(cancelled), progress_(std::move(progress)) {
+        if (record_.tables.size() > std::numeric_limits<std::uint32_t>::max() ||
+            record_.files.size() > std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error("too many backup stream inventory records");
+        std::uint64_t metadata_bytes = 28U;
+        for (const auto& table : record_.tables) CountStreamMetadata(metadata_bytes, 28U + table.name.size());
+        for (const auto& file : record_.files) {
+            Cancelled(cancelled_);
+            const auto size = file.relative_path.generic_string().size();
+            if (size > kStreamPathBytes) throw std::length_error("backup stream path too long");
+            CountStreamMetadata(metadata_bytes, 16U + size);
+            if (file.size > std::numeric_limits<std::uint64_t>::max() - total_bytes_)
+                throw std::length_error("backup stream byte count overflows");
+            total_bytes_ += file.size;
         }
-        if (crc != file.crc32 || input.ReadSome({buffer.data(), 1U}) != 0U)
-            throw std::runtime_error("private backup copy changed during streaming");
-        ++files_done;
-        report();
     }
-    Cancelled(cancelled);
-    bytes.assign(kStreamEnd.begin(), kStreamEnd.end());
-    WriteLe32(bytes, digest);
-    write(bytes, true);
+
+    BackupStreamFragment Next() override {
+        CheckCancelled();
+        bytes_.clear();
+        if (!header_sent_) {
+            header_sent_ = true;
+            Report();
+            bytes_.assign(kStreamMagic.begin(), kStreamMagic.end());
+            WriteLe16(bytes_, 1U);
+            WriteLe16(bytes_, 0U);
+            WriteLe64(bytes_, record_.created_at_ms);
+            WriteLe32(bytes_, static_cast<std::uint32_t>(record_.tables.size()));
+            WriteLe32(bytes_, static_cast<std::uint32_t>(record_.files.size()));
+            return Descriptor();
+        }
+        if (table_ < record_.tables.size()) {
+            const auto& table = record_.tables[table_++];
+            PutString(bytes_, table.name);
+            bytes_.insert(bytes_.end(), table.epoch.begin(), table.epoch.end());
+            WriteLe64(bytes_, table.revision);
+            return Descriptor();
+        }
+        while (file_ < record_.files.size()) {
+            const auto& file = record_.files[file_];
+            if (!file_descriptor_sent_) {
+                file_descriptor_sent_ = true;
+                PutString(bytes_, file.relative_path.generic_string());
+                WriteLe64(bytes_, file.size);
+                WriteLe32(bytes_, file.crc32);
+                return Descriptor();
+            }
+            if (!input_) {
+                input_.emplace(root_ / file.relative_path);
+                remaining_ = file.size;
+                crc_ = 0U;
+            }
+            // The caller drained the previous fragment before asking for this one.
+            if (const auto count = std::exchange(pending_bytes_, 0U); count != 0U) {
+                bytes_done_ += count;
+                Report();
+                CheckCancelled();
+            }
+            if (remaining_ != 0U) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining_, buffer_.size()));
+                const auto block = std::span(buffer_).first(count);
+                ReadStreamBytes(*input_, block);
+                crc_ = Crc32Extend(crc_, block.data(), block.size());
+                remaining_ -= count;
+                pending_bytes_ = count;
+                return {block, false};
+            }
+            if (crc_ != file.crc32 || input_->ReadSome({buffer_.data(), 1U}) != 0U)
+                throw std::runtime_error("private backup copy changed during streaming");
+            input_.reset();
+            file_descriptor_sent_ = false;
+            ++file_;
+            Report();
+            CheckCancelled();
+        }
+        bytes_.assign(kStreamEnd.begin(), kStreamEnd.end());
+        WriteLe32(bytes_, digest_);
+        return {bytes_, true};
+    }
+
+  private:
+    void CheckCancelled() const {
+        CheckStatementCancellation();
+        Cancelled(cancelled_);
+    }
+    BackupStreamFragment Descriptor() {
+        CheckCancelled();
+        digest_ = Crc32Extend(digest_, bytes_.data(), bytes_.size());
+        return {bytes_, false};
+    }
+    void Report() const {
+        if (progress_) progress_(file_, bytes_done_, record_.files.size(), total_bytes_);
+    }
+
+    std::filesystem::path root_;
+    BackupRecord record_;
+    BackupCancel cancelled_;
+    BackupCopyProgress progress_;
+    std::vector<std::uint8_t> bytes_;
+    std::array<std::uint8_t, kBackupStreamBlockBytes> buffer_{};
+    std::optional<SharedFileInput> input_;
+    std::size_t table_ = 0U, file_ = 0U, pending_bytes_ = 0U;
+    std::uint64_t remaining_ = 0U, bytes_done_ = 0U, total_bytes_ = 0U;
+    std::uint32_t crc_ = 0U, digest_ = 0U;
+    bool header_sent_ = false, file_descriptor_sent_ = false;
+};
+} // namespace
+
+std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root, BackupRecord record,
+    BackupCancel cancelled, BackupCopyProgress progress) {
+    return std::make_unique<BackupStreamEncoder>(std::move(root), std::move(record), cancelled, std::move(progress));
 }
 
 void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination) {

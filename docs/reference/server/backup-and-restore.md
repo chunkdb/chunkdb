@@ -17,6 +17,8 @@
 ## Notes
 
 A multi-table backup captures each table's revision at one common cut. Ordinary writes can resume before the files are copied.
+For a table with `shared_durability_log`, BACKUP TO and BACKUP STREAM wait for the cut's writers, then pin, copy and sync the native files. BACKUP TO installs an empty log segment and settled record, which certify the cut for read-only inspection. Restoring a directory backup preserves the feature and binds the cut to the restored epoch. RESTORE TABLE requires a single-process destination with archiving off for marked tables. Revision and time archive restores reject a marked backup before claiming a fresh destination. BACKUP STREAM uses the same file inventory as native WAL tables, so current Go clients and the CLI can save it. Restoring that stream produces a table that uses native WAL. [Shared durability log](../../storage-format/shared-durability-log.md)
+DROP TABLE, ALTER TABLE ... RENAME TO, SWAP TABLES, MIGRATE, RECOVER TABLE, PROMOTE TABLE, and WAL archive catalog capture can wait for backup to finish capturing the source. Bulk file copying and stream delivery run outside backup metadata admission on every platform.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](../tables/table-names.md) to put the restored table under the live name.
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.
@@ -30,7 +32,7 @@ Read-only inspection remains available with an unknown completed revision; see [
 ## Limits
 
 Both backup forms require BACKUP or MANAGES USERS, the single-process writer lock and a session outside a transaction. BACKUP TO also requires a configured backup directory.
-BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL, KILL CONNECTION, a statement timeout or disconnection can stop it. Each buffer gets a socket write deadline when it is ready to send. An interrupted reply closes the connection.
+BACKUP STREAM uses a private copy in the data directory and keeps the backup guard until transfer ends. After preparing the copy, it releases the statement worker so other clients can use it while the transfer runs. It reports files and file bytes sent in SHOW CONNECTIONS. CANCEL and statement timeout can stop it before the terminal frame is admitted. KILL CONNECTION and disconnection can also stop the transfer. Each buffer gets a socket write deadline when it is ready to send. An interrupted reply closes the connection.
 See [Backup and restore](../../BACKUP.md) for space requirements.
 
 [Server reference index](../SERVER.md)

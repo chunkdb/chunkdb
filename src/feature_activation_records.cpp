@@ -16,6 +16,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
 #include "store_manifest.hpp"
+#include "shared_durability_log.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "table_swap_guard.hpp"
 
@@ -151,7 +152,7 @@ Participants ValidateParticipants(const std::filesystem::path& root, const Featu
         if (found->first != target.name) Bad("table inventory changed");
         auto manifest = ReadStoreManifest(found->second);
         if (!manifest || manifest->store_id != target.table_id) Bad("table identity changed: " + target.name);
-        RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
+        RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite, kKnownFeatures);
         if ((manifest->features.incompat & kFeatureActivation) != 0U) Bad("directory-only feature on table: " + target.name);
         if (journal.feature == kFeatureCommitGroups) {
             if (manifest->commit_owner && manifest->commit_owner != journal.commit_owner) Bad("table owner differs from activation decision");
@@ -160,6 +161,20 @@ Participants ValidateParticipants(const std::filesystem::path& root, const Featu
         result.tables.push_back(std::move(*manifest)); ++found;
     }
     return result;
+}
+
+bool EligibleForSharedDurability(const StoreManifest& manifest) {
+    return !manifest.follower && DecodeTableOptions(manifest.options).durability_mode == DurabilityMode::kFsyncWal;
+}
+
+void PrepareSharedDurabilityParticipants(const std::filesystem::path& root,
+    const FeatureActivationJournal& journal, const Participants& participants) {
+    if (journal.feature != kFeatureSharedDurabilityLog) return;
+    for (std::size_t i = 0; i < journal.tables.size(); ++i) {
+        const auto& manifest = participants.tables[i];
+        if (EligibleForSharedDurability(manifest) && (manifest.features.incompat & journal.feature) == 0U)
+            InitializeSharedDurabilityLog(root / "tables" / journal.tables[i].name, manifest.store_id, manifest.geometry.dims);
+    }
 }
 }  // namespace
 
@@ -211,8 +226,9 @@ void ValidateFeatureActivationJournal(const std::filesystem::path& root, const F
 }
 
 void WriteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal, bool* published) {
-    ValidateFeatureActivationJournal(root, journal);
+    const auto participants = ValidateParticipants(root, journal);
     if (ReadFeatureActivationJournal(root)) Bad("a decision is already pending");
+    PrepareSharedDurabilityParticipants(root, journal, participants);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_DECISION_ONCE");
     AtomicWrite(root / kFeaturePendingFileName, EncodeFeatureActivationJournal(journal), true, true,
         published, "CHUNKDB_FAILPOINT_FEATURE_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision);
@@ -221,30 +237,48 @@ void WriteFeatureActivationJournal(const std::filesystem::path& root, const Feat
 
 void CompleteFeatureActivationJournal(const std::filesystem::path& root, const FeatureActivationJournal& journal,
     const ProcessLock* exclusive_lock) {
-    if (journal.feature == kFeatureQuorumFailover && !exclusive_lock)
-        Bad("replication activation requires the exclusive writer lock");
+    if ((journal.feature == kFeatureQuorumFailover || journal.feature == kFeatureSharedDurabilityLog) && !exclusive_lock)
+        Bad("activation requires the exclusive writer lock");
     auto participants = ValidateParticipants(root, journal);
     const auto decision = ReadFeatureActivationJournal(root);
     if (!decision || *decision != journal) Bad("decision identity changed");
+    // A process restart can see a rename that never reached stable storage.
+    // Make the decision durable before publishing any participant.
+    SyncFilePath(root / kFeaturePendingFileName);
+    SyncDirectoryPath(root);
+    PrepareSharedDurabilityParticipants(root, journal, participants);
     if (journal.feature == kFeatureCommitGroups) {
         if (!exclusive_lock) Bad("group activation requires its native exclusive owner");
         CommitOwnerBootstrap::CompleteFeatureOwner(root, *exclusive_lock);
         participants.directory.commit_owner = journal.commit_owner;
     }
-    participants.directory.features.incompat |= journal.feature;
-    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_BEFORE_PUBLISH_ONCE");
-    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(participants.directory), true, true,
-        nullptr, "CHUNKDB_FAILPOINT_FEATURE_ROOT_SYNC_FAIL_ONCE", false);
-    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE");
-    const bool table_scoped = (journal.feature & kTableBaselineFeatures.incompat) != 0U;
+    const bool shared_log = journal.feature == kFeatureSharedDurabilityLog;
+    if (!shared_log) {
+        participants.directory.features.incompat |= journal.feature;
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_BEFORE_PUBLISH_ONCE");
+        AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(participants.directory), true, true,
+            nullptr, "CHUNKDB_FAILPOINT_FEATURE_ROOT_SYNC_FAIL_ONCE", false);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE");
+    }
+    const bool table_scoped = (journal.feature & kTableScopedFeatures.incompat) != 0U;
     for (std::size_t i = 0; table_scoped && i < journal.tables.size(); ++i) {
-        participants.tables[i].features.incompat |= journal.feature;
-        if (journal.feature == kFeatureCommitGroups) participants.tables[i].commit_owner = journal.commit_owner;
+        auto& manifest = participants.tables[i];
+        const auto table = root / "tables" / journal.tables[i].name;
+        if (shared_log) {
+            if (!EligibleForSharedDurability(manifest)) continue;
+            // Finish a possibly interrupted manifest sync. An earlier
+            // activation may already have admitted appends to this log.
+            if ((manifest.features.incompat & journal.feature) != 0U) {
+                SyncDirectoryPath(table);
+                continue;
+            }
+        }
+        manifest.features.incompat |= journal.feature;
+        if (journal.feature == kFeatureCommitGroups) manifest.commit_owner = journal.commit_owner;
         const auto prefix = "CHUNKDB_FAILPOINT_FEATURE_TABLE_" + std::to_string(i);
         CrashAtFailpoint((prefix + "_BEFORE_PUBLISH_ONCE").c_str());
         const auto failure = prefix + "_SYNC_FAIL_ONCE";
-        AtomicWrite(StoreManifestPath(root / "tables" / journal.tables[i].name),
-            SerializeStoreManifest(participants.tables[i]), true, true, nullptr, failure.c_str(), false);
+        AtomicWrite(StoreManifestPath(table), SerializeStoreManifest(manifest), true, true, nullptr, failure.c_str(), false);
         CrashAtFailpoint((prefix + "_AFTER_PUBLISH_ONCE").c_str());
     }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_BEFORE_PENDING_REMOVE_ONCE");

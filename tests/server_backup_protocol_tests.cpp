@@ -9,6 +9,8 @@
 #include "backup.hpp"
 #include "backup_metadata_test_access.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "feature_flags.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "verify.hpp"
@@ -50,14 +52,15 @@ class AbortNotice : public CommandEngineTestHook {
   public:
     void Run(Point point, std::string_view) override {
         if (point != Point::kAfterBackupAborted) return;
-        std::lock_guard lock(mutex_); aborted_ = true; cv_.notify_all();
+        std::lock_guard lock(mutex_); ++aborts_; cv_.notify_all();
     }
-    void Wait() {
+    void Wait(std::size_t count = 1U) {
         std::unique_lock lock(mutex_);
-        assert(cv_.wait_for(lock, 10s, [&] { return aborted_; }));
+        assert(cv_.wait_for(lock, 10s, [&] { return aborts_ >= count; }));
     }
+    std::size_t Count() { std::lock_guard lock(mutex_); return aborts_; }
   private:
-    std::mutex mutex_; std::condition_variable cv_; bool aborted_ = false;
+    std::mutex mutex_; std::condition_variable cv_; std::size_t aborts_ = 0U;
 };
 // Holds RESTORE TABLE after each progress report until the test releases it.
 class RestoreProgressPause : public CommandEngineTestHook {
@@ -110,7 +113,14 @@ void StreamRoundTrip(bool tls) {
     CopyPause pause(BackupTestHook::Point::kAfterCut, "other");
     Harness harness(tls, false);
     auto writer = harness.Connect();
-    writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2");
+    writer->Ok("CREATE TABLE t (n u8, data bytes(131072)) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'");
+    writer->Ok("ENABLE FEATURE 'shared_durability_log'");
+    (void)Number(writer->Command("SET BLOCK 4 0 IN t n = 9"));
+    {
+        const auto lease = harness.catalog->Require("t")->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+        lease->store().CheckpointForTests(2, 0);
+    }
     const std::string payload(131072U, '\xA1');
     writer->Send("SET BLOCK 0 0 IN t n = 7, data = $1\r\n$" + std::to_string(payload.size()) + "\r\n" + payload + "\r\n");
     const auto cut = Number(writer->Read());
@@ -127,6 +137,33 @@ void StreamRoundTrip(bool tls) {
     assert(after > cut && other_after > other_cut);
     pause.Release();
     const auto fragments = ReadBackupStream(*reader);
+    const auto bytes = [](const std::string& fragment) {
+        return std::vector<std::uint8_t>(fragment.begin(), fragment.end());
+    };
+    const auto header = bytes(fragments.front());
+    std::size_t descriptor_index = 1U + ReadLe32(header, 16U);
+    bool marked_image = false, marked_wal = false;
+    for (std::uint32_t i = 0U; i < ReadLe32(header, 20U); ++i) {
+        const auto& fragment = fragments.at(descriptor_index++);
+        const auto descriptor = bytes(fragment);
+        const auto length = ReadLe32(descriptor, 0U);
+        assert(descriptor.size() == 16U + length);
+        const std::filesystem::path path(fragment.substr(4U, length));
+        const auto components = std::distance(path.begin(), path.end());
+        assert(components == 1 || components == 3 || components == 4);
+        if (components == 4) {
+            // Both released stream readers only admit large-chunk directories here.
+            LargeChunkCoord coord;
+            assert(ParseLargeChunkName(path.parent_path().filename().string(), 2U, &coord));
+            if (path.parent_path().parent_path().filename() == "t") {
+                marked_image |= path.extension() == ".chk";
+                marked_wal |= path.extension() == ".wal";
+            }
+        }
+        const auto size = ReadLe64(descriptor, 4U + length);
+        descriptor_index += static_cast<std::size_t>(size / kBackupStreamBlockBytes + (size % kBackupStreamBlockBytes != 0U));
+    }
+    assert(descriptor_index + 1U == fragments.size() && marked_image && marked_wal);
     assert(reader->Command("PING").value == "PONG");
     harness.catalog->SetBackupHookForTests(nullptr);
     assert(std::any_of(fragments.begin(), fragments.end(), [](const auto& frame) {
@@ -150,6 +187,8 @@ void StreamRoundTrip(bool tls) {
         auto table = catalog.Find("t");
         assert(table->lineage() && table->lineage()->fork_revision >= cut && table->lineage()->fork_revision < after);
         auto lease = table->Acquire();
+        assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+        assert(std::get<std::uint64_t>(lease->store().GetBlock(4, 0)->front()) == 9U);
         std::vector<ColumnValue> expected;
         expected.reserve(2U);
         expected.emplace_back(std::uint64_t{7U});
@@ -235,6 +274,113 @@ void BufferedPipelineRefusesBackupStream() {
     Closed(*client);
 }
 
+void PreparedStreamHonorsStopTokens() {
+    test::ScopedTempDir files("chunkdb-prepared-stream-cancellation");
+    TableCatalog catalog(feed_test::Config(std::filesystem::canonical(files.path())));
+    (void)feed_test::CreateDefault(catalog);
+    for (const bool shutdown : {false, true}) {
+        std::stop_source caller, server;
+        auto stream = catalog.BackupStream({.cancelled = caller.get_token(), .shutdown = server.get_token()});
+        if (shutdown) {
+            const auto [header, last] = stream->Next();
+            assert(!last && header.size() == 24U);
+            assert(std::string_view(reinterpret_cast<const char*>(header.data()), header.size()).starts_with("CKST"));
+            server.request_stop();
+        } else caller.request_stop();
+        try {
+            (void)stream->Next();
+            assert(false && "cancelled backup produced another fragment");
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()) == "backup cancelled");
+        }
+    }
+    assert(std::filesystem::is_empty(files.path() / kBackupStagingName));
+}
+
+void CancelBeforeStreamHeader(bool tls, bool send_input) {
+    struct HeaderPause : CommandEngineTestHook {
+        void Run(Point point, std::string_view detail) override {
+            notice.Run(point, detail);
+            if (point != Point::kAfterBackupStreamProgress) return;
+            entered.set_value();
+            assert(released.wait_for(30s) == std::future_status::ready);
+        }
+        AbortNotice notice;
+        std::promise<void> entered, release;
+        std::future<void> released = release.get_future();
+    } header;
+    struct PeerInput : FeedDeliveryTestHook {
+        void Run(Point point, std::size_t id) override {
+            if (id != reader_id) return;
+            if (point == Point::kAfterBackupFailure) failed.set_value();
+            if (point == Point::kAfterBackupPeerInput) observed.set_value();
+        }
+        std::uint64_t reader_id = 0U;
+        std::promise<void> failed, observed;
+    } guard;
+    Harness harness(tls, false);
+    auto admin = harness.Connect();
+    Client reader(harness.port, tls);
+    const auto id = Field(reader.Command("HELLO 3"), "connection_id").value;
+    guard.reader_id = std::stoull(id);
+    harness.engine().SetHookForTests(&header);
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &guard);
+    reader.Line("BACKUP STREAM");
+    assert(header.entered.get_future().wait_for(10s) == std::future_status::ready);
+    assert(Field(admin->Command("CANCEL " + id), "cancelled").value == "t");
+    assert(guard.failed.get_future().wait_for(10s) == std::future_status::ready);
+    if (send_input) {
+        reader.Line("PING");
+        // Require observation while the producer is still stopped at the header.
+        assert(guard.observed.get_future().wait_for(10s) == std::future_status::ready);
+    }
+    header.release.set_value();
+    header.notice.Wait();
+    if (send_input) Closed(reader);
+    else {
+        Error(reader.Read(), "CANCELLED");
+        assert(reader.Command("PING").value == "PONG");
+    }
+    assert(std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
+    harness.engine().SetHookForTests(nullptr);
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+}
+
+void InputBeforeTerminalAdmission(bool tls) {
+    struct TerminalPause : FeedDeliveryTestHook {
+        void Run(Point point, std::size_t value) override {
+            if (point != Point::kBeforeBackupTerminalDecision) return;
+            entered.set_value(static_cast<server_detail::SocketHandle>(value));
+            assert(released.wait_for(30s) == std::future_status::ready);
+        }
+        std::promise<server_detail::SocketHandle> entered;
+        std::promise<void> release;
+        std::future<void> released = release.get_future();
+    } terminal;
+    Harness harness(tls, false);
+    auto reader = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &terminal);
+    reader->Line("BACKUP STREAM");
+    assert(reader->Read().value == "BACKUP STREAM");
+    auto entered = terminal.entered.get_future();
+    assert(entered.wait_for(10s) == std::future_status::ready);
+    reader->Line("PING");
+    assert(server_detail::WaitForSocketReady(entered.get(), true, false, 5s, nullptr) ==
+        server_detail::SocketWaitResult::kReady);
+    terminal.release.set_value();
+    for (;;) {
+        try {
+            const auto frame = reader->Read();
+            assert(frame.type == '$' && !frame.value.empty() && !frame.value.starts_with("CKBE"));
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).starts_with("socket closed while reading [client="));
+            break;
+        }
+    }
+    assert(std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+}
+
 void StreamStopped(bool tls, StopStream stop) {
     StreamPause pause;
     Harness harness(tls, false);
@@ -313,20 +459,43 @@ void SlowStreamProducerDoesNotSpendWriteDeadline() {
     assert(reader->Command("PING").value == "PONG");
 }
 
+// Write callbacks carry either the connection id or the buffer cursor. Keep
+// the id of the current write per thread so an admin reply cannot mask a stall.
+class StreamWriteHook : public FeedDeliveryTestHook {
+  public:
+    std::uint64_t reader_id = 0U;
+    bool HoldReplyWrite(std::uint64_t id) final {
+        Writer() = id == reader_id ? this : nullptr;
+        return IsStreamWrite() && HoldStreamWrite();
+    }
+  protected:
+    bool IsStreamWrite() const { return Writer() == this; }
+    virtual bool HoldStreamWrite() { return false; }
+  private:
+    static StreamWriteHook*& Writer() {
+        static thread_local StreamWriteHook* writer = nullptr;
+        return writer;
+    }
+};
+
 void StreamOutputDeadline(bool tls) {
-    struct DeadlineLog : FeedDeliveryTestHook {
+    struct DeadlineLog : StreamWriteHook {
         DeadlineLog() {
             SetLogLevel(LogLevel::kWarn);
             SetLogSinkForTests([this](const std::string& line) {
                 if (line.find("phase=write reason=timeout") == std::string::npos) return;
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 const auto expected = "reply progress deadline exceeded after " + std::to_string(offset) +
                     " of " + std::to_string(size) + " bytes in the current reply buffer";
-                if (blocked && size > offset && line.find(expected) != std::string::npos) seen.store(true);
+                if (!blocked || size <= offset || line.find(expected) == std::string::npos) return;
+                logged = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return released; });
             });
         }
         ~DeadlineLog() { ResetLogSinkForTests(); SetLogLevel(previous); }
         void Run(Point point, std::size_t bytes) override {
+            if (!IsStreamWrite()) return;
             if (point == Point::kBeforeReplyBufferWrite) {
                 std::lock_guard lock(mutex);
                 size = bytes;
@@ -337,14 +506,24 @@ void StreamOutputDeadline(bool tls) {
                 blocked = true;
             }
         }
+        void WaitForLog() {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, 10s, [&] { return logged; }));
+        }
+        void Release() {
+            std::lock_guard lock(mutex);
+            released = true;
+            changed.notify_all();
+        }
         const LogLevel previous = GetLogLevel();
-        std::atomic<bool> seen{false};
         std::mutex mutex;
+        std::condition_variable changed;
         std::size_t size = 0U, offset = 0U;
-        bool blocked = false;
+        bool blocked = false, logged = false, released = false;
     } log;
     AbortNotice notice;
-    Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 1500ms);
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 5000ms, {}, 64U, 1U);
+    struct ReleaseLog { DeadlineLog& log; ~ReleaseLog() { log.Release(); } } release_log{log};
     auto admin = harness.Connect();
     admin->Ok("CREATE TABLE t (n u8, data bytes(524288)) CHUNK 2 x 2");
     {
@@ -355,17 +534,114 @@ void StreamOutputDeadline(bool tls) {
     }
     Client slow(harness.port, tls);
     slow.SetReceiveBuffer(1024);
-    slow.Hello();
+    log.reader_id = std::stoull(Field(slow.Command("HELLO 3"), "connection_id").value);
     FeedDeliveryTestAccess::SetObserverHook(harness.server(), &log);
     harness.engine().SetHookForTests(&notice);
     slow.Line("BACKUP STREAM");
     assert(slow.Read().value == "BACKUP STREAM");
     // Leave the peer open and do not drain its receive buffer.
+    log.WaitForLog();
+    // The sink is still blocked. Cleanup and a new HELLO and PING must finish.
     notice.Wait();
+    assert(std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
+    auto second = harness.Connect();
+    assert(second->Command("PING").value == "PONG");
+    log.Release();
     harness.engine().SetHookForTests(nullptr);
     FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
-    assert(log.seen.load() && std::filesystem::is_empty(harness.directory.path() / kBackupStagingName));
+}
+
+enum class StalledStreamEnd { kCancel, kDisconnect, kPeerInput, kShutdown };
+
+void StalledStreamReleasesWorker(bool tls, StalledStreamEnd end) {
+    struct HoldStream : StreamWriteHook {
+        void Run(Point point, std::size_t value) override {
+            if (!IsStreamWrite()) return;
+            if (point == Point::kBeforeReplyBufferWrite) size = value;
+            if (point == Point::kAfterReplyBufferWrite && value == size) ++buffers;
+        }
+        bool HoldStreamWrite() override {
+            // The start and container header share the first buffer. Let a
+            // table descriptor through, then leave the next buffer pending.
+            if (buffers < 2U) return false;
+            if (!held) { held = true; stalled.set_value(); }
+            return true;
+        }
+        std::size_t size = 0U, buffers = 0U;
+        bool held = false;
+        std::promise<void> stalled;
+    } hold;
+    struct CleanupAttempts : BackupTestHook {
+        void Run(Point, std::string_view, std::uint64_t) override {}
+        void StreamStagingCleanupAttempt(const std::filesystem::path& path) noexcept override {
+            std::lock_guard lock(mutex);
+            if (path == staging) ++count;
+        }
+        void Watch(std::filesystem::path path) {
+            std::lock_guard lock(mutex);
+            staging = std::move(path);
+        }
+        std::size_t Count() {
+            std::lock_guard lock(mutex);
+            return count;
+        }
+        std::mutex mutex;
+        std::filesystem::path staging;
+        std::size_t count = 0U;
+    } attempts;
+    AbortNotice notice;
+    Harness harness(tls, false, kDefaultSlotMaxBytes, 100ms, kDefaultFeedBufferBytes, {}, 60000ms, 30s, {}, 64U, 1U);
+    auto admin = harness.Connect();
+    admin->Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
+    (void)admin->Command("SET BLOCK 0 0 IN t n = 17");
+    Client reader(harness.port, tls);
+    const auto id = Field(reader.Command("HELLO 3"), "connection_id").value;
+    hold.reader_id = std::stoull(id);
+    auto stalled = hold.stalled.get_future();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), &hold);
+    harness.engine().SetHookForTests(&notice);
+    harness.catalog->SetBackupHookForTests(&attempts);
+
+    reader.Line("BACKUP STREAM");
+    assert(reader.Read().value == "BACKUP STREAM");
+    const auto header = reader.Read();
+    assert(header.type == '$' && header.value.starts_with("CKST"));
+    const auto descriptor = reader.Read();
+    assert(descriptor.type == '$' && !descriptor.value.empty());
+    assert(stalled.wait_for(10s) == std::future_status::ready);
+    const auto staging = CanonicalBackupPath(harness.directory.path() / kBackupStagingName);
+    {
+        auto staged = std::filesystem::directory_iterator(staging);
+        const auto past_end = std::filesystem::directory_iterator{};
+        assert(staged != past_end);
+        attempts.Watch(staged->path());
+        ++staged;
+        assert(staged == past_end);
+    }
+    assert(Number(admin->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 17U);
+    Error(admin->Command("BACKUP STREAM"), "BUSY");
+    // The competing attempt also reports an abort. Count the active stream
+    // separately and keep the hook installed until its cleanup is observable.
+    assert(notice.Count() == 1U);
+    if (end == StalledStreamEnd::kCancel)
+        assert(Field(admin->Command("CANCEL " + id), "cancelled").value == "t");
+    if (end == StalledStreamEnd::kDisconnect) reader.Close();
+    if (end == StalledStreamEnd::kPeerInput) reader.Line("PING");
+    if (end == StalledStreamEnd::kShutdown) harness.Restart();
+    // A separate BACKUP STREAM can acquire the staging lease after teardown.
+    // For a disconnected client, wait for the cleanup log rather than EOF.
+    notice.Wait(2U);
+    if (end != StalledStreamEnd::kDisconnect) Closed(reader);
+    assert(std::filesystem::is_empty(staging));
+    if (end == StalledStreamEnd::kShutdown) admin = harness.Connect();
+    FeedDeliveryTestAccess::SetObserverHook(harness.server(), nullptr);
+    admin->Line("BACKUP STREAM");
+    (void)ReadBackupStream(*admin);
     assert(admin->Command("PING").value == "PONG");
+    assert(notice.Count() == 2U && std::filesystem::is_empty(staging));
+    assert(attempts.Count() == 1U);
+    harness.engine().SetHookForTests(nullptr);
+    harness.catalog->SetBackupHookForTests(nullptr);
 }
 
 void CopyAndResync(bool tls) {
@@ -955,13 +1231,19 @@ int main() {
     std::cout << "restore, swap and rename protocol groups passed\n";
     StreamStopped(false, StopStream::kTimeout);
     SlowStreamProducerDoesNotSpendWriteDeadline();
+    PreparedStreamHonorsStopTokens();
     for (const bool tls : {false, true}) {
 #ifndef CHUNKDB_WITH_OPENSSL
         if (tls) continue;
 #endif
         CopyAndResync(tls); Rights(tls); Disconnect(tls); Shutdown(tls); TargetPolicy(tls); DropDuringListingAndPin(tls);
         StreamRoundTrip(tls);
+        CancelBeforeStreamHeader(tls, false);
+        CancelBeforeStreamHeader(tls, true);
+        InputBeforeTerminalAdmission(tls);
         StreamOutputDeadline(tls);
+        for (const auto end : {StalledStreamEnd::kCancel, StalledStreamEnd::kDisconnect,
+            StalledStreamEnd::kPeerInput, StalledStreamEnd::kShutdown}) StalledStreamReleasesWorker(tls, end);
         StreamStopped(tls, StopStream::kCancel);
         StreamStopped(tls, StopStream::kKill);
         StreamStopped(tls, StopStream::kDisconnect);

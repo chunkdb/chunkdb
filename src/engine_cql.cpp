@@ -1425,6 +1425,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowStatus>(statement) ||
            std::holds_alternative<cql::ShowReplicationGroup>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
+           std::holds_alternative<cql::ReplicationFetch>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
            std::holds_alternative<cql::Commit>(statement) || std::holds_alternative<cql::Rollback>(statement) ||
@@ -1709,6 +1710,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
             [&](const cql::ShowReplicationGroup&) { info.verb = "SHOW REPLICATION GROUP"; },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
+            [&](const cql::ReplicationFetch&) { info.verb = "REPLICATION FETCH"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
             [&](const cql::Cancel& cancel) {
@@ -2362,7 +2364,8 @@ std::string CommandEngine::ExecuteStatement(
         }
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (session.replication_peer && !std::holds_alternative<cql::Ping>(parsed.statement) &&
-                !std::holds_alternative<cql::ReplicationHello>(parsed.statement)) {
+                !std::holds_alternative<cql::ReplicationHello>(parsed.statement) &&
+                !std::holds_alternative<cql::ReplicationFetch>(parsed.statement)) {
                 return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
                     {{"reason", "peer_connection"}});
             }
@@ -4027,26 +4030,20 @@ std::string CommandEngine::ExecuteStatement(
                         if (const User* user = CurrentUser(session); user == nullptr || !user->manages_users)
                             throw PermissionDeniedError("BACKUP or MANAGES USERS");
                     }
-                    BackupOptions options;
-                    std::stop_source cancelled;
-                    const auto request_stop = [&] { cancelled.request_stop(); };
-                    std::stop_callback shutdown(session.backup_cancelled, request_stop);
-                    std::stop_callback statement(StatementStopToken(), request_stop);
-                    options.cancelled = cancelled.get_token();
                     try {
                         if (!backup.path) {
                             if (!backup_stream) throw std::invalid_argument("BACKUP STREAM requires a streaming connection");
-                            backup_stream->Run([&](const BackupStreamWrite& write) {
-                                catalog_->BackupStream({
-                                    .cancelled = options.cancelled,
-                                    .write = write,
-                                    .progress = [&](std::uint64_t files, std::uint64_t bytes, std::uint64_t total_files,
+                            backup_stream->Prepare([&] {
+                                return catalog_->BackupStream({
+                                    .cancelled = StatementStopToken(),
+                                    .progress = [this](std::uint64_t files, std::uint64_t bytes, std::uint64_t total_files,
                                                     std::uint64_t total_bytes) {
                                         ReportStatementProgress({.files_done = files, .files_total = total_files,
                                             .bytes_done = bytes, .bytes_total = total_bytes});
                                         if (auto* hook = hook_.load(std::memory_order_acquire))
                                             hook->Run(CommandEngineTestHook::Point::kAfterBackupStreamProgress, {});
                                     },
+                                    .shutdown = session.backup_cancelled,
                                 });
                             });
                             return std::string{};
@@ -4054,6 +4051,12 @@ std::string CommandEngine::ExecuteStatement(
                         if (config_.backup_dir.empty())
                             throw std::invalid_argument("BACKUP is disabled: set --backup-dir <path>");
                         const auto target = ResolveBackupTarget(config_.backup_dir, *backup.path);
+                        BackupOptions options;
+                        std::stop_source cancelled;
+                        const auto request_stop = [&] { cancelled.request_stop(); };
+                        std::stop_callback shutdown(session.backup_cancelled, request_stop);
+                        std::stop_callback statement(StatementStopToken(), request_stop);
+                        options.cancelled = cancelled.get_token();
                         options.backup_directory = config_.backup_dir;
                         options.skip_damaged = backup.skip_damaged;
                         std::string reply;
@@ -4117,12 +4120,7 @@ std::string CommandEngine::ExecuteStatement(
                         (void)catalog_->BackupTo(target, options);
                         return reply;
                     } catch (const std::exception& error) {
-                        if (const auto* io = dynamic_cast<const std::system_error*>(&error);
-                            io != nullptr && io->code() == std::errc::no_space_on_device)
-                            LogMessage(LogLevel::kError, LogComponent::kStore, "backup ran out of space",
-                                {{"error", io->what()}});
-                        if (auto* hook = hook_.load(std::memory_order_acquire))
-                            hook->Run(CommandEngineTestHook::Point::kAfterBackupAborted, {});
+                        ReportBackupFailure(error);
                         CheckStatementCancellation();
                         throw;
                     }
@@ -4444,7 +4442,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireMonitor(session);
                     std::string reply;
-                    AppendReplicationGroup(reply, catalog_->replication_group(), true);
+                    AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow);
                     return reply;
                 },
                 [&](const cql::ReplicationHello& hello) {
@@ -4454,7 +4452,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "replication peer admission is fenced",
                             {{"reason", "replication_fenced"}});
                     std::string reply;
-                    AppendReplicationGroup(reply, group, false);
+                    AppendReplicationGroup(reply, group, ReplicationGroupReply::kPeerHello);
                     const auto admitted = group->AdmitPeer(session.user,
                         config_.require_auth && session.channel_bound_login, hello.group, hello.member,
                         hello.genesis, hello.roster, session.replication_peer);
@@ -4465,6 +4463,17 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "a peer connection already holds this member",
                             {{"reason", "duplicate_peer"}});
                     return reply;
+                },
+                [&](const cql::ReplicationFetch& fetch) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.replication_peer)
+                        return Protocol::Error("AUTH_FAILED", "directory log fetch requires an admitted peer",
+                            {{"reason", "peer_required"}});
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->fetch_view)
+                        return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
+                            {{"reason", "replication_fenced"}});
+                    return FetchReplicationLog(*group->fetch_view, fetch.term, fetch.index, fetch.offset);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

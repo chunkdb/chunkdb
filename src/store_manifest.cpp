@@ -661,6 +661,11 @@ void RequireValidExpireColumn(const TableOptions& options, const TableSchema& sc
     }
 }
 
+void RequireCompatibleTableOptions(FeatureFlags features, const TableOptions& options) {
+    if ((features.incompat & kFeatureSharedDurabilityLog) != 0U && options.durability_mode == DurabilityMode::kRelaxed)
+        throw IncompatibleTableOptionsError("shared_durability_log requires synced table durability");
+}
+
 void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options) {
     ValidateOptions(manifest->options, manifest->features, IsKnownTableOptionType);
     auto replacement = EncodeTableOptions(options);
@@ -764,12 +769,14 @@ std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manife
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
     RequireNoRawOption(manifest.options, kDataDirOptionCommitOwnerScope);
     std::vector<std::uint8_t> membership;
+    if (manifest.replication_log_required && !manifest.replication_membership)
+        throw std::invalid_argument("replication directory log requires membership");
     if ((manifest.features.incompat & kFeatureQuorumFailover) != 0U || manifest.replication_membership) {
         RequireNoRawOption(manifest.options, kDataDirOptionReplicationMembership);
         if (manifest.replication_membership) {
             if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U)
                 throw std::invalid_argument("replication membership requires quorum_failover");
-            membership = EncodeReplicationMembership(*manifest.replication_membership);
+            membership = EncodeReplicationMembership(*manifest.replication_membership, manifest.replication_log_required);
         }
     }
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
@@ -871,7 +878,7 @@ DataDirManifest ParseDataDirManifest(const std::vector<std::uint8_t>& bytes) {
         if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U || manifest.replication_membership)
             throw std::runtime_error("unowned or repeated replication membership");
         manifest.replication_membership = DecodeReplicationMembership(
-            std::span(manifest.options).subspan(at + kOptionEntryHeaderSize, length));
+            std::span(manifest.options).subspan(at + kOptionEntryHeaderSize, length), &manifest.replication_log_required);
         manifest.options.erase(manifest.options.begin() + static_cast<std::ptrdiff_t>(at),
             manifest.options.begin() + static_cast<std::ptrdiff_t>(next));
     }

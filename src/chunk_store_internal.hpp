@@ -28,6 +28,41 @@
 namespace chunkdb {
 struct ChunkIndexRecord;
 
+struct WalDurabilityTiming {
+    using Clock = std::chrono::steady_clock;
+
+    [[nodiscard]] static std::uint64_t Nanoseconds(Clock::time_point start, Clock::time_point end) noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    }
+
+    void RecordSync(Clock::time_point start, Clock::time_point end) noexcept {
+        sync_ns.fetch_add(Nanoseconds(start, end), std::memory_order_relaxed);
+        sync_calls.fetch_add(1U, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] WalDurabilityTimingStats Snapshot() const noexcept {
+        return {
+            .sync_calls = sync_calls.load(std::memory_order_relaxed),
+            .sync_ns = sync_ns.load(std::memory_order_relaxed),
+            .shared_groups = shared_groups.load(std::memory_order_relaxed),
+            .shared_writes = shared_writes.load(std::memory_order_relaxed),
+            .shared_append_ns = shared_append_ns.load(std::memory_order_relaxed),
+            .shared_queue_wait_ns = shared_queue_wait_ns.load(std::memory_order_relaxed),
+            .shared_log_bytes = shared_log_bytes.load(std::memory_order_relaxed),
+            .shared_native_frame_bytes = shared_native_frame_bytes.load(std::memory_order_relaxed),
+        };
+    }
+
+    std::atomic<std::uint64_t> sync_calls{0U};
+    std::atomic<std::uint64_t> sync_ns{0U};
+    std::atomic<std::uint64_t> shared_groups{0U};
+    std::atomic<std::uint64_t> shared_writes{0U};
+    std::atomic<std::uint64_t> shared_append_ns{0U};
+    std::atomic<std::uint64_t> shared_queue_wait_ns{0U};
+    std::atomic<std::uint64_t> shared_log_bytes{0U};
+    std::atomic<std::uint64_t> shared_native_frame_bytes{0U};
+};
+
 class ScopedIoPhaseTimer {
 public:
     explicit ScopedIoPhaseTimer(std::atomic<std::uint64_t>* total) noexcept : total_(total) {
@@ -62,6 +97,8 @@ private:
 // Admit expected ownership and complete streamed shape before allocating bytes.
 [[nodiscard]] std::vector<std::uint8_t> LoadRecoveryTxnIntent(const std::filesystem::path& path,
     std::uint8_t expected_dims, const StoreId& expected_table_id);
+[[nodiscard]] std::map<ChunkCoord, std::uint64_t> ReadWalRollbackCuts(const std::filesystem::path& table,
+    const Geometry& geometry, const StoreId& epoch);
 
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,
     const StoreId& table_id, FeatureFlags features, const ChunkCoord& coord, std::uint64_t boundary,
@@ -126,6 +163,8 @@ inline constexpr std::size_t kWalFrameHeaderCrcSize = 4U;
 inline constexpr std::size_t kWalFrameTrailerSize = 4U;
 // A full-empty recovery frame emitted by collection, not a user mutation.
 inline constexpr std::uint16_t kWalFrameGc = 1U;
+// An ordinary native frame admitted by the table's shared durability log.
+inline constexpr std::uint16_t kWalFrameSharedDurability = 0x2U;
 // Record: type u8, size u32, then `size` body bytes.
 inline constexpr std::size_t kWalRecordHeaderSize = 1U + 4U;
 inline constexpr std::uint8_t kWalRecordSpan = 1U;
@@ -240,8 +279,9 @@ void SetUnixMillisClockForTests(std::uint64_t (*clock)()) noexcept;
 // never consulted.
 #ifdef CHUNKDB_FAILPOINTS
 inline constexpr bool kFailpointsCompiled = true;
-// Called just before a barrier tries to take its serialization lock.
-void SetBarrierBeforeLockHookForTests(const std::function<void()>* hook) noexcept;
+enum class BarrierTestPoint { kBeforeLock, kLockContended, kBeforeSyncPause };
+// Each barrier takes the current callback at entry. Keep it alive until that barrier finishes.
+void SetBarrierHookForTests(const std::function<void(BarrierTestPoint)>* hook) noexcept;
 #else
 inline constexpr bool kFailpointsCompiled = false;
 #endif

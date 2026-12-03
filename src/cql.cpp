@@ -1727,6 +1727,14 @@ class Parser {
             return EnableFeature{.name = Take().text};
         }
         if (Accept("replication")) {
+            if (Accept("fetch")) {
+                constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+                ReplicationFetch fetch;
+                fetch.term = Unsigned("a preceding log term", max);
+                fetch.index = Unsigned("a preceding log index", max);
+                if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", max);
+                return fetch;
+            }
             Expect("hello");
             const auto text = [&] {
                 if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted peer identity field");

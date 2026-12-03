@@ -82,6 +82,10 @@ struct Args {
     // measure: resyncs are counted, drains wait while pushes arrive, and the
     // report lists each watch.
     std::string watch_delivery = "strict";
+    // Tag timed writes for exact delivery and send-to-receipt measurements.
+    bool track_write_delivery = false;
+    // Instrument the sender and feed I/O in a spawned single-watch run.
+    bool watch_stage_timing = false;
     // measure: the longest wait for a CREATE SLOT reply.
     std::size_t slot_create_timeout_ms = 600000;
     // Clients that log in as `user` with a wrong password, one login after
@@ -91,14 +95,38 @@ struct Args {
     // Report-only: process, machine and engine counters of each measured
     // window (except takeover) and the spawned server's close time.
     bool system_stats = false;
+    bool shared_durability_log_for_new_tables = false;
+    bool wal_durability_timing = false;
     // Report-only: process, client and watch CPU time of each timed run.
     bool report_cpu = false;
     // Connections that log in before each scenario and send nothing until it
     // ends: the open connections the server carries beside the measured ones.
     std::size_t idle_connections = 0;
+    // Timed depth-one requests wait this long after validating the previous reply.
+    std::size_t request_gap_ms = 0;
+    bool tls = false;
+    std::string tls_ca_file{};
+    bool create_default = false;
     bool show_help = false;
     bool background_maintenance = false;
     bool foreground_relaxed_checkpoints = false;
+};
+
+struct RequestStageResult {
+    std::string name;
+    std::size_t samples = 0U;
+    double p50_us = 0.0;
+    double p99_us = 0.0;
+    double max_us = 0.0;
+};
+
+struct WatchWriteDelivery {
+    std::size_t expected_changes = 0U;
+    std::size_t matched_changes = 0U;
+    std::size_t send_lag_samples = 0U;
+    double send_lag_p50_ms = 0.0;
+    double send_lag_p99_ms = 0.0;
+    std::vector<RequestStageResult> stages{};
 };
 
 // One watch of a scenario. Revisions can have gaps, so lag counts revisions,
@@ -113,20 +141,21 @@ struct WatcherResult {
     std::size_t other = 0;
     std::size_t resyncs = 0;
     std::size_t bytes = 0;
-    // Write frontier minus the watch position when the last write replied.
+    // Write frontier minus the watch position when the request workers finish.
     std::uint64_t lag_revisions_at_end = 0;
-    // Time after the last write reply until the watch reached the frontier.
+    // Time after the request workers finish until the watch reaches the frontier.
     double catch_up_s = 0.0;
+    // Local wall clock minus the modern ordinary change's commit timestamp.
+    std::size_t commit_lag_samples = 0U;
+    // Observations retained within the benchmark request budget.
+    std::size_t commit_lag_percentile_samples = 0U;
+    double commit_lag_p50_ms = 0.0;
+    double commit_lag_p99_ms = 0.0;
+    std::optional<WatchWriteDelivery> write_delivery{};
     // CREATE SLOT reply time; 0 without a slot.
     double slot_create_ms = 0.0;
-};
-
-struct RequestStageResult {
-    std::string name;
-    std::size_t samples = 0U;
-    double p50_us = 0.0;
-    double p99_us = 0.0;
-    double max_us = 0.0;
+    // Opt-in delivery counters, in both human and JSON reports.
+    std::vector<std::pair<std::string, std::uint64_t>> delivery_stats{};
 };
 
 struct SlowRequestStorage {
@@ -179,6 +208,8 @@ struct ScenarioResult {
     double cpu_s = 0.0;
     double client_cpu_s = 0.0;
     double watch_cpu_s = 0.0;
+    // Process CPU from the end of the timed scenario until the watches drain.
+    std::optional<double> watch_drain_cpu_s{};
     std::uint64_t context_switches = 0;
     double latency_avg_ms = 0.0;
     double latency_min_ms = 0.0;
@@ -218,6 +249,8 @@ struct BenchmarkReport {
     std::uint32_t seed = 0;
     // The spawned server's durability mode; empty against an external server.
     std::string durability_mode;
+    // Actual WAL path of the spawned fsync-wal table.
+    std::string wal_durability_path{};
     // The spawned server's archive directory; empty without archiving.
     std::string archive_dir;
     std::uint64_t archive_interval_ms = 0U;
@@ -236,6 +269,8 @@ struct BenchmarkReport {
     std::string watch_mode = "ordinary";
     std::string watch_table;
     std::string watch_delivery = "strict";
+    bool track_write_delivery = false;
+    bool watch_stage_timing = false;
     std::size_t chunk_width_blocks = 0;
     std::size_t chunk_height_blocks = 0;
     // The --watch value; empty without watches.
@@ -249,6 +284,8 @@ struct BenchmarkReport {
     bool background_relaxed_checkpoints = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
+    std::size_t request_gap_ms = 0;
+    bool tls = false;
     std::vector<ScenarioResult> results;
 };
 

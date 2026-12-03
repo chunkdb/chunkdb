@@ -4,6 +4,7 @@
 #include "backup_windows_path.hpp"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -11,12 +12,15 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <utility>
 
 #include "checkpoint.hpp"
 #include "chunk_check.hpp"
+#include "chunk_file_header.hpp"
 #include "statement_control.hpp"
 #include "file_permissions.hpp"
 #include "change_feed.hpp"
+#include "chunkdb/crc32.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunk_coordinate_index.hpp"
@@ -27,6 +31,7 @@
 #include "migrations_records.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
+#include "shared_durability_log.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
@@ -44,11 +49,121 @@ struct PinnedFile {
     std::filesystem::path relative;
     std::uint64_t required, observed;
 };
+
+void CopyPinnedRange(SharedFileHandle& input, std::uint64_t begin, std::uint64_t end, const AtomicFileSink& sink) {
+    std::array<std::uint8_t, 65536U> buffer;
+    while (begin < end) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(end - begin, buffer.size()));
+        const auto bytes = std::span(buffer).first(count);
+        if (input.ReadAt(begin, bytes) != count) throw std::runtime_error("backup required prefix was shortened");
+        sink(bytes);
+        begin += count;
+    }
+}
+
+void CopyNativeImage(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
+    const AtomicFileSink& sink) {
+    const auto prefix = input.ReadAt(0U, 12U);
+    if (prefix.size() != 12U || ReadLe16(prefix, 10U) > kImageMaxSections)
+        throw std::runtime_error("invalid backup image directory");
+    const auto header_size = ChunkImageHeaderBytes(source.dims, ReadLe16(prefix, 10U));
+    const ChunkImageHeaderLimits limits{.max_file_bytes = kMaxChunkImageFileBytes,
+        .max_section_stored_bytes = kMaxChunkImageFileBytes, .max_section_raw_bytes = kMaxChunkImageRawBytes,
+        .max_total_raw_bytes = kMaxChunkImageRawBytes};
+    auto checked = ParseChunkImageHeader(input.ReadAt(0U, header_size), size, source, limits);
+    auto target = source;
+    target.admitted_features.incompat &= ~kFeatureSharedDurabilityLog;
+    checked.info.features.incompat &= ~kFeatureSharedDurabilityLog;
+    sink(SerializeChunkImageHeader(target, checked.info, checked.sections, limits));
+    CopyPinnedRange(input, header_size, size, sink);
+}
+
+void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
+    const std::vector<WalFrameBoundary>& boundaries, const AtomicFileSink& sink) {
+    auto position = static_cast<std::uint64_t>(ChunkWalHeaderBytes(source.dims));
+    auto features = ParseChunkWalHeader(input.ReadAt(0U, static_cast<std::size_t>(position)), source);
+    features.incompat &= ~kFeatureSharedDurabilityLog;
+    auto target = source;
+    target.admitted_features.incompat &= ~kFeatureSharedDurabilityLog;
+    sink(SerializeChunkWalHeader(target, features));
+    for (const auto& boundary : boundaries) {
+        if (boundary.end > size) break;
+        const auto fixed = input.ReadAt(position, kWalFrameFixedHeaderSize);
+        if (fixed.size() != kWalFrameFixedHeaderSize)
+            throw std::runtime_error("backup WAL frame header was shortened");
+        const auto crc_at = kWalFrameFixedHeaderSize + ReadLe16(fixed, 22U);
+        const auto header_bytes = crc_at + kWalFrameHeaderCrcSize;
+        if (boundary.end < position || boundary.end - position < header_bytes)
+            throw std::runtime_error("invalid backup WAL frame boundary");
+        if ((ReadLe16(fixed, 20U) & kWalFrameSharedDurability) != 0U) {
+            auto header = input.ReadAt(position, header_bytes);
+            if (header.size() != header_bytes || ReadLe32(header, crc_at) !=
+                Crc32(header.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize))
+                throw std::runtime_error("backup WAL frame header changed");
+            header[20U] &= static_cast<std::uint8_t>(~kWalFrameSharedDurability);
+            auto crc = Crc32(header.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize);
+            for (std::size_t i = 0U; i < kWalFrameHeaderCrcSize; ++i) {
+                header[crc_at + i] = static_cast<std::uint8_t>(crc);
+                crc >>= 8U;
+            }
+            sink(header);
+            position += header_bytes;
+        }
+        CopyPinnedRange(input, position, boundary.end, sink);
+        position = boundary.end;
+    }
+    if (position != size) throw std::runtime_error("backup WAL prefix lacks a checked frame boundary");
+}
 struct StagingCleanup {
     std::filesystem::path path;
+    const std::atomic<BackupTestHook*>* stream_hook = nullptr;
+    explicit StagingCleanup(const std::filesystem::path& path, const std::atomic<BackupTestHook*>* stream_hook)
+        : path(path), stream_hook(stream_hook) {}
+    StagingCleanup(StagingCleanup&& other) noexcept : stream_hook(other.stream_hook) { path.swap(other.path); }
     ~StagingCleanup() {
-        if (!path.empty()) RemoveBackupStaging(path);
+        if (path.empty()) return;
+        if (stream_hook)
+            if (auto* hook = stream_hook->load(std::memory_order_acquire)) hook->StreamStagingCleanupAttempt(path);
+        RemoveBackupStaging(path);
     }
+};
+class BackupAdmission {
+  public:
+    explicit BackupAdmission(std::atomic_flag& active) : active_(&active) {
+        if (active_->test_and_set(std::memory_order_acquire)) throw BackupBusyError("another backup is running");
+    }
+    BackupAdmission(BackupAdmission&& other) noexcept : active_(std::exchange(other.active_, nullptr)) {}
+    ~BackupAdmission() { if (active_) active_->clear(std::memory_order_release); }
+  private:
+    std::atomic_flag* active_;
+};
+// Keep the upstream stop callbacks registered until the staged reader is gone.
+class BackupStreamCancellation {
+  public:
+    explicit BackupStreamCancellation(const BackupStreamRequest& request)
+        : cancelled_(request.cancelled, ForwardStop{source_}), shutdown_(request.shutdown, ForwardStop{source_}) {}
+    [[nodiscard]] BackupCancel token() const noexcept { return source_.get_token(); }
+  private:
+    struct ForwardStop {
+        std::stop_source& source;
+        void operator()() const noexcept { source.request_stop(); }
+    };
+    std::stop_source source_;
+    std::stop_callback<ForwardStop> cancelled_, shutdown_;
+};
+class StagedBackupStream final : public BackupStreamSource {
+  public:
+    StagedBackupStream(BackupAdmission&& admission, StagingCleanup&& staging,
+        std::unique_ptr<BackupStreamCancellation> cancellation, std::unique_ptr<BackupStreamSource> source)
+        : admission_(std::move(admission)), staging_(std::move(staging)), cancellation_(std::move(cancellation)),
+          source_(std::move(source)) {}
+    BackupStreamFragment Next() override { return source_->Next(); }
+  private:
+    // Close the current file before removing staging, and release admission last.
+    BackupAdmission admission_;
+    StagingCleanup staging_;
+    std::unique_ptr<BackupStreamCancellation> cancellation_;
+    std::unique_ptr<BackupStreamSource> source_;
 };
 void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     AtomicWrite(path, bytes, false, false, nullptr, nullptr, false);
@@ -67,18 +182,25 @@ BackupResult TableCatalog::BackupTo(const std::filesystem::path& target, const B
     return CreateBackup(target, options, nullptr);
 }
 
-void TableCatalog::BackupStream(const BackupStreamRequest& request) {
-    (void)CreateBackup({}, BackupOptions{.cancelled = request.cancelled}, &request);
+struct TableCatalog::StreamPreparation {
+    const BackupCopyProgress& progress;
+    std::unique_ptr<BackupStreamCancellation> cancellation;
+    std::unique_ptr<BackupStreamSource> source{};
+};
+
+std::unique_ptr<BackupStreamSource> TableCatalog::BackupStream(const BackupStreamRequest& request) {
+    StreamPreparation stream{.progress = request.progress, .cancellation = std::make_unique<BackupStreamCancellation>(request)};
+    (void)CreateBackup({}, BackupOptions{.cancelled = stream.cancellation->token()}, &stream);
+    return std::move(stream.source);
 }
 
 BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
-    const BackupStreamRequest* stream) {
+    StreamPreparation* stream) {
     RequireWritable("backup");
     migration_health_->Check();
     if (config_.allow_multiple_processes)
         throw std::invalid_argument("backup requires a single-process catalog");
-    std::unique_lock backup_lock(backup_mutex_, std::try_to_lock);
-    if (!backup_lock.owns_lock()) throw BackupBusyError("another backup is running");
+    BackupAdmission admission(backup_active_);
     CheckCancelled(options.cancelled);
     const auto hook = [&](BackupTestHook::Point point, std::string_view table = {}, std::uint64_t revision = 0) {
         if (auto* current = backup_hook_.load(std::memory_order_acquire)) current->Run(point, table, revision);
@@ -110,18 +232,22 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     if (!CreateOwnerOnlyDirectory(stage_path))
         throw std::runtime_error("backup staging directory already exists");
     // Arm cleanup only after this invocation successfully creates the directory.
-    StagingCleanup staging{stage_path};
+    StagingCleanup staging{stage_path, stream ? &backup_hook_ : nullptr};
     SyncDirectoryPath(stage_parent);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
     WriteBackupStagingOwner(staging.path, source_id);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_OWNER_ONCE");
     const auto capture = stream ? staging.path / "capture" : staging.path;
     std::vector<PinnedFile> files;
+    std::vector<PinnedFile> materialized_cut_files;
+    std::map<std::string, StoreManifest> streamed_shared_tables;
     BackupRecord record;
     record.created_at_ms = UnixMillisNow();
-    const auto save = [&](const std::filesystem::path& relative, const std::vector<std::uint8_t>& bytes) {
+    const auto save = [&](const std::filesystem::path& relative, const std::vector<std::uint8_t>& bytes,
+                          bool materialized_cut = false) {
         Save(capture / relative, bytes);
-        files.push_back({relative, bytes.size(), bytes.size()});
+        auto& inventory = materialized_cut ? materialized_cut_files : files;
+        inventory.push_back({relative, bytes.size(), bytes.size()});
     };
     const auto link = [&](const std::filesystem::path& source, const std::filesystem::path& relative,
                           std::uint64_t required, std::uint64_t observed) {
@@ -342,11 +468,19 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             hook(BackupTestHook::Point::kAfterFlush, table->name(), cut);
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_FLUSH_ONCE");
             require_healthy();
-            save(table_root / "table.manifest", LoadFile(StoreManifestPath(store.data_dir_), kStoreManifestMaxSize));
+            const auto table_manifest = LoadFile(StoreManifestPath(store.data_dir_), kStoreManifestMaxSize);
+            save(table_root / "table.manifest", table_manifest);
             const auto ceiling = store.version_clock_ceiling_.load(std::memory_order_acquire);
             if (ceiling <= cut) throw std::runtime_error("backup clock does not exceed its revision cut");
             save(table_root / "chunkdb.version", SerializeVersionClockRecord(ceiling));
             save(table_root / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(2U));
+            if (store.shared_durability_log_ && stream) {
+                streamed_shared_tables.emplace(table->name(), ParseStoreManifest(table_manifest));
+            } else if (store.shared_durability_log_) {
+                const auto log = BuildMaterializedDurabilityCut(store.store_id_, store.geometry_.dims(), cut, 2U);
+                save(table_root / kSharedDurabilityDirectory / log.segment_name, log.segment, /*materialized_cut=*/true);
+                save(table_root / kSharedDurabilityDirectory / kSharedDurabilitySettled, log.settled, /*materialized_cut=*/true);
+            }
             const auto initialized = LoadFile(store.data_dir_ / ".chunkdb.initialized", kInitializedMarkerRecordSize);
             if (!IsValidInitializedStoreMarker(initialized)) throw std::runtime_error("backup initialized marker is damaged");
             save(table_root / ".chunkdb.initialized", initialized);
@@ -430,10 +564,34 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         });
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_SKIP_DAMAGED_ONCE");
     }
+    // Cut producers finished before pinning, and the maintenance hold and
+    // chunk locks protected the captured native prefixes. CopyBackupFile
+    // syncs each copy and its directory. Install the certificates last.
+    for (auto& file : materialized_cut_files) files.push_back(std::move(file));
     for (auto& file : files) {
         CheckCancelled(options.cancelled);
+        BackupFileProducer produce;
+        const auto table_name = *file.relative.begin() == "tables" ? std::next(file.relative.begin())->string() : std::string{};
+        const auto shared = streamed_shared_tables.find(table_name);
+        if (shared != streamed_shared_tables.end() && file.relative.filename() == "table.manifest") {
+            auto manifest = shared->second;
+            manifest.features.incompat &= ~kFeatureSharedDurabilityLog;
+            auto bytes = SerializeStoreManifest(manifest);
+            file.required = bytes.size();
+            produce = [bytes = std::move(bytes)](SharedFileHandle&, const AtomicFileSink& sink) { sink(bytes); };
+        }
+        if (shared != streamed_shared_tables.end() && file.relative.extension() == ".chk") {
+            const auto& manifest = shared->second;
+            const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+            ChunkCoord coord;
+            if (!ParseChunkFilePath(file.relative.lexically_relative(std::filesystem::path("tables") / table_name), geometry, &coord))
+                throw std::logic_error("invalid staged image name");
+            const ChunkFileContext source{geometry.dims(), manifest.store_id, coord, manifest.features};
+            produce = [source, size = file.required](SharedFileHandle& input, const AtomicFileSink& sink) {
+                CopyNativeImage(input, size, source, sink);
+            };
+        }
         if (file.relative.extension() == ".wal") {
-            const auto table_name = std::next(file.relative.begin())->string();
             const auto table_cut = std::find_if(record.tables.begin(), record.tables.end(), [&](const auto& cut) { return cut.name == table_name; });
             const auto table_dir = capture / "tables" / table_name;
             const auto manifest = *ReadStoreManifest(table_dir);
@@ -481,10 +639,19 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 for (const auto& boundary : boundaries) if (boundary.revision <= table_cut->revision) file.required = boundary.end;
                 if (file.required == 0U) continue;
             }
+            if (shared != streamed_shared_tables.end()) {
+                if (replay.torn_creation) continue;
+                file.required = std::min<std::uint64_t>(file.required, replay.valid_end);
+                const ChunkFileContext source{geometry.dims(), manifest.store_id, coord, manifest.features};
+                produce = [source, size = file.required, boundaries = std::move(boundaries)](
+                              SharedFileHandle& pinned, const AtomicFileSink& sink) {
+                    CopyNativeWal(pinned, size, source, boundaries, sink);
+                };
+            }
         }
         if (file.required > file.observed) throw std::logic_error("backup prefix exceeds its captured bound");
         record.files.push_back(CopyBackupFile(capture / file.relative, copy_target, file.relative, file.required,
-            options.cancelled, backup_hook_.load(std::memory_order_acquire)));
+            options.cancelled, backup_hook_.load(std::memory_order_acquire), produce));
     }
     hook(BackupTestHook::Point::kAfterCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_COPY_ONCE");
@@ -508,7 +675,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     if (stream) {
         RemoveBackupStaging(capture);
         ValidateBackupContents(copy_target, record, options.cancelled);
-        WriteBackupStream(copy_target, record, options.cancelled, stream->write, stream->progress);
+        auto source = OpenBackupStream(copy_target, std::move(record), options.cancelled, stream->progress);
+        stream->source = std::make_unique<StagedBackupStream>(std::move(admission), std::move(staging),
+            std::move(stream->cancellation), std::move(source));
         return result;
     }
     if (options.before_publish) options.before_publish(result);

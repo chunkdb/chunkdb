@@ -41,6 +41,7 @@ struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
 struct BackupStreamRequest;
+class BackupStreamSource;
 struct MigrationRequest;
 struct MigrationRecord;
 class UserRegistry;
@@ -150,6 +151,10 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    bool slot_sync_interval_explicit = false;
+    // Creation default for eligible fsync-wal primary tables.
+    bool shared_durability_log_for_new_tables = false;
+    bool measure_wal_durability = false;
     bool prime_relaxed_clock = false;
     bool measure_io_phases = false;
     std::optional<bool> background_relaxed_checkpoints{};
@@ -405,7 +410,8 @@ class Table : public std::enable_shared_from_this<Table> {
     void SetReplicationCapture(ChunkStore& store, bool enabled);
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
         bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
-    [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim);
+    [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim,
+        SlotWatch* ready_slot = nullptr);
     [[nodiscard]] FeedSlot ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim);
     // Under exclusive admission, after the slot has been dropped.
     void InvalidateFeedSlotClaims(const std::string& name);
@@ -415,11 +421,13 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
         const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
+    bool TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
     // Updates written as soon as the final ACK is published, before retention.
     void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
-    [[nodiscard]] FeedArchiveReader ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after);
+    // An empty name captures a table range for watches that validate their own claims.
+    [[nodiscard]] FeedArchiveReader ReadFeedArchiveForSlot(std::string_view name, FeedPosition after);
     enum class State { kOpen, kBusy, kFailed, kGone };
 
     Table(
@@ -565,6 +573,7 @@ class Table : public std::enable_shared_from_this<Table> {
     std::uint64_t next_slot_member_generation_ = 1U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
+    std::shared_ptr<std::atomic<std::size_t>> slot_continuation_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;
     // What the catalog's last disk sample found for the max_disk_bytes
     // option (TableCatalog::SampleDisk).
@@ -803,7 +812,8 @@ class TableCatalog {
     // Callers hold no table leases. A multi-table backup drains admitted
     // leases to capture its common cut before linking the pinned files.
     [[nodiscard]] BackupResult BackupTo(const std::filesystem::path& target, const BackupOptions& options);
-    void BackupStream(const BackupStreamRequest& request);
+    // The caller holds the catalog until the prepared stream is destroyed.
+    [[nodiscard]] std::unique_ptr<BackupStreamSource> BackupStream(const BackupStreamRequest& request);
     // Copies one table of a completed backup into a private directory, gives
     // it a new epoch whose lineage is the backup cut, and publishes it under
     // request.name with one rename. Crash-atomic like Create: afterwards the
@@ -863,8 +873,9 @@ class TableCatalog {
     friend struct TableStatsTestAccess;
     friend class WalArchiver;
     [[nodiscard]] std::filesystem::path TablesDir() const;
+    struct StreamPreparation;
     [[nodiscard]] BackupResult CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
-        const BackupStreamRequest* stream);
+        StreamPreparation* stream);
     friend struct WalArchiveTestAccess;
     friend struct BackupTestAccess;
     friend struct CatalogApplyTestAccess;
@@ -894,6 +905,8 @@ class TableCatalog {
     [[nodiscard]] std::shared_ptr<Table> OpenFoundTable(FoundTable& table);
     // Throws as opening does for a table directory without its manifest.
     [[nodiscard]] StoreManifest ReadOpenableManifest(const std::filesystem::path& dir) const;
+    [[nodiscard]] FeatureFlags NewTableFeatures(FeatureFlags directory_features,
+        const TableOptions& options, bool follower = false) const;
     // Throws std::invalid_argument when opening would refuse the stored options.
     void RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const;
     void RequireRecoverableOptions(const std::string& name, const TableOptions& options) const;
@@ -1012,6 +1025,7 @@ class TableCatalog {
     std::unique_ptr<ProcessLock> process_lock_;
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
+    std::unique_ptr<ProcessLock> replication_serving_lease_;
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
@@ -1023,7 +1037,8 @@ class TableCatalog {
     std::optional<FeedPosition> applied_catalog_{};
     [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
     [[nodiscard]] std::unique_lock<BackupMaintenanceGate> LockFeatureMetadata();
-    std::mutex backup_mutex_;
+    // The stream's staging lease can finish on a different thread from the cut.
+    std::atomic_flag backup_active_{};
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
     std::atomic<bool> write_tags_enabled_{false};

@@ -3,6 +3,7 @@
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "eviction.hpp"
+#include "feature_flags.hpp"
 #include "process_lock.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
@@ -16,6 +17,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -34,6 +36,8 @@
 #include "chunkdb/zrle.hpp"
 
 #include "snapshot_generation.hpp"
+#include "replication_genesis.hpp"
+#include "shared_durability_log.hpp"
 #include "shared_file_input.hpp"
 #include "txn_history.hpp"
 #include "file_permissions.hpp"
@@ -522,11 +526,16 @@ template <typename Reader>
     const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& txn_intent_reader,
     const std::function<void(
         std::size_t,
-        ReadOnlySnapshotArtifact)>& observation) {
+        ReadOnlySnapshotArtifact)>& observation,
+    const ReplicationGenesis* genesis) {
     ReadOnlyChunkDiskSnapshot snapshot;
     snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
-    snapshot.wal = ReadArtifactForSnapshot(wal_path);
+    if (genesis) {
+        if (auto wal = genesis->ReadWal(wal_path)) snapshot.wal = {.present = true, .bytes = std::move(*wal)};
+    } else {
+        snapshot.wal = ReadArtifactForSnapshot(wal_path);
+    }
     observation(collection, ReadOnlySnapshotArtifact::kWal);
     snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
@@ -677,7 +686,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
     const std::function<void(
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation,
-    const std::function<void()>& index_reader) {
+    const std::function<void()>& index_reader, const ReplicationGenesis* genesis) {
     // Bounded backoff, not an unbounded wait: the reader still fails closed,
     // it just stops treating a normal-length writer bracket as damage.
     const auto backoff_budget =
@@ -698,7 +707,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
                 }
             }
             auto snapshot = CollectReadOnlyChunkDiskSnapshot(
-                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation);
+                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation, genesis);
             const auto after =
                 ReadSnapshotGeneration(generation_path, generation_record_required);
             if ((before.second & 1U) == 0U && before == after &&
@@ -812,7 +821,7 @@ void ChunkStore::SnapshotGenerationWriteGuard::Finish() {
     store_->FinishSnapshotGenerationWrite();
 }
 
-void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
+std::uint64_t ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     (void)store_preexisting;
     snapshot_generation_path_ =
         data_dir_ / std::string(kSnapshotGenerationFile);
@@ -821,43 +830,63 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
         CleanupAtomicTmpArtifacts(snapshot_generation_path_);
     }
 
-    const auto artifact =
-        ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
-    std::uint64_t persisted = 0;
-    if (artifact.present &&
-        !TryParseSnapshotGenerationRecord(
-            artifact.bytes, &persisted)) {
-        throw std::runtime_error(
-            "snapshot generation metadata is malformed: " +
-            snapshot_generation_path_.string());
-    }
-
-    snapshot_generation_ = persisted;
-    snapshot_generation_record_seen_ = artifact.present;
+    const auto read_session = [&]() -> std::optional<std::uint64_t> {
+        const auto artifact = ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
+        if (!artifact.present) return std::nullopt;
+        std::uint64_t session = 0U;
+        if (!TryParseSnapshotGenerationRecord(artifact.bytes, &session))
+            throw std::runtime_error("snapshot generation metadata is malformed: " + snapshot_generation_path_.string());
+        return session;
+    };
+    auto session = read_session();
     if (access_mode_ == AccessMode::kReadOnly) {
-        // A writer holds its lease from before it publishes an odd session
-        // until after it closes the session even. An odd session that no
-        // writer holds, and that is still there after the lease was seen
-        // free, is a writer that stopped without closing: its recovery has
-        // not run, and only a writer runs it.
-        if ((persisted & 1U) != 0U &&
-            !SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent()) {
-            const auto again = ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
-            std::uint64_t current = 0;
-            if (again.present && !TryParseSnapshotGenerationRecord(again.bytes, &current)) {
-                throw std::runtime_error(
-                    "snapshot generation metadata is malformed: " +
-                    snapshot_generation_path_.string());
+        for (;;) {
+            const auto persisted = session.value_or(0U);
+            if ((persisted & 1U) != 0U) {
+                // Only a writer can recover an abandoned odd session.
+                if (SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent())
+                    break;
+                const auto current = read_session();
+                if (current == session) {
+                    throw std::runtime_error(
+                        "table " + data_dir_.string() +
+                        " needs recovery: its last writer stopped without closing it; a writer starting now may "
+                        "be recovering it, so try again, and with no writer running open it read-write once to recover it");
+                }
+                session = current;
+                continue;
             }
-            if (again.present && current == persisted) {
-                throw std::runtime_error(
-                    "table " + data_dir_.string() +
-                    " needs recovery: its last writer stopped without closing it; a writer starting now may "
-                    "be recovering it, so try again, and with no writer running open it read-write once to recover it");
+            if ((features_.incompat & kFeatureSharedDurabilityLog) == 0U) break;
+#ifdef CHUNKDB_FAILPOINTS
+            RunSharedDurabilityReadOnlyCertificateHook();
+#endif
+            // The checked session changes before a writer touches the log.
+            // A length or inventory error across that transition describes
+            // two different sessions, so re-enter read-only admission.
+            std::exception_ptr certificate_error;
+            try {
+                const SharedDurabilityRecovery log(data_dir_, geometry_, store_id_, features_, persisted);
+                if (!log.has_clean_close())
+                    throw std::runtime_error("shared_durability_log needs a read-write open to recover its native WALs");
+            } catch (const std::runtime_error&) {
+                certificate_error = std::current_exception();
+            } catch (const std::invalid_argument&) {
+                certificate_error = std::current_exception();
             }
+            const auto current = read_session();
+            if (current == session) {
+                if (certificate_error) std::rethrow_exception(certificate_error);
+                break;
+            }
+            session = current;
         }
-        return;
+        snapshot_generation_ = session.value_or(0U);
+        snapshot_generation_record_seen_ = session.has_value();
+        return snapshot_generation_;
     }
+    const auto persisted = session.value_or(0U);
+    snapshot_generation_ = persisted;
+    snapshot_generation_record_seen_ = session.has_value();
     if (persisted >
         std::numeric_limits<std::uint64_t>::max() - 2U) {
         throw std::overflow_error(
@@ -900,6 +929,7 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     snapshot_generation_record_seen_ = true;
     CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+    return persisted;
 }
 
 void ChunkStore::FinishSnapshotGenerationRecovery() {

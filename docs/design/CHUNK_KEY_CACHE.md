@@ -421,7 +421,7 @@ The ordinary flat lookup pair is 1.6–2.4 ns/op above the archived 51.5 ns/op t
 
 #### Floor division on the lookup path
 
-Both the ordinary 2D `lookup` rows and the fixed-seed `flat` rows time `TimeLookupWindows` on `FlatReplicaMaps`. Both include `Geometry::ChunkToLarge`, two `std::mutex` acquisitions and releases, and two `shared_ptr` copies and releases. The ordinary run first opens a writable store, which starts the writer-heartbeat threads even with background maintenance disabled. The seed sweep builds only replicas. With glibc and libstdc++, entering multithreaded mode can make uncontended mutex operations and owner-count updates costlier even on an unshared replica. The timing gap compares the two replica setups. Isolating the thread-mode, code layout and cache effects requires a controlled measurement. [Replica lookup and timing](../../bench/chunk_map_bench.cpp#L910), [seed-sweep timing](../../bench/chunk_map_bench.cpp#L1079), [writer lock and heartbeat](../../src/process_lock.cpp#L311).
+In the #426 measurements below, both the ordinary 2D `lookup` rows and the fixed-seed `flat` rows timed `TimeLookupWindows` on `FlatReplicaMaps`. Both included `Geometry::ChunkToLarge`, two `std::mutex` acquisitions and releases, and two `shared_ptr` copies and releases. The ordinary run first opened a writable store, which started the writer-heartbeat threads even with background maintenance disabled. The seed sweep built only replicas. With glibc and libstdc++, entering multithreaded mode can make uncontended mutex operations and owner-count updates costlier even on an unshared replica. The timing gap compares the two replica setups. Isolating the thread-mode, code layout and cache effects requires a controlled measurement. [Writer lock and heartbeat](../../src/process_lock.cpp#L311).
 
 The expected costs below are estimates for warm hits on the measured platform. Instructions and loads can overlap, so the estimates do not add up to a measured total.
 
@@ -436,9 +436,9 @@ The engine `read` and `write` rows also perform block-to-chunk and local-index a
 
 #### Measured read regression and lookup changes
 
-Both comparisons used eight alternating process pairs, 15 runs per process, one pinned CPU, Release GCC 15.2 on Linux and a Ryzen 5 4600H. All ran the default 16,384-chunk fixture with 204,800 operations per window. Each build column is the median of the eight `median_ns_per_op` values from that metric and side's `summary` rows. Each paired column is the median of the eight branch-minus-baseline differences matched by process file number. All eight pairs are included.
+Both comparisons used eight alternating process pairs, 15 runs per process, one pinned CPU, Release GCC 15.2 on Linux and a Ryzen 5 4600H. All ran the default 16,384-chunk fixture with 204,800 operations per window. Each build column is the median of the eight `median_ns_per_op` values from that metric and side's `summary` rows. Each paired column is the median of the eight per-pair differences.
 
-| Window (ns/op) | Main `a298ced2` (wsec66) | Division branch `b1bef5f4` | Paired change (wsec66) | Pre-seeding `ddf7673` (wsec67) | Main `a298ced2` (wsec67) | Paired change (wsec67) |
+| Window (ns/op) | Main `a298ced2` (division comparison) | Division branch `b1bef5f4` | Division branch minus main | Pre-seeding `ddf7673` | Main `a298ced2` (pre-seeding comparison) | Main minus pre-seeding |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Lookup one | 53.40 | 54.50 | +0.70 | 51.60 | 53.45 | +1.85 |
 | Lookup many | 174.90 | 170.60 | -4.05 | 262.45 | 173.55 | -89.50 |
@@ -447,7 +447,7 @@ Both comparisons used eight alternating process pairs, 15 runs per process, one 
 | Write one | 1927.20 | 1919.75 | -5.05 | 1910.80 | 1936.05 | +22.80 |
 | Write many | 2502.65 | 2503.30 | +1.30 | 2661.05 | 2514.35 | -143.55 |
 
-The second window shows a paired 41.00 ns/op one-chunk read increase and a 1.85 ns/op lookup increase. The read and lookup rows time different code. Their difference motivates tracing the engine hit and supplies no per-stage timing. The division branch combines the geometry specialization and benchmark changes. Its one-chunk results led to dropping the specialization, with its individual effect still unmeasured.
+The comparison from `ddf7673` to `a298ced2` shows a paired 41.00 ns/op one-chunk read increase and a 1.85 ns/op lookup increase. The read and lookup rows time different code. Their difference motivates tracing the engine hit and supplies no per-stage timing. The division branch combines the geometry specialization and benchmark changes. Its one-chunk results led to dropping the specialization, with its individual effect still unmeasured.
 
 | Engine step on a warm writable hit | Source change since `ddf7673` and expected cost |
 | --- | --- |
@@ -457,11 +457,11 @@ The second window shows a paired 41.00 ns/op one-chunk read increase and a 1.85 
 | Enter and exit the payload lock | Pre-seeding used a native shared lock on Linux. Main takes and releases an internal `std::mutex` at both entry and exit, updates the reader count, and checks for a waiting writer and for waiters to wake. It also goes through `LockStatementChunkShared` and checks the thread-local statement context. Expect an extra low-tens-of-ns synchronization cost on hot uncontended hits, plus a few cycles of control work. With no active statement, the check reads no clock and takes no control mutex. |
 | Check presence and extract bits | The same presence test and `BitCodec::ExtractBits`, with a 15-character result that fits the measured library's inline string buffer. Feed producer registration and version reservation belong to writes. Image or WAL decoding, version recovery and generation refresh are outside this warm writable hit. |
 
-The current candidate replaces the plain payload-lock fast path with an acquire CAS and a release atomic decrement. Explicit deadline and stop-aware acquisitions enter the wait routine, with sleeping and waking serialized by its wait mutex. The state word includes waiting-writer priority and the existing MinGW single-reader restriction. The seeded registries and cache owner lifetimes remain in use. This change targets the engine `read` window and also changes `write` payload locking. The `lookup` replica has no payload lock. [Payload lock](../../include/chunkdb/chunk_store.hpp#L67), [wait and cancellation](../../src/statement_control.cpp#L218), [read](../../src/block_ops.cpp#L86), [cache locking](../../src/chunk_cache.cpp#L98).
+#426 replaced the plain payload-lock fast path with an acquire CAS and a release atomic decrement. Explicit deadline and stop-aware acquisitions enter the wait routine, with sleeping and waking serialized by its wait mutex. The state word includes waiting-writer priority and the existing MinGW single-reader restriction. The change applies to the engine `read` and `write` windows. The `lookup` replica has no payload lock. [Payload lock](../../include/chunkdb/chunk_store.hpp#L67), [wait and cancellation](../../src/statement_control.cpp#L218).
 
 Both the store and replica use the same inner and outer coordinate hashers. They now compute the rotated contribution for `z = 0` when deriving the salts. Each zero-depth hash loads that value and skips one finalizer and rotation. A two-stage 2D lookup skips four integer multiplies plus their shifts and XORs. The conditional selects the full mix for nonzero `z`. Both routes produce the original seeded hash bits, including the fold on 32-bit builds, so bucket placement and exact key comparisons remain the same. [Coordinate hashers](../../include/chunkdb/types.hpp#L50).
 
-Compare separate Release binaries built with matching options and the same benchmark source. For an isolated comparison, use the engine at the branch's base revision `eef2f42c` as the baseline. For a current-main check, build the engine at the merge target. In either case, copy only the two benchmark files below into the scratch baseline checkout before building `chunkdb_chunk_map_bench`. `MAIN_BIN` and `BRANCH_BIN` are the directories containing the resulting binaries.
+For the #426 comparison, build separate Release binaries with matching options and the same benchmark source. The isolated baseline was `eef2f42c` and the merge target was the current-main baseline. In either case the scratch baseline checkout used the two benchmark files from #426. `MAIN_BIN` and `BRANCH_BIN` are the directories containing the resulting binaries.
 
 ```sh
 cp "$BRANCH_SRC/bench/chunk_map_bench.cpp" "$BRANCH_SRC/bench/chunk_map_bench_args.hpp" "$MAIN_SRC/bench/"
@@ -480,3 +480,50 @@ The opt-in `--mixed-3d` profile uses 8 × 3 × 4 large chunks and 16 × 16 × 1 
 taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --mixed-3d --chunks 256 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
 taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --mixed-3d --chunks 256 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
 ```
+
+#### Warm point reads after #426
+
+The 167.0 ns/op read includes #426's atomic payload lock. At `a298ced2`, an uncontended read took the internal mutex at entry and exit. The 52.3 ns/op lookup is the two-registry replica, and the two medians cover different work. The read path uses `GetBlockBits`, then checks the returned string against the expected value inside the benchmark window. [Read window](../../bench/chunk_map_bench.cpp), [point operations](../../src/block_ops.cpp).
+
+| Step | Source-level cost and change |
+| --- | --- |
+| Validate and resolve the block address | The bit-layout check runs first. #426 obtains the chunk and local address in separate calls, repeating division over the same coordinates, and validates the local address again when computing its linear index. `BlockToChunkAndIndex` obtains the quotient and remainder together per axis and uses the local positions, which are within bounds by construction. |
+| Convert to the large coordinate, probe both registries and pin the result | Two large-coordinate divisions in 2D, two seeded hash and slot probes, and two cache mutex acquisitions and releases. The writable point-read hit now tries the container mutex under the registry mutex and pins only the regular chunk. The registry keeps the container alive through the native unlock and waiter check. Any required notification uses the store's wait channel after releasing the registry. Cold and contended reads can repeat the probe in the ordinary loader after the locks are released. Read-only stores use the loader for generation refresh. |
+| Update eviction recency | One relaxed fetch-add on the shared access clock and one relaxed store on the pinned chunk. Eviction checks regular owners before removal and still sees the point read's pin. |
+| Acquire and release shared payload access | One successful acquire CAS and one release fetch-sub on an uncontended read. The read checks the thread-local pointer after acquisition and calls `StatementControl::Check` only when a statement is active. Contention enters the same stop-aware wait routine as before. The lock state and platform reader limit come from the same `RegularChunkMutex`. |
+| Check presence and return 15 bits | A presence-bitmap test, bounds checking and the bit-string result. Bit extraction now looks up one eight-character group and one tail for a 15-bit result, combining adjacent bytes when the start is unaligned. The measured library holds the result inline. |
+
+Run the six-window command with each build's own benchmark source. Run eight fresh pinned pairs, alternating which build runs first. Compare the per-process medians and the paired differences for all six windows. The absolute goals are 51.5 ns/op for lookup one and 136 ns/op for read one. Compare the many-side windows and both write windows with post-#426 main for regressions. The ordinary flat replica follows the point read's one-owner handoff. The `flat_lookup_pinned` control retains the previous two-owner path. Every `--lookup-seed` layout uses that two-owner path for warm-up and timing. The sweep reports `lookup_owners=pinned`.
+
+```sh
+taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
+taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR"
+```
+
+Run the breakdown separately with a common recorded replica seed. Compare `point_address_split` with `point_address_combined` and `flat_lookup_pinned` with `flat_lookup_handoff` within the branch. For payload admission, compare `statement_lock_no_statement` with `point_read_lock_no_statement`, then compare `statement_lock_active_statement` with `point_read_lock_active_statement`. Both pairs run in the branch, using the existing statement-aware wrapper and the point-read helper on the same resident chunk's shared lock and presence bitmap. The active controls run under a started statement with no deadline. Setup and the owner pin are outside the timed loops. The benchmark alternates the order within each pair.
+
+`packed_bit_read` times extraction from the populated chunk's copied payload. These stage windows measure individual work in their own loops. Use the engine's `read` row for end-to-end acceptance. The breakdown seed selects replica placement and the engine continues to choose its seed from the OS.
+
+```sh
+taskset -c "$CPU" "$MAIN_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
+taskset -c "$CPU" "$BRANCH_BIN/chunkdb_chunk_map_bench" --chunks 16384 --ops 204800 --runs 15 --data-dir "$BENCH_DIR" --lookup-breakdown --replica-hash-seed "$REPLICA_HASH_SEED"
+```
+
+#### Paired point-read and write results
+
+The paired benchmark compared main `35239ab0` with `8216a8c0` in eight alternating process pairs, Release GCC 15.2 on Linux, pinned to one CPU, with failpoints enabled. Each side used its own benchmark. The entries are medians of the per-process medians in ns/op.
+
+| Window | Main | #442 at `8216a8c0` |
+| --- | ---: | ---: |
+| Lookup one | 52.2 | 45.5 |
+| Lookup many | 169.3 | 165.4 |
+| Read one | 163.5 | 93.5 |
+| Read many | 404.7 | 349.5 |
+| Write one | 1,898.1 | 1,970.6 |
+| Write many | 2,467.9 | 2,484.9 |
+
+The timed write calls `SetBlockBits` and uses the ordinary two-owner loader, exclusive payload guard and packed-bit writer. The point-read cache handoff, shared payload guard and `ExtractBits` are outside that call path. The two measured revisions forked from `437d0b76`. Main includes intervening changes such as #433's WAL statistics members. The additional wake-test pointer in #442 also displaced the cache registry and mutex in the failpoints-enabled store layout. The paired timings leave the contribution of those layout changes unresolved. [Write window](../../bench/chunk_map_bench.cpp), [point writes](../../src/block_ops.cpp), [cache locks](../../include/chunkdb/chunk_store.hpp).
+
+The follow-up consolidates cache test events into one pointer and reuses the combined coordinate calculation in the two bit-write entry points. The packed-bit writer checks the destination range and updates each partial byte with one masked store. Plain SET validates the digits before cache admission and carries that result into packing. The loader, exclusive payload guard, WAL append and commit sequence continue to apply. A test holds a populated container across the read's try-lock and verifies the fallback returns the same resident chunk while another container stays available.
+
+Repeat the same six-window command with a main baseline and the revised branch based on that same main revision. A matched-base comparison against the earlier #442 code can isolate the effect of the follow-up. Check the read and lookup targets and compare both write windows and every many-side window against main. The table records the earlier #442 run.

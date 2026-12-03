@@ -9,9 +9,15 @@ data_dir/
   chunkdb.migrations                  completed named migration records, when present
   chunkdb.migration.pending           decided migration, or DROP TABLE or RENAME TO grant change, awaiting completion, when present
   chunkdb.groups.owner                commit owner root, initially INACTIVE
+  chunkdb.groups.counter              commit group transaction reservation, not created by this build
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  .chunkdb.lock/                      writer-process lock
+  chunkdb.replication.log             checked managed directory log, required by membership version 2
+  chunkdb.replication.inventory       sealed genesis artifact inventory, bound by directory log version 2
+  chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
+  chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
+  .chunkdb.lock/                      process locks and writer diagnostics
+  .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog
@@ -31,6 +37,9 @@ data_dir/
     .chunkdb.lock/snapshot.owner      lock that excludes a second writer
     .chunkdb.initialized              checked revision-clock initialization marker
     .chunkdb.intents/                  conditional and transaction recovery intents
+    .chunkdb.durability/               table-local shared durability log, when marked
+      segment-0000000000000001         checked append-only segment
+      settled                         checked recovery position and close certificate, when published
     chunkdb.slots                     persisted feed slots, when present
     chunkdb.index                     checked shard inventory and deletion floor
     .chunkdb.feed/                     archived WALs and base images
@@ -62,7 +71,7 @@ RESTORE TABLE builds its table the same way: it copies the backed-up table under
 When the named backup path is missing at source resolution, RESTORE TABLE returns INVALID_ARGUMENT before creating a staged table.
 If the destination enables `write_tags`, RESTORE TABLE can add that bit to the staged table manifest after validating the backup and its WALs under their source feature masks.
 
-During `--until-revision` and `--until-time`, the destination's `.chunkdb.restore.incomplete` starts with the ASCII string `chunkdb archive revision restore` and a newline. It then contains a phase byte (0 for staging, 3 for installed), zero or more entries, and a little-endian CRC32 over the preceding bytes. Phase 3 inserts three 32-byte digests after the phase byte in order. They hold the selected catalog seal's coverage, the request SHA-256, and the installed catalog SHA-256. The request hash covers the serialized source backup marker, the seal coverage, a selector byte (0 for revision, 1 for time), the requested point as a little-endian `u64`, the canonical backup and archive paths (each a little-endian `u64` length followed by UTF-8 bytes), then the table selector bytes. The catalog hash covers the directory manifest's SHA-256 followed by each table in name order, with a name length `u8`, its name, and the table manifest's SHA-256. Phases 1 and 2 from earlier builds lack the new request or catalog identity and cannot complete publication automatically.
+During `--until-revision` and `--until-time`, the destination's `.chunkdb.restore.incomplete` starts with the ASCII string `chunkdb archive revision restore` and a newline. It then contains a phase byte (0 for staging, 3 for installed), zero or more entries, and a little-endian CRC32 over the preceding bytes. Phase 3 inserts three 32-byte digests after the phase byte in order. They hold the selected catalog seal's coverage, the request SHA-256, and the installed catalog SHA-256. The request hash covers the serialized source backup marker, the seal coverage, a selector byte (0 for revision, 1 for time), the requested point as a little-endian `u64`, the canonical backup and archive paths (each a little-endian `u64` length followed by UTF-8 bytes), then the table selector bytes. The catalog hash covers the directory manifest's SHA-256 followed by each table in name order, with a name length `u8`, its name, and the table manifest's SHA-256. The reader refuses to complete publication automatically for phases 1 and 2 because they lack the request or catalog identity.
 
 Each ancestor created by offline restore starts with `.chunkdb.restore-parent`, containing the four bytes `CKRP`. Restore syncs the directory containing that ancestor before removing the marker and syncing the ancestor itself. A private sibling `.chunkdb.restore-cleanup.<hex32>` isolates an incomplete entry before restore verifies its identity and removes it. An interrupted attempt can leave that private directory for inspection.
 Each ownership entry has a name length `u8`, the top-level name bytes, a native volume or device `u64`, and a 16-byte native file identity. POSIX stores the inode as a little-endian `u64` followed by eight zero bytes. The catalog manifest is the last installed entry. The guard is removed when publication completes.
@@ -80,4 +89,4 @@ It never completes a decided migration; a pending decision fences the catalog un
 A failed sync of a live artifact or its directory fences the open table. A temporary file whose sync fails before publication is discarded. A visible commit intent whose directory sync failed is left in place for the next writer recovery.
 A fresh catalog has no tables.
 
-Writers discover and replay table artifacts during admission. Resident chunks load lazily.
+Writers discover and replay table artifacts during admission. A marked standalone synced writer recovers its shared durability log before discovering the native WALs. Resident chunks load lazily. See [Shared durability log](shared-durability-log.md).

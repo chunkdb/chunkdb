@@ -27,7 +27,7 @@ std::string EncodeChunkForm(const ChunkLayout& layout, std::uint64_t version,
     const ChunkVars& vars, const std::vector<std::size_t>& columns);
 std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     const Geometry& geometry, std::span<const FeedArea> areas,
-    const std::optional<std::vector<std::uint32_t>>& ids);
+    const std::optional<std::vector<std::uint32_t>>& ids, bool keep_message_only = false);
 std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     std::span<const FeedArea> areas, const std::optional<std::vector<std::uint32_t>>& ids,
     bool no_before, const std::vector<Column>& columns);
@@ -52,7 +52,7 @@ std::size_t FeedRowRetainedBytes(const std::optional<std::vector<ColumnValue>>& 
 std::size_t FeedRowMinimumEncodedBytes(const std::optional<std::vector<ColumnValue>>& row);
 std::size_t FeedChangeItemMinimumEncodedBytes(std::uint8_t dims,
     const std::optional<std::vector<ColumnValue>>& before, const std::optional<std::vector<ColumnValue>>& after);
-std::size_t FeedChunkFormMinimumEncodedBytes(std::uint8_t dims, const std::shared_ptr<const std::string>& form);
+std::size_t FeedChunkFormMinimumEncodedBytes(std::uint8_t dims, std::optional<std::size_t> form_bytes);
 // Whether a filtered change that kept this of its commit is sent: AREA drops
 // a change that keeps no data, with its messages; a change that carries a
 // message is otherwise sent even without data.

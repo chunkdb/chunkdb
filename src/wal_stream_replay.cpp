@@ -168,11 +168,12 @@ CommitGroupWalScan ScanCommitGroupWal(std::istream& input, std::uint64_t measure
 
 CommitGroupWalScan ScanCommitGroupWal(std::istream& input, std::uint64_t measured_bytes,
     CommitGroupWalSchema& schema, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const CommitGroupWalFrameVisitor& visit) {
+    const CommitGroupWalFrameVisitor& visit, const CheckedWalFrameVisitor& visit_checked,
+    const CommitGroupWalBoundaryVisitor& visit_boundary) {
     if (!visit) throw std::invalid_argument("commit group WAL scan requires a visitor");
     const std::function<void()> read_checkpoint;
     StreamSource source(input, measured_bytes, schema.geometry().dims(), read_checkpoint);
-    return wal_detail::ScanCommitGroupWalFromSource(source, schema, coord, table_id, features, visit);
+    return wal_detail::ScanCommitGroupWalFromSource(source, schema, coord, table_id, features, visit, visit_checked, visit_boundary);
 }
 
 WalReplayResult ReplayWalStream(std::istream& input, std::uint64_t measured_bytes,

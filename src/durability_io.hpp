@@ -90,7 +90,8 @@ void WriteAtomicTempFile(
     const std::filesystem::path& tmp_path,
     const std::vector<std::uint8_t>& bytes,
     bool durable_sync,
-    bool enable_generic_failpoints);
+    bool enable_generic_failpoints,
+    const char* temp_sync_failpoint = nullptr);
 // The producer streams bounded pieces through the same exclusive owner-only
 // temporary-file handle; a producer or I/O failure removes the unpublished file.
 // The producer calls its borrowed sink synchronously and does not retain it.
@@ -98,7 +99,8 @@ void WriteAtomicTempFile(
     const std::filesystem::path& tmp_path,
     const AtomicFileProducer& produce,
     bool durable_sync,
-    bool enable_generic_failpoints);
+    bool enable_generic_failpoints,
+    const char* temp_sync_failpoint = nullptr);
 std::error_code ReplacePathAtomically(
     const std::filesystem::path& tmp_path,
     const std::filesystem::path& target_path);

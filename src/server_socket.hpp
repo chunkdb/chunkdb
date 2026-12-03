@@ -62,7 +62,7 @@ bool IsSocketInterruptedError(int code);
 
 bool IsSocketPeerCloseError(int code);
 
-void LogConnectionTermination(const ConnectionTermination& termination);
+void DeferWriteDeadlineTermination(std::size_t written, std::size_t size) noexcept;
 
 ConnectionTermination MakePhaseDeadlineTermination(
     std::string_view phase,

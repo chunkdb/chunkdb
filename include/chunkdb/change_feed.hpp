@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <stdexcept>
@@ -21,6 +22,7 @@ class Table;
 class ChangeFeed;
 class FeedProjectionGroup;
 class FeedIo;
+class SlotWatch;
 inline constexpr std::string_view kFeedRecoveryRequiredMessage = "feed cleanup failed; run RECOVER TABLE or restart server before retrying";
 class FeedRecoveryRequiredError : public std::runtime_error {
   public:
@@ -170,10 +172,40 @@ class FeedSubscription {
   private:
     friend class ChangeFeed;
     friend class FeedIo;
+    friend class SlotWatch;
     FeedSubscription(std::shared_ptr<ChangeFeed> feed, const FeedOptions& options, std::vector<std::string> channels);
     // Nonblocking read for the shared I/O loop. Each ring entry inspected
     // spends one unit of the budget, including entries rejected by filters.
     [[nodiscard]] std::shared_ptr<const FeedEntry> NextAvailable(std::size_t& scan_budget);
+    struct FrameBatch {
+        std::size_t count = 0U;
+        bool changed = false;
+        bool overflow = false;
+    };
+    struct WireFrame {
+        std::shared_ptr<const std::string> bytes{};
+        std::uint64_t revision = 0U;
+    };
+    // Takes a bounded prefix of pre-encoded ordinary frames. A missing batch
+    // delegates projection, resync and terminal entries to NextAvailable.
+    [[nodiscard]] std::optional<FrameBatch> TakeFrames(
+        std::span<WireFrame> frames, std::size_t available_bytes);
+    struct SlotFrames {
+        struct Frame {
+            std::shared_ptr<const std::string> bytes{};
+            std::uint64_t revision = 0U;
+            std::size_t size = 0U;
+        };
+        std::span<Frame> frames{};
+        std::size_t count = 0U;
+        std::size_t room = 0U;
+        std::uint64_t through = 0U;
+        std::uint64_t schema = 0U;
+        bool Append(const FeedEntry& entry);
+    };
+    // Snapshot only encoded, same-schema changes. Commit the cursor after
+    // queue admission, not when copying frames out of the live ring.
+    void CopySlotChanges(std::uint64_t after, SlotFrames& batch) const;
     // Records a read through `revision` in the projection group.
     void Track(std::uint64_t revision);
     std::shared_ptr<ChangeFeed> feed_;

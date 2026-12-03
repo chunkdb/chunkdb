@@ -12,5 +12,6 @@ The base and its directory are durable before publishing the new live image; arc
 Recovery distinguishes an archived base from the newer live image and removes a live name aliasing an archived inode; independent overlapping live/archive ranges are damage.
 Retention preserves segments needed by persisted active-slot positions and pinned readers, including pending bases for live WALs.
 Active readers keep live rollover archival even if the last slot is dropped.
+Multiple slot watches can share a reader's captured range. The decoded window is in memory, and a completed pass releases its file pin while that window is still available.
 
 Live-history readers capture completed byte boundaries and read only the prefix at or below the persisted frontier; a shortened accepted prefix is damage.

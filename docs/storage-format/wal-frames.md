@@ -10,7 +10,7 @@
 | 6 | records: repeated `type:u8, size:u32, body:size`, filling the declared record-body size |
 | 7 | CRC32 over all bytes of the records |
 
-Flags are normally zero; bit 0 denotes an empty-collection maintenance frame and requires the feed-slots feature; other bits are invalid.
+Flags are normally zero. Bit 0 denotes an empty-collection maintenance frame and requires the feed-slots feature. Bit 1 (`0x2`) marks an ordinary frame staged through the [shared durability log](shared-durability-log.md) and requires `shared_durability_log`. Recovery admits a marked native frame through checkpoint coverage, the applicable settled revision frontier, or a checked redo group. Only one flag may be set. A marked frame cannot carry a GROUP TLV. Other bits are invalid.
 
 Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.

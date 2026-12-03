@@ -464,7 +464,8 @@ class Harness {
     bool auth;
     Harness(bool use_tls, bool use_auth = false, std::size_t max_bytes = kDefaultSlotMaxBytes,
             std::chrono::milliseconds sync = 100ms, std::size_t feed_bytes = kDefaultFeedBufferBytes, std::filesystem::path backup_dir = {}, std::chrono::milliseconds progress = 60000ms,
-            std::chrono::milliseconds io_timeout = 0ms, std::shared_ptr<AuditLog> audit = {}, std::size_t max_watches = 64U)
+            std::chrono::milliseconds io_timeout = 0ms, std::shared_ptr<AuditLog> audit = {}, std::size_t max_watches = 64U,
+            std::size_t workers = 4U)
         : tls(use_tls), auth(use_auth) {
         test::FeedPhaseWatchdog::Phase("harness: constructor");
         auto& config = catalog_config_;
@@ -489,7 +490,7 @@ class Harness {
         engine_ = std::make_shared<CommandEngine>(engine_config, catalog);
         ServerConfig server_config;
         server_config.port = 0;
-        server_config.worker_threads = 4;
+        server_config.worker_threads = workers;
         server_config.max_watches = max_watches;
         // Software SCRAM in Debug/sanitizer builds needs a bounded functional
         // login budget; these fixtures do not test handshake deadlines.

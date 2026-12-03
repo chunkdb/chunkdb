@@ -94,6 +94,8 @@ void PrintUsage() {
         << "  --max-watches <n>\n"
         << "  --slot-max-bytes <n>\n"
         << "  --slot-sync-ms <ms>\n"
+        << "      Durable slot frontier interval (default 5 for native fsync-wal tables,\n"
+        << "      100 otherwise).\n"
         << "  --txn-history-bytes <n>\n"
         << "      Transactions: how long one stays open (5000), the bytes of the\n"
         << "      chunks one writes (16 MiB) and all open ones write (256 MiB), and\n"
@@ -130,12 +132,15 @@ void PrintUsage() {
         << "      (also CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD).\n"
         << "  --data-dir <path>\n"
         << "  --print-replication-genesis\n"
-        << "      Print the genesis SHA-256 of a stopped standalone data directory and exit.\n"
+        << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --read-only\n"
-        << "      Serve the data directory, or a completed backup, without writing to it;\n"
-        << "      statements that change anything are refused.\n"
+        << "      Serve a live directory or a completed backup with data changes disabled.\n"
+        << "      A live directory requires a shared serving lease.\n"
+        << "  --shared-durability-log | --no-shared-durability-log\n"
+        << "      Choose shared durability or native WAL for eligible new fsync-wal tables.\n"
+        << "      Native WAL is the default.\n"
         << "  --backup-dir <path>\n"
         << "      BACKUP destinations must be relative to this directory; unset disables BACKUP.\n"
         << "  --archive-dir <path>\n"
@@ -180,6 +185,7 @@ int main(int argc, char** argv) {
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
         bool print_replication_genesis = false;
+        bool shared_durability_log_for_new_tables = false;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -260,6 +266,7 @@ int main(int argc, char** argv) {
                 store_config.slot_max_bytes = number();
             } else if (arg == "--slot-sync-ms") {
                 store_config.slot_sync_interval = std::chrono::milliseconds(number(1U, kMaxIntervalMs));
+                store_config.slot_sync_interval_explicit = true;
             } else if (arg == "--max-handshakes-per-ip") {
                 server_config.max_handshakes_per_ip = number(0U);
             } else if (arg == "--max-line-bytes") {
@@ -337,6 +344,10 @@ int main(int argc, char** argv) {
                 if (replication_member.empty()) throw std::invalid_argument("--replication-member must not be empty");
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
+            } else if (arg == "--shared-durability-log") {
+                shared_durability_log_for_new_tables = true;
+            } else if (arg == "--no-shared-durability-log") {
+                shared_durability_log_for_new_tables = false;
             } else if (arg == "--archive-dir") {
                 wal_archive.directory = require_value("--archive-dir");
                 if (wal_archive.directory.empty()) throw std::invalid_argument("--archive-dir must not be empty");
@@ -575,6 +586,7 @@ int main(int argc, char** argv) {
             store_config);
 
         auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(store_config, option_fields);
+        catalog_config.shared_durability_log_for_new_tables = shared_durability_log_for_new_tables;
         catalog_config.prime_relaxed_clock = true;
         catalog_config.feed_buffer_bytes = server_config.feed_buffer_bytes;
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);

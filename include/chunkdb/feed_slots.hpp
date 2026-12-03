@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -129,6 +130,14 @@ class FeedArchiveReader {
     friend struct FeedArchiveAccess;
     friend struct FeedSlotTestAccess;
     struct Impl;
+    struct Continuation;
+    // Complete rows and complete chunk forms have independent limits. A
+    // watch can project an incomplete representation during a reread.
+    struct SharedChange {
+        std::shared_ptr<const FeedEntry> entry{};
+        bool rows_complete = true;
+        bool message_on_first = true;
+    };
     explicit FeedArchiveReader(std::unique_ptr<Impl> impl);
     void EnableChunkForms(std::size_t budget);
     // Keeps of each change only what a slot watch with these filters and partition floors sends,
@@ -136,6 +145,17 @@ class FeedArchiveReader {
     void Filter(const FeedSlotFilters& filters, const std::vector<std::uint64_t>& partition_floors = {});
     // Applies to the changes read after it.
     void SetEntryBudget(std::size_t budget);
+    // Only slot watches keep completed reconstruction state, using shared
+    // table credit. A continuation carries no open files or retention pin.
+    void ContinueFrom(std::shared_ptr<Continuation> saved,
+        const std::shared_ptr<std::atomic<std::size_t>>& bytes, std::size_t limit);
+    [[nodiscard]] std::shared_ptr<Continuation> FinishPass();
+    // An empty result with an exhausted budget can be resumed. A revision
+    // included in the stream is read atomically across all its WAL frames.
+    // Shared capture reads unfiltered rows and optionally chunk forms.
+    [[nodiscard]] std::shared_ptr<const FeedEntry> ScanNext(std::size_t* frame_budget,
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+        SharedChange* shared = nullptr, bool forms = false);
     std::unique_ptr<Impl> impl_;
 };
 

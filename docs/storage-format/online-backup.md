@@ -15,13 +15,14 @@ A backup without skipped chunks or an archive anchor keeps version 1.
 Readers refuse versions they do not support.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
-New multi-table captures sample all table revisions at one common cut. Every backup record version uses the same field for each table's revision. Readers still accept earlier backups whose tables were captured separately.
+BACKUP TO and BACKUP STREAM sample all table revisions at one common cut. Each backup record version stores the resulting revision per table. Restore validates each table against its recorded cut.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
 Backup file reads pin regular files and refuse symlink or reparse-point leaves. Hard-linked staging files remain valid inputs.
 RESTORE TABLE opens each copied source file relative to its pinned directory and checks the inventoried length and CRC on that handle.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
+For each marked table in a directory backup, two inventory entries carry the empty shared durability segment and its settled record. These certify the materialized native WAL cut, and restore rewrites both records with the new table epoch. BACKUP STREAM encodes the cut as native WAL for the existing stream inventory. [Materialized backup cut](shared-durability-log.md#materialized-backup-cut)
 It excludes archives and recovery intents.
 
 Named migration publication and backup metadata capture exclude each other, keeping ledger, schemas and grants coherent; the metadata hold ends before bulk file copying.

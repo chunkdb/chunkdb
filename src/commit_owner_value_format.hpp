@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -13,6 +14,7 @@ namespace chunkdb {
 // Checked facts only; none of these values owns native recovery or publication.
 inline constexpr std::size_t kCommitOwnerEdgeKeyBytes = 49U;
 inline constexpr std::size_t kCommitCounterBytes = 96U;
+inline constexpr const char* kCommitCounterName = "chunkdb.groups.counter";
 
 struct CommitOwnerIdentity {
     std::uint64_t revision = 0U, commit_time_ms = 0U, schema_version = 0U;
@@ -147,6 +149,7 @@ struct CommitOwnerFeedEdge {
     CommitOwnerNativeRef slots{CommitOwnerNativeKind::kFeedSlots};
     std::array<char, 63U> slot_name{};
     std::uint8_t slot_name_bytes = 0U;
+    // Zero-based slot index in the exact CKSL file bound by slots.
     std::uint64_t source_ordinal = 0U, frame_offset = 0U, frame_bytes = 0U;
     CommitOwnerNativeRef archive{CommitOwnerNativeKind::kWalPrefix};
     crypto::Sha256Digest frame_sha256{};
@@ -247,6 +250,7 @@ void ValidateCommitOwnerProducerSource(const CommitOwnerEdge& edge, const Commit
 void ValidateCommitOwnerCoveredMember(const CommitOwnerCoverageValue& coverage, const CommitOwnerMemberValue& member);
 void ValidateCommitOwnerCoveredSource(const CommitOwnerEdge& edge, const CommitOwnerCoverageValue& coverage,
     const CommitOwnerMemberValue& member);
+[[nodiscard]] crypto::Sha256Digest CommitOwnerIdKey(std::string_view principal, std::span<const std::uint8_t> id);
 void ValidateCommitOwnerIdSource(const CommitOwnerEdge& edge, const CommitIdEntry& entry,
     const CommitOwnerObjectRef& selected_inventory, std::uint64_t inventory_generation,
     const crypto::Sha256Digest& measured_entry_sha256);
