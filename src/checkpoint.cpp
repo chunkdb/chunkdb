@@ -1,4 +1,5 @@
 #include "checkpoint.hpp"
+#include "request_storage_timing.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -85,7 +86,7 @@ bool ChunkStore::IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noe
 }
 
 bool ChunkStore::CheckpointHardBoundReached(std::size_t updates, std::size_t wal_bytes) const noexcept {
-    return updates >= checkpoint_update_interval_ * 4U || wal_bytes >= checkpoint_wal_bytes_ * 4U;
+    return updates / 4U >= checkpoint_update_interval_ || wal_bytes / 4U >= checkpoint_wal_bytes_;
 }
 
 void ChunkStore::AwaitChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
@@ -96,6 +97,7 @@ template <typename Ready>
 void ChunkStore::AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (ready()) return;
+    const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointOwnershipWait);
     const auto stop = StatementStopToken();
     if (!stop.stop_possible() && !deadline) {
         checkpoint_io_cv_.wait(lock, ready);
@@ -127,26 +129,95 @@ void ChunkStore::AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMut
     AwaitStatementCheckpointIoLocked(lock, [&] { return !chunk.checkpoint_io; }, deadline);
 }
 
-void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
+bool ChunkStore::QueuedCheckpointBlocksLocked(const RegularChunk& chunk) {
+    return BackgroundRelaxedCheckpoints() && !chunk.checkpoint_io && !chunk.checkpoint_error &&
+        CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes) &&
+        backup_maintenance_mutex_.SharedAdmissionOpen();
+}
+
+void ChunkStore::AwaitQueuedCheckpointLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    RegularChunk& chunk, std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // A large WAL can already be at the bound on its first load. Ensure it
+    // has a worker job before waiting, even if this request has yet to write.
+    QueueRelaxedCheckpointLocked(coord, chunk);
+    if (!chunk.ordinary_checkpoint_queued)
+        throw std::runtime_error("checkpoint maintenance is unavailable");
+    const auto generation = chunk.checkpoint_start_generation;
+    const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointOwnershipWait);
+    const auto stop = StatementStopToken();
+    lock.unlock();
+    if (backup_maintenance_mutex_.WaitForSharedWork(chunk.checkpoint_start_generation, generation, stop, deadline)) {
+        if (!deadline) {
+            lock = LockStatementChunk(chunk.mutex);
+            return;
+        }
+        if (chunk.mutex.lock_until(*deadline, stop)) {
+            lock = std::unique_lock<RegularChunkMutex>(chunk.mutex, std::adopt_lock);
+            return;
+        }
+    }
+    CheckStatementCancellation();
+    if (deadline) throw TransactionConflictError(TxnConflictReason::kDuration,
+        "the transaction's duration limit passed while waiting for a queued checkpoint");
+    throw std::logic_error("a statement left a queued checkpoint wait without a stop");
+}
+
+bool ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    const std::shared_ptr<RegularChunk>& owner, bool wait_for_queue) {
+    auto& chunk = *owner;
     // What the running checkpoint absorbs is not backlog; the writes since
     // are, and they wait once they reach the bound an inline checkpoint
     // would enforce.
-    AwaitStatementCheckpointIoLocked(lock, [&] {
-        return !chunk.checkpoint_io ||
-               !CheckpointHardBoundReached(
-                   chunk.pending_updates - chunk.checkpoint_io_updates,
-                   chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
-    });
+    for (;;) {
+        AwaitStatementCheckpointIoLocked(lock, [&] {
+            return !chunk.checkpoint_io ||
+                   !CheckpointHardBoundReached(
+                       chunk.pending_updates - chunk.checkpoint_io_updates,
+                       chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
+        });
+        if (!QueuedCheckpointBlocksLocked(chunk)) break;
+        if (!wait_for_queue) {
+            QueueRelaxedCheckpointLocked(coord, chunk);
+            return false;
+        }
+        AwaitQueuedCheckpointLocked(lock, coord, chunk);
+    }
+    CheckChunkCheckpointFailureLocked(coord, owner);
+    return true;
+}
+
+void ChunkStore::AwaitIntentChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    RegularChunk& chunk) {
+    for (;;) {
+        AwaitStatementChunkFilesLocked(lock, chunk);
+        if (!QueuedCheckpointBlocksLocked(chunk)) return;
+        AwaitQueuedCheckpointLocked(lock, coord, chunk);
+    }
+}
+
+void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,
+    const std::shared_ptr<RegularChunk>& owner) {
+    auto& chunk = *owner;
+    if (chunk.checkpoint_error && durability_mode_ == DurabilityMode::kRelaxed && !chunk.checkpoint_io &&
+        CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes)) {
+        if (BackgroundRelaxedCheckpoints()) {
+            // Backup needs the replayable WAL. After it releases admission,
+            // report the real failure and queue another worker attempt.
+            std::shared_lock admission(backup_maintenance_mutex_, std::try_to_lock);
+            if (admission.owns_lock()) {
+                QueueRelaxedCheckpointLocked(coord, chunk);
+                std::rethrow_exception(chunk.checkpoint_error);
+            }
+        } else {
+            (void)CheckpointChunk(coord, owner);
+        }
+    }
 }
 
 void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    IndexCheckpoint flush_indexes,
-    bool* out_image_committed) {
-    if (out_image_committed != nullptr) {
-        *out_image_committed = false;
-    }
+    IndexCheckpoint flush_indexes) {
     // A background checkpoint owns the files; it schedules the next one for
     // the writes made meanwhile when it ends (RunBackgroundCheckpoint).
     if (chunk->checkpoint_io) {
@@ -156,20 +227,28 @@ void ChunkStore::MaybeCheckpointChunk(
         return;
     }
 
-    if (background_maintenance_ && !chunk->background_checkpoint_failed) {
+    if (BackgroundRelaxedCheckpoints()) {
+        QueueRelaxedCheckpointLocked(chunk_coord, *chunk);
+        return;
+    }
+    if (durability_mode_ != DurabilityMode::kRelaxed && background_maintenance_ && !chunk->checkpoint_error) {
         // Bounded deferral: while checkpoints run in the background the WAL
         // may keep growing, but only up to a hard multiple of the configured
         // thresholds. Past that the writer checkpoints inline (backpressure).
         const bool hard_bound_exceeded = CheckpointHardBoundReached(chunk->pending_updates, chunk->wal_bytes);
-        if (!hard_bound_exceeded && EnqueueBackgroundCheckpoint(chunk_coord)) {
+        if (!hard_bound_exceeded && EnqueueBackgroundCheckpoint(chunk_coord, CheckpointQueuePolicy::kInlineOnFull)) {
             return;
         }
     }
 
-    // A failed background checkpoint is retried inline on the next eligible
-    // write so the error reaches a caller instead of only the log.
-    if (CheckpointChunk(chunk_coord, chunk, out_image_committed, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes))
-        chunk->background_checkpoint_failed = false;
+    // Foreground policy and legacy maintenance backpressure run in the caller.
+    try {
+        (void)CheckpointChunk(chunk_coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes);
+    } catch (const std::exception&) {
+        if (durability_mode_ == DurabilityMode::kRelaxed)
+            chunk->checkpoint_error = std::current_exception();
+        throw;
+    }
 }
 
 void ChunkStore::CheckpointForTests(std::int64_t chunk_x, std::int64_t chunk_y) {
@@ -202,6 +281,10 @@ bool ChunkStore::CheckpointChunk(
     std::unique_lock<RegularChunkMutex>* release,
     CheckpointFailureLog failure_log,
     IndexCheckpoint flush_indexes) {
+    if (measure_io_phases_ && release != nullptr)
+        stats_background_checkpoint_attempts_.fetch_add(1, std::memory_order_relaxed);
+    const ScopedIoPhaseTimer timing(measure_io_phases_
+        ? (release ? &stats_background_checkpoint_us_ : &stats_inline_checkpoint_us_) : nullptr);
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
@@ -221,8 +304,8 @@ bool ChunkStore::CheckpointChunk(
             if (needed) (void)store.EnqueueBackgroundEviction(/*defer_while_stopped=*/true);
         }
     } eviction{*this, chunk->cache_charge > previous_charge && CacheBytesOverLimit()};
-    std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::try_to_lock);
-    if (!maintenance_lock.owns_lock()) {
+    std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::defer_lock);
+    if (release == nullptr && !maintenance_lock.try_lock()) {
         chunk->checkpoint_due_armed = true;
         return false;
     }
@@ -272,7 +355,13 @@ bool ChunkStore::CheckpointChunk(
     // (already held) -> checkpoint_publish_mutex_; WalBarrier's drain takes
     // only checkpoint_publish_mutex_, so there is no cycle.
     NoteCheckpointPublishAttemptForTests();
-    std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_);
+    std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_, std::defer_lock);
+    {
+        const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointPublishWait);
+        const ScopedIoPhaseTimer wait(measure_io_phases_ ? &stats_checkpoint_publish_wait_us_ : nullptr);
+        publish_lock.lock();
+    }
+    const RequestStorageTimer publish(RequestStoragePhase::kCheckpointPublish);
     if (barrier_syncing_.load(std::memory_order_acquire)) {
         checkpoint_publishes_during_barrier_syncs_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -547,6 +636,7 @@ bool ChunkStore::CheckpointChunk(
             *out_image_committed = image_committed;
         }
         snapshot_write.Finish();
+        chunk->checkpoint_error = nullptr;
         return true;
     } catch (const std::exception& e) {
         if (files.active) {

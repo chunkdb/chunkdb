@@ -1,5 +1,7 @@
 #pragma once
 
+#include "request_storage_timing.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -24,13 +26,14 @@ struct RequestPollerTiming {
 struct ServerRequestSample {
     std::optional<RequestTimingClock::time_point> input{}, parsed{}, executing{}, built{};
     std::optional<RequestTimingClock::time_point> send_started{}, write_attempt{}, written{};
+    bool polled = false;
+    RequestStorageTiming storage{};
     std::optional<RequestTimingClock::time_point> read_started{}, received{};
     std::optional<RequestTimingClock::time_point> unregistering{}, unregistered{}, dispatched{}, worker_took{}, worker_started{};
     std::optional<RequestTimingClock::time_point> reply_drained{}, handback_published{}, input_armed{};
     std::optional<RequestTimingClock::duration> framing{}, payload_credit_wait{};
     RequestPollerTiming input_poller{};
     std::optional<RequestTimingClock::duration> handoff_unregister{};
-    bool polled = false;
     bool direct = false;
 };
 
@@ -153,6 +156,10 @@ class RequestTimingConnection {
         active_->Publish(Stage::kBuilt);
     }
 
+    [[nodiscard]] RequestStorageTiming* ActiveStorageTiming() noexcept {
+        return active_ ? &active_->value.storage : nullptr;
+    }
+
     [[nodiscard]] RequestTimingClock::time_point BeforeSend() noexcept {
         if (!active_ || !active_->value.built) return {};
         const auto at = RequestTimingClock::now();
@@ -259,7 +266,10 @@ class RequestTimingConnection {
                 sample.worker_started = value.worker_started;
             }
             if (stage >= Stage::kExecuting) sample.executing = value.executing;
-            if (stage >= Stage::kBuilt) sample.built = value.built;
+            if (stage >= Stage::kBuilt) {
+                sample.built = value.built;
+                sample.storage = value.storage;
+            }
             if (stage >= Stage::kSending) sample.send_started = value.send_started;
             if (stage >= Stage::kWritten) {
                 sample.write_attempt = value.write_attempt;

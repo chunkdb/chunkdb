@@ -35,8 +35,8 @@ constexpr std::size_t kHeaderBytes = 108U;
 constexpr std::size_t kSnapshotHeaderBytes = kHeaderBytes + 8U + 1U + 3U * crypto::Sha256Digest{}.size() + 4U;
 constexpr std::size_t kCrcBytes = 4U;
 constexpr std::size_t kEntryHeaderBytes = 20U;
-constexpr std::size_t kMaxLogBytes = 64U * 1024U * 1024U;
-constexpr std::size_t kMaxEntries = 65536U;
+constexpr auto kMaxLogBytes = kReplicationLogMaxBytes;
+constexpr auto kMaxEntries = kReplicationLogMaxEntries;
 constexpr std::size_t kCompactEntries = 64U;
 constexpr std::size_t kCompactBytes = 32U * 1024U * 1024U;
 
@@ -54,7 +54,9 @@ bool IsLogSpaceExhausted(const std::error_code& error) {
 #endif
 }
 
-crypto::Sha256Digest ExtendPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
+}  // namespace
+
+crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
     std::vector<std::uint8_t> header;
     header.reserve(kEntryHeaderBytes);
     WriteLe64(header, entry.position.term);
@@ -67,6 +69,8 @@ crypto::Sha256Digest ExtendPrefix(const crypto::Sha256Digest& prefix, const Dire
     hash.Update(entry.payload);
     return hash.Finish();
 }
+
+namespace {
 
 // Saturate above the limit so append can try a smaller retained prefix
 // without treating the initial size estimate as a publication failure.
@@ -212,6 +216,17 @@ std::uint64_t ReplicationDirectoryLog::applied() const {
     return applied_;
 }
 
+DirectoryLogPosition ReplicationDirectoryLog::applied_position() const {
+    RequireUsable();
+    const auto base = snapshot_.entry.position;
+    return applied_ == base.index ? base : entries_[static_cast<std::size_t>(applied_ - base.index - 1U)].position;
+}
+
+const crypto::Sha256Digest& ReplicationDirectoryLog::applied_prefix() const {
+    RequireUsable();
+    return applied_prefix_;
+}
+
 const DirectoryLogSnapshot& ReplicationDirectoryLog::snapshot() const {
     RequireUsable();
     return snapshot_;
@@ -222,8 +237,15 @@ ReplicationLogFetchView ReplicationDirectoryLog::TakeFetchView() && {
     if (!confirmed_ || applied_ != committed_) InvalidLog("fetch requires a confirmed, applied log");
     const auto base = snapshot_.entry.position;
     const auto count = static_cast<std::ptrdiff_t>(committed_ - base.index);
-    return {.base = base, .entries = std::vector<DirectoryLogEntry>(
+    ReplicationLogFetchView view{.base = base, .entries = std::vector<DirectoryLogEntry>(
         std::make_move_iterator(entries_.begin()), std::make_move_iterator(entries_.begin() + count))};
+    view.prefixes.reserve(view.entries.size() + 1U);
+    view.prefixes.push_back(base.index == 0U ? crypto::Sha256Digest{}
+        : ExtendDirectoryLogPrefix(snapshot_.preceding_prefix, snapshot_.entry));
+    for (const auto& entry : view.entries)
+        view.prefixes.push_back(ExtendDirectoryLogPrefix(view.prefixes.back(), entry));
+    if (view.prefixes.back() != applied_prefix_) InvalidLog("fetch prefix differs from the applied proof");
+    return view;
 }
 
 std::span<const DirectoryLogEntry> ReplicationDirectoryLog::entries() const {
@@ -251,7 +273,7 @@ void ReplicationDirectoryLog::AdvanceApplied(DirectoryLogPosition position) {
     if (applied_ == committed_ || position.index != applied_ + 1U ||
         entries_[offset].position != position)
         InvalidLog("applied position must advance through the committed prefix in order");
-    const auto prefix = ExtendPrefix(applied_prefix_, entries_[offset]);
+    const auto prefix = ExtendDirectoryLogPrefix(applied_prefix_, entries_[offset]);
     AtomicWrite(path_.parent_path() / kReplicationAppliedName, EncodeApplied(position, prefix), true, true,
         &uncertain_, nullptr, false, [] {
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_BEFORE_RENAME_ONCE");
@@ -317,12 +339,12 @@ void ReplicationDirectoryLog::ReadApplied() {
         InvalidLog("applied position is outside the committed prefix");
     if (base.index != 0U) {
         prior_applied_prefix_ = snapshot_.preceding_prefix;
-        applied_prefix_ = ExtendPrefix(prior_applied_prefix_, snapshot_.entry);
+        applied_prefix_ = ExtendDirectoryLogPrefix(prior_applied_prefix_, snapshot_.entry);
     }
     const auto prefix = std::span(entries_).first(static_cast<std::size_t>(index - base.index));
     for (const auto& entry : prefix) {
         prior_applied_prefix_ = applied_prefix_;
-        applied_prefix_ = ExtendPrefix(prior_applied_prefix_, entry);
+        applied_prefix_ = ExtendDirectoryLogPrefix(prior_applied_prefix_, entry);
     }
     const auto position = prefix.empty() ? base : prefix.back().position;
     if (*bytes != EncodeApplied(position, applied_prefix_))

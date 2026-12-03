@@ -66,7 +66,9 @@ A compacted log requires the version 1 applied-position record at or beyond the 
 
 New members start with log version 2. Previous binaries that only recognize version 2 refuse version 3 logs.
 
-An authenticated [peer fetch](../protocol/replication-group.md#fetch-committed-log-entries) serves individual fields and payload fragments from the confirmed committed range. The local log header, inventory and applied-position record stay local. The base position is available as a match boundary. Requests below it receive the snapshot-required state.
+An authenticated [peer fetch](../protocol/replication-group.md#fetch-committed-log-entries) serves individual fields and payload fragments from the confirmed committed range. A matched preceding position also returns its applied-prefix digest, computed from the base and retained entries. The local log header, inventory and applied-position record stay local. The base position is available as a match boundary. Requests below it receive the snapshot-required state.
+
+Startup catch-up checks the received prefix and catalog after-images before appending a committed suffix. It uses the same local log, apply decision and applied-position formats. The local membership and inventory bindings continue to identify the receiver's own directory.
 
 ## Managed catalog replay
 

@@ -1017,7 +1017,7 @@ void TestBackgroundMaintenance() {
         assert(std::filesystem::exists(data_path_00));
         assert(store.RuntimeStats().background_checkpoints >= 1);
 
-        // Queue drains on shutdown: write more without waiting.
+        // Close preserves these writes even if their checkpoint is still queued.
         store.SetBlockBits(4, 0, "11111");
         store.SetBlockBits(4, 0, "11110");
     }

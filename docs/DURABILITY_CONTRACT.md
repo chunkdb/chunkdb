@@ -6,6 +6,8 @@ New `fsync-wal` tables use native WAL by default. A single-process primary with 
 
 ALTER TABLE and MIGRATE refuse to set a marked table to `relaxed`. If startup encounters that combination in a stored manifest, it fences the table before opening it.
 
+The server runs due relaxed checkpoints on maintenance workers by default. Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
 ## Contents
@@ -18,7 +20,7 @@ To save a [backup stream](durability/backup-and-name-changes.md), the receiver n
 - [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
-- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and peer fetch](durability/replication-group.md)
+- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and startup catch-up](durability/replication-group.md)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)

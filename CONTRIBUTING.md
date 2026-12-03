@@ -174,6 +174,8 @@ Calibrate the same binary at the start of each window and retain every raw sampl
 
 Select `--profiles fsync-wal-world-shared` on both commands to check shared durability regressions. The comparator opts into shared durability for the control and both compared builds and checks the reported path. Use `fsync-wal-world` to measure the improvement over native WAL. That profile uses native WAL for the control and before runs and opts into shared durability after. It requires at least four changed writes per sync, twice the median paired throughput and p99 at or below the baseline median. The achievable improvement depends on the storage device's flush cost. [Calibration and paired commands](docs/design/WAL_FLUSH_SHARING.md#remeasurement)
 
+Run the [relaxed world latency budget](bench/README.md#relaxed-world-latency-budget) on the paired benchmark machine for changes to storage on the request path. It checks each candidate run's maximum so rare stalls also fail the gate.
+
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 
 | Profile | `world` req/s (p99 ms) | `canvas` req/s (p99 ms) | `simulation` req/s (p99 ms) |

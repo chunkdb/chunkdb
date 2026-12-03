@@ -116,7 +116,9 @@ Depth 1 is the sequential regression control. Compare depth 16 `ping` and `get` 
 
 ### Depth-one handoff pairs
 
-Run the same TLS-enabled Release `chunkdb_server_bench` against `0036448d`, `995dffb8` (direct dispatch before plain retention), and the candidate. Set `BENCH` to that driver, `SERVER` to the server binary for the revision under test, and `LABEL` to the revision and run number. Pair against `0036448d` to check the original gap and against `995dffb8` to isolate retention. Alternate revisions and use the same compiler, machine, certificate, seed, workload and run count for each pair.
+Run the same TLS-enabled Release `chunkdb_server_bench` against `0036448d`, `995dffb8` (direct dispatch before plain retention), and the candidate. Set `BENCH` to that driver, `SERVER` to the server binary for the revision under test, and `LABEL` to the revision and run number. Pair against `0036448d` to check the original gap and against `995dffb8` to compare with the earlier direct-dispatch results. Alternate revisions and use the same compiler, machine, certificate, seed, workload and run count for each pair.
+
+The historical revisions ran relaxed checkpoints inline. Add `--foreground-relaxed-checkpoints` to the merged server commands for those pairs. The merged server also primes the relaxed revision clock, so use a control from the same merged base to isolate retention from storage changes. [Checkpoint policy](MAINTENANCE_POOL.md)
 
 Start a fresh plain server in a separate terminal for each of the plain and paced commands. Wait for the server to report that it is listening before starting the benchmark.
 

@@ -236,6 +236,9 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.background_maintenance = config.background_maintenance;
     catalog.background_checkpoint_queue_limit = config.background_checkpoint_queue_limit;
     catalog.maintenance_workers = config.maintenance_workers;
+    catalog.prime_relaxed_clock = config.prime_relaxed_clock;
+    catalog.measure_io_phases = config.measure_io_phases;
+    catalog.background_relaxed_checkpoints = config.background_relaxed_checkpoints;
     catalog.txn_history_bytes = config.txn_history_bytes;
     catalog.slot_max_bytes = config.slot_max_bytes;
     catalog.slot_sync_interval = config.slot_sync_interval;
@@ -1470,6 +1473,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
 
     const bool writable = config_.access_mode == AccessMode::kReadWrite;
     const bool bootstrap_group = !config_.replication_bootstrap.empty();
+    if (config_.replication_startup_fetch &&
+            (!writable || config_.allow_multiple_processes || !ReadDataDirManifest(config_.data_dir)))
+        throw std::invalid_argument("replication catch-up requires an initialized directory and exclusive writer lock");
     if (bootstrap_group != !config_.replication_member.empty())
         throw std::invalid_argument("--replication-bootstrap and --replication-member must be supplied together");
     if (bootstrap_group && (!writable || config_.allow_multiple_processes || config_.wal_archive.enabled()))
@@ -1552,6 +1558,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const bool needs_managed_lease = bootstrap_group ||
         (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
         (activation && activation->feature == kFeatureQuorumFailover);
+    if (config_.replication_startup_fetch && !needs_managed_lease)
+        throw std::invalid_argument("replication catch-up requires bootstrapped membership");
     if (needs_managed_lease) {
         if (!process_lock_ || config_.wal_archive.enabled())
             throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
@@ -1623,7 +1631,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
         auto admitted = AdmitReplicationMembership(
-            config_.data_dir, directory, requested_membership, group_decision);
+            config_.data_dir, directory, requested_membership, group_decision, config_.replication_startup_fetch);
+        config_.replication_startup_fetch = {};
         resources_->replication_genesis_ = std::move(admitted.inventory);
         replication_group_ = std::make_unique<ReplicationGroup>(
             std::move(directory.replication_membership), std::move(admitted.fetch_view));
@@ -1999,6 +2008,9 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.access_mode = config_.access_mode;
     store_config.background_maintenance = config_.background_maintenance;
     store_config.background_checkpoint_queue_limit = config_.background_checkpoint_queue_limit;
+    store_config.prime_relaxed_clock = config_.prime_relaxed_clock;
+    store_config.measure_io_phases = config_.measure_io_phases;
+    store_config.background_relaxed_checkpoints = config_.background_relaxed_checkpoints;
     store_config.txn_history_bytes = config_.txn_history_bytes;
     store_config.slot_max_bytes = options.slot_max_bytes.value_or(config_.slot_max_bytes);
     store_config.slot_sync_interval = config_.slot_sync_interval;
@@ -2838,6 +2850,11 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // acknowledged batched writes go to the WAL first. A failure here does
     // not stop the drop (a full disk is a reason to drop a table); it only
     // matters if the drop then fails too, so it is logged.
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    });
     try {
         store->FlushWalBatchesForReopen();
     } catch (const std::exception& e) {
@@ -2874,6 +2891,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     });
     if (grants) WriteGrantJournal(*grants);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_JOURNAL_ONCE");
+    maintenance.Dismiss();
     admission.Dismiss();
     ScopeExit retire([&] { FenceTable(*table, options, std::move(fence)); });
     store->HandOverUnsyncedOnClose(unsynced);
@@ -3480,6 +3498,11 @@ void TableCatalog::RewriteManifest(
     // crash recovery.
     store->ThrowIfDurabilityPoisoned();
     if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    });
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
@@ -3541,6 +3564,7 @@ void TableCatalog::RewriteManifest(
                 SyncDirectoryPath(table.dir_);
             } catch (const std::exception&) {
                 *index_uncertain = true;
+                maintenance.Dismiss();
                 restore.Dismiss();
                 store.reset();
                 fence.mapped().reason = kFenceIndexManifest;
@@ -3551,6 +3575,7 @@ void TableCatalog::RewriteManifest(
             if (store->durability_poisoned_.load(std::memory_order_acquire)) {
                 // Memory still has the old schema. Keep the new manifest for
                 // explicit recovery and stop serving this table in the meantime.
+                maintenance.Dismiss();
                 restore.Dismiss();
                 FenceTable(table, previous, std::move(fence));
                 throw;
@@ -3561,6 +3586,7 @@ void TableCatalog::RewriteManifest(
         }
     }
     if (index_ddl) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE");
+    maintenance.Dismiss();
     restore.Dismiss();
 
     // The old store closes; if the new one cannot open, the table is fenced.
