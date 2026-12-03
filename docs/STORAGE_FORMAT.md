@@ -43,4 +43,5 @@ See [compatibility](COMPATIBILITY.md), [durability](DURABILITY_CONTRACT.md), [CQ
 - [Shared durability log, segment rotation and retirement](storage-format/shared-durability-log.md)
 - [Sealed genesis inventory](storage-format/replication-membership.md#sealed-genesis-inventory)
 - [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log)
+- [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

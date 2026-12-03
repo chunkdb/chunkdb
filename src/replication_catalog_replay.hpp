@@ -11,6 +11,7 @@
 namespace chunkdb {
 
 struct DataDirManifest;
+struct DirectoryLogCatalogGenesis;
 class ReplicationDirectoryLog;
 class ReplicationGenesis;
 
@@ -34,5 +35,9 @@ struct ManagedCatalogEntry {
     const DataDirManifest& manifest, ReplicationDirectoryLog& log);
 void VerifyManagedCatalog(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReplicationDirectoryLog& log);
+// Append may reclaim a checked applied prefix under log space pressure. It
+// must hold publication admission and leave a guarded entry for replay.
+[[nodiscard]] DirectoryLogCatalogGenesis VerifyManagedCatalogCompaction(const std::filesystem::path& root,
+    const DataDirManifest& manifest, const ReplicationDirectoryLog& log);
 
 }  // namespace chunkdb

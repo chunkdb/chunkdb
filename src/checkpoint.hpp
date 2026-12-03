@@ -37,9 +37,11 @@ void SetDescriptorCloseObserverForTests(std::function<void(int)> observer);
 // empty function stops it.
 void SetFileSyncObserverForTests(std::function<void(const std::filesystem::path&)> observer);
 // Removes stale temporary files of `target_path` left by atomic writes.
+// Pass exclusively_owned only when the current owner excludes all other
+// publishers of the target. Then every matching temporary is abandoned.
 // Returns false, having looked at nothing else, when the directory holding
 // `target_path` does not exist.
-bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path);
+bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path, bool exclusively_owned = false);
 // Atomically replaces `path` with `bytes` via a temp file and rename.
 // When `out_replaced` is non-null it is set to true as soon as the rename
 // completes, so a caller can tell whether a post-rename failure (directory

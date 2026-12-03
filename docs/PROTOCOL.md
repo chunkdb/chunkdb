@@ -7,7 +7,7 @@ Slot watches send changes and progress through the table's persisted [durable fr
 BACKUP STREAM is a single reply with a sequence of bounded bulk frames. Send the next request after receiving the final empty bulk.
 [CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 
-For managed groups, [peer admission](protocol/replication-group.md) and PING are the control protocol. The directory log, sealed genesis inventory and startup catalog replay are [local storage](storage-format/replication-membership.md#managed-directory-log).
+For managed groups, [peer admission](protocol/replication-group.md) and PING are the control protocol. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and startup catalog replay belong to local storage.
 
 ## Contents
 
