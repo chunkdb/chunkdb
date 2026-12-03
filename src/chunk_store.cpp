@@ -591,7 +591,9 @@ ChunkStore::ChunkStore(StoreConfig config)
         // odd recovery generation, preserving read-only inspection on refusal.
         if (!recover_shared_log) prepare_native_recovery();
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
+        const auto previous_ceiling = version_clock_ceiling_.load(std::memory_order_relaxed);
         const auto previous_snapshot = InitializeSnapshotGeneration(store_preexisting);
+        InitializeFeedRecoveryCut(previous_snapshot, previous_ceiling);
         if (recover_shared_log) {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
@@ -731,18 +733,18 @@ StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_o
     return std::move(*manifest);
 }
 
-void ChunkStore::SyncUnsyncedOnClose() noexcept {
+bool ChunkStore::SyncUnsyncedOnClose(bool flushed) noexcept {
     // A clean close makes what this store wrote without a sync durable, as
     // WALFLUSH does: a WALFLUSH in the next process does not know about it.
     // A store that TABLESET or a failed TABLEDROP replaces hands it to the
     // new store instead.
     if (access_mode_ == AccessMode::kReadOnly || durability_poisoned_.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {
-            return;
+            return flushed && !unsynced_overflow_ && unsynced_files_.empty() && unsynced_dirs_.empty() && unsynced_swept_dirs_.empty();
         }
     }
     const char* failure_message =
@@ -771,11 +773,13 @@ void ChunkStore::SyncUnsyncedOnClose() noexcept {
                 version_clock_.load(std::memory_order_relaxed) - 1U, snapshot_generation_ + 1U);
             shared_log_close_certified_ = true;
         }
+        return true;
     } catch (const std::exception& e) {
         log_failure(e.what());
     } catch (...) {
         log_failure("unknown");
     }
+    return false;
 }
 
 void ChunkStore::RequireStoreStillOnDisk() const {
@@ -795,13 +799,29 @@ ChunkStore::~ChunkStore() {
     resources_->UnregisterStore(this);
     StopMaintenanceThread();
     StopVersionClockExtension();
-    FlushAllPendingWalBatches();
-    SyncUnsyncedOnClose();
+    const bool flushed = FlushAllPendingWalBatches();
+    const bool synced = SyncUnsyncedOnClose(flushed);
     // The stream pool is shared with other stores: give its slots back now
     // instead of when the chunks are destroyed.
     CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
-    if (!shared_durability_log_ || shared_log_close_certified_) CloseSnapshotGeneration();
+    if (!shared_durability_log_ || shared_log_close_certified_) {
+        try {
+            // The even snapshot record certifies read-only coherence. Keep
+            // an independent feed cut if the close could leave live writes lost.
+            if (CanExposeRelaxedFeedRevisions() && !synced)
+                PreserveFeedRecoveryCut(version_clock_ceiling_.load(std::memory_order_relaxed));
+            CloseSnapshotGeneration();
+        } catch (const std::exception& error) {
+            // Leave the existing odd snapshot record as recovery evidence.
+            try {
+                LogMessage(LogLevel::kError, LogComponent::kStore, "cannot save the live watch recovery cut",
+                    {{"data_dir", data_dir_.string()}, {"error", error.what()}});
+            } catch (const std::exception&) {
+                // The odd record already protects the next open.
+            }
+        }
+    }
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {

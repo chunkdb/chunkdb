@@ -995,7 +995,8 @@ void ChunkStore::FlushWalBatchesForReopen() {
     }
 }
 
-void ChunkStore::FlushAllPendingWalBatches() noexcept {
+bool ChunkStore::FlushAllPendingWalBatches() noexcept {
+    bool flushed = true;
     std::vector<std::shared_ptr<LargeChunk>> large_chunks;
     {
         std::lock_guard lock(large_chunks_mutex_);
@@ -1018,7 +1019,10 @@ void ChunkStore::FlushAllPendingWalBatches() noexcept {
         for (const auto& [coord, chunk] : chunks) {
             std::unique_lock chunk_lock(chunk->mutex);
             AwaitChunkFilesLocked(chunk_lock, *chunk);
-            if (chunk->wal_repair_failed) continue;
+            if (chunk->wal_repair_failed) {
+                flushed = false;
+                continue;
+            }
             try {
                 // An orderly close drains safe batches, even on a fenced
                 // store. Its failed durability operations remain unconfirmed.
@@ -1029,6 +1033,7 @@ void ChunkStore::FlushAllPendingWalBatches() noexcept {
                         !durability_poisoned_.load(std::memory_order_acquire),
                     /*allow_pool=*/true, WalFlushMode::kClose);
             } catch (const std::exception& e) {
+                flushed = false;
                 try {
                     LogMessage(
                         LogLevel::kError,
@@ -1045,6 +1050,7 @@ void ChunkStore::FlushAllPendingWalBatches() noexcept {
                 } catch (...) {
                 }
             } catch (...) {
+                flushed = false;
                 try {
                     LogMessage(
                         LogLevel::kError,
@@ -1064,6 +1070,7 @@ void ChunkStore::FlushAllPendingWalBatches() noexcept {
             CloseWalAppendStream(chunk);
         }
     }
+    return flushed;
 }
 
 }  // namespace chunkdb

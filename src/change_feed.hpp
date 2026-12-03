@@ -292,7 +292,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     // A maintenance decision without a feed entry can change the state at this revision.
     std::optional<std::uint64_t> maintenance_gap_;
     bool replication_started_empty_ = false;
-    bool exhausted_recovery_cut_ = false;
+    std::uint64_t recovery_ceiling_ = 0U;
     std::uint64_t watermark_ = 0;
     std::uint64_t drained_watermark_ = 0;
     bool closed_ = false;

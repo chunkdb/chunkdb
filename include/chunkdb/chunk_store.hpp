@@ -1534,9 +1534,9 @@ class ChunkStore {
     // table dropped and created again under the same name).
     void RequireStoreStillOnDisk() const;
     void HandOverUnsyncedOnClose(std::shared_ptr<UnsyncedArtifacts> sink);
-    // Called by the destructor: a WALFLUSH-like sync, unless the store is
-    // handed over, read-only or fail-closed. Failures are logged.
-    void SyncUnsyncedOnClose() noexcept;
+    // Returns true when the close leaves no unsynced or unflushed writes.
+    // Hands over pending artifacts on an in-process reopen.
+    [[nodiscard]] bool SyncUnsyncedOnClose(bool flushed) noexcept;
     void AdoptUnsynced(const UnsyncedArtifacts& artifacts);
     // The drain and sync of what was written without a sync, shared by
     // WalBarrier and feed slot passes. The caller holds wal_barrier_mutex_,
@@ -1832,6 +1832,8 @@ class ChunkStore {
     // A fresh feed can use that interval while the clock is still untouched.
     std::uint64_t opened_clock_ = 0U;
     std::uint64_t first_version_clock_ = 0U;
+    // Explicit live resumes below this exclusive ceiling may include lost writes.
+    std::uint64_t feed_recovery_ceiling_ = 0U;
     // Latest commit time this store instance issued (Unix ms).
     std::atomic<std::uint64_t> last_commit_time_ms_{0};
     // Guards the extension state below; no ceiling write happens under it.
@@ -2285,8 +2287,9 @@ class ChunkStore {
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
     [[nodiscard]] std::uint64_t FeedStartClock(std::uint64_t clock) const noexcept;
-    [[nodiscard]] bool FeedRecoveryCutExhausted() const noexcept;
-    void AdvanceRelaxedFeedRecoveryCut();
+    [[nodiscard]] bool CanExposeRelaxedFeedRevisions() const noexcept;
+    void InitializeFeedRecoveryCut(std::uint64_t previous_snapshot, std::uint64_t previous_ceiling);
+    void PreserveFeedRecoveryCut(std::uint64_t ceiling);
     // Called with table leases drained, before checking a name move's floor.
     [[nodiscard]] std::uint64_t VersionClockCeilingForNameMove();
     // An ordinary table taking a name needs room for a reservation above its name floor.
@@ -2493,7 +2496,7 @@ class ChunkStore {
     void ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& opening_chunk);
     void TouchWalStreamState(const std::shared_ptr<RegularChunk>& chunk) noexcept;
 
-    void FlushAllPendingWalBatches() noexcept;
+    [[nodiscard]] bool FlushAllPendingWalBatches() noexcept;
     // Closes the WAL append stream of every cached chunk (shutdown).
     void CloseAllWalStreams() noexcept;
     [[nodiscard]] bool IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noexcept;

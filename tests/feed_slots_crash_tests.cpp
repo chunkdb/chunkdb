@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <thread>
@@ -32,6 +33,7 @@
 
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
@@ -654,9 +656,16 @@ CatalogConfig LiveCheckpointConfig(const std::filesystem::path& path) {
     return config;
 }
 
-[[noreturn]] void CrashAfterLiveCheckpointDelivery(const std::filesystem::path& root) {
-    TableCatalog primary(LiveCheckpointConfig(root / "primary"));
-    const auto table = feed_test::CreateDefault(primary);
+[[noreturn]] void CrashAfterLiveCheckpointDelivery(const std::filesystem::path& root, bool exhausted) {
+    const auto config = LiveCheckpointConfig(root / "primary");
+    constexpr auto last_ceiling = std::numeric_limits<std::uint64_t>::max();
+    if (exhausted) {
+        { TableCatalog catalog(config); (void)feed_test::CreateDefault(catalog); }
+        AtomicWrite(config.data_dir / "tables/default/chunkdb.version",
+            SerializeVersionClockRecord(last_ceiling - 65536U), true, true);
+    }
+    TableCatalog primary(config);
+    const auto table = exhausted ? primary.Require("default") : feed_test::CreateDefault(primary);
     auto ordinary = table->SubscribeFeed();
     auto replica = table->SubscribeFeed({.replication = true});
     auto lease = table->Acquire();
@@ -664,10 +673,14 @@ CatalogConfig LiveCheckpointConfig(const std::filesystem::path& path) {
 
     auto token = store.ReserveChunkVersionForTests();
     const auto ceiling = store.VersionClockCeilingForTests();
-    const auto extension_at = token + (ceiling - token) / 2U;
-    store.ArmVersionClockExtensionPauseForTests();
-    while (token < extension_at) token = store.ReserveChunkVersionForTests();
-    assert(store.WaitForVersionClockExtensionPauseForTests());
+    if (exhausted) {
+        assert(ceiling == last_ceiling);
+    } else {
+        const auto extension_at = token + (ceiling - token) / 2U;
+        store.ArmVersionClockExtensionPauseForTests();
+        while (token < extension_at) token = store.ReserveChunkVersionForTests();
+        assert(store.WaitForVersionClockExtensionPauseForTests());
+    }
     while (token < ceiling - 2U) token = store.ReserveChunkVersionForTests();
 
     store.ArmCheckpointPublishAttemptForTests(/*pause=*/true);
@@ -684,6 +697,11 @@ CatalogConfig LiveCheckpointConfig(const std::filesystem::path& path) {
         return TableDefinition{.geometry = store.geometry().config(), .options = follower->default_options(),
             .schema = std::nullopt, .follower_epoch = table->store_id()};
     });
+    if (exhausted) {
+        follower.reset();
+        AtomicWrite(root / "follower/tables/default/chunkdb.version", SerializeVersionClockRecord(last_ceiling), true, true);
+        follower = std::make_shared<TableCatalog>(Config(root / "follower"));
+    }
     CommandEngine engine(EngineConfig{.require_auth = false}, follower);
     SessionState session;
     assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
@@ -693,10 +711,10 @@ CatalogConfig LiveCheckpointConfig(const std::filesystem::path& path) {
     ExitAbruptly(kCrashExit);
 }
 
-void RecoverAfterLiveCheckpointDelivery(const std::string& executable) {
+void RecoverAfterLiveCheckpointDelivery(const std::string& executable, bool exhausted) {
     test::ScopedTempDir directory("chunkdb-feed-live-checkpoint-crash");
     const auto root = directory.path();
-    assert(RunChild(executable, {"--crash-live-checkpoint", root.string()}) == kCrashExit);
+    assert(RunChild(executable, {"--crash-live-checkpoint", root.string(), exhausted ? "exhausted" : "extendable"}) == kCrashExit);
     const auto table_dir = root / "primary" / "tables" / "default";
     std::uint64_t ceiling = 0U;
     assert(TryParseVersionClockRecord(LoadFile(table_dir / "chunkdb.version"), &ceiling));
@@ -704,21 +722,30 @@ void RecoverAfterLiveCheckpointDelivery(const std::string& executable) {
     assert(manifest);
     const FeedPosition lost{manifest->store_id, ceiling - 1U};
 
-    TableCatalog primary(LiveCheckpointConfig(root / "primary"));
-    const auto table = primary.Require("default");
-    assert(!table->Acquire()->store().BlockExists(0, 0));
-    auto resumed = table->SubscribeFeed({.after = lost});
-    const auto resync = Next(*resumed);
-    assert(resync->kind == FeedEntry::Kind::kResync && resync->position.epoch == lost.epoch);
-    assert(resync->position.revision > lost.revision);
-    auto relay = table->SubscribeFeed({.after = lost, .replication = true});
-    assert(Next(*relay)->kind == FeedEntry::Kind::kResync);
-    auto rebuilding = table->SubscribeFeed({.after = resync->position});
-    table->Acquire()->store().SetBlockBits(0, 0, Bits(2U));
-    const auto following = Next(*rebuilding);
-    assert(following->kind == FeedEntry::Kind::kChange && following->position.revision > resync->position.revision);
-    assert(following->blocks.size() == 1U);
-    assert(!following->blocks[0].before && MatchesBitsRow(following->blocks[0].after, 2U));
+    for (const bool reopened : {false, true}) {
+        TableCatalog primary(LiveCheckpointConfig(root / "primary"));
+        const auto table = primary.Require("default");
+        {
+            const auto lease = table->Acquire();
+            assert(!lease->store().BlockExists(0, 0));
+            assert(lease->store().CompletedRevision() == lost.revision);
+        }
+        auto resumed = table->SubscribeFeed({.after = lost});
+        const auto resync = Next(*resumed);
+        assert(resync->kind == FeedEntry::Kind::kResync && resync->position == lost);
+        auto relay = table->SubscribeFeed({.after = lost, .replication = true});
+        assert(Next(*relay)->kind == FeedEntry::Kind::kResync);
+        assert(LoadFile(table_dir / "chunkdb.version") == SerializeVersionClockRecord(ceiling));
+        if (reopened && !exhausted) {
+            table->Acquire()->store().SetBlockBits(0, 0, Bits(2U));
+            const auto following = Next(*resumed);
+            assert(following->kind == FeedEntry::Kind::kChange && following->position.revision == ceiling);
+            assert(following->blocks.size() == 1U);
+            assert(!following->blocks[0].before && MatchesBitsRow(following->blocks[0].after, 2U));
+            auto rebuilding = table->SubscribeFeed({.after = following->position});
+            assert(!rebuilding->Next());
+        }
+    }
 
     TableCatalog follower(Config(root / "follower"));
     const auto mirrored = follower.Require("default")->Acquire();
@@ -739,8 +766,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string_view(argv[1]) == "--exit-busy") ExitWhileBusy(argv[2]);
     try {
-        if (argc == 3 && std::string_view(argv[1]) == "--crash-live-checkpoint")
-            CrashAfterLiveCheckpointDelivery(argv[2]);
+        if (argc == 4 && std::string_view(argv[1]) == "--crash-live-checkpoint")
+            CrashAfterLiveCheckpointDelivery(argv[2], std::string_view(argv[3]) == "exhausted");
         if (argc == 6 && std::string_view(argv[1]) == "--crash")
             return Crash(argv[2], ParseDurabilityMode(argv[3]), argv[4], std::string_view(argv[5]) == "empty");
         if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
@@ -751,7 +778,8 @@ int main(int argc, char** argv) {
         if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
             return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
-        RecoverAfterLiveCheckpointDelivery(std::filesystem::absolute(argv[0]).string());
+        for (const bool exhausted : {false, true})
+            RecoverAfterLiveCheckpointDelivery(std::filesystem::absolute(argv[0]).string(), exhausted);
         ChildDeadline(std::filesystem::absolute(argv[0]).string());
         ExitWhileBusyEnds(std::filesystem::absolute(argv[0]).string());
         std::size_t count = 0U;

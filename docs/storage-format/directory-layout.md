@@ -30,6 +30,7 @@ data_dir/
   tables/<name>/
     table.manifest                    identity, geometry, options, schema history
     chunkdb.version                   reserved revision ceiling
+    chunkdb.feed-recovery             optional ceiling for uncertain live resumes
     chunkdb.snapshot                  checked writer-session crash fence
     chunkdb.snapshot.live             volatile mapped artifact generation
     chunkdb.snapshot.changes          volatile coordinate change ring

@@ -406,7 +406,7 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
         watermark_ = ordinary_.floor;
         drained_watermark_ = ordinary_.floor;
         lineage_ = store.lineage();
-        exhausted_recovery_cut_ = store.FeedRecoveryCutExhausted();
+        recovery_ceiling_ = store.feed_recovery_ceiling_;
     } else if (geometry_->layout().schema().version != store.geometry().layout().schema().version) {
         const auto& blocks = store.geometry().layout().schema();
         const auto& chunks = store.geometry().chunk_schema();
@@ -535,10 +535,11 @@ void ChangeFeed::EnableReplication(ChunkStore& store) {
     const bool empty = !store.lineage() && store.geometry().layout().schema().version == 1U &&
         !store.HasWrittenChunkIdentities() && store.RetainedDeletionFloor() == 0U;
     // An uncaptured checkpoint can collect at the last data revision, so a
-    // populated primary needs a new cut. Followers do not collect locally
-    // and take their revisions only through APPLY.
+    // populated primary normally needs a new cut. Followers do not collect
+    // locally. A recovering primary already requires a rebuild from the cut,
+    // which also works when its clock cannot issue another revision.
     const auto clock = store.version_clock_.load(std::memory_order_seq_cst);
-    const auto start = store.follower() ? clock - 1U :
+    const auto start = store.follower() || clock <= store.feed_recovery_ceiling_ ? clock - 1U :
         empty ? store.FeedStartClock(clock) - 1U : store.NextChunkVersion();
     std::lock_guard lock(mutex_);
     replication_started_empty_ = empty;
@@ -1204,7 +1205,7 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     result->reset_ = history.reset;
     result->invalid_ = result->position_.epoch != epoch_ || result->position_.revision >= ceiling_clock_->load(std::memory_order_acquire) ||
         result->position_.revision < history.floor ||
-        (exhausted_recovery_cut_ && !slot && !options.replication && options.after.has_value()) ||
+        (!slot && options.after.has_value() && result->position_.revision < recovery_ceiling_) ||
         (options.replication && options.after && maintenance_gap_ && result->position_.revision <= *maintenance_gap_) ||
         result->position_.revision > Watermark();
     if (options.notify) {
