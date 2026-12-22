@@ -522,7 +522,17 @@ std::string EncodeFeedEnd(FeedEndCause cause) {
     return Protocol::Error("INTERNAL", FeedEndMessage(cause), {{"reason", "watch_feed_failed"}});
 }
 
-std::string EncodeFeedEntry(const FeedEntry& entry) {
+FeedBlockChange FeedBlockAt(const GeometryConfig& geometry, ChunkCoord chunk, std::size_t index) {
+    const auto width = geometry.chunk_width_blocks, height = geometry.chunk_height_blocks;
+    const auto local_x = static_cast<std::uint32_t>(index % width);
+    const auto local_y = static_cast<std::uint32_t>((index / width) % height);
+    const auto local_z = static_cast<std::uint32_t>(index / (static_cast<std::size_t>(width) * height));
+    return {chunk, BlockCoordinate(chunk.x, width, local_x), BlockCoordinate(chunk.y, height, local_y),
+        {}, {}, local_x, local_y, geometry.dims == 3U ? BlockCoordinate(chunk.z, geometry.chunk_depth_blocks, local_z)
+                                                     : std::nullopt, local_z};
+}
+
+std::string EncodeFeedEntry(const FeedEntry& entry, const PackedFeedRows* packed) {
     if (entry.kind == FeedEntry::Kind::kEnd)
         return entry.protocol_frame ? *entry.protocol_frame : EncodeFeedEnd(FeedEndCause::kStopped);
     if (entry.kind == FeedEntry::Kind::kResync) return EncodeFeedResync(entry.position, std::nullopt);
@@ -559,17 +569,24 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         return out;
     }
     if (entry.kind != FeedEntry::Kind::kChange) throw std::logic_error("unknown feed entry kind");
+    // Reserve space for typical point events and scale the hint for larger
+    // changes without walking their rows.
+    const auto count = packed ? packed->Changes().size() : entry.blocks.size();
+    out.reserve(128U + (packed ? 48U : 16U) * count + 16U * entry.chunk_changes.size() +
+        (entry.txn ? 64U * entry.txn->tables.size() : 0U));
     Number(out, '>', 10U + TrailerElements(entry));
-    Protocol::AppendBulk(out, "change");
-    Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch));
+    out += "$6\r\nchange\r\n";
+    Number(out, '$', entry.position.epoch.size() * 2U);
+    AppendStoreIdHex(out, entry.position.epoch);
+    out += "\r\n";
     Number(out, ':', entry.position.revision);
     Number(out, ':', entry.commit_time_ms);
     if (entry.user) Protocol::AppendBulk(out, *entry.user); else Protocol::AppendNull(out);
     Number(out, ':', entry.schema_version);
-    Number(out, '*', entry.blocks.size());
+    Number(out, '*', count);
     RowEncoding before, after;
     CoordinateEncoding x, y, z;
-    for (const auto& block : entry.blocks) {
+    const auto coordinates = [&](const FeedBlockChange& block) {
         ValidateCoord(block.chunk, entry.dims);
         if (entry.dims == 2U && (block.z.value_or(0) != 0 || block.local_z != 0U))
             throw std::logic_error("feed entry has an inactive block coordinate");
@@ -577,8 +594,32 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         x.Append(out, block.x, block.chunk.x, block.local_x);
         y.Append(out, block.y, block.chunk.y, block.local_y);
         if (entry.dims == 3U) z.Append(out, block.z, block.chunk.z, block.local_z);
-        before.Append(out, block.before);
-        after.Append(out, block.after);
+    };
+    if (packed) {
+        Column column;
+        column.type = packed->type;
+        const auto size = column.type.size / 8U;
+        if (!entry.blocks.empty() || size == 0U || size > 8U || column.type.size % 8U != 0U)
+            throw std::logic_error("invalid packed feed layout");
+        const auto row = [&](const PackedFeedRows::Value& value) {
+            if (!value) { Protocol::AppendNull(out); return; }
+            out += "*1\r\n";
+            if (column.type.kind == ColumnKind::kBits) {
+                // The captured little-endian bytes already are the RESP bulk body.
+                Protocol::AppendBulk(out, {reinterpret_cast<const char*>(value->data()), size});
+            } else Value(out, DecodeColumnValue(column, value->data()));
+        };
+        for (const auto& block : packed->Changes()) {
+            coordinates(FeedBlockAt(packed->geometry, packed->chunk, block.index));
+            row(block.before);
+            row(block.after);
+        }
+    } else {
+        for (const auto& block : entry.blocks) {
+            coordinates(block);
+            before.Append(out, block.before);
+            after.Append(out, block.after);
+        }
     }
     if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
     AppendTxnId(out, entry.txn);

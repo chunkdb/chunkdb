@@ -1291,6 +1291,7 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     if (WalArchiveContentName("table." + std::to_string(entry.schema_version), bytes) + ".manifest" != entry.manifest)
         return;
     try {
+        store.PassFeedRecoveryCut();
         const auto seal = store.SealForArchive(TrySampleTimeCut(*capture.table, store));
         const auto directory = staging_ / WalArchiveTableDirName(entry.epoch);
         // A retry may outlive the table and a command destination cannot be

@@ -741,6 +741,20 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         VerifyFeedArtifacts(data_dir, *store_geometry, *store_manifest, counters);
     }
 
+    std::uint64_t feed_recovery_ceiling = 0U;
+    const auto feed_recovery_path = data_dir / chunkdb::kFeedRecoveryFileName;
+    try {
+        if (const auto ceiling = chunkdb::ReadFeedRecoveryCeiling(data_dir)) {
+            ++counters->checked;
+            feed_recovery_ceiling = *ceiling;
+            // Revisions below the ceiling may have reached a reader.
+            ObserveRevision(counters, *ceiling - 1U);
+        }
+    } catch (const std::exception& e) {
+        ++counters->checked;
+        Report(counters, true, "feed_recovery_invalid", feed_recovery_path, e.what());
+    }
+
     const auto version_path = data_dir / "chunkdb.version";
     std::error_code version_exists_ec;
     const bool version_present =
@@ -764,6 +778,10 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                     "version_clock_invalid",
                     version_path,
                     bytes.empty() ? "expected exactly 16 bytes" : "expected checked CKVR/u64/CRC32 record");
+            } else if (ceiling < feed_recovery_ceiling) {
+                Report(counters, true, "version_clock_invalid", version_path,
+                    "ceiling " + std::to_string(ceiling) + " is below the live watch recovery ceiling " +
+                        std::to_string(feed_recovery_ceiling) + "; run chunkdb_admin rebuild-version-clock offline");
             }
         } catch (const std::exception& e) {
             Report(
@@ -1192,7 +1210,8 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
                 "both version records are missing and the startup inventory is unavailable: " +
                     inventory.scan_error.message() +
                     "; restore access to the table files before running chunkdb_admin rebuild-version-clock offline");
-        } else if (inventory.wal_files != 0U || inventory.checkpoint_files != 0U || inventory.scan_capped) {
+        } else if (inventory.wal_files != 0U || inventory.checkpoint_files != 0U || inventory.scan_capped ||
+                   feed_recovery_ceiling != 0U) {
             Report(
                 counters,
                 true,

@@ -46,7 +46,8 @@ struct VerifyCounters {
 
 // The highest revision the checked artifacts of one table hold: images,
 // WALs, archived WALs and bases, coordinate decisions, transaction intents,
-// slot positions and the restore fork revision.
+// slot positions, the restore fork revision and the last revision below the
+// live watch recovery ceiling.
 struct TableRevisions {
     std::filesystem::path table_dir;
     std::uint64_t highest = 0;

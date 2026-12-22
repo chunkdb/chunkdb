@@ -4,6 +4,7 @@
 // during that recovery is resolved by the start after it.
 
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_archive.hpp"
@@ -334,6 +336,53 @@ void TestIdCrash(const std::string& executable) {
             }
         }
     }
+}
+
+// A crashed relaxed session leaves an uncertain watch position in both tables
+// of a recovered group, although the group itself is durable. The records of
+// the tables, the group and its ID stand together in verify and backup.
+void TestRecoveredGroupBackup(const std::string& executable) {
+    ScopedTempDir temp("chunkdb-txn-group-recovery-cut");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto dir = root / "data";
+    constexpr auto mode = DurabilityMode::kRelaxed;
+    assert(RunChild(executable, {"--id-child", dir.string(), ModeArg(mode),
+        "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", "group"}) == kCrashExit);
+    const auto clean = [](const std::filesystem::path& path) {
+        std::ostringstream report;
+        const auto errors = chunkdb::VerifyDataDirectory(path, report).errors;
+        if (errors != 0U) std::fprintf(stderr, "%s\n", report.str().c_str());
+        assert(errors == 0U);
+    };
+    {
+        const auto catalog = OpenSparseCatalog(dir, mode);
+        for (const auto* name : {"a", "b"}) {
+            const auto table = catalog->Require(name);
+            const auto revision = table->Acquire()->store().GetChunkVersion(0, 0);
+            const auto ceiling = chunkdb::ReadFeedRecoveryCeiling(dir / "tables" / name);
+            assert(ceiling && revision != 0U && revision < *ceiling);
+            const auto resumed = table->SubscribeFeed(
+                chunkdb::FeedOptions{.after = chunkdb::FeedPosition{table->store_id(), revision}});
+            const auto push = resumed->Next(std::chrono::seconds(10));
+            assert(push && push->kind == chunkdb::FeedEntry::Kind::kResync);
+        }
+        (void)catalog->BackupTo(root / "backup", {});
+    }
+    assert(std::filesystem::exists(dir / "chunkdb.requests") && std::filesystem::exists(dir / "chunkdb.transactions"));
+    clean(dir);
+    clean(root / "backup");
+    chunkdb::RestoreBackup(root / "backup", root / "restored");
+    clean(root / "restored");
+    for (const auto* name : {"a", "b"})
+        assert(!chunkdb::ReadFeedRecoveryCeiling(root / "restored" / "tables" / name));
+    const auto catalog = OpenSparseCatalog(root / "restored", mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    const std::vector<std::optional<std::string>> id{"second"};
+    assert(engine.Execute(session, "SHOW COMMIT $1\r\n", id).starts_with("%3\r\n$3\r\ntxn\r\n:2\r\n"));
+    for (const auto* name : {"a", "b"})
+        assert(engine.Execute(session, "GET BLOCK 0 0 FROM " + std::string(name) + "\r\n") == "*1\r\n:6\r\n");
 }
 
 // The committed changes a table's WALs hold, oldest first.
@@ -1169,6 +1218,7 @@ int main(int argc, char** argv) {
     TestGroupCrash(argv[0]);
     TestStatementGroupCrash(argv[0]);
     TestIdCrash(argv[0]);
+    TestRecoveredGroupBackup(argv[0]);
     TestIdGroupIdentityCrash(argv[0]);
     TestUncertainId();
     TestUncertainGroup();

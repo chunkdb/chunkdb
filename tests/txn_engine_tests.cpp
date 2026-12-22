@@ -22,7 +22,10 @@
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
 #include "txn_test_utils.hpp"
+#include "../src/change_feed.hpp"
 #include "../src/chunk_vars_storage.hpp"
+#include "../src/commit_txn.hpp"
+#include "../src/feed_protocol.hpp"
 #include "../src/feed_slots.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/statement_control.hpp"
@@ -1284,6 +1287,54 @@ void TestGroupFeedIdentity() {
     assert(single && !single->txn && !reader.Next());
 }
 
+// The live feed packs the rows of one chunk with one fixed column. Its frame
+// names the transaction as a typed entry and the archive do, and the budget
+// holds the table list.
+void TestPackedGroupFeed() {
+    using namespace std::chrono_literals;
+    chunkdb::test::ScopedTempDir dir("chunkdb-txn-packed-feed");
+    chunkdb::CatalogConfig config;
+    config.data_dir = dir.path();
+    std::string live;
+    chunkdb::FeedPosition start;
+    {
+        const auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
+        CommandEngine engine(chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, catalog);
+        chunkdb::SessionState session;
+        const auto run = [&](const std::string& line) { return engine.Execute(session, line + "\r\n"); };
+        assert(run("HELLO 3").starts_with("%"));
+        for (const auto* statement : {"CREATE TABLE a (n i16) CHUNK 2 x 2", "CREATE TABLE b (n i16) CHUNK 2 x 2",
+                "CREATE SLOT 's' ON a"}) ExpectReply(run(statement), "+OK\r\n");
+        const auto a = catalog->Require("a");
+        start = chunkdb::FeedSlotTestAccess::GetStatus(*a, "s").position;
+        const auto rows = a->SubscribeFeed();
+        ExpectReply(run("BEGIN"), "+OK\r\n");
+        for (const auto* statement : {"SET BLOCK 0 0 IN a n = -5", "SET BLOCK 1 1 IN a n = 300", "SET BLOCK 0 0 IN b n = 7"})
+            ExpectReply(run(statement), "_\r\n");
+        assert(run("COMMIT").starts_with("%2\r\n"));
+        const auto change = rows->Next(10s);
+        assert(change && change->protocol_frame && change->txn && change->txn->tables.size() == 2U && change->blocks.size() == 2U);
+        live = *change->protocol_frame;
+        assert(live.starts_with(">12\r\n$6\r\nchange\r\n"));
+        ExpectReply(chunkdb::EncodeFeedEntry(*change), live);
+
+        const chunkdb::FeedEntry named = *change;
+        auto unnamed = named;
+        unnamed.txn.reset();
+        assert(chunkdb::FeedEntryRetainedBytes(named) ==
+            chunkdb::FeedEntryRetainedBytes(unnamed) + chunkdb::CommitTxnRetainedBytes(*change->txn));
+        const auto typed = chunkdb::FeedEntryRetainedBytes(*change);
+        assert(chunkdb::FeedTestAccess::LiveEntryBytes(*change) > typed && chunkdb::FeedTestAccess::BufferedBytes(*a) >= typed);
+        chunkdb::FeedSlotTestAccess::Sync(*a);
+    }
+    const auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
+    auto reader = catalog->Require("a")->ReadFeedArchive(start);
+    const auto replayed = reader.Next();
+    assert(replayed && replayed->protocol_frame);
+    ExpectReply(*replayed->protocol_frame, live);
+    assert(!reader.Next());
+}
+
 // An ID leaves the feed as it is: a commit over two tables names its
 // transaction, and a one-table commit names none although it has a txn.
 void TestGroupFeedIdentityWithId() {
@@ -1782,6 +1833,7 @@ int main() {
     TestStagedGroupDdl();
     TestReadersInGroupWindow();
     TestGroupFeedIdentity();
+    TestPackedGroupFeed();
     TestGroupFeedIdentityWithId();
     TestGroupArchiveRefusal();
     TestCrossTableBlockDependencies();

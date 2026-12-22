@@ -1,6 +1,7 @@
 #include "change_feed.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -18,6 +19,72 @@
 #include "typed_chunk_form.hpp"
 
 namespace chunkdb {
+
+// Wire readers use only the immutable header and protocol_frame. A typed
+// reader (including a projection) expands the packed rows once, outside the
+// ring lock, before the entry can escape to a caller. Charge room for both
+// representations up front so even a late AFTER reader needs no extra credit.
+struct LiveFeedEntry : FeedEntry {
+    struct Rows : PackedFeedRows {
+        std::once_flag expanded;
+        std::size_t expanded_bytes = 0U;
+    };
+    std::unique_ptr<Rows> packed;
+
+    // All value bytes have passed WAL replay. For one non-nullable,
+    // byte-aligned fixed column, raw equality also preserves float bits.
+    bool Pack(const GeometryConfig& geometry, ChunkCoord chunk, ColumnType type,
+              const ChunkState& before, const ChunkState& after, std::size_t first, std::size_t end,
+              std::size_t available) {
+        packed = std::make_unique<Rows>();
+        packed->geometry = geometry;
+        packed->chunk = chunk;
+        packed->type = type;
+        const auto size = type.size / 8U;
+        const auto row_bytes = sizeof(ColumnValue) + (type.kind == ColumnKind::kBits ? type.size + sizeof(std::string) : 0U);
+        for (std::size_t b = first; b < end; ++b) {
+            const auto mask = 1U << (b % 8U);
+            const bool was = (before.presence_bitmap[b / 8U] & mask) != 0U;
+            const bool now = (after.presence_bitmap[b / 8U] & mask) != 0U;
+            const auto* old_value = before.payload.data() + b * size;
+            const auto* new_value = after.payload.data() + b * size;
+            if (was == now && (!was || std::memcmp(old_value, new_value, size) == 0)) continue;
+            const auto bytes = sizeof(FeedBlockChange) + (was ? row_bytes : 0U) + (now ? row_bytes : 0U);
+            if (bytes > available - packed->expanded_bytes) return false;
+            packed->expanded_bytes += bytes;
+            auto& block = end - first == 1U ? packed->point : packed->blocks.emplace_back();
+            block.index = b;
+            if (was) std::copy_n(old_value, size, block.before.emplace().data());
+            if (now) std::copy_n(new_value, size, block.after.emplace().data());
+        }
+        return true;
+    }
+
+    void Expand() {
+        if (!packed) return;
+        std::call_once(packed->expanded, [&] {
+            Column column;
+            column.type = packed->type;
+            std::vector<FeedBlockChange> result;
+            const auto changes = packed->Changes();
+            result.reserve(changes.size());
+            const auto decode = [&](const PackedFeedRows::Value& value, auto& row) {
+                if (value) row.emplace().push_back(DecodeColumnValue(column, value->data()));
+            };
+            std::size_t bytes = result.capacity() * sizeof(FeedBlockChange);
+            for (const auto& source : changes) {
+                auto& block = result.emplace_back(FeedBlockAt(packed->geometry, packed->chunk, source.index));
+                decode(source.before, block.before);
+                decode(source.after, block.after);
+                bytes += FeedRowRetainedBytes(block.before) + FeedRowRetainedBytes(block.after);
+            }
+            if (bytes > packed->expanded_bytes) throw std::logic_error("expanded feed rows exceed reserved bytes");
+            blocks = std::move(result);
+            decltype(packed->blocks){}.swap(packed->blocks);
+        });
+    }
+};
+
 namespace {
 std::atomic<std::uint64_t> g_feed_id{0};
 thread_local std::string_view g_write_user;
@@ -29,12 +96,24 @@ std::size_t BlockValuesBytes(const Change& block) {
     if (after > std::numeric_limits<std::size_t>::max() - before) throw std::length_error("feed row memory size overflows");
     return before + after;
 }
-std::size_t EntryBytes(const FeedEntry& entry) {
-    return FeedEntryRetainedBytes(entry);
+std::size_t EntryBytes(const LiveFeedEntry& entry) {
+    auto bytes = FeedEntryRetainedBytes(entry);
+    const auto charge = [&](std::size_t extra) {
+        if (extra > std::numeric_limits<std::size_t>::max() - bytes)
+            throw std::length_error("feed entry memory size overflows");
+        bytes += extra;
+    };
+    charge(sizeof(LiveFeedEntry) - sizeof(FeedEntry));
+    if (entry.packed) {
+        charge(sizeof(LiveFeedEntry::Rows));
+        charge(entry.packed->blocks.capacity() * sizeof(PackedFeedRows::Block));
+        charge(entry.packed->expanded_bytes);
+    }
+    return bytes;
 }
 
-std::shared_ptr<const FeedEntry> ReplicationEntry(const FeedEntry& source, FeedEntry::Kind kind, std::string frame) {
-    auto entry = std::make_shared<FeedEntry>();
+std::shared_ptr<LiveFeedEntry> ReplicationEntry(const FeedEntry& source, FeedEntry::Kind kind, std::string frame) {
+    auto entry = std::make_shared<LiveFeedEntry>();
     entry->kind = kind;
     entry->position = source.position;
     entry->dims = source.dims;
@@ -330,16 +409,18 @@ void ChangeFeed::Wake() noexcept {
 void ChangeFeed::RunHook(FeedTestHook::Point point, std::uint64_t version) const {
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(point, version);
 }
-std::uint64_t ChangeFeed::Watermark(bool bound_maintenance) const {
+std::uint64_t ChangeFeed::Watermark(bool bound_maintenance, FeedTestHook* sender_hook) const {
     if (clock_ == nullptr) return watermark_;
     // Clock MUST precede the registry and every slot load. A new producer
     // missed by this scan cannot take a version below the sampled clock.
-    auto lower = clock_->load(std::memory_order_seq_cst);
+    const auto clock = clock_->load(std::memory_order_seq_cst);
+    auto lower = clock;
     RunHook(FeedTestHook::Point::kAfterClock, lower);
     for (auto* p = producers_->head_.load(std::memory_order_seq_cst); p != nullptr; p = p->next) {
         const auto bound = p->bound.load(std::memory_order_seq_cst);
         if (bound != 0U) lower = std::min(lower, bound);
     }
+    if (sender_hook) sender_hook->ObserveProducerCut(clock - 1U, lower - 1U);
     if (bound_maintenance) {
         const auto bound = maintenance_bound_.load(std::memory_order_seq_cst);
         if (bound != 0U) lower = std::min(lower, bound);
@@ -405,6 +486,7 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
         watermark_ = ordinary_.floor;
         drained_watermark_ = ordinary_.floor;
         lineage_ = store.lineage();
+        recovery_ceiling_ = store.feed_recovery_ceiling_;
     } else if (geometry_->layout().schema().version != store.geometry().layout().schema().version) {
         const auto& blocks = store.geometry().layout().schema();
         const auto& chunks = store.geometry().chunk_schema();
@@ -420,7 +502,7 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
             const auto historical_chunks = current ? std::optional<TableSchema>{} : SchemaAtVersion(chunks, version);
             const auto& block_schema = historical_blocks ? *historical_blocks : blocks;
             const auto& chunk_schema = historical_chunks ? *historical_chunks : chunks;
-            auto schema = std::make_shared<FeedEntry>();
+            auto schema = std::make_shared<LiveFeedEntry>();
             schema->kind = FeedEntry::Kind::kSchema;
             // Reserve its revision before serving any lease of the reopened store.
             // APPLY stored the source revision of the one version it added.
@@ -507,7 +589,7 @@ void ChangeFeed::ClearRing() {
         history->entries.clear();
     }
 }
-void ChangeFeed::Append(History& history, std::shared_ptr<const FeedEntry> entry, std::size_t bytes, RawWrite* consumed) {
+void ChangeFeed::Append(History& history, std::shared_ptr<LiveFeedEntry> entry, std::size_t bytes, RawWrite* consumed) {
     // Sender/exclusive control only, with mutex_. Writers evict only through ReserveCapture.
     const auto revision = entry->position.revision;
     if (!history.entries.empty() && revision <= history.entries.back().entry->position.revision)
@@ -536,10 +618,11 @@ void ChangeFeed::EnableReplication(ChunkStore& store) {
     const bool empty = !store.lineage() && store.geometry().layout().schema().version == 1U &&
         !store.HasWrittenChunkIdentities() && store.RetainedDeletionFloor() == 0U;
     // An uncaptured checkpoint can collect at the last data revision, so a
-    // populated primary needs a new cut. Followers do not collect locally
-    // and take their revisions only through APPLY.
+    // populated primary normally needs a new cut. Followers do not collect
+    // locally. A recovering primary already requires a rebuild from the cut,
+    // which also works when its clock cannot issue another revision.
     const auto clock = store.version_clock_.load(std::memory_order_seq_cst);
-    const auto start = store.follower() ? clock - 1U :
+    const auto start = store.follower() || clock <= store.feed_recovery_ceiling_ ? clock - 1U :
         empty ? store.FeedStartClock(clock) - 1U : store.NextChunkVersion();
     std::lock_guard lock(mutex_);
     replication_started_empty_ = empty;
@@ -656,7 +739,7 @@ bool ChangeFeed::DrainMaintenance(std::uint64_t through, bool discard) {
 }
 
 ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook) const {
-    auto entry = std::make_shared<FeedEntry>();
+    auto entry = std::make_shared<LiveFeedEntry>();
     std::optional<std::string> replication;
     entry->position = {epoch_, write.revision};
     if (!write.user.empty()) entry->user = std::string(write.user.begin(), write.user.end());
@@ -667,6 +750,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
     bool ordinary = ordinary_capture_;
     const auto discard_ordinary = [&] {
         ordinary = false;
+        entry->packed.reset();
         entry->chunk_forms_complete = false;
         decltype(entry->blocks){}.swap(entry->blocks);
         decltype(entry->chunk_changes){}.swap(entry->chunk_changes);
@@ -801,6 +885,20 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
             entry->chunk_changes.push_back(std::move(chunk_row));
             if (EntryBytes(*entry) > entry_budget) { discard_ordinary(); continue; }
         }
+        const auto first = raw.block.value_or(0U);
+        const auto end = raw.block ? first + 1U : geometry.ChunkBlockCount();
+        // Avoid constructing two vectors and (for bits) two digit strings
+        // per changed block when the wire can use packed values directly.
+        const auto& fields = layout.fixed_columns();
+        if (write.used == 1U && !replication && !entry->chunk_forms_complete &&
+            layout.schema().columns.size() == 1U && fields.size() == 1U &&
+            fields.front().validity == ChunkLayout::kNoValidity && fields.front().width % 8U == 0U &&
+            fields.front().width <= 64U) {
+            const auto used = EntryBytes(*entry);
+            if (used > entry_budget || !entry->Pack(geometry.config(), raw.coord, layout.schema().columns.front().type,
+                    before, after, first, end, entry_budget - used)) discard_ordinary();
+            continue;
+        }
         const bool same_vars = before.vars.Encode() == after.vars.Encode();
         // Full fixed-width chunks often repeat a row. Keep owned value vectors,
         // but decode that row only once; raw equality also preserves float bits.
@@ -827,8 +925,6 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
             }
             return DecodeBlockColumns(layout, state.payload, state.vars, block, &value_scratch_);
         };
-        const auto first = raw.block.value_or(0U);
-        const auto end = raw.block ? first + 1U : geometry.ChunkBlockCount();
         for (std::size_t b = first; b < end; ++b) {
             const auto mask = 1U << (b % 8U);
             const bool was = (before.presence_bitmap[b / 8U] & mask) != 0U;
@@ -854,17 +950,9 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
             else if ((after.presence_bitmap[b / 8U] & (1U << (b % 8U))) != 0U)
                 values_after = values(after, b, after_memo, false);
             if (SameValues(values_before, values_after)) continue;
-            const auto width = geometry.config().chunk_width_blocks;
-            const auto height = geometry.config().chunk_height_blocks;
-            const auto local_y = (b / width) % height;
-            const auto local_z = b / (static_cast<std::size_t>(width) * height);
-            FeedBlockChange block{raw.coord,
-                BlockCoordinate(raw.coord.x, width, b % width),
-                BlockCoordinate(raw.coord.y, height, local_y),
-                std::move(values_before), std::move(values_after),
-                static_cast<std::uint32_t>(b % width), static_cast<std::uint32_t>(local_y),
-                geometry.dims() == 3U ? BlockCoordinate(raw.coord.z, geometry.config().chunk_depth_blocks, local_z) : std::nullopt,
-                static_cast<std::uint32_t>(local_z)};
+            auto block = FeedBlockAt(geometry.config(), raw.coord, b);
+            block.before = std::move(values_before);
+            block.after = std::move(values_after);
             value_bytes += BlockValuesBytes(block);
             if (base_bytes + value_bytes + (entry->blocks.size() + 1U) * sizeof(FeedBlockChange) +
                 entry->chunk_changes.capacity() * sizeof(FeedChunkChange) > entry_budget) { discard_ordinary(); break; }
@@ -878,19 +966,25 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
                 entry->chunk_changes.capacity() * sizeof(FeedChunkChange) > entry_budget) { discard_ordinary(); break; }
         }
     }
-    std::shared_ptr<const FeedEntry> replica;
+    std::shared_ptr<LiveFeedEntry> replica;
     if (replication) {
         EndReplicationCommit(*replication, txn.get());
         replica = ReplicationEntry(*entry, FeedEntry::Kind::kReplication, std::move(*replication));
     }
     if (ordinary) {
         if (hook) hook->Run(FeedTestHook::Point::kBeforeEncode, write.revision);
-        entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry));
+        entry->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*entry, entry->packed.get()));
+        // A small ring may fit the typed entry alone but not both forms
+        // alongside its capture. Release the temporary rows before admission.
+        if (entry->packed && EntryBytes(*entry) > entry_budget - std::min(entry_budget, sizeof(RawWrite) + write.bytes)) {
+            entry->Expand();
+            entry->packed.reset();
+        }
         if (hook) hook->Run(FeedTestHook::Point::kAfterEncode, write.revision);
     } else entry.reset();
     return {std::move(entry), std::move(replica)};
 }
-void ChangeFeed::Merge(std::uint64_t watermark) {
+void ChangeFeed::Merge(std::uint64_t watermark, std::size_t& queued_since_notify) {
     {
         std::lock_guard lock(mutex_);
         watermark_ = std::max(watermark_, watermark);
@@ -902,7 +996,47 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     const bool reset = lost != 0U && watermark >= lost;
     if (lost != 0U && !reset) return;
     auto* hook = hook_.load(std::memory_order_acquire);
-    std::size_t queued_since_notify = 0U;
+    struct Publication {
+        Producer* producer = nullptr;
+        RawWrite* write = nullptr;
+        Decoded decoded{};
+        std::size_t ordinary_bytes = 0U;
+        std::size_t replication_bytes = 0U;
+    };
+    constexpr std::size_t kNotifyEntries = 64U;
+    const auto staging_limit = std::min(std::size_t{64U * 1024U}, EntryBudget() / 8U);
+    std::array<Publication, 16U> staged;
+    std::size_t staged_count = 0U, staged_bytes = 0U;
+    const auto pending_at_start = queued_since_notify;
+    const auto publish = [&] {
+        if (staged_count == 0U) return;
+        std::lock_guard lock(mutex_);
+        for (auto& item : std::span{staged}.first(staged_count)) {
+            const auto revision = item.write->revision;
+            try {
+                DrainMaintenance(revision - 1U);
+                if (item.decoded.entry) {
+                    Append(ordinary_, std::move(item.decoded.entry), item.ordinary_bytes, item.write);
+                    if (hook) hook->Run(FeedTestHook::Point::kAfterRingAppend, revision);
+                } else ordinary_.floor = std::max(ordinary_.floor, revision);
+                if (item.decoded.replication)
+                    Append(replication_, std::move(item.decoded.replication), item.replication_bytes, item.write);
+                else if (capturing_replication()) replication_.floor = std::max(replication_.floor, revision);
+                ++queued_since_notify;
+            } catch (const std::bad_alloc&) {
+                Lost(revision);
+                item.decoded = {};
+            }
+            // Return capture capacity before releasing the ring to readers.
+            Recycle(*item.producer, item.write);
+        }
+        staged_count = staged_bytes = 0U;
+        if (queued_since_notify >= kNotifyEntries) {
+            queued_since_notify = 0U;
+            cv_.notify_all();
+            Notify();
+        }
+    };
     for (;;) {
         Producer* selected = nullptr;
         for (auto* p = producers; p != nullptr; p = p->next) {
@@ -913,44 +1047,27 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
         auto* write = selected->pending;
         selected->pending = write->next;
         if (selected->pending == nullptr) selected->tail = nullptr;
-        bool notify_batch = false;
+        if (reset) { Recycle(*selected, write); continue; }
+        Decoded decoded;
         try {
-            if (!reset) {
-                if (hook) hook->Run(FeedTestHook::Point::kBeforeDecode, write->revision);
-                auto decoded = Decode(*write, hook);
-                const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
-                const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
-                std::lock_guard lock(mutex_);
-                DrainMaintenance(write->revision - 1U);
-                if (decoded.entry) {
-                    Append(ordinary_, std::move(decoded.entry), ordinary_bytes, write);
-                    if (hook) hook->Run(FeedTestHook::Point::kAfterRingAppend, write->revision);
-                } else ordinary_.floor = std::max(ordinary_.floor, write->revision);
-                if (decoded.replication) Append(replication_, std::move(decoded.replication), replication_bytes, write);
-                else if (capturing_replication()) replication_.floor = std::max(replication_.floor, write->revision);
-                // A reader can start its next write as soon as mutex_ is
-                // released. Return this capacity before publishing it.
-                Recycle(*selected, write);
-                write = nullptr;
-                // Ring publication is immediate, but waking readers for
-                // every frame makes the I/O thread park between frames.
-                // Bound notifications by the same 64-entry batch as I/O,
-                // and always notify the remainder at the end of this scan.
-                if (++queued_since_notify == 64U) {
-                    notify_batch = true;
-                    queued_since_notify = 0U;
-                }
-            }
+            if (hook) hook->Run(FeedTestHook::Point::kBeforeDecode, write->revision);
+            decoded = Decode(*write, hook);
         } catch (const std::bad_alloc&) {
             Lost(write->revision);
+            Recycle(*selected, write);
+            continue;
         }
-        if (write != nullptr) Recycle(*selected, write);
-        if (notify_batch) {
-            std::lock_guard lock(mutex_);
-            cv_.notify_all();
-            Notify();
-        }
+        const auto ordinary_bytes = decoded.entry ? EntryBytes(*decoded.entry) : 0U;
+        const auto replication_bytes = decoded.replication ? EntryBytes(*decoded.replication) : 0U;
+        // At most one large decoded write can sit beside the small staged prefix.
+        const auto staged_size = std::min(ordinary_bytes, staging_limit) + std::min(replication_bytes, staging_limit);
+        if (staged_bytes + staged_size > staging_limit) publish();
+        staged[staged_count++] = {selected, write, std::move(decoded), ordinary_bytes, replication_bytes};
+        staged_bytes += staged_size;
+        if (staged_count == staged.size() || staged_bytes >= staging_limit ||
+            queued_since_notify + staged_count >= kNotifyEntries) publish();
     }
+    publish();
     std::lock_guard lock(mutex_);
     const bool maintenance = DrainMaintenance(watermark, reset);
     if (reset) {
@@ -971,6 +1088,12 @@ void ChangeFeed::Merge(std::uint64_t watermark) {
     // finishing together can wake the sender for such a scan; waking every
     // subscription for it would cost each of them a pass over nothing.
     if (!reset && !maintenance && queued_since_notify == 0U) return;
+    // Coalesce across cuts only while making progress and already scheduled
+    // to scan again. An idle or producer-limited scan flushes the tail before
+    // sleeping. A continuous stream still wakes readers every kNotifyEntries.
+    if (!reset && !maintenance && queued_since_notify > pending_at_start &&
+        wake_.load(std::memory_order_seq_cst) && !stopping_.load(std::memory_order_acquire)) return;
+    queued_since_notify = 0U;
     cv_.notify_all();
     Notify();
 }
@@ -983,19 +1106,21 @@ void ChangeFeed::Send() {
         Notify();
     };
     try {
+        std::size_t queued_since_notify = 0U;
         for (;;) {
             // Consume the signal before sampling the clock and queues. Writes
             // published earlier are visible to this scan; later writes leave
             // the signal set, so waiting cannot miss them. Only the first
             // writer of a batch needs to wake a sleeping sender.
             wake_.exchange(false, std::memory_order_seq_cst);
-            const auto watermark = Watermark();
-            RunHook(FeedTestHook::Point::kBeforeMerge, watermark);
-            Merge(watermark);
+            auto* const hook = hook_.load(std::memory_order_acquire);
+            const auto watermark = Watermark(true, hook);
+            if (hook) hook->Run(FeedTestHook::Point::kBeforeMerge, watermark);
+            Merge(watermark, queued_since_notify);
             if (stopping_.load(std::memory_order_acquire)) {
                 // Exclusive lease: no new producer or write. Drain once more
                 // in case the stop arrived after the preceding clock sample.
-                Merge(Watermark());
+                Merge(Watermark(), queued_since_notify);
                 return;
             }
             wake_.wait(false, std::memory_order_acquire);
@@ -1157,7 +1282,7 @@ std::shared_ptr<const FeedEntry> FeedSubscription::NextAvailable(std::size_t& sc
     return feed_->Next(*this, std::chrono::milliseconds{0}, &scan_budget);
 }
 std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
-    std::span<WireFrame> frames, std::size_t available_bytes) {
+    std::span<WireFrame> frames, std::size_t available_bytes, std::size_t batch_bytes) {
     if (group_ || slot_ || replication_) return std::nullopt;
     std::lock_guard lock(feed_->mutex_);
     const auto& history = feed_->ordinary_;
@@ -1176,9 +1301,13 @@ std::optional<FeedSubscription::FrameBatch> FeedSubscription::TakeFrames(
         const auto& entry = *next->entry;
         // Ordinary history contains pre-encoded change and schema frames.
         const auto size = entry.protocol_frame->size();
+        // End the current socket batch before looking for overflow beyond it.
+        // A single large push still gets its normal output share.
+        if (batch.count != 0U && size > batch_bytes) { batch.more = true; break; }
         batch.changed |= entry.kind == FeedEntry::Kind::kChange;
         if (size > available_bytes) { batch.overflow = true; break; }
         available_bytes -= size;
+        batch_bytes -= std::min(batch_bytes, size);
         frames[batch.count++] = {entry.protocol_frame, entry.position.revision};
         position_ = entry.position;
     }
@@ -1219,11 +1348,13 @@ std::unique_ptr<FeedSubscription> ChangeFeed::Subscribe(std::weak_ptr<Table> tab
     if (lineage_ && !lineage_->partial_restore && result->position_.epoch == lineage_->parent_epoch &&
         result->position_.revision <= lineage_->fork_revision) result->position_.epoch = epoch_;
     const auto& history = options.replication ? replication_ : ordinary_;
-    if (options.replication && replication_started_empty_ && result->position_ == FeedPosition{epoch_, 0U})
-        result->position_.revision = replication_start_;
+    // Position zero claims no change, so a crash cannot have taken one from it.
+    const bool from_empty = options.replication && replication_started_empty_ && result->position_ == FeedPosition{epoch_, 0U};
+    if (from_empty) result->position_.revision = replication_start_;
     result->reset_ = history.reset;
     result->invalid_ = result->position_.epoch != epoch_ || result->position_.revision >= ceiling_clock_->load(std::memory_order_acquire) ||
         result->position_.revision < history.floor ||
+        (!slot && options.after.has_value() && !from_empty && result->position_.revision < recovery_ceiling_) ||
         (options.replication && options.after && maintenance_gap_ && result->position_.revision <= *maintenance_gap_) ||
         result->position_.revision > Watermark();
     if (options.notify) {
@@ -1377,6 +1508,7 @@ std::shared_ptr<const FeedEntry> ChangeFeed::Next(FeedSubscription& sub, std::ch
         if (shared) filtered = std::move(*shared);
         else {
             if (project) {
+                entry->Expand();
                 filtered = sub.chunks_ && !sub.slot_ && entry->kind == FeedEntry::Kind::kChange
                     ? ChunkFeedEntry(entry, *chunk_geometry, sub.areas_, sub.column_ids_)
                     : FilterFeedEntry(entry, sub.areas_, sub.column_ids_, sub.no_before_, columns);
@@ -1415,12 +1547,23 @@ FeedWriteGuard::FeedWriteGuard(ChunkStore& store) {
     }
 }
 FeedWriteGuard::~FeedWriteGuard() {
+    if (producer_ == nullptr) return;
     if (state_ != nullptr) Finish();
     else {
         producer_->bound.store(0U, std::memory_order_seq_cst);
         producer_->context.active = false;
         registry_->NotifyCompletionWaiters();
     }
+}
+
+void FeedWriteGuard::BeforeVersionClockWait(std::uint64_t candidate, FeedTestHook::Clock::time_point started) noexcept {
+    if (producer_->hook && version_wait_started_ == FeedTestHook::Clock::time_point{}) version_wait_started_ = started;
+    // The clock has already passed any smaller token. A producer that has
+    // not reserved one can only get this candidate or a later revision.
+    if (producer_->bound.load(std::memory_order_seq_cst) >= candidate) return;
+    producer_->bound.store(candidate, std::memory_order_seq_cst);
+    registry_->NotifyCompletionWaiters();
+    if (state_ != nullptr) state_->feed->Wake();
 }
 
 void FeedWriteGuard::Start(ChangeFeed& feed, std::atomic<std::uint64_t>& clock) {
@@ -1595,6 +1738,9 @@ std::uint64_t FeedTestAccess::Watermark(Table& table) {
     std::lock_guard table_lock(table.mutex_);
     std::lock_guard feed_lock(table.feed_->mutex_);
     return table.feed_->Watermark();
+}
+std::size_t FeedTestAccess::LiveEntryBytes(const FeedEntry& entry) {
+    return EntryBytes(static_cast<const LiveFeedEntry&>(entry));
 }
 std::size_t FeedTestAccess::BufferedBytes(Table& table) {
     std::lock_guard lock(table.mutex_);

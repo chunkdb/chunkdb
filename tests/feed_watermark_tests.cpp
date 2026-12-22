@@ -1,6 +1,9 @@
 #include <cassert>
+#include <future>
+#include <string_view>
 #include <thread>
 
+#include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
 
 namespace {
@@ -137,6 +140,170 @@ void HoldWriter(unsigned path, bool fail) {
     assert(Next(*feed)->position.revision == fast_revision);
     assert(!feed->Next());
     table->StopFeed();
+}
+
+void RelaxedWatchDeliversDuringInlineCheckpoint() {
+    ScopedTempDir dir("chunkdb-feed-inline-checkpoint");
+    auto config = Config(dir.path());
+    config.default_options.checkpoint_update_interval = 2U; // Checkpoint on update 3 with hysteresis.
+    config.default_options.wal_group_commit_updates = 8U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    (void)store.ReadChunkState(1, 0);
+
+    for (std::uint32_t value = 1; value <= 2U; ++value) {
+        store.SetBlockBits(0, 0, Bits(value));
+        const auto entry = Next(*feed);
+        assert(entry->kind == FeedEntry::Kind::kChange && entry->blocks.size() == 1U);
+        assert(entry->position.revision == store.GetChunkVersion(0, 0));
+        assert(MatchesBitsRow(entry->blocks[0].after, value));
+        assert(store.RuntimeStats().wal_batch_flushes == 0U);
+    }
+
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    std::thread writer([&] { store.SetBlockBits(0, 0, Bits(3)); });
+    assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+    auto later_writer = std::async(std::launch::async, [&] {
+        store.SetBlockBits(4, 0, Bits(4));
+        return store.GetChunkVersion(1, 0);
+    });
+    const bool later_completed = later_writer.wait_for(10s) == std::future_status::ready;
+    const auto first = later_completed ? feed->Next(10s) : nullptr;
+    const auto second = first ? feed->Next(10s) : nullptr;
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    writer.join();
+
+    assert(later_completed);
+    const auto later_revision = later_writer.get();
+    assert(first && first->kind == FeedEntry::Kind::kChange && first->blocks.size() == 1U);
+    assert(first->position.revision == store.GetChunkVersion(0, 0) && first->position.revision < later_revision);
+    assert(MatchesBitsRow(first->blocks[0].before, 2U) && MatchesBitsRow(first->blocks[0].after, 3U));
+    assert(second && second->kind == FeedEntry::Kind::kChange && second->blocks.size() == 1U);
+    assert(second->position.revision == later_revision);
+    assert(!second->blocks[0].before && MatchesBitsRow(second->blocks[0].after, 4U));
+    assert(!feed->Next());
+}
+
+void WatchDrainsIssuedRevisionsDuringClockWait() {
+    struct Schedule final : FeedTestHook {
+        Pause writer{Point::kBeforeSlot};
+        Pause sender{Point::kBeforeMerge};
+        std::uint64_t waited_revision = 0U;
+        void Run(Point point, std::uint64_t revision) override {
+            writer.Run(point, revision);
+            sender.Run(point, revision);
+        }
+        void ObserveWritePhase(WritePhase phase, std::uint64_t revision, Clock::time_point start, Clock::time_point end) noexcept override {
+            if (phase == WritePhase::kVersionClockWait) {
+                assert(end >= start);
+                waited_revision = revision;
+            }
+        }
+    } schedule;
+    struct ClockWait final : VersionClockWaitTestHook {
+        std::promise<void> entered;
+        void Run(Point point) override { if (point == Point::kBeforeWait) entered.set_value(); }
+    } wait;
+    ScopedTempDir dir("chunkdb-feed-clock-wait");
+    auto config = Config(dir.path());
+    config.default_options.wal_group_commit_updates = 8U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    std::future<std::uint64_t> writer;
+    struct Resume {
+        Schedule& schedule;
+        ChunkStore& store;
+        ~Resume() {
+            schedule.writer.Release();
+            schedule.sender.Release();
+            store.ResumeVersionClockExtensionForTests(false);
+        }
+    } resume{schedule, store};
+    (void)store.ReadChunkState(0, 0);
+    (void)store.ReadChunkState(1, 0);
+    const auto first = store.ReserveChunkVersionForTests();
+    const auto ceiling = store.VersionClockCeilingForTests();
+    assert(first + 1U < ceiling - 1U);
+    store.ArmVersionClockExtensionPauseForTests();
+    for (auto revision = first + 1U; revision < ceiling - 1U; ++revision)
+        assert(store.ReserveChunkVersionForTests() == revision);
+    assert(store.WaitForVersionClockExtensionPauseForTests());
+
+    auto waiting = wait.entered.get_future();
+    store.SetVersionClockWaitHookForTests(&wait);
+    FeedTestAccess::SetWriteHook(*table, &schedule);
+    FeedTestAccess::SetHook(*table, &schedule);
+    (void)schedule.sender.Wait();
+    writer = std::async(std::launch::async, [&] {
+        store.SetBlockBits(0, 0, Bits(1));
+        return store.GetChunkVersion(0, 0);
+    });
+    // The first writer sampled the last token but hasn't published its
+    // bound. Let the other chunk take it before that bound becomes visible.
+    assert(schedule.writer.Wait() == ceiling - 1U);
+    store.SetBlockBits(4, 0, Bits(2));
+    assert(store.GetChunkVersion(1, 0) == ceiling - 1U);
+    schedule.writer.Release();
+    assert(waiting.wait_for(10s) == std::future_status::ready);
+    assert(*store.CompletedRevision() == ceiling - 1U);
+    assert(FeedTestAccess::Watermark(*table) == ceiling - 1U);
+    schedule.sender.Release();
+    const auto preceding = Next(*feed);
+    assert(preceding->kind == FeedEntry::Kind::kChange && preceding->position.revision == ceiling - 1U);
+    assert(MatchesBitsRow(preceding->blocks.at(0).after, 2U));
+    assert(writer.wait_for(0ms) == std::future_status::timeout);
+
+    store.ResumeVersionClockExtensionForTests(false);
+    assert(writer.get() == ceiling);
+    assert(schedule.waited_revision == ceiling);
+    const auto following = Next(*feed);
+    assert(following->kind == FeedEntry::Kind::kChange && following->position.revision == ceiling);
+    assert(MatchesBitsRow(following->blocks.at(0).after, 1U));
+    assert(!feed->Next());
+    FeedTestAccess::SetHook(*table, nullptr);
+    FeedTestAccess::SetWriteHook(*table, nullptr);
+    store.SetVersionClockWaitHookForTests(nullptr);
+}
+
+void RelaxedWatchSkipsRejectedBatchTrigger() {
+    ScopedTempDir dir("chunkdb-feed-rejected-batch-trigger");
+    auto config = Config(dir.path());
+    config.default_options.wal_group_commit_updates = 2U;
+    TableCatalog catalog(config);
+    auto table = feed_test::CreateDefault(catalog);
+    auto feed = table->SubscribeFeed();
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+
+    store.SetBlockBits(0, 0, Bits(1));
+    const auto first_revision = store.GetChunkVersion(0, 0);
+    assert(Next(*feed)->position.revision == first_revision);
+    assert(store.RuntimeStats().wal_batch_flushes == 0U);
+    bool rejected = false;
+    {
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        try { store.SetBlockBits(0, 0, Bits(2)); }
+        catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).starts_with("injected WAL batch sync failure:");
+        }
+    }
+    assert(rejected);
+    assert(store.GetChunkVersion(0, 0) == first_revision);
+    assert(store.GetBlockBits(0, 0) == Bits(1));
+
+    store.SetBlockBits(0, 0, Bits(3));
+    const auto next = Next(*feed);
+    assert(next->kind == FeedEntry::Kind::kChange && next->blocks.size() == 1U);
+    assert(next->position.revision == store.GetChunkVersion(0, 0));
+    assert(MatchesBitsRow(next->blocks[0].before, 1U) && MatchesBitsRow(next->blocks[0].after, 3U));
+    assert(store.RuntimeStats().wal_batch_flushes == 1U);
+    assert(!feed->Next());
 }
 
 void ProgressWaitsForSenderAndReader() {
@@ -377,6 +544,9 @@ int main() {
         HoldWriter(path, false);
         HoldWriter(path, true);
     }
+    RelaxedWatchDeliversDuringInlineCheckpoint();
+    WatchDrainsIssuedRevisionsDuringClockWait();
+    RelaxedWatchSkipsRejectedBatchTrigger();
     ProgressWaitsForSenderAndReader();
     ResumeAtReservationGap();
     QueueOrder();

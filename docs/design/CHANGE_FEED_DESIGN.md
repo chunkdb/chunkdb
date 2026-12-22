@@ -4,7 +4,7 @@ The supported protocol is in [change feed](../CHANGE_FEED.md) and [protocol 3](.
 ## Producer ordering
 
 A table keeps a stable per-thread producer registry even without subscribers, also used by backup.
-A writer publishes its lower revision bound before taking a revision and retains it until completion, including postcommit transaction work.
+A writer publishes its lower revision bound before taking a revision and retains it until the outcome is settled. Captured ordinary relaxed writes queue the change and release the bound once the data, revision, indexes and transaction history are published in memory, before postcommit checkpoint work. A threshold WAL append that can still reject the current write takes place before this commit point. Transactions can hold their bound through postcommit outcome handling.
 The sender samples clock and bounds using the sequentially consistent pairing and emits only below the completed watermark.
 Raw WAL frames and replaced state enter per-thread queues; the sender merges them in revision order, decodes once and publishes bounded retained entries.
 A transaction's frames are merged into one typed change and area filtering preserves its single revision.

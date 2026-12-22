@@ -782,7 +782,7 @@ void ChunkStore::BuildTxnStage(TxnStage& plan, const ReplicatedIdentity* replica
     // Optional so that its producer bound ends once the outcome is settled,
     // before the intent removal and the inline checkpoints below.
     feed.emplace(*this);
-    const auto version = plan.version = replicated != nullptr ? replicated->revision : NextChunkVersion();
+    const auto version = plan.version = replicated != nullptr ? replicated->revision : NextChunkVersion(&*feed);
     feed->Version(version);
     // A stamped or timed write took its time before its checks.
     if (replicated == nullptr && commit_time_ms == 0U) {
