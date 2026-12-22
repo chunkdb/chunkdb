@@ -215,7 +215,9 @@ class SecondaryIndex {
     // An oversized replacement is sorted in bounded batches,
     // then written as one unlisted run. The chunks must be in coordinate
     // order. The caller serializes preparation against other layer changes.
-    [[nodiscard]] PreparedRun PrepareRun(std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks);
+    // A serving index may need to publish a merge to make room for the run.
+    [[nodiscard]] PreparedRun PrepareRun(std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks,
+        ChunkStore* serving_store = nullptr);
     // Visits at most limit distinct positions in a key range.
     // Returns true if the range was exhausted, false when the visitor or the
     // candidate bound stopped the read. The owner holds the layer lock.
@@ -315,7 +317,8 @@ class SecondaryIndex {
     using RunEntries = std::function<void(const std::function<void(const IndexEntry&)>&)>;
     using CollectedChunks = std::function<void(const std::function<void(const IndexRunChunk&)>&,
         const std::function<void(IndexEntry&&)>&)>;
-    [[nodiscard]] PreparedRun PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect);
+    [[nodiscard]] PreparedRun PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect,
+        ChunkStore* serving_store = nullptr);
     [[nodiscard]] IndexRunRef WriteRun(std::uint64_t generation, const std::vector<IndexRunChunk>& chunks,
         const RunEntries& entries) const;
     [[nodiscard]] IndexRunRef WriteRunFile(const std::filesystem::path& path, std::uint64_t generation,

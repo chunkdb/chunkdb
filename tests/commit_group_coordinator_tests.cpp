@@ -30,9 +30,11 @@
 #include "populated_index_format.hpp"
 #include "process_lock.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "test_utils.hpp"
 #include "txn_history.hpp"
 #include "txn_test_utils.hpp"
+#include "wal_replay_source.hpp"
 #include "wal_writer.hpp"
 
 #ifdef _WIN32
@@ -4855,6 +4857,139 @@ void RecoveryInputCrashBoundaries(const Path& executable) {
     }
 }
 
+// Only this fixture selects an ACTIVE root. Exercise the two components at
+// their recovery boundary while the server still writes one table per COMMIT.
+constexpr std::array kIndexedTables{"alpha", "beta"};
+
+[[noreturn]] void CrashIndexedGroup(const Path& root) {
+    ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+    CommitGroupCoordinator writer(root, kScope, lock, false);
+    auto selected = PrepareRecoveryFixture(root, writer);
+    auto catalog = ReadDataDirManifest(root).value();
+    catalog.features.incompat |= kFeatureSecondaryIndexes;
+    Save(DataDirManifestPath(root), SerializeDataDirManifest(catalog));
+    const CommitCounterRecord counter{kScope, {10U}, 2U, 2U};
+    selected.counter_owner = counter.counter_owner;
+    selected.counter_ceiling = counter.exclusive_ceiling;
+    Save(root / kCommitCounterName, SerializeCommitCounter(counter));
+    Save(root / kRoot, SerializeCommitOwnerRoot(selected));
+
+    CommitGroupDecision decision;
+    decision.directory_id = kScope.directory_id;
+    decision.id = kRecoveryGroup;
+    decision.txn = 1U;
+    const std::array epochs{kRecoveryEpoch, StoreId{9U}};
+    auto manifest = RecoveryTable();
+    manifest.features.incompat |= kFeatureSecondaryIndexes;
+    manifest.indexes.push_back({"by_bits", 1U, 1U});
+    const Geometry geometry(manifest.geometry, manifest.schema);
+    std::array<TableSecondaryIndexes::Index, kIndexedTables.size()> indexes;
+    std::array<SecondaryIndex::PreparedChunk, kIndexedTables.size()> staged;
+    for (std::size_t i = 0U; i < indexes.size(); ++i) {
+        const auto table = root / "tables" / kIndexedTables[i];
+        manifest.store_id = epochs[i];
+        CommitGroupMember member;
+        member.table_epoch = epochs[i];
+        member.coord = {0, 0};
+        member.revision = 12U + i;
+        member.commit_time_ms = 34U;
+        member.schema_version = 1U;
+        const auto path = ChunkWalPath(table, geometry, member.coord);
+        std::filesystem::create_directories(path.parent_path());
+        Save(StoreManifestPath(table), SerializeStoreManifest(manifest));
+        Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = epochs[i]}));
+        TableIndexBuild build;
+        build.definition = manifest.indexes.front();
+        indexes[i] = PrepareTableIndexBuild(table, manifest, geometry.layout(), build);
+        indexes[i].layers->Rebuild({.for_each = [](const auto&) {}});
+        Bytes payload(geometry.ChunkPayloadBytes()), presence(ChunkPresenceBitmapBytes(geometry));
+        payload.front() = static_cast<std::uint8_t>(7U + i);
+        presence.front() = 1U;
+        staged[i] = indexes[i].layers->PrepareChunk(member.coord, member.revision,
+            ChunkIndexEntries(geometry.layout(), 0U, 0U, member.coord, presence, payload, {}));
+        auto wal = BuildWalHeader(member.coord, epochs[i], manifest.features);
+        const auto offset = wal.size();
+        WalFrameBuilder frame(&wal, 1U, {}, {}, false, WalGroupRef{decision.id, epochs.size(), i});
+        frame.AppendSpan(0U, payload.data(), 1U);
+        frame.AppendSpan(static_cast<std::uint32_t>(payload.size()), presence.data(), 1U);
+        (void)frame.Finish(member.revision, member.commit_time_ms);
+        member.frame_offset = offset;
+        member.frame_bytes = wal.size() - offset;
+        member.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(offset));
+        decision.members.push_back(member);
+        decision.versions.push_back({epochs[i], member.revision, kIndexedTables[i]});
+        Save(path, wal);
+    }
+    CommitOwnerArtifactIo io(root, kScope, lock, false);
+    auto journal = io.OpenJournal(selected.reference_context);
+    (void)journal.Scan(io.ReadJournalInventory(selected.journal_inventory).value);
+    (void)journal.Append(SerializeCommitGroupDecision(decision));
+    for (auto& replacement : staged) replacement.Publish();
+    indexes.front().layers->Flush();
+    ExitAbruptly(86);
+}
+
+void IndexedGroupCrashBoundaries(const Path& executable) {
+    for (const bool torn : {false, true}) {
+        test::ScopedTempDir temporary("chunkdb-indexed-group-crash");
+        const auto root = std::filesystem::canonical(temporary.path());
+        assert(CrashChild(executable, root, 0U, "--indexed-group-crash") == 86);
+        ProcessLock lock(root, ProcessLock::PinRootForArtifacts{});
+        const auto table = RecoveryTable();
+        const Geometry geometry(table.geometry, table.schema);
+        if (torn) {
+            // A relaxed group can lose the last bytes of the second WAL.
+            const auto path = ChunkWalPath(root / "tables" / kIndexedTables.back(), geometry, {0, 0});
+            std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1U);
+        }
+        CommitGroupCoordinator writer(root, kScope, lock, false);
+        RecoveryPlanFacts plan;
+        CollectRecoveryPlan(writer, plan);
+        assert(plan.membership.groups.size() == 1U && plan.membership.members.size() == kIndexedTables.size());
+        assert(plan.membership.groups.front().outcome ==
+            (torn ? CommitGroupRecoveryOutcome::kIncomplete : CommitGroupRecoveryOutcome::kComplete));
+        for (const auto& fact : plan.membership.members) {
+            const auto path = root / "tables" / kIndexedTables.at(fact.ordinal);
+            const auto manifest = ReadStoreManifest(path).value();
+            const auto& member = fact.expected;
+            assert(member.table_epoch == manifest.store_id && fact.replay == !torn);
+            ChunkState state;
+            if (fact.replay) {
+                const auto wal = LoadFile(ChunkWalPath(path, geometry, member.coord));
+                assert(wal.size() == member.frame_offset + member.frame_bytes);
+                const Bytes frame(wal.begin() + static_cast<std::ptrdiff_t>(member.frame_offset), wal.end());
+                assert(crypto::Sha256Of(frame) == member.frame_sha256);
+                state.payload.resize(geometry.ChunkPayloadBytes());
+                state.presence_bitmap.resize(ChunkPresenceBitmapBytes(geometry));
+                wal_detail::ReplayPrefixFrame(frame, geometry, manifest.features, state,
+                    [&](auto revision, auto time, auto schema, const auto& ref) {
+                        assert(revision == member.revision && time == member.commit_time_ms && schema == member.schema_version);
+                        assert((ref == WalGroupRef{fact.group, kIndexedTables.size(), fact.ordinal}));
+                        return true;
+                    });
+            }
+            const IndexChunkSource source{
+                .for_each = [&](const auto& visit) { if (state.written) visit(member.coord, state.version, true); },
+                .read = [&](const auto&) { return state; },
+            };
+            const auto slot = TableIndexDirectory(path, manifest.store_id, 1U);
+            SecondaryIndex index(slot, geometry.layout(), 0U, TableIndexIdentity(manifest, manifest.indexes.front()));
+            // The first index leads a lost group. The second lags a complete one.
+            const auto report = index.Open(source);
+            assert(report.rebuilt.empty() && report.recomputed == ((fact.ordinal == 0U) == torn ? 1U : 0U));
+            index.Flush();
+            assert(index.Verify(source).empty());
+            std::size_t count = 0U;
+            index.ForEach([&](const auto& entry) {
+                assert(entry.key == Bytes{static_cast<std::uint8_t>(7U + fact.ordinal)});
+                ++count;
+                return true;
+            });
+            assert(count == (torn ? 0U : 1U));
+        }
+    }
+}
+
 enum class NativeProofCrashPoint : unsigned { kTornGroupedFrame, kTornVolatilePrefix, kShortCertifiedPrefix };
 
 [[noreturn]] void CrashNativeProof(const Path& root, NativeProofCrashPoint point) {
@@ -5014,6 +5149,7 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--crash") Crash(std::stoul(argv[3]), argv[2]);
     if (argc == 4 && std::string_view(argv[1]) == "--recovery-input-crash")
         CrashRecoveryInputs(argv[2], static_cast<RecoveryCrashPoint>(std::stoul(argv[3])));
+    if (argc == 4 && std::string_view(argv[1]) == "--indexed-group-crash") CrashIndexedGroup(argv[2]);
     if (argc == 4 && std::string_view(argv[1]) == "--native-proof-crash")
         CrashNativeProof(argv[2], static_cast<NativeProofCrashPoint>(std::stoul(argv[3])));
     if (argc == 4 && std::string_view(argv[1]) == "--empty-anchor-crash")
@@ -5054,7 +5190,11 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--case") {
         for (const auto& [name, run] : cases) if (name == argv[2]) { run(); return 0; }
         if (std::string_view(argv[2]) == "crash") { CrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
-        if (std::string_view(argv[2]) == "recovery-input-crash") { RecoveryInputCrashBoundaries(std::filesystem::absolute(argv[0])); return 0; }
+        if (std::string_view(argv[2]) == "recovery-input-crash") {
+            RecoveryInputCrashBoundaries(std::filesystem::absolute(argv[0]));
+            IndexedGroupCrashBoundaries(std::filesystem::absolute(argv[0]));
+            return 0;
+        }
         if (std::string_view(argv[2]) == "native-proof-crash") {
             const auto executable = std::filesystem::absolute(argv[0]);
             NativeProofCrashBoundaries(executable);
