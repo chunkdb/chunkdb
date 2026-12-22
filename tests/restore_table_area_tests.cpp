@@ -35,9 +35,16 @@ bool Contains(const std::string& text, std::string_view part) { return text.find
 
 void Reply(const std::string& actual, std::string_view expected) {
     if (actual != expected) {
-        std::cerr << "expected " << expected << ", received " << actual << '\n';
+        std::cerr << "expected " << expected << ", received " << actual << std::endl;
         assert(false);
     }
+}
+
+// Names what failed on a line of its own, with what the step printed.
+void Check(bool passed, std::string_view step, std::string_view output = {}) {
+    if (passed) return;
+    std::cerr << "\nfailed: " << step << "\n" << output << std::endl;
+    assert(false);
 }
 
 int ExitCode(int status) {
@@ -105,7 +112,8 @@ struct Fixture {
         command = "\"" + command + "\"";
 #endif
         const int status = std::system(command.c_str());
-        std::ifstream input(log, std::ios::binary);
+        // As text: Windows ends the program's lines with CR LF.
+        std::ifstream input(log);
         output->assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
         return ExitCode(status);
     }
@@ -334,40 +342,49 @@ void CrossTableTransactions(const Fixture& f) {
         Reply(run("BEGIN"), "+OK\r\n");
         Reply(run("SET BLOCK 0 0 IN a n = " + std::to_string(value)), "_\r\n");
         Reply(run("SET BLOCK 0 0 IN " + other + " n = " + std::to_string(value)), "_\r\n");
-        assert(run("COMMIT").starts_with("%2\r\n"));
+        const auto reply = run("COMMIT");
+        Check(reply.starts_with("%2\r\n"), "commit tables a and " + other, reply);
     };
     commit("c", 1);
     commit("b", 2);
-    assert(run("SET BLOCK 2 0 IN a n = 9").starts_with(":"));
+    Check(run("SET BLOCK 2 0 IN a n = 9").starts_with(":"), "write one table");
     // The other half of transaction 1 is in no backup of this directory.
     Reply(run("DROP TABLE c"), "+OK\r\n");
-    assert(run("BACKUP TO 'group'").starts_with("%4\r\n"));
+    auto reply = run("BACKUP TO 'group'");
+    Check(reply.starts_with("%4\r\n"), "back up the source", reply);
 
     const auto args = [&](const std::string& options, const std::filesystem::path& target) {
         return options + " \"" + backup.string() + "\" \"" + target.string() + "\"";
     };
     std::string output;
     const auto whole = f.root / "group-whole", part = f.root / "group-part";
-    assert(f.Run(args("", whole), &output) == 0);
+    Check(f.Run(args("", whole), &output) == 0, "restore the whole backup", output);
     Reply(Query(whole, "GET BLOCK 0 0 FROM a"), "*1\r\n:2\r\n");
     Reply(Query(whole, "GET BLOCK 0 0 FROM b"), "*1\r\n:2\r\n");
     std::ostringstream findings;
-    assert(VerifyDataDirectory(whole, findings).errors == 0U);
+    Check(VerifyDataDirectory(whole, findings).errors == 0U, "verify the whole restore", findings.str());
 
-    assert(f.Run(args("--table a", part), &output) == 1 && !std::filesystem::exists(part));
-    assert(Contains(output, "splits 1 transactions") && Contains(output, "(txn 2)") && Contains(output, "--allow-split"));
-    assert(f.Run(args("--table a --allow-split", part), &output) == 0 && Contains(output, "split transactions: 2\n"));
+    Check(f.Run(args("--table a", part), &output) == 1, "refuse to split a transaction", output);
+    Check(!std::filesystem::exists(part), "a refused restore leaves no directory", output);
+    Check(Contains(output, "splits 1 transactions") && Contains(output, "(txn 2)") && Contains(output, "--allow-split"),
+        "name the split transaction", output);
+    Check(f.Run(args("--table a --allow-split", part), &output) == 0, "restore one table with --allow-split", output);
+    Check(Contains(output, "split transactions: 2\n"), "list the split transaction", output);
     Reply(Query(part, "GET BLOCK 0 0 FROM a"), "*1\r\n:2\r\n");
     Reply(Query(part, "GET BLOCK 2 0 FROM a"), "*1\r\n:9\r\n");
-    assert(VerifyDataDirectory(part, findings).errors == 0U);
+    Check(VerifyDataDirectory(part, findings).errors == 0U, "verify the split restore", findings.str());
 
-    assert(run("RESTORE TABLE b FROM 'group' AS copy").starts_with("-ERR INVALID_ARGUMENT reason=split_transactions "));
-    const auto allowed = run("RESTORE TABLE b FROM 'group' AS copy ALLOW SPLIT");
-    assert(allowed.starts_with("%7\r\n") && allowed.ends_with("$18\r\nsplit_transactions\r\n*1\r\n:2\r\n"));
+    reply = run("RESTORE TABLE b FROM 'group' AS copy");
+    Check(reply.starts_with("-ERR INVALID_ARGUMENT reason=split_transactions "), "RESTORE TABLE refuses a split", reply);
+    reply = run("RESTORE TABLE b FROM 'group' AS copy ALLOW SPLIT");
+    Check(reply.starts_with("%7\r\n") && reply.ends_with("$18\r\nsplit_transactions\r\n*1\r\n:2\r\n"),
+        "RESTORE TABLE with ALLOW SPLIT", reply);
     Reply(run("GET BLOCK 0 0 FROM copy"), "*1\r\n:2\r\n");
     // The restored frames no longer name epochs of the backed-up directory.
-    assert(run("BACKUP TO 'again'").starts_with("%4\r\n"));
-    assert(run("RESTORE TABLE copy FROM 'again' AS second").starts_with("%6\r\n"));
+    reply = run("BACKUP TO 'again'");
+    Check(reply.starts_with("%4\r\n"), "back up the restored table", reply);
+    reply = run("RESTORE TABLE copy FROM 'again' AS second");
+    Check(reply.starts_with("%6\r\n"), "restore the restored table", reply);
 }
 
 }  // namespace
@@ -378,14 +395,18 @@ int main(int argc, char** argv) {
         return 2;
     }
     const Fixture f(std::filesystem::absolute(argv[1]).string());
-    WholeTable(f);
-    Areas(f);
-    AreaResumeAtBackupCut(f);
-    MarksExistingCatalogAtPublication(f);
-    Usage(f);
-    CompetingDestination(f);
-    Crash(f);
-    CrossTableTransactions(f);
+    const auto run = [&](const char* name, void (*test)(const Fixture&)) {
+        std::cerr << "test: " << name << std::endl;
+        test(f);
+    };
+    run("whole table", WholeTable);
+    run("areas", Areas);
+    run("area resume at the backup cut", AreaResumeAtBackupCut);
+    run("catalog revision at publication", MarksExistingCatalogAtPublication);
+    run("usage", Usage);
+    run("competing destination", CompetingDestination);
+    run("crash", Crash);
+    run("cross-table transactions", CrossTableTransactions);
     std::cout << "restore_table_area tests passed\n";
     return 0;
 }
