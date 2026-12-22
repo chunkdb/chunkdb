@@ -1211,6 +1211,9 @@ BackupFileRecord CopyOpenedBackupFile(SharedFileHandle& input, const std::filesy
     }
     if (remaining != 0U) throw changed();
     if (exact_size && input.Read({buffer.data(), 1U}) != 0U) throw changed();
+    // A staging link can still name a live table file. Release the reader
+    // as soon as the last byte is checked, before syncing the destination.
+    input.Close();
     output.Finish();
     directory.Sync();
     return {relative, size, crc};

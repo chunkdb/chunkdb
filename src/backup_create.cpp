@@ -29,6 +29,7 @@
 #include "feed_slot_partitions.hpp"
 #include "feed_slots.hpp"
 #include "migrations_records.hpp"
+#include "populated_index_format.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
 #include "shared_durability_log.hpp"
@@ -396,7 +397,13 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             const auto table_root = std::filesystem::path("tables") / table->name();
             const auto inventory_path = store.data_dir_ / kChunkIndexFileName;
             const auto inventory_bytes = std::filesystem::file_size(inventory_path);
-            link(inventory_path, table_root / kChunkIndexFileName, inventory_bytes, inventory_bytes);
+            // An empty inventory is fixed-size metadata. Copy it under the pin
+            // so the later copy and staging cleanup share no file with an
+            // empty table that DROP moves meanwhile.
+            if (inventory_bytes == kEmptyIndexInventoryBytes)
+                save(table_root / kChunkIndexFileName, LoadFile(inventory_path, kEmptyIndexInventoryBytes));
+            else
+                link(inventory_path, table_root / kChunkIndexFileName, inventory_bytes, inventory_bytes);
             SharedFileInput inventory(capture / table_root / kChunkIndexFileName);
             if (!inventory) throw std::runtime_error("failed to read pinned coordinate inventory");
             const auto index_header = ReadIndexInventory(inventory, inventory_bytes, store.geometry_, store.store_id_,
@@ -405,6 +412,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                     const auto source = store.data_dir_ / relative;
                     link(source, table_root / relative, entry.committed_bytes, std::filesystem::file_size(source));
                 });
+            inventory.close();
             if (index_header.compaction_pending || index_header.retained_deletion_floor > cut)
                 throw std::runtime_error("backup coordinate inventory is not admitted at its revision cut");
             for (const auto& lc : names) {
