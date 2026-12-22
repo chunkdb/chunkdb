@@ -13,6 +13,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "durability_io.hpp"
 #include "replication_genesis.hpp"
+#include "store_manifest.hpp"
 
 namespace chunkdb {
 namespace {
