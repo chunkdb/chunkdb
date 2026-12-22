@@ -14,6 +14,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"

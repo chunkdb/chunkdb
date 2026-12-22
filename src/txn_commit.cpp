@@ -1290,7 +1290,6 @@ ChunkStore::TxnGroupPlan::TxnGroupPlan(std::span<const TxnGroupTable> tables)
 bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupTable>& tables,
     std::chrono::steady_clock::time_point deadline, const WriteMetadata* metadata, bool force_change,
     const CommitTxn* source, bool managed) {
-    using Target = TxnStage::Target;
     constexpr auto kNoWrite = TxnStage::kNoWrite;
     for (const auto& table : tables)
         if (table.snapshot) deadline = std::min(deadline, table.snapshot->deadline_);
