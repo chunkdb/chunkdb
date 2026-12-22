@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -153,7 +154,11 @@ void ReturningRows::AddOld(std::int64_t x, std::int64_t y, std::int64_t z, const
     std::span<const std::size_t> slots, std::vector<std::size_t> projection) {
     const auto bytes = Measure(x, y, z, block, projection);
     std::vector<ColumnValue> values(block.size());
-    for (const auto index : slots) values[index] = block.at(index);
+    for (const auto index : slots) {
+        std::visit([&](const auto& value) {
+            values[index].template emplace<std::decay_t<decltype(value)>>(value);
+        }, block.at(index));
+    }
     rows_.push_back({x, y, z, std::move(values), std::move(projection)});
     row_bytes_ += bytes;
 }
