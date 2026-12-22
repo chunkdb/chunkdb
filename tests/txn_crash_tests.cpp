@@ -31,6 +31,7 @@
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_archive.hpp"
+#include "migrations_records.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
 
