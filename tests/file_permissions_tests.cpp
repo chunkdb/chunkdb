@@ -8,8 +8,10 @@
 #include "chunkdb/logging.hpp"
 #include "feed_test_utils.hpp"
 #include "file_permissions.hpp"
+#include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "user_registry.hpp"
+#include "wal_archive.hpp"
 
 #ifdef _WIN32
 #include <aclapi.h>
@@ -99,6 +101,51 @@ void TestCreatedStorageAndBackup() {
     auto lease = catalog.Find("default")->Acquire();
     assert(txn_test::ReadCounter(lease->store(), {0, 0}) == 11);
     assert(txn_test::ReadCounter(lease->store(), {1, 0}) == 22);
+}
+
+void TestPrivateArchiveCopies() {
+    test::ScopedTempDir temp("chunkdb-private-archive");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto config = feed_test::Config(root / "data");
+    StoreId epoch{};
+    Users users;
+    users.secret.fill(7U);
+    {
+        TableCatalog catalog(config);
+        epoch = feed_test::CreateDefault(catalog)->store_id();
+        WriteUsersFile(config.data_dir, users);
+    }
+    const auto archive = root / "archive";
+    const auto records = archive / WalArchiveDirectoryDirName(ReadDataDirManifest(config.data_dir)->data_dir_id);
+    const auto files = archive / WalArchiveTableDirName(epoch);
+    for (const auto& directory : {records, files}) {
+        std::filesystem::create_directories(directory);
+#ifdef _WIN32
+        auto name = directory.wstring();
+        assert(SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS);
+#else
+        assert(::chmod(directory.c_str(), 0777) == 0);
+#endif
+    }
+    config.wal_archive.directory = archive;
+    {
+        TableCatalog catalog(config);
+        const auto table = catalog.Require("default");
+        txn_test::WriteCounter(table->Acquire()->store(), {0, 0}, 11U);
+        catalog.RunArchivePass();
+        txn_test::WriteCounter(table->Acquire()->store(), {0, 0}, 22U);
+        catalog.RunArchivePass();
+    }
+    AssertOwnerOnly(records / WalArchiveContentName("users", EncodeUsers(users)));
+    bool wal = false, image = false;
+    for (const auto& entry : std::filesystem::directory_iterator(files)) {
+        AssertOwnerOnly(entry.path());
+        wal |= entry.path().extension() == ".wal";
+        image |= entry.path().extension() == ".chk";
+    }
+    assert(wal && image);
 }
 
 void TestExistingUsersAreRestricted() {
@@ -231,6 +278,7 @@ void TestOwnerOnlyCheck() {
 
 int main() {
     TestCreatedStorageAndBackup();
+    TestPrivateArchiveCopies();
     TestExistingUsersAreRestricted();
 #ifndef _WIN32
     TestOwnerOnlyCheck();

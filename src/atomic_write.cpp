@@ -248,16 +248,16 @@ void AtomicWriteImpl(
             "injected atomic write failure after temp flush and close before replace: " + tmp_path.string());
     }
 
+    std::error_code rename_ec;
     try {
         if (fsync_directory) ScopedDurabilitySync::Check();
         if (before_replace) before_replace();
+        rename_ec = ReplaceAtomicFile(tmp_path, path, enable_replace_failpoints);
     } catch (const std::exception&) {
         std::error_code cleanup_ec;
         std::filesystem::remove(tmp_path, cleanup_ec);
         throw;
     }
-    const auto rename_ec = ReplaceAtomicFile(tmp_path, path, enable_replace_failpoints);
-
     if (rename_ec) {
         std::error_code cleanup_ec;
         std::filesystem::remove(tmp_path, cleanup_ec);
@@ -348,7 +348,13 @@ bool PublishNewFileStream(
 
     std::error_code publish_ec;
     for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
-        publish_ec = MovePathNoReplace(tmp_path, path);
+        try {
+            publish_ec = MovePathNoReplace(tmp_path, path);
+        } catch (const std::exception&) {
+            std::error_code cleanup_ec;
+            std::filesystem::remove(tmp_path, cleanup_ec);
+            throw;
+        }
         if (!publish_ec || publish_ec == std::errc::file_exists) {
             break;
         }

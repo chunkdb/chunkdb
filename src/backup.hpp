@@ -37,6 +37,12 @@ inline constexpr std::string_view kRestoreIncompleteName = ".chunkdb.restore.inc
 inline constexpr std::string_view kBackupStagingName = ".chunkdb.backups";
 inline constexpr std::string_view kBackupStagingOwnerName = ".chunkdb.backup.owner";
 
+inline std::vector<std::uint8_t> BackupGuardBytes(std::string_view guard) {
+    if (guard == kBackupIncompleteName) return {'C', 'K', 'B', 'I'};
+    if (guard == kRestoreIncompleteName) return {'C', 'K', 'R', 'I'};
+    throw std::invalid_argument("unknown backup publication guard");
+}
+
 struct BackupTableCut {
     std::string name;
     StoreId epoch{};
@@ -228,7 +234,7 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
     BackupGuardSyncFailure failure_policy = BackupGuardSyncFailure::kReinstate, BackupTestHook* hook = nullptr);
 // A directory is a BACKUP TO result; a regular file is a BACKUP STREAM container.
 void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target, BackupTestHook* hook = nullptr);
-// Extract into a private directory owned by the offline restore.
+// Extract into an empty private directory owned by the offline restore.
 void ExtractBackupStream(const std::filesystem::path& stream, const std::filesystem::path& unpacked);
 // The source is a private, validated copy with exactly this inventory.
 std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root, BackupRecord record,

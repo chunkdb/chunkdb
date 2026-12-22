@@ -2541,7 +2541,7 @@ class ChunkStore {
 
     void FlushAllPendingWalBatches() noexcept;
     // Closes the WAL append stream of every cached chunk (shutdown).
-    void CloseAllWalStreams() noexcept;
+    [[nodiscard]] bool CloseAllWalStreams() noexcept;
     [[nodiscard]] bool IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noexcept;
 
     // Shared tail of every ordinary (non-conditional) mutation. The caller

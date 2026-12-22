@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,6 +18,8 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#include <windows.h>
 #endif
 
 namespace {
@@ -115,7 +118,30 @@ void DiskFullReplacementPreservesErrorAndPaths() {
     for (const auto& entry : std::filesystem::directory_iterator(directory.path())) assert(entry.path() == path);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+void RenameAllocationFailureReleasesTemporary() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-rename-allocation");
+    const auto path = directory.path() / "index";
+    const Bytes previous{1U};
+    AtomicWrite(path, previous, true, true);
+    for (const bool replace : {true, false}) {
+        constexpr auto point = "CHUNKDB_FAILPOINT_RENAME_BUFFER_ALLOC_ONCE";
+        Env(point, "1");
+        DWORD before = 0U, after = 0U;
+        assert(GetProcessHandleCount(GetCurrentProcess(), &before));
+        bool failed = false;
+        try {
+            if (replace) AtomicWrite(path, Bytes{2U}, true, true);
+            else (void)PublishNewFile(directory.path() / "new", Bytes{2U});
+        } catch (const std::bad_alloc&) { failed = true; }
+        assert(GetProcessHandleCount(GetCurrentProcess(), &after));
+        Env(point, "");
+        assert(failed && before == after && LoadFile(path) == previous);
+        for (const auto& entry : std::filesystem::directory_iterator(directory.path())) assert(entry.path() == path);
+    }
+}
+#else
 // A failed close is never repeated: the descriptor may be released already
 // and its number taken by another open, here a sentinel opened in that
 // number right after the close.
@@ -167,7 +193,9 @@ int main() {
     ProducerFailureDoesNotPublish();
     IoFailureRetainsThePublicationBoundary();
     DiskFullReplacementPreservesErrorAndPaths();
-#ifndef _WIN32
+#ifdef _WIN32
+    RenameAllocationFailureReleasesTemporary();
+#else
     FailedCloseIsNotRepeated();
 #endif
 }

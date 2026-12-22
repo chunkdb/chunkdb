@@ -1137,7 +1137,7 @@ void PrepareBackupTarget(const std::filesystem::path& source, const std::filesys
         backup_directory.empty() ? backup_directory : CanonicalBackupPath(backup_directory));
     directory.RequireUnshared();
     if (!directory.Empty()) throw std::invalid_argument("backup destination must be absent or empty");
-    PublishSafeFile(directory, kBackupIncompleteName, {'C', 'K', 'B', 'I'});
+    PublishSafeFile(directory, kBackupIncompleteName, BackupGuardBytes(kBackupIncompleteName));
 }
 void EnsureBackupDirectory(const std::filesystem::path& path) {
     RequirePath(path); SafeDirectory directory; directory.Open(path, true); directory.Sync();
@@ -1466,7 +1466,7 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
             throw BackupPublicationUnknownError(std::string("publication outcome is unknown; installed restore was preserved: ") + completion.what());
         try {
             if (ConsumeFailpointEnv(reinstate_fail.c_str())) throw std::runtime_error("injected guard reinstatement failure");
-            PublishSafeFile(directory, guard, {'C', 'K', 'I', 'N'});
+            PublishSafeFile(directory, guard, BackupGuardBytes(guard));
         } catch (const std::exception& reinstatement) {
             throw BackupPublicationUnknownError(std::string("publication outcome is unknown: ") + completion.what() + "; guard reinstatement failed: " + reinstatement.what());
         }

@@ -825,9 +825,9 @@ ChunkStore::~ChunkStore() {
     SyncUnsyncedOnClose();
     // The stream pool is shared with other stores: give its slots back now
     // instead of when the chunks are destroyed.
-    CloseAllWalStreams();
+    const bool drained = CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
-    if (!shared_durability_log_ || shared_log_close_certified_) CloseSnapshotGeneration();
+    if (drained && (!shared_durability_log_ || shared_log_close_certified_)) CloseSnapshotGeneration();
     {
         std::lock_guard lock(unsynced_mutex_);
         if (unsynced_handover_ != nullptr) {
@@ -837,6 +837,7 @@ ChunkStore::~ChunkStore() {
             // An incomplete list still requires a full sync after another reopen.
             unsynced_handover_->overflow = unsynced_overflow_ || recovery_sweep_pending_;
             unsynced_handover_->durability_failed_on_close = durability_poisoned_.load(std::memory_order_acquire);
+            if (!drained) unsynced_handover_->durability_failed_on_close = true;
         }
     }
     snapshot_generation_mapping_.reset();

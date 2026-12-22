@@ -42,6 +42,11 @@ chunkdb_restore snapshot.ckstream /var/lib/chunkdb/restored
 ```
 
 `chunkdb_restore` checks a stream file and unpacks it to a private sibling of the restore destination before running the usual restore. Allow space for both the unpacked backup and the temporary restore copy. The server needs room in its data directory for a private validated copy during transfer.
+
+If offline restore stops during extraction or installation, rerun the stream restore with the same destination. Before unpacking again, the tool reports and removes abandoned inputs in `.chunkdb.backup-input.*` after checking the destination, directory identities, ownership record and exclusive lock. A running restore keeps its input.
+
+If the tool cannot verify ownership or reports a separate installation copy in `.chunkdb.restore.*`, stop all restores and inspect the reported path. Remove only a copy you have independently identified as abandoned. Check any installed destination separately with `chunkdb_verify`.
+
 Use SHOW CONNECTIONS from another connection to see the file and byte counts. A cancelled transfer or one that loses its connection is incomplete and must be taken again.
 
 ## 2. Verify and restore

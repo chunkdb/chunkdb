@@ -643,30 +643,19 @@ void ChunkStore::CloseWalAppendStream(const std::shared_ptr<RegularChunk>& chunk
     resources_->wal_stream_cv_.notify_all();
 }
 
-void ChunkStore::CloseAllWalStreams() noexcept {
-    std::vector<std::shared_ptr<LargeChunk>> large_chunks;
-    {
-        std::lock_guard lock(large_chunks_mutex_);
-        large_chunks.reserve(large_chunks_.size());
-        for (const auto& [_, large_chunk] : large_chunks_) {
-            large_chunks.push_back(large_chunk);
-        }
-    }
-    for (const auto& large_chunk : large_chunks) {
-        std::vector<std::shared_ptr<RegularChunk>> chunks;
-        {
-            std::lock_guard lock(large_chunk->mutex);
-            chunks.reserve(large_chunk->chunks.size());
-            for (const auto& [_, chunk] : large_chunk->chunks) {
-                chunks.push_back(chunk);
-            }
-        }
-        for (const auto& chunk : chunks) {
+bool ChunkStore::CloseAllWalStreams() noexcept {
+    // The registry is quiescent. Check for batches still pending after
+    // the closing barrier had its chance to flush them.
+    bool drained = true;
+    for (const auto& [_, large_chunk] : large_chunks_) {
+        for (const auto& [coord, chunk] : large_chunk->chunks) {
             std::unique_lock chunk_lock(chunk->mutex);
             AwaitChunkFilesLocked(chunk_lock, *chunk);
+            if (!chunk->wal_batch.empty()) drained = false;
             CloseWalAppendStream(chunk);
         }
     }
+    return drained;
 }
 
 std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::TakeIdleWalStreamLocked(
