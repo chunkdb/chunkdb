@@ -1771,6 +1771,8 @@ class ChunkStore {
     // Chunk directories prepared for synced image writes by this store.
     std::mutex image_dir_cache_mutex_;
     std::unordered_set<std::string> image_dir_cache_;
+    // Set once a parent sync by this store confirmed .chunkdb.intents.
+    std::atomic<bool> intent_dir_prepared_{false};
 
     // Held while the store is open, unless the directory's owner holds it.
     std::unique_ptr<ProcessLock> process_lock_;
@@ -2313,6 +2315,7 @@ class ChunkStore {
     // An ordinary table taking a name needs room for a reservation above its name floor.
     static void RequireWritableNameFloor(std::uint64_t name_floor);
     void RecoverConditionalRollbackIntents(bool validate_only = false);
+    void EnsureIntentDirectoryPrepared(const std::filesystem::path& directory);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
     [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config);

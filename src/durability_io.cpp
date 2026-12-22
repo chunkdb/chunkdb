@@ -84,6 +84,9 @@ void WriteAtomicTempFile(const std::filesystem::path& path, const std::vector<st
 }
 
 namespace {
+#ifdef CHUNKDB_FAILPOINTS
+thread_local std::function<void(const std::filesystem::path&)> before_directory_sync;
+#endif
 std::atomic<bool> g_directory_sync_observed{false};
 std::mutex g_directory_sync_observer_mutex;
 std::function<void(const std::filesystem::path&)> g_directory_sync_observer;
@@ -116,6 +119,12 @@ void NoteFileSynced(NativeFilePath path) {
     }
 }
 }  // namespace
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetBeforeDirectorySyncHookForTests(std::function<void(const std::filesystem::path&)> hook) {
+    before_directory_sync = std::move(hook);
+}
+#endif
 
 void SetDirectorySyncObserverForTests(std::function<void(const std::filesystem::path&)> observer) {
     std::lock_guard lock(g_directory_sync_observer_mutex);
@@ -524,6 +533,9 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
 }
 
 bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool inject_failure) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (before_directory_sync) before_directory_sync(path);
+#endif
     const std::wstring path_w = path.wstring();
     HANDLE handle = CreateFileW(
         path_w.c_str(),
@@ -836,6 +848,9 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
 }
 
 bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool inject_failure) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (before_directory_sync) before_directory_sync(path);
+#endif
     int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         const int open_error = errno;

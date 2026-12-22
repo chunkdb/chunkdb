@@ -1,6 +1,7 @@
 # Conditional and transaction intents
 
-Intents live under `.chunkdb.intents/`; their publication and removal are file/directory synced in every durability mode.
+Intents live under `.chunkdb.intents/`. Writers sync intent publication and removal in every durability mode.
+Before either kind of writer publishes the first intent, a sync of the table directory must confirm the name `.chunkdb.intents`. A concurrent or interrupted creation can leave that name visible before the sync completes.
 A conditional intent is named from its canonical WAL path relative to the table, with `/` replaced by `__`, plus `.rollback`. For example, `L_0_0__C_0_0.wal.rollback` names the WAL at `L_0_0/C_0_0.wal`.
 Recovery, offline verification and feed archive scans require the table's coordinate dimensions, canonical signed decimal coordinates, and the large-chunk directory that owns those coordinates.
 Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes. Recovery, conditional writes, read-only chunk snapshots, and disk-scanning feed replay use a bounded read and check that the record is exactly 16 bytes.
@@ -29,6 +30,7 @@ Recovery validates all transaction intents and each rollback member's complete r
 Recovery counts are independent of current statement limits, and streamed shape, table context, coordinate order and CRC admission precedes complete-record allocation.
 Overlapping rollback decisions for one coordinate must agree on the committed cut. A nonzero cut must end at the end of the WAL header or a complete valid frame. Writer recovery checks cuts before mutation, and disk-scanning feed replay checks every cut before returning any revisions.
 It resolves conditional intents first, then transaction intents.
+Before admitting writes, recovery syncs the existing intent directory even when it is empty. This makes an interrupted unlink durable so an old rollback cannot truncate a later WAL append. A failed sync prevents the table from opening for writes.
 
 Rollback truncates or removes each WAL to its recorded boundary. A missing or shorter nonzero prefix is damage.
 For a zero cut, recovery syncs the WAL directory if it exists before clearing the intent, including when a previous attempt already unlinked the WAL.

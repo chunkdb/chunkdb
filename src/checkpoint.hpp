@@ -23,6 +23,8 @@ void SyncDirectoryPath(const std::filesystem::path& path);
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path);
 [[nodiscard]] bool SyncDirectoryPathIfPresent(const std::filesystem::path& path);
 #ifdef CHUNKDB_FAILPOINTS
+// Runs on the calling thread before opening a directory for sync.
+void SetBeforeDirectorySyncHookForTests(std::function<void(const std::filesystem::path&)> hook);
 void SyncFilePath(const std::filesystem::path& path, bool inject_failure);
 void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure);
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failure);
