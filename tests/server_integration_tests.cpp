@@ -8251,7 +8251,7 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         std::condition_variable changed;
         bool ready = false, released = false;
         std::size_t filled = 0U, reads = 0U, prefills = 0U;
-        std::size_t blocked_size = 0U, blocked_at = 0U;
+        std::size_t buffer_size = 0U, buffer_offset = 0U; // As the last write attempt left the reply buffer.
         std::atomic<std::size_t> current_write{0U}, largest_write{0U}, writes{0U};
         void Run(Point point, std::size_t completed) override {
             if (point == Point::kBeforeReplyBufferWrite) {
@@ -8259,10 +8259,12 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
                 largest_write.store(std::max(largest_write.load(), completed));
                 writes.fetch_add(1U);
             }
-            if (point == Point::kAfterBlockedReplyWrite) {
+            // The deadline is checked before each write, so the last attempt
+            // can be the one that made progress rather than a blocked one.
+            if (point == Point::kAfterReplyBufferWrite || point == Point::kAfterBlockedReplyWrite) {
                 std::lock_guard lock(mutex);
-                blocked_size = current_write.load();
-                blocked_at = completed;
+                buffer_size = current_write.load();
+                buffer_offset = completed;
             }
             if (point != Point::kAfterClientRead || completed != 1U) return;
             std::unique_lock lock(mutex);
@@ -8292,9 +8294,9 @@ void TestSteadyReaderRenewsReplyProgressDeadline(bool fail_before_read = false,
         }
         std::string TimeoutMessage() {
             std::lock_guard lock(mutex);
-            assert(blocked_size > blocked_at);
-            return "reply progress deadline exceeded after " + std::to_string(blocked_at) +
-                " of " + std::to_string(blocked_size) + " bytes in the current reply buffer";
+            assert(buffer_size != 0U && buffer_offset <= buffer_size);
+            return "reply progress deadline exceeded after " + std::to_string(buffer_offset) +
+                " of " + std::to_string(buffer_size) + " bytes in the current reply buffer";
         }
         const std::function<void(std::string_view)> report = chunkdb::test::FeedPhaseWatchdog::Reporter();
     } hook;
