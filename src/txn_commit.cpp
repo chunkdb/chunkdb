@@ -401,6 +401,7 @@ bool ChunkStore::ApplyReplicatedProgress(std::uint64_t revision) {
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ReserveReplicatedRevision(revision);
     version_clock_.store(revision + 1U, std::memory_order_seq_cst);
+    if (managed_) managed_position_.store(revision, std::memory_order_release);
     return true;
 }
 

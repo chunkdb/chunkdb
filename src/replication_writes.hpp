@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -93,19 +94,56 @@ class WriteClaims {
     std::map<Key, std::deque<std::shared_ptr<Request>>> queues_{};
 };
 
+// One owner at a time, in the order of arrival, for work that can take long.
+// Unlike a mutex, a wait ends with a stop or at a deadline.
+class WriteGate {
+  public:
+    [[nodiscard]] bool Enter(std::stop_token stop = {},
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+    void Leave() noexcept;
+
+    class Hold {
+      public:
+        Hold() = default;
+        // Of a gate that the caller entered.
+        explicit Hold(WriteGate& gate) noexcept : gate_(&gate) {}
+        Hold(Hold&& other) noexcept : gate_(std::exchange(other.gate_, nullptr)) {}
+        Hold& operator=(Hold&& other) noexcept {
+            Release();
+            gate_ = std::exchange(other.gate_, nullptr);
+            return *this;
+        }
+        Hold(const Hold&) = delete;
+        Hold& operator=(const Hold&) = delete;
+        ~Hold() { Release(); }
+        void Release() noexcept {
+            if (auto* const gate = std::exchange(gate_, nullptr)) gate->Leave();
+        }
+        [[nodiscard]] explicit operator bool() const noexcept { return gate_ != nullptr; }
+
+      private:
+        WriteGate* gate_ = nullptr;
+    };
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    // The owner first, then who waits.
+    std::deque<std::uint64_t> queue_{};
+    std::uint64_t next_ = 0U;
+};
+
 // One staged entry and the statement that waits for it. It owns its claims,
 // so they outlive a statement that stopped waiting.
 struct PendingWrite {
     // kTurn: the entry is next, and its statement applies it here on the table
-    // that it holds closed. The applying thread waits until `finished`.
+    // that it holds closed.
     enum class State { kWaiting, kTurn, kApplied, kUnknown };
     DirectoryLogPosition position{};
     std::shared_ptr<WriteClaims::Request> claims{};
     std::optional<std::pair<std::string, std::string>> request{};
     std::size_t bytes = 0U;
     bool exclusive = false;
-    bool finished = false;
-    std::exception_ptr failure{};
     State state = State::kWaiting;
     std::string_view reason{};
     std::condition_variable done{};
@@ -142,9 +180,10 @@ struct DirectoryCopy {
 
 // Synchronous writes of a replication group (docs/design/SYNCHRONOUS_WRITES.md). The
 // leader's statements plan, stage an entry and wait. One thread on every
-// member applies committed entries in log order.
+// member applies committed entries in log order. A change of a whole table
+// runs beside it, one at a time, while entries of other tables go on.
 //
-// Lock order: the exclusive mutex, the durable mutex, the apply mutex, table
+// Lock order: the exclusive gate, the durable mutex, the apply gate, table
 // leases, claims, chunk locks, the order mutex, this object's mutex, the
 // election's mutex. No disk or network wait holds one of the last four.
 class ReplicationWrites {
@@ -191,6 +230,10 @@ class ReplicationWrites {
 
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();
+    // Waits until no change of a whole table runs beside the applying thread.
+    void AwaitTableChange();
+    // Runs in the thread that makes such a change, before its first step.
+    void SetTableChangeHookForTests(std::function<void(const std::string& table)> hook);
     // COMPACT TOMBSTONES on the leader: collects the empty chunks of the
     // table, then compacts on every member at one revision. The new floor.
     [[nodiscard]] std::uint64_t CompactTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
@@ -224,14 +267,16 @@ class ReplicationWrites {
     // Holds application and its bookkeeping while the directory is replaced.
     struct Pause {
         std::unique_lock<std::mutex> durable;
-        std::unique_lock<std::mutex> apply;
+        WriteGate::Hold apply;
     };
+    // Only on a member that follows and cannot start an election meanwhile.
     [[nodiscard]] Pause PauseApplication();
     // The tables are those of an installed directory at `applied`.
     void Resume(const Pause& pause, DirectoryLogPosition applied);
     // Makes every applied entry durable in the tables and lets the log drop
     // what it no longer needs.
     void MakeAppliedDurable();
+    // The tables have every entry through this one.
     [[nodiscard]] std::uint64_t Applied() const noexcept { return applied_.load(std::memory_order_acquire); }
     // This member could not apply or store an entry and needs a restart.
     [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
@@ -242,10 +287,20 @@ class ReplicationWrites {
 
     // Startup, before the election exists. Cuts native WAL tails that a power
     // loss can leave in chunks of entries after the applied position.
-    static void RepairTables(const std::filesystem::path& root, const ReplicationDirectoryLog& log);
+    // A chunk whose WAL lost bytes there, with the first entry after the
+    // applied position that writes it and the revision that entry follows.
+    struct RepairedChunk {
+        StoreId epoch{};
+        ChunkCoord coord{};
+        std::uint64_t entry = 0U;
+        std::uint64_t before_revision = 0U;
+    };
+    [[nodiscard]] static std::vector<RepairedChunk> RepairTables(const std::filesystem::path& root,
+        const ReplicationDirectoryLog& log);
     // Startup, with open tables: applies the committed entries the tables
     // miss, makes them durable and records the new applied position.
-    static void Recover(TableCatalog& catalog, ReplicationDirectoryLog& log);
+    static void Recover(TableCatalog& catalog, ReplicationDirectoryLog& log,
+        std::span<const RepairedChunk> repaired);
 
   private:
     friend class ChunkStore;
@@ -277,7 +332,7 @@ class ReplicationWrites {
         [[nodiscard]] std::uint64_t Take(const ChunkStore* store,
             const std::function<std::vector<std::uint8_t>(std::uint64_t)>& encode);
         [[nodiscard]] bool taken() const noexcept { return pending_ != nullptr; }
-        // Lets the applying thread go on, or fail as this statement did.
+        // The change is made, or this member failed as the statement did.
         void Finish(std::exception_ptr failure) noexcept;
 
       private:
@@ -300,14 +355,23 @@ class ReplicationWrites {
     [[nodiscard]] std::size_t SweepTable(const std::shared_ptr<Table>& table, std::uint64_t term);
 
     [[noreturn]] void Refuse(std::string_view reason) const;
+    // The exclusive gate for a statement, or a refusal after the wait limit.
+    [[nodiscard]] WriteGate::Hold EnterExclusive();
+    // The applying thread's part of one entry.
     void Apply(const DirectoryLogEntry& entry);
+    // The tables of these names hold the entry, durably or not.
+    void NoteDirty(std::span<const std::string> names, std::size_t bytes);
+    // Under mutex_: completes the waiter of an applied entry.
+    void CompleteLocked(DirectoryLogPosition position) noexcept;
+    // Makes a change of a whole table beside the applying thread: its
+    // statement here, or a thread that does the same work.
+    void BeginTableChange(const DirectoryLogEntry& entry, std::string table, std::function<void()> work);
+    void EndTableChange(std::exception_ptr failure) noexcept;
     static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo,
         std::vector<WriteClaims::Key>* emptied = nullptr);
     // Also after a restart: it changes nothing where its effect is there.
     static void ApplyMaintenance(TableCatalog& catalog, const MaintenanceEntry& entry);
     static void ApplyDefinition(TableCatalog& catalog, const DefinitionEntry& entry);
-    // Whether the statement that staged this entry applied it.
-    bool TakeTurn(const DirectoryLogEntry& entry);
     // So much is applied and not durable that the applying thread waits.
     [[nodiscard]] bool TablesFallBehind();
     static void MakeTablesDurable(TableCatalog& catalog, const std::set<std::string>& tables);
@@ -326,9 +390,9 @@ class ReplicationWrites {
 
     // A statement that closes a table for its own entry, or a copy until its
     // cut. Each would wait for the other's part of the applying thread.
-    std::mutex exclusive_mutex_;
+    WriteGate exclusive_;
     // Held while an entry is applied.
-    std::mutex apply_mutex_;
+    WriteGate apply_;
 
     // Chooses transaction IDs and revisions; nothing waits under it.
     std::mutex order_mutex_;
@@ -350,8 +414,22 @@ class ReplicationWrites {
     // More of them than the set holds, or none seen yet: read every table.
     bool sweep_ = false;
 
-    // The applying thread's own, under the apply mutex.
-    std::uint64_t applied_term_ = 0U;
+    // The change that runs beside the applying thread, which has passed its
+    // entry, and the last index that it passed.
+    struct TableChange {
+        DirectoryLogPosition position{};
+        std::string table{};
+        std::size_t bytes = 0U;
+    };
+    std::optional<TableChange> change_{};
+    std::condition_variable change_done_{};
+    std::uint64_t passed_ = 0U;
+    std::function<void(const std::string&)> change_hook_{};
+    // The work of an entry that no statement here waits for.
+    std::jthread change_thread_{};
+
+    // The last entry the applying thread passed, under the apply gate.
+    DirectoryLogPosition cursor_{};
     std::atomic<std::uint64_t> applied_{0U};
     std::atomic<bool> failed_{false};
 

@@ -457,7 +457,11 @@ void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManife
         if (next.term < current->term) Bad("replication term cannot regress");
         if (next.term == current->term && !current->voted_for.empty() && next.voted_for != current->voted_for)
             Bad("replication vote already recorded for this term");
-        if (next == *current) return;
+        if (next == *current) {
+            // Another field can have changed since admission.
+            expected = std::move(*live);
+            return;
+        }
     }
     live->replication_term_vote = std::move(next);
     AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(*live), true, true, nullptr, nullptr, false, [] {

@@ -1847,6 +1847,10 @@ class ChunkStore {
     // A table of a replication group with synchronous writes.
     bool managed_ = false;
     std::uint64_t managed_clock_floor_ = 0U;
+    // A managed table's last revision without a chunk, and what its position
+    // record holds. The second one belongs to PersistManagedPosition.
+    std::atomic<std::uint64_t> managed_position_{0U};
+    std::uint64_t persisted_position_ = 0U;
     // Serializes APPLY on a follower.
     std::mutex replication_apply_mutex_;
     // The effective name floor (ReportedVersion); 0 for followers or when absent.
@@ -2400,13 +2404,18 @@ class ChunkStore {
     // `emptied` receives the chunks that the entry left without content.
     static void ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo,
         std::vector<std::pair<StoreId, ChunkCoord>>* emptied = nullptr);
-    // Applies the collection from its chunk `next` on and returns the first
-    // one that a backup keeps from being collected, or their number. A chunk
-    // that has other content already, after a restart, stays as it is.
-    [[nodiscard]] std::size_t ApplyManagedCollection(const MaintenanceEntry& entry, std::size_t next);
+    // Applies a collection with a few syncs, however many chunks it has.
+    // False, with nothing changed, while a backup owns the files. A chunk that
+    // has other content already, after a restart, stays as it is.
+    [[nodiscard]] bool ApplyManagedCollection(const MaintenanceEntry& entry);
     // Whether the chunk is empty and its files still wait for a collection.
     // Fills in the deletion that a tombstone would keep.
     [[nodiscard]] bool UncollectedDeletion(const ChunkCoord& coord, std::uint64_t* version, std::uint64_t* commit_time_ms);
+    // The revision of the chunk's content, 0 for an empty one.
+    [[nodiscard]] std::uint64_t ManagedContentRevision(const ChunkCoord& coord);
+    // Makes the revision of the last change that no chunk holds durable, so
+    // that a restart reports the same position. One caller at a time.
+    void PersistManagedPosition();
     // The lowest revision a leader can give next, above every one this table
     // or an earlier owner of its name ever reported.
     [[nodiscard]] std::uint64_t ManagedRevisionFloor() const noexcept;

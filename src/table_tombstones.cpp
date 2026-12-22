@@ -103,15 +103,22 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
         // retained base. Publish complete durable current states before that
         // base can disappear, while each checkpoint owns its normal locks.
         store->WalBarrier();
+        // The first frame that a replication group writes onto a deleted
+        // chunk has all its columns, and the leader has collected the empty
+        // chunks. Only a table with chunk columns can still have WALs from
+        // before the group that need the old base.
+        const bool replay_base = !store->managed_ || !store->geometry_.chunk_schema().columns.empty();
         bool have_cursor = false;
         ChunkCoord cursor{};
-        for (;;) {
+        while (replay_base) {
             const auto page = store->coordinate_index_->CurrentPage(have_cursor, cursor, kMaxChunkScanLimit);
             for (const auto& coord : page.coords) {
                 auto chunk = store->TryGetLoadedChunk(coord);
                 const bool artifact = std::filesystem::exists(ChunkDataPath(store->data_dir_, store->geometry_, coord)) ||
                     std::filesystem::exists(ChunkWalPath(store->data_dir_, store->geometry_, coord));
                 if (!artifact && !chunk) continue;
+                if (store->managed_ && (!store->coordinate_index_->EmptyBoundary(coord) ||
+                        !std::filesystem::exists(ChunkWalPath(store->data_dir_, store->geometry_, coord)))) continue;
                 if (!chunk) {
                     // Exclusive table ownership keeps this off-cache state
                     // canonical without consuming global container credit.

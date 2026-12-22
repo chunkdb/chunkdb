@@ -105,9 +105,13 @@ void TableCatalog::ApplyReplicatedDefinition(const DefinitionEntry& entry) {
     // A later change is there, or this very one.
     if (info.schema.version > entry.schema_after || (info.schema.version == entry.schema_after &&
             EncodeTableOptions(info.options) == EncodeTableOptions(options))) {
-        // A restart can find a replacement that nothing synced.
+        // A restart can find a replacement that nothing synced. The change
+        // has its revision in the table even if it changed nothing.
         SyncFilePath(StoreManifestPath(table->dir_));
         SyncDirectoryPath(table->dir_);
+        auto lease = table->AcquireForApply();
+        if (!lease) throw std::runtime_error("table '" + entry.name + "' closed under a replicated change");
+        (void)lease->store().ApplyReplicatedProgress(entry.revision);
         return;
     }
     RewriteManifest(

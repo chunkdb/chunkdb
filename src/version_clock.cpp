@@ -118,6 +118,26 @@ bool TryParseVersionClockRecord(
     return true;
 }
 
+namespace {
+constexpr std::array<std::uint8_t, 4> kTablePositionMagic = {'C', 'K', 'P', 'O'};
+}  // namespace
+
+std::vector<std::uint8_t> SerializeTablePosition(std::uint64_t revision) {
+    std::vector<std::uint8_t> bytes(kTablePositionMagic.begin(), kTablePositionMagic.end());
+    WriteLe64(bytes, revision);
+    WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
+    return bytes;
+}
+
+std::uint64_t ParseTablePosition(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() != kTablePositionRecordSize ||
+        !std::equal(kTablePositionMagic.begin(), kTablePositionMagic.end(), bytes.begin()) ||
+        ReadLe32(bytes, 12U) != Crc32(bytes.data(), 12U) ||
+        ReadLe64(bytes, 4U) == std::numeric_limits<std::uint64_t>::max())
+        throw std::runtime_error("expected a checked CKPO/u64/CRC32 record");
+    return ReadLe64(bytes, 4U);
+}
+
 bool IsValidInitializedStoreMarker(const std::vector<std::uint8_t>& bytes) {
     return IsValidInitializedMarker(bytes);
 }
@@ -703,9 +723,30 @@ void ChunkStore::StartFollowerClock() {
     // applied before the start is not kept. The clock may start below its
     // persisted ceiling, which only bounds tokens; the directory's version
     // floor does not apply.
-    const std::uint64_t position = std::max(follower_base_.value_or(0U), coordinate_index_->maximum_recovered_revision());
+    std::uint64_t position = std::max(follower_base_.value_or(0U), coordinate_index_->maximum_recovered_revision());
+    if (managed_) {
+        // No source sends its last collection, compaction or change of the
+        // table again, so this member keeps that revision itself.
+        const auto path = data_dir_ / kTablePositionFileName;
+        try {
+            if (const auto bytes = ReadOptionalRegularFile(path, kTablePositionRecordSize, "table position"))
+                position = std::max(position, ParseTablePosition(*bytes));
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("table position " + path.string() + ": " + error.what());
+        }
+        managed_position_.store(position, std::memory_order_relaxed);
+        persisted_position_ = position;
+    }
     ReserveReplicatedRevision(position);
     version_clock_.store(position + 1U, std::memory_order_seq_cst);
+}
+
+void ChunkStore::PersistManagedPosition() {
+    const auto position = managed_position_.load(std::memory_order_acquire);
+    if (position <= persisted_position_) return;
+    const ScopedDurabilitySync sync(durability_sync_state_.get());
+    AtomicWrite(data_dir_ / kTablePositionFileName, SerializeTablePosition(position), true, true, nullptr, nullptr, false);
+    persisted_position_ = position;
 }
 
 std::uint64_t ChunkStore::ChunkCommitTimeForTests(std::int64_t chunk_x, std::int64_t chunk_y) {

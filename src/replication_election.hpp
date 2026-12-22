@@ -160,11 +160,14 @@ class ReplicationElection {
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;
     // Replace the whole directory with a snapshot from `source`. Staging runs
     // without the lock. `admit` then takes exclusive publication admission,
-    // and `begin` closes the table stores once the snapshot is still valid. An
-    // error before `begin` changes nothing. A later one fences this member.
+    // which can wait for a long statement while peer messages go on. If the
+    // snapshot is still valid, this member starts no election from there on,
+    // `pause` stops the application of the log, and `begin` closes the table
+    // stores. An error before `begin` changes nothing. A later one fences this
+    // member.
     [[nodiscard]] std::shared_ptr<const ReplicationGenesis> InstallDirectory(const ElectionDirectory& source,
         ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage, const std::function<void()>& admit,
-        const std::function<void()>& begin);
+        const std::function<void()>& pause, const std::function<void()>& begin);
     // The stores of an installed directory are open. Until then this member
     // starts no election, whatever time their recovery takes.
     void FinishInstall();

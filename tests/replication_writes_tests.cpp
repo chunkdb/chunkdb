@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -30,6 +31,8 @@
 #include <sys/wait.h>
 #endif
 
+#include "backup_metadata_test_access.hpp"
+#include "checkpoint.hpp"
 #include "chunk_file_header.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/engine.hpp"
@@ -57,6 +60,7 @@
 #include "typed_chunk_form.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
+#include "wait_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -121,7 +125,8 @@ struct Cluster {
     ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
     std::vector<std::shared_ptr<TableCatalog>> catalogs{};
 
-    explicit Cluster(std::size_t count = 3U) : members(count), catalogs(count) {
+    // The last `learners` members start without a vote.
+    explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U) : members(count), catalogs(count) {
         for (std::size_t i = 0U; i < members; ++i) names.push_back(std::string(1U, static_cast<char>('a' + i)));
         const auto seed = temp.path() / "seed";
         {
@@ -144,7 +149,9 @@ struct Cluster {
         }
         std::ofstream roster(temp.path() / "roster");
         roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
-        for (const auto& name : names) roster << "voter " << name << " chunks://" << name << ".example:4242/ peer_" << name << '\n';
+        for (std::size_t i = 0U; i < members; ++i)
+            roster << (i + learners < members ? "voter " : "learner ") << names[i] << " chunks://" << names[i]
+                   << ".example:4242/ peer_" << names[i] << '\n';
         roster.close();
         assert(roster);
         for (std::size_t i = 0U; i < members; ++i) {
@@ -211,11 +218,24 @@ struct Cluster {
         return reply.accepted;
     }
 
+    // Applies what is ready, and waits for a change of a whole table that
+    // runs beside it.
+    void Drain(std::size_t i) const {
+        while (Writes(i).Step()) {}
+        Writes(i).AwaitTableChange();
+    }
+
+    // The highest revision that this member's table reached.
+    std::uint64_t Position(std::size_t i, const std::string& table) const {
+        const auto lease = catalogs[i]->Require(table)->Acquire();
+        return lease->store().CompletedRevision().value();
+    }
+
     // Everything `from` has reaches `to` and is applied there.
     void CatchUp(std::size_t from, std::size_t to) const {
         for (unsigned int i = 0U; i < 32U; ++i) {
             (void)Deliver(from, to);
-            while (Writes(to).Step()) {}
+            Drain(to);
             const auto source = (*this)[from].Status();
             const auto target = (*this)[to].Status();
             if (target.last == source.last && target.committed == source.committed) return;
@@ -278,6 +298,10 @@ struct Cluster {
         Open(i);
     }
 };
+
+// C fetches the directory that `source` copied and installs it. `staged` runs
+// after the transfer.
+void TakeDirectory(const Cluster& group, std::size_t source, const std::function<void()>& staged = {});
 
 WriteEntry Sample() {
     WriteEntry entry{.txn = 7U, .created_ms = 1234U, .user = "alice"};
@@ -422,6 +446,16 @@ void SegmentedLog() {
     // that a failed sync dropped.
     assert(std::filesystem::file_size(link) == intact + batch.size() - 1U);
     std::filesystem::remove(link);
+    // A stored value can have the bytes of a complete batch. Inside a torn
+    // one they are no later batch.
+    {
+        DirectoryLogEntry carrier{{2U, 7U}, batch};
+        carrier.payload.resize(batch.size() + 64U);
+        const auto outer = ReplicationLogSegments::EncodeBatch(6U, 6U, std::vector{carrier});
+        write(std::span(outer).first(outer.size() - 32U));
+        contents = load();
+        assert(contents.entries.size() == 2U && contents.torn_bytes == outer.size() - 32U);
+    }
     // The highest commit index of a batch can name its own entries.
     {
         ReplicationLogSegments log(dir.path(), directory, membership);
@@ -749,6 +783,172 @@ void ExpectSameTable(const Cluster& group, std::size_t member, const std::string
     const auto other = TableManifest(group, member, table);
     assert(leader.store_id == other.store_id && leader.features.incompat == other.features.incompat && leader.schema == other.schema);
     assert(leader.chunk_schema == other.chunk_schema && leader.options == other.options);
+}
+
+// The deletion floor on disk is the only trace of the last compaction. It
+// also dropped what an earlier entry would need, so a restart must know that
+// the compaction was committed.
+void ACompactionProvesItsOwnCommit() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 40 0 IN t n = 1"));
+    group.CatchUp(0U, 1U);
+    for (std::size_t i = 0U; i < 2U; ++i) group.Writes(i).MakeAppliedDurable();
+    (void)Revision(group.Write(0U, 1U, s, "DELETE BLOCK 40 0 FROM t"));
+    const auto floor = Revision(group.Write(0U, 1U, s, "COMPACT TOMBSTONES t BEFORE 18446744073709551615"));
+    group.CatchUp(0U, 1U);
+    s.Close();
+    for (std::size_t i = 0U; i < 2U; ++i) {
+        group.Crash(i);
+        Session member(group.catalogs[i]);
+        Expect(member.Run("GET BLOCK 40 0 FROM t"), "_\r\n");
+        const auto lease = group.catalogs[i]->Require("t")->Acquire();
+        assert(lease->store().RetainedDeletionFloor() == floor);
+    }
+    assert(group.Position(0U, "t") == group.Position(1U, "t"));
+    for (std::size_t i = 0U; i < 2U; ++i) group.ExpectClean(i);
+}
+
+// A change of the table, a collection and a compaction take a revision that
+// no chunk holds. Every member reports it, also after a restart.
+void EveryMemberReportsTheSamePosition() {
+    Cluster group;
+    group.options.retain_bytes = 1U;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto check = [&] {
+        const auto position = group.Position(0U, "t");
+        group.CatchUp(0U, 1U);
+        assert(group.Position(1U, "t") == position);
+        // The log no longer brings anything back.
+        for (std::size_t i = 0U; i < 2U; ++i) group.Writes(i).MakeAppliedDurable();
+        group.ExpectClean(1U);
+        assert(group.Position(1U, "t") == position);
+    };
+    const auto before = group.Position(0U, "t");
+    // It changes nothing, and still takes a revision.
+    Expect(group.Write(0U, 1U, s, "ALTER TABLE t SET checkpoint_updates = 256"), "+OK\r\n");
+    assert(group.Position(0U, "t") > before);
+    check();
+    Expect(group.Write(0U, 1U, s, "ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+    check();
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 40 0 IN t n = 1"));
+    (void)Revision(group.Write(0U, 1U, s, "DELETE BLOCK 40 0 FROM t"));
+    assert(group.Pump(0U, 1U, [&] { return group.Writes(0U).CollectEmptyChunks(); }) == 1U);
+    check();
+    (void)Revision(group.Write(0U, 1U, s, "COMPACT TOMBSTONES t BEFORE 18446744073709551615"));
+    check();
+    // A copy of the directory carries it too.
+    for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+    TakeDirectory(group, 0U);
+    assert(group.Position(2U, "t") == group.Position(0U, "t"));
+}
+
+// While one table changes as a whole, the others go on: on the leader, where
+// a statement makes the change, and on a member that repeats it.
+void ATableChangeLetsOtherTablesGoOn() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session writer(group.catalogs[0]);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 40 0 IN t n = 1"));
+    (void)Revision(group.Write(0U, 1U, s, "DELETE BLOCK 40 0 FROM t"));
+    std::array<std::promise<void>, 2U> reached;
+    std::array<std::promise<void>, 2U> release;
+    for (std::size_t i = 0U; i < 2U; ++i)
+        group.Writes(i).SetTableChangeHookForTests([&, i](const std::string& table) {
+            assert(table == "t");
+            reached[i].set_value();
+            release[i].get_future().wait();
+        });
+    auto compact = std::async(std::launch::async,
+        [&] { return s.Run("COMPACT TOMBSTONES t BEFORE 18446744073709551615"); });
+    auto held = reached[0].get_future();
+    while (held.wait_for(0s) != std::future_status::ready) {
+        (void)group[0].SyncLog();
+        if (group[0].Status().last != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+        (void)group.Writes(0U).Step();
+        std::this_thread::yield();
+    }
+    const auto before = group.Writes(0U).Applied();
+    (void)Revision(group.Write(0U, 1U, writer, "SET BLOCK 0 0 IN other n = 5"));
+    Expect(writer.Run("GET BLOCK 0 0 FROM other"), Row(5U));
+    // The position waits for the change, so a restart starts before it.
+    assert(compact.wait_for(0s) != std::future_status::ready && group.Writes(0U).Applied() == before);
+    release[0].set_value();
+    (void)Revision(compact.get());
+    assert(group.Writes(0U).Applied() == group[0].Status().committed.index);
+
+    held = reached[1].get_future();
+    while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+    while (group.Writes(1U).Step()) {}
+    held.wait();
+    Session follower(group.catalogs[1]);
+    Expect(follower.Run("GET BLOCK 0 0 FROM other"), Row(5U));
+    assert(group.Writes(1U).Applied() < group[1].Status().committed.index);
+    release[1].set_value();
+    group.Drain(1U);
+    assert(group.Writes(1U).Applied() == group[1].Status().committed.index);
+    for (std::size_t i = 0U; i < 2U; ++i) group.Writes(i).SetTableChangeHookForTests({});
+}
+
+// However many chunks a collection has, the applying thread syncs only a few
+// files for it.
+void ACollectionSharesItsSyncs() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    constexpr std::size_t kChunks = 96U;
+    const auto until = std::to_string(4U * kChunks - 1U);
+    ExpectPart(group.Write(0U, 1U, s, "SET AREA 0 0 TO " + until + " 0 IN words n = 1"), "chunks");
+    ExpectPart(group.Write(0U, 1U, s, "DELETE AREA 0 0 TO " + until + " 0 FROM words"), "chunks");
+    group.Writes(0U).MakeAppliedDurable();
+    std::atomic<std::size_t> syncs{0U};
+    SetFileSyncObserverForTests([&](const std::filesystem::path&) { ++syncs; });
+    const auto collected = group.Pump(0U, 1U, [&] { return group.Writes(0U).CollectEmptyChunks(); });
+    SetFileSyncObserverForTests({});
+    assert(collected == kChunks && syncs < kChunks);
+    s.Close();
+    group.ExpectClean(0U);
+}
+
+// The copy waits for a table that a WATCH closes, the WATCH for a writer, and
+// the writer for the applying thread, which nothing may hold then.
+void ACopyBehindAWatchStopsNoWrite() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 91"); });
+    group.AwaitPending(0U, 1U);
+    const auto table = group.catalogs[0]->Require("t");
+    auto watch = test::RunUntilWaiting(test::WaitPoint::kLeases, [&] { return table->SubscribeFeed(); });
+    auto copy = std::async(std::launch::async, [&] { group.Writes(0U).MakeCopy(); });
+    BackupTestAccess::WaitForPinWaiter(*table);
+    group.Commit(0U, 1U);
+    (void)Revision(reply.get());
+    assert(watch.get() != nullptr);
+    copy.get();
+    assert(group.Writes(0U).CurrentCopy()->position == group[0].Status().committed);
+}
+
+// Nothing is decided while a change of a definition waits for another one, so
+// it gives up at the wait limit.
+void ADefinitionDoesNotWaitForever() {
+    Cluster group;
+    group.options.quorum_timeout = 1ms;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    auto alter = std::async(std::launch::async, [&] { return s.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"); });
+    group.AwaitPending(0U, 1U);
+    ExpectPart(other.Run("CREATE TABLE late (n u16) CHUNK 4 x 4"), "INVALID_ARGUMENT reason=no_quorum");
+    group.Commit(0U, 1U);
+    Expect(alter.get(), "+OK\r\n");
+    // The refused statement left no place in the queue behind.
+    Expect(group.Write(0U, 1U, other, "CREATE TABLE late (n u16) CHUNK 4 x 4"), "+OK\r\n");
 }
 
 // Tables are created, changed and dropped on the leader. Every member ends
@@ -1221,6 +1421,38 @@ void ALostWalTailComesBackFromTheLog() {
     group.ExpectClean(0U);
 }
 
+// An entry that is not committed never reached a WAL. Damage in a chunk that
+// only it names is lost data, not a tail that the log brings back.
+void ARestartFindsALostRevision() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    std::vector<std::uintmax_t> sizes;
+    std::filesystem::path wal;
+    for (unsigned int n = 80U; n < 83U; ++n) {
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = " + std::to_string(n)));
+        group.CatchUp(0U, 1U);
+        group.Writes(1U).MakeAppliedDurable();
+        for (const auto& file : std::filesystem::recursive_directory_iterator(group.Path(1U) / "tables" / "t"))
+            if (file.path().extension() == ".wal") wal = file.path();
+        sizes.push_back(std::filesystem::file_size(wal));
+    }
+    auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 83"); });
+    group.AwaitPending(0U, 1U);
+    assert(group.Deliver(0U, 1U) && group[1].Status().last != group[1].Status().committed);
+    group.Kill(1U);
+    {
+        std::fstream file(wal, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(static_cast<std::streamoff>(sizes[0]));
+        const std::string hole(static_cast<std::size_t>(sizes[1] - sizes[0]), '\0');
+        file.write(hole.data(), static_cast<std::streamsize>(hole.size()));
+        assert(file.good());
+    }
+    assert(Throws([&] { group.Open(1U); }));
+    group.Commit(0U, 2U);
+    (void)Revision(reply.get());
+}
+
 void ARestartSyncsWhatTheTablesAlreadyHave() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -1312,15 +1544,15 @@ void MembershipChangesUnderWrites() {
     assert(group[0].Status().configuration.voters == 3U && group[0].Status().configuration.incoming == 0U);
 }
 
-// The admitted peer session of C, the last member, at another one.
+// The admitted peer session of one member, C by default, at another one.
 struct PeerSession {
     CommandEngine engine;
     SessionState session{};
 
-    PeerSession(const Cluster& group, std::size_t source)
+    PeerSession(const Cluster& group, std::size_t source, std::size_t member = 2U)
         : engine(EngineConfig{.require_auth = false}, group.catalogs[source]) {
         (void)engine.Execute(session, "HELLO 3\r\n");
-        session.replication_peer = std::make_shared<const ReplicationVoter>(group.Group(source).membership->voters.back());
+        session.replication_peer = std::make_shared<const ReplicationVoter>(group.Group(source).membership->voters.at(member));
     }
     ChunkReplyMap Query(std::string_view statement) {
         const auto wire = engine.Execute(session, std::string(statement) + "\r\n");
@@ -1336,9 +1568,32 @@ struct PeerSession {
     }
 };
 
-// C fetches the directory that `source` copied and installs it. `staged` runs
-// after the transfer.
-void TakeDirectory(const Cluster& group, std::size_t source, const std::function<void()>& staged = {}) {
+// A member that waits for a long statement before it installs a directory
+// still hears its leader, so it starts no election.
+void HeartbeatsPassAWaitingInstall() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    PeerSession leader(group, 2U, 0U);
+    auto& gate = group.Group(2U).publication;
+    std::shared_lock statement(gate);
+    auto install = std::async(std::launch::async, [&] { const std::unique_lock exclusive(gate); });
+    while (gate.SharedAdmissionOpen()) std::this_thread::yield();
+    const auto beat = group[0].Request("c").value();
+    assert(beat.entries.empty());
+    for (const auto& line : {ReplicationRpcStatement(group[0].instance, beat), std::string("PING")}) {
+        auto reply = std::async(std::launch::async, [&] { return leader.engine.Execute(leader.session, line + "\r\n"); });
+        const bool answered = reply.wait_for(30s) == std::future_status::ready;
+        // Lets a waiting statement end before the test reports it.
+        if (!answered) statement.unlock();
+        const auto text = reply.get();
+        assert(answered && (text.starts_with('%') || text == "+PONG\r\n"));
+    }
+    statement.unlock();
+    install.get();
+}
+
+void TakeDirectory(const Cluster& group, std::size_t source, const std::function<void()>& staged) {
     PeerSession peer(group, source);
     const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
     const auto wanted = group[2].WantedDirectory().value();
@@ -1443,6 +1698,133 @@ void AnOvertakenCopyChangesNothing() {
     Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 }
 
+// C becomes the leader while it stages a directory it no longer needs. Its
+// write is in flight then, so nothing of its leadership may start over.
+void AnInstallLeavesANewLeaderAlone() {
+    Cluster group;
+    group.options.retain_bytes = 1U;
+    group.Open(0U);
+    group.options = {.quorum_timeout = 1ms, .retain_bytes = 64U * 1024U * 1024U};
+    group.Open(2U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 35"));
+    group.CatchUp(0U, 1U);
+    group.Writes(0U).MakeAppliedDurable();
+    for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+    bool superseded = false;
+    try {
+        TakeDirectory(group, 0U, [&] {
+            // B still has the whole log, brings C up to date and leaves.
+            group.Elect(1U, 2U);
+            group.CatchUp(1U, 2U);
+            group.Elect(2U, 1U);
+            Session late(group.catalogs[2]);
+            ExpectPart(late.Run("SET BLOCK 0 0 IN t n = 36"), "reason=quorum_timeout");
+        });
+    } catch (const std::runtime_error& error) {
+        superseded = std::string_view(error.what()).find("superseded") != std::string_view::npos;
+    }
+    assert(superseded && group[2].Status().role == "leader" && group.Writes(2U).Pending() == 1U);
+    assert(group.Writes(2U).ServingTerm() == group[2].Status().state.term);
+    // The chunk still belongs to that write.
+    Session next(group.catalogs[2]);
+    ExpectPart(next.Run("SET BLOCK 0 0 IN t n = 37"), "INVALID_ARGUMENT reason=no_quorum");
+    group.Commit(2U, 1U);
+    Expect(next.Run("GET BLOCK 0 0 FROM t"), Row(36U));
+    group.CatchUp(2U, 1U);
+    Session follower(group.catalogs[1]);
+    Expect(follower.Run("GET BLOCK 0 0 FROM t"), Row(36U));
+}
+
+// C finishes a DROP after a crash and raises its version floor by that. The
+// directory it takes in the same term must not find an older manifest.
+void ARecoveredDropLetsADirectoryIn() {
+    Cluster group;
+    group.options.retain_bytes = 1U;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    Session s(group.catalogs[0]);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN other n = 1"));
+    Expect(group.Write(0U, 1U, s, "DROP TABLE other"), "+OK\r\n");
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 38"));
+    // C has the entries and their commit index, and applies none of them.
+    while (group[2].Status().last != group[0].Status().last) (void)group.Deliver(0U, 2U);
+    group.Crash(2U);
+    assert(!group.catalogs[2]->Find("other") && group[2].Status().state.term == group[0].Status().state.term);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 39"));
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 40"));
+    group.Writes(0U).MakeAppliedDurable();
+    for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+    TakeDirectory(group, 0U);
+    assert(group[2].Status().enabled);
+    Session member(group.catalogs[2]);
+    Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(40U));
+}
+
+// A learner that is away has confirmed nothing, however short the log is.
+void ALearnerFollowsBeforeItVotes() {
+    Cluster group(2U, 1U);
+    group.now = std::max(group.now, group[0].Status().deadline);
+    group[0].Tick();
+    while (group[0].SyncLog()) {}
+    while (group.Writes(0U).Step()) {}
+    const auto term = group[0].Status().state.term;
+    assert(group.Writes(0U).ServingTerm() == term);
+    assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
+    group.CatchUp(0U, 1U);
+    group[0].SetPeerInstance("b", {});
+    assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
+    group[0].SetPeerInstance("b", group[1].instance, true);
+    assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
+    group.CatchUp(0U, 1U);
+    (void)group.Deliver(0U, 1U);
+    assert(group[0].Propose(term, true, "b").refusal.empty());
+}
+
+// Constant writes leave the log file free only between two batches. Whoever
+// waits for it gets it there.
+void TheAppliedPositionGetsTheLogFile() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 41"));
+    const auto applied = group.Writes(0U).Applied();
+    const auto term = group[0].Status().state.term;
+    assert(group[0].Status().applied_durable < applied);
+    auto entry = Sample();
+    entry.request.reset();
+    const auto payload = EncodeWriteEntry(entry);
+    DirectoryLogPosition position;
+    assert(group[0].StageWrite(term, payload, position).empty());
+
+    std::promise<void> syncing;
+    std::promise<void> release;
+    std::atomic<unsigned int> batches{0U};
+    std::atomic<std::uint64_t> recorded{0U};
+    SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+        if (!path.filename().string().starts_with("segment-")) return;
+        if (++batches == 1U) {
+            syncing.set_value();
+            release.get_future().wait();
+        } else recorded = group[0].Status().applied_durable;
+    });
+    auto log = std::async(std::launch::async, [&] {
+        assert(group[0].SyncLog());
+        while (!group[0].SyncLog()) std::this_thread::yield();
+    });
+    syncing.get_future().wait();
+    auto waiter = test::RunUntilWaiting(test::WaitPoint::kReplicationLog,
+        [&] { group[0].RecordApplied(applied, group.options.retain_bytes, std::numeric_limits<std::uint64_t>::max()); });
+    assert(group[0].StageWrite(term, payload, position).empty());
+    release.set_value();
+    log.get();
+    waiter.get();
+    SetFileSyncObserverForTests({});
+    assert(batches == 2U && recorded == applied);
+}
+
 void TheLogDropsWhatEveryTableHas() {
     Cluster group;
     group.options.retain_bytes = 1U;
@@ -1520,6 +1902,19 @@ int DefinitionChild(const std::filesystem::path& root, const char* point) {
     Expect(s.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
     (void)Revision(s.Run("SET BLOCK 4 0 IN t n = 9"));
     Expect(s.Run("DROP TABLE other"), "+OK\r\n");
+    return 3;
+}
+
+// Compacts a tombstone whose chunk was written before the applied position.
+int CompactionChild(const std::filesystem::path& root, const char* point) {
+    auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
+    Serve(catalog);
+    Session s(catalog);
+    (void)Revision(s.Run("SET BLOCK 40 0 IN t n = 1"));
+    Expect(s.Run("FLUSH WAL"), "+OK\r\n");
+    (void)Revision(s.Run("DELETE BLOCK 40 0 FROM t"));
+    txn_test::ScopedEnv failpoint(point, "1");
+    (void)s.Run("COMPACT TOMBSTONES t BEFORE 18446744073709551615");
     return 3;
 }
 
@@ -1702,9 +2097,36 @@ void DefinitionCrashBoundaries(const std::string& executable) {
     }
 }
 
+// The compaction is the last entry of the log, and nothing recorded that it
+// was committed.
+void CompactionCrashBoundaries(const std::string& executable) {
+    Cluster group(1U);
+    group.catalogs[0].reset();
+    for (const std::string point : {
+            "CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_DECISION_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_FINAL_INVENTORY_ONCE"}) {
+        const auto root = group.temp.path() / "crashed";
+        std::filesystem::remove_all(root);
+        std::filesystem::copy(group.Path(0U), root, std::filesystem::copy_options::recursive);
+        const auto code = Child(Quoted(executable) + " --compaction-child " + Quoted(root.string()) + ' ' + point);
+        if (code != 86) Expect(point + " exited " + std::to_string(code), "86");
+        auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
+        Serve(catalog);
+        Session s(catalog);
+        Expect(s.Run("GET BLOCK 40 0 FROM t"), "_\r\n");
+        assert(catalog->Require("t")->Acquire()->store().RetainedDeletionFloor() != 0U);
+        (void)Revision(s.Run("SET BLOCK 40 0 IN t n = 2"));
+        s.Close();
+        catalog.reset();
+        std::ostringstream report;
+        if (VerifyDataDirectory(root, report).errors != 0U) Expect(report.str(), "a clean directory");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--compaction-child") return CompactionChild(argv[2], argv[3]);
     if (argc == 4 && std::string_view(argv[1]) == "--definition-child") return DefinitionChild(argv[2], argv[3]);
     if (argc == 4 && std::string_view(argv[1]) == "--write-child") return CrashChild(argv[2], argv[3]);
     if (argc == 5 && std::string_view(argv[1]) == "--install-child") return InstallChild(argv[2], argv[3], argv[4]);
@@ -1712,6 +2134,7 @@ int main(int argc, char** argv) {
         InstallCrashBoundaries(argv[0]);
         CrashBoundaries(argv[0]);
         DefinitionCrashBoundaries(argv[0]);
+        CompactionCrashBoundaries(argv[0]);
         return 0;
     }
     EntryCodec();
@@ -1724,6 +2147,12 @@ int main(int argc, char** argv) {
     WriteTagsReachEveryMember();
     AreaAndBatchWritesAreOneEntry();
     DeletedChunksAreCollectedThroughTheLog();
+    ACompactionProvesItsOwnCommit();
+    EveryMemberReportsTheSamePosition();
+    ATableChangeLetsOtherTablesGoOn();
+    ACollectionSharesItsSyncs();
+    ACopyBehindAWatchStopsNoWrite();
+    ADefinitionDoesNotWaitForever();
     TableDefinitionsReachEveryMember();
     CatalogWatchesFollowTheLog();
     ADefinitionSurvivesItsLeader();
@@ -1738,12 +2167,18 @@ int main(int argc, char** argv) {
     AResultCanPassItsCounter();
     RestartsKeepCommittedWrites();
     ALostWalTailComesBackFromTheLog();
+    ARestartFindsALostRevision();
     ARestartSyncsWhatTheTablesAlreadyHave();
     AFollowerCannotApplyADivergedChunk();
     AnExclusiveStatementLetsTheApplierIn();
     FailedLogSyncFencesTheLeader();
     MembershipChangesUnderWrites();
+    ALearnerFollowsBeforeItVotes();
+    HeartbeatsPassAWaitingInstall();
     AMemberBehindTheLogTakesTheDirectory();
     AnOvertakenCopyChangesNothing();
+    AnInstallLeavesANewLeaderAlone();
+    ARecoveredDropLetsADirectoryIn();
+    TheAppliedPositionGetsTheLogFile();
     TheLogDropsWhatEveryTableHas();
 }

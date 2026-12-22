@@ -580,14 +580,6 @@ bool ChunkStore::CheckpointChunk(
     try {
         const bool archive_enabled = feed_slots_->ArchiveRequired();
         const auto archive_path = archive_enabled ? feed_slots_->PrepareArchive(chunk_coord) : std::filesystem::path{};
-        // The checkpoint replaces the WAL, so in every mode where
-        // acknowledgements promise durability (fsync-wal as well as
-        // fsync-checkpoint) the image must be durable before the WAL is
-        // removed; otherwise removing a durable WAL would silently downgrade
-        // the contract to the strength of an unsynced image.
-        const bool strict =
-            durability_mode_ != DurabilityMode::kRelaxed ||
-            barrier_durability_floor_.load(std::memory_order_acquire) || archive_enabled;
         const bool chunk_populated = ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get());
         // A follower never collects on its own: its empty chunks keep an
         // image until the primary's collection arrives through APPLY. One
@@ -595,9 +587,18 @@ bool ChunkStore::CheckpointChunk(
         const auto retained = !chunk_populated && RevisionsFromLog() && !collect
             ? coordinate_index_->EmptyBoundary(chunk_coord) : std::optional<ChunkIndexRecord>{};
         const bool collected = retained && retained->kind == ChunkIndexKind::kDeleted && retained->revision == chunk->version;
+        // The checkpoint replaces the WAL, so in every mode where
+        // acknowledgements promise durability (fsync-wal as well as
+        // fsync-checkpoint) the image must be durable before the WAL is
+        // removed; otherwise removing a durable WAL would silently downgrade
+        // the contract to the strength of an unsynced image. A tombstone is
+        // newer than either file, so then the order in which a crash loses
+        // the removals does not matter. The next barrier syncs them.
+        const bool strict = archive_enabled || (!collected && (durability_mode_ != DurabilityMode::kRelaxed ||
+            barrier_durability_floor_.load(std::memory_order_acquire)));
         if (!chunk_populated && (!RevisionsFromLog() || collect || collected)) {
             if (chunk->version != 0U) {
-                if (std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
+                if ((!collected || archive_enabled) && std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
                 PublishCollectionLocked(chunk_coord, *chunk, collect);
                 // The tombstone is durable; the image and WAL still hold the same empty state.
                 CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE");

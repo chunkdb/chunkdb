@@ -377,6 +377,8 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             hook(BackupTestHook::Point::kBeforeTablePin, entry.table->name());
             try { entry.pin.emplace(entry.table->PinForBackup(options.cancelled)); }
             catch (const TableNotFoundError&) { ThrowIfFenced(entry.table->name()); throw; }
+        };
+        const auto hold_files = [&](CaptureTable& entry) {
             hook(BackupTestHook::Point::kBeforeMaintenanceWait, entry.table->name());
             entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
         };
@@ -387,7 +389,19 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             last_request = requests_ ? requests_->LastTxn() : 0U;
             last_txn = last_txn_.load();
         };
-        for (auto& entry : tables) pin_table(entry);
+        if (options.before_cut) {
+            // An exclusive statement that waits for the leases of writers
+            // needs application to go on, and so does a pin behind it. The
+            // files come last: application can wait for them.
+            for (auto& entry : tables) pin_table(entry);
+            options.before_cut();
+            for (auto& entry : tables) hold_files(entry);
+        } else {
+            for (auto& entry : tables) {
+                pin_table(entry);
+                hold_files(entry);
+            }
+        }
         if (common_cut) {
             // Establish every maintenance hold before any revision is read.
             // After the cut, checkpoints must not replace files with newer images.

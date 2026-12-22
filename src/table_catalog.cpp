@@ -1729,6 +1729,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         if (reopen) tables_.clear();
         AdmittedReplicationMembership admitted;
         std::optional<ReplicationDirectoryLog> log;
+        std::vector<ReplicationWrites::RepairedChunk> repaired;
         if (managed_writes_) {
             // The log is authoritative. The tables hold a durable prefix of
             // it and any part of what follows.
@@ -1741,7 +1742,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             log->Confirm();
             log->ConvertToSegments();
             ReplicationWrites::DiscardCopies(config_.data_dir);
-            ReplicationWrites::RepairTables(config_.data_dir, *log);
+            repaired = ReplicationWrites::RepairTables(config_.data_dir, *log);
         } else {
             admitted = AdmitReplicationMembership(
                 config_.data_dir, directory, requested_membership, group_decision, config_.replication_transfer);
@@ -1754,9 +1755,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
         DirectoryLogPosition applied{};
         if (log) {
-            ReplicationWrites::Recover(*this, *log);
+            ReplicationWrites::Recover(*this, *log, repaired);
             applied = log->applied_position();
             log.reset();
+            // A DROP in the log can have raised the version floor there.
+            directory = read_directory();
         }
         std::shared_ptr<ReplicationElection> election;
         if (config_.replication_elections ||
@@ -1921,13 +1924,15 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
         const std::lock_guard operations(operations_mutex_);
         RaiseVersionFloor(snapshot.version_floor);
     }
-    // Peer messages take shared publication before the election's lock, and so
-    // does this install. A superseded snapshot releases both without a change.
-    // A statement that still waits for its write needs the applying thread, so
-    // that one stops only when no statement is left.
+    // This install takes exclusive publication before the election's lock.
+    // Heartbeats and votes take only the second one, so they pass while a
+    // long statement keeps the first. A superseded snapshot releases both
+    // without a change. A statement that still waits for its write needs the
+    // applying thread, so that one stops only when no statement is left, and
+    // only once this member is sure to follow until the end.
     SetReplicatedInventory(group->election->InstallDirectory(source, snapshot, stage,
+        [&] { publish = std::unique_lock(group->publication); },
         [&] {
-            publish = std::unique_lock(group->publication);
             if (writes) paused = writes->PauseApplication();
         },
         [&] {

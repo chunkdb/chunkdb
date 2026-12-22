@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "change_feed.hpp"
 #include "checkpoint.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunk_store_internal.hpp"
@@ -57,6 +58,12 @@ ChunkState CopyChunk(const Chunk& chunk) {
 }
 
 }  // namespace
+
+std::uint64_t ChunkStore::ManagedContentRevision(const ChunkCoord& coord) {
+    const auto chunk = GetOrLoadRegularChunk(coord);
+    const auto lock = LockStatementChunkShared(chunk->mutex);
+    return ContentRevision(geometry_, *chunk);
+}
 
 std::uint64_t ChunkStore::ManagedRevisionFloor() const noexcept {
     return std::max(managed_clock_floor_, version_clock_.load(std::memory_order_seq_cst));
@@ -334,28 +341,71 @@ bool ChunkStore::UncollectedDeletion(const ChunkCoord& coord, std::uint64_t* ver
     return true;
 }
 
-std::size_t ChunkStore::ApplyManagedCollection(const MaintenanceEntry& entry, std::size_t next) {
+bool ChunkStore::ApplyManagedCollection(const MaintenanceEntry& entry) {
     if (!managed_ || access_mode_ != AccessMode::kReadWrite || store_id_ != entry.epoch)
         throw std::logic_error("a replicated collection names a table this member does not manage");
     ThrowIfDurabilityPoisoned();
     ReserveReplicatedRevision(entry.last_revision());
-    for (; next < entry.chunks.size(); ++next) {
-        const auto& member = entry.chunks[next];
-        const auto chunk = GetOrLoadRegularChunk(member.coord);
-        std::unique_lock lock(chunk->mutex);
-        AwaitChunkFilesLocked(lock, *chunk);
+    std::pmr::vector<TxnStage::Target> targets;
+    targets.reserve(entry.chunks.size());
+    for (std::size_t i = 0U; i < entry.chunks.size(); ++i)
+        targets.push_back(TxnStage::Target{.coord = entry.chunks[i].coord, .write = i, .chunk = nullptr, .store = this});
+    std::vector<std::pair<ChunkCoord, std::shared_ptr<RegularChunk>>> collected;
+    {
+        const ScopedDurabilitySync sync(durability_sync_state_.get());
+        TxnStage::HeldLocks locks(std::pmr::get_default_resource());
+        TxnStage::Lock(targets, locks, std::chrono::steady_clock::now() + std::chrono::hours(24));
+        std::shared_lock maintenance(backup_maintenance_mutex_, std::try_to_lock);
+        if (!maintenance.owns_lock()) return false;
         // Two members can remember different deletions of one chunk. The
         // tombstone is only a hint for scans, so this member keeps its own.
-        if (chunk->written && chunk->version == member.version &&
-            !ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()) &&
-            !CheckpointChunk(member.coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint,
-                &ChunkStore::FlushSecondaryIndexes, entry.revision + next))
-            return next;
+        std::vector<ChunkIndexRecord> records;
+        std::vector<std::uint64_t> revisions;
+        for (const auto& target : targets) {
+            const auto& member = entry.chunks[target.write];
+            const auto& chunk = *target.chunk;
+            if (!chunk.written || chunk.version != member.version ||
+                    ChunkPopulated(geometry_, chunk.presence_bitmap, chunk.chunk_columns.get()))
+                continue;
+            records.push_back({.kind = ChunkIndexKind::kDeleted, .coord = member.coord, .revision = chunk.version,
+                .commit_time_ms = chunk.commit_time_ms, .schema_version = geometry_.chunk_schema().version});
+            revisions.push_back(entry.revision + target.write);
+            collected.emplace_back(member.coord, target.chunk);
+        }
+        if (!records.empty()) {
+            // As for one empty chunk in CheckpointChunk, but the tombstones of
+            // the entry share their syncs. The log holds the deletions, so
+            // their WALs need none.
+            FlushSecondaryIndexes(*this);
+            std::vector<ChunkCoord> coordinates;
+            coordinates.reserve(records.size());
+            for (const auto& record : records) coordinates.push_back(record.coord);
+            SnapshotGenerationWriteGuard snapshot(this, coordinates);
+            {
+                const std::lock_guard publish(checkpoint_publish_mutex_);
+                (void)coordinate_index_->PublishTombstones(records);
+                if (replication_checkpoint_feed_)
+                    for (std::size_t i = 0U; i < records.size(); ++i)
+                        replication_checkpoint_feed_->RecordCollection(*this, records[i], revisions[i]);
+                coordinate_index_->RemoveCheckpointCounts(records);
+            }
+            snapshot.Finish();
+        }
+    }
+    // Only files are left, which any later checkpoint of the chunk removes
+    // too if a backup keeps them now.
+    for (const auto& [coord, chunk] : collected) {
+        std::unique_lock lock(chunk->mutex);
+        AwaitChunkFilesLocked(lock, *chunk);
+        if (chunk->written && !ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
+            (void)CheckpointChunk(coord, chunk);
     }
     // Every member's clock follows the entry, whatever it collected.
     if (version_clock_.load(std::memory_order_seq_cst) <= entry.last_revision())
         version_clock_.store(entry.last_revision() + 1U, std::memory_order_seq_cst);
-    return next;
+    managed_position_.store(std::max(managed_position_.load(std::memory_order_relaxed), entry.last_revision()),
+        std::memory_order_release);
+    return true;
 }
 
 }  // namespace chunkdb

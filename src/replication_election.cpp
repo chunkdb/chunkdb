@@ -19,6 +19,7 @@
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "users.hpp"
+#include "wait_test_hook.hpp"
 
 namespace chunkdb {
 namespace {
@@ -102,6 +103,9 @@ struct ReplicationElection::State {
     // One owner of the log file at a time. A batch is written without the
     // mutex, so that votes, receipts and new entries do not wait for a disk.
     bool log_busy = false;
+    // Others that wait for the file. The next batch lets them go first, or
+    // constant writes would keep it busy for good.
+    std::size_t log_waiters = 0;
     std::uint64_t writing_through = 0;
     // The last entry that changed the voter configuration, 0 before any.
     std::uint64_t configured = 0;
@@ -233,7 +237,16 @@ struct ReplicationElection::State {
         Cut(kept);
     }
     // An append of another leader replaces the file's end.
-    void WaitForLog(std::unique_lock<std::mutex>& lock) { changed.wait(lock, [this] { return !log_busy; }); }
+    void WaitForLog(std::unique_lock<std::mutex>& lock) {
+        if (!log_busy) return;
+#ifdef CHUNKDB_FAILPOINTS
+        WaitTestHook::Notify(WaitTestHook::Point::kReplicationLog);
+#endif
+        ++log_waiters;
+        changed.wait(lock, [this] { return !log_busy; });
+        --log_waiters;
+        log_work.notify_all();
+    }
     // A former leader can hold committed entries that it has not written yet.
     // A receipt covers them, so they reach the disk before it.
     void WriteStaged() {
@@ -649,7 +662,7 @@ std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {
 
 std::shared_ptr<const ReplicationGenesis> ReplicationElection::InstallDirectory(const ElectionDirectory& source,
     ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage, const std::function<void()>& admit,
-    const std::function<void()>& begin) {
+    const std::function<void()>& pause, const std::function<void()>& begin) {
     auto& s = *state_;
     const auto position = snapshot.boundary.entry.position;
     // A new term, another leader or a newer local cut can overtake a slow
@@ -673,7 +686,32 @@ std::shared_ptr<const ReplicationGenesis> ReplicationElection::InstallDirectory(
     admit();
     std::unique_lock lock(s.mutex);
     s.WaitForLog(lock);
-    const auto record = check();
+    // This member can lead by now, with writes of its own in flight. Only a
+    // follower goes on, and it starts no election until the end.
+    (void)check();
+    s.installing = true;
+    const auto superseded = [&] {
+        s.installing = false;
+        s.ResetDeadline();
+    };
+    lock.unlock();
+    try {
+        pause();
+    } catch (const std::exception&) {
+        lock.lock();
+        superseded();
+        throw;
+    }
+    lock.lock();
+    s.WaitForLog(lock);
+    std::optional<ElectionCatalogEntry> current;
+    try {
+        current = check();
+    } catch (const std::runtime_error&) {
+        superseded();
+        throw;
+    }
+    const auto& record = *current;
     begin();
     s.installing = s.synchronous;
     std::shared_ptr<const ReplicationGenesis> inventory;
@@ -992,9 +1030,12 @@ MembershipProposal ReplicationElection::Propose(std::uint64_t session_term, bool
     const auto id = s.Index(member);
     if (add == s.Eligible(id) || (joint.retired & Bit(id)) || (!add && joint.voters == Bit(id)))
         return {.refusal = "invalid_membership"};
-    if (add && (s.synchronous ? !s.peers[id].synchronous || s.peers[id].matched + kLearnerLag < s.committed
-                              : s.peers[id].confirmed < s.committed))
-        return {.refusal = "learner_behind"};
+    // The allowance is for a learner that follows now. One that is away, or
+    // waits for a copy of the directory, has confirmed nothing in this term.
+    const auto& peer = s.peers[id];
+    const bool follows = !peer.instance.empty() && peer.synchronous && peer.matched != 0U &&
+        peer.matched + kLearnerLag >= s.committed;
+    if (add && (s.synchronous ? !follows : peer.confirmed < s.committed)) return {.refusal = "learner_behind"};
     if (s.Last().index > std::numeric_limits<std::uint64_t>::max() - 2U)
         return {.refusal = "log_exhausted"};
     joint.incoming = joint.voters ^ Bit(id);
@@ -1046,7 +1087,8 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
 bool ReplicationElection::SyncLog() {
     auto& s = *state_;
     std::unique_lock lock(s.mutex);
-    if (!s.synchronous || !s.enabled || s.log_busy || s.log.durable() == s.Last().index) return false;
+    if (!s.synchronous || !s.enabled || s.log_busy || s.log_waiters != 0U || s.log.durable() == s.Last().index)
+        return false;
     const auto batch = s.log.EncodePending();
     s.log_busy = true;
     s.writing_through = batch.through;
@@ -1076,7 +1118,7 @@ void ReplicationElection::WaitForLogWork(std::stop_token stop) {
     auto& s = *state_;
     std::unique_lock lock(s.mutex);
     (void)s.log_work.wait(lock, stop, [&] {
-        return s.enabled && !s.log_busy && s.log.durable() != s.Last().index;
+        return s.enabled && !s.log_busy && s.log_waiters == 0U && s.log.durable() != s.Last().index;
     });
 }
 

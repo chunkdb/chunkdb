@@ -786,6 +786,16 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         }
     }
 
+    const auto position_path = data_dir / chunkdb::kTablePositionFileName;
+    if (Present(position_path)) {
+        ++counters->checked;
+        try {
+            (void)chunkdb::ParseTablePosition(ReadFixedStoreRecord(position_path, chunkdb::kTablePositionRecordSize));
+        } catch (const std::exception& error) {
+            Report(counters, true, "table_position_invalid", position_path, error.what());
+        }
+    }
+
     const auto snapshot_path = data_dir / "chunkdb.snapshot";
     std::error_code snapshot_exists_ec;
     if (std::filesystem::exists(

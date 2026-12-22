@@ -842,12 +842,44 @@ CoordinatePage ChunkCoordinateIndex::CurrentPage(bool has_cursor, const ChunkCoo
 }
 
 bool ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
+    return PublishTombstones(std::span(&record, 1U)) != 0U;
+}
+
+std::size_t ChunkCoordinateIndex::PublishTombstones(std::span<const ChunkIndexRecord> records) {
     Check();
+    std::lock_guard publication(publication_mutex_);
+    std::vector<const ChunkIndexRecord*> added;
+    std::vector<ChunkCoordinateNode*> nodes;
+    added.reserve(records.size());
+    nodes.reserve(records.size());
+    for (const auto& record : records) {
+        if (auto* const node = PrepareTombstone(record)) {
+            added.push_back(&record);
+            nodes.push_back(node);
+        }
+    }
+    if (added.empty()) return 0U;
+    AppendRecords(added);
+    {
+        std::lock_guard lock(mutex_);
+        for (std::size_t i = 0U; i < added.size(); ++i) {
+            if (!nodes[i]->IsRetainedTombstone(added[i]->revision)) tombstones_.fetch_add(1U, std::memory_order_relaxed);
+            nodes[i]->retained_empty = *added[i];
+        }
+    }
+    for (std::size_t i = 0U; i < added.size(); ++i) {
+        retained_live_hints_.erase(added[i]->coord);
+        nodes[i]->checkpoint_count_revision = added[i]->revision;
+        nodes[i]->checkpoint_blocks = 0U;
+    }
+    return added.size();
+}
+
+ChunkCoordinateNode* ChunkCoordinateIndex::PrepareTombstone(const ChunkIndexRecord& record) {
     if (read_only_ || record.kind != ChunkIndexKind::kDeleted || record.present_blocks)
         throw std::invalid_argument("only a writer may retain an empty chunk boundary");
     if (record.schema_version > geometry_.layout().schema().version)
         throw std::invalid_argument("collection boundary schema is newer than the table");
-    std::lock_guard publication(publication_mutex_);
     ChunkCoordinateNode* node;
     std::optional<ChunkIndexRecord> previous;
     bool already_retained = false;
@@ -872,19 +904,28 @@ bool ChunkCoordinateIndex::PublishTombstone(const ChunkIndexRecord& record) {
         previous = live->second;
         already_retained = false;
     }
-    if (!already_retained) {
-        ValidateChunkIndexTransition(record, previous ? &*previous : nullptr);
-        AppendRecord(record);
-        {
-            std::lock_guard lock(mutex_);
-            if (!node->IsRetainedTombstone(record.revision)) tombstones_.fetch_add(1U, std::memory_order_relaxed);
-            node->retained_empty = record;
-        }
-        if (live != retained_live_hints_.end()) retained_live_hints_.erase(live);
-        node->checkpoint_count_revision = record.revision;
-        node->checkpoint_blocks = 0U;
+    if (already_retained) return nullptr;
+    ValidateChunkIndexTransition(record, previous ? &*previous : nullptr);
+    return node;
+}
+
+void ChunkCoordinateIndex::RemoveCheckpointCounts(std::span<const ChunkIndexRecord> records) {
+    const ScopedDurabilitySync count_sync(nullptr);
+    std::set<std::filesystem::path> directories;
+    std::vector<ChunkCoordinateNode*> removed;
+    for (const auto& record : records) {
+        auto* const node = Find(record.coord);
+        if (!node || !node->has_count_file) continue;
+        const auto path = ChunkCountPath(root_, geometry_, record.coord);
+        std::filesystem::remove(path);
+        directories.insert(path.parent_path());
+        removed.push_back(node);
     }
-    return !already_retained;
+    for (const auto& directory : directories) SyncDirectoryPath(directory);
+    for (auto* const node : removed) {
+        node->has_count_file = false;
+        node->rewrite_count_file = false;
+    }
 }
 
 void ChunkCoordinateIndex::RemoveCheckpointCount(const ChunkCoord& coord, ChunkCoordinateNode* node) {
@@ -932,25 +973,34 @@ void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, con
     node.rewrite_count_file = false;
 }
 
-void ChunkCoordinateIndex::AppendRecord(const ChunkIndexRecord& record) {
-    const auto large = geometry_.ChunkToLarge(record.coord);
-    const auto bytes = SerializeChunkIndexRecord(record, geometry_, large);
-    auto next = shards_;
-    auto [at, inserted] = next.try_emplace(large);
-    auto& shard = at->second;
-    const auto header = SerializeChunkIndexHeader({table_id_, geometry_.dims(), large});
-    const auto log_path = LogPath(large);
-    if (inserted) {
-        if (std::filesystem::exists(log_path))
-            throw std::runtime_error("unlisted coordinate log requires recovery before publication");
-        shard.inventory = {.coord = large, .committed_bytes = header.size()};
-    } else if (std::filesystem::file_size(log_path) != shard.inventory.committed_bytes) {
-        throw std::runtime_error("coordinate log has an unpublished append requiring recovery");
+void ChunkCoordinateIndex::AppendRecords(std::span<const ChunkIndexRecord* const> records) {
+    std::map<LargeChunkCoord, std::vector<std::uint8_t>> appends;
+    for (const auto* record : records) {
+        const auto large = geometry_.ChunkToLarge(record->coord);
+        const auto encoded = SerializeChunkIndexRecord(*record, geometry_, large);
+        auto& bytes = appends[large];
+        bytes.insert(bytes.end(), encoded.begin(), encoded.end());
     }
-    if (shard.inventory.committed_bytes > std::numeric_limits<std::uint64_t>::max() - bytes.size())
-        throw std::overflow_error("coordinate log byte count overflows");
-    shard.inventory.committed_bytes += bytes.size();
-    shard.observed_bytes = shard.inventory.committed_bytes;
+    auto next = shards_;
+    std::set<LargeChunkCoord> created;
+    for (const auto& [large, bytes] : appends) {
+        auto [at, inserted] = next.try_emplace(large);
+        auto& shard = at->second;
+        const auto log_path = LogPath(large);
+        if (inserted) {
+            if (std::filesystem::exists(log_path))
+                throw std::runtime_error("unlisted coordinate log requires recovery before publication");
+            created.insert(large);
+            shard.inventory = {.coord = large,
+                .committed_bytes = SerializeChunkIndexHeader({table_id_, geometry_.dims(), large}).size()};
+        } else if (std::filesystem::file_size(log_path) != shard.inventory.committed_bytes) {
+            throw std::runtime_error("coordinate log has an unpublished append requiring recovery");
+        }
+        if (shard.inventory.committed_bytes > std::numeric_limits<std::uint64_t>::max() - bytes.size())
+            throw std::overflow_error("coordinate log byte count overflows");
+        shard.inventory.committed_bytes += bytes.size();
+        shard.observed_bytes = shard.inventory.committed_bytes;
+    }
     auto decision = inventory_;
     decision.count = next.size();
     if (decision.generation == std::numeric_limits<std::uint64_t>::max())
@@ -961,19 +1011,32 @@ void ChunkCoordinateIndex::AppendRecord(const ChunkIndexRecord& record) {
     for (const auto& [coord, item] : next) { (void)coord; entries.push_back(item.inventory); }
     bool log_changed = false;
     try {
-        EnsureDirectoryPathExists(log_path.parent_path(), true);
-        if (inserted) {
-            AtomicWriteStream(log_path, [&](const AtomicFileSink& sink) { sink(header); sink(bytes); },
-                true, true, &log_changed, nullptr, false);
-        } else {
-            WalAppendStream output(log_path, std::ios::binary | std::ios::app);
-            if (!output.is_open()) throw BuildWalOpenError(log_path, output.error());
-            log_changed = true;
-            output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())).flush();
-            if (!output.good()) throw std::runtime_error("failed to append coordinate record " + log_path.string());
-            output.close();
-            if (!output.good()) throw std::runtime_error("failed to close coordinate log " + log_path.string());
-            SyncFilePath(log_path);
+        for (const auto& append : appends) {
+            const auto& large = append.first;
+            const auto& bytes = append.second;
+            const auto log_path = LogPath(large);
+            EnsureDirectoryPathExists(log_path.parent_path(), true);
+            if (created.contains(large)) {
+                const auto header = SerializeChunkIndexHeader({table_id_, geometry_.dims(), large});
+                bool replaced = false;
+                try {
+                    AtomicWriteStream(log_path, [&](const AtomicFileSink& sink) { sink(header); sink(bytes); },
+                        true, true, &replaced, nullptr, false);
+                } catch (const std::exception&) {
+                    log_changed = log_changed || replaced;
+                    throw;
+                }
+                log_changed = true;
+            } else {
+                WalAppendStream output(log_path, std::ios::binary | std::ios::app);
+                if (!output.is_open()) throw BuildWalOpenError(log_path, output.error());
+                log_changed = true;
+                output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())).flush();
+                if (!output.good()) throw std::runtime_error("failed to append coordinate record " + log_path.string());
+                output.close();
+                if (!output.good()) throw std::runtime_error("failed to close coordinate log " + log_path.string());
+                SyncFilePath(log_path);
+            }
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_AFTER_LOG_SYNC_ONCE");
         PublishInventory(decision, entries);
