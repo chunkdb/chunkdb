@@ -15,7 +15,7 @@ Writer startup validates all names, epochs, revisions, bases, prefix certificate
 Intents live under `.chunkdb.intents/`; their publication and removal are file/directory synced in every durability mode.
 A conditional intent is named from its canonical WAL path relative to the table, with `/` replaced by `__`, plus `.rollback`. For example, `L_0_0__C_0_0.wal.rollback` names the WAL at `L_0_0/C_0_0.wal`.
 Recovery, offline verification and feed archive scans require the table's coordinate dimensions, canonical signed decimal coordinates, and the large-chunk directory that owns those coordinates.
-Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes. Recovery, conditional writes, read-only chunk snapshots, and disk-scanning feed replay use a bounded read and check that the record is exactly 16 bytes.
+Its exact 16-byte record is `CKRB` (rollback) or `CKRC` (committed), pre-command WAL byte length `u64`, then CRC32 over the first 12 bytes. Recovery, read-only chunk snapshots, and disk-scanning feed replay use a bounded read and check that the record is exactly 16 bytes.
 A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and has `40 + (8 * dims + 8) * count` bytes:
 
 1. `CKTI`, format `u16` equal to 2, state `u8` (0 rollback, 1 committed), and table dimension count `u8`.
@@ -23,13 +23,11 @@ A transaction intent is `txn-<canonical nonzero decimal revision>.rollback` and 
 3. Per chunk in strictly increasing coordinate order: each active coordinate `i64`, then pre-commit WAL byte length `u64`; zero means no preceding WAL.
 4. CRC32 over all preceding bytes.
 
-Before mutation, writers establish a durable baseline and publish the rollback intent.
+Only transactions write intents. Before mutation, a transaction establishes a durable baseline and publishes its rollback intent.
 If repair or a required sync of an earlier WAL batch fails while establishing that baseline, the command writes no new intent or frames and the table stays fenced until recovery.
-If publication of a conditional rollback intent fails and durable cleanup cannot be confirmed, the writer fences the chunk under its lock. Recovery may still truncate the WAL to the intent's boundary.
-Atomic synced replacement with a committed intent commits the operation.
-Transactions always sync the new WAL frames before that replacement. Conditional chunk writes do so in synced modes.
-A relaxed conditional chunk write may still hold the new frame in the WAL batch.
-`SET CHUNK ... BLOCKS` uses this conditional intent path with IF and the ordinary WAL path without IF.
+Atomic synced replacement with a committed intent commits the transaction. It always syncs the new WAL frames before that replacement.
+A conditional chunk write is one WAL frame and creates no file. The frame's checksums are its decision, because recovery applies a whole frame or none of it. [Conditional chunk writes](../design/PERSISTENCE.md#conditional-chunk-writes) covers each failure.
+Conditional intents come from earlier builds. Writer recovery still resolves and removes them. Read-only snapshots, feed replay and offline verification still honor their boundaries. An earlier build can open a table whose conditional writes have no intents.
 A changing block batch writes one existing-format WAL frame. The conditional frame contains the full payload and presence spans. An ordinary frame includes the spans that changed, or both on the first write.
 Either path includes a variable-value replacement record when those values change and the message TLV when the batch publishes one.
 If a transaction's committed intent is visible but its directory sync remains unconfirmed, the writer retains the intent and fences its changed chunks before giving up their locks. Recovery may still see the prior rollback intent.

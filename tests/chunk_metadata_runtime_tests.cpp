@@ -153,11 +153,11 @@ void MetadataSurvivesWalImageEvictionAndRefresh() {
         ExpectMetadata(state, 7, "stored");
         if (kFailpointsCompiled) {
             auto rejected = Changed(store, {0, 0}, 8, "rollback");
-            Failpoint("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "1");
+            Failpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
             bool injected = false;
             try { (void)store.WriteChunkState({0, 0}, std::move(rejected), saved_version); }
             catch (const std::runtime_error&) { injected = true; }
-            Failpoint("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "");
+            Failpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "");
             assert(injected);
             state = store.ReadChunkState(0, 0);
             assert(state.version == saved_version && state.commit_time_ms == saved_time);

@@ -31,7 +31,7 @@ The server queues due relaxed checkpoints by default. This policy also moves due
 
 In relaxed mode a background checkpoint writes and syncs the chunk image and removes the WAL without holding the chunk lock.
 It takes the image, closes the WAL stream and marks the chunk under the lock, and clears the mark when it has retaken the lock.
-While the mark is set, ordinary block writes, full replacements and unconditional SET CHUNK BLOCKS change memory and the batch. Metadata, projected SET CHUNK and conditional writes that use the rollback intent wait for the mark.
+While the mark is set, ordinary block writes, full replacements and unconditional SET CHUNK BLOCKS change memory and the batch. Metadata, projected SET CHUNK and conditional writes sync the chunk's files first, so they wait for the mark.
 Its group-commit flush and checkpoint check wait for the checkpoint, which runs both when it ends.
 A write waits for the worker when the queued backlog reaches the hard bound of four checkpoint intervals or four WAL thresholds. While an image is publishing with the chunk lock released, only the updates and bytes after the captured image count toward the bound. A multi-chunk transaction releases its earlier chunk locks before waiting for queued work, then acquires its locks again in order before validation. An expiry sweep leaves a queued chunk at its bound for a later sweep so the checkpoint can use the same pool.
 Expiry also skips a chunk when index write admission is busy. An indexed writer may hold that admission while waiting for a checkpoint that the same worker must run.

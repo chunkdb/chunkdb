@@ -8,7 +8,7 @@ When a checkpoint image cannot be written, the existing image and WAL stay avail
 
 If writing or closing a temporary eviction WAL stream runs out of space and rollback succeeds, the triggering request returns DISK_FULL and leaves the earlier writes in their batch.
 When repair of an earlier WAL batch fails while preparing a conditional write or COMMIT, the current command returns INTERNAL and is unapplied.
-A conditional write whose WAL append repair fails under a rollback intent also returns INTERNAL. Local repair or recovery removes its records.
+A conditional write whose failed append cannot be cut back has an unknown outcome, as an ordinary write does.
 
 When preparing or copying backup files fails with a filesystem no-space error, BACKUP TO leaves an incomplete destination and RESTORE TABLE leaves its new name unpublished.
 Both report `DISK_FULL reason=disk_full`. A backup whose guard removal cannot be made durable or reversed reports an unknown publication outcome.

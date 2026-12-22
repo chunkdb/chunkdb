@@ -46,6 +46,7 @@
 #include "chunk_file_header.hpp"
 #include "checkpoint.hpp"
 #include "backup_metadata_test_access.hpp"
+#include "conditional_intent_test_utils.hpp"
 #include "test_utils.hpp"
 
 #ifndef _WIN32
@@ -748,157 +749,89 @@ void ApplyConditional(
     }
 }
 
-void RunIntentEstablishmentFailureCase(
-    ConditionalKind kind,
-    const char* failpoint) {
-    chunkdb::test::ScopedTempDir dir("chunkdb-reg-intent-establish");
-    auto config = BaseConfig(dir.path());
-    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
-    config.checkpoint_update_interval = 1'000'000;
-    config.checkpoint_wal_bytes = 1'000'000;
-
-    const bool published = std::string_view(failpoint) == "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE";
-    std::uint64_t expected = 0;
-    {
-        chunkdb::ChunkStore store(config);
-        store.SetBlockBits(0, 0, "10101");
-        expected = store.GetChunkVersion(0, 0);
-
-        bool threw = false;
-        {
-            ScopedEnv fp(failpoint, "1");
-            try {
-                ApplyConditional(kind, &store, expected);
-            } catch (const std::exception&) {
-                threw = true;
-            }
-        }
-        assert(threw);
-        assert(store.GetChunkVersion(0, 0) == expected);
-        assert(store.GetBlockBits(0, 0) == "10101");
-        assert(HasRollbackIntent(dir.path()) == published);
-
-        bool refused = false;
-        try { store.SetBlockBits(1, 1, "11100"); }
-        catch (const std::runtime_error& error) {
-            refused = std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
-        }
-        assert(refused == published);
-    }
-    {
-        chunkdb::ChunkStore restarted(config);
-        assert(restarted.GetBlockBits(0, 0) == "10101");
-        if (published) {
-            assert(!restarted.BlockExists(1, 1));
-            restarted.SetBlockBits(1, 1, "11100");
-        }
-        assert(restarted.GetBlockBits(1, 1) == "11100");
-        assert(!HasRollbackIntent(dir.path()));
-    }
-    {
-        chunkdb::ChunkStore crash_style_restart(config);
-        assert(crash_style_restart.GetBlockBits(0, 0) == "10101");
-        assert(crash_style_restart.GetBlockBits(1, 1) == "11100");
-    }
-}
-
-void TestIntentEstablishmentFailuresLeaveLiveStateUsable() {
-    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        for (const char* failpoint :
-             {"CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_WRITE_FAIL_ONCE",
-              "CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_SYNC_FAIL_ONCE",
-              "CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_CLOSE_FAIL_ONCE",
-              "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE",
-              "CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_INTENT_PUBLISH_ONCE"}) {
-            RunIntentEstablishmentFailureCase(kind, failpoint);
-        }
-    }
-}
-
-void RunPreExistingCommittedIntentFailureCase(
-    ConditionalKind kind,
-    const char* failpoint) {
-    chunkdb::test::ScopedTempDir dir("chunkdb-reg-intent-preexisting");
-    auto config = BaseConfig(dir.path());
-    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
-    config.checkpoint_update_interval = 1'000'000;
-    config.checkpoint_wal_bytes = 1'000'000;
-
-    {
-        chunkdb::ChunkStore store(config);
-        store.SetBlockBits(0, 0, "10101");
-        {
-            ScopedEnv retain(
-                "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE", "1");
-            ApplyConditional(kind, &store, store.GetChunkVersion(0, 0));
-        }
-        const std::string committed =
-            kind == ConditionalKind::kCas ? "11111" : "01010";
-        assert(store.GetBlockBits(0, 0) == committed);
-        assert(HasRollbackIntent(dir.path()));
-        store.SetBlockBits(0, 0, "00001");
-        store.SetBlockBits(2, 2, "00001");
-
-        bool threw = false;
-        {
-            ScopedEnv fp(failpoint, "1");
-            try {
-                ApplyConditional(kind, &store, store.GetChunkVersion(0, 0));
-            } catch (const std::exception&) {
-                threw = true;
-            }
-        }
-        assert(threw);
-        assert(store.GetBlockBits(0, 0) == "00001");
-        assert(store.GetBlockBits(2, 2) == "00001");
-        store.SetBlockBits(1, 1, "00110");
-        store.WalBarrier();
-    }
-    {
-        chunkdb::ChunkStore restarted(config);
-        assert(restarted.GetBlockBits(0, 0) == "00001");
-        assert(restarted.GetBlockBits(1, 1) == "00110");
-        assert(restarted.GetBlockBits(2, 2) == "00001");
-        assert(!HasRollbackIntent(dir.path()));
-    }
-}
-
-void TestPreExistingCommittedIntentFailuresAreSafe() {
-    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        RunPreExistingCommittedIntentFailureCase(
-            kind, "CHUNKDB_FAILPOINT_ROLLBACK_INTENT_INSPECT_FAIL_ONCE");
-        RunPreExistingCommittedIntentFailureCase(
-            kind, "CHUNKDB_FAILPOINT_ROLLBACK_INTENT_REPLACE_FAIL_ONCE");
-    }
-}
-
-void TestCommittedIntentCleanupFailuresRemainCommitted() {
-    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        for (const bool sync_failure : {false, true}) {
-            chunkdb::test::ScopedTempDir dir("chunkdb-reg-intent-commit-cleanup");
+// A conditional write is one WAL frame in every mode: it creates no file
+// beside the WAL, and the next start finds exactly the acknowledged state.
+void TestConditionalWritesCreateNoIntent() {
+    for (const auto mode : {chunkdb::DurabilityMode::kRelaxed, chunkdb::DurabilityMode::kFsyncWal,
+             chunkdb::DurabilityMode::kFsyncCheckpoint}) {
+        for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
+            chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-no-intent");
             auto config = BaseConfig(dir.path());
-            config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
-            config.checkpoint_update_interval = 1'000'000;
-            config.checkpoint_wal_bytes = 1'000'000;
-            const auto committed = kind == ConditionalKind::kCas ? "11111" : "01010";
+            config.durability_mode = mode;
+            const auto intents = chunkdb::ConditionalIntentDirectory(dir.path());
+            const std::string committed = kind == ConditionalKind::kCas ? "11111" : "01010";
+            std::uint64_t version = 0;
             {
                 chunkdb::ChunkStore store(config);
                 store.SetBlockBits(0, 0, "10101");
-                ScopedEnv failure(sync_failure ?
-                    "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_AFTER_UNLINK_BEFORE_DIR_SYNC_ONCE" :
-                    "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE", "1");
+                const auto wal = chunkdb::ChunkWalPath(dir.path(), store.geometry(), {0, 0});
+                const auto before = std::filesystem::file_size(wal);
                 ApplyConditional(kind, &store, store.GetChunkVersion(0, 0));
+                assert(std::filesystem::file_size(wal) > before);
+                assert(!std::filesystem::exists(intents));
                 assert(store.GetBlockBits(0, 0) == committed);
-                bool fenced = false;
-                try { store.WalBarrier(); }
-                catch (const std::runtime_error& error) {
-                    fenced = std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
-                }
-                assert(fenced == sync_failure);
+                version = store.GetChunkVersion(0, 0);
+                // A stale condition changes nothing and appends nothing.
+                const auto after = std::filesystem::file_size(wal);
+                ApplyConditional(kind, &store, version - 1U);
+                assert(store.GetChunkVersion(0, 0) == version && std::filesystem::file_size(wal) == after);
             }
             chunkdb::ChunkStore restarted(config);
-            assert(restarted.GetBlockBits(0, 0) == committed);
-            assert(!HasRollbackIntent(dir.path()));
+            assert(restarted.GetBlockBits(0, 0) == committed && restarted.GetChunkVersion(0, 0) == version);
+            assert(!std::filesystem::exists(intents));
+        }
+    }
+}
+
+// An earlier build left an intent for one chunk. Opening resolves it by its
+// state, and a conditional write then goes on without a new one.
+void TestEarlierBuildIntentsAreResolved() {
+    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
+        for (const bool rolled_back : {false, true}) {
+            chunkdb::test::ScopedTempDir dir("chunkdb-reg-earlier-intent");
+            auto config = BaseConfig(dir.path());
+            config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+            const chunkdb::Geometry geometry(config.geometry);
+            const auto wal = chunkdb::ChunkWalPath(dir.path(), geometry, {0, 0});
+            std::uint64_t boundary = 0;
+            {
+                chunkdb::ChunkStore store(config);
+                store.SetBlockBits(0, 0, "10101");
+                boundary = std::filesystem::file_size(wal);
+                ApplyConditional(kind, &store, store.GetChunkVersion(0, 0));
+            }
+            const auto intent = chunkdb::test::LeaveEarlierBuildIntent(
+                dir.path(), geometry, {0, 0}, /*committed=*/!rolled_back, boundary);
+            const std::string committed = kind == ConditionalKind::kCas ? "11111" : "01010";
+            {
+                // A process can stop after an unlink and before its directory
+                // sync, so opening syncs the intent directory last.
+                bool settled = false;
+                chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+                    if (path.filename() == intent.parent_path().filename()) settled = !std::filesystem::exists(intent);
+                });
+                chunkdb::ChunkStore store(config);
+                chunkdb::SetDirectorySyncObserverForTests({});
+                assert(settled);
+                assert(store.GetBlockBits(0, 0) == (rolled_back ? "10101" : committed));
+                assert((std::filesystem::file_size(wal) == boundary) == rolled_back);
+                ApplyConditional(kind, &store, store.GetChunkVersion(0, 0));
+                store.SetBlockBits(1, 1, "11100");
+                assert(!HasRollbackIntent(dir.path()));
+            }
+            {
+                // An empty directory gets the same sync: its last unlink may
+                // still be unconfirmed.
+                bool settled = false;
+                chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+                    if (path.filename() == intent.parent_path().filename()) settled = true;
+                });
+                chunkdb::ChunkStore restarted(config);
+                chunkdb::SetDirectorySyncObserverForTests({});
+                assert(settled);
+                assert(restarted.GetBlockBits(0, 0) == committed);
+                assert(restarted.GetBlockBits(1, 1) == "11100");
+            }
         }
     }
 }
@@ -919,16 +852,22 @@ class FailingLogSink {
     FailingLogSink& operator=(const FailingLogSink&) = delete;
 };
 
-void RunRejectedConditionalRollbackCase(
+// The frame of a conditional write reached the WAL, its sync failed, and so
+// did the cut that should have removed it. Memory keeps the old state, the
+// store is fenced, and the outcome is reported unknown because recovery can
+// find the whole frame.
+void RunUnrepairedConditionalAppendCase(
     ConditionalKind kind,
     const char* rollback_failpoint,
-    bool seed_existing_wal,
-    const char* failing_log = nullptr) {
+    chunkdb::DurabilityMode mode,
+    bool seed_existing_wal) {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-rollback");
     auto config = BaseConfig(dir.path());
-    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+    config.durability_mode = mode;
     config.checkpoint_update_interval = 1000000;
     config.checkpoint_wal_bytes = 1000000;
+    const std::string before = seed_existing_wal ? "10101" : "00000";
+    const std::string after = kind == ConditionalKind::kCas ? "11111" : "01010";
 
     {
         chunkdb::ChunkStore store(config);
@@ -937,88 +876,63 @@ void RunRejectedConditionalRollbackCase(
         }
         const auto expected = store.GetChunkVersion(0, 0);
 
-        bool threw = false;
-        std::string error;
-        int failed_logs = 0;
+        std::string stage;
         {
-            ScopedEnv after_append(
-                "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "1");
+            ScopedEnv append_failure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
             ScopedEnv rollback_failure(rollback_failpoint, "1");
-            std::optional<FailingLogSink> sink;
-            if (failing_log != nullptr) sink.emplace(failing_log, &failed_logs);
             try {
-                if (kind == ConditionalKind::kCas) {
-                    (void)store.CasChunkState(
-                        0,
-                        0,
-                        expected,
-                        std::string(store.geometry().ChunkPayloadBits(), '1'),
-                        std::string(store.geometry().ChunkBlockCount(), '1'));
-                } else {
-                    const std::vector<chunkdb::ChunkBatchOp> ops = {
-                        {.set = true, .x = 0, .y = 0, .bits = "01010"}};
-                    (void)store.ApplyChunkBatch(0, 0, true, expected, ops);
-                }
-            } catch (const std::exception& e) {
-                threw = true;
-                error = e.what();
+                ApplyConditional(kind, &store, expected);
+            } catch (const chunkdb::WriteOutcomeUnknownError& error) {
+                stage = error.stage();
             }
         }
-        assert(threw);
-        // A failed log line neither replaces the error nor skips failing closed.
-        assert(failed_logs == (failing_log != nullptr ? 1 : 0));
-        assert(error.find("injected conditional-mutation failure after WAL append") != std::string::npos);
-        assert(store.GetBlockBits(0, 0) ==
-               (seed_existing_wal ? "10101" : "00000"));
+        assert(stage == "wal_append_repair");
+        assert(store.GetBlockBits(0, 0) == before);
+        assert(store.GetChunkVersion(0, 0) == expected);
+        assert(!HasRollbackIntent(dir.path()));
 
-        // Rollback failure poisons all later durability-changing operations.
-        bool barrier_threw = false;
-        try {
-            store.WalBarrier();
-        } catch (const std::exception&) {
-            barrier_threw = true;
+        // The failed cut poisons all later durability-changing operations.
+        for (const bool barrier : {false, true}) {
+            bool refused = false;
+            try {
+                if (barrier) store.WalBarrier();
+                else store.SetBlockBits(1, 1, "00110");
+            } catch (const std::exception& error) {
+                refused = std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
+            }
+            assert(refused);
         }
-        assert(barrier_threw);
     }
 
-    // Startup consumes the durable rollback intent before WAL replay.
+    // A cut whose sync failed did remove the frame; the others left it whole.
+    const bool cut = std::string_view(rollback_failpoint) == "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE";
     {
         chunkdb::ChunkStore recovered(config);
-        assert(recovered.GetBlockBits(0, 0) ==
-               (seed_existing_wal ? "10101" : "00000"));
+        assert(recovered.GetBlockBits(0, 0) == (cut ? before : after));
         recovered.SetBlockBits(1, 1, "11100");
         recovered.WalBarrier();
     }
     {
         chunkdb::ChunkStore recovered(config);
-        assert(recovered.GetBlockBits(0, 0) ==
-               (seed_existing_wal ? "10101" : "00000"));
+        assert(recovered.GetBlockBits(0, 0) == (cut ? before : after));
         assert(recovered.GetBlockBits(1, 1) == "11100");
     }
 }
 
-void TestConditionalRollbackFailuresRecoverFailClosed() {
-    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        RunRejectedConditionalRollbackCase(
-            kind, "CHUNKDB_FAILPOINT_WAL_EXISTS_STAT_FAIL_ONCE", false);
-        RunRejectedConditionalRollbackCase(
-            kind, "CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE", false);
-        RunRejectedConditionalRollbackCase(
-            kind, "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE", false);
-        RunRejectedConditionalRollbackCase(
-            kind, "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", true);
-        RunRejectedConditionalRollbackCase(
-            kind, "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE", true);
-        RunRejectedConditionalRollbackCase(
-            kind,
-            "CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE",
-            false,
-            "failed to neutralize WAL after rejected conditional mutation");
-        RunRejectedConditionalRollbackCase(
-            kind,
-            "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE",
-            true,
-            "failed to neutralize WAL after rejected conditional mutation");
+void TestUnrepairedConditionalAppendsFailClosed() {
+    for (const auto mode : {chunkdb::DurabilityMode::kRelaxed, chunkdb::DurabilityMode::kFsyncWal}) {
+        for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
+            RunUnrepairedConditionalAppendCase(
+                kind, "CHUNKDB_FAILPOINT_WAL_EXISTS_STAT_FAIL_ONCE", mode, false);
+            RunUnrepairedConditionalAppendCase(
+                kind, "CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE", mode, false);
+            RunUnrepairedConditionalAppendCase(
+                kind, "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE", mode, false);
+            RunUnrepairedConditionalAppendCase(
+                kind, "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", mode, true);
+            RunUnrepairedConditionalAppendCase(
+                kind, "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE", mode, true);
+        }
     }
 }
 
@@ -1080,11 +994,13 @@ void TestConditionalPreCommitFailuresRemainAbsent() {
         RunConditionalPreCommitFailureCase(
             kind, "CHUNKDB_FAILPOINT_WAL_SIZE_STAT_FAIL_ONCE", true);
         RunConditionalPreCommitFailureCase(
-            kind, "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_INTENT_PUBLISH_ONCE", true);
+            kind, "CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_WAL_APPEND_ONCE", true);
         RunConditionalPreCommitFailureCase(
-            kind, "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", true);
+            kind, "CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE", true);
         RunConditionalPreCommitFailureCase(
-            kind, "CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE", true);
+            kind, "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", false);
+        RunConditionalPreCommitFailureCase(
+            kind, "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", true);
     }
 }
 
@@ -1136,6 +1052,7 @@ void TestConditionalCheckpointFailuresDoNotBecomePostCommitErrors() {
 void RunCommittedWarningFailureCase(
     ConditionalKind kind,
     const char* failpoint,
+    const char* warning,
     bool checkpoint_each_write) {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-warning");
     auto config = BaseConfig(dir.path());
@@ -1157,7 +1074,7 @@ void RunCommittedWarningFailureCase(
         int failed_warnings = 0;
         bool threw = false;
         {
-            FailingLogSink sink("conditional mutation committed", &failed_warnings);
+            FailingLogSink sink(warning, &failed_warnings);
             ScopedEnv fp(failpoint, "1");
             try {
                 ApplyConditional(kind, &store, expected);
@@ -1176,27 +1093,21 @@ void RunCommittedWarningFailureCase(
 void TestConditionalCommittedWarningFailuresKeepTheCommit() {
     for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
         RunCommittedWarningFailureCase(
-            kind, "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE", false);
+            kind, "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE",
+            "conditional mutation committed in WAL but checkpoint handling failed", true);
         RunCommittedWarningFailureCase(
-            kind, "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", true);
-        RunCommittedWarningFailureCase(
-            kind, "CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE", false);
+            kind, "CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE",
+            "WAL batch committed but snapshot generation could not be republished", false);
     }
 }
 
-// Throws a value that is not a std::exception from one post-commit step: the
-// intent directory sync after its unlink, or an inline checkpoint directory sync.
-void RunCommittedNonStdFailureCase(ConditionalKind kind, bool checkpoint_each_write) {
+// Throws a value that is not a std::exception from the inline checkpoint's
+// directory sync, which follows the commit point.
+void RunCommittedNonStdFailureCase(ConditionalKind kind) {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-nonstd");
     auto config = BaseConfig(dir.path());
-    if (checkpoint_each_write) {
-        config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
-        config.checkpoint_update_interval = 1;
-    } else {
-        config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
-        config.checkpoint_update_interval = 1'000'000;
-        config.checkpoint_wal_bytes = 1'000'000;
-    }
+    config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
+    config.checkpoint_update_interval = 1;
     const std::string committed =
         kind == ConditionalKind::kCas ? "11111" : "01010";
 
@@ -1204,13 +1115,10 @@ void RunCommittedNonStdFailureCase(ConditionalKind kind, bool checkpoint_each_wr
         chunkdb::ChunkStore store(config);
         store.SetBlockBits(0, 0, "10101");
         const auto expected = store.GetChunkVersion(0, 0);
-        const chunkdb::ChunkCoord coord;
         const auto root = std::filesystem::weakly_canonical(dir.path());
-        const auto intent = chunkdb::ConditionalIntentPath(root, store.geometry(), coord);
-        const auto image_dir = chunkdb::ChunkDataPath(root, store.geometry(), coord).parent_path();
+        const auto image = chunkdb::ChunkDataPath(root, store.geometry(), {0, 0});
+        const auto original = ReadFileBytes(image);
         int injected = 0;
-        bool intent_seen = false;
-        bool intent_cleared = false;
         bool threw = false;
         {
             struct ResetObservers {
@@ -1219,28 +1127,11 @@ void RunCommittedNonStdFailureCase(ConditionalKind kind, bool checkpoint_each_wr
                 }
             } reset;
             chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
-                if (injected != 0) return;
-                if (intent_cleared) {
-                    // Past the commit point only the inline checkpoint
-                    // syncs the image directory.
-                    if (checkpoint_each_write && path == image_dir) {
-                        ++injected;
-                        throw 7;
-                    }
-                    return;
-                }
-                if (path != intent.parent_path()) return;
-                // The first sync without the intent after it was written
-                // follows its unlink, past the commit point.
-                if (std::filesystem::exists(intent)) {
-                    intent_seen = true;
-                } else if (intent_seen) {
-                    intent_cleared = true;
-                    if (!checkpoint_each_write) {
-                        ++injected;
-                        throw 7;
-                    }
-                }
+                // Only the checkpoint replaces the image, and it syncs the
+                // directory right after.
+                if (injected != 0 || path != image.parent_path() || ReadFileBytes(image) == original) return;
+                ++injected;
+                throw 7;
             });
             try {
                 ApplyConditional(kind, &store, expected);
@@ -1258,8 +1149,7 @@ void RunCommittedNonStdFailureCase(ConditionalKind kind, bool checkpoint_each_wr
 
 void TestConditionalCommittedNonStdFailuresKeepTheCommit() {
     for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        RunCommittedNonStdFailureCase(kind, false);
-        RunCommittedNonStdFailureCase(kind, true);
+        RunCommittedNonStdFailureCase(kind);
     }
 }
 
@@ -2681,10 +2571,9 @@ int main() {
     TestBothVersionRecordsMissingRefusesWithoutPublication();
     TestStartupInventoryCapClassification();
     TestStartupInventoryErrorRefusesWithoutPublication();
-    TestIntentEstablishmentFailuresLeaveLiveStateUsable();
-    TestPreExistingCommittedIntentFailuresAreSafe();
-    TestCommittedIntentCleanupFailuresRemainCommitted();
-    TestConditionalRollbackFailuresRecoverFailClosed();
+    TestConditionalWritesCreateNoIntent();
+    TestEarlierBuildIntentsAreResolved();
+    TestUnrepairedConditionalAppendsFailClosed();
     TestConditionalPreCommitFailuresRemainAbsent();
     TestConditionalCheckpointFailuresDoNotBecomePostCommitErrors();
     TestConditionalCommittedWarningFailuresKeepTheCommit();

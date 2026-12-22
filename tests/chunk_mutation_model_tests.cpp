@@ -168,8 +168,9 @@ std::shared_ptr<const ChunkColumnState> Owner(const ChunkStore& store, std::uint
         store.geometry().chunk_schema(), nullptr, {{"owner", owner}}, true));
 }
 // A relaxed write without a condition is applied in memory, a never-written
-// chunk's first write included (docs/durability/write-acknowledgements.md); only IF
-// VERSION and IF ABSENT publish a durable decision.
+// chunk's first write included (docs/durability/write-acknowledgements.md). IF
+// VERSION, IF ABSENT and transformations also sync the chunk's earlier writes,
+// and none of them creates an intent file.
 void RelaxedUnconditionalWritesSyncNothing() {
     test::ScopedTempDir directory("chunkdb-relaxed-first-write");
     auto config = Config(directory.path());
@@ -211,21 +212,22 @@ void RelaxedUnconditionalWritesSyncNothing() {
         assert(syncs.Take() == 0U);
 
         // The conditional writes, and transformations (metadata and
-        // projected SET CHUNK), keep their durable decision: they publish an
-        // intent, and its directory is synced.
-        const auto intents = directory.path() / kConditionalIntentDirName;
+        // projected SET CHUNK), sync the table directory with whatever the
+        // chunk had, before they change it.
+        const auto table = directory.path();
         assert(store.TransformChunkState({4, 0}, {}, false, [&](ChunkState& target) {
             target.chunk_columns = Owner(store, 3U);
         }).ok);
-        assert(syncs.TakeSynced(intents));
+        assert(syncs.TakeSynced(table));
         assert(store.WriteChunkState({3, 0}, state, {}, /*if_absent=*/true).ok);
-        assert(syncs.TakeSynced(intents));
+        assert(syncs.TakeSynced(table));
         const auto expected = store.WriteChunkState({0, 0}, state, first);
         assert(expected.ok && expected.version == first);
         state.payload[0] = 10U;
         const auto versioned = store.WriteChunkState({0, 0}, state, first);
-        assert(versioned.ok && versioned.version > first && syncs.TakeSynced(intents));
+        assert(versioned.ok && versioned.version > first && syncs.TakeSynced(table));
         first = versioned.version;
+        assert(!std::filesystem::exists(directory.path() / kConditionalIntentDirName));
 
         // A barrier makes the first writes durable.
         store.WalBarrier();
@@ -405,7 +407,7 @@ void RelaxedDecisionsDeferDueCheckpoints() {
 }
 
 // While a background checkpoint writes a chunk's files without its lock,
-// Intent-backed writes and transactions wait for the checkpoint's files.
+// conditional writes and transactions wait for the checkpoint's files.
 // Ordinary block and whole-state writes return while the checkpoint is paused.
 // Nothing throws, and every write survives a reopen.
 void ChunkStateWritesWaitForBackgroundCheckpointFiles() {

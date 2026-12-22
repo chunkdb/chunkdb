@@ -39,7 +39,7 @@ data_dir/
     .chunkdb.lock/snapshot.writer     writer-lifetime coordination lock
     .chunkdb.lock/snapshot.owner      lock that excludes a second writer
     .chunkdb.initialized              checked revision-clock initialization marker
-    .chunkdb.intents/                  conditional and transaction recovery intents
+    .chunkdb.intents/                  transaction recovery intents, and conditional ones left by earlier builds
     .chunkdb.durability/               table-local shared durability log, when marked
       segment-0000000000000001         checked append-only segment
       settled                         checked recovery position and close certificate, when published
