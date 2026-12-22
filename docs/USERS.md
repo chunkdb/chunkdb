@@ -71,7 +71,7 @@ REPLICATION permits [WATCH REPLICATION](reference/feed/watch-replication.md#watc
 | GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, ordinary WATCH | READ on the table |
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on all tables |
-| SET BLOCK, DELETE BLOCK, SET CHUNK | WRITE on the table |
+| SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, SET or DELETE over AREA or BLOCKS | WRITE on the table |
 | ALTER TABLE, DROP TABLE, RECOVER TABLE, PROMOTE TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
 | CREATE TABLE | ADMIN on the name, on a matching prefix, or on all tables; WITH follower also needs REPLICATION |
 | APPLY | REPLICATION |

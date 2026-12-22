@@ -38,6 +38,8 @@ class ServerByteBudget;
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct WriteArea;
+struct SetChunks;
 struct GetBlockValues;
 struct Parsed;
 }  // namespace cql
@@ -691,6 +693,10 @@ class CommandEngine {
         MetricsRegistry::CommandClass& command_class,
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
         const std::function<void(std::size_t)>* reserve_reply = nullptr);
+    [[nodiscard]] std::string GroupWrite(SessionState& session, const cql::WriteArea* area,
+        const cql::SetChunks* batch, std::span<const std::optional<std::string>> parameters,
+        StatementLogInfo* info, std::unique_ptr<ReplyContinuation>* continuation,
+        const std::function<void(std::size_t)>* reserve_reply);
 };
 
 #ifdef CHUNKDB_FAILPOINTS

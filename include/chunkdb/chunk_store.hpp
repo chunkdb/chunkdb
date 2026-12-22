@@ -2298,11 +2298,21 @@ class ChunkStore {
         std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
         std::vector<TxnTableReads> other_reads = {}, const TxnBlockDeltas* deltas = nullptr,
         TxnBlockMemoryResource* block_memory = nullptr);
+    // A standalone statement reads the current states under the entire
+    // write lock set. All three callbacks run before the durable decision.
+    struct StatementGroup {
+        // False leaves the locked chunk untouched.
+        std::function<bool(const RegularChunk&, std::uint64_t, TxnChunkWrite&)> prepare;
+        // Only changed chunks, after stamping and checks.
+        std::function<void(const RegularChunk&, const TxnChunkWrite&)> changed;
+        std::function<void(std::uint64_t, std::span<const ChunkCoord>)> reply;
+    };
+    void CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group);
     template <bool Indexed>
-    std::uint64_t CommitTransactionAdmitted(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& read_set,
+    std::uint64_t CommitTransactionAdmitted(TxnSnapshot* snapshot, const std::vector<ChunkCoord>& read_set,
         std::vector<TxnChunkWrite> writes, const ReplicatedIdentity* replicated,
         std::vector<TxnTableReads> other_reads, const TxnBlockDeltas* deltas,
-        TxnBlockMemoryResource* block_memory, bool sparse_writes);
+        TxnBlockMemoryResource* block_memory, bool sparse_writes, const StatementGroup* group);
     // Raises an ordinary writer's clock to its floors after recovery, durably
     // before its first token, and records the opening interval for feeds.
     void RaiseVersionClockToFloor();
@@ -2570,10 +2580,14 @@ class ChunkStore {
     // block that fails leaves `state` as it was.
     template <typename Assignment>
     void SetBlockInStateAtIndex(ChunkState& state, std::size_t index, const std::vector<Assignment>& values,
-        const std::optional<ChunkCoord>& coord) const;
+        const std::optional<ChunkCoord>& coord, std::vector<VarChange>* deferred = nullptr) const;
+    // With `deferred`, the block's text and bytes changes are appended there
+    // and `state.vars` stays as it was: an area write edits each block once
+    // and merges the changes of all of a chunk's blocks in one pass.
     void SetTxnBlockInState(ChunkState& state, const ChunkCoord& coord, std::size_t index,
-        const std::vector<ColumnAssignment>& values) const;
-    void UnsetBlockInStateAtIndex(ChunkState& state, std::size_t index) const;
+        const std::vector<ColumnAssignment>& values, std::vector<VarChange>* deferred = nullptr) const;
+    void UnsetBlockInStateAtIndex(ChunkState& state, std::size_t index,
+        std::vector<VarChange>* deferred = nullptr) const;
     [[nodiscard]] std::optional<std::vector<ColumnValue>> BlockInStateAtIndex(const ChunkState& state, std::size_t index) const;
     // This thread's BlockWrite, emptied.
     static BlockWrite& ThreadBlockWrite();
@@ -2587,8 +2601,10 @@ class ChunkStore {
     // Clears every column of block `block_index`, in this thread's
     // BlockWrite.
     BlockWrite& PrepareUnsetBlockWrite(std::size_t block_index) const;
-    // Applies `write` to a state outside the store.
-    void ApplyBlockWriteToState(ChunkState& state, std::size_t block_index, BlockWrite& write, bool present) const;
+    // Applies `write` to a state outside the store. With `deferred`, the
+    // caller applies the text and bytes changes and checks their size.
+    void ApplyBlockWriteToState(ChunkState& state, std::size_t block_index, BlockWrite& write, bool present,
+        std::vector<VarChange>* deferred = nullptr) const;
     // Writes the fixed-width values and validity bits of `write` into
     // `payload`.
     static void WriteEditsToPayload(std::vector<std::uint8_t>& payload, std::size_t block_index, const BlockWrite& write);

@@ -4,6 +4,7 @@ The HELLO reply advertises the following capabilities.
 
 - `area_paging`
 - `area_scale`
+- `area_writes`
 - `block_batches`
 - `block_selection`
 - `channel_binding`

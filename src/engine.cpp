@@ -1270,6 +1270,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     static constexpr auto kFeatures = in_wire_order(std::to_array<Feature>({
         {"area_paging", 10},
         {"area_scale", 11},
+        {"area_writes"},
         {"block_selection", 18},
         {"block_value_lookup"},
         {"channel_binding", 9},

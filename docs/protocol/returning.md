@@ -1,5 +1,7 @@
 # RETURNING
 
+[Area writes](area-writes.md) with RETURNING append `rows` to the `chunks`, `blocks` and `versions` map. Each row describes a changed block. The row and byte limits apply to the whole statement.
+
 SET BLOCK and DELETE BLOCK with RETURNING answer the map `{applied, version, rows}` instead of a version.
 `applied` is false when IF VERSION or the IF condition refused the write; nothing changed and `rows` is empty.
 `version` is the chunk's version after the write, or its current version when refused. A refusal on a never-written chunk returns null. An applied no-op deletion from a never-written chunk returns zero. Inside a transaction it is the version in the transaction's view, null for a chunk the transaction wrote.

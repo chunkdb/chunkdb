@@ -15,14 +15,14 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | f32, f64 | IEEE 754 little-endian, 4 or 8 bytes. |
 | bits(N) | ceil(N/8) bytes, lowest bit first. |
 | text, bytes | UTF-8 text or uninterpreted bytes, within the column bound. |
-| SET CHUNK form | Chunk form defined by [Chunk form](chunk-form.md#chunk-form). |
+| SET CHUNK or SET CHUNKS form | [Chunk form](chunk-form.md#chunk-form). SET CHUNKS requires a full form for each destination. |
 | Expression | The type of the column operand it meets ([Conditions](../cql/conditions.md#conditions)). |
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 | TAG $n | The write tag as 0–256 binary bytes. |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
+For SET BLOCK, DELETE BLOCK, [area writes and SET CHUNKS](area-writes.md), and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
 The TAG allowance applies even to an empty tag frame. Each header is checked before its payload is read or allocated. NULL frames add no payload bytes. SET CHUNK with a chunk-form parameter has its own form bound. Small values remain accepted when their columns allow larger maxima.
 An oversized typed frame ordinarily closes the connection with `PROTOCOL reason=parameter_frame_limit`. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=statement_parameter_limit`.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
