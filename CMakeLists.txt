@@ -198,6 +198,8 @@ add_library(chunkdb_core STATIC
     src/replication_directory_log.cpp
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
+    src/replication_snapshot.cpp
+    src/replication_transfer.cpp
 )
 
 target_include_directories(chunkdb_core

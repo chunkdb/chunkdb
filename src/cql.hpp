@@ -416,6 +416,7 @@ struct ReplicationHello {
     std::string roster;
 };
 struct ReplicationFetch {
+    bool snapshot = false;
     std::uint64_t term = 0U;
     std::uint64_t index = 0U;
     std::uint64_t offset = 0U;

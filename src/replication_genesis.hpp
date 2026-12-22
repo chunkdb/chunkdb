@@ -38,6 +38,9 @@ class ReplicationGenesis {
     [[nodiscard]] static std::shared_ptr<const ReplicationGenesis> Read(const std::filesystem::path& root,
         const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all = false,
         std::span<const ReplicationMetadataCut> metadata = {});
+    // Preserve the original metadata and all non-table inventory records.
+    [[nodiscard]] static crypto::Sha256Digest StageTableInventory(const std::filesystem::path& root,
+        const std::filesystem::path& stage, const crypto::Sha256Digest& expected);
 
     // Check the very bytes the chunk reader will use, including absence.
     void CheckArtifact(const std::filesystem::path& path, bool present, std::span<const std::uint8_t> bytes) const;

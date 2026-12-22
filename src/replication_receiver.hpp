@@ -3,9 +3,10 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <stop_token>
 #include <string>
 
-#include "replication_directory_log.hpp"
+#include "replication_transfer.hpp"
 
 namespace chunkdb {
 
@@ -17,9 +18,8 @@ struct ReplicationCatchUpOptions {
     std::optional<std::chrono::milliseconds> timeout{};
 };
 
-// Read a stable committed suffix from the explicitly selected roster member.
-// The local cut is held under the exclusive startup locks throughout.
-[[nodiscard]] std::vector<DirectoryLogEntry> FetchReplicationSuffix(const ReplicationCatchUpOptions& options,
-    const ReplicationMembership& membership, const ReplicationDirectoryLog& log);
+// The authenticated connection stays alive through snapshot confirmation.
+[[nodiscard]] ReplicationTransfer FetchReplicationCut(const ReplicationCatchUpOptions& options,
+    const ReplicationMembership& membership, const ReplicationDirectoryLog& log, std::stop_token stop = {});
 
 }  // namespace chunkdb

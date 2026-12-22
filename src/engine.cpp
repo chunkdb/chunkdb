@@ -407,6 +407,13 @@ std::string CommandEngine::ExecutePlanned(
     BackupStreamTransport* backup_stream,
     const cql::Parsed* planned) {
     if (continuation) continuation->reset();
+    std::shared_lock<BackupMaintenanceGate> publication;
+    if (const auto* group = catalog_->replication_group()) {
+        publication = std::shared_lock(group->publication);
+        if (group->recovery_required)
+            return Protocol::Error("INVALID_ARGUMENT", "restart required after incomplete replication publication",
+                {{"reason", "replication_fenced"}});
+    }
     if (!std::exchange(session.request_admitted, false))
         if (auto refused = AdmitUserStatement(session, line)) return std::move(*refused);
     auto arguments = line;

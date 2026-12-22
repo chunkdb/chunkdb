@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed replication currently supports bootstrap, authenticated peer admission and startup catch-up of committed catalog metadata. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
+Managed members serve reads from a durable directory cut. They can fetch committed catalog and table changes at startup and continue catching up while running. Group client writes and elections stay fenced. For standalone replication, see [Operate a follower table](../../REPLICATION.md).
 
 ## Bootstrap a group
 
@@ -57,9 +57,21 @@ chunkdb_server --data-dir /srv/chunkdb/member-b \
   --replication-peer-password-file ./b-password --replication-peer-ca-file ./group-ca.pem
 ```
 
-Catch-up holds startup admission until the receiver has fetched and durably applied the source's retained committed suffix. Reads begin at that cut and use the resulting local user registry. The source must be able to match the receiver's current applied position. An unavailable source, a mismatched term or prefix, or a compacted base ahead of the receiver prevents startup with these flags. These flags authorize a source for this startup only. Catch-up runs again on a subsequent start when the flags are supplied. [Managed directory log durability](../../durability/replication-group.md)
+The receiver finishes local recovery first. It fetches a committed suffix when the source retains the receiver's position. If the source has compacted past it, the receiver requests a snapshot on the same authenticated connection. Use a source that supports snapshot transfer. The receiver checks the group, roster, genesis, term, checksums, catalog epoch and table identities before replacing data. It keeps its own member ID and opens reads only after the resulting cut and user registry are durable.
 
-The peer transfer has a single 30-second deadline. Use `--replication-catch-up-timeout-ms` to set a different budget. It includes DNS, TCP, TLS and SCRAM setup, all fragments and any waiting for the source's statement rate limit. Local validation and durable replay have their own storage work after transfer.
+Allow space for a second copy of the tables, inventory, log and metadata on the same filesystem. The encoded table tree is limited to 64 MiB. A table entry, including its complete table tree and catalog records, must also fit the 64 MiB directory log. This mode requires the same table names and epochs on both members.
+
+Each transfer has a 30-second deadline. Use `--replication-catch-up-timeout-ms` to allow more time for DNS, TCP, TLS, SCRAM, rate limits and all fragments. Snapshot staging must leave time for the final peer check before the install decision.
+
+## Keep a running member caught up
+
+Add `--replication-catch-up-interval-ms 1000` to the command above to start another fetch one second after each completed round. Without this flag the server catches up only at startup. Each round follows a finite committed cut so the source can keep advancing. Reads continue at the old cut during transfer and staging and wait during publication. Compare `commit_index` in `SHOW REPLICATION GROUP` on both members to monitor lag. The term pin and source selection apply to this process only.
+
+If the source is unavailable, reports another term, conflicts with the local prefix or sends invalid data, the member logs the error, keeps serving its current cut and tries again. The pause doubles after each failed round, up to one minute or the configured interval if that is longer. Check the source's identity and `commit_term`, certificate, credentials and available space. Restart the member to change the source or term, and never lower a term pin to bypass a refusal. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
+
+## Recover an interrupted transfer
+
+Keep the data directory intact, including `chunkdb.replication.install` and `.chunkdb.lock/replication.stage`. Restart the same member with its usual TLS and SCRAM settings. Omit the catch-up flags to recover the last local decision without contacting a peer. Startup discards uncommitted staging, finishes any guarded installation and replays committed entries before serving. Use `chunkdb_verify --data-dir /srv/chunkdb/member-b` on a stopped member to check the evidence. If it reports `replication_install_invalid`, preserve the files and investigate the damage. Removing the guard or copying another member's log can destroy the information needed to recover. [Managed directory log durability](../../durability/replication-group.md)
 
 ## Inspect membership
 

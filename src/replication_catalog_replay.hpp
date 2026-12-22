@@ -14,6 +14,7 @@ namespace chunkdb {
 struct DataDirManifest;
 struct DirectoryLogEntry;
 struct DirectoryLogCatalogGenesis;
+struct ReceivedSnapshot;
 class ReplicationDirectoryLog;
 class ReplicationGenesis;
 
@@ -35,6 +36,8 @@ struct ManagedCatalogEntry {
 // continuity from the already confirmed live cut under startup admission.
 void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataDirManifest& manifest,
     std::span<const DirectoryLogEntry> entries);
+void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
+    ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot, const std::function<void()>& recheck);
 
 // Startup owns the exclusive member lock and has not opened client or peer
 // service. Verify-only admission performs the same checks without mutation.

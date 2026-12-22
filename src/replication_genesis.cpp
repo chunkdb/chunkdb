@@ -13,6 +13,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_snapshot.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 #include "txn_history.hpp"
@@ -37,6 +38,7 @@ bool Excluded(const std::filesystem::path& relative) {
     if (!relative.parent_path().empty())
         return leaf == "chunkdb.snapshot.live" || leaf == "chunkdb.snapshot.changes";
     return leaf == kDataDirManifestFileName || leaf == kReplicationGenesisFileName || leaf == kReplicationApplyName ||
+        leaf == kReplicationInstallName || leaf.starts_with("chunkdb.replication.install.tmp.") ||
         leaf == kReplicationDirectoryLogName || leaf == kReplicationInventoryName || leaf == kReplicationAppliedName ||
         leaf.starts_with("chunkdb.replication.applied.tmp.") ||
         leaf.starts_with("chunkdb.replication.log.tmp.") || leaf.starts_with("chunkdb.replication.inventory.tmp.") ||
@@ -215,6 +217,68 @@ crypto::Sha256Digest ReplicationGenesis::Seal(const std::filesystem::path& root,
     }, true, true, nullptr, nullptr, false, before_publish,
         "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INVENTORY_AFTER_RENAME_ONCE");
     return inventory_hash.Finish();
+}
+
+crypto::Sha256Digest ReplicationGenesis::StageTableInventory(const std::filesystem::path& root,
+    const std::filesystem::path& stage, const crypto::Sha256Digest& expected) {
+    const auto path = root / kReplicationInventoryName;
+    SharedFileInput input(path);
+    auto remaining = input.Size();
+    crypto::Sha256 before;
+    crypto::Sha256 after;
+    const auto read = [&](std::size_t size) {
+        if (size > remaining) BadCut("truncated inventory", path);
+        std::vector<std::uint8_t> bytes(size);
+        if (input.ReadSome(bytes) != size) BadCut("truncated inventory", path);
+        remaining -= size;
+        before.Update(bytes);
+        return bytes;
+    };
+    const auto names = CutNames(stage);
+    AtomicWriteStream(stage / kReplicationInventoryName, [&](const AtomicFileSink& sink) {
+        const auto emit = [&](std::span<const std::uint8_t> bytes) {
+            after.Update(bytes);
+            sink(bytes);
+        };
+        emit(read(kHeaderBytes));
+        auto next = names.begin();
+        const auto insert_before = [&](std::string_view limit) {
+            for (; next != names.end() && (limit.empty() || next->name < limit); ++next) {
+                if (next->name != "tables" && !next->name.starts_with("tables/"))
+                    BadCut("unexpected staged file", stage / next->name);
+                std::vector<std::uint8_t> record;
+                WriteLe32(record, static_cast<std::uint32_t>(next->name.size()));
+                record.insert(record.end(), next->name.begin(), next->name.end());
+                record.push_back(next->directory ? 'D' : 'F');
+                crypto::Sha256Digest digest{};
+                std::uint64_t size = 0U;
+                if (!next->directory) {
+                    SharedFileHandle file(stage / next->name, true);
+                    size = file.Size();
+                    digest = HashFile(file, stage / next->name, size);
+                }
+                WriteLe64(record, size);
+                record.insert(record.end(), digest.begin(), digest.end());
+                emit(record);
+            }
+        };
+        while (remaining != 0U) {
+            const auto header = read(4U);
+            const auto length = ReadLe32(header, 0U);
+            if (length == 0U || length > 65536U) BadCut("invalid inventory name length", path);
+            const auto bytes = read(length);
+            const std::string_view name(reinterpret_cast<const char*>(bytes.data()), length);
+            const auto artifact = read(kArtifactBytes);
+            if (name == "tables" || name.starts_with("tables/")) continue;
+            insert_before(name);
+            emit(header);
+            emit(bytes);
+            emit(artifact);
+        }
+        insert_before({});
+        if (before.Finish() != expected) BadCut("inventory changed during installation", path);
+    }, true, true);
+    return after.Finish();
 }
 
 std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::filesystem::path& root,

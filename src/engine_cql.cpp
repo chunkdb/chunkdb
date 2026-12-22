@@ -4473,6 +4473,9 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
                             {{"reason", "replication_fenced"}});
+                    if (fetch.snapshot)
+                        return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
+                            session.replication_snapshot);
                     return group->FetchLog(fetch.term, fetch.index, fetch.offset);
                 },
                 [&](const cql::ShowStatus&) {

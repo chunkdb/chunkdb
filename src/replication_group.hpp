@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "chunkdb/backup_gate.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "crypto.hpp"
 
@@ -24,6 +25,8 @@ struct DataDirManifest;
 struct DirectoryLogEntry;
 class ReplicationDirectoryLog;
 struct ReplicationLogFetchView;
+struct ReplicationTransfer;
+struct ReplicationSnapshotStream;
 
 inline constexpr std::string_view kReplicationGenesisFileName = "chunkdb.replication.pending";
 inline constexpr std::size_t kReplicationFetchBytes = 32U * 1024U;
@@ -71,7 +74,7 @@ struct AdmittedReplicationMembership {
 [[nodiscard]] AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending,
-    const std::function<std::vector<DirectoryLogEntry>(
+    const std::function<ReplicationTransfer(
         const ReplicationMembership&, const ReplicationDirectoryLog&)>& startup_fetch);
 
 class ReplicationGroup {
@@ -80,7 +83,17 @@ class ReplicationGroup {
         std::shared_ptr<const ReplicationLogFetchView> fetch_view);
     const std::optional<ReplicationMembership> membership;
     const std::string roster_digest;
-    const std::shared_ptr<const ReplicationLogFetchView> fetch_view;
+    // A shared ticket covers a whole statement, including authentication
+    // and read planning. Only a verified, durably applied cut is published.
+    // The gate holds new readers behind a waiting publisher, so a steady
+    // stream of reads cannot postpone catch-up.
+    mutable BackupMaintenanceGate publication;
+    // Set under exclusive publication before the first change to the cut.
+    bool recovery_required = false;
+    [[nodiscard]] bool RecoveryRequired() const;
+    // Held across one catch-up round, including its transfer and staging.
+    std::mutex receiving;
+    std::shared_ptr<const ReplicationLogFetchView> fetch_view;
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
@@ -90,6 +103,8 @@ class ReplicationGroup {
 
     // Only a connection holding an admitted peer ticket may fetch the log.
     [[nodiscard]] std::string FetchLog(std::uint64_t term, std::uint64_t index, std::uint64_t offset) const;
+    [[nodiscard]] std::string FetchSnapshot(const std::filesystem::path& root, std::uint64_t term,
+        std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const;
 
   private:
     mutable std::mutex mutex_;

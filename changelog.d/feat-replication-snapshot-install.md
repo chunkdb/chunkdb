@@ -1,1 +1,1 @@
-- Test that managed startup catch-up preserves the receiver's applied cut when it rejects an oversized entry count, an oversized first entry or cumulative payload, a mismatched log position, an invalid source member or an untrusted TLS certificate. (#155)
+- Let managed members catch up committed catalog and same-epoch table changes while serving reads. Members behind a compacted log can install a verified snapshot and finish interrupted replay on restart. A failed round leaves the current cut in service and is retried. (#155)

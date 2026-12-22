@@ -32,6 +32,7 @@
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
 #include "replication_group.hpp"
+#include "replication_transfer.hpp"
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
 #include "store_manifest.hpp"
@@ -1473,7 +1474,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
 
     const bool writable = config_.access_mode == AccessMode::kReadWrite;
     const bool bootstrap_group = !config_.replication_bootstrap.empty();
-    if (config_.replication_startup_fetch &&
+    if (config_.replication_transfer &&
             (!writable || config_.allow_multiple_processes || !ReadDataDirManifest(config_.data_dir)))
         throw std::invalid_argument("replication catch-up requires an initialized directory and exclusive writer lock");
     if (bootstrap_group != !config_.replication_member.empty())
@@ -1558,7 +1559,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const bool needs_managed_lease = bootstrap_group ||
         (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
         (activation && activation->feature == kFeatureQuorumFailover);
-    if (config_.replication_startup_fetch && !needs_managed_lease)
+    if (config_.replication_transfer && !needs_managed_lease)
         throw std::invalid_argument("replication catch-up requires bootstrapped membership");
     if (needs_managed_lease) {
         if (!process_lock_ || config_.wal_archive.enabled())
@@ -1573,6 +1574,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     config_.replication_transport_check = {};
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
+    if (directory.replication_log_required) {
+        if (!replication_serving_lease_ || !process_lock_ || activation)
+            throw std::runtime_error("replication recovery requires exclusive admission and settled features");
+        RecoverReplicationInstall(config_.data_dir, directory);
+    }
     // Validate conflicting decisions before either recovery can publish files.
     if (activation) ValidateFeatureActivationJournal(config_.data_dir, *activation);
     RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get());
@@ -1618,7 +1624,10 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     if (!writable && startup_hook)
         startup_hook->Run(MigrationTestHook::Point::kBeforeReadOnlyTableInventory, {});
-    OpenExistingTables();
+    // Existing members replay and switch their directory before opening any
+    // store. A new seed must first pass normal table admission for bootstrap.
+    const bool open_after_replay = managed && directory.replication_log_required;
+    if (!open_after_replay) OpenExistingTables();
     if (managed || bootstrap_group) {
         if (!fenced_.empty()) throw std::runtime_error("replication genesis has a fenced table");
         if (!tables_.empty() && !commit_owner_context_)
@@ -1630,10 +1639,16 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         } else if (requested_membership && !group_decision && !directory.replication_membership) {
             ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
         }
+        const bool reopen = !open_after_replay && config_.replication_transfer;
+        if (reopen) tables_.clear();
         auto admitted = AdmitReplicationMembership(
-            config_.data_dir, directory, requested_membership, group_decision, config_.replication_startup_fetch);
-        config_.replication_startup_fetch = {};
+            config_.data_dir, directory, requested_membership, group_decision, config_.replication_transfer);
+        config_.replication_transfer = {};
         resources_->replication_genesis_ = std::move(admitted.inventory);
+        if (open_after_replay || reopen) OpenExistingTables();
+        if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
+        if (!tables_.empty() && !commit_owner_context_)
+            throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
         replication_group_ = std::make_unique<ReplicationGroup>(
             std::move(directory.replication_membership), std::move(admitted.fetch_view));
     }
@@ -1667,6 +1682,54 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         archiver_ = std::make_unique<WalArchiver>(*this, config_.wal_archive);
         archiver_->Start();
     }
+}
+
+void TableCatalog::CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users) {
+    auto* group = replication_group_.get();
+    if (!group || !group->membership || !process_lock_ || !replication_serving_lease_ ||
+        std::filesystem::weakly_canonical(users.data_dir()) != config_.data_dir)
+        throw std::invalid_argument("running catch-up requires a managed directory and its user registry");
+    const std::lock_guard round(group->receiving);
+    std::shared_lock read(group->publication);
+    if (group->recovery_required || !group->fetch_view)
+        throw std::runtime_error("replication catch-up is fenced");
+    const auto manifest = ReadDataDirManifest(config_.data_dir).value();
+    auto log = ReplicationDirectoryLog::Read(config_.data_dir, manifest, std::nullopt).value();
+    if (manifest.replication_membership != group->membership || log.applied_position() != group->fetch_view->committed() ||
+        log.applied_prefix() != group->fetch_view->prefixes.back())
+        throw std::runtime_error("replication serving view differs from the durable cut");
+    read.unlock();
+    auto batch = fetch(*group->membership, log);
+    if (!batch.snapshot && batch.entries.empty()) return;
+
+    log.Confirm();
+    bool replace_tables = batch.snapshot.has_value();
+    for (const auto& entry : batch.entries) {
+        std::span<const std::uint8_t> catalog;
+        if (DecodeManagedTables(entry, catalog)) replace_tables = true;
+    }
+    std::unique_lock<BackupMaintenanceGate> publish;
+    std::unique_lock<detail::CheckedSharedMutex> tables_lock;
+    resources_->replication_genesis_ = ApplyReplicationTransfer(config_.data_dir, manifest, log, batch, [&] {
+        publish = std::unique_lock(group->publication);
+        // An error after draining stores or beginning durable publication must
+        // fence every later command until startup has confirmed the surviving cut.
+        group->recovery_required = true;
+        tables_lock = std::unique_lock(tables_mutex_);
+        if (!replace_tables) return;
+        for (auto& [_, table] : tables_) {
+            const auto options = table->Info().options;
+            auto store = table->BeginExclusive(/*closing=*/true);
+            store.reset();
+            table->EndExclusive(nullptr, options);
+        }
+        tables_.clear();
+    });
+    if (replace_tables) OpenExistingTables();
+    if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
+    users.SetMigrationHealth(migration_health_);
+    group->fetch_view = std::make_shared<const ReplicationLogFetchView>(std::move(log).TakeFetchView());
+    group->recovery_required = false;
 }
 
 TableCatalog::~TableCatalog() {

@@ -1728,11 +1728,12 @@ class Parser {
         }
         if (Accept("replication")) {
             if (Accept("fetch")) {
-                constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+                constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
                 ReplicationFetch fetch;
-                fetch.term = Unsigned("a preceding log term", max);
-                fetch.index = Unsigned("a preceding log index", max);
-                if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", max);
+                fetch.snapshot = Accept("snapshot");
+                fetch.term = Unsigned("a preceding log term", limit);
+                fetch.index = Unsigned("a preceding log index", limit);
+                if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", limit);
                 return fetch;
             }
             Expect("hello");

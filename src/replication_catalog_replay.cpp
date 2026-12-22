@@ -11,6 +11,7 @@
 #include "chunkdb/crc32.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
+#include "replication_snapshot.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 #include "users.hpp"
@@ -33,6 +34,7 @@ constexpr std::size_t kGuardBytes = 76U;
 }
 
 struct Change {
+    std::optional<ManagedTableImage> tables{};
     Digest before_users{};
     std::optional<Digest> before_catalog{};
     Digest after_users{};
@@ -42,14 +44,14 @@ struct Change {
 };
 
 Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membership) {
-    const auto& bytes = entry.payload;
-    if (bytes.size() <= kUsersOffset || !std::ranges::equal(kEntryMagic, std::span(bytes).first(4U)) ||
-        ReadLe16(bytes, 4U) != 1U || ReadLe16(bytes, 6U) != 0U)
+    Change change;
+    std::span<const std::uint8_t> input;
+    change.tables = DecodeManagedTables(entry, input);
+    if (input.size() <= kUsersOffset || !std::ranges::equal(kEntryMagic, input.first(4U)) ||
+        input[4] != 1U || input[5] != 0U || input[6] != 0U || input[7] != 0U)
         BadReplay("unsupported committed directory-log payload");
-    const auto input = std::span(bytes);
     const auto before = input.subspan(kBeforeCatalogOffset, kCatalogRevisionFileSize);
     const auto after = input.subspan(kAfterCatalogOffset, kCatalogRevisionFileSize);
-    Change change;
     std::ranges::copy(input.subspan(kUsersDigestOffset, Digest{}.size()), change.before_users.begin());
     change.after_catalog = crypto::Sha256Of(after);
     change.catalog.assign(after.begin(), after.end());
@@ -96,6 +98,7 @@ struct ReplayPlan {
     std::vector<Change> committed{};
     std::array<ReplicationMetadataCut, 2U> metadata{};
     std::uint64_t pending = 0U;
+    std::optional<Digest> applied_tables{};
 };
 
 ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manifest, const ReplicationDirectoryLog& log) {
@@ -115,12 +118,22 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
     std::optional<Change> compacted;
     if (base != 0U) {
         compacted = Decode(snapshot.entry, *manifest.replication_membership);
+        if (compacted->tables) plan.applied_tables = crypto::Sha256Of(compacted->tables->image);
         if (base == 1U && (compacted->before_users != snapshot.genesis.users ||
                 compacted->before_catalog != snapshot.genesis.catalog))
             BadReplay("snapshot entry does not start at genesis");
     }
+    auto tables = plan.applied_tables;
     for (const auto& entry : log.entries().first(static_cast<std::size_t>(log.committed() - base))) {
         auto change = Decode(entry, *manifest.replication_membership);
+        if (change.tables) {
+            if (tables && *tables != change.tables->before) BadReplay("table history is discontinuous");
+            if (entry.position.index > log.applied() && !plan.applied_tables)
+                plan.applied_tables = change.tables->before;
+            tables = crypto::Sha256Of(change.tables->image);
+            if (entry.position.index <= log.applied()) plan.applied_tables = tables;
+            if (entry.position.index == plan.pending) BadReplay("table payload requires an install guard");
+        }
         const auto* preceding = compacted ? &*compacted : nullptr;
         if (!plan.committed.empty()) preceding = &plan.committed.back();
         if (preceding && (change.before_users != preceding->after_users || change.before_catalog != preceding->after_catalog))
@@ -154,7 +167,10 @@ std::shared_ptr<const ReplicationGenesis> VerifyCut(const std::filesystem::path&
     const DataDirManifest& manifest, const ReplicationDirectoryLog& log, const ReplayPlan& plan, bool full) {
     const auto metadata = log.committed() == 0U ? std::span<const ReplicationMetadataCut>{}
         : std::span<const ReplicationMetadataCut>(plan.metadata);
-    return ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata);
+    auto inventory = ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata);
+    if (plan.applied_tables && *plan.applied_tables != crypto::Sha256Of(CaptureReplicationTables(root / "tables")))
+        BadReplay("tables differ from the applied cut");
+    return inventory;
 }
 
 DirectoryLogCatalogGenesis CatalogGenesis(const ReplayPlan& plan) {
@@ -222,13 +238,50 @@ void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataD
         "catalog baseline");
     std::optional<Digest> catalog_digest;
     if (catalog) catalog_digest = crypto::Sha256Of(*catalog);
+    std::optional<Digest> tables;
     for (const auto& entry : entries) {
         const auto change = Decode(entry, *manifest.replication_membership);
         if (change.before_users != users_digest || change.before_catalog != catalog_digest)
             BadReplay("received entry does not extend the applied catalog cut");
+        if (change.tables) {
+            if (!tables) tables = crypto::Sha256Of(CaptureReplicationTables(root / "tables"));
+            if (*tables != change.tables->before) BadReplay("received entry does not extend the applied tables");
+            StageReplicationTables(root, manifest, change.tables->image);
+            tables = crypto::Sha256Of(change.tables->image);
+        }
         users_digest = change.after_users;
         catalog_digest = change.after_catalog;
     }
+}
+
+void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
+    ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot, const std::function<void()>& recheck) {
+    const auto plan = Plan(root, manifest, log);
+    if (!manifest.replication_membership || !(manifest.features.incompat & kFeatureCatalogRevision) ||
+        plan.pending || log.applied() != log.committed() || snapshot.boundary.entry.position.index <= log.committed() ||
+        snapshot.boundary.entry.position.term < log.last().term)
+        BadReplay("snapshot requires a newer cut and a current term");
+    (void)VerifyCut(root, manifest, log, plan, true);
+    const auto change = Decode(snapshot.boundary.entry, *manifest.replication_membership);
+    const auto prior = ReadCatalogRevision(root);
+    const auto after = DecodeCatalogRevision(change.catalog);
+    if (prior && (prior->epoch != after.epoch || prior->revision >= after.revision))
+        BadReplay("snapshot catalog epoch or revision would regress or change lineage");
+    const auto users = ReadUsersFileImage(root);
+    if (!users) BadReplay("missing users baseline");
+    const auto current_users = crypto::Sha256Of(*users);
+    const auto current_catalog = prior ? std::optional{crypto::Sha256Of(EncodeCatalogRevision(*prior))} : std::nullopt;
+    if (snapshot.boundary.entry.position.index - log.applied() == 1U &&
+            (snapshot.boundary.preceding_prefix != log.applied_prefix() || change.before_users != current_users ||
+             change.before_catalog != current_catalog || (change.tables &&
+                change.tables->before != crypto::Sha256Of(CaptureReplicationTables(root / "tables")))))
+        BadReplay("snapshot does not extend the local cut");
+    if (change.tables && !std::ranges::equal(change.tables->image, snapshot.tables))
+        BadReplay("snapshot tables differ from its boundary entry");
+    snapshot.boundary.genesis = log.committed() ? CatalogGenesis(plan)
+        : DirectoryLogCatalogGenesis{current_users, current_catalog};
+    StageReplicationTables(root, manifest, snapshot.tables);
+    PublishReplicationCut(root, manifest, log, &snapshot.boundary, change.users, change.catalog, recheck);
 }
 
 std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesystem::path& root,
@@ -247,6 +300,19 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
             Apply(root, log, log.entries()[offset], plan.committed[offset]);
         }
         Retire(root);
+    }
+    // A table change is a complete directory after-image. Validate every
+    // intermediate change, then publish the final committed cut together.
+    bool replace_tables = false;
+    for (const auto& change : std::span(plan.committed).subspan(log.applied() - base)) {
+        if (!change.tables) continue;
+        StageReplicationTables(root, manifest, change.tables->image);
+        replace_tables = true;
+    }
+    if (replace_tables) {
+        const auto& final = plan.committed.back();
+        PublishReplicationCut(root, manifest, log, nullptr, final.users, final.catalog, {});
+        return ReplayManagedCatalog(root, manifest, log);
     }
     while (log.applied() < log.committed()) {
         const auto offset = log.applied() - base;

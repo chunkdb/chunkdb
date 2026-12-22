@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <limits>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -33,6 +34,7 @@
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
+#include "replication_transfer.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -171,7 +173,7 @@ void RequireSettledCut(const std::filesystem::path& root) {
 
 void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
     for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName,
-            kReplicationAppliedName}) {
+            kReplicationAppliedName, kReplicationInstallName}) {
         if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
             Bad("replication artifact has no bootstrap or membership owner");
     }
@@ -320,6 +322,12 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
 
 std::optional<ReplicationMembership> ReadReplicationDecision(
     const std::filesystem::path& root, const DataDirManifest& directory) {
+    if (std::filesystem::symlink_status(root / kReplicationInstallName).type() !=
+            std::filesystem::file_type::not_found) {
+        if (!directory.replication_log_required || !directory.replication_membership)
+            Bad("install decision requires completed membership");
+        RequireSettledCut(root);
+    }
     const auto bytes = ReadOptionalRegularFile(root / kReplicationGenesisFileName, kMaxMembershipBytes + 28U,
         "replication bootstrap decision");
     if (!bytes) {
@@ -373,7 +381,7 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
 AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending,
-    const std::function<std::vector<DirectoryLogEntry>(
+    const std::function<ReplicationTransfer(
         const ReplicationMembership&, const ReplicationDirectoryLog&)>& startup_fetch) {
     RequireSettledCut(root);
     const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
@@ -454,13 +462,8 @@ AdmittedReplicationMembership AdmitReplicationMembership(
             log->Confirm();
         }
         auto batch = startup_fetch(*selected, *log);
-        if (!batch.empty()) {
-            ValidateManagedCatalogAppend(root, manifest, batch);
-            if (log->Append(log->applied_position(), batch, batch.back().position.index) != batch.back().position)
-                Bad("catch-up no longer matches the local applied cut");
-            batch.clear();
-            inventory = ReplayManagedCatalog(root, manifest, *log);
-        }
+        if (batch.snapshot || !batch.entries.empty())
+            inventory = ApplyReplicationTransfer(root, manifest, *log, batch);
     }
     return {.inventory = std::move(inventory), .fetch_view = distinct
         ? std::make_shared<const ReplicationLogFetchView>(std::move(*log).TakeFetchView()) : nullptr};
@@ -583,6 +586,59 @@ std::string ReplicationGroup::FetchLog(std::uint64_t term, std::uint64_t index, 
         Protocol::AppendBulk(reply, "data");
         Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(fragment.data()), fragment.size()});
     }
+    return reply;
+}
+
+bool ReplicationGroup::RecoveryRequired() const {
+    const std::shared_lock lock(publication);
+    return recovery_required;
+}
+
+struct ReplicationSnapshotStream {
+    DirectoryLogPosition position{};
+    std::vector<std::uint8_t> bytes{};
+    crypto::Sha256Digest digest{};
+};
+
+std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, std::uint64_t term,
+    std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const {
+    if (!fetch_view || !membership || fetch_view->base.index == 0U || term != fetch_view->committed().term ||
+        index > fetch_view->committed().index)
+        return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
+            {{"reason", "replication_fenced"}});
+    const auto committed = fetch_view->committed();
+    if (offset == 0U) {
+        stream.reset();
+        auto cut = std::make_shared<ReplicationSnapshotStream>();
+        cut->position = committed;
+        cut->bytes = EncodeReplicationSnapshot(root, *membership, *fetch_view);
+        cut->digest = crypto::Sha256Of(cut->bytes);
+        stream = std::move(cut);
+    }
+    if (!stream || stream->position.term != term || index > stream->position.index || offset >= stream->bytes.size())
+        return Protocol::Error("INVALID_ARGUMENT", "invalid snapshot offset", {{"reason", "replication_offset"}});
+    const auto start = static_cast<std::size_t>(offset);
+    const auto size = std::min(stream->bytes.size() - start, kReplicationFetchBytes);
+    std::string reply;
+    reply.reserve(512U + size);
+    const auto number = [&](std::string_view key, std::uint64_t value) {
+        Protocol::AppendBulk(reply, key);
+        Protocol::AppendInteger(reply, value);
+    };
+    Protocol::AppendMapHeader(reply, 9U);
+    Protocol::AppendBulk(reply, "state");
+    Protocol::AppendBulk(reply, "snapshot");
+    number("commit_term", committed.term);
+    number("commit_index", committed.index);
+    number("snapshot_term", stream->position.term);
+    number("snapshot_index", stream->position.index);
+    number("snapshot_size", stream->bytes.size());
+    number("offset", offset);
+    Protocol::AppendBulk(reply, "sha256");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->digest.data()), stream->digest.size()});
+    Protocol::AppendBulk(reply, "data");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->bytes.data() + start), size});
+    if (start + size == stream->bytes.size()) stream.reset();
     return reply;
 }
 
