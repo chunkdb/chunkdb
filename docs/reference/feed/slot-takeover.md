@@ -8,6 +8,6 @@ TAKEOVER can also return that reason while the holder is preparing its WATCH suc
 A partial frame or pinned TLS retry closes without injecting an error inside the frame.
 
 A failure after slot metadata replacement returns `OUTCOME_UNKNOWN stage=slot_records`.
-Recover the table before retrying; its ACK or slot change may already be published.
+Recover the table or restart the writer before retrying; its ACK or slot change may already be published.
 
 [Feed reference index](../FEED.md)

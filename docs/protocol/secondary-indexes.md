@@ -3,7 +3,7 @@
 The `secondary_indexes` feature advertises [CREATE INDEX and DROP INDEX](../reference/tables/secondary-indexes.md#secondary-indexes). CREATE INDEX takes `(column)` for a fixed-width block column or `(column PREFIX n)` for a text or bytes block column, with `n` in 1 through 256 bytes.
 The `block_value_lookup` feature advertises [block lookups by value](#block-lookups-by-value), ALLOW SCAN, and the corresponding HELLO option.
 An administrator with ADMIN on `*` enables the directory feature before CREATE INDEX. When disabled, the reply is INVALID_ARGUMENT with `reason=feature_disabled` and `feature=secondary_indexes`.
-RESTORE TABLE of an indexed backup requires a single-writer destination. An incompatible writer mode returns INVALID_ARGUMENT before publication.
+RESTORE TABLE of an indexed table needs the feature in the destination directory and returns the same error without it.
 Indexed mutations keep their normal write replies and durability modes. Large mutations can use temporary index files before the write decision.
 
 CREATE INDEX returns OK once the index is ready. The server runs one CREATE INDEX on a dedicated worker and queues one more while other connections can read and write. Further CREATE INDEX requests receive BUSY with `reason=index_build_capacity`.

@@ -19,8 +19,7 @@ The file is at most 64 MiB: the writer refuses a larger one, and readers check t
 
 Before serialization or file replacement, the writer checks u16 name widths, salt lengths, u32 user/grant counts, SCRAM iterations (4096–1000000), known rights, the rate limit, and an added verifier with another salt or iteration count than the user's verifier, or with its keys. Invalid input leaves the existing file and directory metadata unchanged and does not create a new store.
 Writer serialization orders users by name, then table grants by name, then prefix grants by prefix; decoding refuses duplicate users/grants/verifiers, more than one added verifier, unknown flags/rights/version, bad checksum, truncation, or trailing bytes.
-Version 2 files store the same two limit fields. They omit the added verifier count, flag bits 2 through 4 and prefix grants. The reader admits one verifier per user, rejects those bits and prefix grants, and the next users change writes version 3.
+Readers also accept version 2, which has the same limit fields but no added verifier count, no flag bits 2 through 4 and no prefix grants. The next users change writes version 3. Any other version is refused before permissions or bookkeeping change.
 The writer refuses a salt outside that range or a name over 65535 bytes instead of shortening it; decoding also refuses user and table names that CREATE USER and GRANT refuse.
 Password verifiers contain no plaintext password; the secret derives unknown-user salts used by authentication.
-Readers admit version 2 or 3. An unsupported file version leaves permissions and bookkeeping unchanged.
 The file is admitted independently of the catalog manifest, including standalone users stores.

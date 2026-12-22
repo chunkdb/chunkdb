@@ -1,6 +1,6 @@
-# Expressions (engine)
-Conditions (`IF`, `WHERE`) and computed assignments (`SET BLOCK ... coins = coins + $1`) share one expression engine in `src/expr.hpp`.
-This note records its semantics as implemented; SET BLOCK and DELETE BLOCK use it for IF and computed values (#145), and AGGREGATE and SCAN CHUNKS for WHERE; see the last two sections.
+# Expressions
+
+The server uses this design for every condition and computed value. The expression engine in `src/expr.hpp` handles IF in SET BLOCK and DELETE BLOCK, computed assignments such as `coins = coins + $1` in SET BLOCK and area writes, and WHERE in area writes, GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS.
 
 ## Grammar
 
@@ -62,7 +62,7 @@ Arithmetic with NULL is NULL, without an error even for division by zero.
 Comparisons with NULL are unknown; AND, OR and NOT follow three-valued logic; `IS [NOT] NULL` is never unknown; IN and BETWEEN follow SQL.
 A condition that is unknown is false.
 COALESCE returns its first argument that is not NULL.
-LEAST and GREATEST ignore NULL arguments and return NULL only if all are NULL (as PostgreSQL); a NaN argument makes the result NaN, and of equal values the first is kept.
+LEAST and GREATEST ignore NULL arguments and return NULL only if all are NULL; a NaN argument makes the result NaN, and of equal values the first is kept.
 For an absent block, EXISTS is false and every block column is NULL; chunk columns keep their values.
 
 ## Evaluation order
@@ -87,35 +87,43 @@ Planning and evaluation throw `std::invalid_argument` (`INVALID_ARGUMENT`) and `
 ## Statements
 
 Every statement plans its expressions against the table's columns; each `$n` takes the type the plan gives it, and the server bounds its frame by that type before reading it.
-`NOW()` is the commit time in writes and the start time in reads (docs/DESIGN-2.0.md E1).
+`NOW()` is the commit time in writes and the start time in reads.
 
 ## IF and computed values in writes
 
-SET BLOCK keeps its parse when every value is a single value or parameter followed by a comma, IF or the end; otherwise it reads the whole value list again as assignments, so a statement without expressions keeps its parse, plan and write path (`cql::SetBlock::expressions` stays null).
+SET BLOCK first tries a list of literal and parameter assignments ending before IF, RETURNING, PUBLISH, TAG, ID or the end of the line. If any assignment needs an expression, the parser reads the entire list as expressions.
+
 DELETE BLOCK and SET BLOCK take `IF <condition>` after the values; IF VERSION combines with computed values but not with a condition.
 `IF VERSION $n` takes the version from a u64 frame and runs on this path, so the plain path keeps its literal version.
 The statement plans its expressions against the table's columns when it runs.
 `ChunkStore::WriteBlockDecided` holds the chunk's statement lock from the read to the write: after the chunk's backlog it decodes the block, and the chunk columns when the plan names one, issues the commit time that `NOW()` reads and the write takes, evaluates, and writes through the same locked path as SET BLOCK and DELETE BLOCK.
 It decodes only the block columns the plan reads, and takes the decision as a non-owning callable reference, which does not allocate.
-A false or unknown condition answers `CONDITION_FAILED current=<chunk version>` and writes no WAL frame, revision or feed change; IF VERSION with computed values still answers VERSION_MISMATCH.
+
+A false or unknown condition or an IF VERSION mismatch produces no write, revision or feed change. Without RETURNING the reply is CONDITION_FAILED or VERSION_MISMATCH with `current`. With RETURNING it is a map with `applied` false.
+
 In a transaction the expressions read the transaction's copy of the chunk, or the block at the snapshot, before the chunk joins the write set, so a refused statement takes no write room and copies nothing.
-A condition, or a value that reads a block or chunk column, adds the chunk to the read set.
-`NOW()` is refused in a transaction's write, since its commit time is known only at COMMIT; a client passes the time as a parameter (decision).
+
+Block conditions, computed reads of the block and RETURNING record block dependencies. Reading a chunk column adds a whole-chunk dependency.
+
+`NOW()` is refused in a transaction's write, since its commit time is known only at COMMIT; a client passes the time as a parameter.
 A condition needs READ and WRITE, which WRITE alone gives.
 
 ## WHERE in reads
 
-AGGREGATE and SCAN CHUNKS (E5, E6) evaluate WHERE once per present block; absent positions are not evaluated, since a read has no block to return or count there.
+Area writes, GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS evaluate WHERE only on present blocks.
+
 A chunk without chunk-column values reads the columns' defaults.
-AGGREGATE adds every requested cell to a transaction's read set, as without WHERE: any block's write can change which blocks match.
+
+AGGREGATE adds every requested cell to a read-write transaction's read set because a concurrent write can change which blocks match.
+
 SCAN CHUNKS without SINCE omits chunks with no match; with SINCE it lists every changed identity, with null data when no block matches, so a filtered copy converges; SINCE with WHERE needs WITH DATA, since the rows would otherwise ignore WHERE.
 LIMIT counts visited identities, so the page's reads stay bounded; the reply adds `after`, the last visited identity, because the last row need not be.
 
 ## CHECK constraints
 
 A table's checks ([Checks](../reference/tables/checks.md)) are conditions stored as text in the schema and planned once per schema version against its block columns.
-A block fails a check only when the condition is false (`EvaluatesFalse`): unknown passes, as in SQL, where IF and WHERE treat it as false.
+A block fails a check only when the condition is false (`EvaluatesFalse`): unknown passes.
 Checks refuse parameters, chunk columns, NOW() and EXISTS, so a block's result depends only on its own values and position.
 RENAME COLUMN rewrites the column's name in the text (`RenameColumnIn`), keeping a quoted name quoted and quoting a keyword; undoing the step renames it back.
 A table's checks are planned at the first write that needs them; a geometry that is only read never plans them.
-A write evaluates a check only for a block it adds, or whose columns read by the check it changes; a single-block write is evaluated before it reserves a version, and COMMIT evaluates under the commit locks against the chunks as the transaction read them.
+A write evaluates a check only for a block it adds, or whose columns read by the check it changes; a single-block write is evaluated before it reserves a version, and COMMIT evaluates it under the commit locks, against the rows it is about to write.

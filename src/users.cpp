@@ -347,7 +347,7 @@ Users ParseUsers(const std::vector<std::uint8_t>& bytes, bool materialize) {
     if (version != kVersion && version != kVersionWithoutAddedVerifier) {
         if (version < kVersionWithoutAddedVerifier) {
             throw std::invalid_argument(
-                "chunkdb.users was created by an earlier development build of 2.0; recreate it");
+                "chunkdb.users was written in an earlier format that this build does not read; recreate it");
         }
         throw std::invalid_argument("chunkdb.users has version " + std::to_string(version) + ", which this build does not read");
     }

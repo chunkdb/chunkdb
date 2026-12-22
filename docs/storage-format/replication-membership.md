@@ -6,7 +6,7 @@ The data-directory manifest stores the published membership as option type 3. It
 
 | Field | Encoding |
 |---|---|
-| Version | `u8` with base value 1 for legacy membership, 2 for required log, 3 for log with local term and vote, or 4 for election admission. Bit `0x10` adds the learner mask |
+| Version | `u8` with base value 1 without a required log, 2 for required log, 3 for log with local term and vote, or 4 for election admission. Bit `0x10` adds the learner mask |
 | Group ID | 16 bytes, nonzero |
 | Genesis | 32-byte SHA-256, nonzero |
 | Local member ID | Length `u8` followed by that many bytes |
@@ -16,27 +16,17 @@ The data-directory manifest stores the published membership as option type 3. It
 | Current term (versions 3 and 4) | `u64` |
 | Voted-for member (versions 3 and 4) | Length `u8` followed by that many member ID bytes. Zero length means no vote in the current term. |
 
-Identities are sorted by member ID. Member IDs, endpoint host and port pairs, and SCRAM users are unique. Endpoint comparison uses the binary form of numeric IPv4 and IPv6 addresses, or ASCII lowercase host names with a trailing dot removed. Ports compare as integers. New bootstrap files compare IPv4-mapped IPv6 addresses as IPv4. Persisted rosters retain their original endpoint spellings and digest through upgrade. A legacy roster containing an IPv4 alias can serve its checked genesis while writes, elections and log append remain fenced. The receiving member ID appears once in the identity list. The root manifest CRC32 covers the option. An absent option with the bit set means bootstrap is incomplete. The option requires the bit and appears at most once.
+Identities are sorted by member ID. Member IDs, endpoint host and port pairs, and SCRAM users are unique. Endpoint comparison uses the binary form of numeric IPv4 and IPv6 addresses, or ASCII lowercase host names with a trailing dot removed. Ports compare as integers. Bootstrap files compare IPv4-mapped IPv6 addresses as IPv4. A stored roster that holds such an alias can serve its checked genesis while writes, elections and log append remain fenced. The receiving member ID appears once in the identity list. The root manifest CRC32 covers the option. An absent option with the bit set means bootstrap is incomplete. The option requires the bit and appears at most once.
 
-The server seals genesis by syncing the selected files and directories before writing `chunkdb.replication.pending`. This decision contains `CKRG`, a version `u16` equal to 1, a reserved zero `u16`, the 16-byte data-directory ID, a version 1 membership value, and CRC32 over the preceding bytes. Startup verifies the decision against the live directory ID and cut. It publishes and syncs the genesis inventory, then the empty directory log, before the manifest acquires version 2 membership. Once the replacement manifest and its parent are synced, the server removes the decision and syncs the parent again.
-
-The genesis digest is SHA-256 over the ASCII domain `chunkdb replication genesis v1`, then the length and serialized root manifest with the group bit cleared and option 3 removed. The next field is the number of inventory entries. Each entry is its relative path length and path bytes with forward slashes, followed by the ASCII type byte `D` for directory or `F` for file. A file adds its length and full contents. All digest lengths and the entry count are little-endian `u64`. Entries are sorted by path. The inventory excludes the root manifest, the root bootstrap decision, the directory log and the genesis inventory. It also excludes root `chunkdb.manifest.tmp.*`, `chunkdb.feature.pending.tmp.*`, `chunkdb.replication.pending.tmp.*`, `chunkdb.replication.log.tmp.*` and `chunkdb.replication.inventory.tmp.*` files, `.chunkdb.lock` entries, and non-root `chunkdb.snapshot.live` and `chunkdb.snapshot.changes` entries. Other entries must be regular files or directories.
+Bootstrap publishes this option after it seals the [genesis cut](replication-genesis.md).
 
 ## Local term and vote
 
-Version 3 records the current term and vote in the same checked root manifest as the local member and its roster. Term zero requires an empty vote. A nonempty vote must name an identity in the stored roster and requires distinct roster endpoints. The record cannot coexist with a pending bootstrap decision. A reader that supports only membership versions 1 and 2 refuses version 3.
+Version 3 records the current term and vote in the same checked root manifest as the local member and its roster. Term zero requires an empty vote. A nonempty vote must name an identity in the stored roster and requires distinct roster endpoints. The record cannot coexist with a pending bootstrap decision.
 
-Startup upgrades the option after membership admission, local replay and any configured startup catch-up. An empty vote adds nine bytes. If the replacement would exceed the checked manifest's 64 KiB limit, startup retains version 2 and preserves all options. The upgrade initializes the term to the last durable directory-log term, or zero at genesis. A pre-election import that leaves a higher durable log term raises the local term and leaves the vote empty in that higher term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
+Startup upgrades the option after membership admission, local replay and any configured startup catch-up. An empty vote adds nine bytes. If the replacement would exceed the checked manifest's 64 KiB limit, startup retains version 2 and preserves all options. The upgrade initializes the term to the last durable directory-log term, or zero at genesis. An import that leaves a higher durable log term raises the local term and leaves the vote empty in that higher term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
 
-Version 4 preserves the version 3 layout. It records that the member has entered elections, even with an empty vote and no entries from that term. Earlier readers refuse this version. The normalized bootstrap encoding always uses base version 1 for identity checks. The optional learner bit and mask are part of this encoding in every version. The term, vote and participation flag are excluded from the identity digest.
-
-## Sealed genesis inventory
-
-`chunkdb.replication.inventory` starts with `CKGI`, version `1` (`u16`), reserved zero (`u16`) and the 32-byte SHA-256 of the normalized root manifest used for the genesis digest. The remaining bytes are entries in the same path order as that digest. Each entry contains the path length (`u32`), the path bytes with forward slashes, the ASCII type byte `D` or `F`, the file size (`u64`) and the SHA-256 of the exact file bytes (32 bytes). Directories use zero for size and all digest bytes. The directory log binds the complete inventory file by SHA-256.
-
-The server streams the inventory during sealing and verification. Its format limits are `2^32 − 1` bytes per pathname and `2^61 − 1` total bytes for the SHA-256 bit length. Filesystem limits apply. Startup temporarily holds the sorted path list. Serving retains only a sorted array of references, sizes and digests for live chunk files and rollback intents, plus their packed pathname bytes and per-directory transaction intent counts. Available memory limits these structures.
-
-Startup checks the set of names, types and file sizes and the normalized manifest. It verifies the content digests of metadata and other files at open. The contents of live `tables/<name>/L_…/C_….chk` and `.wal` files are verified on chunk load. The WAL reader checks the sealed length on the open handle before allocating and verifies the bytes from that handle before replay. Image and rollback intent digests bind those inputs to the same cut. Startup checks the names, types and extents of files directly under each table’s `.chunkdb.feed` directory. Managed feed service is fenced. The offline verifier checks the archive file digests.
+Version 4 preserves the version 3 layout. It records that the member has entered elections, even with an empty vote and no entries from that term. The normalized bootstrap encoding always uses base version 1 for identity checks. The optional learner bit and mask are part of this encoding in every version. The term, vote and participation flag are excluded from the identity digest.
 
 ## Managed directory log
 
@@ -55,7 +45,7 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 
 Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed the entry count. Startup recognizes the managed catalog and table payloads below.
 
-Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published membership versions 2 through 4 require a valid log, including at genesis. Appends require membership version 2 or later, a valid log, a retired bootstrap decision and distinct normalized peer endpoints.
+Version 1 membership can have a missing or empty log. An interrupted bootstrap can have an empty log alongside its checked genesis decision. Published membership versions 2 through 4 require a valid log, including at genesis. Appends require membership version 2 or later, a valid log, a retired bootstrap decision and distinct normalized peer endpoints.
 
 ### Compacted catalog snapshot base
 
@@ -75,7 +65,7 @@ Retained entries start at the base index plus one. The base term and retained te
 
 A compacted log requires the version 1 applied-position record at or beyond the base. To verify its proof, extend the stored preceding-prefix digest using the base term, index and payload, then extend it through the retained entries up to the applied index. At base index 1 the preceding digest is all zero. The first retained committed entry must name the base after-images as its predecessors. An apply decision must name a retained entry above the base. If a matching append would exceed the bounds, the same replacement can advance the base through the verified applied index and publish the append.
 
-New members start with log version 2. Previous binaries that only recognize version 2 refuse version 3 logs.
+New members start with log version 2. After replay, startup compacts the applied entries into the base when there are at least 64 of them or when the base and entries it would drop reach 32 MiB.
 
 An authenticated [peer fetch](../protocol/replication-group.md#fetch-committed-log-entries) serves individual fields and payload fragments from the confirmed committed range. A matched preceding position also returns its applied-prefix digest, computed from the base and retained entries. The local log header, inventory and applied-position record stay local. The base position is available as a match boundary. Requests below it receive the snapshot-required state.
 
@@ -99,7 +89,7 @@ The directory log CRC covers this payload. The resulting catalog record is settl
 
 `chunkdb.replication.applied` is the 140-byte applied-position record. Its fields are `CKMP`, version `1` (`u16`), reserved zero (`u16`), receiving directory ID (16 bytes), SHA-256 of the version 1 membership encoding (32 bytes), SHA-256 of `chunkdb.replication.inventory` (32 bytes), applied term and index (`u64` each), the applied-prefix SHA-256 (32 bytes), and CRC32 of the preceding bytes (`u32`). Absence represents term 0 and index 0. A stored position must match the committed prefix. The prefix digest starts at 32 zero bytes. For each entry through the applied index, hash the ASCII domain `chunkdb replication applied prefix v1`, the preceding prefix digest, and the entry's term, index, payload length and payload in directory log encoding. The result becomes the new prefix digest.
 
-Genesis excludes the root apply decision, applied position and install guard and their atomic temporaries. It also excludes `chunkdb.replication.apply.users.tmp.*` and `chunkdb.replication.apply.catalog.tmp.*` in the root. Standalone users and catalog temporary files already in the genesis cut remain covered by its inventory. Replay checks live metadata against the applied after-image digests, or the next entry's preceding and resulting states while that entry's decision survives. Table files are checked against the inventory, which a table installation replaces. All other files retain the genesis inventory checks.
+Replay checks live metadata against the applied after-image digests, or the next entry's preceding and resulting states while that entry's decision survives. Table files are checked against the inventory, which a table installation replaces. All other files retain the genesis inventory checks.
 
 ## Election catalog records
 
@@ -114,11 +104,11 @@ A participating member stores election records in the same checked directory log
 
 Kind 1 begins a higher term and preserves the latest configuration. Kind 2 changes exactly one voter and introduces a nonempty incoming set. Kind 3 replaces the voters with that set, clears the incoming set and retires removed identities. Retired identities cannot rejoin. A term start during a joint change preserves both sets.
 
-These entries leave both metadata files unchanged. The committed log and checked applied position publish the configuration without a file-move guard. Recovery checks the masks, transition sequence, metadata digests and applied-prefix proof, and completes any committed but unapplied entries. A compacted base keeps all three masks. Legacy catalog after-images cannot follow an election record.
+These entries leave both metadata files unchanged. The committed log and checked applied position publish the configuration without a file-move guard. Recovery checks the masks, transition sequence, metadata digests and applied-prefix proof, and completes any committed but unapplied entries. A compacted base keeps all three masks. `CKMC` and `CKMT` entries cannot follow an election record.
 
 ## Guarded directory installation
 
-A `CKMT` table entry contains version 1 and reserved zero (`u16` each), the SHA-256 of the preceding encoded table tree, the byte length of the resulting tree (`u32`), that tree and a complete `CKMC` payload. The directory log limit includes all those bytes. A binary that only understands `CKMC` refuses a committed `CKMT` entry.
+A `CKMT` table entry contains version 1 and reserved zero (`u16` each), the SHA-256 of the preceding encoded table tree, the byte length of the resulting tree (`u32`), that tree and a complete `CKMC` payload. The directory log limit includes all those bytes.
 
 The tree contains at most 64 MiB of records sorted by relative path under `tables/`. Each record holds path length (`u32`), path bytes with forward slashes, type `D` or `F`, content length (`u32`), SHA-256 of the content and the content bytes. A directory has empty content. Locks and live snapshot coordination files stay local. The tree must hold native WAL tables, so a shared durability log or a pending native WAL conversion is refused. Installation checks the table names, epochs, lineage, ownership, manifests, clocks and chunk files before publication.
 

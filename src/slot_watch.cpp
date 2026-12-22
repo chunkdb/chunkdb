@@ -79,7 +79,7 @@ void FeedSlotGroup::Reserve(const std::shared_ptr<FeedSlotClaim>& claim, std::ui
     std::lock_guard lock(mutex_);
     const auto now = Clock::now();
     RefreshLocked(now);
-    if (invalid_) throw FeedSlotLostError("feed slot was removed");
+    if (invalid_) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     if (error_) std::rethrow_exception(error_);
     // While the first authenticated WATCH is binding the owner, another
     // user needs takeover-level authority to fence that pending watch.
@@ -116,7 +116,7 @@ void FeedSlotGroup::Await(const std::shared_ptr<FeedSlotClaim>& claim) {
     std::unique_lock lock(mutex_);
     const auto ready = [&] {
         RefreshLocked(Clock::now());
-        if (invalid_) throw FeedSlotLostError("feed slot was removed");
+        if (invalid_) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
         if (error_) std::rethrow_exception(error_);
         const auto& target = members_.find(claim->member)->second.target;
         if (target.empty()) throw std::logic_error("slot group member has no assigned partition");
@@ -852,7 +852,7 @@ bool SlotWatch::OpenArchive() {
         return false;
     }
     auto opened = std::move(archive_open_);
-    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     if (opened->error) std::rethrow_exception(opened->error);
     archive_ = std::move(opened->reader);
     ArchiveAdopted(*opened, *archive_);
@@ -1268,7 +1268,7 @@ std::size_t SlotWatch::WorkReadyChanges(std::uint64_t durable) {
     }
     lock.lock();
     if (cancelled_ || unwatch_ || takeover_) return 0U;
-    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim_->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     const auto used = table_bytes_->load(std::memory_order_acquire);
     const auto room = std::min(quota_ - std::min(quota_, unsent_), table_budget - std::min(table_budget, used));
     const auto queue_limit = joined_ ? kDeliveryBatch : kReadyBatch;
@@ -1593,7 +1593,7 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
     catch (const MigrationRecoveryRequiredError& error) { finish_failure("INTERNAL", kMigrationRecoveryRequiredMessage, error); }
     catch (const TableNotFoundError& error) { fail("NO_TABLE", error); }
     catch (const FeedSlotLostError& error) { fail("SLOT_LOST", error); }
-    catch (const FeedSlotNotFoundError& error) { fail("SLOT_LOST", error); }
+    catch (const FeedSlotNotFoundError& error) { fail("SLOT_LOST", FeedSlotLostError(error.what(), "slot_dropped")); }
     catch (const WriteOutcomeUnknownError& error) { finish_failure("OUTCOME_UNKNOWN", error.what(), error); }
     catch (const std::length_error& error) { fail("OUT_OF_RANGE", error); }
     catch (const std::logic_error& error) { fail("INTERNAL", error); }

@@ -1,18 +1,16 @@
 # Replication apply
 
-`APPLY $1` accepts commit, schema, collection, compaction and progress pushes for follower tables. `APPLY GROUP` commits the chunks of one source commit, on one follower or on every follower of a cross-table transaction, and `APPLY CATALOG $1` sets up the catalog (DESIGN-2.0 F3, #146 box 4).
-The [feed reference](../reference/feed/apply.md#apply) describes the implemented push format.
-[Replication feed](REPLICATION_FEED.md) describes the `WATCH t REPLICATION` sender (box 3).
-The two-table mirror tests cover the table, group and catalog paths. The follower program comes after 2.0.
+`APPLY $1` accepts commit, schema, collection, compaction and progress pushes from [WATCH t REPLICATION](REPLICATION_FEED.md) for follower tables. `APPLY GROUP` commits the chunks of one source commit, on one follower or on every follower of a cross-table transaction. `APPLY CATALOG $1` reconciles follower tables. The server implements this page. See the [feed reference](../reference/feed/apply.md#apply) for the wire format.
 
 ## Follower tables
 
-A follower's store id is the primary's epoch, so DESCRIBE, GET CHUNK, SCAN CHUNKS and WATCH on the follower answer with the primary's epoch, revisions and versions.
+A follower's store ID is the primary's epoch. DESCRIBE, SCAN CHUNKS and WATCH report that epoch. GET CHUNK returns the chunk's version in its form.
+
 Follower reads use stored producing revisions even when the primary reports a local name floor as its conditional-write token.
 One data directory holds at most one table of an epoch, including tables that are fenced.
 `CREATE TABLE f (...) WITH follower = 'epoch'` creates an empty follower at revision 0 for a primary with no commits or schema changes.
 CREATE refuses an epoch already in use with INVALID_ARGUMENT `reason=epoch_in_use`.
-A follower requires the `feed_slots` table feature because its WAL frames use the existing USER metadata field.
+A follower requires the `feed_slots` table feature because its WAL frames use the USER metadata field.
 When the feature is disabled, CREATE refuses the follower with INVALID_ARGUMENT `reason=feature_disabled feature=feed_slots` and points to `ENABLE FEATURE 'feed_slots'`.
 
 Table manifest option TLV 14, `follower`, holds the u64 base revision, which is 0 after CREATE and the source revision of the last applied schema version after that.
@@ -34,10 +32,11 @@ The target is the follower table whose epoch is the push's epoch; without one th
 The reply is `applied`, or `skipped` when the follower already holds the push.
 
 - A `replication` push commits `form` and `rows` chunks together at the supplied revision, commit time and schema version.
-- The optional tenth field `txn_tables` is null, a list containing only the name of the follower selected by epoch, or with a nonnull `txn` the transaction's `[source_table, epoch]` pairs.
+- The tenth field `txn_tables` is null, a list containing only the name of the follower selected by epoch, or with a nonnull `txn` the transaction's `[source_table, epoch]` pairs.
 - A `schema` push adds the next schema version, a `collect` push retires one empty chunk and a `compact` push drops old deletion identities. See [follower operations](#follower-operations).
 - A `progress` push raises the follower's completed revision.
-- Other push kinds, a non-null tag and a transaction with further tables are refused with INVALID_ARGUMENT.
+- The follower's WAL frame keeps a non-null `tag`, so its table needs `write_tags`.
+- Other push kinds and a transaction with further tables are refused with INVALID_ARGUMENT.
 
 The WAL frames and live WATCH pushes carry the supplied user.
 The decoder bounds every length before allocating and refuses malformed pushes with INVALID_ARGUMENT.
@@ -53,7 +52,7 @@ The decoder bounds every length before allocating and refuses malformed pushes w
 
 ## APPLY GROUP
 
-`APPLY GROUP $1 [$2 ...]` accepts the commit that WATCH REPLICATION delivers in one push per changed table. A caller supplying several frames for one table must partition its chunks across them and include the complete set in one statement. The decoder shares its byte and value limits across the frames. For each table it requires one revision, commit time and schema version, and across all frames one user and transaction. It checks every chunk version and rejects repeated coordinates and empty chunk lists.
+`APPLY GROUP $1 [$2 ...]` accepts the commit that WATCH REPLICATION delivers in one push per changed table. A caller supplying several frames for one table must partition its chunks across them and include the complete set in one statement. The decoder shares its byte and value limits across the frames. For each table it requires one revision, commit time and schema version, and across all frames one user, tag and transaction. It checks every chunk version and rejects repeated coordinates and empty chunk lists.
 
 The receiver holds one lease and one apply lock per follower. With one follower the combined writes go to the same synced transaction as APPLY, and one intent covers all WAL frames. [Several followers](#cross-table-apply-group) share a directory decision. One feed event per follower carries the commit. Resending a group already at or below the completed revisions returns `skipped`.
 
@@ -68,7 +67,7 @@ A confirmed rollback leaves the completed position unchanged, so the same push c
 On startup the follower's position is the highest revision recovered from the coordinate index or the base revision, whichever is higher.
 The in-memory clock starts just above that position and uses the primary's revisions independently of the directory's version floor.
 A position reached only by `progress` is not stored; after a restart the program resumes from DESCRIBE's revision and progress arrives again.
-For the same reason slots on followers are refused in 2.0: a slot's durable frontier could pass a progress position that a restart loses.
+For the same reason slots on followers are refused: a slot's durable frontier could pass a progress position that a restart loses.
 A failure whose outcome is unknown answers OUTCOME_UNKNOWN, as for transactions; after RECOVER TABLE or a restart the program sends the push again, and APPLY skips it when it was applied.
 
 ## Follower operations
@@ -81,13 +80,12 @@ A `collect` push runs the primary's empty-chunk checkpoint on the follower. The 
 A `compact` push runs COMPACT TOMBSTONES with the push's effective bound under exclusive table admission.
 Neither stores its revision: after a restart the position returns to the last commit or schema revision, and the source sends the event again. Both are idempotent.
 On the follower each event enters the table's own feeds at the source revision, so a mirror of the follower receives the bytes the source sent.
-Planned `RESTORE TABLE t FROM 'backup' AS f FOLLOWER` would seed a follower at the backup cut with the primary's epoch, lineage, chunks, versions, tombstones and schema history, with slots left out.
-That restore mode will also require the `feed_slots` table feature.
+RESTORE TABLE creates an independent primary with a new epoch. There is no follower restore mode.
 
 ### Cross-table APPLY GROUP
 
 APPLY GROUP takes the pushes of one source transaction as consecutive bulk parameters, one or more per written table. Each push carries the same source `txn` and the complete `txn_tables`. A program holds each table's stream at a group push until every member has arrived. See [group pushes](REPLICATION_FEED.md#group-pushes).
-The receiver needs REPLICATION and resolves each follower by epoch. Before mutation it requires the same user, `txn` and `txn_tables` on all pushes, and a push for every declared epoch that this directory holds, fenced tables included. A push for an epoch without a table is NO_TABLE, a table that is not a follower is `reason=not_follower`, and schema disagreement is SCHEMA_MISMATCH.
+The receiver needs REPLICATION and resolves each follower by epoch. Before mutation it requires the same user, `tag`, `txn` and `txn_tables` on all pushes, and a push for every declared epoch that this directory holds, fenced tables included. A push for an epoch without a table is NO_TABLE, a table that is not a follower is `reason=not_follower`, and schema disagreement is SCHEMA_MISMATCH.
 A declared epoch without a push is accepted only when the directory holds no table of it. The source may have dropped the table before its part was delivered, and a mirror may leave a table out. Nothing can be split here then. The frames and feed still name the complete source set. A program that is behind on the catalog sends all pushes it has and receives NO_TABLE, so it does not lose a part silently.
 A group whose members are all at or below their followers' completed revisions is `skipped`. A mixture is refused with `reason=group_position`, because a stream was forwarded past the group. Revisions can have gaps, so clients must preserve stream order.
 Several followers commit through the directory's [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions), which recovers every member together. The slot takes an ID of the follower directory, from the same counter as its local commits, and no request ID, so the retained local results stay as they are. The WAL frames keep the source ID and table list in their TXN TLV, and each table keeps its source revision, commit time and chunk versions.
@@ -103,9 +101,11 @@ Table entries only:
 - A `drop` of a name and a `create` in the same event whose epoch is that follower's (RENAME TO) rename the follower; `alter` of two names that exchange epochs (SWAP TABLES) swaps them.
 - An `alter` naming a new epoch can represent a drop and create combined into one refresh. An `alter` of a matching epoch leaves schema and options in place. The table stream owns schema changes.
 
-Users, grants, slots and indexes stay local. Replay leaves local grants on their existing names and ignores the reserved legacy name `catalog`.
-A follower made from a whole-catalog `create` is empty. A populated table whose replication watch requires a resync needs the planned follower backup seed.
-The `snapshot` marker authorizes the receiver to reconcile table topology, including dropping followers whose epochs the snapshot omits. The current wire format pairs it with a true `whole` flag. Slot records may be temporarily absent. The sender uses `incomplete` for uncertain table topology and combines overlapping deltas after the in-flight decisions settle. Bootstrap and resync still require a single snapshot push within the receiver's frame and RESP value limits. Bounded snapshot parts remain follow-up work.
+Users, grants, slots and indexes stay local. Replay leaves local grants on their existing names and ignores the reserved name `catalog`.
+
+A follower made from a whole-catalog `create` is empty. A populated table whose replication watch requires resync needs a new baseline before replay can continue.
+
+The `snapshot` marker authorizes the receiver to reconcile table topology, including dropping followers whose epochs the snapshot omits. The push pairs it with a true `whole` flag. Slot records may be temporarily absent. The sender uses `incomplete` for uncertain table topology and combines overlapping deltas after the in-flight decisions settle. Bootstrap and resync still require a single snapshot push within the receiver's frame and RESP value limits.
 Before modifying names, the receiver checks geometry and equal-version column and CHECK descriptors at matching epochs. It refuses occupied filesystem destinations that the replay plan does not vacate.
 The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` by atomic replace with file and directory sync after the entries are applied. Topology admission excludes concurrent local name changes through publication. An exclusive writer syncs the parent directory on first loading an existing position after restart or after an error following replacement. A crash before publication leaves the earlier position and the completed operations can be replayed by matching names and epochs.
 APPLY CATALOG answers `{epoch, revision}` and skips a push at or below the stored revision of the same epoch. SHOW APPLIED CATALOG returns the position under REPLICATION. SHOW STATUS reports it as `applied_catalog`. Send a complete snapshot for the initial position or a new epoch, and forward later pushes in stream order.
@@ -118,14 +118,6 @@ HELLO advertises `replication_apply`, `replication_apply_group`, `replication_ap
 
 ## Costs
 
-Ordinary tables: statement admission checks one flag of the table it already holds; a measurement window covers this.
+Ordinary tables: statement admission checks one flag of the table it already holds.
 Each APPLY of a commit syncs the transaction intent and each written WAL, including for one chunk.
 APPLY CATALOG serializes upstream position updates, takes existing DDL locks for name changes and syncs the position file and its directory. Plain table reads and writes take no additional locks, allocations or filesystem calls.
-
-## Tests
-
-The engine tests use synthetic commit and progress pushes and check commit identity, retry after rollback, epoch uniqueness and restart position.
-The crash cases cover each durability mode with a commit larger than the follower's transaction chunk limit.
-Catalog tests use synthetic WATCH CATALOG pushes to test creation, name changes, drops, progress, rights and refusals. Catalog crash cases restart after a partial event, after all its table changes and after the new position is stored.
-The two-table mirror test (box 5) forwards real WATCH CATALOG pushes for creation with schema history and rename. Each transaction reads one table and writes two chunks of the other. The test passes WATCH REPLICATION frames directly to APPLY and APPLY GROUP, compares ordinary change frames byte for byte, and checks replication identities, whole forms, schemas, positions and SCAN CHUNKS SINCE data. The follower reopens at its saved positions and applies writes, an explicit deletion and an expiry commit queued while it was closed.
-The cross-table mirror test forwards both streams of transactions that write both tables, ALTER on a populated table, expiry, collection, compaction, a rename, a DROP with an undelivered part and follower restarts. It compares SCAN CHUNKS SINCE data, schemas, revisions and tombstone counts, and expects the follower's own replication and ordinary pushes to equal the source's byte for byte. Crash cases stop a two-table APPLY GROUP at every step in relaxed and synced modes. Further cases collect while a backup holds the follower's files, repeat a collection and a compaction after a restart, and send one schema push over two connections.

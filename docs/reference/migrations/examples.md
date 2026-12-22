@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `migration_demo`; use a server where that table does not exist.
+Run as the first administrator `admin` on a fresh server. Dropping the table would leave the recorded migration names in place.
 
 ```cql docs-check session=main
 MIGRATE 'migration_demo_table' CREATE TABLE migration_demo (kind u8) CHUNK 2 x 2

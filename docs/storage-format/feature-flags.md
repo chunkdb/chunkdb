@@ -4,8 +4,6 @@ Manifests, images, and WAL headers carry three `u32` feature sets: `incompat`, `
 Unknown `incompat` bits refuse opening; unknown `ro_compat` bits permit only read-only opening; unknown `compat` bits may be ignored.
 The server opens read-write and therefore refuses either of the first two unknown sets; with `--read-only` it refuses only unknown `incompat` bits.
 
-<!-- Next free incompatibility bit is 0x20000. -->
-
 | Bit mask | Feature | Scope and owned metadata |
 |---|---|---|
 | `0x1` | `feed_slots` | Tables use durable feed slots, USER WAL metadata, and collection-frame flags. The bit remains set after slot removal. |
@@ -14,7 +12,7 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x8` | `slot_filters` | Tables record stable projection IDs and slot filters. |
 | `0x10` | `feature_activation` | Directory records checked feature activation decisions. |
 | `0x20` | `chunk_model` | Directory and tables own dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. |
-| `0x40` | `commit_groups` | Directory and tables own checked group decisions, grouped WAL metadata, durability receipts and retained result identities. |
+| `0x40` | `commit_groups` | Directory and tables require checked owner records and own GROUP and TXN WAL TLVs. Cross-table commits and request IDs use the [directory decision](transaction-intents.md#cross-table-decisions). Owners stay INACTIVE. |
 | `0x80` | `catalog_revision` | Directory owns `chunkdb.catalog`. A build without it would change the catalog without recording a revision, so it must refuse the directory. |
 | `0x100` | `slot_partitions` | Directory and tables own the partition format of `chunkdb.slots`. |
 | `0x200` | `messages` | Directory and tables own MESSAGE WAL TLVs. |
@@ -38,6 +36,5 @@ WAL parsing also considers the manifest’s features.
 
 Skipping still validates bounds and checksums; unknown section/frame flag bits are invalid.
 A `compat` extension can be discarded by a writer that does not understand it.
-
 
 See [Data-directory manifest](data-directory-manifest.md), [Table manifest](table-manifest.md), and [Feature activation decision](feature-activation.md).

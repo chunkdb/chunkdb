@@ -9,9 +9,9 @@ Chunkdb 2.0 rejects 1.x data directories and has no in-place conversion or resto
 
 ## Map fixed-width blocks
 
-For source widths of 1 through 65,535 bits, use a `bits(N)` column with the source width. For wider blocks, use `bytes(B) REQUIRED`, where `B = ceil(N / 8)`, and keep the original bit width in the application. Pack each block into exactly `B` bytes, lowest bit first, with any unused high bits of the last byte set to zero. Send the bytes as a [binary parameter](protocol/parameters.md). Add a fixed-width block column such as `marker u1 DEFAULT 0` to satisfy the table's fixed-width requirement.
+For source widths of 1 through 65,535 bits, use a `bits(N)` column with the source width. For wider blocks, use `bytes(B) REQUIRED`, where `B = ceil(N / 8)` up to the [column limit](reference/tables/table-statements.md#limits) of 16,777,216 bytes. Split larger payloads across columns within the chunk budget. Keep the original bit width in the application. Pack each block into exactly `B` bytes, lowest bit first, with any unused high bits of the last byte set to zero. Send the bytes as a [binary parameter](protocol/parameters.md). Add a fixed-width block column such as `marker u1 DEFAULT 0` to satisfy the table's fixed-width requirement.
 
-Set `var_max_chunk_bytes` to at least `(B + 12) × blocks_per_chunk` for a full destination chunk. The extra 12 bytes per value are the stored entry header. Include any other variable-length columns in the budget. If the total exceeds 64 MiB (67,108,864 bytes), choose a smaller destination chunk shape. Keep the original block coordinates.
+For one packed column, set `var_max_chunk_bytes` to at least `(B + 12) × blocks_per_chunk` for a full destination chunk. If the payload spans several columns, budget 12 bytes per stored variable-length value plus its payload. If the total exceeds 64 MiB (67,108,864 bytes), reduce the chunk dimensions while keeping block coordinates unchanged.
 
 For example, a 65,536-bit block needs 8,192 bytes, and a full 2 × 1 chunk needs 16,408 bytes. Create the destination table:
 

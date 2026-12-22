@@ -2,7 +2,7 @@
 
 Run this block in Bash 5 with `/dev/tcp` support and `chunkdb_server` and `chunk-cli` on your PATH. It starts two disposable, unauthenticated servers on loopback and removes their temporary directories on exit. For authenticated connections, see [Operate a follower table](REPLICATION.md).
 
-The example reads both HELLO and WATCH replies before writing on a separate connection. It saves one complete push to `push.resp`, including binary payloads and CRLF line endings.
+The example reads both HELLO and WATCH replies before writing on a separate connection. It copies one complete push, including binary payloads and CRLF line endings, to a temporary `push.resp`, applies it to the matching follower and deletes the file on exit.
 
 ```sh docs-check-shell
 (

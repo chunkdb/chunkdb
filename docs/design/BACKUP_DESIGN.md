@@ -1,13 +1,16 @@
-# Online backup: design
+# Online backup
 
-`BACKUP TO 'snapshot'` creates a server-filesystem backup (#66) under the resolved `--backup-dir`.
+The server implements this design for BACKUP TO, BACKUP STREAM and offline restore.
+
+`BACKUP TO 'snapshot'` creates a backup on the server's file system under the resolved `--backup-dir`.
 The destination is absent or empty and outside the live source; absolute paths, `..` and symlinks below the resolved backup root are refused.
 Root aliases, data paths, staging paths and verify/restore inputs may use symlinked ancestors.
+`SKIP DAMAGED` leaves out each chunk whose image or WAL fails its checks and lists it in the reply as `skipped`. Without it a damaged chunk fails the backup.
 BACKUP or MANAGES USERS is required; auth none uses the same bounded destination policy.
 Only a single-process read-write catalog supports backup, since another process could change files outside these holds.
 One backup owns a nonblocking catalog-wide backup guard; another receives BUSY.
 The reply contains per-table epoch/revision cuts and table/file/byte counts.
-A stop token checks server shutdown, independent of client disconnect or half-close; checks make no socket calls.
+CANCEL, KILL CONNECTION, the statement timeout and server shutdown stop a backup before it publishes. BACKUP TO continues after a client disconnect.
 Ordinary failure leaves an incomplete marker; uncertain durable publication has an explicit unknown-outcome error.
 
 ## Cut and pin
@@ -99,12 +102,3 @@ After syncing the temporary tree, an exclusive atomic directory rename publishes
 Sync the parent and remove/sync the restore guard last, with the same explicit unknown-outcome rule.
 Failed prepublication restore removes only its own temporary copy; a crashed sibling is named in the next restore error.
 A crash before completion leaves an absent or guarded target; a complete source backup stays unchanged.
-
-## Checks
-
-Deterministic hooks cover writer-bound pairing, late write/rollback, cold admission and replay, per-table DDL, feed recreation, cancellation, copy and publication.
-Migration integration checks cover waiting for healthy completion, postdecision fencing while backup waits, guarded-copy refusal, restart recovery and preserved history after restore.
-Restored state is compared with acknowledged changes through each cut in relaxed and fsync-wal modes; later revisions are excluded.
-Protocol tests cover rights, BUSY, configured relative targets, disconnect, half-close and shutdown.
-Restore tests cover identities, temporary cleanup, root aliases, crash tails and real damage, plus subprocess crash boundaries.
-Use WERROR, targeted native tests and default GCC Docker TSan; no hot-path measurements.

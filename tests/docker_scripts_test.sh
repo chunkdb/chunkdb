@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The image's entrypoint and health check against stand-ins for the server, nc
+# and openssl; no container runs.
+set -euo pipefail
+
+scripts=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin"
+export RECORD="$tmp/record" REPLY="$tmp/reply" INPUT="$tmp/input" STATUS=0
+fail() { printf 'docker scripts: %s\n' "$*" >&2; exit 1; }
+stub() { { printf '#!/bin/sh\n'; cat; } > "$tmp/bin/$1"; chmod +x "$tmp/bin/$1"; }
+
+stub chunkdb_server <<'STUB'
+printf '%s\n' "$*" > "$RECORD"
+STUB
+stub nc <<'STUB'
+printf 'nc %s\n' "$*" > "$RECORD"
+cat > "$INPUT"
+cat "$REPLY"
+exit "$STATUS"
+STUB
+stub openssl <<'STUB'
+printf 'openssl %s\n' "$*" > "$RECORD"
+cat > "$INPUT"
+cat "$REPLY"
+STUB
+# Absent on macOS.
+stub timeout <<'STUB'
+shift
+exec "$@"
+STUB
+export PATH="$tmp/bin:$PATH"
+
+entry() { # expected arguments, then the given ones
+    local expected=$1
+    shift
+    sh "$scripts/entrypoint.sh" "$@"
+    [[ "$(cat "$RECORD")" == "$expected" ]] || fail "expected '$expected', got '$(cat "$RECORD")'"
+}
+unset CHUNKDB_DURABILITY CHUNKDB_ADMIN_USER CHUNKDB_ADMIN_PASSWORD CHUNKDB_ADMIN_PASSWORD_FILE
+entry "--auth none --workers 4" --auth none --workers 4
+CHUNKDB_DURABILITY="" entry "--auth none" --auth none
+CHUNKDB_DURABILITY=fsync-wal entry "--auth none --durability fsync-wal" --auth none
+CHUNKDB_DURABILITY=fsync-wal entry "--auth none --durability relaxed" --auth none --durability relaxed
+
+health() { # expected exit status, expected command, then the server's arguments
+    local expected=$1 command=$2 status=0
+    shift 2
+    printf '%s\0' chunkdb_server "$@" > "$tmp/cmdline"
+    sh "$scripts/healthcheck.sh" "$tmp/cmdline" || status=$?
+    [[ "$status" == "$expected" ]] || fail "exit $status instead of $expected for: $*"
+    [[ "$(cat "$RECORD")" == "$command" ]] || fail "expected '$command', got '$(cat "$RECORD")'"
+}
+input() { [[ "$(od -An -v -tx1 "$INPUT" | tr -d ' \n')" == "$1" ]] || fail "sent $(od -An -v -tx1 "$INPUT")"; }
+hello=48454c4c4f20330d0a
+header=0d0a0d0a000d0a515549540a20000000
+
+printf '%%18\r\n' > "$REPLY"
+health 0 "nc -w 2 127.0.0.1 4242" --listen-uri chunk://0.0.0.0:4242/ --workers 4
+input "$hello"
+health 0 "nc -w 2 127.0.0.1 4242"
+health 0 "nc -w 2 ::1 5000" --listen-uri "chunk://[::]:5000/"
+health 0 "nc -w 2 10.1.2.3 4242" --listen-uri chunk://10.1.2.3/
+health 0 "nc -w 2 127.0.0.1 5001" --host 0.0.0.0 --port 5001 --proxy-protocol off
+input "$hello"
+health 0 "nc -w 2 127.0.0.1 4242" --listen-uri chunk://0.0.0.0:4242/ --proxy-protocol v2
+input "$header$hello"
+health 0 "openssl s_client -quiet -connect 127.0.0.1:4242" --listen-uri chunks://0.0.0.0:4242/ --tls-cert c --tls-key k
+input "$hello"
+health 0 "openssl s_client -quiet -connect [::1]:4242" --listen-uri "chunks://[::]:4242/"
+health 0 "nc -w 1 127.0.0.1 4242" --listen-uri chunks://0.0.0.0:4242/ --proxy-protocol v2
+input "$header"
+
+printf -- '-ERR AUTH_REQUIRED reason=auth_required log in\r\n' > "$REPLY"
+health 0 "nc -w 2 127.0.0.1 4242" --listen-uri chunk://0.0.0.0:4242/
+printf -- '-ERR BUSY reason=handshake_limit\r\n' > "$REPLY"
+health 1 "nc -w 2 127.0.0.1 4242" --listen-uri chunk://0.0.0.0:4242/
+: > "$REPLY"
+health 1 "openssl s_client -quiet -connect 127.0.0.1:4242" --listen-uri chunks://0.0.0.0:4242/
+STATUS=1
+health 1 "nc -w 1 127.0.0.1 4242" --listen-uri chunks://0.0.0.0:4242/ --proxy-protocol v2
+echo "docker scripts tests passed"

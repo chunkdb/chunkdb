@@ -60,7 +60,7 @@ void AppendReplicationBlock(std::string& out, const FeedEntry& entry, ChunkCoord
     const std::optional<std::vector<ColumnValue>>& after,
     const std::optional<std::vector<ColumnValue>>& chunk_row);
 // Appends the tag, transaction id and table list that end the push.
-void EndReplicationCommit(std::string& out, const CommitTxn* txn);
+void EndReplicationCommit(std::string& out, const std::string* tag, const CommitTxn* txn);
 std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& blocks, const TableSchema& chunks);
 std::string EncodeReplicationCollect(const FeedEntry& entry, ChunkCoord coord, std::uint64_t version,
     std::uint64_t commit_time_ms);

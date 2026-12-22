@@ -1,7 +1,9 @@
 # Slot members
 
 `WATCH t SLOT 's' MEMBER 'name' ACK TIMEOUT ms` joins a slot with at least two partitions. MEMBER takes a quoted slot-style name and disallows PARTITION, AFTER and TAKEOVER.
-The timeout is 1 to 2147483647 milliseconds. A member rejoining after rebalance uses the same name and timeout.
+
+The timeout is 1 to 2147483647 milliseconds. Rejoin after rebalance with the same name and timeout, using the new generation for subsequent ACKs.
+
 The reply is `{epoch, revision, generation, partitions}`. The generation is an opaque bulk string that identifies this WATCH and includes the table writer's incarnation. The `partitions` array contains the sorted, nonempty list of partition numbers the watch owns.
 The watch starts at the lowest saved position among its assignments and skips entries at or below each partition's saved position. Each partition's changes stream in revision order.
 

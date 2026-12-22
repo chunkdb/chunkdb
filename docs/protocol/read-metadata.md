@@ -18,7 +18,7 @@ The frontier includes terminal reservation gaps but never crosses an unfinished 
 | AREA or BLOCKS with TO | An array of `[coordinates..., form]` rows. LIMIT or AFTER returns a map with `chunks`, `more`, `after`, in that order. |
 | AREA or BLOCKS with TO and WITH SCHEMA | `[schema_version, result]`, with the same array or page map. |
 
-See [point-list reads](block-batches.md) and [lookups by value](secondary-indexes.md#block-lookups-by-value) for the other GET BLOCKS replies.
+GET BLOCK has a fixed 67,108,864-byte encoded reply limit. HELLO's `max_response_bytes` applies to GET AREA and all GET BLOCKS forms. See [point-list reads](block-batches.md) and [lookups by value](secondary-indexes.md#block-lookups-by-value) for the other GET BLOCKS replies.
 
 Versions and rows share the chunk read or transaction snapshot boundary; schemas remain pinned by the table lease.
 Transaction-private modified chunks have null versions until committed.

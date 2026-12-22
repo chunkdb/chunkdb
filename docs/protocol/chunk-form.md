@@ -6,8 +6,6 @@ The form format tag is 1; flag 1 means projected block columns, and flag 2 means
 Each of at most 64 directory entries is `kind:u16`, zero `flags:u16`, `offset:u32`, and `length:u32`.
 Kinds are strictly increasing, and section bodies are contiguous after the directory and fill the bulk value exactly.
 
-<!-- Next free chunk form section kind is 8. -->
-
 | Kind | Body |
 | --- | --- |
 | 1 Presence | One bit per block, lowest bit first, padded to a byte. |

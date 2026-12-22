@@ -589,7 +589,7 @@ std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std:
     // time restore can start from an archived image, which holds no ID.
     if (config_.wal_archive.enabled())
         throw TableArgumentError("archive_enabled", "cross-table writes and IDs require WAL archiving to be off");
-    if (request && !commit_owner_context_)
+    if (!commit_owner_context_)
         throw FeatureAdmissionError("feature_disabled", "commit_groups",
             "feature 'commit_groups' is disabled; use ENABLE FEATURE 'commit_groups'");
     const auto stop = StatementStopToken();
@@ -599,7 +599,7 @@ std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std:
             CheckStatementCancellation();
             throw TransactionConflictError(TxnConflictReason::kDuration, "transaction expired during group admission");
         }
-        if (txn_group_failed_.load()) Damage("writer restart required");
+        if (txn_group_failed_.load()) throw TransactionRecoveryRequiredError();
         txn_group_busy_ = true;
     }
     struct Release {

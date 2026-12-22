@@ -75,9 +75,9 @@ Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `p
 REPLICATION FETCH <preceding-term> <preceding-index> [OFFSET <bytes>]
 ```
 
-Send fetch only when the `REPLICATION HELLO` reply advertises `log_fetch` as true. Earlier members and members with legacy endpoint aliases omit the field. When the field is absent, keep the session for supported control operations or choose another source that advertises fetch.
+Send fetch only when the `REPLICATION HELLO` reply has `log_fetch` set to true. Election members and members whose roster has two names for one endpoint omit the field. Without it, use another source.
 
-Request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. A server that recognizes fetch and has a legacy roster with endpoint aliases refuses it with `INVALID_ARGUMENT reason=replication_fenced`.
+Request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. A member that omits `log_fetch` answers `INVALID_ARGUMENT reason=replication_fenced`.
 
 Every successful log fetch reply is a map with bulk-string `state` and unsigned `base_term`, `base_index`, `commit_term` and `commit_index`. The base is the local snapshot position, or term and index zero for an uncompacted log. The commit position is the last committed entry, including a compacted base with no committed suffix. Its term and index are both zero at genesis. Each reply reflects a complete applied cut, which can advance between requests.
 
@@ -106,6 +106,6 @@ After `snapshot_required`, discard the incomplete batch and request a snapshot o
 REPLICATION FETCH SNAPSHOT <term> <index> [OFFSET <bytes>]
 ```
 
-Offset zero pins the source's complete applied cut for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero.
+Offset zero pins the source's complete applied cut for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero. An offset outside the pinned snapshot, or a nonzero offset without one, returns `INVALID_ARGUMENT reason=replication_offset`. A source without a snapshot, or with another committed term or a lower commit index, returns `INVALID_ARGUMENT reason=replication_fenced`.
 
 The receiver checks the common digest, lengths, offsets, group, genesis, roster and snapshot position. After staging, it requests a log fetch at the snapshot position to recheck the term and applied-prefix proof before publishing the guard. A missing proof, unsupported snapshot request or changed term aborts installation. `commit_term` identifies a committed log entry. An entry or snapshot fetched this way cannot carry election records. [Managed directory log durability](../durability/replication-group.md)

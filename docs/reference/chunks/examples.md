@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `chunk_demo`; use a server where that table does not exist.
+Run the examples in order on a fresh server to reproduce the versions for `chunk_demo` and `volume_demo`. Before the file transfer, set `EXAMPLE_DIR` to a writable directory.
 
 ```cql docs-check session=main
 CREATE TABLE chunk_demo (kind u8) CHUNK 2 x 2
@@ -52,7 +52,6 @@ wrote 105 bytes to <example-dir>/chunk.bin
 2
 ```
 
-`EXAMPLE_DIR` is a writable directory you choose.
 Client APIs can construct a chunk form directly.
 
 A three-dimensional table uses three coordinates for both blocks and chunks:

@@ -1180,6 +1180,9 @@ void TestScanChunks() {
     const auto [paged, paged_more] = ScanOf(f.Run("SCAN CHUNKS FROM world AREA 0 0 TO 1 1 LIMIT 1 AFTER -1 1"));
     assert((paged == std::vector<std::pair<std::int64_t, std::int64_t>>{{0, 0}}) && paged_more);
     ExpectError(f.Run("SCAN CHUNKS FROM world AREA 0 0 0 TO 1 1 1"), "coordinate dimensions differ");
+    // Reversed corners are refused as GET AREA refuses them.
+    for (const auto* statement : {"SCAN CHUNKS FROM world AREA 1 0 TO 0 0", "GET AREA 1 0 TO 0 0 FROM world"})
+        ExpectError(f.Run(statement), "INVALID_ARGUMENT reason=invalid_argument chunk range corners are reversed");
     ExpectError(f.Run("SCAN CHUNKS FROM nowhere"), "NO_TABLE");
 }
 
@@ -1720,6 +1723,12 @@ void TestStructuredStorageErrors() {
         "disk full", chunkdb::WriteOutcomeUnknownError::Stage::kTransactionCommitSync));
     const auto unknown = f.Run("SHOW SLOTS");
     assert(unknown.starts_with("-ERR OUTCOME_UNKNOWN stage=transaction_commit_sync reason=outcome_unknown "));
+    assert(unknown.find("until RECOVER TABLE or a server restart") != std::string::npos);
+    hook.error = std::make_exception_ptr(chunkdb::WriteOutcomeUnknownError(
+        "disk full", chunkdb::WriteOutcomeUnknownError::Stage::kFeatureActivation, /*restart_required=*/true));
+    const auto restart = f.Run("SHOW SLOTS");
+    assert(restart.starts_with("-ERR OUTCOME_UNKNOWN stage=feature_activation reason=outcome_unknown "));
+    assert(restart.find("only a server restart") != std::string::npos && restart.find("RECOVER TABLE") == std::string::npos);
     f.engine->SetHookForTests(nullptr);
 }
 

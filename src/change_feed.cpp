@@ -760,6 +760,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
         entry->tag.reset();
         entry->txn.reset();
     };
+    std::shared_ptr<const std::string> tag;
     std::shared_ptr<const CommitTxn> txn;
     entry->chunk_forms_complete = ordinary && chunk_watchers_.load(std::memory_order_acquire) != 0U &&
         std::all_of(write.frames.begin(), write.frames.begin() + static_cast<std::ptrdiff_t>(write.used), [](const auto& raw) { return !raw.block; });
@@ -812,11 +813,14 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
                 entry->messages.back().channel.capacity() + entry->messages.back().payload.capacity();
             if (EntryBytes(*entry) > entry_budget) discard_ordinary();
         }
-        if (ordinary && frame.tag) {
-            if (entry->tag) throw std::logic_error("a feed change carries more than one write tag");
-            entry->tag = std::make_shared<const std::string>(std::move(*frame.tag));
-            value_bytes += sizeof(std::string) + 2U * sizeof(void*) + entry->tag->capacity();
-            if (EntryBytes(*entry) > entry_budget) discard_ordinary();
+        if (frame.tag) {
+            if (tag) throw std::logic_error("a feed change carries more than one write tag");
+            tag = std::make_shared<const std::string>(std::move(*frame.tag));
+            if (ordinary) {
+                entry->tag = tag;
+                value_bytes += sizeof(std::string) + 2U * sizeof(void*) + tag->capacity();
+                if (EntryBytes(*entry) > entry_budget) discard_ordinary();
+            }
         }
         if (frame.txn) {
             if (txn) throw std::logic_error("a feed change carries more than one transaction");
@@ -968,7 +972,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
     }
     std::shared_ptr<LiveFeedEntry> replica;
     if (replication) {
-        EndReplicationCommit(*replication, txn.get());
+        EndReplicationCommit(*replication, tag.get(), txn.get());
         replica = ReplicationEntry(*entry, FeedEntry::Kind::kReplication, std::move(*replication));
     }
     if (ordinary) {

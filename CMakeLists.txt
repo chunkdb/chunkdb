@@ -1299,6 +1299,10 @@ if(CHUNKDB_BUILD_TESTS)
     if(UNIX)
         find_program(CHUNKDB_BENCH_BASH bash)
         find_program(CHUNKDB_BENCH_JQ jq)
+        if(CHUNKDB_BENCH_BASH)
+            add_test(NAME docker_scripts COMMAND "${CHUNKDB_BENCH_BASH}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/docker_scripts_test.sh" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/docker")
+        endif()
         if(CHUNKDB_BENCH_BASH AND CHUNKDB_BENCH_JQ)
             add_test(NAME watch_lag_gate COMMAND "${CHUNKDB_BENCH_BASH}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/watch_lag_gate_test.sh"

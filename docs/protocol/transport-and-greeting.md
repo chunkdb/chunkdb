@@ -7,20 +7,24 @@ Before authentication, request lines and parameter header lines take at most 819
 Binary parameter frames do not count toward that line limit.
 A PROXY protocol v2 header and the TLS handshake each have their own `--client-io-timeout-ms`, in that order, before the HELLO deadline starts.
 For the PROXY header and the TLS handshake, the server checks the phase deadline before processing its bytes, including the last bytes needed to finish the phase; the greeting deadline is checked after the bytes that arrived are parsed.
-Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start. An unfinished greeting receives `PROTOCOL reason=hello_timeout` before the connection closes if the server can send a reply.
+
+Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start. At that deadline an unfinished greeting receives `PROTOCOL reason=hello_timeout` if the server can reply. A shorter `--idle-connection-timeout-ms` can close an idle connection before HELLO without a reply.
+
 After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header. A stalled line closes the connection. A frame that misses its deadline receives `PROTOCOL reason=parameter_timeout` before the connection closes.
 The server checks each line and frame deadline before consuming buffered or newly readable bytes.
 The frame deadline restarts when the server grants input credit. If the wait reaches `--client-io-timeout-ms`, the server replies with `BUSY reason=input_budget` and closes the connection even if credit has since become available.
 Before authentication a request does not wait for input credit: each kept frame is charged the length its header gives when the header arrives, and a frame the server's login input credit cannot hold receives `BUSY reason=input_budget` and the connection closes.
 
 The first line must be HELLO 3. The closing reasons for an unsupported version, an early statement or AUTH without a pending SCRAM exchange are listed under [Connection-closing replies](connection-closing-replies.md#connection-closing-replies).
-`HELLO 3` alone is accepted only under `--auth none`; otherwise it receives AUTH_REQUIRED.
+`HELLO 3` alone is accepted only under `--auth none`; otherwise it receives AUTH_REQUIRED. Under `--auth none`, `HELLO 3 USER` receives INVALID_ARGUMENT.
 An authenticated exchange uses these grammar forms:
 
 ```text
-HELLO 3 USER <name> $1    # client-first SCRAM message in parameter 1
-AUTH $1                 # client-final SCRAM message in parameter 1
+HELLO 3 USER <name> $1
+AUTH $1
 ```
+
+Parameter 1 carries the client-first SCRAM message in HELLO and the client-final message in AUTH.
 
 Spaces and horizontal tabs can separate the tokens in HELLO and AUTH. The user name and its following parameter require a separator.
 Terminal framing errors and handshake timeouts after a recognized login line are queued when [login auditing](../SERVER_FLAGS.md#logs) is enabled.
@@ -34,6 +38,8 @@ Binding data that differs from what the server sees receives `AUTH_FAILED reason
 With `--auth-channel-binding require` a login that is not bound receives `AUTH_REQUIRED reason=channel_binding`; an unbound login of a user that requires binding fails like a wrong password.
 The client verifies the server-final signature before accepting the session.
 Wrong passwords and unknown names receive AUTH_FAILED with the same message.
+If the user is dropped or its login settings change while a login with a right proof runs, AUTH can receive `AUTH_FAILED reason=stale_login`, which does not count as a failed attempt. Send HELLO again.
+At the user's connection limit, AUTH receives `RATE_LIMITED reason=max_connections retry_after_ms=...`.
 The default limit is five failed HELLO or AUTH attempts per connection. The attempt that reaches `--auth-max-failures-per-connection` keeps its error code and message and closes with `reason=auth_failure_limit`. Use `login_reason` for the underlying diagnosis. A binding mismatch on that attempt sends `AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding`.
 A source address is an IPv4 address or an IPv6 /64.
 By default, 5 failed credential or channel-binding proofs from one source address ban that address for 1 second. Configure these with `--auth-ban-failures` and `--auth-ban-ms`.
@@ -70,6 +76,9 @@ Append `WITH client_name='name',statement_timeout_ms=0` to HELLO to request sess
 Keys are case-insensitive. Duplicates and invalid known values receive INVALID_ARGUMENT with `option` and `reason=duplicate_option` or `reason=option_value`, respectively, without counting as authentication failures.
 `client_name` accepts quoted UTF-8 text or a UTF-8 parameter. An empty name is valid.
 `statement_timeout_ms` accepts an unsigned integer from zero through 86400000, including an eight-byte little-endian parameter.
+
+`default_tag` accepts a text literal, a hex byte literal or a binary parameter of up to 256 bytes. A directory without `write_tags` reports it in `not_applied` with `reason=feature_disabled`.
+
 Unknown keys are accepted and reported with `reason=unknown_option`.
 Before authentication HELLO takes at most 12 parameters; a HELLO with more receives PROTOCOL and closes without its frames being read.
 
@@ -77,6 +86,5 @@ Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larg
 
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.
-
 
 [HELLO capabilities](hello-features.md) lists the advertised names. See also [write tags](write-tags.md) and [statement and reply deadlines](deadlines.md).

@@ -1,7 +1,8 @@
 # Checked commit owner state and pages
 
-This pure layout supports the [recovery owner contract](COMMIT_GROUP_RECOVERY.md) for [#136](https://github.com/chunkdb/chunkdb/issues/136).
-It covers manifest scope, selected owner state and immutable tree pages, without publishing files or authorizing group replay.
+The server stores the manifest scope and the generation-one INACTIVE root of this format. ACTIVE and PENDING roots and tree pages belong to the [retained journal](COMMIT_GROUPS.md#the-retained-journal), which no statement activates.
+
+The codecs here publish no files and authorize no replay. See [recovery ownership](COMMIT_GROUP_RECOVERY.md) for how the pieces fit.
 The [owner value codecs](COMMIT_OWNER_VALUES.md) define the checked payloads selected by these roots and pages.
 All numeric fields are little-endian except the explicitly ordered key bytes.
 Every reserved byte is zero and every complete extent is exact.
@@ -22,7 +23,7 @@ Owner-root references are exactly 512 bytes, page references are between 92 byte
 Typed value, observation, plan and provenance root references are between 68 bytes and 64 KiB; larger collections use their checked pages rather than an unbounded root object.
 Original decision, seal, image and WAL bodies keep their own typed native references and pre-allocation format bounds inside those payloads.
 The name derived from its digest is never sufficient: the owner also checks exact length, complete raw digest, native record structure and context.
-Referenced journal and ID objects retain their existing checked encodings rather than gaining an unchecked wrapper.
+Referenced journal and ID objects keep their own checked encodings rather than gaining an unchecked wrapper.
 
 ## Owner envelope
 
@@ -84,7 +85,7 @@ A present counter owner cannot become absent even when its current required ceil
 
 PENDING carries the complete old selected context plus a replacement-plan reference and exact previous-root reference.
 The immutable plan binds the checked previous root and complete final target root by raw length and SHA-256, and separately admits every replacement participant before installation.
-The joined pass uses the payload codec to admit completed replacement plans selected by the recovery inventory. Installation of a canonical PENDING continuation is a later step.
+The joined pass uses the payload codec to admit completed replacement plans selected by the recovery inventory.
 Read-only admission cannot choose one of its candidate states or complete the plan.
 
 Successor validation requires identical scope, nonwrapping generation advancement and a permitted state transition.
@@ -173,14 +174,3 @@ Separate validators bind selected journal and ID contexts, the reference replay 
 Root page selection requires the coverage field's page to have coverage-tree kind and the retained-group field's page to have retained-group kind, despite both references sharing the generic tree-page object kind.
 The caller supplies only facts obtained from complete bounded native record admission and raw digest measurement.
 The API has no filesystem access, lease acquisition, feature activation, mutable global state, publication callback or fallback replay authority.
-New owner runtime starts only after these codecs and the remaining typed value and plan codecs have independent review and regression controls.
-
-## Required checks
-
-Golden encodings pin exact scope, 512-byte roots, empty pages, both-dimensional coverage keys, negative coordinates and branch layouts.
-Every truncation cut, unsupported tag or kind, reserved byte, wrong scope or role, future generation and final checksum corruption refuses.
-Header tests use checksum-correct oversized declarations and prove refusal before a caller requests a full buffer.
-Successor tests reject owner changes, a present counter becoming absent at zero ceiling, wraparound, inactive references, active-to-inactive regression, replaced pending plans and a valid same-length different final target.
-Page tests reject mismatched physical counts, wrapped subtree sums, false owned-byte totals, duplicated edges, one-child branches, empty children, wrong prefix relations and wrong value kinds.
-Child and selection tests use different valid same-length records to prove raw SHA and context bindings rather than relying on incidental checksum failure.
-Omitting each targeted guard must make its corresponding regression fail at runtime with the production sources restored afterward.

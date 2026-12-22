@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include "audit_log.hpp"
@@ -982,8 +983,24 @@ void RestoreStatement() {
     const auto missing = admin->Command("RESTORE TABLE t FROM 'missing' AS other");
     assert(missing.type == '-' &&
         missing.value == "ERR INVALID_ARGUMENT reason=invalid_argument backup 'missing' does not exist under --backup-dir");
+    // A backup without its record, and one with a damaged file. The reply
+    // names no file; the log does.
     std::filesystem::create_directory(destinations.path() / "no-marker");
-    Error(admin->Command("RESTORE TABLE t FROM 'no-marker' AS other"), "INTERNAL");
+    std::filesystem::copy(destinations.path() / "it's-snap", destinations.path() / "flipped",
+        std::filesystem::copy_options::recursive);
+    {
+        std::fstream file(destinations.path() / "flipped" / "tables" / "t" / "table.manifest",
+            std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(4);
+        file.put('\x7F');
+        assert(file);
+    }
+    for (const std::string source : {"no-marker", "flipped"}) {
+        const auto refused = admin->Command("RESTORE TABLE t FROM '" + source + "' AS other");
+        assert(refused.type == '-' && refused.value.starts_with("ERR INVALID_ARGUMENT reason=backup_invalid "));
+        assert(refused.value.find(destinations.path().filename().string()) == std::string::npos &&
+            refused.value.find(source) == std::string::npos && refused.value.find("manifest") == std::string::npos);
+    }
     assert(harness.catalog->Find("other") == nullptr);
     admin->Ok("BEGIN");
     Error(admin->Command(restore + " AS other"), "INVALID_ARGUMENT");

@@ -1345,8 +1345,12 @@ void UnitDropsPartitionedSlot(bool tls) {
         "MIGRATE 'drop_unit' ALTER TABLE t ADD COLUMN extra u8 NULL; DROP SLOT 'consumer' ON t");
     ExpectType(applied, '+');
     assert(applied.value == "applied");
-    Error(zero->Read(), "SLOT_LOST"); Closed(*zero);
-    Error(one->Read(), "SLOT_LOST"); Closed(*one);
+    for (auto* watch : {zero.get(), one.get()}) {
+        const auto ended = watch->Read();
+        ExpectType(ended, '-');
+        assert(ended.value.starts_with("ERR SLOT_LOST reason=slot_watch_failed slot_reason=slot_dropped "));
+        Closed(*watch);
+    }
     writer->Ok("CREATE SLOT 'consumer' ON t PARTITIONS 2");
     (void)Start(writer->Command("WATCH t SLOT 'consumer'")); Unwatch(*writer);
 }
@@ -3213,7 +3217,8 @@ void TerminalErrorBeforeAck(bool tls) {
         const std::string code = drop_table ? "NO_TABLE" : "SLOT_LOST";
         const auto terminal = watch->Read();
         ExpectType(terminal, '-');
-        if (!terminal.value.starts_with("ERR " + code + " reason=slot_watch_failed "))
+        if (!terminal.value.starts_with("ERR " + code + " reason=slot_watch_failed " +
+                (drop_table ? "" : "slot_reason=slot_dropped ")))
             throw std::runtime_error("terminal ACK expected " + code + ", got " + DescribeReply(terminal));
         Closed(*watch); // Exactly one terminal error, with no INVALID_ARGUMENT before it.
         if (!drop_table) assert(writer->Command("SHOW SLOTS ON t").items.empty());

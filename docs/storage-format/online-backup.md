@@ -24,7 +24,7 @@ The inventory includes root metadata, users/ledger when present, table definitio
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 When commits within the cuts have [retained request IDs](request-ids.md#backup), it includes their inventory and an idle transaction slot with its owner marker.
 For each marked table in a directory backup, two inventory entries carry the empty shared durability segment and its settled record. These certify the materialized native WAL cut, and restore rewrites both records with the new table epoch. BACKUP STREAM encodes the cut as native WAL for the existing stream inventory. [Materialized backup cut](shared-durability-log.md#materialized-backup-cut)
-It excludes archives and recovery intents.
+It excludes archives, recovery intents, secondary index files, count files, quarantined chunks, and the catalog revision and applied catalog records.
 
 Named migration publication and backup metadata capture exclude each other, keeping ledger, schemas and grants coherent; the metadata hold ends before bulk file copying.
 Backup waits for an active migration to release metadata admission, then captures its completed outcome.
@@ -44,9 +44,8 @@ The sibling's `owner` file contains `CKBU`, the full target digest, the sibling 
 
 Backup staging names are `<data_dir_id hex32>.<nonce hex32>` under `.chunkdb.backups/`; their source identity records ownership even before writing `.chunkdb.backup.owner`.
 The owner record is exactly 56 bytes: `CKBS`, source ID (16 bytes), nonce (32 lowercase ASCII hex bytes), CRC32 over the first 52 bytes.
-Each backup, before it stages files, and each single-process writer start remove source-owned staging directories.
+Each backup, before it stages files, and each writer start remove source-owned staging directories.
 They preserve foreign, malformed, nonce-only and symlink entries, and entries holding a backup marker or guard.
-A writer start without the exclusive writer lock leaves backup staging in place.
 A failed removal is logged as a warning and retried by the next backup or writer start.
 Restore validates the complete inventory before publication and gives the root and every table fresh identities.
 

@@ -160,7 +160,19 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
     ServedNode entry;
     try {
         RestoreProgressLog progress(request);
-        const auto copy = CopyBackupTable(request.backup, request.table, staging, request.cancelled, std::ref(progress));
+        const auto copy = [&] {
+            try {
+                return CopyBackupTable(request.backup, request.table, staging, request.cancelled, std::ref(progress));
+            } catch (const std::system_error&) {
+                throw;
+            } catch (const StatementStoppedError&) {
+                throw;
+            } catch (const std::runtime_error& error) {
+                if (request.cancelled.stop_requested()) throw;
+                // Everything else the copy refuses is wrong in the backup.
+                throw InvalidBackupError(error.what());
+            }
+        }();
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_COPY_ONCE");
         const auto copied = ReadStoreManifest(staging);
         if (!copied) throw std::runtime_error("restored table manifest is missing");

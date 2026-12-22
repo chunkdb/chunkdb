@@ -1,7 +1,8 @@
 # WAL durability pins
 
-This component supports exact-generation settlement in [#136](https://github.com/chunkdb/chunkdb/issues/136) and the [group recovery owner](COMMIT_GROUP_RECOVERY.md).
-It adds `WalAppendStream::FlushAndPin()` and a movable, noncopyable `WalDurabilityPin` without changing stream fields, ordinary opens, ordinary writes, ordinary flushes or stream counters.
+No write path of the server uses these pins. They are a tested building block for the [retained commit journal](COMMIT_GROUPS.md#the-retained-journal), which is inactive.
+
+`WalAppendStream::FlushAndPin()` flushes a stream and returns a movable, noncopyable `WalDurabilityPin` for the exact file behind it.
 The caller owns exclusive access to the stream during pin creation and remains responsible for staged mutation vectors, WAL framing and parent-directory durability.
 A chunk's stream is closed while a background checkpoint owns the chunk's files; the caller waits for that checkpoint mark under the chunk lock before it opens or pins the stream ([checkpoint file work](MAINTENANCE_POOL.md#checkpoint-file-work)).
 It must already admit the original handle's owning WAL context and namespace, and reserve and account for required pins before mutation.
@@ -27,9 +28,3 @@ On macOS it preserves the existing file durability contract by first requesting 
 An empty or moved-from pin refuses synchronization.
 The pin remains valid after the original stream closes, its name is renamed or replaced, or a directory occupies its former pathname.
 It does not certify bytes still in another user-space buffer, future writes, a frame boundary or any parent name.
-
-Tests flush small buffered writes through the factory, append after synchronization without changing writer position, and synchronize after rename, stream destruction and directory replacement at the original path.
-They cover move ownership, closed and previously failed streams, scoped descriptor exhaustion, and Linux `/dev/full` buffer-flush failure where available.
-The existing macOS full-file-sync failure hook verifies that a real sync failure is reported without clearing or closing the stream.
-A pathname-based synchronization mutation must fail the renamed-generation test, and omitting the original buffer flush must fail the visibility or `/dev/full` test.
-Windows tests must execute the real sync-capable native path rather than infer success from handle duplication.

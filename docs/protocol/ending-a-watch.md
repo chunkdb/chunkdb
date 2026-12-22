@@ -1,7 +1,11 @@
 # Ending a watch
 
-DROP TABLE ends watches with NO_TABLE; a fenced or recovered table ends them with INTERNAL, and a new WATCH resumes; watches have no idle timeout.
-SWAP TABLES and RENAME TO end watches with INTERNAL `watched table was swapped; watch it again` or `watched table was renamed; watch it again`; watch the table by its name from the saved position.
-On Windows, SWAP TABLES requires the exclusive writer lock and returns `OK` when both names serve the swapped tables durably. An interrupted swap can return INTERNAL and fence both names until RECOVER TABLE or a writer restart.
-Losing READ on the table ends an ordinary or slot watch with a best-effort `NO_TABLE reason=watch_access_lost`. The same reply ends a watch of another user's slot after loss of ADMIN on `*`. An open replication watch loses access with best-effort `PERMISSION_DENIED reason=watch_access_lost right=REPLICATION table=*`. A dropped user receives a best-effort `AUTH_REQUIRED reason=user_dropped`. See [users](../USERS.md#rights).
+Watches have no idle timeout. UNWATCH finishes the stream with OK. A [member rebalance](slot-members.md) can end a watch with a `rebalance` push.
+
+DROP TABLE ends a non-slot table watch with `NO_TABLE reason=watch_table_dropped`. A fence, recovery, swap, rename or promotion can end it with `INTERNAL reason=watch_feed_failed`. A failure on an open slot watch uses `reason=slot_watch_failed`. See [connection-closing replies](connection-closing-replies.md) for the codes and additional fields.
+
+Reconnect with the saved epoch and revision. After a rename or swap, check which table the name now identifies and handle `resync` if the position cannot continue.
+
+Losing READ on the table ends an ordinary or slot watch with a best-effort `NO_TABLE reason=watch_access_lost`. The same reply ends a watch of another user's slot after loss of ADMIN on `*`. A catalog watch ends with `PERMISSION_DENIED reason=watch_access_lost` when its user loses MONITOR and ADMIN on `*`, or MANAGES USERS when it shows users. An open replication watch loses access with best-effort `PERMISSION_DENIED reason=watch_access_lost right=REPLICATION table=*`. A dropped user receives a best-effort `AUTH_REQUIRED reason=user_dropped`. See [users](../USERS.md#rights).
+
 See [change feed](../CHANGE_FEED.md) for catch-up, resync, retention and consumer recovery.

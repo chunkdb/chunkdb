@@ -379,25 +379,25 @@ void TestDamagedManifestRefused() {
         auto bytes = good;
         bytes[4] = 1;
         bytes.resize(46);
-        damages.push_back({"version 1", bytes, "earlier development build"});
+        damages.push_back({"version 1", bytes, "written in an earlier format"});
     }
     {
         // The manifest before typed columns, written by development builds.
         auto bytes = good;
         bytes[4] = 2;
-        damages.push_back({"version 2", WithCrc(bytes), "earlier development build"});
+        damages.push_back({"version 2", WithCrc(bytes), "written in an earlier format"});
     }
     {
         // The manifest before text and bytes columns, written by development
         // builds.
         auto bytes = good;
         bytes[4] = 3;
-        damages.push_back({"version 3", WithCrc(bytes), "earlier development build"});
+        damages.push_back({"version 3", WithCrc(bytes), "written in an earlier format"});
     }
     {
         auto bytes = good;
         bytes[4] = 4;
-        damages.push_back({"version 4", WithCrc(bytes), "earlier development build"});
+        damages.push_back({"version 4", WithCrc(bytes), "written in an earlier format"});
     }
     {
         auto bytes = good;
@@ -479,7 +479,7 @@ void TestDamagedManifestRefused() {
                 config = ReadOnly(config);
             }
             const auto message = ExpectRefused([&] { chunkdb::ChunkStore store(config); });
-            if (Contains(damage.reason, "earlier development build"))
+            if (Contains(damage.reason, "written in an earlier format"))
                 assert(Contains(message, "recreate the data directory"));
             else
                 assert(Contains(message, "table manifest"));
@@ -956,7 +956,7 @@ void TestVerifyUsesManifestGeometry(const std::string& verify) {
     // A former single-store layout must be recreated.
     WriteBytes(root_manifest, good);
     assert(Run(verify, args, log, &output) == 1);
-    assert(Contains(output, "earlier development build"));
+    assert(Contains(output, "written in an earlier format"));
     assert(Contains(output, "recreate the data directory"));
     WriteBytes(root_manifest, root_good);
 

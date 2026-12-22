@@ -5,15 +5,30 @@
 | `.chunkdb.initialized` | `CKID`, value `1:u64`, CRC32 over the first 12 bytes |
 | `chunkdb.version` | `CKVR`, nonzero exclusive reserved ceiling `u64`, CRC32 over the first 12 bytes |
 | `chunkdb.snapshot` | `CKSG`, generation `u64`, CRC32 over the first 12 bytes |
-| `chunkdb.feed-recovery` (optional) | `CKVR`, nonzero exclusive ceiling of potentially lost live revisions `u64`, CRC32 over the first 12 bytes |
+| `chunkdb.feed-recovery` (optional) | `CKVR`, nonzero exclusive ceiling of possibly lost live revisions `u64`, CRC32 over the first 12 bytes |
 
 Clock reservations sync their complete record and directory entry before tokens are issued; first initialization publishes the clock before the initialized marker.
-The next writer records the prior version ceiling in `chunkdb.feed-recovery` when it recovers an unclosed session of a `relaxed` primary, even if that writer is multi-process and serves no watches. Every later writer honors the record in any durability mode. A change from `relaxed` to a synced mode that finds unsynced writes saves the ceiling before the new mode becomes durable. An untouched restored fork keeps its proven cut until a writer reserves a revision range. The server reserves one when it opens a `relaxed` table. A close that may leave unsynced or unflushed changes also preserves the ceiling before publishing an even snapshot record. The optional record retains the highest such ceiling across later opens, including clean opens with no intervening writes. Ordinary and replication watches require `resync` for explicit resumes below it. This check consumes no revision, and an ordinary clean close establishes no new recovery boundary. Backups and archive seals omit the record. If the completed position is still below it, they first reserve one revision so that no lost write can hold their cut. At clock exhaustion no revision is left, and the restored table marks its lineage as ineligible for parent resumes.
-The record also proves that revisions below its ceiling were reserved. A writer refuses a missing clock beside it or a clock below it, and refuses a damaged record. `chunkdb_verify` reports each of these as an error.
-A valid initialized marker with missing, unreadable, or malformed clock is damage and refuses writer opening.
-Offline, `chunkdb_admin rebuild-version-clock` replaces a missing or malformed clock and marker above every revision on disk; see [Rebuild a lost version clock](../REBUILD_VERSION_CLOCK.md).
-With both records missing, chunk artifacts, a live recovery record or a capped or unavailable startup inventory prevent writer opening before it publishes any recovery records. `chunkdb_verify` uses the same bounded inventory to report an error in those cases.
+A valid initialized marker with a missing clock is damage and refuses writer opening. So does an unreadable or malformed clock or marker.
+
+Offline, `chunkdb_admin rebuild-version-clock` checks every table before repairing clocks or markers. It requires a standalone directory with no shared-log tables. See [Rebuild a lost version clock](../REBUILD_VERSION_CLOCK.md).
+
+With both records missing, chunk artifacts, a watch recovery record or a capped or unavailable startup inventory prevent writer opening before it publishes any recovery records. `chunkdb_verify` uses the same bounded inventory to report an error in those cases.
 Manifest-only and empty initialization remain valid; read-only inspection can still read retained committed versions without creating these records.
+
+## Watch recovery record
+
+An ordinary or replication watch can send a `relaxed` commit before it reaches a file. `chunkdb.feed-recovery` keeps the version ceiling below which such commits could have been lost, and explicit resumes below it require `resync`. The check consumes no revision.
+
+- A writer that recovers an unclosed session of a `relaxed` primary records the earlier ceiling, also when it is multi-process and serves no watches.
+- A close that may leave unsynced or unflushed changes records it before the even snapshot record. A clean close records nothing.
+- A change from `relaxed` to a synced mode that finds unsynced writes records it before the new mode becomes durable.
+- The record keeps the highest ceiling across later opens, and every later writer honors it in any durability mode.
+- An untouched restored fork keeps its proven cut until a writer reserves a revision range, which happens when the server opens a `relaxed` table.
+- Backups and archive seals omit the record. If the completed position is still below it, they first reserve one revision, so no lost write can hold their cut. At clock exhaustion the restored table marks its lineage as ineligible for resumes from the parent.
+
+The record also proves that the revisions below it were reserved. A writer refuses a missing clock beside it, a clock below it and a damaged record. `chunkdb_verify` reports each as an error.
+
+## Snapshot record
 
 The checked snapshot record is a writer-session crash fence; a missing record is implicit stable zero.
 A writer durably advances it to a new odd session before recovery and leaves it odd while open.

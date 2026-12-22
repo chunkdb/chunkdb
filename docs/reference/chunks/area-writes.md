@@ -40,9 +40,9 @@ IF VERSION compares the destination's current reported version with an unsigned 
 
 ## In a transaction
 
-Between BEGIN and COMMIT these statements change the transaction's private view, as [SET BLOCK and SET CHUNK](../transactions/transaction-statements.md) do. A refused statement stages nothing. `versions` is null, because COMMIT assigns the revision. The transaction reads every chunk an area write selects, including those it leaves unchanged, so a later change to one of them can make COMMIT conflict. IF VERSION, IF ABSENT, NOW() and RETURNING NEW of a DEFAULT COMMIT_TIME column are refused.
+Between BEGIN and COMMIT these statements change the transaction's private view, as [SET BLOCK and SET CHUNK](../transactions/transaction-statements.md) do. A refused statement stages nothing. The reply has null `versions`, because COMMIT assigns the revision. The transaction reads every chunk an area write selects, including those it leaves unchanged, so a later change to one of them can make COMMIT conflict. IF VERSION, IF ABSENT, NOW() and RETURNING NEW of a DEFAULT COMMIT_TIME column are refused.
 
-These statements take no ID of their own, because the server retains the revision of a commit and not this reply. To send one again safely, run it after `BEGIN ID $n` and COMMIT. See [Request IDs](../../protocol/request-ids.md).
+These statements take no PUBLISH and no ID of their own. The server retains only the revision of a commit, not this reply. To send one again safely, run it after `BEGIN ID $n` and COMMIT. See [Request IDs](../../protocol/request-ids.md).
 
 ## Results and limits
 
@@ -50,8 +50,8 @@ The [reply](../../protocol/area-writes.md) counts changed chunks and blocks and 
 
 All changed chunks share a revision and commit time. A watch receives the matching changes together. The server [syncs the whole commit](../../durability/write-acknowledgements.md) before success even on a relaxed table. This can take longer than an ordinary relaxed write.
 
-Area selectors must fit `limits.max_area_chunks`. Each write locks all targeted chunks, including those later skipped by WHERE. The number of targets must fit `limits.txn_max_written_chunks`. The [transaction memory limits](../../SERVER_FLAGS.md#transactions-and-change-feed) cover the fixed payload and presence bitmap of each target before filtering, plus variable data, pending text and bytes changes, and metadata for private copies. `var_max_chunk_bytes` applies to each chunk as the statement leaves it, whatever order its blocks change in.
+HELLO reports the effective limits. Area selectors must fit `limits.max_area_chunks`, 4096 by default. Each write locks all targeted chunks, including those later skipped by WHERE. The number of targets must fit `limits.txn_max_written_chunks`, 1024 by default. The [transaction memory limits](../../SERVER_FLAGS.md#transactions-and-change-feed) cover the fixed payload and presence bitmap of each target before filtering, plus variable data, pending text and bytes changes, and metadata for private copies. `var_max_chunk_bytes` applies to each chunk as the statement leaves it, whatever order its blocks change in.
 
-The complete reply must fit `limits.max_area_response_bytes`, and RETURNING can emit at most `limits.max_returning_rows` rows. Writes have no LIMIT or AFTER.
+The complete reply must fit `limits.max_area_response_bytes`, and RETURNING can emit at most `limits.max_returning_rows` rows, which is 65536. Writes have no LIMIT or AFTER.
 
 [Chunk and area reference index](../CHUNKS.md)

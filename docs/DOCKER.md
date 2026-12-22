@@ -26,10 +26,6 @@ export CHUNKDB_URI='chunk://admin@127.0.0.1:4242/'
 chunk-cli --uri "$CHUNKDB_URI" shell
 ```
 
-```output
-chunk>
-```
-
 A fresh server has no tables; create them with CREATE TABLE.
 Later starts load saved users and generate no new password.
 The generated password stays in `docker logs` for as long as the container exists.
@@ -42,7 +38,7 @@ chunk-cli --uri "$CHUNKDB_URI" "ALTER USER admin PASSWORD"
 `ALTER USER ... PASSWORD` is a chunk-cli form, not a server statement.
 The CLI prompts for the new password twice, computes its verifier locally, and sends `ALTER USER admin VERIFIER $1`.
 
-Changing bootstrap settings does not change existing passwords; see [Users and rights](USERS.md).
+See [Users and rights](USERS.md).
 
 ## Choose the first password
 
@@ -64,8 +60,24 @@ docker run -d --name chunkdb -p 127.0.0.1:4242:4242 \
 ```
 
 CHUNKDB_ADMIN_USER selects the administrator's name, default admin.
-Server arguments --admin-user and --admin-password-file are also supported; an explicit file takes precedence over the environment password.
+A password file takes precedence over the environment password.
 These settings apply only before users exist.
+
+## Set server arguments
+
+Arguments after the image name replace the image's whole command, so repeat the address and the directories:
+
+```sh
+docker run -d --name chunkdb -p 127.0.0.1:4242:4242 \
+  -v chunkdb-data:/var/lib/chunkdb ghcr.io/chunkdb/chunkdb:2 \
+  --listen-uri chunk://0.0.0.0:4242/ --data-dir /var/lib/chunkdb/data --backup-dir /var/lib/chunkdb/backups --workers 8
+```
+
+To change only the default [durability mode](SERVER_FLAGS.md#persisted-table-options) of new tables, pass `-e CHUNKDB_DURABILITY=fsync-wal`, which adds the `--durability` flag.
+
+For TLS, mount a certificate and key that the container's user can read, use a `chunks://` listen URI, and add `--tls-cert` and `--tls-key`.
+To change the arguments of an existing container, recreate it with its [hostname](#data-and-health).
+See [Server flags](SERVER_FLAGS.md) for every argument.
 
 ## Data and health
 
@@ -80,20 +92,14 @@ For bind mounts, grant that same UID/GID access to the mounted directory.
 Find its IDs with `docker run --rm --entrypoint id ghcr.io/chunkdb/chunkdb:2`.
 BACKUP TO 'snapshot' writes /var/lib/chunkdb/backups/snapshot; see [Backup and restore](BACKUP.md).
 
-Check health with:
-
-```sh
-docker inspect --format '{{.State.Health.Status}}' chunkdb
-```
-
-```output
-healthy
-```
+`docker inspect --format '{{.State.Health.Status}}' chunkdb` prints `healthy` once the server answers.
+The check reads the server's arguments to find its address and to use TLS or a PROXY protocol header.
+With both TLS and `--proxy-protocol v2` it checks only that the port accepts connections.
 
 Removing a container retains the named volume; deleting the volume deletes the database and its backups.
 When recreating a container on the same Docker host with the same volume, get its hostname with `docker inspect --format '{{.Config.Hostname}}' chunkdb` before removing it and pass that value to `docker run --hostname`.
+The server refuses to start on a volume whose last writer had another hostname; see [Writer ownership](durability/writer-ownership.md).
 Keep the loopback binding for local use.
-For TLS, mount certificate/key files and use a chunks:// listen URI; see [Server flags](SERVER_FLAGS.md).
 
 ## Compose and local builds
 
@@ -102,9 +108,11 @@ docker compose up -d --build
 docker compose logs chunkdb
 ```
 
-Compose publishes on loopback and uses one named volume.
-It accepts CHUNKDB_ADMIN_USER, CHUNKDB_ADMIN_PASSWORD, CHUNKDB_DURABILITY (relaxed), CHUNKDB_WORKERS (4), and CHUNKDB_DATA_DIR (/var/lib/chunkdb/data).
-CHUNKDB_NOFILE_SOFT and CHUNKDB_NOFILE_HARD default to 65536.
+Compose publishes on loopback, uses one named volume and fixes the container's hostname to `chunkdb`, so a recreated container can open the volume.
+For a volume that a container with another hostname wrote, set `hostname:` to that name.
+It accepts CHUNKDB_ADMIN_USER, CHUNKDB_ADMIN_PASSWORD, CHUNKDB_DURABILITY (unset), CHUNKDB_WORKERS (4), and CHUNKDB_DATA_DIR (/var/lib/chunkdb/data).
+CHUNKDB_DURABILITY becomes the `--durability` flag, so `fsync-wal` or `fsync-checkpoint` must match the mode of every existing table.
+CHUNKDB_NOFILE_SOFT and CHUNKDB_NOFILE_HARD set the open file limits and default to 65536.
 Add service mounts and server arguments for password files or TLS certificates.
 
 To build your checkout, run `docker build -t chunkdb:local .` and substitute chunkdb:local for the published image.

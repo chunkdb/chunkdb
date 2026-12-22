@@ -74,7 +74,9 @@ struct QuarantinedChunk {
 // offline, so the table opens without the chunk (docs/BACKUP.md). Takes the
 // writer lock, so it fails while a server has the directory open. The
 // chunk must fail the chunkdb_verify checks unless `force`. Refuses a chunk
-// a pending recovery intent names. The files are hard-linked into the
+// a pending recovery intent names. A shared durability log is settled into
+// the native WALs and emptied first; the chunk is refused when the log holds
+// writes its damaged WAL cannot take. The files are hard-linked into the
 // entry and synced, the record is published, the table's slots are marked
 // to resync, and then the WAL is removed before the image, so a crash
 // leaves the chunk whole, without its WAL, or gone; running the command

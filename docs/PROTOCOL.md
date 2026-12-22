@@ -1,19 +1,14 @@
 # Protocol in chunkdb
 
-A chunkdb 2.0 connection starts with HELLO 3 and sends one CQL statement per line. Ordinary replies arrive in request order even when [requests are pipelined](protocol/reply-encoding.md#pipelined-replies).
-One TCP read or TLS read can contain several replies or part of a reply. Parse each reply using its protocol framing.
-WATCH changes the connection into a push stream, where a successful ACK has no reply. [Periodic slot ACK persistence](durability/slot-handoffs.md#periodic-acks) happens asynchronously. Retention defers a slot's loss decision during the bounded retry window for an ACK batch that failed before replacement.
-An ordinary watch on a `relaxed` table can send an in-memory commit before its WAL batch is written. Its changes and progress describe live state and can cover writes lost in a crash. Recovery can reject such a position with `resync` even in the same epoch. See [WATCH and durable slots](protocol/watch-and-durable-slots.md#watch-and-durable-slots).
-Slot watches send changes and progress through the table's persisted [durable frontier](durability/slot-handoffs.md#durable-slot-frontier).
-BACKUP STREAM is a single reply with a sequence of bounded bulk frames. Send the next request after receiving the final empty bulk.
-An ordinary write on a table with `shared_durability_log` can share one synced redo group with other writes. New single-process `fsync-wal` primary tables use this path by default when WAL archiving is off. Success follows a sync of the complete group even when the group is written into reserved segment space. Shared segment versions are local storage metadata. SHOW STATUS lists the feature per table and HELLO stays unchanged. BACKUP STREAM sends a native WAL copy of each marked table in the existing stream inventory. [Durability contract](DURABILITY_CONTRACT.md) · [Feature activation](reference/tables/feature-activation.md) · [Backup stream](protocol/backup-stream.md)
-ALTER TABLE and MIGRATE return `INVALID_ARGUMENT` when asked to set an existing marked table to `relaxed`. A migration unit that creates a table selects the WAL path from its final options. SHOW STATUS lists any table fenced at startup for a stored mark with `relaxed` durability. Native WAL conversion for replication genesis runs offline through server flags and uses no CQL statement. [Migration statements](reference/migrations/migrate.md) · [Bootstrap a group](reference/server/replication-group.md#bootstrap-a-group)
-[CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
-In relaxed mode, a successful write reply can arrive before the server's background checkpoint. Chunk revisions are ordered tokens and can have gaps after a restart. [Write acknowledgements](durability/write-acknowledgements.md)
+Start a connection with [HELLO 3](protocol/transport-and-greeting.md). Send one [CQL statement](CQL.md) per line, followed by any [parameter frames](protocol/parameters.md). Ordinary replies arrive in request order, even when [pipelined](protocol/reply-encoding.md#pipelined-replies). A TCP or TLS read can contain several replies or part of one.
 
-For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of committed directory log entries and snapshots. The receiver checks the pinned term and prefix proof before publishing a [local directory cut](storage-format/replication-membership.md#managed-directory-log).
+[WATCH](protocol/watch-and-durable-slots.md) switches the connection to a push stream. A successful ACK has no reply. [BACKUP STREAM](protocol/backup-stream.md) returns a sequence of bulk frames. Wait for the empty terminator before sending another request.
 
-Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-table revisions. SHOW STATUS includes the latest committed group ID. A pending group requires writer restart for [recovery](reference/tables/recovery.md).
+Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-table revisions. SHOW STATUS includes the latest committed group ID. A pending group requires a writer restart for [recovery](reference/tables/recovery.md).
+
+For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, elections, membership changes and bounded fetches of committed log entries and snapshots.
+
+See [Users and rights](USERS.md) for access, [compatibility](COMPATIBILITY.md#protocol) for extension rules and [unknown column types](COMPATIBILITY.md#unknown-column-types), and [write acknowledgements](durability/write-acknowledgements.md) for durability.
 
 ## Contents
 

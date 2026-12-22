@@ -1,9 +1,10 @@
 # Concurrency invariants
-The public contracts are [transactions](../TRANSACTIONS.md), [durability](../DURABILITY_CONTRACT.md), [change feed](../CHANGE_FEED.md) and [backup](../BACKUP.md).
+
+The server keeps these invariants. The public contracts are [transactions](../TRANSACTIONS.md), [durability](../DURABILITY_CONTRACT.md), [change feed](../CHANGE_FEED.md) and [backup](../BACKUP.md).
 
 ## Locking and ownership
 
-One writer process owns a data directory; the opt-out flag is not shared-writer support.
+One writer process owns a data directory. The library option `allow_multiple_processes` skips the lock and does not make several writers safe.
 Catalog leases keep table stores alive through statements; DDL drains leases before replacement.
 Plain mutations hold one chunk payload lock; transaction commits take all required locks in coordinate order.
 The payload lock records ownership, waiting writers and registered waiters in one atomic word.

@@ -5,7 +5,9 @@
 See also [drop, swap, and rename](table-names.md) and [recovering a table](recovery.md).
 
 Changing columns immediately publishes a new schema version; older chunks convert when loaded.
+ALTER COLUMN changes block columns only. Chunk columns can be added, dropped and renamed.
 Types can change only within their family: integers, floats, text, bytes, or bits.
+A DEFAULT changes with its column. CLAMP and TRUNCATE convert it, and any other type change refuses a DEFAULT that does not fit.
 Narrowing without USING checks every stored value and refuses the first value that does not fit.
 DROP NULL checks every stored value the same way and refuses the first NULL with its block.
 While either check runs, writes that the change would refuse are refused already; a restart or RECOVER TABLE drops an interrupted check.

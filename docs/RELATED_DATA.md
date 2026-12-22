@@ -1,9 +1,10 @@
 # Related data
 
 chunkdb does not join tables.
-Each data query addresses one table. A transaction can read and write several tables at one snapshot. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
 
-For lookups within one table, index a block column and use GET BLOCKS WHERE. Text and bytes indexes use a declared PREFIX length.
+Each data query addresses one table. A transaction can read and write several tables at one snapshot. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell) with a fresh data directory.
+
+For lookups within one table, index a block column and use `GET BLOCKS FROM table WHERE condition`. Text and bytes indexes use a declared PREFIX length.
 
 ## Keep data read together in one table
 
@@ -67,12 +68,12 @@ block 0 0
 (nothing written)
 ```
 
-The first executable statement after BEGIN, including DESCRIBE, captures one cut. Both reads use that cut even if either table changes between them.
-Each table has its own revision. If two independent writes happen on either side of the cut, the reads can see the earlier write alone.
-For larger regions, use [GET AREA or GET BLOCKS](reference/chunks/chunk-statements.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and read-only SCAN CHUNKS pages also use the cut.
-READ ONLY skips the transaction's chunk-count limit. Per-statement limits and the transaction's duration and history budgets still apply. [Transaction limits](TRANSACTIONS.md#limits)
-Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction limits and errors](reference/transactions/errors.md#errors).
-To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing changes. With `commit_groups`, you can [write both tables together](TRANSACTIONS.md#write-several-tables).
+The first statement after BEGIN captures one snapshot of both tables. Both reads use it even if either table changes between them.
+Each table has its own revision. Two writes in separate commits can fall on either side of the snapshot, so the reads can see the earlier write alone.
+For larger regions, use [GET AREA or GET BLOCKS](reference/chunks/chunk-statements.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and SCAN CHUNKS pages also use the snapshot.
+A READ ONLY transaction has no limit on the chunks it reads. Per-statement limits and the [duration, memory and history limits](TRANSACTIONS.md#limits) still apply.
+Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction errors](reference/transactions/errors.md#errors).
+To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing changes. You can also [write both tables together](TRANSACTIONS.md#write-several-tables).
 
 ## Keep a derived table up to date
 
@@ -100,7 +101,6 @@ In a running application, use SCAN CHUNKS WITH DATA to seed the table. For later
 Write each chunk's height and source version in one SET BLOCK. Durably apply the summary for every chunk affected by a slot revision before acknowledging that revision. One source transaction can change several chunks at the same revision. `fsync-wal` makes each summary durable before SET BLOCK succeeds. With a relaxed destination, wait for a successful [FLUSH WAL](durability/flush-wal.md) after all the summaries for that revision are written, then ACK.
 Readers see the last applied summary, which can lag behind `terrain`. The stored version lets a restarted consumer skip changes it already applied. If the slot is lost, follow [Resume a consumer](FEED_RESUME.md).
 
-
 ## Look up blocks by value
 
 Use a secondary index when the lookup starts with a block value. In this example, `kind` finds the terrain blocks, and each row gives you their coordinates and `height`.
@@ -111,4 +111,4 @@ CREATE INDEX terrain_by_kind ON terrain (kind)
 GET BLOCKS FROM terrain WHERE kind = 1 COLUMNS height
 ```
 
-The example returns the row `[0, 0, 12]` from the terrain written above. Enabling the directory feature requires ADMIN on `*`. Creating the index requires ADMIN on `terrain`. Readers use the same query with READ on `terrain`. Add AND terms for conditions on other columns. Use the returned block coordinates with GET BLOCK or group them into a point-list GET BLOCKS on a related table. [Lookup options and paging](reference/blocks/block-value-lookups.md)
+For the terrain written above, the page contains one row `[0, 0, 12]`, `more` is false and `after` is null. Enabling the directory feature requires ADMIN on `*`. Creating the index requires ADMIN on `terrain`. Readers use the same query with READ on `terrain`. Add AND terms for conditions on other columns. Use the returned block coordinates with GET BLOCK or group them into a point-list GET BLOCKS on a related table. [Lookup options and paging](reference/blocks/block-value-lookups.md)

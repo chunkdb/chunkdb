@@ -33,7 +33,7 @@ kind = 1
 name = 'grass'
 ```
 
-The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VERSION` to read a block and its version together, then use `IF VERSION` to make a conditional write.
+The write returns the containing chunk's **version**. Read the row and its chunk version with `GET BLOCK 0 0 FROM example_grid WITH VERSION`. To update only if the chunk still has version 1, run `SET BLOCK 0 0 IN example_grid kind = 2 IF VERSION 1` outside a transaction.
 
 ## Documentation
 
@@ -41,7 +41,9 @@ The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VE
 - [CQL](docs/CQL.md) introduces the language and links to each statement family.
 - [Transactions](docs/TRANSACTIONS.md) shows how to read a consistent snapshot and commit several changes together.
 - [Quick start](docs/QUICK_START.md) walks through connecting, writing, reading, and watching a table.
-- [Change feed](docs/CHANGE_FEED.md), [Users and rights](docs/USERS.md), and [Backup and restore](docs/BACKUP.md) cover subscriptions and operation.
+- [Change feed](docs/CHANGE_FEED.md) and [Event journal](docs/EVENT_JOURNAL.md) show how to follow committed changes and keep a copy of them.
+- [Operate a server](docs/OPERATIONS.md), [Users and rights](docs/USERS.md), [Backup and restore](docs/BACKUP.md), [Replication](docs/REPLICATION.md), and [Export metrics](docs/EXPORTER.md) cover running a server.
+- [Read and write behavior](docs/RUNTIME_FLOW.md) summarizes what each statement returns and changes.
 - [Durability](docs/DURABILITY_CONTRACT.md), [Compatibility](docs/COMPATIBILITY.md), and [Known limitations](docs/KNOWN_LIMITATIONS.md) describe runtime guarantees and boundaries.
 - [Server flags](docs/SERVER_FLAGS.md), [Protocol](docs/PROTOCOL.md), and [Storage format](docs/STORAGE_FORMAT.md) are the detailed references.
 - [Upgrade to 2.0](docs/UPGRADING.md) explains how to move data and switch clients.

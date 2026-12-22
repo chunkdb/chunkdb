@@ -90,7 +90,7 @@ void ManifestDomainsAndAdmission() {
         for (std::uint16_t old = 1U; old < 5U; ++old) {
             changed = bytes;
             At(&changed, 4U, old, 2U);
-            Reject([&] { (void)ParseStoreManifest(changed); }, "earlier development build");
+            Reject([&] { (void)ParseStoreManifest(changed); }, "written in an earlier format");
         }
         auto misaligned = manifest;
         misaligned.chunk_schema = TableSchema{};
@@ -101,7 +101,7 @@ void ManifestDomainsAndAdmission() {
     assert(ReadLe16(bytes, 4U) == 2U && ReadLe32(bytes, 8U) == kChunkModelFormatBit);
     assert(ParseDataDirManifest(bytes).data_dir_id == kEpoch);
     At(&bytes, 4U, 1U, 2U);
-    Reject([&] { (void)ParseDataDirManifest(bytes); }, "earlier development build");
+    Reject([&] { (void)ParseDataDirManifest(bytes); }, "written in an earlier format");
 }
 
 void ImageAndWalRuntimeReaders() {
@@ -154,7 +154,7 @@ void ImageAndWalRuntimeReaders() {
         auto old = wal;
         At(&old, 8U, 1U, 2U);
         Reject([&] { (void)ReplayWal(old, geometry, coord, kEpoch, kFeatures, 0, 0,
-            &recovered_payload, &recovered_presence, &vars); }, "earlier development build");
+            &recovered_payload, &recovered_presence, &vars); }, "written in an earlier format");
     }
 }
 
@@ -168,7 +168,7 @@ void EarlierManifestLeavesDirectoryUntouched() {
     StoreConfig config;
     config.data_dir = directory.path();
     config.geometry = geometry.config();
-    Reject([&] { ChunkStore store(config); }, "earlier development build");
+    Reject([&] { ChunkStore store(config); }, "written in an earlier format");
     assert(LoadFile(StoreManifestPath(directory.path())) == bytes);
     std::size_t count = 0U;
     for (const auto& item : std::filesystem::directory_iterator(directory.path())) {

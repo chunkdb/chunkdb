@@ -1,6 +1,6 @@
 # Examples
 
-The CLI computes a password verifier locally from your password file:
+Use a fresh server with `admin` as its first administrator. Set `EXAMPLE_DIR` to a private writable directory and `CHUNKDB_URI` to the administrator's connection URI. The CLI computes the password verifier locally.
 
 ```sh docs-check-shell
 printf 'example-private-password\n' > "$EXAMPLE_DIR/bot.password"
@@ -13,7 +13,6 @@ OK
 OK
 ```
 
-`EXAMPLE_DIR` is a writable directory you choose.
 Continue in the CLI shell:
 
 ```cql docs-check session=main

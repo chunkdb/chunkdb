@@ -452,6 +452,11 @@ void TestIdGroupIdentityCrash(const std::string& executable) {
     }
 }
 
+bool OnlyRestartRecovers(const std::string& reply) {
+    return reply.starts_with("-ERR OUTCOME_UNKNOWN stage=transaction_commit_sync ") &&
+        reply.find("only a server restart") != std::string::npos && reply.find("RECOVER TABLE") == std::string::npos;
+}
+
 // An ID whose decision could not be confirmed answers after the restart only.
 void TestUncertainId() {
     ScopedTempDir dir("chunkdb-txn-id-uncertain");
@@ -464,12 +469,18 @@ void TestUncertainId() {
         chunkdb::SessionState session;
         assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
         assert(engine.Execute(session, "CREATE TABLE a (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "CREATE TABLE b (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
         assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 1\r\n").starts_with(':'));
         {
             chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-            assert(engine.Execute(session, write, id).starts_with("-ERR OUTCOME_UNKNOWN "));
+            assert(OnlyRestartRecovers(engine.Execute(session, write, id)));
         }
-        assert(engine.Execute(session, write, id).starts_with("-ERR OUTCOME_UNKNOWN "));
+        assert(OnlyRestartRecovers(engine.Execute(session, write, id)));
+        // Another ID waits for the restart too, and says so.
+        const std::vector<std::optional<std::string>> other{"v"};
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN b n = 1 ID $1\r\n", other)
+            .starts_with("-ERR INTERNAL reason=transaction_recovery "));
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN b n = 1\r\n").starts_with(':'));
         assert(engine.Execute(session, "SHOW COMMIT $1\r\n", id).starts_with("-ERR OUTCOME_UNKNOWN "));
     }
     const auto catalog = OpenSparseCatalog(dir.path(), mode);
@@ -497,7 +508,12 @@ void TestUncertainGroup() {
         assert(run("SET BLOCK 0 0 IN a n = 1") == "_\r\n");
         assert(run("SET BLOCK 0 0 IN b n = 2") == "_\r\n");
         chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        assert(run("COMMIT").starts_with("-ERR OUTCOME_UNKNOWN "));
+        assert(OnlyRestartRecovers(run("COMMIT")));
+        assert(run("BEGIN") == "+OK\r\n");
+        assert(run("SET BLOCK 0 0 IN c n = 1") == "_\r\n");
+        assert(run("SET BLOCK 0 0 IN d n = 2") == "_\r\n");
+        assert(run("COMMIT").starts_with("-ERR INTERNAL reason=transaction_recovery "));
+        assert(run("GET BLOCK 0 0 FROM c") == "_\r\n");
         assert(run("SET BLOCK 4 0 IN a n = 3").starts_with("-ERR "));
         assert(run("SET BLOCK 4 0 IN b n = 4").starts_with("-ERR "));
         assert(run("RECOVER TABLE a").starts_with("-ERR INVALID_ARGUMENT reason=transaction_recovery "));

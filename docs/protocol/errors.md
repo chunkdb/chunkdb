@@ -1,49 +1,78 @@
 # Errors and URIs
 
-PROTOCOL, AUTH_REQUIRED and AUTH_FAILED describe greeting/authentication failures.
-`AUTH_REQUIRED reason=user_dropped` answers a statement on a connection whose user was dropped, and the connection closes.
-UNKNOWN_COMMAND identifies an unavailable statement.
-SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
-INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
-Managed members return `reason=not_leader`, `stale_term` or `no_quorum` for a leadership refusal. An unresolved membership write returns `OUTCOME_UNKNOWN stage=replication_membership`. [Replication group errors](replication-group.md#membership-writes)
-RESTORE TABLE returns INVALID_ARGUMENT naming the requested backup if its path under `--backup-dir` is missing.
-DROP TABLE returns INTERNAL if the file system refuses to move the table directory.
-PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `. Combined requirements use ` and ` with parentheses for grouping.
-`table` gives the table name, `*` for a wildcard grant, or an empty value when the check has no specific table scope. `MIGRATION ACCESS` refers to the permissions for a recorded migration and carries an empty `table` to keep its targets private.
-RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)` with the destination name in `table`. In that expression, `on table` refers to the named destination. If the user has BACKUP and lacks ADMIN on the destination, the reply gives `right=ADMIN` and the destination name.
-NO_TABLE also hides tables on which a user has no rights.
-
-TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
-Errors contain a code, structured keys, and optional diagnostic text.
-Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.
-Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
-Clients classify errors by code and structured keys and preserve unknown keys.
-
-| Retry class | Codes | Action |
-| --- | --- | --- |
-| backoff | BUSY, DISK_FULL, RATE_LIMITED | Wait for capacity or free space. Honor `retry_after_ms` when present. |
-| reread | CONDITION_FAILED, SCHEMA_MISMATCH, VERSION_MISMATCH | Refresh the relevant rows, version or schema before retrying. |
-| rerun | CONFLICT | Restart the whole transaction. |
-| unknown_outcome | OUTCOME_UNKNOWN | Inspect recovery state; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered. |
-| fatal | All other and unknown codes | Correct the request or resolve the reported condition. |
-
-CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found false; nothing changes.
-
-`BUSY reason=large_chunk_cache_full` means a new large-chunk cache container could not fit in the shared pool; the request applied no mutation.
-
-VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH include `current`, the chunk or schema version; schema rejection also includes `actual` and `table`.
-RATE_LIMITED authentication bans include remaining `retry_after_ms`.
-Per-user admission refusals also return RATE_LIMITED with `retry_after_ms`, using `reason=max_connections` for login and `reason=statements_per_sec` for statement admission.
-If the server cannot allocate space for a user's statement history, it returns `BUSY reason=user_admission_memory` before executing the statement.
-
-OUTCOME_UNKNOWN includes `stage` and requires writer recovery before retrying ([durability](../DURABILITY_CONTRACT.md)).
-An unknown barrier outcome during FLUSH WAL, SWAP TABLES or ALTER TABLE ... RENAME TO includes the affected `table`.
-A failed barrier sync reports `stage=barrier_sync`. A failed WAL append repair reports `stage=wal_append_repair`.
-
-INTERNAL reports other operational failures without exposing internal diagnostics.
+An error reply is one line: a code, `key=value` fields and optional text for people.
 
 ```text
 -ERR SCHEMA_MISMATCH current=2 actual=1 table=world reason=schema_mismatch the chunk was encoded for schema version 1; use DESCRIBE world and encode the chunk again with the current columns
 ```
 
-See [client URIs](client-uris.md), [connection-closing replies](connection-closing-replies.md) and [disk-full replies](disk-full.md).
+Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error includes `reason`, which defaults to the lowercase error code. Classify errors by code and fields, ignore the text, and preserve unknown keys.
+
+## Codes
+
+| Code | Meaning | Specific `reason` values and fields |
+| --- | --- | --- |
+| AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `auth_failure_limit`, `peer_mismatch`, `peer_required` |
+| AUTH_REQUIRED | The connection has no valid login. | `channel_binding`, `user_dropped`, `auth_failure_limit` |
+| BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `slot_worker_limit` with `table`, `user_admission_memory` |
+| CANCELLED | The statement was stopped before it applied. | `connection_killed`; always `applied=false` |
+| CHECK_FAILED | A CHECK constraint is false. Nothing changed. | `check` names the constraint. |
+| CONDITION_FAILED | The IF condition refused a block write. | `current` is the chunk version. |
+| CONFLICT | The transaction ended without writing. | `chunk_changed`, `duration`, `history_limit`, `snapshot_busy`, `table_changed` |
+| DISK_FULL | There is no room for the write. | `min_free_disk`, `max_disk_bytes`, `disk_full`; see [Disk-full replies](disk-full.md) |
+| INTERNAL | The server could not run the statement. The server log has the cause. | `index_ddl_committed`, `index_recovery_required`, `slot_watch_failed`, `transaction_recovery`, `watch_feed_failed` |
+| INVALID_ARGUMENT | The statement cannot run as sent, or the server's configuration rules it out. | See [INVALID_ARGUMENT reasons](#invalid_argument-reasons). |
+| KILLED | Another connection took over the slot. | `slot_takeover` |
+| MIGRATION_MISMATCH | The migration name is recorded with other text. | |
+| NO_TABLE | The table does not exist, or you have no right on it. | `watch_access_lost`, `watch_table_dropped` |
+| OUTCOME_UNKNOWN | The change may or may not be applied. | `stage`, and `table` when one table is affected; see [Unknown outcomes](#unknown-outcomes) |
+| OUT_OF_RANGE | A value or reply exceeds a bound. | `area_entry_too_large`, `response_limit`, `returning_limit` with `bound` and `limit` |
+| PERMISSION_DENIED | You lack a right. | `watch_access_lost`; `right` and `table`, see [Rights](#rights) |
+| PROTOCOL | The request breaks the protocol. | See [Connection-closing replies](connection-closing-replies.md). |
+| RATE_LIMITED | A login or statement limit is reached. | `auth_ban`, `max_connections`, `statements_per_sec`; always `retry_after_ms` |
+| RESYNC_REQUIRED | The history after SINCE is gone. | `history_lost` with `floor`, `epoch` and, when known, `current` |
+| SCHEMA_MISMATCH | The form or push has another schema version. | `current`, `actual`, `table` |
+| SLOT_BUSY | The slot, partition or member name is held. | `slot_attached`, `takeover_pending`, `group_active`, `group_full`, `member_busy` |
+| SLOT_LOST | The slot's history is unavailable. | `retention_limit`, `schema_filter`, `slot_dropped`, `slot_watch_failed` |
+| SYNTAX | The statement does not parse. | |
+| TABLE_EXISTS | The table name is taken. | |
+| TIMEOUT | A statement or slot ACK reached its deadline. | `ack_timeout`; a statement timeout has `applied=false` |
+| UNKNOWN_COMMAND | The server has no such statement. | |
+| VERSION_MISMATCH | The IF VERSION or IF ABSENT condition refused the write. | `current`; [SET CHUNKS](area-writes.md) adds `chunk` and `if_version` or `if_absent` |
+
+## Retry
+
+| Codes | Action |
+| --- | --- |
+| BUSY, DISK_FULL, RATE_LIMITED | Wait for capacity or free space. Honor `retry_after_ms` when present. |
+| CONDITION_FAILED, SCHEMA_MISMATCH, VERSION_MISMATCH | Read the rows, version or schema again before you retry. |
+| CONFLICT | Run the whole transaction again. |
+| OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered. |
+| All other and unknown codes | Correct the request or resolve the reported condition. |
+
+## INVALID_ARGUMENT reasons
+
+| Area | `reason` values |
+| --- | --- |
+| [Login options](transport-and-greeting.md) | `option_value` and `duplicate_option`, with `option` |
+| [Directory features](../reference/tables/feature-activation.md) | `feature_disabled`, `feature_required`, `feature_unavailable`, `startup_required` and `unknown_feature`, with `feature` |
+| [Transactions](transactions.md) and [request IDs](request-ids.md) | `archive_enabled`, `transaction_recovery`, `id_reused`, `id_transcript`, `id_result_too_large` |
+| [Indexes and lookups](secondary-indexes.md) | `index_exists`, `index_not_found`, `index_build_cancelled`, `index_candidate_limit`, `index_unavailable`, and `no_index` with `columns` |
+| [Slots](watch-and-durable-slots.md) | `slot_filters`, `slot_generation` |
+| [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
+| [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
+| [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `unknown_member`, `invalid_membership`, `learner_behind`, `log_exhausted` |
+| [Parameters](parameters.md) | `statement_parameter_limit` |
+
+## Unknown outcomes
+
+`stage` is one of `barrier_sync`, `feature_activation`, `index_manifest`, `migration_completion`, `publication_guard_reinstatement`, `replication_membership`, `slot_records`, `table_promotion`, `transaction_commit_sync`, `users_record`, `wal_append_repair` and `write_publication`.
+Recover the table or restart the writer before you check the result. The reply's text says when RECOVER TABLE is not enough. Only a writer restart settles `feature_activation`, `migration_completion`, and a `transaction_commit_sync` of several tables or with an ID. See [Durability](../DURABILITY_CONTRACT.md) and [WAL barrier and repair errors](barrier-errors.md).
+
+## Rights
+
+In PERMISSION_DENIED, the decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `. Combined requirements use ` and ` with parentheses for grouping.
+`table` gives the table name, `*` for a wildcard grant, or an empty value when the check has no table scope. `MIGRATION ACCESS` refers to the rights for a recorded migration and has an empty `table` to keep its targets private.
+RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)` in decoded form, with the destination name in `table`. If you have BACKUP and lack ADMIN on the destination, the reply gives `right=ADMIN` and the destination name.
+
+See also [client URIs](client-uris.md).

@@ -11,13 +11,13 @@
 | 5 | reserved zero (`u32`) |
 | 6 | CRC32 of all preceding bytes (`u32`) |
 
-With `catalog_revision` enabled, a server replaces the record atomically with file and directory sync.
-A shared writer marks the record before its first catalog decision if it found the record unmarked, and leaves the mark for the next exclusive writer.
+With `catalog_revision` enabled, a writer replaces the record atomically with file and directory sync.
 A catalog statement marks the record before entering its decision and records its revision before publishing it.
-An exclusive writer that cancels a marked statement before its decision clears the mark at the current revision once no other statements are running and no unread tables need the mark.
+A writer that cancels a marked statement before its decision clears the mark at the current revision once no other statements are running and no unread tables need the mark.
 A start writes no record and advances past the stored revision if the record is marked or the startup digest differs.
 A whole-catalog read advances again while the record is marked or still behind the startup revision.
 A missing or unreadable record starts a new epoch at revision 0, written by the first mark or read.
+`chunkdb_admin reset-password` and offline table restore into an existing directory mark a present record, so the next start takes a new revision.
 Backups do not copy it, so a restored directory starts a new epoch.
 
 ## Applied catalog position

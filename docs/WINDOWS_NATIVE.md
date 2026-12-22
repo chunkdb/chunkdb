@@ -12,12 +12,13 @@ Check that `echo "$MSYSTEM"` prints UCRT64.
 ```sh
 pacman -Syu --noconfirm
 pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-openssl git
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_WITH_TLS=ON
-cmake --build build --parallel 3
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_WITH_TLS=ON -DCHUNKDB_BUILD_TESTS=OFF
+cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin chunkdb_exporter
 ```
 
 If MSYS2 requests a shell restart during upgrade, reopen UCRT64 before installing the remaining packages.
 Run CMake from the repository root.
+Keep `-DCHUNKDB_BUILD_TESTS=OFF` for a server that holds data: a build with tests also compiles in their failure injection.
 In this shell, `C:\Users\Alice` is `/c/Users/Alice`.
 
 CMake must find OpenSSL for TLS: otherwise it warns and produces a server without TLS support.
@@ -30,10 +31,12 @@ printf 'choose-a-long-private-password\n' > admin.password
 MSYS2_ARG_CONV_EXCL="*" ./build/chunkdb_server.exe --listen-uri chunk://127.0.0.1:4242/ --data-dir ./data --backup-dir ./backups --admin-user admin --admin-password-file ./admin.password --workers 4
 ```
 
-Keep the server running and install chunk-cli using the first command block in [Connect the shell](QUICK_START.md#2-connect-the-shell).
-In another UCRT64 shell, connect with your chosen password:
+Keep the server running.
+In another UCRT64 shell with Go 1.25.6 or later on its `PATH`, install chunk-cli and connect with your chosen password:
 
 ```sh
+go install github.com/chunkdb/chunk-cli/v2/cmd/chunk-cli@latest
+export PATH="$(cygpath -u "$(go env GOPATH)")/bin:$PATH"
 export CHUNKDB_PASSWORD='choose-a-long-private-password'
 export CHUNKDB_URI='chunk://admin@127.0.0.1:4242/'
 MSYS2_ARG_CONV_EXCL="*" chunk-cli --uri "$CHUNKDB_URI" shell
@@ -56,18 +59,16 @@ MSYS2_ARG_CONV_EXCL="*" ./build/chunkdb_server.exe --listen-uri chunks://127.0.0
 
 Use a client with the certificate's trusted CA and matching server name.
 To renew the certificate without a restart, replace both files and run [RELOAD TLS](reference/server/tls.md); Windows has no SIGHUP.
-See [Quick start](QUICK_START.md#2-connect-the-shell) and [server flags](SERVER_FLAGS.md).
-You can omit bootstrap settings after users exist.
-They do not reset passwords.
+This command starts a directory that already has users, so it omits the first administrator's settings.
+See [Server flags](SERVER_FLAGS.md#tls) for the other TLS settings.
 
 ## Filesystem requirements and troubleshooting
 
-The server requires writer ownership and the atomic publication/sync operations described by the [durability contract](DURABILITY_CONTRACT.md).
-Required directory-sync capability failures are errors, including snapshot bookkeeping in relaxed mode.
-Keep all required manifests, clocks and initialized markers with a consistent [backup](BACKUP.md).
+Keep the data directory on a local filesystem that supports file and directory syncs; a failed required sync is an error in every durability mode.
+See [platform requirements](durability/platform-requirements.md).
+Copy data with [BACKUP](BACKUP.md), which keeps the directory's files consistent with each other.
 
-If pacman or build tools are missing, confirm UCRT64 and the installed packages before reconfiguring.
-
-If TLS startup is unavailable, inspect CMake's OpenSSL discovery and use the UCRT64 package rather than mixing toolchains.
-Close your server before offline verification, restore, or password reset.
-Filesystem sharing does not authorize a second writer.
+If CMake or the compiler is missing, check that the shell is UCRT64 and that the packages above are installed.
+If the server reports `TLS requested but build does not include OpenSSL`, install the UCRT64 OpenSSL package and configure the build again.
+Stop the server before an offline verification, restore, or [password reset](PASSWORD_RESET.md).
+Only one writer can open a data directory.

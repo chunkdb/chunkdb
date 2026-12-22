@@ -713,8 +713,23 @@ void TestPersistedOptionFlags() {
     assert(Contains(ErrorOf([&] { TableCatalog catalog(config); }),
                     "--checkpoint-updates 64 (table 'default' stores 256)"));
     config.default_option_fields = 0;
-    TableCatalog reopened(config);
-    assert(reopened.TableCount() == 2U);
+    {
+        TableCatalog reopened(config);
+        assert(reopened.TableCount() == 2U);
+        TableOptions durable;
+        durable.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+        (void)reopened.Create("safe", kTerrainGeometry, durable);
+    }
+    // --durability relaxed promises nothing that a synced table lacks; the
+    // table keeps its own mode.
+    config.default_option_fields = chunkdb::kOptionFieldDurabilityMode;
+    {
+        TableCatalog relaxed(config);
+        assert(relaxed.Find("safe")->Info().options.durability_mode == chunkdb::DurabilityMode::kFsyncWal);
+    }
+    config.default_options.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
+    assert(Contains(ErrorOf([&] { TableCatalog catalog(config); }),
+                    "--durability fsync-checkpoint (table 'safe' stores fsync-wal)"));
 }
 
 void TestDirectoryRules() {
@@ -747,7 +762,7 @@ void TestDirectoryRules() {
             .write(reinterpret_cast<const char*>(bytes.data()),
                    static_cast<std::streamsize>(bytes.size()));
         const auto error = ErrorOf([&] { TableCatalog catalog(Config(dir.path())); });
-        assert(Contains(error, "earlier development build"));
+        assert(Contains(error, "written in an earlier format"));
         assert(Contains(error, "recreate the data directory"));
     }
     {

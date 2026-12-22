@@ -72,9 +72,34 @@ class SharedDurabilityRecovery {
 
   private:
     friend class SharedDurabilityLog;
-    [[nodiscard]] std::uint64_t Recover(bool keep_padding);
+    friend class SharedDurabilitySettlement;
+    // `removed` names a chunk whose files the caller takes out of the table.
+    // It and other chunks may then have a damaged native WAL that no redo
+    // needs; those WALs stay as they are.
+    [[nodiscard]] std::uint64_t Recover(bool keep_padding, const ChunkCoord* removed = nullptr);
     struct State;
     std::unique_ptr<State> state_;
+};
+
+// Empties the log of a stopped table for an offline tool that takes one
+// chunk's native files away. The caller holds the exclusive writer lock.
+class SharedDurabilitySettlement {
+  public:
+    // Brings every native WAL up to the log, as a writer start does. Throws
+    // when the log holds writes of `removed` that its WAL cannot take.
+    // `snapshot` is the table's persisted snapshot generation.
+    SharedDurabilitySettlement(const std::filesystem::path& table, const Geometry& geometry, const StoreId& epoch,
+        FeatureFlags features, std::uint64_t snapshot, const ChunkCoord& removed);
+    // Certifies the native files and retires all redo, before the chunk's
+    // files go: redo left behind would bring the chunk back or refuse to
+    // open. `issued_revision` is at or above every revision the table issued.
+    void Publish(std::uint64_t issued_revision);
+
+  private:
+    const StoreId epoch_;
+    const std::uint8_t dims_;
+    std::optional<SharedDurabilityRecovery> recovery_;
+    std::uint64_t end_ = 0U;
 };
 
 class SharedDurabilityLog {

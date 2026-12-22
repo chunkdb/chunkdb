@@ -12,8 +12,7 @@ A local block index is `local_x + chunk_width * (local_y + chunk_height * local_
 
 Bit `n` is bit `n % 8` of byte `n / 8`.
 The CQL wire form has a checked `CKCF` header and section directory; see [Protocol](../protocol/chunk-form.md#chunk-form).
-Chunk metadata is a separate checked row using stable IDs, null flags, lengths, and scalar bytes.
-Its nondefault values make an otherwise empty chunk populated.
+Chunk metadata is one separate row. Its nondefault values make an otherwise empty chunk populated.
 
 ## Variable values (VARS)
 
@@ -25,3 +24,17 @@ Missing entries mean NULL for nullable columns and empty for other variable colu
 An entry consumes `12 + byte_length` bytes toward the table's VARS limit; the hard maximum is 64 MiB per chunk.
 Block variable values and chunk-metadata variable values share this limit; fixed metadata and directories do not count toward it.
 The same encoding is used in images, chunk wire forms, and VAR_REPLACE records.
+
+## Chunk metadata row
+
+The row holds every chunk column of the schema: column count `u32`, then one 16-byte entry per column in ascending column-ID order, then the value bytes in the same order.
+
+| Entry offset | Encoding | Value |
+|---|---|---|
+| 0 | u32 | Column ID |
+| 4 | u16 | 1 for NULL, otherwise 0 |
+| 6 | u16 | Zero |
+| 8 | u32 | Offset of the value from the start of the row |
+| 12 | u32 | Value length, zero for NULL |
+
+A fixed-width value takes `ceil(width/8)` bytes with unused bits zero. A text or bytes value holds its bytes within the column maximum. A table without chunk columns has no row.

@@ -415,8 +415,8 @@ void AppendReplicationBlock(std::string& out, const FeedEntry& entry, ChunkCoord
     AppendParameterRow(out, chunk_row);
 }
 
-void EndReplicationCommit(std::string& out, const CommitTxn* txn) {
-    Protocol::AppendNull(out);  // tag
+void EndReplicationCommit(std::string& out, const std::string* tag, const CommitTxn* txn) {
+    if (tag != nullptr) Protocol::AppendBulk(out, *tag); else Protocol::AppendNull(out);
     if (txn == nullptr) {
         out += "_\r\n_\r\n";
         return;

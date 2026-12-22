@@ -244,13 +244,14 @@ Chunk RowsChunk(std::int64_t cx, std::int64_t cy, std::uint64_t version, const s
 
 std::string CommitPush(const std::string& epoch, std::uint64_t revision, std::uint64_t time,
     std::optional<std::string> user, std::uint64_t schema, const std::vector<Chunk>& chunks,
-    const std::optional<std::string>& txn_tables = std::nullopt, std::optional<std::uint64_t> txn = {}) {
+    const std::optional<std::string>& txn_tables = std::nullopt, std::optional<std::uint64_t> txn = {},
+    const std::optional<std::string>& tag = std::nullopt) {
     std::string push = (txn_tables ? ">10\r\n" : ">9\r\n") + Bulk("replication") + Bulk(epoch) + UInt(revision) +
         UInt(time) + (user ? Bulk(*user) : Null()) + UInt(schema) +
         "*" + std::to_string(chunks.size()) + "\r\n";
     for (const auto& chunk : chunks)
         push += "*5\r\n" + Int(chunk.cx) + Int(chunk.cy) + UInt(chunk.version) + chunk.data;
-    return push + Null() + (txn ? UInt(*txn) : Null()) + txn_tables.value_or(std::string{});
+    return push + (tag ? Bulk(*tag) : Null()) + (txn ? UInt(*txn) : Null()) + txn_tables.value_or(std::string{});
 }
 
 std::string ProgressPush(const std::string& epoch, std::uint64_t revision) {
@@ -1478,6 +1479,92 @@ void TestApplyForms() {
 
 }
 
+// A follower keeps the write tag of the source's commit, for one chunk, for
+// several and for a transaction of several tables, and sends it on.
+void TestApplyTags() {
+    Server primary("chunkdb-apply-tags-primary");
+    Server follower("chunkdb-apply-tags-follower");
+    for (const std::string name : {"cells", "jobs"}) {
+        assert(primary.Run("CREATE TABLE " + name + " " + kColumns) == "+OK\r\n");
+        const auto epoch = StoreIdHex(primary.catalog->Require(name)->store_id());
+        assert(follower.Run("CREATE TABLE " + name + " " + kColumns + " WITH follower = '" + epoch + "'") == "+OK\r\n");
+    }
+    auto source_cells = WatchMirror(primary, "cells");
+    auto mirror_cells = WatchMirror(follower, "cells");
+    auto source_jobs = WatchMirror(primary, "jobs");
+    auto mirror_jobs = WatchMirror(follower, "jobs");
+    const auto run = [&](const std::string& statement, std::string_view expected, const Parameters& parameters = {}) {
+        const auto reply = primary.Run(statement, parameters);
+        test::RequireReply(reply.starts_with(expected), reply, std::string(expected));
+    };
+    int value = 0;
+    for (const auto& tag : {std::string("one"), std::string(), std::string("\0\r\n", 3U)}) {
+        run("SET BLOCK 0 0 IN cells n = " + std::to_string(++value) + " TAG $1", ":", {tag});
+        ForwardMirrorCommit(follower, source_cells, mirror_cells, true);
+    }
+    run("BEGIN TAG $1", "+OK", {"many"});
+    run("SET BLOCK 0 0 IN cells n = 7", "_");
+    run("SET BLOCK 2 0 IN cells n = 8", "_");
+    run("COMMIT", ":");
+    ForwardMirrorCommit(follower, source_cells, mirror_cells, false, 2U);
+    run("BEGIN TAG $1", "+OK", {"both"});
+    run("SET BLOCK 0 0 IN cells n = 9", "_");
+    run("SET BLOCK 0 0 IN jobs n = 9", "_");
+    run("COMMIT", "%2");
+    ForwardMirrorTransaction(follower, {{&source_cells, &mirror_cells}, {&source_jobs, &mirror_jobs}}, {"cells", "jobs"});
+
+    // The tag comes from the push, never from the connection that sends APPLY.
+    {
+        SessionState relay;
+        assert(follower.engine->Execute(relay, "HELLO 3 WITH default_tag=x'41'\r\n").front() == '%');
+        run("SET BLOCK 0 0 IN jobs n = 10", ":");
+        const auto source = feed_test::Next(*source_jobs.replication->watch);
+        assert(!ReadReplicationPush(DecodeReplicationValue(*source->protocol_frame), 2U, "jobs").tag);
+        assert(follower.engine->Execute(relay, "APPLY $1\r\n", Parameters{*source->protocol_frame}) == "+applied\r\n");
+        const auto mirror = feed_test::Next(*mirror_jobs.replication->watch);
+        assert(!ReadReplicationPush(DecodeReplicationValue(*mirror->protocol_frame), 2U, "jobs").tag);
+    }
+
+    // The WAL frames keep the tag.
+    run("SET BLOCK 0 0 IN jobs n = 11 TAG $1", ":", {"kept"});
+    const auto tagged = feed_test::Next(*source_jobs.replication->watch);
+    assert(ReadReplicationPush(DecodeReplicationValue(*tagged->protocol_frame), 2U, "jobs").tag == "kept");
+    assert(follower.Apply(*tagged->protocol_frame) == "+applied\r\n");
+    mirror_cells = {};
+    mirror_jobs = {};
+    follower.Restart();
+    assert(follower.Apply(*tagged->protocol_frame) == "+skipped\r\n");
+    assert(follower.Run("GET BLOCK 0 0 FROM jobs") == primary.Run("GET BLOCK 0 0 FROM jobs"));
+    const auto next = std::stoull(DescribeField(follower.Run("DESCRIBE jobs"), "revision").substr(1U)) + 1U;
+    const auto epoch = StoreIdHex(follower.catalog->Require("jobs")->store_id());
+    ExpectError(follower.Apply(CommitPush(epoch, next, 1U, std::nullopt, 1U, {FormChunk(1, 0, next, std::nullopt)},
+        std::nullopt, {}, std::string(257U, 'x'))), "INVALID_ARGUMENT ");
+    std::ostringstream findings;
+    follower.Close();
+    assert(VerifyDataDirectory(follower.dir.path(), findings).errors == 0U);
+}
+
+// A tagged push needs the feature that owns tags in the follower's WAL.
+void TestApplyTagRequiresFeature() {
+    Server follower("chunkdb-apply-tag-feature");
+    follower.Close();
+    auto manifest = ReadDataDirManifest(follower.dir.path());
+    assert(manifest);
+    manifest->features.incompat &= ~kFeatureWriteTags;
+    SaveBytes(DataDirManifestPath(follower.dir.path()), SerializeDataDirManifest(*manifest));
+    follower.Open();
+    const std::string epoch(32U, 'a');
+    assert(follower.Run(std::string("CREATE TABLE f ") + kColumns + " WITH follower = '" + epoch + "'") == "+OK\r\n");
+    const auto push = [&](const std::optional<std::string>& tag) {
+        return CommitPush(epoch, 1U, 1U, std::nullopt, 1U, {RowsChunk(0, 0, 1U, {Row{0, 0,
+            std::vector<std::optional<std::string>>{U64Parameter(1U), std::nullopt}}})}, std::nullopt, {}, tag);
+    };
+    ExpectError(follower.Apply(push("tag")), "INVALID_ARGUMENT reason=feature_disabled feature=write_tags ");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":0");
+    assert(follower.Run("ENABLE FEATURE 'write_tags'") == "+OK\r\n");
+    assert(follower.Apply(push("tag")) == "+applied\r\n");
+}
+
 void TestApplyTxnTables() {
     Pair pair;
     const auto push = [&](std::uint64_t revision, const std::optional<std::string>& tables) {
@@ -1939,6 +2026,9 @@ void TestApplyGroup() {
     // Another transaction id, and a part whose declared partner is missing.
     ExpectError(apply({transaction, CommitPush(other, revision, time, user, 1U, {chunk}, tables, 2U)}),
         "INVALID_ARGUMENT ");
+    // One transaction has one tag.
+    ExpectError(apply({transaction, CommitPush(other, revision, time, user, 1U, {chunk}, tables, 1U, "tag")}),
+        "INVALID_ARGUMENT ");
     ExpectError(follower.Run("APPLY GROUP $1", {transaction}), "INVALID_ARGUMENT reason=group_incomplete ");
     ExpectError(follower.Apply(transaction), "INVALID_ARGUMENT reason=group_required ");
     const auto foreign = "*1\r\n*2\r\n" + Bulk("u") + Bulk(other);
@@ -1948,6 +2038,7 @@ void TestApplyGroup() {
              CommitPush(pair.epoch, revision + 1U, time, user, 1U, {FormChunk(1, 0, revision + 1U, std::nullopt)}),
              CommitPush(pair.epoch, revision, time + 1U, user, 1U, {chunk}),
              CommitPush(pair.epoch, revision, time, std::nullopt, 1U, {chunk}),
+             CommitPush(pair.epoch, revision, time, user, 1U, {chunk}, std::nullopt, {}, "tag"),
              CommitPush(pair.epoch, revision, time, user, 2U, {chunk}),
              CommitPush(pair.epoch, revision, time, user, 1U, {chunk}, "*2\r\n" + Bulk("f") + Bulk("g")),
              CommitPush(pair.epoch, revision, time, user, 1U, {FormChunk(1, 0, revision + 1U, std::nullopt)}),
@@ -2941,6 +3032,8 @@ int main(int argc, char** argv) {
     TestFencedFollowerReservesEpoch();
     TestDuplicateEpochRefusesStartup();
     TestApplyForms();
+    TestApplyTags();
+    TestApplyTagRequiresFeature();
     TestApplyTxnTables();
     TestReplicationWatchOnFollower();
     TestFollowerRevisionCeiling();

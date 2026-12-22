@@ -8,11 +8,11 @@ The reply is `{epoch, revision}`. AFTER resumes after a retained position. AFTER
 A position outside retained replication history produces `resync`. Stop applying and establish a new baseline. Replication history is lost on primary restart. Backup and WAL archive restore create a writable table in a new epoch. See [Resume or rebuild](../../REPLICATION.md#resume-or-rebuild).
 Starting a new replication capture on a populated primary establishes a fresh cut, including when ordinary watches kept their own history. On a follower, capture starts at its current revision.
 
-On a `relaxed` primary, a commit can reach the relay before its WAL frame or checkpoint is persisted. A follower that durably applies the commit can retain it after the primary loses it in a crash. See [Replication durability](../../durability/replication-watch.md).
+On a `relaxed` primary, a follower can keep a commit that the primary then loses in a crash. See [Replication durability](../../durability/replication-watch.md).
 
 | Push | Payload |
 | --- | --- |
-| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag` is null. `txn` and `txn_tables` are null except for a cross-table transaction. |
+| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag` is the commit's [write tag](../../protocol/write-tags.md) or null. `txn` and `txn_tables` are null except for a cross-table transaction. |
 | `[schema, map]` | The ordinary schema map plus `checks`, `step`, `block_schema` and `chunk_schema`, before commits at that schema version. |
 | `[collect, epoch, revision, chunks]` | The empty chunk boundary recorded by checkpoint collection. Each item is `[cx, cy, version, commit_time_ms]` in 2D and `[cx, cy, cz, version, commit_time_ms]` in 3D. |
 | `[compact, epoch, revision, before]` | Tombstone compaction's effective exclusive version bound. |

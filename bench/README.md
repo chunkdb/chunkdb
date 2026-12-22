@@ -23,6 +23,8 @@ Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for com
 - `--request-gap-ms N` puts a gap of at least N milliseconds between each client's validated reply and next depth-one request. The gap counts toward wall time and falls outside the latency sample.
 - An external `chunks://` URI uses TLS 1.3 and requires `--tls-ca-file PEM` to verify the certificate and endpoint name. Use depth one without burst, receive spin, watches or takeover.
 - In spawn mode, a `SET BLOCK` write uses a packed binary parameter when the inline bits literal would exceed the request-line limit.
+- `--server-recv-spin-us N` (spawn mode, Linux and macOS) and `--client-recv-spin-us N` set the receive spin from 0 to 200 microseconds, default 0. Client spin needs pipeline depth one without burst. Either option adds the `--report-cpu` fields.
+- `--pipeline-burst` sends up to `--pipeline` requests in one batch before it reads the replies.
 - `--with none|version|schema|both` defaults to `none`; GET BLOCK gets selected metadata, GET AREA gets schema metadata with `schema` or `both`, and GET CHUNK stays unchanged.
 - `--watch <table>[:N][:slots]` starts N subscriptions (default 1) after each untimed grid fill and consumes pushes through UNWATCH completion. With `slots`, each subscription creates a uniquely named durable slot, acknowledges what it reads, and counts its initial schema push in `watch_other`. A fresh connection drops the slots after the watchers close.
 - Slot watches use `IF EPOCH` for creation and cleanup. External servers must support the clause. If creation is unconfirmed or the table identity cannot be verified during cleanup, the benchmark fails and reports the table, epoch, and slot.
@@ -44,12 +46,12 @@ Ordinary latency starts after sending a request and ends after validating its re
 
 Report-only results add `response_bytes`, `metadata_envelopes`, `watch_bytes`, `watch_changes`, `watch_progress`, `watch_chunks`, `watch_other` and `watch_duration_s`.
 `metadata_envelopes` counts wrapped reads, while watch event counters count fully consumed push frames; watch counters and `watch_bytes` add up all watches, and `watch_duration_s` is the longest watch's.
-Metadata or watches also add `enabled_config` with `report_only`, `with`, `watch` and `watch_mode`.
+Metadata, watches or `--track-write-delivery` also add `enabled_config` with `report_only`, `with`, `watch` and `watch_mode`.
 In `measure` mode, `enabled_config` adds `watch_delivery`, and each result adds `watchers`, one entry per watch with `index`, `slot`, `events`, `changes`, `chunks`, `progress`, `other`, `resyncs`, `bytes`, `lag_revisions_at_end`, `catch_up_s` and `slot_create_ms`.
 An ordinary watch that falls behind its share of the feed buffer gets a resync and skips the changes before it; `resyncs` counts those, so `changes` can be lower than the writes.
 A drain in `measure` mode waits while pushes arrive and fails after `--io-timeout-ms` without one. Slot catch-up includes the wait for the table worker to publish its [durable frontier](../docs/durability/slot-handoffs.md#durable-slot-frontier).
 `lag_revisions_at_end` is the write frontier minus the watch position sampled after the request workers finish. `catch_up_s` measures how long it took the watch to first reach that frontier after the workers finished. Lag counts revision numbers, including gaps.
-For ordinary, unfiltered watches without a slot, commit lag measures the time from the server commit timestamp to watch validation. Use a wall-clock build and run client and server on the same host. Legacy pushes and missing, zero or future timestamps do not count toward `commit_lag_samples`. The first `--requests` samples of each watch (at least one) are retained for exact percentiles using the same interpolation as send lag. `commit_lag_percentile_samples` reports how many values contributed to p50 and p99 if the run had additional changes.
+For ordinary, unfiltered watches without a slot, commit lag measures the time from the server commit timestamp to watch validation. Use a wall-clock build and run client and server on the same host. Pushes with a missing, zero or future timestamp do not count toward `commit_lag_samples`. The first `--requests` samples of each watch (at least one) are retained for exact percentiles using the same interpolation as send lag. `commit_lag_percentile_samples` reports how many values contributed to p50 and p99 if the run had additional changes.
 `--track-write-delivery` tags timed writes in pipeline-depth-one runs. Use it with one unfiltered subscription, `--watch default --watch-delivery measure` or `--watch default:1:slots --watch-delivery measure`, or without a watch for a matched rate control. The spawned server uses a fresh store with write tags enabled by default. For an external run, use a dedicated `default` table with `write_tags` enabled. A slot run also needs `feed_slots` enabled on the table.
 Each tracked watch adds `write_delivery` with `expected_changes`, `matched_changes`, `send_lag_samples`, `send_lag_p50_ms` and `send_lag_p99_ms`. The expected count uses distinct successful write reply revisions above the watch's starting position, so repeated versions from no-ops count once. A push must match both the request tag and its reply revision. The latency starts immediately before the tagged request's socket send and ends when the benchmark processes the push. The tracking records are bounded by `--requests` and use the benchmark's steady clock.
 The same report counts matched pushes observed in the timed request window (`changes_during_writes`) and during catch-up (`changes_after_writes`). `changes_per_second_during_writes` uses the timed request window as its denominator. `changes_per_second_during_drain` uses the time from the end of that window to the last matched push, and reports zero if every matched push arrived within the window.
@@ -146,7 +148,7 @@ Run `./build/chunkdb_bench --ops 20000` for direct storage scenarios. To measure
   --threads 1 --repeats 5 --durability relaxed
 ```
 
-The cache fill is outside the measured window. Compare `ops_s`, `ms_per_eviction`, and the actual eviction count across runs with the same cache, chunk, thread, and durability settings. Use `--scenario scan-pages` for per-page scan latency.
+The cache fill is outside the measured window. Compare `ops_s`, `ms_per_eviction`, and the actual eviction count across runs with the same cache, chunk, thread, and durability settings. Use `--scenario scan-pages` for per-page scan latency. The other scenarios are `chunkscan`, `evict-load` and `flush`; `--help` describes each one's settings.
 
 Each store directory is checked and cleaned independently. The outer workspace is removed only when empty, so a replaced run directory is preserved. Pass `--keep-data` to retain the workspace at the reported path. `chunkdb_bench` places the raw and typed stores inside that workspace.
 
@@ -188,6 +190,8 @@ Each sample also includes `by_tag` with the same heap counters. `wal_path` cover
 The counters exclude allocator bookkeeping, freed heap pages, file mappings and direct C allocations such as POSIX stdio buffers. Use the stock benchmark's RSS and external profiles to account for those costs. [Resident chunk memory inventory](../docs/design/RESIDENT_CHUNK_MEMORY.md#retained-bytes-in-the-sparse-write-workload)
 
 Latency percentiles use linear interpolation between sorted samples at rank `(n - 1) * p / 100`.
+
+`chunkdb_chunk_map_bench` times the in-memory chunk lookups of point reads and writes, and `chunkdb_crc32_bench` times the checksum. Both list their options with `--help`.
 
 `chunkdb_compression_bench` accepts raw states up to 64 MiB and at most 8,388,608 iterations. The iteration limit bounds both latency sample buffers to 128 MiB together.
 

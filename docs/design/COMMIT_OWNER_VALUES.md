@@ -1,16 +1,13 @@
 # Checked commit owner values
 
-These prerequisite formats implement typed ownership facts for [#136](https://github.com/chunkdb/chunkdb/issues/136) and the [selected owner closure](COMMIT_GROUP_RECOVERY.md).
-They grant no native admission, recovery, serving, counter allocation or publication authority.
-The native closure must admit every referenced source and cross-check owner references in both directions before the reference cut can govern reclamation.
-ACTIVE and PENDING runtime admission remain refused until their complete recovery paths exist.
+The server does not write these values: they describe the ACTIVE owner of the [retained journal](COMMIT_GROUPS.md#the-retained-journal), which no statement activates. The one exception is the CKTC counter record, which the [transaction slot](../storage-format/commit-group-owner.md#transaction-counter) uses.
 
-## Compatibility and common bounds
+The codecs grant no admission, recovery or publication authority. The [coordinator](COMMIT_GROUP_COORDINATOR.md) must admit every referenced source and check owner references in both directions.
 
-The existing 512-byte root, page layout, key encodings and 204-byte membership capsule remain unchanged.
-The explicit additions are object kind 11 for owner edges, tree kind 4 for owner edges and tree kind 5 for nonzero observations.
-Unknown discriminants refuse without a legacy interpretation.
-Coverage, group, observation and edge values use the existing checked 64-byte CKGO header and final CRC32.
+## Common bounds
+
+Unknown discriminants are refused.
+Coverage, group, observation and edge values use the checked 64-byte CKGO header and final CRC32.
 Each payload has a checked tag-specific extent, exact scope and positive creating generation no newer than its selecting owner generation.
 Every unused union field and reserved byte is zero.
 Each value is at most 64 KiB; native records referenced inside values retain their independent native bounds.
@@ -29,7 +26,7 @@ Counts, extents and sums cannot wrap, and a declared count never determines an a
 A journal-record locator contains its checked directory/journal/generation context, record offset, complete record length and complete raw SHA-256.
 A seal locator contains its complete raw length and SHA-256 and has no journal context or record offset.
 The discriminant determines the exact permitted fields and native record kind.
-Decisions, seals and receipts retain their existing format-wide bounds and are streamed during native admission.
+Decisions, seals and receipts have their own format-wide bounds and are streamed during native admission.
 An immutable image or WAL-prefix locator similarly binds its exact native kind, complete owned extent and raw digest; the containing value supplies its original table epoch, dimensions and coordinate.
 Names are derived by the native owner from these typed identities; no locator contains a filesystem path.
 The raw SHA includes embedded checksums and does not replace native header, schema, content or source-generation admission.
@@ -58,7 +55,7 @@ Forgotten coverage cannot recreate a visible tombstone or coordinate entry.
 
 A group value contains its exact group identity, original decision SHA, fixed tagged decision-or-seal locator and typed durability evidence.
 It binds complete canonical member, owner-edge and required-observation set commitments.
-The member set uses the existing 24-byte group/ordinal keys and unchanged membership capsules.
+The member set uses the 24-byte group/ordinal keys and the membership capsules.
 The observations tree uses those same key bytes with observation values, without repurposing membership payloads.
 Each nonzero observed member requires exactly one observation capsule, zero observed members require none, and changed members require none.
 
@@ -117,7 +114,7 @@ Pure edge parsing does not choose a pending side or certify a transition.
 
 ## Directory transaction counter
 
-The counter is a separate fixed 96-byte CKTC/tag-1 native record at `chunkdb.groups.counter` under the directory or standalone store that owns the group root.
+The counter is a fixed 96-byte CKTC record with tag 1. The transaction slot starts with one. An ACTIVE journal owner would keep its own at `chunkdb.groups.counter`.
 Its generation is independent of owner-root generations because counter reservation can precede later root publication.
 
 | Offset | Bytes | Field |
@@ -142,17 +139,4 @@ UINT64_MAX is the last representable exclusive ceiling, so exposing that value i
 Restart discards unused reserved values instead of reusing a prior process's range.
 The selecting owner binds this exact counter owner and a minimum ceiling; native admission also checks every retained exposed value against the actual reservation.
 A merely present unselected counter record grants no range or publication authority.
-Internal recovery reads the selected name through the pinned native owner directory and checks its exact extent, bytes, scope, identity and ceiling. It rechecks the native binding with the journal and WAL evidence. Counter creation, durable reservation and allocation remain native-owner responsibilities.
-
-## Remaining native admission and tests
-
-The [joined recovery pass](COMMIT_GROUP_COORDINATOR.md#recovery-inputs) consumes these values for managed checkpoints, rollback and feed edges, retained IDs and observations.
-The internal recovery planner admits transition participants and history-only epochs through the checked source readers. Crash-safe installation and canonical owner publication remain separate steps.
-No constructor ticket, writer permit or recovery capability can be constructed from these codec results.
-
-Tests cover golden layouts, both dimensions and negative coordinates, every truncation cut, appended bytes, reserved fields, unknown kinds, checksums and wrong scope/generation/key bindings.
-They distinguish observed from changed producers, zero from nonzero observations, retained from forgotten state, selected from merely present counters and every owner class.
-Valid different same-length source records exercise raw digest and exact incarnation checks independently of checksum refusal.
-Sparse oversized headers and allocation guards verify admission before complete-body allocation.
-Every accepted single-byte change of each golden value re-encodes to exactly the accepted bytes.
-Every targeted omitted production safeguard must compile and fail its regression assertion, followed by an independently rebuilt restored positive.
+Internal recovery reads the selected name through the pinned native owner directory and checks its exact extent, bytes, scope, identity and ceiling. It rechecks the native binding with the journal and WAL evidence.

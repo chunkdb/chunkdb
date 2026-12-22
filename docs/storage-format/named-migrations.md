@@ -26,12 +26,14 @@ Each image must validate as its native format with the expected identities. Syml
 The ledger participant is last and must equal the previous ledger plus exactly the journal's record.
 Required participants depend on the operation:
 
-- CREATE/ALTER: table manifest.
-- DROP: root manifest, plus users when that file exists.
+- CREATE TABLE: table manifest and the empty coordinate inventory.
+- ALTER TABLE: table manifest.
+- DROP TABLE: root manifest, plus users when that file exists.
 - GRANT/REVOKE: users.
 - CREATE SLOT: table manifest and slots.
 - DROP SLOT: slots.
-- Several steps: a manifest for ALTER TABLE, slot records and the table manifest for slot changes, users for GRANT or REVOKE, and a manifest and index for table creation.
+- Several steps: a manifest for ALTER TABLE, slot records and the table manifest for slot changes, users for GRANT or REVOKE, and a manifest and the empty coordinate inventory for table creation.
+- A conditional statement that changes nothing: only the ledger.
 - A manifest or slot records file can be omitted when every conditional step that could change it is a no-op; recovery checks those conditions against the unchanged state on disk.
 
 Every operation includes the ledger and rejects unrelated participants. Version 1 binds at most one table epoch and carries metadata images only.
@@ -57,7 +59,7 @@ Version 3 of `chunkdb.migration.pending` carries the prepared images for a unit 
 
 The writer syncs this preparation and its directory before atomically replacing and syncing `chunkdb.migrations`. The ledger append decides the whole unit. The writer then publishes any CREATE directory, replaces the member files and users file, and removes the preparation with a directory sync. It does not append again during completion.
 
-Writer recovery checks all identities, paths, images and omitted conditional changes before modifying any file. If the ledger matches the previous image, every participant must still match its before-image. Recovery discards the preparation and startup cleans up private staging. If the ledger matches the exact next append, recovery syncs the directory before redoing all participants from their before or after states. Any other combination refuses recovery. Read-only and shared-writer opens refuse pending preparations.
+Writer recovery checks all identities, paths, images and omitted conditional changes before modifying any file. If the ledger matches the previous image, every participant must still match its before-image. Recovery discards the preparation and startup cleans up private staging. If the ledger matches the exact next append, recovery syncs the directory before redoing all participants from their before or after states. Any other combination refuses recovery. Read-only opening refuses a pending preparation.
 
 ## Catalog operations
 
@@ -68,7 +70,7 @@ DROP TABLE and ALTER TABLE ... RENAME TO outside MIGRATE use format version 2 fo
 3. Participant count `u32` (0 or 1): only `chunkdb.users`, with its before-image, encoded as in version 1 with each image bounded by the users-file limit of 64 MiB.
 4. CRC32 over all preceding bytes.
 
-It needs no `migrations` feature and has no ledger. Opening a directory with this pending decision requires support for the version 2 format.
+It needs no `migrations` feature and has no ledger.
 The maximum version-2 record size is twice the users-file limit plus the maximum encoded record metadata, including the checksum.
 Readers check the version-specific file bound and reject image lengths that exceed the users-file limit or the remaining record bytes before allocating an image.
 The journal is synced before the directory move, and the move, not the journal, commits the operation; the table directory and the moved name must hold exactly one table of the journal's identity.
@@ -79,5 +81,5 @@ A failure to remove the journal, an indeterminate move or a failure to complete 
 Writer recovery removes a version-2 journal whose `tables/<table>` still holds the journal's table identity.
 If the moved name holds the journal's table identity, recovery syncs the affected parent directories before it publishes grants and removes the journal.
 This also applies when a table of another identity has the old name, and completes before interrupted drops are removed.
-Recovery redoes exact images rather than executing statement text; read-only and multi-process opening refuse pending recovery.
+Recovery redoes exact images rather than executing statement text; read-only opening refuses pending recovery.
 Malformed, foreign, or inconsistent journal state refuses opening without partial completion.

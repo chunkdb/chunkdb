@@ -26,7 +26,9 @@ Migration names are shared by all tables and users; give each application's name
 To see a record, you need ADMIN on every table named by a table or slot step and MANAGES USERS if any step grants or revokes rights.
 A record whose statement this server cannot parse has `steps` set to null and is within your rights only with ADMIN on `*`.
 Records name tables by name: after a table is dropped and created again, its earlier records belong to whoever administers the new table.
-Rights are checked before an existing name returns skipped or conflict.
+
+After checking rights, the server returns `skipped` for identical text and `MIGRATION_MISMATCH` for different text under the same name.
+
 A name recorded outside your rights returns PERMISSION_DENIED whatever statement you submit, without its statement.
 With `--auth none`, every record is within your rights.
 Keyword case and internal whitespace remain part of the statement identity.
@@ -39,7 +41,9 @@ A refused narrowing records nothing in the ledger and removes its narrowing agai
 Completed records survive restart, backup, and restore together with their changes.
 A migration with an unknown outcome fences every table, because its decision can include the ledger, users and the root manifest.
 A table out of service after an ordinary failure fences only that table; a new migration naming it is refused until RECOVER TABLE recovers it, while an applied name still answers skipped.
-Replay lists that drop tables with ADMIN on all tables; table-specific grants disappear when those tables are dropped.
+
+Use ADMIN on `*` to replay migrations that drop tables. Dropping a table removes its table-specific grants.
+
 See [Users and rights](../../USERS.md#rights) and [Backup and restore](../../BACKUP.md).
 
 ## Steps
@@ -72,6 +76,6 @@ Migrations that change grants accept users images up to the 64 MiB users file li
 Existing names remain retryable when the ledger is full.
 Migrations require the server's data-directory writer lock.
 
-MIGRATE requires the recorded `migrations` feature, which every directory a 2.0 build creates has; see [Feature activation](../tables/feature-activation.md#feature-activation).
+MIGRATE requires the `migrations` feature, which new directories have; see [Feature activation](../tables/feature-activation.md#feature-activation).
 
 [Migration reference index](../MIGRATIONS.md)

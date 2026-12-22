@@ -20,6 +20,7 @@ A schema defines the names, types, defaults, and nullability of its columns.
 - <a name="expiry"></a>[Expiry](tables/expiry.md)
 - <a name="check-table"></a>[CHECK TABLE](tables/check-table.md)
 - <a name="checks"></a>[Checks](tables/checks.md)
+- [SHOW STATUS](tables/show-status.md)
 - <a name="feature-activation"></a>[Feature activation](tables/feature-activation.md)
 
 ## Statements
@@ -35,6 +36,6 @@ A schema defines the names, types, defaults, and nullability of its columns.
 - [PROMOTE TABLE](tables/manual-promotion.md)
 - [RECOVER TABLE](tables/recovery.md)
 - [SHOW APPLIED CATALOG](feed/apply.md#apply-catalog)
-- [SHOW STATUS](tables/feature-activation.md)
+- [SHOW STATUS](tables/show-status.md)
 - [SHOW TABLES](tables/table-statements.md#returns)
 - [SWAP TABLES](tables/table-names.md)

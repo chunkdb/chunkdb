@@ -30,7 +30,9 @@
 #include "file_permissions.hpp"
 #include "quarantine_record.hpp"
 #include "populated_index_format.hpp"
+#include "shared_durability_log.hpp"
 #include "shared_file_input.hpp"
+#include "snapshot_generation.hpp"
 #include "txn_history.hpp"
 #include "txn_intent_format.hpp"
 #include "wal_archive.hpp"
@@ -243,6 +245,26 @@ void RequirePublishedBoundary(const std::filesystem::path& table_dir, const Geom
             "table needs its files; restore the table from a backup instead");
 }
 
+// A revision at or above every one the table issued.
+std::uint64_t IssuedRevision(const std::filesystem::path& table_dir) {
+    const auto bytes = ReadOptionalRegularFile(table_dir / "chunkdb.version", kVersionClockRecordSize, "version clock");
+    std::uint64_t ceiling = 0U;
+    if (!bytes || !TryParseVersionClockRecord(*bytes, &ceiling))
+        throw std::runtime_error("the table's version clock " + (table_dir / "chunkdb.version").string() +
+            " is missing or damaged; restore the table from a backup instead");
+    return ceiling - 1U;
+}
+
+// The snapshot generation the last writer left: odd after a crash.
+std::uint64_t SnapshotGeneration(const std::filesystem::path& table_dir) {
+    const auto path = table_dir / "chunkdb.snapshot";
+    const auto bytes = ReadOptionalRegularFile(path, kSnapshotGenerationRecordSize, "snapshot generation");
+    std::uint64_t generation = 0U;
+    if (bytes && !TryParseSnapshotGenerationRecord(*bytes, &generation))
+        throw std::runtime_error("snapshot generation metadata is malformed: " + path.string());
+    return generation;
+}
+
 // Marks every healthy slot and all its partitions for resync. Returns the
 // number of slots whose marks changed.
 std::size_t RequireSlotResync(const std::filesystem::path& table_dir, const StoreId& epoch, std::uint8_t dims) {
@@ -279,7 +301,7 @@ QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const st
     const auto table_dir = data_dir / "tables" / table;
     const auto manifest = ReadStoreManifest(table_dir);
     if (!manifest) throw std::invalid_argument("the data directory has no table " + table);
-    RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
+    RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite, kKnownFeatures);
     if (manifest->follower)
         throw std::invalid_argument("cannot quarantine a follower chunk; rebuild the follower from the primary");
     const Geometry geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
@@ -289,6 +311,14 @@ QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const st
     const auto stem = ChunkFileStem(coord, dims);
     const auto described = "chunk " + stem.substr(2U) + " of table " + table;
     RequireNoIntentFor(table_dir, geometry, manifest->store_id, coord);
+    // Acknowledged writes can be in the shared log alone. They reach the
+    // native WALs before this chunk's files are checked and moved.
+    std::optional<SharedDurabilitySettlement> shared_log;
+    std::uint64_t issued_revision = 0U;
+    if ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U) {
+        issued_revision = IssuedRevision(table_dir);
+        shared_log.emplace(table_dir, geometry, manifest->store_id, manifest->features, SnapshotGeneration(table_dir), coord);
+    }
     // The WAL first: removing it first never leaves WAL frames without the
     // image they apply to.
     std::vector<std::filesystem::path> present;
@@ -384,6 +414,7 @@ QuarantinedChunk QuarantineChunk(const std::filesystem::path& data_dir, const st
         RemoveWalArchiveStaging(data_dir, /*sync_if_missing=*/true);
     // Consumers saw changes of this chunk that its removal takes back.
     result.slots_marked = RequireSlotResync(table_dir, manifest->store_id, dims);
+    if (shared_log) shared_log->Publish(issued_revision);
     for (const auto& path : present) {
         std::filesystem::remove(path);
         SyncDirectoryPath(path.parent_path());
