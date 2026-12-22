@@ -2491,7 +2491,7 @@ void TestKillRunningWriteReplies() {
     const auto id = ReadHelloReply(target).at("connection_id");
     auto lease = harness.catalog->Require("default")->Acquire();
     auto& store = lease->store();
-    store.ArmConditionalMutationPauseForTests(chunkdb::ConditionalMutationPausePoint::kAfterWalAppend);
+    store.ArmConditionalMutationPauseForTests(chunkdb::ConditionalMutationPausePoint::kBeforeWalAppend);
     struct Resume { chunkdb::ChunkStore& store; ~Resume() { store.ResumeConditionalMutationForTests(); } } resume{store};
     const auto form = ChunkFormOf(std::string("\x01\0", 2U), std::string("\x02", 1U) + std::string(7U, '\0'));
     target.SendBytes("SET CHUNK 0 0 IN default $1 IF VERSION " + std::to_string(version) + "\r\n" + Frame(form) + "PING\r\n");

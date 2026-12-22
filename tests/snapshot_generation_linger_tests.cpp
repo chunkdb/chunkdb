@@ -166,10 +166,10 @@ void TestEvictedWritesPublishStableGenerations() {
     RemoveAllWithRetry(data_dir);
 }
 
-// The paused outer conditional publication contains a nested WAL publication.
-// A second chunk's completed write must not close the first one's epoch.
-void TestConcurrentAndNestedPublicationsStayBracketed() {
-    const auto data_dir = TempDataDir("concurrent-nested");
+// The conditional write is paused inside its WAL publication. A second
+// chunk's completed write must not close the first one's epoch.
+void TestConcurrentPublicationsStayBracketed() {
+    const auto data_dir = TempDataDir("concurrent-publications");
     const auto config = BuildConfig(data_dir);
     {
         chunkdb::ChunkStore writer(config);
@@ -190,7 +190,7 @@ void TestConcurrentAndNestedPublicationsStayBracketed() {
         if (!writer.WaitForConditionalMutationPauseForTests()) {
             writer.ResumeConditionalMutationForTests();
             mutation.join();
-            throw std::runtime_error("concurrent-nested publication: timed out waiting for conditional WAL pause");
+            throw std::runtime_error("concurrent publications: timed out waiting for conditional WAL pause");
         }
         try {
             assert((ObservedGeneration(data_dir) & 1U) != 0U);
@@ -465,7 +465,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--idle-crash-child") return RunIdleCrashChild(argv[2]);
     TestCompletedWriteIsStableWithoutACloser();
     TestEvictedWritesPublishStableGenerations();
-    TestConcurrentAndNestedPublicationsStayBracketed();
+    TestConcurrentPublicationsStayBracketed();
     TestBarrierAndCloseLeaveStableGenerations();
     TestCrashDuringPublicationFailsClosedAndRecovers(argv[0]);
     TestIdleCrashCannotReuseCachedEven(argv[0]);

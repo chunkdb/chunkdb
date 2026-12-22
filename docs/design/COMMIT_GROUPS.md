@@ -13,7 +13,8 @@ Once groups are activated, new directory and table defaults enable it, and exist
 The existing activation decision covers both the directory and every table owner, so an older writer cannot accept only part of the new ownership.
 A data directory owns one group journal and one checked counter for externally visible transaction IDs.
 Standalone stores use the same coordinator with their store root as the directory scope.
-The coordinator is created lazily and unconditional single-chunk writes without IDs or tags perform no journal or directory coordination.
+The coordinator is created lazily and single-chunk writes without IDs or tags perform no journal or directory coordination.
+A conditional single-chunk write is a group with one member whose [WAL frame is its decision](PERSISTENCE.md#conditional-chunk-writes), so it carries no GROUP metadata and writes no journal record.
 
 Each group has an independent random internal identity, an exact member count and a member ordinal on each WAL frame.
 The GROUP WAL TLV body is exactly 32 bytes: 16 raw identity bytes, a little-endian unsigned 64-bit member count and a little-endian unsigned 64-bit ordinal.
@@ -97,7 +98,7 @@ A checksum-valid record with an invalid identity or structure, any failure at or
 The journal scanner in this build also refuses any seal record and any receipt without an earlier matching decision; seal placement is not decided yet.
 
 A checkpoint makes the decisions of all groups it includes durable before publishing its image.
-Every grouped write path, including a one-member conditional group and a transaction group, makes its rollback boundary durable as the ordinary rollback boundary does before its first grouped frame, and so sets the barrier durability floor: from then on no checkpoint replaces a synced WAL with an unsynced image.
+Every grouped write path, including a transaction group, makes its rollback boundary durable as the ordinary rollback boundary does before its first grouped frame, and so sets the barrier durability floor: from then on no checkpoint replaces a synced WAL with an unsynced image.
 Checked image and tombstone provenance identifies a covered group member after its WAL frame is retired.
 Only durable published coverage can replace a frame during group admission.
 Live journal records can retire after all members have published coverage.

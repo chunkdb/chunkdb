@@ -5,7 +5,7 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Operation | After a successful reply |
 | --- | --- |
 | Write in `relaxed` | The change is applied in memory. A process crash can lose changes still in a WAL batch. Power loss can also lose written but unsynced changes. |
-| Write in `fsync-wal` | Before success, a changed ordinary write is covered by a synced redo group on a table with `shared_durability_log`, or by the native WAL and required directory entries on other tables. Conditional writes use their native durable boundary and decision. |
+| Write in `fsync-wal` | Before success, a changed ordinary write is covered by a synced redo group on a table with `shared_durability_log`, or by the native WAL and required directory entries on other tables. A conditional write syncs its native WAL frame and any new directory entry. |
 | Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
 | Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
@@ -18,10 +18,10 @@ A checkpoint that publishes a changed coordinate-index count syncs its image and
 
 By default the server queues due checkpoints for relaxed tables on maintenance workers. A successful write reply can precede the checkpoint. Writes at the per-chunk backlog bound can wait for the worker, even while the checkpoint is queued. Group-commit batch drains and waiting for a durable revision range can also delay a write. Clean shutdown flushes pending batches and leaves queued checkpoint work in replayable WALs. Use [`--foreground-relaxed-checkpoints`](../SERVER_FLAGS.md#directory-and-shared-resources) to run due checkpoints inline.
 
-Conditional SET CHUNK makes its rollback boundary durable before attempting the change. In relaxed mode its new data can still be lost.
+Conditional SET CHUNK makes the chunk's earlier acknowledged writes durable before attempting the change, in every mode. Its own data follow the table above, so in relaxed mode they can still be lost.
 
 Outside a transaction, a changing `SET CHUNK ... BLOCKS` publishes one chunk revision and one WAL frame for the complete edit list.
-Without IF it has the ordinary write guarantees in the table above. With IF it uses the same rollback boundary and decision as `SET CHUNK ... META`.
+Without IF it has the ordinary write guarantees in the table above. With IF, or as `SET CHUNK ... META`, it also makes the chunk's earlier acknowledged writes durable first.
 The new frame can still be lost in relaxed mode, in which case recovery loses all the edits in that frame together.
 In synced modes the frame is synced before success. Inside a transaction the edits become durable together at COMMIT.
 

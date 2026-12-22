@@ -22,6 +22,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "conditional_intent_test_utils.hpp"
 #include "populated_index_format.hpp"
 #include "store_manifest.hpp"
 
@@ -493,18 +494,19 @@ void TestAcknowledgedWritesSurviveRepeatedCheckpointSyncFailures() {
     RemoveAllWithRetry(data_dir);
 }
 
-void TestConditionalRollbackSurvivesLossOfWalUnlink() {
+// The rejected frame's new WAL was synced, and the sync of its removal could
+// not be confirmed. A power loss can bring the whole frame back, so the write
+// must not be reported as rejected.
+void TestUnconfirmedConditionalCutIsUnknown() {
     const auto data_dir = TempDataDir("conditional-lost-wal-unlink");
     const auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncCheckpoint);
     std::filesystem::path wal;
-    std::filesystem::path intent;
     const auto saved_wal = data_dir / "rejected-wal.copy";
     {
         chunkdb::ChunkStore store(config);
         store.SetBlockBits(0, 0, "01010101");
         const auto coord = store.geometry().BlockToChunk(0, 0);
         wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), coord);
-        intent = chunkdb::ConditionalIntentPath(store.data_dir(), store.geometry(), coord);
         assert(!std::filesystem::exists(wal));
         auto next = store.ReadChunkState(coord);
         const auto version = next.version;
@@ -516,41 +518,32 @@ void TestConditionalRollbackSurvivesLossOfWalUnlink() {
         chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
             if (path == wal.parent_path() && std::filesystem::exists(saved_wal) && !std::filesystem::exists(wal)) {
                 ++unlink_syncs;
-                // Report a failed confirmation without a native sync error,
-                // so the conditional caller reaches the absent-WAL retry.
                 throw std::runtime_error("injected WAL unlink sync confirmation failure");
             }
         });
-        bool rejected = false;
+        std::string stage;
         {
             ScopedEnv append("CHUNKDB_FAILPOINT_WAL_AFTER_FILE_SYNC_BEFORE_DIR_SYNC_ONCE", "1");
             try { (void)store.WriteChunkState(coord, std::move(next), version); }
-            catch (const chunkdb::WriteOutcomeUnknownError&) { assert(false); }
-            catch (const std::runtime_error&) { rejected = true; }
+            catch (const chunkdb::WriteOutcomeUnknownError& error) { stage = error.stage(); }
         }
         chunkdb::SetDirectorySyncObserverForTests({});
         chunkdb::SetFileSyncObserverForTests({});
-        assert(rejected && unlink_syncs == 2U && std::filesystem::exists(saved_wal));
-        assert(!std::filesystem::exists(wal) && std::filesystem::exists(intent));
+        assert(stage == "wal_append_repair" && unlink_syncs == 1U && std::filesystem::exists(saved_wal));
+        assert(!std::filesystem::exists(wal));
+        assert(store.GetBlockBits(0, 0) == "01010101");
+        bool fenced = false;
+        try { store.SetBlockBits(1, 0, "00000001"); }
+        catch (const std::runtime_error& error) {
+            fenced = std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
+        }
+        assert(fenced);
     }
-    // The WAL is absent at startup, but the unlink still needs a sync.
-    chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
-        if (path == wal.parent_path()) throw std::runtime_error("injected startup WAL unlink sync failed");
-    });
-    bool startup_failed = false;
-    try { chunkdb::ChunkStore recovered(config); }
-    catch (const std::runtime_error& error) {
-        startup_failed = std::string_view(error.what()).find("startup WAL unlink sync failed") != std::string_view::npos;
-    }
-    chunkdb::SetDirectorySyncObserverForTests({});
-    assert(startup_failed && std::filesystem::exists(intent));
-
-    // Model power loss restoring the rejected WAL entry before the next start.
+    // Model power loss restoring the WAL entry.
     assert(std::filesystem::copy_file(saved_wal, wal));
     {
         chunkdb::ChunkStore recovered(config);
-        assert(recovered.GetBlockBits(0, 0) == "01010101");
-        assert(!std::filesystem::exists(wal) && !std::filesystem::exists(intent));
+        assert(recovered.GetBlockBits(0, 0) == "10101010");
     }
     RemoveAllWithRetry(data_dir);
 }
@@ -1180,7 +1173,7 @@ void RunConditionalCrashBoundaryCase(
     const std::string& kind,
     const char* failpoint,
     bool expect_committed) {
-    const auto data_dir = TempDataDir("conditional-intent-crash");
+    const auto data_dir = TempDataDir("conditional-append-crash");
     auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncWal);
     config.checkpoint_update_interval = 1'000'000;
     config.checkpoint_wal_bytes = 1'000'000;
@@ -1253,8 +1246,11 @@ void TestConditionalRecoverySyncsPreviouslyUnlinkedWal(const std::string& execut
         assert(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 86);
 #endif
     };
-    crash("--conditional-crash-child", " cas CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE");
+    // The files an earlier build left when it stopped before its decision.
+    crash("--conditional-crash-child", " cas CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_WAL_APPEND_ONCE");
     assert(std::filesystem::file_size(wal) > chunkdb::ChunkWalHeaderBytes(geometry.dims()));
+    assert(!std::filesystem::exists(intent.parent_path()));
+    assert(chunkdb::test::LeaveEarlierBuildIntent(data_dir, geometry, {0, 0}, /*committed=*/false, 0U) == intent);
     const auto original_intent = chunkdb::LoadFile(intent);
     std::uint64_t boundary = 1U;
     assert(chunkdb::TryParseConditionalRollbackIntent(original_intent, &boundary) && boundary == 0U);
@@ -1281,19 +1277,16 @@ void TestConditionalRecoverySyncsPreviouslyUnlinkedWal(const std::string& execut
     RemoveAllWithRetry(data_dir);
 }
 
-void TestConditionalIntentCrashBoundaries(const std::string& executable) {
+void TestConditionalAppendCrashBoundaries(const std::string& executable) {
     struct Boundary {
         const char* failpoint;
         bool committed;
     };
     const std::vector<Boundary> boundaries = {
+        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_WAL_APPEND_ONCE", false},
         {"CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE", true},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_CLEAR_ONCE", true},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_UNLINK_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_WAL_APPEND_ONCE", true},
         {"CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE", true},
     };
     for (const auto& kind : {"cas", "batch"}) {
@@ -1465,7 +1458,7 @@ int main(int argc, char** argv) {
     TestCrashPointAfterTempFlushBeforeRename();
     TestCrashPointAfterRenameBeforeDirSync();
     TestAcknowledgedWritesSurviveRepeatedCheckpointSyncFailures();
-    TestConditionalRollbackSurvivesLossOfWalUnlink();
+    TestUnconfirmedConditionalCutIsUnknown();
     TestCheckpointFirstCreateAfterDirectoryCreateBeforeParentSync();
     TestCheckpointAfterFailedDirectoryPreparationSyncsParent();
     TestWalFirstCreateAfterFileSyncBeforeDirSync();
@@ -1481,7 +1474,7 @@ int main(int argc, char** argv) {
     TestOrdinaryWriteGenerationPublishFailureIsCommitted();
     TestTornWalTailIgnored();
     TestWindowsDirectorySyncCapabilityUnavailableFailsClosed();
-    TestConditionalIntentCrashBoundaries(argv[0]);
+    TestConditionalAppendCrashBoundaries(argv[0]);
     TestConditionalRecoverySyncsPreviouslyUnlinkedWal(argv[0]);
     TestManifestCrashBoundaries(argv[0]);
     return 0;

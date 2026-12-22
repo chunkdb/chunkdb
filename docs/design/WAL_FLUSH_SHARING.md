@@ -50,7 +50,7 @@ The recursive disk sampler and table totals include segment bytes, including the
 
 | Path | Current rule and follow-up |
 | --- | --- |
-| Conditional chunk writes | Keep their existing durable WAL boundary and intent. The boundary sync must cover preceding shared-log writes for the chunk. Preserve shared-log frames on rollback. |
+| Conditional chunk writes | Append and sync one native frame after a durable WAL boundary. The boundary sync must cover preceding shared-log writes for the chunk. Preserve shared-log frames when a rejected frame is cut. |
 | Explicit transactions | Keep their native WAL syncs and decisions. Rollback preserves the durable prefix. Recovery restores shared frames before resolving native intents. |
 | Commit groups | Keep their own journal and native WAL certificates. Any owner recovery that scans member WALs before table open must first reconcile shared-log records. |
 | Slots | Keep using materialized per-chunk WAL bytes and the existing publication and checkpoint boundaries. Verify restart catch-up and archive watermark advancement after materialization. |

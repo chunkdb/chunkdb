@@ -961,7 +961,9 @@ void ColdTailRepairPreservesPinnedInode() {
 void ConditionalRollbackPreservesPinnedPrefix() {
     ScopedTempDir temp("chunkdb-backup-pinned-rollback");
     const auto root = std::filesystem::canonical(temp.path());
-    TableCatalog catalog(Config(root / "source"));
+    auto config = Config(root / "source");
+    config.default_options.wal_group_commit_updates = 1; // The rejected frame reaches the WAL file.
+    TableCatalog catalog(config);
     (void)feed_test::CreateDefault(catalog);
     auto lease = catalog.Find("default")->Acquire(); auto& store = lease->store();
     WriteCounter(store, {0, 0}, 11); store.WalBarrier();
@@ -974,8 +976,8 @@ void ConditionalRollbackPreservesPinnedPrefix() {
     const auto previous = store.ReadChunkState(0, 0);
     auto next = previous; txn_test::SetCounter(&next, 22);
     {
-        ScopedEnv fail("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "1");
-        assert(Error([&] { (void)store.WriteChunkState(0, 0, next, previous.version); }).find("after WAL append") != std::string::npos);
+        ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        assert(Error([&] { (void)store.WriteChunkState(0, 0, next, previous.version); }).find("injected WAL batch sync failure") != std::string::npos);
     }
     assert(ReadCounter(store, {0, 0}) == 11U);
     assert(std::filesystem::file_size(wal) == before);

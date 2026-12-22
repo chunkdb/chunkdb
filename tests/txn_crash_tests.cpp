@@ -501,7 +501,7 @@ void TestDimensionalMetadataCrash(const std::string& executable) {
     }
 }
 
-// One write outside a transaction changes blocks and metadata of a 3D chunk under its rollback intent.
+// One write outside a transaction changes blocks and metadata of a 3D chunk in one WAL frame.
 int RunAutocommit3DChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint) {
     ChunkStore store(Crash3DConfig(dir, mode));
     chunkdb::txn_test::ScopedEnv armed(failpoint, "1");
@@ -521,12 +521,9 @@ bool HasRollbackIntent(const std::filesystem::path& dir) {
 
 void TestDimensionalAutocommitMetadataCrash(const std::string& executable) {
     const std::vector<std::pair<const char*, bool>> boundaries = {
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE", true},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_CLEAR_ONCE", true},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_UNLINK_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_WAL_APPEND_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_WAL_APPEND_ONCE", true},
     };
     for (const auto& [failpoint, committed] : boundaries) {
         ScopedTempDir dir("chunkdb-autocommit-crash-3d");
@@ -548,9 +545,8 @@ void TestDimensionalAutocommitMetadataCrash(const std::string& executable) {
 }
 
 
-// One unconditional whole-state write of blocks and metadata, ordinary rather
-// than under a rollback intent, to a written chunk (A) or a never-written one
-// (C). The process ends inside the WAL append or after the acknowledgement.
+// One unconditional whole-state write of blocks and metadata to a written
+// chunk (A) or a never-written one (C). The process ends inside the WAL append or after the acknowledgement.
 // Nothing else takes a version in this process, so the write reserves the
 // version after an acknowledged anchor write, recorded first.
 int RunWholeState3DChild(const std::filesystem::path& dir, DurabilityMode mode, const std::string& failpoint,
@@ -578,7 +574,7 @@ int RunWholeState3DChild(const std::filesystem::path& dir, DurabilityMode mode, 
 // After the restart the chunk holds its old state or all of the new one with
 // the reserved version, never a mix; an acknowledged write is always there.
 // A write whose frame reached the WAL before the process ended survives even
-// unacknowledged: the ordinary path has no intent to roll it back.
+// unacknowledged: no record beside the WAL rolls it back.
 void TestUnconditionalWholeStateCrash(const std::string& executable) {
     const std::vector<std::pair<const char*, bool>> points = {
         {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", false},

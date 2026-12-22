@@ -3823,6 +3823,19 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             throw SecondaryIndexRecoveryRequiredError();
         participants.back().store->StopMaintenanceThread();
     }
+    if (shared_log) {
+        // Shared redo starts where the native WAL ends, so recovery needs that
+        // prefix after a power loss. An earlier process can have left readable
+        // frames, images or directories that nothing has synced since.
+        for (const auto& participant : participants) {
+            auto& store = *participant.store;
+            if (!eligible(store) || (store.features().incompat & feature->incompat) != 0U) continue;
+            ChunkStore::UnsyncedArtifacts everything;
+            everything.overflow = true;
+            store.AdoptUnsynced(everything);
+            store.WalBarrier();
+        }
+    }
     std::lock_guard operations(operations_mutex_);
     std::unique_lock eviction(resources_->stores_mutex_);
     migration_health_->Check();

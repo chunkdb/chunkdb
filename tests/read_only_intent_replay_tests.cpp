@@ -27,6 +27,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "conditional_intent_test_utils.hpp"
 #include "test_utils.hpp"
 
 namespace {
@@ -169,21 +170,6 @@ void WriteLe64(std::vector<std::uint8_t>* bytes, std::uint64_t value) {
     }
 }
 
-std::vector<std::uint8_t> IntentBytes(
-    bool committed,
-    std::uint64_t boundary) {
-    std::vector<std::uint8_t> bytes = committed
-        ? std::vector<std::uint8_t>{'C', 'K', 'R', 'C'}
-        : std::vector<std::uint8_t>{'C', 'K', 'R', 'B'};
-    WriteLe64(&bytes, boundary);
-    const std::uint32_t crc = chunkdb::Crc32(bytes);
-    for (int shift = 0; shift < 32; shift += 8) {
-        bytes.push_back(
-            static_cast<std::uint8_t>((crc >> shift) & 0xFFU));
-    }
-    return bytes;
-}
-
 std::vector<std::uint8_t> SnapshotGenerationBytes(
     std::uint64_t generation) {
     std::vector<std::uint8_t> bytes = {'C', 'K', 'S', 'G'};
@@ -235,92 +221,68 @@ void AssertReadOnlyBitsWithoutMutation(
                config.data_dir, ignore_active_writer_metadata) == before);
 }
 
-void TestPersistedCkrbRejectedMutation() {
+// A store an earlier build left after a rejected conditional write: the
+// frame is in the WAL and its CKRB names the boundary before it. Read-only
+// processes honor the boundary and the next writer cuts the frame off.
+void TestEarlierBuildCkrbRejectedMutation() {
     for (const auto kind :
          {ConditionalKind::kCas, ConditionalKind::kBatch}) {
         for (const bool existing_prefix : {false, true}) {
             chunkdb::test::ScopedTempDir dir(
                 "chunkdb-read-only-persisted-ckrb");
             auto config = BaseConfig(dir.path());
+            std::uint64_t boundary = 0U;
             {
                 chunkdb::ChunkStore writer(config);
                 if (existing_prefix) {
                     writer.SetBlockBits(0, 0, "10101");
+                    boundary = std::filesystem::file_size(WalPath(config));
                 }
-                const auto expected = writer.GetChunkVersion(0, 0);
-                bool threw = false;
-                {
-                    ScopedEnv after_append(
-                        "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE",
-                        "1");
-                    ScopedEnv rollback_failure(
-                        existing_prefix
-                            ? "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE"
-                            : "CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE",
-                        "1");
-                    try {
-                        ApplyConditional(kind, &writer, expected);
-                    } catch (const std::exception&) {
-                        threw = true;
-                    }
-                }
-                assert(threw);
-                assert(writer.GetBlockBits(0, 0) ==
-                       (existing_prefix ? "10101" : "00000"));
-                // CKRB certifies the committed replay prefix, while the actual
-                // durability poison still refuses further write barriers.
-                assert((writer.SnapshotGenerationForTests() & 1U) == 0U);
-                bool barrier_refused = false;
-                try { writer.WalBarrier(); }
-                catch (const std::exception& error) {
-                    barrier_refused = std::string(error.what()).find(
-                        "store is fail-closed") != std::string::npos;
-                }
-                assert(barrier_refused);
+                ApplyConditional(kind, &writer, writer.GetChunkVersion(0, 0));
             }
+            assert(!std::filesystem::exists(chunkdb::ConditionalIntentDirectory(config.data_dir)));
+            assert(std::filesystem::file_size(WalPath(config)) > boundary);
+            WriteBytes(IntentPath(config), chunkdb::test::EarlierBuildIntentBytes(false, boundary));
 
-            assert((ReadBytes(config.data_dir / "chunkdb.snapshot")[4] & 1U) == 0U);
-            assert(std::filesystem::exists(IntentPath(config)));
             AssertReadOnlyBitsWithoutMutation(
                 config, existing_prefix ? "10101" : "00000");
-
             {
                 chunkdb::ChunkStore recovered(config);
                 assert(recovered.GetBlockBits(0, 0) ==
                        (existing_prefix ? "10101" : "00000"));
             }
             assert(!std::filesystem::exists(IntentPath(config)));
+            if (existing_prefix) assert(std::filesystem::file_size(WalPath(config)) == boundary);
         }
     }
 }
 
-void TestRetainedCkrcIsCommittedAndNonMutating() {
+void TestEarlierBuildCkrcIsCommittedAndNonMutating() {
     for (const auto kind :
          {ConditionalKind::kCas, ConditionalKind::kBatch}) {
         chunkdb::test::ScopedTempDir dir(
             "chunkdb-read-only-retained-ckrc");
         auto config = BaseConfig(dir.path());
+        std::uint64_t boundary = 0U;
         {
             chunkdb::ChunkStore writer(config);
             writer.SetBlockBits(0, 0, "10101");
-            ScopedEnv retain(
-                "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE",
-                "1");
+            boundary = std::filesystem::file_size(WalPath(config));
             ApplyConditional(
                 kind, &writer, writer.GetChunkVersion(0, 0));
             assert(writer.GetBlockBits(0, 0) == CommittedBits(kind));
         }
 
         const auto intent_path = IntentPath(config);
-        assert(std::filesystem::exists(intent_path));
-        const auto intent_before = ReadBytes(intent_path);
-        assert(intent_before.size() == 16U);
-        assert(intent_before[0] == 'C');
-        assert(intent_before[1] == 'K');
-        assert(intent_before[2] == 'R');
-        assert(intent_before[3] == 'C');
+        const auto intent = chunkdb::test::EarlierBuildIntentBytes(true, boundary);
+        WriteBytes(intent_path, intent);
         AssertReadOnlyBitsWithoutMutation(config, CommittedBits(kind));
-        assert(ReadBytes(intent_path) == intent_before);
+        assert(ReadBytes(intent_path) == intent);
+        {
+            chunkdb::ChunkStore recovered(config);
+            assert(recovered.GetBlockBits(0, 0) == CommittedBits(kind));
+        }
+        assert(!std::filesystem::exists(intent_path));
     }
 }
 
@@ -352,9 +314,9 @@ void ExpectReadOnlyLoadFailure(
                config.data_dir, ignore_active_writer_metadata) == before);
 }
 
-// Without a durable rollback boundary, an append whose repair failed has
-// never certified a coherent generation. Graceful close must not erase that
-// failed epoch merely because all threads and streams have now stopped.
+// An append whose repair failed has never certified a coherent generation.
+// Graceful close must not erase that failed epoch merely because all threads
+// and streams have now stopped.
 void TestFailedWalRepairStillRefusesReadOnlyAfterClose() {
     chunkdb::test::ScopedTempDir dir("chunkdb-read-only-failed-wal-repair-close");
     auto config = BaseConfig(dir.path());
@@ -404,7 +366,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         }
         const auto wal_path = WalPath(config);
         const auto boundary = ReadBytes(wal_path).size();
-        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), chunkdb::test::EarlierBuildIntentBytes(false, boundary));
         assert(std::filesystem::remove(wal_path));
         ExpectReadOnlyLoadFailure(config, "missing the WAL required");
     }
@@ -418,7 +380,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         }
         const auto wal_path = WalPath(config);
         const auto boundary = ReadBytes(wal_path).size();
-        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), chunkdb::test::EarlierBuildIntentBytes(false, boundary));
         std::filesystem::resize_file(wal_path, boundary - 1U);
         ExpectReadOnlyLoadFailure(config, "shorter than CKRB boundary");
     }
@@ -437,7 +399,7 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         assert(boundary > chunkdb::kWalHeaderSize);
         wal.back() ^= 0x80U;
         WriteBytes(wal_path, wal);
-        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), chunkdb::test::EarlierBuildIntentBytes(false, boundary));
         // Flipping the last byte hits the frame trailer CRC.
         ExpectReadOnlyLoadFailure(config, "frame_crc_mismatch");
     }
@@ -455,64 +417,47 @@ void TestInvalidIntentAndWalStatesFailClosed() {
         const auto boundary = wal.size();
         wal.insert(wal.end(), {'b', 'a', 'd', 't', 'a', 'i', 'l'});
         WriteBytes(wal_path, wal);
-        WriteBytes(IntentPath(config), IntentBytes(false, boundary));
+        WriteBytes(IntentPath(config), chunkdb::test::EarlierBuildIntentBytes(false, boundary));
         AssertReadOnlyBitsWithoutMutation(config, "10101");
     }
 }
 
-void TestOversizedConditionalIntentFencesWriterAndRefusesReadOnly() {
+void TestOversizedConditionalIntentRefusesWriterAndReadOnly() {
     chunkdb::test::ScopedTempDir dir("chunkdb-oversized-conditional-intent");
     const auto config = BaseConfig(dir.path());
-    std::filesystem::path path;
-    auto oversized = IntentBytes(true, 0U);
+    auto oversized = chunkdb::test::EarlierBuildIntentBytes(true, 0U);
     oversized.push_back(0U);
-    std::vector<std::uint8_t> original_wal;
     {
         chunkdb::ChunkStore writer(config);
         writer.SetBlockBits(0, 0, "10101");
-        original_wal = ReadBytes(WalPath(config));
-        path = IntentPath(config);
-        WriteBytes(path, oversized);
-        bool refused = false;
-        try {
-            ApplyConditional(ConditionalKind::kCas, &writer, writer.GetChunkVersion(0, 0));
-        } catch (const std::runtime_error& error) {
-            refused = std::string_view(error.what()).starts_with("invalid conditional rollback intent length");
-        }
-        assert(refused);
-        bool fenced = false;
-        try { writer.SetBlockBits(0, 0, "00001"); }
-        catch (const std::runtime_error& error) {
-            fenced = std::string_view(error.what()).find("store is fail-closed") != std::string_view::npos;
-        }
-        assert(fenced);
-        assert(writer.GetBlockBits(0, 0) == "10101");
     }
+    const auto original_wal = ReadBytes(WalPath(config));
+    const auto path = IntentPath(config);
+    WriteBytes(path, oversized);
+    bool refused = false;
+    try {
+        chunkdb::ChunkStore writer(config);
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).starts_with("invalid conditional rollback intent length");
+    }
+    assert(refused);
     ExpectReadOnlyLoadFailure(config, "invalid conditional rollback intent length");
     assert(ReadBytes(path) == oversized && ReadBytes(WalPath(config)) == original_wal);
 }
 
-void TestReadOnlyAtConditionalPublicationPhases() {
-    const std::vector<chunkdb::ConditionalMutationPausePoint> phases = {
-        chunkdb::ConditionalMutationPausePoint::
-            kBeforeRollbackIntentPublish,
-        chunkdb::ConditionalMutationPausePoint::
-            kAfterRollbackIntentPublish,
-        chunkdb::ConditionalMutationPausePoint::kAfterWalAppend,
-        chunkdb::ConditionalMutationPausePoint::
-            kAfterCommitIntentPublish,
-        chunkdb::ConditionalMutationPausePoint::
-            kAfterCommitIntentUnlink,
-    };
-
+// A read-only process reads the state before the write until the append
+// starts, and does not take the WAL while the append is unfinished.
+void TestReadOnlyAtConditionalAppendPhases() {
+    using Point = chunkdb::ConditionalMutationPausePoint;
     for (const auto kind :
          {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        for (const auto phase : phases) {
+        for (const auto phase : {Point::kBeforeWalAppend, Point::kAfterWalAppend}) {
             chunkdb::test::ScopedTempDir dir(
                 "chunkdb-read-only-live-conditional");
             auto config = BaseConfig(dir.path());
             chunkdb::ChunkStore writer(config);
             writer.SetBlockBits(0, 0, "10101");
+            writer.FlushSnapshotGenerationLingerForTests();
             writer.ArmConditionalMutationPauseForTests(phase);
 
             std::exception_ptr writer_error;
@@ -528,10 +473,14 @@ void TestReadOnlyAtConditionalPublicationPhases() {
             });
             assert(writer.WaitForConditionalMutationPauseForTests());
 
-            ExpectReadOnlyLoadFailure(
-                config,
-                "remained unstable after",
-                true);
+            if (phase == Point::kBeforeWalAppend) {
+                AssertReadOnlyBitsWithoutMutation(config, "10101", true);
+            } else {
+                ExpectReadOnlyLoadFailure(
+                    config,
+                    "remained unstable after",
+                    true);
+            }
 
             writer.ResumeConditionalMutationForTests();
             mutation.join();
@@ -653,11 +602,11 @@ void TestExactTwoTransactionAbaSchedule() {
             std::vector<std::uint8_t> w1;
             {
                 ScopedEnv reject(
-                    "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE",
+                    "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE",
                     "1");
                 writer.ArmConditionalMutationPauseForTests(
                     chunkdb::ConditionalMutationPausePoint::
-                        kAfterWalAppend);
+                        kBeforeWalRollback);
                 first_writer = std::thread([&] {
                     try {
                         ApplyConditional(
@@ -684,7 +633,7 @@ void TestExactTwoTransactionAbaSchedule() {
                     }
                 });
 
-                // Collect 1 has read the rejected W1 tail but not CKRB.
+                // Collect 1 has read the rejected W1 tail before its cut.
                 assert(
                     reader.WaitForReadOnlySnapshotPauseForTests());
                 writer.ResumeConditionalMutationForTests();
@@ -709,11 +658,11 @@ void TestExactTwoTransactionAbaSchedule() {
                 std::thread second_writer;
                 {
                     ScopedEnv reject_again(
-                        "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE",
+                        "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE",
                         "1");
                     writer.ArmConditionalMutationPauseForTests(
                         chunkdb::ConditionalMutationPausePoint::
-                            kAfterWalAppend);
+                            kBeforeWalRollback);
                     second_writer = std::thread([&] {
                         try {
                             ApplyConditional(
@@ -1275,12 +1224,12 @@ void TestReaderProbeCannotStopWriterStart() {
 }  // namespace
 
 int main() {
-    TestPersistedCkrbRejectedMutation();
-    TestRetainedCkrcIsCommittedAndNonMutating();
+    TestEarlierBuildCkrbRejectedMutation();
+    TestEarlierBuildCkrcIsCommittedAndNonMutating();
     TestFailedWalRepairStillRefusesReadOnlyAfterClose();
     TestInvalidIntentAndWalStatesFailClosed();
-    TestOversizedConditionalIntentFencesWriterAndRefusesReadOnly();
-    TestReadOnlyAtConditionalPublicationPhases();
+    TestOversizedConditionalIntentRefusesWriterAndReadOnly();
+    TestReadOnlyAtConditionalAppendPhases();
     TestReadOnlyDuringCheckpointAndGcReplacement();
     TestExactTwoTransactionAbaSchedule();
     TestCheckpointAndGcBetweenGenerationBrackets();

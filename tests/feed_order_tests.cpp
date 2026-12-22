@@ -184,7 +184,7 @@ void FailedRollback() {
     auto& store = lease->store();
     const auto before = store.ReadChunkState(0, 0);
     {
-        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_INTENT_PUBLISH_ONCE", "1");
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_WAL_APPEND_ONCE", "1");
         auto state = before;
         txn_test::SetCounter(&state, 55);
         assert(txn_test::Throws([&] { (void)store.WriteChunkState(0, 0, state, before.version); }));

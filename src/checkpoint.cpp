@@ -186,7 +186,7 @@ bool ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lo
     return true;
 }
 
-void ChunkStore::AwaitIntentChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+void ChunkStore::AwaitBoundaryChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
     RegularChunk& chunk) {
     for (;;) {
         AwaitStatementChunkFilesLocked(lock, chunk);
@@ -310,8 +310,9 @@ bool ChunkStore::CheckpointChunk(
         return false;
     }
     // A poisoned store may hold a rejected frame in a WAL that a pending
-    // rollback intent still needs at the next start; replacing that WAL with
-    // an image would make the store unopenable.
+    // rollback intent still needs at the next start, or a frame of unknown
+    // outcome that memory lacks; replacing that WAL with an image would make
+    // the store unopenable or decide the outcome behind recovery's back.
     ThrowIfDurabilityPoisoned();
     // Runs can lead the image (or another chunk's WAL). Recovery compares
     // revisions before it trusts them. Flush before replacing the replay

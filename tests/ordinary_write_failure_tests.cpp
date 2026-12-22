@@ -172,9 +172,9 @@ int main() {
             RefusedWrite(kind, mode, true, "CHUNKDB_FAILPOINT_VERSION_RESERVE_FAIL_ONCE");
         for (const auto kind : {Write::kSetBlock, Write::kSetChunk})
             RefusedWrite(kind, mode, false, "CHUNKDB_FAILPOINT_VERSION_RESERVE_FAIL_ONCE");
-        for (const auto kind : {Write::kDeleteBlock, Write::kSetChunk})
+        for (const auto kind : {Write::kDeleteBlock, Write::kSetChunk, Write::kBlockBatch})
             RefusedWrite(kind, mode, true, "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
-        RefusedWrite(Write::kBlockBatch, mode, true, "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE");
+        RefusedWrite(Write::kBlockBatch, mode, true, "CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_WAL_APPEND_ONCE");
         BatchUsesOneFrame(mode);
     }
 }
