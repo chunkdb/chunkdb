@@ -16,6 +16,9 @@ namespace chunkdb {
 bool EnsureDirectoryPathExists(
     const std::filesystem::path& path,
     bool durable_sync);
+// Create the directory containing the manifest. Before first publication,
+// also confirm a visible link left by a failed or concurrent bootstrap.
+void EnsureWriterDataDirectory(const std::filesystem::path& manifest);
 void SyncFilePath(const std::filesystem::path& path);
 void SyncNativeFilePath(NativeFilePath path, bool inject_failure = false);
 void SyncDirectoryPath(const std::filesystem::path& path);

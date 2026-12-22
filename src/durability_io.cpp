@@ -976,9 +976,28 @@ void SyncParentDirectory(const std::filesystem::path& path) {
     SyncDirectoryPath(parent);
 }
 
-bool EnsureDirectoryPathExists(
-    const std::filesystem::path& path,
-    bool durable_sync) {
+namespace {
+enum class DirectorySync { kNone, kCreated, kBootstrap };
+
+// Whoever prepared this directory may have no way to let the writer sync its
+// parent. Report the unconfirmed link instead of refusing the directory. A
+// sync that starts and fails still refuses it.
+void ConfirmExistingDirectory(const std::filesystem::path& path) {
+    try {
+        SyncParentDirectory(path);
+    } catch (const SyncFailedError&) {
+        throw;
+    } catch (const std::system_error& error) {
+        if (error.code() != std::errc::permission_denied && error.code() != std::errc::operation_not_permitted) throw;
+        LogMessage(
+            LogLevel::kWarn,
+            LogComponent::kStore,
+            "no permission to sync the parent of the data directory; its entry may be lost on power loss if it was just created",
+            {{"path", path.string()}, {"error", error.what()}});
+    }
+}
+
+bool EnsureDirectory(const std::filesystem::path& path, DirectorySync sync) {
     if (path.empty()) {
         return false;
     }
@@ -987,6 +1006,9 @@ bool EnsureDirectoryPathExists(
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (!status_ec) {
         if (std::filesystem::is_directory(status)) {
+            // Each mkdir is synced before creating its child, so only the
+            // deepest existing link can still need confirmation on retry.
+            if (sync == DirectorySync::kBootstrap && path != path.root_path()) ConfirmExistingDirectory(path);
             return false;
         }
         throw std::runtime_error(
@@ -1000,22 +1022,32 @@ bool EnsureDirectoryPathExists(
 
     const auto parent = path.parent_path();
     if (!parent.empty() && parent != path) {
-        (void)EnsureDirectoryPathExists(parent, durable_sync);
+        (void)EnsureDirectory(parent, sync);
     }
 
     const bool created = CreateOwnerOnlyDirectory(path);
 
-    if (!created || !durable_sync) {
+    if (sync == DirectorySync::kNone || (!created && sync != DirectorySync::kBootstrap)) {
         return created;
     }
 
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_DIR_CREATE_BEFORE_PARENT_SYNC_ONCE")) {
+    if (created && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_DIR_CREATE_BEFORE_PARENT_SYNC_ONCE")) {
         throw std::runtime_error(
             "injected directory durability failure before parent sync: " + path.string());
     }
 
     SyncParentDirectory(path);
-    return true;
+    return created;
+}
+}  // namespace
+
+bool EnsureDirectoryPathExists(const std::filesystem::path& path, bool durable_sync) {
+    return EnsureDirectory(path, durable_sync ? DirectorySync::kCreated : DirectorySync::kNone);
+}
+
+void EnsureWriterDataDirectory(const std::filesystem::path& manifest) {
+    const auto mode = std::filesystem::exists(manifest) ? DirectorySync::kCreated : DirectorySync::kBootstrap;
+    (void)EnsureDirectory(manifest.parent_path(), mode);
 }
 
 }  // namespace chunkdb

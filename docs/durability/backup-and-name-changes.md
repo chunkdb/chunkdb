@@ -9,7 +9,7 @@
 | SWAP TABLES | Flushes both tables before exchanging the names and persists the exchange before success. Linux and macOS require an atomic directory exchange. On Windows the writer syncs a swap guard before moving either table and startup finishes a surviving guard before serving. |
 | ALTER TABLE ... RENAME TO | Flushes the table before durably moving it. After crash recovery it has one of the two names, with the grants on that name. |
 | Offline quarantine | Syncs the saved files and record before removing the live WAL and then the image. After an interruption the chunk can be whole, without its WAL, or gone. Rerun quarantine before opening the writer. |
-| DROP TABLE | Success durably removes the table and its exact grants. After crash recovery both remain or both are gone. |
+| DROP TABLE | Before closing an unfenced table, the writer drains pending WAL batches. A failed drain stops the drop and keeps the original store and its pending writes. Success durably removes the table and its exact grants. After crash recovery both remain or both are gone. |
 | `chunkdb_restore --archive` with `--until-revision` or `--until-time` | The restored tables, new epochs and successor clocks are durable before the destination opens. Writer and read-only startup refuse a guarded destination. A sync error after guard removal preserves the installed generation and reports an unknown outcome. |
 
 Backup releases catalog metadata admission after capturing the source files and metadata. Bulk copying, stream delivery and staging cleanup run outside that admission.

@@ -520,7 +520,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
 
     if (access_mode_ == AccessMode::kReadWrite) {
-        EnsureDirectoryPathExists(data_dir_, false);
+        EnsureWriterDataDirectory(StoreManifestPath(data_dir_));
     } else {
         std::error_code data_dir_ec;
         const auto data_dir_status =

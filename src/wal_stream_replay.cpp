@@ -217,7 +217,11 @@ std::optional<FeedFrameInfo> InspectFirstWalFrameStream(std::istream& input,
         std::memcmp(frame.data(), kWalFrameMagic, kWalFrameMagicSize) != 0) return crash_tail();
     const auto header_size = kWalFrameFixedHeaderSize + static_cast<std::uint64_t>(ReadLe16(frame, 22U)) + kWalFrameHeaderCrcSize;
     const auto size = header_size + ReadLe32(frame, 28U) + kWalFrameTrailerSize;
-    if (frame.size() < header_size) return std::nullopt;
+    if (frame.size() < header_size) {
+        if (wal_detail::HasFramingAfterPartialHeader(window))
+            throw std::runtime_error("invalid first WAL frame precedes a later frame header");
+        return std::nullopt;
+    }
     if (Crc32(frame.data() + kWalFrameMagicSize, static_cast<std::size_t>(header_size) - kWalFrameMagicSize - kWalFrameHeaderCrcSize) !=
         ReadLe32(frame, static_cast<std::size_t>(header_size) - kWalFrameHeaderCrcSize)) return crash_tail();
     if (size > kMaxWalFrameBytes) throw std::runtime_error("first WAL frame exceeds the frame byte limit");

@@ -12,6 +12,7 @@
 
 #include "chunkdb/protocol.hpp"
 #include "migrations_test_utils.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/chunk_store_internal.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/store_manifest.hpp"
@@ -362,6 +363,47 @@ void UnitBoundaries(const std::string& executable) {
     }
 }
 
+int RecoverAddUntilManifestSync(const std::filesystem::path& root) {
+    bool decision_file = false;
+    bool decision_name = false;
+    SetFileSyncObserverForTests([&](const auto& path) {
+        if (path == root / kMigrationPendingFileName) decision_file = true;
+    });
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == root && decision_file) decision_name = true;
+        // A durable table directory alone does not preserve the journal
+        // rename in the root. Stop here, before the ledger is published.
+        if (path == root / "tables/realm") ExitAbruptly(decision_name ? 86 : 87);
+    });
+    RecoverMigrations(root, AccessMode::kReadWrite);
+    return 3;
+}
+
+void RecoveryAfterUnsyncedDecision(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-migration-decision-recovery");
+    const auto& operation = Find("add");
+    const auto before = Seed(dir.path(), operation);
+    const auto manifest = StoreManifestPath(dir.path() / "tables/realm");
+    const auto original = LoadFile(manifest);
+    assert(RunChild(executable, {"--crash", dir.path().string(), operation.name,
+        "CHUNKDB_FAILPOINT_MIGRATION_DECISION_SYNC_FAIL_ONCE"}) == 86);
+    const auto pending = dir.path() / kMigrationPendingFileName;
+    const auto decision = LoadFile(pending);
+    for (const auto* point : {"CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE",
+                              "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE"}) {
+        txn_test::ScopedEnv failure(point, "1");
+        bool refused = false;
+        try { RecoverMigrations(dir.path(), AccessMode::kReadWrite); }
+        catch (const SyncFailedError&) { refused = true; }
+        assert(refused && LoadFile(manifest) == original && LoadFile(pending) == decision);
+        assert(ReadMigrationRecords(dir.path()).empty());
+    }
+    assert(RunChild(executable, {"--recover-add", dir.path().string()}) == 86);
+    assert(LoadFile(manifest) != original && LoadFile(pending) == decision);
+    assert(ReadMigrationRecords(dir.path()).empty());
+    Check(dir.path(), operation, before, true);
+}
+
 void RecoveryCrash(const std::string& executable) {
     for (const auto& operation : kOperations) {
         test::ScopedTempDir dir("chunkdb-migration-recovery-crash");
@@ -449,6 +491,7 @@ void RejectedUnitsLeaveNoChanges(const std::string& executable) {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--unit-boundaries") { UnitBoundaries(argv[0]); return 0; }
     if (argc == 5 && std::string(argv[1]) == "--crash") return CrashChild(argv[2], Find(argv[3]), argv[4]);
+    if (argc == 3 && std::string(argv[1]) == "--recover-add") return RecoverAddUntilManifestSync(argv[2]);
     if (argc == 5 && std::string(argv[1]) == "--recover") {
         txn_test::ScopedEnv armed(argv[4], "1");
         Engine e(argv[2], true);
@@ -456,5 +499,6 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string(argv[1]) == "--reject-units") RejectUnitsChild(argv[2]);
     RejectedUnitsLeaveNoChanges(argv[0]);
+    RecoveryAfterUnsyncedDecision(argv[0]);
     Matrix(argv[0]); RecoveryCrash(argv[0]);
 }
