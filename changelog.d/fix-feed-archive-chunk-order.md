@@ -1,0 +1,1 @@
+- `Table::ReadFeedArchive` returns the chunks of one commit in the order of the live change feed, whatever order the file system lists their WAL files in. WATCH with a slot already did. (#146)
