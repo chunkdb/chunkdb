@@ -72,7 +72,9 @@ struct CommandEngineTestHook {
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
         kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
-        kBeforePromotionReply, kBeforeIndexedBlockRecheck };
+        kBeforePromotionReply, kBeforeIndexedBlockRecheck,
+        // A statement checked its right on `table` and has not resolved the name yet.
+        kAfterTableRightCheck };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -545,8 +547,14 @@ class CommandEngine {
     // not parse.
     static void DescribeLine(std::string_view line, StatementLogInfo& info);
     // The table a statement names, leased for it; the session keeps the
-    // table so the next statement on it skips the catalog.
-    [[nodiscard]] Table::Lease AcquireNamedTable(SessionState& session, std::string_view name) const;
+    // table so the next statement on it skips the catalog. `needed` is the
+    // right the statement checked, confirmed for the leased table by
+    // RecheckRight; std::nullopt when none depends on the name.
+    [[nodiscard]] Table::Lease AcquireNamedTable(SessionState& session, const std::string& name,
+        std::optional<Right> needed) const;
+    // The same without a lease.
+    [[nodiscard]] std::shared_ptr<Table> RequireNamedTable(SessionState& session, const std::string& name,
+        Right needed) const;
     // Login (engine.cpp): HELLO 3 [USER <name> $1], then AUTH $1.
     [[nodiscard]] std::string HandleHello(
         SessionState& session,
@@ -585,6 +593,14 @@ class CommandEngine {
     [[nodiscard]] std::optional<Right> RightOnTable(SessionState& session, const std::string& table,
         bool cache_read = false) const;
     void RequireRight(SessionState& session, const std::string& table, Right needed) const;
+    // After RequireRight, once the statement has resolved the name: confirms
+    // the right for the table found. A drop or rename publishes its grants
+    // before another table can take the name, so while the users are at the
+    // generation RequireRight read, which is one atomic load and compare, the
+    // right belongs to that table; otherwise it is read again.
+    void RecheckRight(SessionState& session, const std::string& table, Right needed) const;
+    // The test hook between RequireRight and the lookup.
+    void AfterTableRightCheck(std::string_view table) const;
     void RequireRightOnEveryTable(SessionState& session, Right needed) const;
     // Whether the session's user holds `right`; every right without auth.
     [[nodiscard]] bool HasServerRight(SessionState& session, ServerRight right) const;
@@ -641,7 +657,7 @@ class CommandEngine {
     // the snapshot captured at the first executable statement.
     [[nodiscard]] Table::Lease TxnLease(SessionState& session, const std::string& table);
     // TxnLease inside a transaction, which COMMIT checks; otherwise
-    // AcquireNamedTable for a data write, refused with DISK_FULL while
+    // AcquireNamedTable for a data write with WRITE, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;

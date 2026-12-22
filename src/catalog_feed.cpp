@@ -295,50 +295,54 @@ void CatalogFeed::Refresh(const CatalogScope& scope, std::string_view user, bool
 std::shared_ptr<CatalogSubscription> CatalogFeed::Subscribe(
     bool users, std::function<void()> notify, std::optional<FeedPosition> after) {
     std::lock_guard refresh(refresh_mutex_);
-    std::optional<CatalogState> state;
-    std::uint64_t revision = 0U;
-    bool tables_read = false;
-    bool complete = false;
-    {
-        std::lock_guard lock(mutex_);
-        // Meanwhile only the last Unsubscribe can change built_, to false.
-        if (!built_) state.emplace();
-    }
-    if (state) {
-        *state = reader_(CatalogScope{.tables = {}, .all_tables = true});
-        tables_read = !state->topology_unresolved && unresolved_index_tables_.empty() && state->unknown_tables.empty();
-        clock_->Hold(!tables_read || !state->unknown_slots.empty());
+    // Held from here until the watch is registered, except while the catalog
+    // is read: the last Unsubscribe drops the records under it alone, so
+    // records found built stay built for this watch.
+    std::unique_lock lock(mutex_);
+    if (!built_) {
+        lock.unlock();
+        auto state = reader_(CatalogScope{.tables = {}, .all_tables = true});
+        const bool tables_read = !state.topology_unresolved && unresolved_index_tables_.empty() && state.unknown_tables.empty();
+        clock_->Hold(!tables_read || !state.unknown_slots.empty());
         // Taken after the read. A statement ends only under refresh_mutex_, so
         // none ended during it; with none running the read saw the catalog of
         // the current revision, else the clock gives a new one.
-        revision = clock_->Snapshot();
+        const std::uint64_t revision = clock_->Snapshot();
         // A table topology snapshot can temporarily omit unreadable slots.
-        complete = tables_read && !clock_->HasRunning();
-    }
-    std::lock_guard lock(mutex_);
-    if (state && !built_) {
+        const bool complete = tables_read && !clock_->HasRunning();
+        lock.lock();
         revision_ = revision;
         known_ = revision;
         ClearLocked();
-        records_ = std::move(state->records);
-        RetryLocked(*state);
-        pending_all_ = state->topology_unresolved;
+        records_ = std::move(state.records);
+        RetryLocked(state);
+        pending_all_ = state.topology_unresolved;
         whole_tables_read_ = tables_read;
         SetWholeCompleteLocked(complete);
         built_ = true;
     }
+#ifdef CHUNKDB_FAILPOINTS
+    if (before_registration_) before_registration_();
+#endif
     // A consumer at a revision of this epoch the history covers continues
     // from it: every later change is still here. Revisions after revision_ up
     // to known_ changed nothing.
     const bool resume = after && after->epoch == clock_->epoch() && after->revision <= known_ &&
         after->revision >= dropped_through_;
-    std::shared_ptr<CatalogSubscription> subscription(
-        new CatalogSubscription(shared_from_this(), users, resume ? after->revision : revision_, std::move(notify)));
-    subscription->told_ = resume ? after->revision : revision_;
-    subscription->whole_ = !resume;
-    subscription->resync_ = after.has_value() && !resume;
-    subscriptions_.insert(subscription.get());
-    return subscription;
+    try {
+        std::shared_ptr<CatalogSubscription> subscription(
+            new CatalogSubscription(shared_from_this(), users, resume ? after->revision : revision_, std::move(notify)));
+        subscription->told_ = resume ? after->revision : revision_;
+        subscription->whole_ = !resume;
+        subscription->resync_ = after.has_value() && !resume;
+        subscriptions_.insert(subscription.get());
+        subscription->registered_ = true;
+        return subscription;
+    } catch (const std::bad_alloc&) {
+        // As after the last Unsubscribe: nothing is kept without a watch.
+        if (subscriptions_.empty()) ClearLocked();
+        throw;
+    }
 }
 
 void CatalogFeed::Unsubscribe(CatalogSubscription* subscription) noexcept {
@@ -353,7 +357,9 @@ CatalogSubscription::CatalogSubscription(
     std::shared_ptr<CatalogFeed> feed, bool users, std::uint64_t start, std::function<void()> notify)
     : feed_(std::move(feed)), users_(users), start_(start), notify_(std::move(notify)), next_(start + 1U) {}
 
-CatalogSubscription::~CatalogSubscription() { feed_->Unsubscribe(this); }
+CatalogSubscription::~CatalogSubscription() {
+    if (registered_) feed_->Unsubscribe(this);
+}
 
 std::optional<CatalogSubscription::Frame> CatalogSubscription::Next() {
     std::lock_guard lock(feed_->mutex_);

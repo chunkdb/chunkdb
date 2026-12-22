@@ -1886,6 +1886,18 @@ void CommandEngine::RequireRight(SessionState& session, const std::string& table
     }
 }
 
+void CommandEngine::RecheckRight(SessionState& session, const std::string& table, Right needed) const {
+    if (!config_.require_auth || config_.users->Generation() == session.user_generation) [[likely]] return;
+    RequireRight(session, table, needed);
+}
+
+void CommandEngine::AfterTableRightCheck([[maybe_unused]] std::string_view table) const {
+#ifdef CHUNKDB_FAILPOINTS
+    if (auto* hook = hook_.load(std::memory_order_acquire))
+        hook->Run(CommandEngineTestHook::Point::kAfterTableRightCheck, table);
+#endif
+}
+
 void CommandEngine::RequireRightOnEveryTable(SessionState& session, Right needed) const {
     if (!config_.require_auth) {
         return;
@@ -2049,14 +2061,24 @@ std::array<std::uint8_t, 16> CommandEngine::CatalogDigest() const {
     return digest;
 }
 
-Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, std::string_view name) const {
-    const auto not_found = [name] {
-        return TableNotFoundError("table '" + std::string(name) + "' does not exist");
+std::shared_ptr<Table> CommandEngine::RequireNamedTable(SessionState& session, const std::string& name, Right needed) const {
+    AfterTableRightCheck(name);
+    auto table = catalog_->Require(name);
+    RecheckRight(session, name, needed);
+    return table;
+}
+
+Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, const std::string& name,
+    std::optional<Right> needed) const {
+    AfterTableRightCheck(name);
+    const auto not_found = [&name] {
+        return TableNotFoundError("table '" + name + "' does not exist");
     };
     if (session.table == nullptr || session.table->name() != name) {
         session.table = catalog_->Require(name);
     }
     if (auto lease = session.table->Acquire(); lease.has_value()) {
+        if (needed) RecheckRight(session, name, *needed);
         return std::move(*lease);
     }
     // Dropped, fenced or recovered since the last statement; a table of that
@@ -2066,6 +2088,7 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, std::string
     if (!lease.has_value()) {
         throw not_found();
     }
+    if (needed) RecheckRight(session, name, *needed);
     return std::move(*lease);
 }
 
@@ -2152,23 +2175,20 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     }
     // The table as it is now: the one the session last used may have been
     // dropped and created again with other columns or chunk sizes.
-    // A table the user has no right on reads as one that does not exist.
+    // A table the user has no right on reads as one that does not exist. The
+    // right is read after the lookup, so it belongs to the table found.
     const auto find = [this, &session](const std::string& name) -> std::shared_ptr<Table> {
-        if (!RightOnTable(session, name).has_value()) {
-            return nullptr;
-        }
-        return catalog_->Find(name);
+        auto table = catalog_->Find(name);
+        return RightOnTable(session, name).has_value() ? table : nullptr;
     };
     // A fenced table reads as fenced, not absent.
     const auto missing = [this, &session, &reject](const std::string& name) {
-        if (RightOnTable(session, name).has_value()) {
-            try {
-                (void)catalog_->Require(name);
-            } catch (const TableFencedError& fenced) {
-                return reject(Protocol::Error("INTERNAL", fenced.what()));
-            } catch (const TableNotFoundError&) {
-                // Absent, as answered below.
-            }
+        try {
+            (void)catalog_->Require(name);
+        } catch (const TableFencedError& fenced) {
+            if (RightOnTable(session, name).has_value()) return reject(Protocol::Error("INTERNAL", fenced.what()));
+        } catch (const TableNotFoundError&) {
+            // Absent, as answered below.
         }
         return reject(Protocol::Error("NO_TABLE", "table '" + name + "' does not exist; use SHOW TABLES to list accessible tables"));
     };
@@ -2473,6 +2493,40 @@ std::string CommandEngine::ExecuteStatement(
         // Its catalog mark belongs to the separate first-owner publication.
         if (catalog_refresh.scope && !std::holds_alternative<cql::Watch>(parsed.statement))
             catalog_mark.emplace(mark_catalog, catalog_refresh.decided);
+        // Runs `change`, a catalog change that resolves the tables it names
+        // itself, within the rights `require` checks. They are confirmed at
+        // the change's decision, when its tables are resolved, and, for a
+        // change that ends without one, before its answer. A decided change
+        // is not checked again: it may have moved its own user's grants.
+        const auto change_catalog = [&](std::string_view table, const std::function<void()>& require,
+                                        const std::function<void()>& change) {
+            if (!config_.require_auth) {
+                change();
+                return;
+            }
+            // Read before the rights, so a change after it is never missed.
+            auto checked = config_.users->Generation();
+            require();
+            AfterTableRightCheck(table);
+            bool& decided = catalog_refresh.decided;
+            const auto recheck = [&] {
+                const auto generation = config_.users->Generation();
+                if (decided || generation == checked) return;
+                require();
+                checked = generation;
+            };
+            const ScopedDecisionHook at_decision([&] {
+                recheck();
+                if (catalog_refresh.scope) mark_catalog();
+            }, decided);
+            try {
+                change();
+            } catch (const std::exception&) {
+                recheck();
+                throw;
+            }
+            recheck();
+        };
         return std::visit(
             Overloaded{
                 [&](const cql::ShowConnections&) {
@@ -2496,18 +2550,24 @@ std::string CommandEngine::ExecuteStatement(
                     std::stop_callback statement(StatementStopToken(), request_stop);
                     request.cancelled = cancelled.get_token();
                     request.record = {migration.name, 0U, config_.require_auth ? session.user : std::string{}, migration.text};
+                    const auto require_step = [&](const cql::MigrationStatement& migration_step) {
+                        std::visit(Overloaded{
+                            [&](const cql::CreateTable& create) { RequireCreateRight(session, create.table); },
+                            [&](const cql::GrantRight&) { RequireManagesUsers(session); },
+                            [&](const auto& named) { RequireRight(session, named.table, Right::kAdmin); }
+                        }, migration_step);
+                    };
                     // Each step checks its own rights and becomes one request.
                     const auto fill = [&](const cql::MigrationStatement& migration_step, MigrationRequest& step) {
+                        require_step(migration_step);
                         std::visit(Overloaded{
                             [&](const cql::CreateTable& create) {
-                                RequireCreateRight(session, create.table);
                                 step.kind = MigrationRequest::Kind::kCreate;
                                 step.table = create.table;
                                 step.if_not_exists = create.if_not_exists;
                                 step.definition = [&] { return DefinitionFrom(create, catalog_->default_options()); };
                             },
                             [&](const cql::AlterTable& alter) {
-                                RequireRight(session, alter.table, Right::kAdmin);
                                 step.kind = MigrationRequest::Kind::kAlter;
                                 step.table = alter.table;
                                 std::visit(Overloaded{
@@ -2571,17 +2631,14 @@ std::string CommandEngine::ExecuteStatement(
                                 }, alter.change);
                             },
                             [&](const cql::DropTable& drop) {
-                                RequireRight(session, drop.table, Right::kAdmin);
                                 step.kind = MigrationRequest::Kind::kDrop; step.table = drop.table; step.if_exists = drop.if_exists;
                             },
                             [&](const cql::GrantRight& grant) {
-                                RequireManagesUsers(session);
                                 step.kind = MigrationRequest::Kind::kGrant;
                                 step.user = grant.user; step.table = grant.table;
                                 step.right = grant.right; step.server_rights = grant.server_rights; step.revoke = grant.revoke;
                             },
                             [&](const cql::CreateSlot& slot) {
-                                RequireRight(session, slot.table, Right::kAdmin);
                                 // Migration slot requests have no partition count.
                                 if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
                                 step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
@@ -2592,7 +2649,6 @@ std::string CommandEngine::ExecuteStatement(
                                 step.slot_owner_given = slot.owner.has_value();
                             },
                             [&](const cql::DropSlot& slot) {
-                                RequireRight(session, slot.table, Right::kAdmin);
                                 step.kind = MigrationRequest::Kind::kDropSlot; step.table = slot.table; step.slot = slot.name; step.if_exists = slot.if_exists;
                             }
                         }, migration_step);
@@ -2608,7 +2664,12 @@ std::string CommandEngine::ExecuteStatement(
                                 "migration name '" + record.name + "' is recorded for a change outside your rights");
                     };
                     catalog_->RequireDiskRoom();
-                    return Protocol::SimpleString(catalog_->Migrate(request, config_.users.get()) ? "applied" : "skipped");
+                    bool applied = false;
+                    change_catalog(request.table, [&] {
+                        require_step(migration.statement);
+                        for (const auto& migration_step : migration.then) require_step(migration_step);
+                    }, [&] { applied = catalog_->Migrate(request, config_.users.get()); });
+                    return Protocol::SimpleString(applied ? "applied" : "skipped");
                 },
                 [&](const cql::ShowMigrations&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
@@ -2675,19 +2736,26 @@ std::string CommandEngine::ExecuteStatement(
                         return reply;
                     };
                     if (watch.catalog) {
-                        RequireMonitor(session);
+                        // MONITOR, the visibility of users and the generation
+                        // the feed checks from come from this one user.
+                        const User* user = CurrentUser(session);
+                        if (config_.require_auth) {
+                            if (user == nullptr) throw UserDroppedError();
+                            if (!chunkdb::HasServerRight(*user, ServerRight::kMonitor) && !HasAdminOnEveryTable(user))
+                                throw PermissionDeniedError("MONITOR or ADMIN", "*");
+                        }
+                        const bool users = !config_.require_auth || user->manages_users;
+                        const auto generation = session.user_generation;
                         // Another process could change the catalog without a push.
                         if (catalog_->allow_multiple_processes())
                             throw std::invalid_argument("WATCH CATALOG requires a server that is the only process of its data directory");
                         if (session.reserve_watch && !session.reserve_watch())
                             return Protocol::Error("BUSY", "maximum watches reached");
-                        const User* user = CurrentUser(session);
-                        const bool users = !config_.require_auth || (user != nullptr && user->manages_users);
                         // The feed ends the watch once these rights or the user are gone.
                         session.watch_right = nullptr;
                         if (config_.require_auth) {
                             session.watch_right = std::make_shared<ReadRightCheck>(config_.users, session.user,
-                                session.user_incarnation, std::string{}, session.user_generation);
+                                session.user_incarnation, std::string{}, generation);
                             session.watch_right->RequireCatalog(users);
                         }
                         auto state = catalog_feed_->Subscribe(users, session.watch_options.notify, watch.after);
@@ -2707,7 +2775,9 @@ std::string CommandEngine::ExecuteStatement(
                     session.watch_right = config_.require_auth ? std::make_shared<ReadRightCheck>(config_.users,
                         session.user, session.user_incarnation, watch.table, session.user_generation) : nullptr;
                     if (session.watch_right && watch.replication) session.watch_right->RequireReplication();
-                    auto table = catalog_->Require(watch.table);
+                    // WATCH REPLICATION needs no right on the table itself.
+                    auto table = watch.replication ? catalog_->Require(watch.table)
+                                                   : RequireNamedTable(session, watch.table, Right::kRead);
                     const auto filters = SlotFilters(table, watch);
                     if (session.reserve_watch && !session.reserve_watch())
                         return Protocol::Error("BUSY", "maximum watches reached");
@@ -2771,7 +2841,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::CreateSlot& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, create.table, Right::kAdmin);
-                    const auto table = catalog_->Require(create.table);
+                    const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
                     (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
@@ -2781,7 +2851,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::DropSlot& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, drop.table, Right::kAdmin);
-                    const auto table = catalog_->Require(drop.table);
+                    const auto table = RequireNamedTable(session, drop.table, Right::kAdmin);
                     // The resolved Table has an immutable epoch. Drop through
                     // that object even if the catalog name is retargeted.
                     if (drop.if_epoch && table->store_id() != *drop.if_epoch)
@@ -2800,16 +2870,16 @@ std::string CommandEngine::ExecuteStatement(
                             admitted += bytes;
                             (*reserve_reply)(admitted);
                         }} : std::function<void(std::size_t)>{};
+                    // MONITOR lists the slots of every table; owners stay hidden.
+                    const bool monitor = HasServerRight(session, ServerRight::kMonitor);
                     const auto append = [&](const std::string& name) {
-                        const auto table = catalog_->Require(name);
+                        const auto table = monitor ? catalog_->Require(name) : RequireNamedTable(session, name, Right::kRead);
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotTableList, name);
                         CheckStatementCancellation();
                         for (auto& slot : table->ListFeedSlots(true, show.prefix.value_or(""), reserve_slots))
                             slots.emplace_back(name, std::move(slot));
                     };
-                    // MONITOR lists the slots of every table; owners stay hidden.
-                    const bool monitor = HasServerRight(session, ServerRight::kMonitor);
                     if (show.table) {
                         if (!monitor) RequireRight(session, *show.table, Right::kRead);
                         append(*show.table);
@@ -2899,7 +2969,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kPointRead;
                     RequireRight(session, get.table, Right::kRead);
                     const auto lease = session.transaction != nullptr ? TxnLease(session, get.table)
-                                                                      : AcquireNamedTable(session, get.table);
+                                                                      : AcquireNamedTable(session, get.table, Right::kRead);
                     ChunkStore& store = lease.store();
                     RequireDimensions(store.geometry(), get.dims);
                     const auto& layout = store.geometry().layout();
@@ -2954,7 +3024,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kRange;
                     RequireRight(session, get.table, Right::kRead);
                     auto* txn = session.transaction.get();
-                    const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table);
+                    const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table, Right::kRead);
                     auto& store = lease.store();
                     const auto& geometry = store.geometry();
                     const auto& layout = geometry.layout();
@@ -3108,7 +3178,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kChunkRead;
                     RequireRight(session, get.table, Right::kRead);
                     const auto lease = session.transaction != nullptr ? TxnLease(session, get.table)
-                                                                      : AcquireNamedTable(session, get.table);
+                                                                      : AcquireNamedTable(session, get.table, Right::kRead);
                     ChunkStore& store = lease.store();
                     RequireDimensions(store.geometry(), get.dims);
                     const auto& layout = store.geometry().layout();
@@ -3293,7 +3363,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kRange;
                     RequireRight(session, get.table, Right::kRead);
                     const auto lease = session.transaction != nullptr ? TxnLease(session, get.table)
-                                                                      : AcquireNamedTable(session, get.table);
+                                                                      : AcquireNamedTable(session, get.table, Right::kRead);
                     ChunkStore& store = lease.store();
                     RequireDimensions(store.geometry(), get.dims);
                     const auto& layout = store.geometry().layout();
@@ -3579,7 +3649,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kRange;
                     RequireRight(session, aggregate.table, Right::kRead);
                     const auto lease = session.transaction != nullptr ? TxnLease(session, aggregate.table)
-                                                                      : AcquireNamedTable(session, aggregate.table);
+                                                                      : AcquireNamedTable(session, aggregate.table, Right::kRead);
                     ChunkStore& store = lease.store();
                     RequireDimensions(store.geometry(), aggregate.dims);
                     Aggregator aggregator(store.geometry().layout(), aggregate.functions);
@@ -3665,22 +3735,29 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateTable& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireCreateRight(session, create.table);
-                    cql::CreateTable plain = create;
-                    const auto follower = TakeFollowerOption(plain);
-                    if (follower) RequireReplication(session);
-                    catalog_->RequireDiskRoom();
-                    (void)catalog_->Create(create.table, [&] {
-                        auto definition = DefinitionFrom(plain, catalog_->default_options());
-                        definition.follower_epoch = follower;
-                        return definition;
-                    }, create.if_not_exists);
+                    change_catalog(create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
+                        cql::CreateTable plain = create;
+                        const auto follower = TakeFollowerOption(plain);
+                        if (follower) RequireReplication(session);
+                        catalog_->RequireDiskRoom();
+                        (void)catalog_->Create(create.table, [&] {
+                            auto definition = DefinitionFrom(plain, catalog_->default_options());
+                            definition.follower_epoch = follower;
+                            return definition;
+                        }, create.if_not_exists);
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::AlterTable& alter) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, alter.table, Right::kAdmin);
-                    std::visit(
+                    const auto require = [&] {
+                        RequireRight(session, alter.table, Right::kAdmin);
+                        // Grants move with the table: the new name must be one the user
+                        // administers, through its name, a matching prefix or `*`.
+                        if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change))
+                            RequireCreateRight(session, rename->new_name);
+                    };
+                    change_catalog(alter.table, require, [&] { std::visit(
                         Overloaded{
                             [&](const cql::AddColumn& add) {
                                 if (add.chunk_column) {
@@ -3756,9 +3833,6 @@ std::string CommandEngine::ExecuteStatement(
                                 });
                             },
                             [&](const cql::RenameTable& rename) {
-                                // Grants move with the table: the new name must be one the user
-                                // administers, through its name, a matching prefix or `*`.
-                                RequireCreateRight(session, rename.new_name);
                                 std::stop_source cancelled;
                                 const auto request_stop = [&] { cancelled.request_stop(); };
                                 std::stop_callback shutdown(session.backup_cancelled, request_stop);
@@ -3776,50 +3850,55 @@ std::string CommandEngine::ExecuteStatement(
                                 });
                             },
                         },
-                        alter.change);
+                        alter.change); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, create.table, Right::kAdmin);
-                    catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
-                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
+                    change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
+                        catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
+                            [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropIndex& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, drop.table, Right::kAdmin);
-                    catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
-                        [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
+                    change_catalog(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
+                        catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
+                            [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, drop.table, Right::kAdmin);
-                    catalog_->Drop(drop.table, config_.users.get(), drop.if_exists);
+                    change_catalog(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
+                        [&] { catalog_->Drop(drop.table, config_.users.get(), drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::RecoverTable& recover) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, recover.table, Right::kAdmin);
                     std::stop_source cancelled;
                     const auto request_stop = [&] { cancelled.request_stop(); };
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
-                    catalog_->RecoverTable(recover.table, cancelled.get_token());
+                    change_catalog(recover.table, [&] { RequireRight(session, recover.table, Right::kAdmin); },
+                        [&] { catalog_->RecoverTable(recover.table, cancelled.get_token()); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::CompactTombstones& compact) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, compact.table, Right::kAdmin);
+                    std::uint64_t floor = 0U;
+                    change_catalog(compact.table, [&] { RequireRight(session, compact.table, Right::kAdmin); },
+                        [&] { floor = catalog_->CompactTombstones(compact.table, compact.before); });
                     std::string reply;
-                    Protocol::AppendInteger(reply, catalog_->CompactTombstones(compact.table, compact.before));
+                    Protocol::AppendInteger(reply, floor);
                     return reply;
                 },
                 [&](const cql::ShowTableStats& stats) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     // MONITOR sees every table, as SHOW STATUS lists them.
-                    if (!HasServerRight(session, ServerRight::kMonitor)) RequireRight(session, stats.table, Right::kRead);
+                    const auto needed = HasServerRight(session, ServerRight::kMonitor) ? std::nullopt : std::optional<Right>(Right::kRead);
+                    if (needed) RequireRight(session, stats.table, *needed);
                     std::string reply;
                     std::filesystem::path dir;
                     StoreId epoch{};
@@ -3829,7 +3908,7 @@ std::string CommandEngine::ExecuteStatement(
                     // The directory is listed after the lease ends: an exclusive section
                     // waiting for the lease would stop every statement on the table.
                     {
-                        const auto lease = AcquireNamedTable(session, stats.table);
+                        const auto lease = AcquireNamedTable(session, stats.table, needed);
                         auto& store = lease.store();
                         table = session.table;
                         feeds = table->CountFeeds(lease);
@@ -3896,7 +3975,8 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CheckTable& check) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    if (!HasServerRight(session, ServerRight::kMonitor)) RequireRight(session, check.table, Right::kAdmin);
+                    const auto needed = HasServerRight(session, ServerRight::kMonitor) ? std::nullopt : std::optional<Right>(Right::kAdmin);
+                    if (needed) RequireRight(session, check.table, *needed);
                     // Before any listing: a read-only server leaves file checks to chunkdb_verify.
                     if (catalog_->access_mode() == AccessMode::kReadOnly)
                         throw std::invalid_argument("CHECK TABLE needs a server started without --read-only; use chunkdb_verify");
@@ -3910,7 +3990,7 @@ std::string CommandEngine::ExecuteStatement(
                     std::optional<Geometry> geometry;
                     std::optional<detail::AreaCursor> area;
                     {
-                        const auto lease = AcquireNamedTable(session, check.table);
+                        const auto lease = AcquireNamedTable(session, check.table, needed);
                         auto& store = lease.store();
                         if (check.area) {
                             RequireDimensions(store.geometry(), check.area->dims);
@@ -3933,7 +4013,8 @@ std::string CommandEngine::ExecuteStatement(
                     for (const auto& coord : coordinates) {
                         stop();
                         ReportStatementProgress({.files_done = checked, .files_total = coordinates.size()});
-                        const auto lease = AcquireNamedTable(session, check.table);
+                        // The epoch ties this lease to the table checked above.
+                        const auto lease = AcquireNamedTable(session, check.table, std::nullopt);
                         if (lease.store().store_id() != epoch)
                             throw std::runtime_error("table '" + check.table + "' was replaced during CHECK TABLE; run it again");
                         if (auto damage = lease.store().CheckChunkFiles(coord, checkpoint))
@@ -3995,12 +4076,13 @@ std::string CommandEngine::ExecuteStatement(
                         return reply;
                     }
                     const auto fenced = [&]() -> std::optional<std::string> {
-                        if (const auto fence = catalog_->Fence(describe.table); fence && fence->info)
-                            return DescribeReply(*fence->info, nullptr, &fence->reason);
-                        return std::nullopt;
+                        const auto fence = catalog_->Fence(describe.table);
+                        if (!fence || !fence->info) return std::nullopt;
+                        RecheckRight(session, describe.table, Right::kRead);
+                        return DescribeReply(*fence->info, nullptr, &fence->reason);
                     };
                     if (auto reply = fenced()) return std::move(*reply);
-                    const auto table = catalog_->Require(describe.table);
+                    const auto table = RequireNamedTable(session, describe.table, Right::kRead);
                     if (const auto lease = table->Acquire())
                         return DescribeReply(table->Info(/*include_build=*/true), &lease->store(), nullptr);
                     // Fenced or dropped since the first look.
@@ -4194,13 +4276,12 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::PromoteTable& promote) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRight(session, promote.table, Right::kAdmin);
                     std::stop_source cancelled;
                     const auto request_stop = [&] { cancelled.request_stop(); };
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
                     std::string reply;
-                    (void)catalog_->PromoteTable(promote.table, cancelled.get_token(), [&](const TablePromotionResult& result) {
+                    const auto describe = [&](const TablePromotionResult& result) {
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforePromotionReply, promote.table);
                         Protocol::AppendMapHeader(reply, 4U);
@@ -4212,19 +4293,22 @@ std::string CommandEngine::ExecuteStatement(
                         Protocol::AppendBulk(reply, StoreIdHex(result.parent_epoch));
                         Protocol::AppendBulk(reply, "fork_revision");
                         Protocol::AppendInteger(reply, result.fork_revision);
-                    });
+                    };
+                    change_catalog(promote.table, [&] { RequireRight(session, promote.table, Right::kAdmin); },
+                        [&] { (void)catalog_->PromoteTable(promote.table, cancelled.get_token(), describe); });
                     return reply;
                 },
                 [&](const cql::SwapTables& swap) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    // Grants stay with names: each table moves under a name the user administers.
-                    RequireRight(session, swap.first, Right::kAdmin);
-                    RequireRight(session, swap.second, Right::kAdmin);
                     std::stop_source cancelled;
                     const auto request_stop = [&] { cancelled.request_stop(); };
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
-                    catalog_->SwapTables(swap.first, swap.second, cancelled.get_token());
+                    // Grants stay with names: each table moves under a name the user administers.
+                    change_catalog(swap.first, [&] {
+                        RequireRight(session, swap.first, Right::kAdmin);
+                        RequireRight(session, swap.second, Right::kAdmin);
+                    }, [&] { catalog_->SwapTables(swap.first, swap.second, cancelled.get_token()); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::Begin& begin) { return TxnBegin(session, begin.read_only, TagParameter(begin.tag, parameters)); },
@@ -4254,7 +4338,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (session.transaction != nullptr && scan.since)
                         throw std::invalid_argument("SCAN CHUNKS SINCE does not run inside a transaction");
                     const auto lease = session.transaction != nullptr ? TxnLease(session, scan.table)
-                                                                      : AcquireNamedTable(session, scan.table);
+                                                                      : AcquireNamedTable(session, scan.table, Right::kRead);
                     const auto& geometry = lease.store().geometry();
                     if (scan.after) RequireDimensions(geometry, scan.dims);
                     if (scan.has_area) RequireDimensions(geometry, scan.area.dims);
@@ -4774,7 +4858,7 @@ Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string&
         RequireLocalWrites(lease.store(), table, verb);
         return lease;
     }
-    auto lease = AcquireNamedTable(session, table);
+    auto lease = AcquireNamedTable(session, table, Right::kWrite);
     RequireLocalWrites(lease.store(), table, verb);
     catalog_->RequireDiskRoom(session.table.get());
     return lease;
@@ -4832,7 +4916,7 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
     std::span<const std::optional<std::string>> parameters, const std::function<void(std::size_t)>* reserve_reply) {
     RequireRight(session, get.table, Right::kRead);
     auto* txn = session.transaction.get();
-    const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table);
+    const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table, Right::kRead);
     auto& store = lease.store();
     const auto& geometry = store.geometry();
     const auto& layout = geometry.layout();
