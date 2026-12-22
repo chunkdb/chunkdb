@@ -1,7 +1,7 @@
 # Commit group recovery ownership
 
 This owner contract completes the recovery, checkpoint and restore rules of [#136](https://github.com/chunkdb/chunkdb/issues/136).
-Grouped recovery is planned and not active in this build: owners are created INACTIVE and recovery does not admit grouped frames.
+Recovery of the retained journal is planned and not active in this build: owners are created INACTIVE. Startup admits grouped frames only under the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions), which it settles before it opens a table.
 It uses the checked [group records](COMMIT_GROUP_FORMAT.md) and does not change the meaning of a producing revision.
 A revision greater than a group member's revision is never evidence that the member survived.
 The `commit_groups` feature owns every additional object described here.

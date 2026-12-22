@@ -441,6 +441,8 @@ void TestUncertainGroup() {
         assert(run("HELLO 3").starts_with("%"));
         assert(run("CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
         assert(run("CREATE TABLE b (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(run("CREATE TABLE c (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(run("CREATE TABLE d (n u8) CHUNK 2 x 2") == "+OK\r\n");
         assert(run("BEGIN") == "+OK\r\n");
         assert(run("SET BLOCK 0 0 IN a n = 1") == "_\r\n");
         assert(run("SET BLOCK 0 0 IN b n = 2") == "_\r\n");
@@ -450,8 +452,23 @@ void TestUncertainGroup() {
         assert(run("SET BLOCK 4 0 IN b n = 4").starts_with("-ERR "));
         assert(run("RECOVER TABLE a").starts_with("-ERR INVALID_ARGUMENT reason=transaction_recovery "));
         assert(run("DROP TABLE b").starts_with("-ERR INVALID_ARGUMENT reason=transaction_recovery "));
+        // The pending decision names a and b by epoch and schema. A migration
+        // that includes either is refused, and one of other tables is not.
+        assert(run("MIGRATE 'both' ALTER TABLE c ADD COLUMN x u8 NULL; ALTER TABLE b ADD COLUMN x u8 NULL").starts_with("-ERR INTERNAL "));
+        assert(run("MIGRATE 'gone' DROP TABLE a").starts_with("-ERR INTERNAL "));
+        chunkdb::txn_test::ScopedEnv unfinished("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
+        assert(run("MIGRATE 'others' ALTER TABLE c ADD COLUMN x u8 NULL; ALTER TABLE d ADD COLUMN x u8 NULL")
+            .starts_with("-ERR OUTCOME_UNKNOWN "));
     }
+    // One start settles the decided migration and the decided group.
+    std::ostringstream report;
+    assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors == 0U);
+    assert(report.str().find("migration_recovery_pending") != std::string::npos &&
+        report.str().find("transaction_group_pending") != std::string::npos);
     const auto catalog = OpenSparseCatalog(dir.path(), mode);
+    for (const auto* table : {"a", "b", "c", "d"})
+        assert(catalog->Require(table)->Info().schema.columns.size() == (table[0] >= 'c' ? 2U : 1U));
+    assert(catalog->Migrations().size() == 1U);
     const auto a = catalog->Require("a")->Acquire()->store().GetBlock(0, 0);
     const auto b = catalog->Require("b")->Acquire()->store().GetBlock(0, 0);
     assert(a && b && std::get<std::uint64_t>((*a)[0]) == 1U && std::get<std::uint64_t>((*b)[0]) == 2U);

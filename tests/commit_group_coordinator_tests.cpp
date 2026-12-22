@@ -4857,8 +4857,9 @@ void RecoveryInputCrashBoundaries(const Path& executable) {
     }
 }
 
-// Only this fixture selects an ACTIVE root. Exercise the two components at
-// their recovery boundary while the server still writes one table per COMMIT.
+// Only this fixture selects an ACTIVE root. It joins the retained journal's
+// recovery plan with index recovery. A server COMMIT over several tables
+// decides through chunkdb.transactions, and secondary_index_tests crash it.
 constexpr std::array kIndexedTables{"alpha", "beta"};
 
 [[noreturn]] void CrashIndexedGroup(const Path& root) {

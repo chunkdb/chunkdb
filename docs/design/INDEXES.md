@@ -120,16 +120,16 @@ The reader checks for a new persisted manifest on each indexed request, so a che
 
 ## Commit groups
 
-An ordinary shared-log write and its index changes follow the same redo group decision. A multi-chunk COMMIT or APPLY writes one table and uses one transaction intent. The writer stages each changed chunk's replacement for every index before the decision and publishes them together under the table's layer lock after it. The index has no independent commit record. Recovery resolves the chunk writes before comparing index coverage with the recovered revisions.
+An ordinary shared-log write and its index changes follow the same redo group decision. A multi-chunk COMMIT or APPLY of one table uses one transaction intent. The writer stages each changed chunk's replacement for every index before the decision and publishes them together under the table's layer lock after it. The index has no independent commit record. Recovery resolves the chunk writes before comparing index coverage with the recovered revisions.
 
-The [directory-wide coordinator](COMMIT_GROUP_COORDINATOR.md) is inactive in the server. Cross-table GROUP publication still requires the writer to stage every participating table's replacements under the member locks and publish them before completing the group's producer bound. Recovery must resolve membership for the whole group before refreshing any participating index.
+A COMMIT over several tables, and an APPLY GROUP into several followers, stage the replacements of every table under all member locks before the [directory decision](../storage-format/transaction-intents.md#cross-table-decisions). Once every member has its native frame, the writer publishes each table's replacements with its chunks, before it completes the group's producer bounds. Startup settles the decision before any table opens, so each index recovers from chunks that already hold all of the group or none of it. The retained [coordinator journal](COMMIT_GROUP_COORDINATOR.md) stays inactive in the server.
 
 ## Backup, restore and verify
 
 BACKUP copies index definitions with the table manifest. A restored table builds its indexes at open.
 `chunkdb_verify` checks each run's checksums and order and compares ordered entry digests with recovered chunk state where the revisions match. It keeps a digest per chunk and encodes expected keys one chunk at a time. For a prefix index it sorts views of the expected prefixes and encodes one key at a time.
 It requires persisted coverage of checkpoint images and retained deletion boundaries. WAL-only revisions with stale or missing coverage are checked by replay. Empty chunk covers keep the producing revision, and a run that leads a checkpoint can demonstrate coverage. A missing index manifest is rebuildable.
-Component crash tests interrupt run publication, manifest publication, merge and rebuild and compare the recovered entries with the supplied chunk source. Table cases interrupt slot creation and retirement, redo groups, a multi-chunk commit and checkpoint publication. They also damage listed runs and a manifest after checkpoint, interrupt the rebuild and compare recovered lookups with scans.
+Component crash tests interrupt run publication, manifest publication, merge and rebuild and compare the recovered entries with the supplied chunk source. Table cases interrupt slot creation and retirement, redo groups, a multi-chunk commit, a commit over two indexed tables with its first recovery, and checkpoint publication. They also damage listed runs and a manifest after checkpoint, interrupt the rebuild and compare recovered lookups with scans.
 The layer tests exercise retention and pruning across a supplied snapshot revision.
 
 ## Limits
