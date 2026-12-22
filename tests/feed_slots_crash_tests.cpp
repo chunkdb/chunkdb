@@ -868,7 +868,8 @@ void RecoveryRecordGuardsTheClock(const std::string& executable, bool exhausted)
     // Damage stops the writer, the verifier and the rebuild alike.
     auto truncated = record, corrupt = record;
     truncated.pop_back();
-    corrupt.back() = static_cast<std::uint8_t>(corrupt.back() ^ 0xFFU);
+    auto& last = corrupt.at(record.size() - 1U);
+    last = static_cast<std::uint8_t>(last ^ 0xFFU);
     for (const auto& damaged : {truncated, corrupt}) {
         AtomicWrite(record_path, damaged, true, true);
         assert(OpenError(config).find("invalid live watch recovery record") != std::string::npos);
