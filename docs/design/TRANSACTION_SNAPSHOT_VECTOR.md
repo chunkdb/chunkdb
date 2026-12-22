@@ -1,8 +1,9 @@
 # Transaction snapshot vectors
 
-This contract specifies session ownership for [#136](https://github.com/chunkdb/chunkdb/issues/136).
+The server captures a snapshot vector for every transaction, as described here.
+
 One write table uses its synced transaction intent. Multi-table writes share a [synced directory decision](../storage-format/transaction-intents.md#cross-table-decisions) with one transaction ID.
-Multi-table backups use a separate admission drain to take [one cut](BACKUP_DESIGN.md#cut-and-pin) for the currently supported write paths.
+Multi-table backups use a separate admission drain to take [one cut](BACKUP_DESIGN.md#cut-and-pin).
 
 BEGIN creates a transaction without taking table snapshots.
 Its first executable statement, including PING or DESCRIBE, captures the directory snapshot vector before execution.
@@ -47,6 +48,3 @@ The configured read and written chunk bounds count distinct pairs of table epoch
 Equal coordinates in different tables count separately, and a lowered per-table counter cannot bypass the directory bound.
 Snapshot entries, private chunk copies and sparse journals share the per-transaction and global byte reservations. A refused statement leaves the earlier writes and their byte charge intact.
 Abort, rollback and connection close release the complete vector. Subsequent writes may retain history even on tables the session has yet to read.
-
-Regression fixtures cover late reads after PING and DESCRIBE, table creation after an empty cut, DDL on touched and untouched tables, equal coordinates in different tables, and write skew across tables.
-The catalog tests cover admission order, cancellation, failed final registration and DDL draining the leases of a COMMIT.

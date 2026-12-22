@@ -49,7 +49,7 @@ CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'
 OK
 ```
 
-Create a follower with the same schema, geometry and primary epoch before the primary's first commit or schema change. The follower's `var_max_chunk_bytes` must cover the primary's limit. Creating it requires ADMIN on the destination name, REPLICATION on `*` and the `feed_slots` feature. If that feature is disabled on the destination, enable it with `ENABLE FEATURE 'feed_slots'` as a server administrator.
+Create a follower with the same schema, geometry and primary epoch before the primary's first commit or schema change. Keep WAL archiving off on the follower server if it applies cross-table transactions. The follower's `var_max_chunk_bytes` must cover the primary's limit. Creating it requires ADMIN on the destination name, REPLICATION on `*` and the `feed_slots` feature. If that feature is disabled on the destination, enable it with `ENABLE FEATURE 'feed_slots'` as a server administrator.
 
 ```sh
 epoch=$(chunk-cli --uri "$PRIMARY_URI" 'DESCRIBE world' | sed -n 's/^epoch = //p')
@@ -57,13 +57,7 @@ test -n "$epoch" &&
   chunk-cli --uri "$FOLLOWER_URI" "CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH follower = '$epoch'"
 ```
 
-Have the relay send this statement on a dedicated primary protocol connection with REPLICATION on `*`.
-
-```cql
-WATCH world REPLICATION
-```
-
-The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication`, `schema`, `collect` and `compact` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. If your relay saves the next complete push from this primary as `push.resp`, send it to the matching follower with the CLI. The [loopback capture example](REPLICATION_CAPTURE.md) demonstrates the whole exchange on a separate, temporary pair of servers.
+Have the relay send `WATCH world REPLICATION` on a dedicated primary protocol connection with REPLICATION on `*`. The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication`, `schema`, `collect` and `compact` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. If your relay saves the next complete push from this primary as `push.resp`, send it to the matching follower with the CLI. The [loopback capture example](REPLICATION_CAPTURE.md) demonstrates the whole exchange on a separate, temporary pair of servers.
 
 ```sh
 chunk-cli --uri "$FOLLOWER_URI" --in push.resp 'APPLY $1'
@@ -71,13 +65,7 @@ chunk-cli --uri "$FOLLOWER_URI" --in push.resp 'APPLY $1'
 
 For a transaction that wrote several tables, each table's stream delivers one push with the same `txn` and `txn_tables`. The relay holds a stream at such a push until it has one for each listed epoch, then sends all of them to [APPLY GROUP $1 $2 ...](reference/feed/apply.md#apply-group). The followers take every part together. [APPLY CATALOG](reference/feed/apply.md#apply-catalog) handles table creation, moves and drops on a separate stream.
 
-For human inspection, use an ordinary watch on the primary. The CLI renders changes as text or JSON. Use the protocol connection for binary replication frames.
-
-```sh
-chunk-cli --uri "$PRIMARY_URI" watch world
-```
-
-The relay must stop on `resync` or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower, then retry the same push. See [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication) and [APPLY](reference/feed/apply.md#apply).
+The relay must stop on `resync` or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower server, then retry the same push. A group over several followers needs the restart. See [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication) and [APPLY](reference/feed/apply.md#apply). To look at the changes yourself, run an ordinary `chunk-cli --uri "$PRIMARY_URI" watch world`.
 
 ## Monitor lag
 
@@ -118,4 +106,4 @@ After a disconnect, reconnect with `WATCH world REPLICATION AFTER epoch revision
 
 To replace a lost follower, you can replay a complete, externally retained sequence of supported pushes for an epoch that started with an empty table. Create an empty follower with the matching schema and epoch, replay from the beginning, then resume the live feed from the last applied position if continuity is still available. Keep the replacement out of service until the positions and data have been checked.
 
-A backup, including one rolled forward with the [WAL archive](BACKUP.md#incremental-backup-and-point-in-time-restore-by-revision), restores a writable table in a new epoch. Chunkdb has no backup-to-follower restore that preserves the source epoch and cut. If the needed history is missing, there is no supported same-epoch rebuild from the backup and archive alone. Use the restored table as a separate recovery copy and keep any returning former primary isolated from the promoted branch.
+A backup, including one rolled forward with the [WAL archive](backup/point-in-time.md), restores a writable table in a new epoch. Chunkdb has no backup-to-follower restore that preserves the source epoch and cut. If the needed history is missing, there is no supported same-epoch rebuild from the backup and archive alone. Use the restored table as a separate recovery copy and keep any returning former primary isolated from the promoted branch.

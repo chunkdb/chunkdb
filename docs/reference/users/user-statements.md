@@ -18,12 +18,13 @@ REVOKE right [, right ...] ON table | prefix* | * FROM user
 setting := max_connections = n | statements_per_sec = n
 ```
 
-The CLI accepts PASSWORD in place of VERIFIER and prompts twice unless you provide `--new-password-file`.
+The CLI accepts PASSWORD in place of `VERIFIER verifier` and prompts twice unless you provide `--new-password-file`.
+It accepts ADD PASSWORD only for the user it logs in as, because the added verifier must reuse that user's salt.
 
 VERIFIER accepts a quoted value or a binary client parameter. CREATE USER accepts MANAGES USERS and REQUIRE CHANNEL BINDING once each, in either order after the verifier.
 
 VERIFIER makes the verifier the user's only one.
-ADD VERIFIER gives the user a second verifier, and the user logs in with either password; see [Rotate a password](../../USERS.md#rotate-a-password).
+ADD VERIFIER gives the user a second verifier, and the user logs in with either password; see [Rotate a password](password-rotation.md).
 The added verifier must use the salt and iteration count of the user's verifier, and a user has at most two.
 ADD VERIFIER with a verifier the user already has changes nothing.
 DROP OLD VERIFIER removes the older verifier, so only the added one logs in; on a user with one verifier it changes nothing.
@@ -37,10 +38,8 @@ CANCEL, KILL CONNECTION and ROLLBACK remain available when the statement limit i
 
 Limit refusals return `RATE_LIMITED` with `reason=max_connections` for login or `reason=statements_per_sec` for statements, and `retry_after_ms`. A statement refused at admission leaves its transaction unchanged.
 Dropping and recreating a user does not transfer the old user's authenticated sessions to the new identity.
-A login still between HELLO and AUTH when the user gets a new verifier, gets REQUIRE CHANNEL BINDING for an unbound login, or is dropped fails with AUTH_FAILED.
-A login still between HELLO and AUTH when its password's verifier is removed by DROP OLD VERIFIER also fails with AUTH_FAILED; ADD VERIFIER does not stop a login.
-A right AUTH proof made before any other change of the user's verifier or channel binding requirement returns AUTH_FAILED with `reason=stale_login` without counting a bad password.
-A user dropped after a right AUTH proof was checked and before the connection is admitted also returns AUTH_FAILED with `reason=stale_login`.
+A login between HELLO and AUTH fails with AUTH_FAILED when its password's verifier is replaced or removed, when an unbound login gets REQUIRE CHANNEL BINDING, or when the user is dropped. ADD VERIFIER does not stop a login.
+With the right password it fails with `reason=stale_login`, without counting a bad password, when the user's other verifier or the requirement of a bound login changed, or when the user was dropped after the proof was checked. Start again from HELLO.
 An unconfirmed users-record replacement returns OUTCOME_UNKNOWN with `stage=users_record` and publishes the whole visible record.
 After an unknown outcome, an unchanged retry succeeds only after the visible record is durable.
 See [Protocol](../../protocol/transport-and-greeting.md) for authentication encoding.

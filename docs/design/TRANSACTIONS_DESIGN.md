@@ -1,5 +1,6 @@
 # Transaction snapshots and commits
-The [transaction guide](../TRANSACTIONS.md) defines statements and limits; [storage](../storage-format/transaction-intents.md) defines checked transaction intents.
+
+The server implements everything on this page. The [transaction guide](../TRANSACTIONS.md) defines statements and limits; [storage](../storage-format/transaction-intents.md) defines checked transaction intents.
 
 ## Snapshot history
 

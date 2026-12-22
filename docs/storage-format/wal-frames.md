@@ -22,7 +22,7 @@ Archives apply them without an extra user change.
 | 2 VAR_PUT | one VARS entry |
 | 3 VAR_DEL | `column_id:u32, block_index:u32` |
 | 4 VAR_REPLACE | complete VARS encoding, possibly empty |
-| 5 CHUNK_COLUMNS | complete checked metadata row, at most once per frame |
+| 5 CHUNK_COLUMNS | complete checked [metadata row](packed-chunk-state.md#chunk-metadata-row), at most once per frame |
 
 A SPAN is wholly within payload, wholly within presence, or covers the complete fixed state; full replacement uses separate payload and presence spans.
 Variable records require variable columns; PUT/DEL keys are strictly increasing, or one REPLACE appears without PUT/DEL.

@@ -41,7 +41,7 @@ error: CONFLICT reason=chunk_changed a block the transaction read or wrote diffe
 ```
 
 The conflicting commit writes nothing.
-In this example COMMIT closes the transaction even though it reports CONFLICT. When an earlier statement reports CONFLICT, direct clients need ROLLBACK or COMMIT to clear the aborted transaction. The CLI rolls it back automatically.
+COMMIT closes the transaction even though it reports CONFLICT. When an earlier statement reports CONFLICT, direct clients need ROLLBACK or COMMIT to clear the aborted transaction. The CLI rolls it back automatically.
 
 Two transactions can commit changes to different blocks in the same chunk.
 For block statements, COMMIT compares presence and stored values with the original snapshot, including the exact bits of floating-point values.
@@ -68,10 +68,10 @@ gold = 105
 ## If it fails
 
 - `chunk_changed`: reread every value and recompute; do not retry only COMMIT.
-- `duration`: perform less work between BEGIN and COMMIT.
+- `duration`: do less work between BEGIN and COMMIT.
 - `history_limit`: close transactions promptly or increase the history budget.
 - `table_changed`: refresh the schema before retrying.
-- `snapshot_busy`: retry from BEGIN to capture the table at a new cut.
+- `snapshot_busy`: retry from BEGIN to take a new snapshot.
 
 Bound retries in your application and report persistent conflicts to its caller.
 A conflict means that nothing was written. To repeat a transaction whose reply was lost, use a [request ID](protocol/request-ids.md).

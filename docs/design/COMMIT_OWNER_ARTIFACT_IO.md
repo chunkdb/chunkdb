@@ -1,9 +1,10 @@
 # Commit owner artifact I/O
 
-This foundation supports [#136](https://github.com/chunkdb/chunkdb/issues/136), the [recovery owner](COMMIT_GROUP_RECOVERY.md) and the [checked owner formats](COMMIT_GROUP_OWNER_FORMAT.md).
+The server uses this layer only to read and install the generation-one INACTIVE owner root. Its object, inventory and journal functions serve the [retained journal](COMMIT_GROUPS.md#the-retained-journal), which no statement activates.
+
 It reads and stages exact immutable root, page, journal-inventory and ID-inventory objects, creates and appends journal generations, reads the fixed canonical owner root and can install the fixed generation-one INACTIVE canonical root.
-It does not publish an ACTIVE or PENDING canonical owner root, activate grouping, install a pending plan or authorize a group from an object checksum.
-The joined recovery pass admits typed coverage, retained groups, observations, completed replacement plans, restore provenance and history epochs through this layer. Canonical owner mutation requires its own publication and restart protocol.
+It cannot publish an ACTIVE or PENDING root.
+The joined recovery pass admits typed coverage, retained groups, observations, completed replacement plans, restore provenance and history epochs through this layer.
 
 ## Scope and native directory ownership
 
@@ -11,7 +12,7 @@ The caller supplies the admitted manifest scope; persisted object references nev
 The canonical root name is `chunkdb.groups.owner` and the object directory name is `chunkdb.groups.objects`.
 Each immutable object has exactly the lowercase 64-character hexadecimal encoding of its complete raw SHA-256 as its name.
 Temporary names use a reserved private prefix and one generated nonce, with exclusive creation and no overwrite or retry loop on collision.
-Only the checked root, page, journal-inventory and ID-inventory kinds are supported by this foundation; other reference kinds refuse rather than becoming opaque admitted payloads.
+Only the checked root, page, journal-inventory and ID-inventory kinds are supported here; other reference kinds refuse rather than becoming opaque admitted payloads.
 
 Read-only opening follows a link at the root path itself once and pins the directory it reaches; every later component is opened relative to that pin without following links.
 A writer additionally borrows an existing exclusive ProcessLock for its entire lifetime and verifies its admitted canonical directory, the pinned native root generation and the native identity of `root/.chunkdb.lock/writer.lock` against that lock.
@@ -21,7 +22,7 @@ Every ProcessLock retains an actual root-directory native owner, opened through 
 A root that cannot be opened as a directory leaves no lock directory.
 Post-acquisition artifact admission binds the fixed lock child under that pinned root to the acquired native lock before an initialized artifact lease is reported.
 The root owner is close-on-exec or noninheritable, receives failure cleanup and outlives artifact borrowers; request paths do not use it, and it makes no claim about existing heartbeat pathname races.
-The caller retains the real lock until all artifact writers are destroyed; the foundation neither takes over nor releases that lock.
+The caller retains the real lock until all artifact writers are destroyed; the layer neither takes over nor releases that lock.
 
 POSIX operations use pinned directory descriptors, `openat` with no-follow and close-on-exec flags, `fstat` regular-file checks and relative native publication names.
 Root and object-directory opens require actual directories and refuse redirected child components.
@@ -37,7 +38,7 @@ No operation follows a record-supplied path.
 Objects, markers and the canonical root are never modified in place; the only file changed in place is a journal generation, appended through its pinned writer handle at an admitted end.
 
 Hard links to plain regular files are allowed.
-Reusing an immutable object only reads its existing native generation and proves exact bytes and typed context; it never truncates, changes permissions on or repairs that inode.
+Reusing an immutable object only reads its native generation and proves exact bytes and typed context; it never truncates, changes permissions on or repairs that inode.
 A canonical-root read pins the selected file generation across replacement and returns its measured digest and parsed syntax, not publication permission.
 A root or object symlink, reparse point, directory, FIFO or other nonregular leaf refuses before body reads or writes.
 
@@ -54,7 +55,7 @@ An interrupted empty namespace can be completed only when its native admission f
 A missing marker alongside any digest-named object or foreign entry is damage rather than permission to adopt that directory.
 An INACTIVE selected root may coexist with an initialized namespace and unreferenced staged objects; those objects do not prove that grouped frames were authorized.
 Readers never create or complete a namespace, and reading an INACTIVE canonical root does not require an object directory to exist.
-The foundation does not collect unrelated objects or stale temporaries.
+The layer does not collect unrelated objects or stale temporaries.
 
 ## Bounded exact-reference reads
 
@@ -80,12 +81,11 @@ A new object is written through an exclusive owner-private temporary native hand
 The writer completes every byte, performs actual file durability on that handle and publishes the digest name without replacement while retaining exact native generation ownership.
 It closes that file owner and then syncs the object directory before exposing a durable result.
 Newly created directory names and the `.scope` marker receive their own parent-directory durability before objects can be staged.
-macOS file sync preserves F_FULLFSYNC and only the existing unsupported-capability fallback; POSIX directory sync and Windows native file and directory sync preserve the established strict error contract.
+macOS file sync uses F_FULLFSYNC and only the unsupported-capability fallback; POSIX directory sync and Windows native file and directory sync preserve the established strict error contract.
 The implementation reuses native durability helpers on the pinned handles rather than reopening a canonical path to sync another generation.
-A small internal declaration can expose those existing native helpers without changing their bodies or ordinary call paths.
 
 If the digest name already exists, the writer admits that exact object and returns the existing reference only after matching its length, digest, complete typed value and context.
-Matching bytes and a visible name do not prove prior durability: this foundation always syncs that exact opened file generation and its directory before reporting durable reuse.
+Matching bytes and a visible name do not prove prior durability: this layer always syncs that exact opened file generation and its directory before reporting durable reuse.
 Windows writer-only marker, reuse and final-object opens request native read and write rights initially, admit that exact generation and fail closed if sync rights are unavailable.
 Readers retain read-only rights, reuse never changes contents or permissions, and no canonical pathname is reopened to acquire sync rights.
 A conflicting or redirected existing entry refuses without replacement.
@@ -99,7 +99,7 @@ It checks the source name's current native binding before an exclusive relative 
 After publication it opens the digest leaf without following links and requires its native device and inode, complete extent, raw SHA-256 and typed value to agree with the still-open owned temporary generation before file and directory sync can report a durable result.
 A substituted generation returns an error even when the substitute is a valid same-length record, and cannot supply a selected-root reference.
 Any leftover entry is unselected namespace work requiring admitted recovery or collection, not an admitted object.
-The foundation never unlinks a POSIX replacement based on a racy pathname identity check.
+The layer never unlinks a POSIX replacement based on a racy pathname identity check.
 An exclusive rename consumes its original source name itself; a no-replace hard-link fallback retains its private source link for admitted collection rather than performing an unsafe name-based unlink.
 On failure, uncertain private or digest names are retained without unlink or replacement, including a substituted sentinel; this API claims no atomic unlink-if-inode operation or protection against arbitrary same-user in-place mutation.
 
@@ -122,7 +122,7 @@ Creation requires a writer and a context for the scope directory; it checks owne
 It writes the header through an exclusive `.journal-stage-<nonce>` temporary, syncs it and publishes it without replacement; an existing generation is refused and never adopted.
 It then opens the final leaf with write rights, requires the same native object, a 64-byte extent and the exact header, syncs the leaf and then the journal directory.
 The leaf name becomes durable only after that directory sync; a crash before it can leave no leaf.
-A no-replace hard-link fallback leaves the stage link as a second name of the live generation, so later appends change both names; collection may unlink only that stage name, and a future repair must use a replacement inode when the link count is above one.
+A no-replace hard-link fallback leaves the stage link as a second name of the live generation, so later appends change both names; collection may unlink only that stage name.
 A returned file pins the journal directory and the leaf; on Windows the directory handle denies delete sharing while it lives.
 A writable file appends only at an end it admitted itself: its own creation or appends, or a scan from disk with no tail.
 A refused scan withdraws any end that the file admitted before it.
@@ -133,7 +133,7 @@ Read-only views open both handles without write rights and refuse append and syn
 The recovery journal scan and live membership join each open private scratch on their first indexed entry in the system temporary directory. POSIX unlinks the name before use, and Windows opens the file with delete-on-close. Scratch files are never selected by an owner root. Scratch I/O or validation failure refuses the observation.
 The native rollback proof reader opens the canonical image and WAL relative to a pinned table and large-chunk directory without following redirects. It measures and validates a borrowed stream on the same handle, then rechecks the names, extents and proof digests before returning. The WAL stream exposes only the certified prefix to its parser.
 For an empty anchor the reader rechecks image absence and reads the checked coordinate inventory and the one committed log prefix it selects for the member. It rechecks the inventory's full digest and the log's committed prefix digest on their pinned handles. It retains only the requested coordinate's history and leaves uncommitted bytes untouched.
-Tail truncation is not implemented, so a generation with a tail above the cut cannot be appended to in this build.
+There is no tail truncation, so a generation with a tail above the cut cannot be appended to.
 
 ## Canonical INACTIVE root
 
@@ -146,35 +146,8 @@ The root name becomes durable only after the root-directory sync.
 
 ## Publication boundary
 
-This initial API exposes native I/O facts and durable private artifacts only.
+This API exposes native I/O facts and durable private artifacts only.
 It has no generic canonical-root write or compare-and-swap method accepting an arbitrary parsed CommitOwnerRoot.
 Canonical INACTIVE installation must join the checked creation or ENABLE FEATURE decision, including its real manifest claim and exclusive writer ownership.
 The fixed-bytes, no-replace INACTIVE installer is the primitive that creation and ENABLE FEATURE call through the [bootstrap](COMMIT_OWNER_BOOTSTRAP.md), after their decision is durable and before their manifest claims the feature; calling it outside that decision is forbidden by the [recovery owner rules](COMMIT_GROUP_RECOVERY.md).
-ACTIVE or PENDING publication additionally requires fully admitted typed values, exact selected reference closure and complete replacement-plan authorization.
-Canonical publication APIs cannot use an optional callback that declares an unchecked root safe.
-Canonical publication requires the existing owner-transition and lifecycle ordering rules.
-Grouping stays unused while complete directory recovery and those authorizations are absent.
-
-## Failure checks
-
-Tests preserve the exact canonical-root bytes and unrelated sentinels through every rejected stage and malformed read.
-They exercise wrong scopes and roles, absent or conflicting namespace markers, object-directory aliases, reparse leaves, hard links, regular-file substitution and mismatching writer leases.
-Replacing a renamed root at its old spelling with a hard link to its original writer lock must still refuse because the retained root generation differs; failed acquisition and borrower destruction must release their native resources.
-A valid same-length different root or page under a claimed digest must fail the raw SHA binding independently of native format checksums.
-Sparse oversized files refuse from measured extent or fixed-header admission before a complete buffer is allocated.
-Native rename and replacement gates prove that reads stay on their opened generation and staging never follows a replaced directory name into foreign files.
-An independent native-inode substitution gate replaces a synced POSIX temporary leaf before publication, then requires refusal, no durable reference, unchanged selected-root bytes and an untouched unrelated sentinel.
-Crashes cover directory creation, marker file and name sync, object temporary write, file sync, no-replace publication and directory sync, with exact old or complete new immutable bytes afterward.
-A first directory-sync failure followed by exact-object reuse must perform the required sync before reporting durability.
-Inventory tests cover wrong kinds and lengths, a same-length different inventory under a claimed digest, a foreign expected context and sparse oversized ID inventories under an allocation guard.
-Journal tests cover exact creation syncs, refused re-creation, arrivals and substitutions during publication, symlinked and redirected names, read-only refusal, stale ends, invalid records, appends after a tail and fencing after an injected sync failure.
-Canonical-root tests cover installation, idempotent re-admission with fresh syncs, refusal of ACTIVE, foreign-scope and generation-two roots, identical and foreign arrivals and substitution.
-Crash children stop after the stage, leaf and directory syncs of journal creation and the temporary, root and directory syncs of installation, then require an absent name or the exact bytes; they model a process crash, while sync order is checked by observer counts.
-Journal append crash children stop after each decision and receipt append and sync, and after the inventory temporary, published file and directory syncs.
-The journal file's post-sync observer drives both sync stops. Append stops and inventory staging check the number of journal syncs already completed.
-Reopening against the original inventory finds only uncertified records beyond its original cut. A visible new inventory checks against the exact complete journal prefix and remains unselected under the canonical INACTIVE root.
-The coordinator recovery-input case checks a journal append during the native scan and verifies refusal before WAL discovery. The same case checks a later change in extent and a byte-identical replacement of the journal generation. Failed journal writes have review coverage only.
-Live-WAL discovery tests cover an append to an open WAL and, on POSIX, replacement of its canonical name during the scan. They also replace an already visited WAL while a later table is being scanned and require the final binding check to refuse it.
-Isolated omission controls target no-follow and native type admission, digest and measured-length checks, namespace scope, correct writer ownership and publication ordering.
-Pure identity checks distinguish equal low 64-bit IDs with different upper halves, and native Windows hard links and distinct files validate the full identity query.
-Native and GCC focused tests precede platform CI, including actual Windows sharing and reparse behavior; no local speed measurements are involved.
+There is no function that publishes an ACTIVE or PENDING root.

@@ -1,10 +1,8 @@
 # Feed slots and archives
 
-WATCH REPLICATION uses a separate in-memory history under the ordinary feed's memory budget, with the existing WAL captures, schema history and coordinate-index decisions.
-Starting capture on a table with existing history, collection and compaction use the existing version clock for live resume positions. The coordinate index still stores the collecting chunk's producing revision and time and the existing deletion floor.
-The replication stream adds no on-disk records or flags, and slot archives contain the existing ordinary feed history.
+Durable slots keep their positions in `chunkdb.slots` and their history in [feed archives](feed-archives.md). WATCH REPLICATION adds no files. It uses a separate in-memory history under the ordinary feed's memory budget, with the WAL captures, schema history and coordinate-index decisions.
 
-The CREATE SLOT and DROP SLOT epoch guard uses the existing 16-byte table epoch. Slot records have no per-creation receipt.
+The CREATE SLOT and DROP SLOT epoch guard uses the 16-byte table epoch. Slot records have no per-creation receipt.
 
 `chunkdb.slots` is at most 1 MiB, atomically replaced and file/directory synced in every durability mode:
 

@@ -68,7 +68,7 @@ PROMOTE TABLE name
 | `bytes(max)` | Uninterpreted bytes with at most max bytes |
 
 Reserved table names are `con`, `prn`, `aux`, `nul`, `com0` through `com9`, and `lpt0` through `lpt9`.
-CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `catalog`, which [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog) reserves; a table of that name made before keeps working but cannot be watched.
+CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `catalog`, which [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog) reserves.
 
 ## Returns
 
@@ -80,16 +80,12 @@ CREATE TABLE, ALTER TABLE ... RENAME TO and RESTORE TABLE also refuse the name `
 - SHOW TABLES returns accessible names in ascending order, including fenced tables.
 - DESCRIBE returns `table`, `version`, `columns`, `chunk`, `large`, `options`, `epoch`, `revision`, `dims`, and `chunk_columns`, followed by any of `checks`, `indexes`, and `fenced` in that order. Each check has `name` and `expression`. Each column map has `id`, `name`, `type`, `null`, `required`, and `default`. `default` is null for an omitted default and the string `COMMIT_TIME` for DEFAULT COMMIT_TIME.
   The options map has `durability_mode`, `checkpoint_updates`, `checkpoint_wal_bytes`, `wal_group_commit_updates`, `checkpoint_compression`, `var_max_chunk_bytes`, `feed_buffer_bytes`, and `slot_max_bytes`, followed by any of `follower` (true), `expire_column` and `max_disk_bytes`.
-- SHOW STATUS returns `version` (HELLO's `server_version`), `uptime_ms`, `read_only`, `directory`, `tables`, `fenced`, and `activation_pending`. The `directory` map contains `enabled`, `compat`, `ro_compat`, and `incompat`. Each `tables` entry has `name`, `state`, `reason`, and those same four feature fields, `role` (`primary` or `follower`), and `epoch`. Each `fenced` entry has `name` and `reason`.
-  Table states are `ok`, `fenced`, and `frozen`. The last state means a fence stopped the slot frontier. The separate `fenced` array lists tables whose feature metadata is unavailable.
-  With `--archive-dir` or `--archive-command`, SHOW STATUS includes `archive` with `mode` (`dir` or `command`), `last_seal_ms` (the last seal's capture time), `error` (null after a successful pass), `staged_bytes` (bytes waiting to ship), and `tables` (maps with `name`, seal `revision` and `time_bound_ms`). A positive time bound certifies WAL commit times strictly below it. Zero means the seal certifies only the revision.
-
-  The final `applied_catalog` field is the saved [APPLY CATALOG](../feed/apply.md#apply-catalog) position or null.
-- SHOW APPLIED CATALOG requires REPLICATION and returns the saved `{epoch, revision}` on the exclusive writer. It returns null before the first apply and on read-only or shared servers.
+- [SHOW STATUS](show-status.md) returns a map of the server's state, its recorded features and its fenced tables.
+- SHOW APPLIED CATALOG requires REPLICATION and returns the saved `{epoch, revision}` on the writer. It returns null before the first apply and on read-only servers.
 - PROMOTE TABLE returns `table`, the new `epoch`, the previous `parent_epoch`, and the `fork_revision` through which the follower had applied.
 
 The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
-The frontier can include terminal gaps from abandoned reservations and recovery.
+Revisions can have gaps.
 Read-only servers return null for revision because they cannot establish the writer's completed frontier.
 DESCRIBE of a fenced table with available metadata also returns null for revision.
 The `dims` field is 2 or 3 and determines coordinate and geometry tuple lengths.
@@ -99,6 +95,7 @@ The `chunk_columns` list uses the same column-description maps as `columns`.
 
 Each column domain permits at most 1024 columns and 65535 fixed-width value bits per row. A table needs at least one fixed-width block column.
 A table has at most 64 checks; a check's condition has at most 16384 bytes and the limits of a WHERE condition.
+A table has at most 65536 schema versions. Each change of its columns or checks takes one.
 Text and bytes maxima range from 1 through 16777216 bytes.
 The variable-value budget counts 12 bytes plus payload for each stored text or bytes value in either domain. NULL and a nonnullable empty value add nothing to that budget.
 The var_max_chunk_bytes option ranges from 13 through 67108864 bytes.

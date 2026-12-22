@@ -23,7 +23,7 @@ An ordinary renamed table records the name floor as SWAP TABLES does, above ever
 An IF VERSION write with a version read from an earlier table of the name is refused; read the chunk again first.
 Revisions used as positions keep their stored values after SWAP TABLES, RENAME TO and RESTORE TABLE: SCAN CHUNKS SINCE, feed and slot positions, lineage fork revisions and the catalog revision.
 It waits for running statements and backups on the table and makes their acknowledged writes durable first.
-CANCEL, KILL CONNECTION or a statement timeout can stop it before the decision that publishes the grant journal and records the name floor.
+CANCEL, KILL CONNECTION or a statement timeout can stop it before it commits to the new name.
 A transaction that used the table reports `CONFLICT reason=table_changed` if RENAME wins admission before its COMMIT. An admitted COMMIT keeps its leases until it returns.
 Watches end with INTERNAL `watched table was renamed; watch it again`.
 A consumer watches the new name and resumes in the same epoch; slots keep their positions.
@@ -36,9 +36,8 @@ RENAME TO is not taken inside [MIGRATE](../migrations/migrate.md).
 SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 
 DROP TABLE and RENAME TO update grants in an existing users file even when the server runs with `--auth none`.
-The grant journal holds both the old and new users files up to the usual 64 MiB users-file limit per image.
-If the resulting users file would exceed that limit, the statement is refused before the directory move.
+If the users file would grow past its 64 MiB limit, the statement is refused and the table keeps its name and grants.
+
+On a server that receives [APPLY CATALOG](../feed/apply.md#apply-catalog), a drop or rename it applies leaves the grants of that server on their names.
 
 [Table reference index](../TABLES.md)
-
-APPLY CATALOG drops and renames keep receiver grants attached to their existing names.

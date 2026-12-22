@@ -29,6 +29,6 @@ Named migrations record one or more metadata steps and their completion together
 
 WATCH streams committed changes in revision order; slot watches deliver only durable changes.
 A multi-table backup takes one common cut and records each copied table's completed revision.
-SHOW METRICS returns authenticated Prometheus text.
+SHOW METRICS returns Prometheus text to a user with MONITOR or ADMIN on `*`.
 
 See [CQL reference](CQL.md), [Transactions](TRANSACTIONS.md), [Change feed](CHANGE_FEED.md), and [Durability](DURABILITY_CONTRACT.md).

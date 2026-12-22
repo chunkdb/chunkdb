@@ -29,21 +29,7 @@ See [User statements](reference/users/user-statements.md) for creation, password
 
 ## Rotate a password
 
-A user can hold two verifiers, so clients move to a new password while the old one still logs in:
-
-```cql
-ALTER USER bot ADD VERIFIER $1
-ALTER USER bot DROP OLD VERIFIER
-```
-
-Compute the new verifier with the salt and iteration count of the current one.
-They are the `<iterations>:<salt>` part of the current verifier text, and a login as the user receives them as `i=` and `s=` in the SCRAM server-first message.
-In chunkdb-js, `scramVerifier(password, { salt, iterations })` with the decoded salt bytes computes such a verifier.
-chunk-cli PASSWORD forms and chunkdb-go `ComputeVerifier` pick a new salt, so their verifiers fit VERIFIER but not ADD VERIFIER.
-After ADD VERIFIER both passwords log in.
-Move every client to the new password, then run DROP OLD VERIFIER; from then on only the new password logs in.
-Connections logged in with the old password stay open.
-SHOW USERS reports `verifiers = 2` while a user has two, and the audit log records `change` on each `alter_user` line, so an added verifier stays visible.
+A user can have two passwords for a while, so clients move to the new one while the old one still logs in. See [Rotate a password](reference/users/password-rotation.md).
 
 ## Rights
 
@@ -65,53 +51,23 @@ BACKUP permits BACKUP TO and BACKUP STREAM. It also permits RESTORE TABLE under 
 
 REPLICATION permits [WATCH table REPLICATION](reference/feed/watch-replication.md#watch-replication), [APPLY](reference/feed/apply.md#apply), [APPLY GROUP](reference/feed/apply.md#apply-group), [APPLY CATALOG](reference/feed/apply.md#apply-catalog), and SHOW APPLIED CATALOG. Creating a follower also requires the regular CREATE TABLE right.
 
-| Statement | Required right |
-| --- | --- |
-| GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, ordinary WATCH | READ on the table |
-| SHOW TABLE STATS | READ on the table, or MONITOR |
-| WATCH SLOT on a slot another user owns | READ on the table and ADMIN on `*` |
-| SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, SET or DELETE over AREA or BLOCKS | WRITE on the table |
-| ALTER TABLE, DROP TABLE, RECOVER TABLE, PROMOTE TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
-| CREATE TABLE | ADMIN on the name, on a matching prefix or on `*`. WITH follower also needs REPLICATION |
-| APPLY, APPLY GROUP | REPLICATION |
-| REPLICATION HELLO, FETCH, VOTE and APPEND | [Roster credentials and a channel-bound login](protocol/replication-group.md) for admission, then an admitted peer session |
-| WATCH table REPLICATION | REPLICATION on `*` for the life of the watch |
-| SWAP TABLES | ADMIN on both tables |
-| ALTER TABLE ... RENAME TO | ADMIN on the table, and on the new name, a matching prefix or `*` |
-| SHOW METRICS, SHOW STATUS, SHOW REPLICATION GROUP | MONITOR, or ADMIN on `*` |
-| WATCH CATALOG | MONITOR or ADMIN on `*`. User records and slot owners also need MANAGES USERS. |
-| RELOAD TLS, ENABLE FEATURE, ALTER REPLICATION GROUP | ADMIN on `*` |
-| FLUSH WAL | WRITE or ADMIN on a table, a prefix or `*` |
-| SHOW TABLES | None; results include accessible tables only |
-| SHOW SLOTS | None for an unscoped listing, which includes accessible tables only. SHOW SLOTS ON needs READ on that table. MONITOR can list slots on any table. |
-| SHOW CONNECTIONS | None for your own connections. MONITOR or ADMIN on `*` lists every connection. |
-| CANCEL, KILL CONNECTION | None for your own connections. ADMIN on `*` can control any connection. Missing or unauthorized targets return false. |
-| APPLY CATALOG, SHOW APPLIED CATALOG | REPLICATION |
-| SHOW MIGRATIONS | None. Every step of a returned record must be within your rights. MANAGES USERS also reveals who applied it. |
-| ACK, UNWATCH, WATCH AREA | ACK requires a slot watch, UNWATCH an open watch, and WATCH AREA an ordinary table watch without a slot. |
-| PING | None |
-| User management, SHOW USERS, GRANT, REVOKE | MANAGES USERS |
-| BACKUP TO, BACKUP STREAM | BACKUP, or MANAGES USERS |
-| RESTORE TABLE | MANAGES USERS, ADMIN on `*`, or BACKUP and ADMIN on the new name |
-| MIGRATE | The inner statement's rights |
-| CHECK TABLE | ADMIN on the table, or MONITOR |
+MANAGES USERS permits user management, SHOW USERS, GRANT and REVOKE. It also permits backups and restores.
+You can change your own password without it.
 
-Changing your own password is the exception to the user-management requirement.
-A table with no rights for your user appears absent with NO_TABLE in statements that require an existing table. CREATE TABLE, the destination of RENAME TO, and RESTORE TABLE check the right to use the name and can return PERMISSION_DENIED even when that name is absent.
-Missing rights otherwise produce PERMISSION_DENIED.
+[Rights by statement](reference/users/rights.md) lists the right each statement needs, what a refusal looks like, and what happens to open connections and watches when rights change.
+A change of rights applies to open connections at once. Dropping a user ends its connections. A changed password leaves open connections and watches as they are.
 
-Rights changes affect existing connections immediately. A right belongs to the table a statement uses: when another table takes the name while a statement starts, the right is checked again for that table.
+Replaying a migration needs the rights of the change it recorded. To replay migrations that drop tables, use ADMIN on `*`, because dropping a table removes its table-specific grants.
 
-Losing READ on a table or the wildcard ADMIN required for another user's slot ends that watch with best-effort `NO_TABLE reason=watch_access_lost`. A replication watch requires only REPLICATION on `*`. Losing it ends the watch with best-effort `PERMISSION_DENIED reason=watch_access_lost`. The connection closes in both cases.
+## Limit a user
 
-Pushes not yet written to the socket are dropped; a push already partly written, or a socket that cannot take more, closes the connection without the error.
-An ACK the server processes after the change is applied is refused; one processed at the same moment may still be accepted.
-Dropping a user ends its connections: an open watch ends at once with a best-effort `AUTH_REQUIRED reason=user_dropped`, any other connection receives it on its next statement, and the connection closes.
-Connections of a dropped user never get the rights of a user created again under the same name, nor change its password.
-A slot belongs to the user named as its owner, matched by name; DROP USER leaves slots unchanged, so a dropped owner's slot can be attached only with ADMIN on `*` until a user of that name exists again.
-Changing a user's password, by the user or an administrator, does not end that user's open connections or watches.
+A user can have a limit on open connections and on statements per second:
 
-Migration replay checks current rights before returning `skipped` or `MIGRATION_MISMATCH`. A record outside those rights returns PERMISSION_DENIED. To replay migrations that drop tables, use ADMIN on `*` because dropping a table removes its exact grants.
+```cql
+ALTER USER bot LIMIT max_connections = 4, statements_per_sec = 200
+```
+
+Zero, the default, turns a limit off. A login or statement over a limit returns `RATE_LIMITED` with `retry_after_ms`. See [User statements](reference/users/user-statements.md).
 
 ## Channel binding
 
@@ -137,7 +93,6 @@ The users file permits owner-only access: mode 0600 on Linux/macOS and a protect
 
 A writer tightens existing users-file permissions at startup. A read-only server leaves them unchanged and logs a warning if others have access.
 
-Failure to obtain operating-system randomness is an error.
 Passwords use exact UTF-8 bytes without normalization.
 The last user with MANAGES USERS cannot lose that permission or be dropped.
 

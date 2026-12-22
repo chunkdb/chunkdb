@@ -1,7 +1,7 @@
 # Event journal
 
 chunkdb keeps the current state and a bounded change feed; a durable slot lets your application copy every committed change into a journal in its own store.
-The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/examples/journal/main.go) is a runnable implementation of the collection and resume steps.
+The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/v2/examples/journal/main.go) is a runnable implementation of the collection and resume steps.
 
 ## Collect changes
 
@@ -101,7 +101,7 @@ Resume with `WATCH journal_demo SLOT 'journal' AFTER epoch revision` using the l
 Remove an incomplete last entry; it was never acknowledged, so the slot delivers it again.
 
 - `resync`: the history after your position is unavailable, for example after the table was recreated; start a new segment from a base snapshot.
-- `SLOT_LOST`: the collector fell behind, or a projected column was dropped (`reason=schema_filter`); follow Retention.
+- `SLOT_LOST`: the collector fell behind, a projected column was dropped (`schema_filter`), or the slot was dropped while it was watched; follow [Retention](#retention).
 - `SLOT_BUSY`: another collector, or the connection of the crashed one, holds the slot; stop it or watch with TAKEOVER.
 - `NO_TABLE` can mean a dropped table or loss of READ access.
 

@@ -5,8 +5,7 @@ The WAL frames and live WATCH event carry the user supplied in the push.
 APPLY needs REPLICATION and is refused inside a transaction and on a `--read-only` server.
 The application supplies `$1` as the RESP3 bytes of a `replication`, `schema`, `collect`, `compact` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. An application can obtain these pushes from [WATCH REPLICATION](watch-replication.md#watch-replication). APPLY rejects `resync` pushes. The application must stop at a gap before applying later pushes.
 A `replication` push is `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`, with a null `tag`.
-APPLY accepts the nine-field single-table form with `txn_tables` omitted.
-With a null `txn`, `txn_tables` must be null, omitted or an array containing only the name of the follower selected by `epoch`.
+With a null `txn`, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.
 With a `txn`, `txn_tables` holds the transaction's `[table, epoch]` pairs, including the push's own epoch. APPLY takes such a push only when it is the whole transaction. A transaction over several tables goes through [APPLY GROUP](#apply-group).
 Each chunk is `[cx, cy(, cz), version, kind, data]` with `version` equal to `revision`.
 Kind `form` carries the chunk's form after the commit, or null when the commit left it empty; kind `rows` carries `[blocks, chunk_row]`, each block `[x, y(, z), row]` with the row's values in column order as bulk strings in their [parameter encoding](../../protocol/parameters.md#parameters), null for NULL, or null for a deleted block, and `chunk_row` the chunk columns the same way, or null when unchanged.
@@ -50,7 +49,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | INVALID_ARGUMENT `reason=group_required` | APPLY received one part of a transaction that changed several tables. |
 | INVALID_ARGUMENT `reason=group_incomplete` | APPLY GROUP lacks the push of a declared table that this directory holds. |
 | INVALID_ARGUMENT `reason=group_position` | One follower of the transaction already passed its revision and another did not. |
-| INVALID_ARGUMENT `reason=apply` | A chunk's version is not the push's revision, a form does not carry its revision and commit time, a row has the wrong number of values, or a block lies in another chunk. |
+| INVALID_ARGUMENT `reason=apply` | A schema push names a version the follower has with another history, a chunk's version is not the push's revision, a form does not carry its revision and commit time, a row has the wrong number of values, or a block lies in another chunk. |
 | INVALID_ARGUMENT `reason=not_follower` | The table of that epoch is not a follower. |
 | NO_TABLE | No table has the push's epoch. |
 | PERMISSION_DENIED | You lack REPLICATION. |
@@ -64,7 +63,7 @@ A validation failure leaves the follower unchanged. Retry a confirmed rollback w
 
 `WATCH t REPLICATION` sends one `replication` push per commit, including transactions that read several tables and write several chunks of `t`. Pass that push unchanged as the binary parameter of `APPLY GROUP $1`. Use `APPLY $1` for progress, schema, collection and compaction.
 
-A transaction that changed several tables sends one push per table with the same `txn` and `txn_tables`. Collect the push of each listed epoch from the tables' streams and send them in one statement, such as `APPLY GROUP $1 $2`, in any order. The followers are found by epoch, so their local names can differ. All of them take their source revisions together or none does, also after a crash. The commit is durable in every mode. It needs `commit_groups`, an exclusive writer and WAL archiving off. Follower pushes keep the source's `txn` and `txn_tables`, while SHOW STATUS counts the follower directory's own group decisions.
+A transaction that changed several tables sends one push per table with the same `txn` and `txn_tables`. Collect the push of each listed epoch from the tables' streams and send them in one statement, such as `APPLY GROUP $1 $2`, in any order. The followers are found by epoch, so their local names can differ. All of them take their source revisions together or none does, also after a crash. The commit is durable in every mode. It needs `commit_groups` and WAL archiving off. Follower pushes keep the source's `txn` and `txn_tables`, while SHOW STATUS counts the follower directory's own group decisions.
 
 The receiver checks the pushes against `txn_tables`. A declared table that this directory holds and the statement leaves out is refused with `reason=group_incomplete`. Leave a push out only for a table that you do not mirror or that the source dropped before you received it, and apply the [catalog](#apply-catalog) drop first. A push whose epoch no table has returns NO_TABLE, which means the catalog stream is behind.
 
@@ -76,10 +75,10 @@ The reply is `applied` once all chunks are durable, or `skipped` if every follow
 
 ## APPLY CATALOG
 
-`APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](watch-catalog.md#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. The value limit also applies to bootstrap and resync snapshots. Increasing the byte limit does not make a snapshot above the value limit applicable. APPLY CATALOG needs REPLICATION and an exclusive writer with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
+`APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](watch-catalog.md#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. The value limit also applies to bootstrap and resync snapshots. Increasing the byte limit does not make a snapshot above the value limit applicable. APPLY CATALOG needs REPLICATION and a writable server with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
 An existing directory can add a missing feature with [ENABLE FEATURE](../tables/feature-activation.md). Restart after enabling `catalog_revision` to start its durable WATCH CATALOG clock.
 
-Send a `snapshot` to initialize a receiver or start a different catalog epoch. Send later deltas and progress in stream order. Gaps between revisions are allowed, and every catalog push requires the string marker. A boolean-only push is refused because it cannot distinguish a delta from an incomplete snapshot. On `resync`, send the complete snapshot that follows. If it is marked `incomplete`, watch again for a complete snapshot.
+Send a `snapshot` to initialize a receiver or start a different catalog epoch. Send later deltas and progress in stream order. Gaps between revisions are allowed, and every catalog push requires the string marker. On `resync`, send the complete snapshot that follows. If it is marked `incomplete`, watch again for a complete snapshot.
 
 - A table create makes an empty follower with the primary's epoch, block and chunk columns, geometry, checks and table options. An unfollowed epoch in an `alter` can also create a follower. Creation requires the `feed_slots` feature and options that agree with the receiver's explicit flags. For schema versions above 1, creation uses the two binary schema areas in the descriptor to preserve the primary's schema history. A descriptor missing that history receives INVALID_ARGUMENT with reason `catalog_seed_required`.
 - A table drop removes a follower of that name. A drop and create of the same epoch move the existing follower, as does a swap expressed by the two table alters. The epoch and data move together.
@@ -87,7 +86,15 @@ Send a `snapshot` to initialize a receiver or start a different catalog epoch. S
 - Before changing names or saving the position, replay checks immutable geometry and, at the same schema version, column and CHECK descriptors for each matching epoch. It also checks filesystem destinations that the replay plan does not vacate.
 - An alter at the same name and epoch leaves the follower's schema and options in place. User, grant, slot and index changes leave local state in place. Replay keeps grants attached to their local names.
 
-The response is the saved `{epoch, revision}`. A push at or below the saved revision in the same epoch returns the saved position. Use `SHOW APPLIED CATALOG` with REPLICATION to retrieve it after reconnecting to the exclusive writer. That query returns null before the first successful apply and on read-only and shared servers. SHOW STATUS also includes it under `applied_catalog`. Use the position in `WATCH CATALOG AFTER epoch revision` on the primary. If APPLY CATALOG fails, stop forwarding later pushes and resume from the stored position. Changes before the failure may already be visible and replay keeps matching epochs.
+The response is the saved `{epoch, revision}`. A push at or below the saved revision in the same epoch returns the saved position. Use `SHOW APPLIED CATALOG` with REPLICATION to retrieve it after reconnecting. That query returns null before the first successful apply and on read-only servers. SHOW STATUS also includes it under `applied_catalog`. Use the position in `WATCH CATALOG AFTER epoch revision` on the primary. If APPLY CATALOG fails, stop forwarding later pushes and resume from the stored position. Changes before the failure may already be visible and replay keeps matching epochs.
+
+| APPLY CATALOG error | When |
+| --- | --- |
+| INVALID_ARGUMENT `reason=catalog_conflict` | A desired name holds a local writable table or another follower epoch, or the geometry, columns or checks of a matching epoch differ. |
+| INVALID_ARGUMENT `reason=catalog_seed_required` | A table above schema version 1 comes without its schema history. |
+| INVALID_ARGUMENT `reason=catalog_snapshot_required` | The push is marked `incomplete`, or a delta or progress arrives before a snapshot of its epoch was applied. |
+| INVALID_ARGUMENT `reason=feature_disabled` | The directory lacks the feature named in `feature`: `catalog_revision`, `catalog_apply` or `feed_slots`. |
+| TABLE_EXISTS | A path the plan needs under the data directory is occupied. |
 
 Catalog replay sets up tables for an independent table replication stream, which owns commits, schema changes, collection and compaction. A follower created at a later schema version accepts commits from that version on. Before you apply a drop, apply what you hold from the dropped table's stream. A rename ends the table's watches: watch the new name, confirm that no commit was missed, and send a `progress` push with the new watch's starting position.
 

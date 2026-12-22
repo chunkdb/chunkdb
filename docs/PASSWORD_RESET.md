@@ -32,11 +32,17 @@ PONG
 ## Downloaded server
 
 ```sh
-printf 'choose-a-new-private-password\n' > ./new.password
+(umask 077; printf 'choose-a-new-private-password\n' > ./new.password)
 ./chunkdb_admin --data-dir ./data reset-password admin --password-file ./new.password
 ```
 
+```output
+password of admin reset
+```
+
 Restart your server and connect with the new password.
+The first line of the file is the password. An unknown user is an error.
+Rights and limits stay as they are.
 The reset leaves the user one password: a verifier added with ADD VERIFIER is removed.
 The tool must have permission to write the data directory.
 It refuses a backup directory; restore the backup with `chunkdb_restore` first.

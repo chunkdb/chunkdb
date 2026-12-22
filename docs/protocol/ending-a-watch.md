@@ -6,6 +6,6 @@ DROP TABLE ends a non-slot table watch with `NO_TABLE reason=watch_table_dropped
 
 Reconnect with the saved epoch and revision. After a rename or swap, check which table the name now identifies and handle `resync` if the position cannot continue.
 
-Losing READ on the table ends an ordinary or slot watch with a best-effort `NO_TABLE reason=watch_access_lost`. The same reply ends a watch of another user's slot after loss of ADMIN on `*`. An open replication watch loses access with best-effort `PERMISSION_DENIED reason=watch_access_lost right=REPLICATION table=*`. A dropped user receives a best-effort `AUTH_REQUIRED reason=user_dropped`. See [users](../USERS.md#rights).
+Losing READ on the table ends an ordinary or slot watch with a best-effort `NO_TABLE reason=watch_access_lost`. The same reply ends a watch of another user's slot after loss of ADMIN on `*`. A catalog watch ends with `PERMISSION_DENIED reason=watch_access_lost` when its user loses MONITOR and ADMIN on `*`, or MANAGES USERS when it shows users. An open replication watch loses access with best-effort `PERMISSION_DENIED reason=watch_access_lost right=REPLICATION table=*`. A dropped user receives a best-effort `AUTH_REQUIRED reason=user_dropped`. See [users](../USERS.md#rights).
 
 See [change feed](../CHANGE_FEED.md) for catch-up, resync, retention and consumer recovery.

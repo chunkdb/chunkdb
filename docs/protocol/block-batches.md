@@ -13,4 +13,4 @@ It returns the destination chunk's version as SET CHUNK does, or null for a succ
 An IF clause that refuses the write returns `VERSION_MISMATCH current=<version>`, with current zero for a never-written chunk.
 Inside a transaction, cancellation or a statement timeout before the decision leaves the read set, staged writes, and staged message as they were.
 
-The `block_batches` feature permits [GET BLOCKS with a point list](#block-batches) and [SET CHUNK BLOCKS](../reference/chunks/block-edits.md#edit-several-blocks-in-one-chunk).
+The `block_batches` feature permits GET BLOCKS with a point list and [SET CHUNK BLOCKS](../reference/chunks/block-edits.md#edit-several-blocks-in-one-chunk).

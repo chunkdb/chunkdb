@@ -1,7 +1,6 @@
 # Catalog revision
 
-WATCH CATALOG names each catalog state with an epoch and a revision (#146).
-This note makes them survive restarts, so a consumer such as APPLY CATALOG can resume from its last revision instead of reading the whole catalog again.
+WATCH CATALOG names each catalog state with an epoch and a revision, and the server keeps both across restarts. A consumer such as APPLY CATALOG can resume from its last revision instead of reading the whole catalog again.
 
 ## Rule
 
@@ -39,7 +38,7 @@ Writer recovery marks the record in progress before resolving a pending DROP TAB
 A complete record with the same startup digest keeps its revision.
 An in-progress record or a changed digest moves the clock past the stored revision.
 The digest covers the user records and the server defaults for feed and slot byte limits, which can change across starts without a catalog statement.
-The digest starts with `slot_areas`, `watch_channel`, and `catalog_complete_snapshot` concatenated in that order. These prefixes invalidate positions recorded before the slot filter map gained `areas` and `channels` or before the wire marker distinguished complete table topology from an incomplete inventory.
+The digest starts with `slot_areas`, `watch_channel`, and `catalog_complete_snapshot` concatenated in that order. A build that changes the shape of catalog records changes these prefixes, so an older saved position is not continued.
 A mark keeps the last recorded digest, and complete writes read the users before taking the clock lock because a user statement can hold the registry lock while it marks.
 Startup leaves the record alone, so the first catalog statement must persist a mark if the record on disk is complete, even when the clock has advanced past it.
 No record, or one that cannot be read: a new random epoch at revision 0. Consumers of the old epoch read the whole catalog again.
@@ -52,7 +51,7 @@ After a restart the history is empty: only a consumer at the current revision co
 
 ## Modes
 
-Without `catalog_revision` the clock is in memory with a random epoch per process, as in #286.
+Without `catalog_revision` the clock is in memory with a random epoch per process.
 WATCH CATALOG is refused on read-only and shared servers.
 ENABLE FEATURE 'catalog_revision' takes effect at the next start, and the first mark or whole-catalog read then records the new epoch.
 With `catalog_revision` enabled, a shared writer marks the record before its first catalog decision if it found the record unmarked and leaves it marked for the next exclusive writer.
@@ -76,9 +75,3 @@ A crash at any point leaves a complete record whose revision names the state on 
 
 Catalog statements write the record once or twice (two syncs); plain reads and writes do not touch the clock.
 `chunkdb_verify` checks the record and reports a damaged one as a warning, since the next writer start replaces it.
-
-## Tests
-
-`catalog_feed` covers stops around decisions, shared mode, damaged and missing records, AFTER against history and epochs, progress, and restarts with changed defaults.
-`catalog_revision_crash` covers crashes before and after the revision is written, including the first catalog statement after an authentication mode change.
-`feed_watch`: a consumer resumes over the server after a restart.

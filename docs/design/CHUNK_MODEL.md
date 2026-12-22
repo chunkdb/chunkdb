@@ -1,6 +1,6 @@
 # Chunk model
 
-`chunk_model` is a [storage feature](../storage-format/feature-flags.md). Clients learn the geometry and chunk columns from DESCRIBE. The [HELLO capabilities](../protocol/hello-features.md) separately identify supported operations.
+Every table of the server uses this model. `chunk_model` is a [storage feature](../storage-format/feature-flags.md). Clients learn the geometry and chunk columns from DESCRIBE. The [HELLO capabilities](../protocol/hello-features.md) separately identify supported operations.
 
 ## Geometry and schema
 
@@ -103,7 +103,7 @@ An ordinary block write changes the table snapshot generation without changing t
 Read-only scans and area reads admit all artifacts once, then refresh only coordinates recorded by the writer's volatile change ring inside its snapshot publication bracket.
 WAL flushes and repairs, full-chunk writes, transactions and checkpoints record their coordinates before changing artifacts, including new coordinates and empty states; repeated coordinates are loaded only once per refresh.
 The ring is bounded to 4096 entries and belongs to one writer session; a reader without a complete retained interval, after a restart, or across table-wide compaction performs full artifact admission instead.
-Older writers without a change ring remain readable through full admission; the ring supplies candidates, never data, commit decisions or retained deletion authority.
+Without a usable ring the reader admits all artifacts again; the ring supplies candidates, never data, commit decisions or retained deletion authority.
 Changed artifacts pass the same path and header validation as initial admission.
 When the inventory generation changes, changed coordinates take their retained boundaries from a newly admitted inventory; a tombstone is published inside its checkpoint's recorded bracket, and compaction records a table-wide invalidation.
 Producing revision and population copied under the locks of point-cache entries admitted at the same generation preserve their existing cache authority until the generation changes.
@@ -157,7 +157,6 @@ A durable pending inventory decision precedes every shard replacement.
 Before that decision, each shard's filtered replacement is written and synced under its owned staging name.
 Every staged image's parent directory is synced before the pending inventory decision can name it.
 Each pending inventory entry binds the old committed cut, exact replacement length and SHA-256 digest of every replacement file byte.
-The existing streaming SHA-256 implementation supplies this binding without adding a dependency.
 Whole-file CRCs cannot identify replacement content when complete headers and records already contain trailing CRCs, because valid equal-length files may share a fixed residue.
 That decision publishes the cumulative refusal floor before any deletion disappears, and pending compaction fences read-only opening until recovery completes it.
 Recovery accepts an installed replacement only when its exact length, SHA-256 digest and complete record validation match the pending entry; otherwise it redoes that shard from its checked staged image.
@@ -200,23 +199,8 @@ Different epochs, positions below retained history, unissued future positions an
 
 ## Durable slot filters
 
-The checked `CKSL` record uses format tag 4, a table dimensionality byte of 2 or 3 at offset 6, and header flags at offset 7. Header flag `0x1` enables the filtered record format. Header flag `0x2` requires `0x1` and adds a one-byte area count (1 through 64) to each slot with areas. Without `0x2`, an area filter stores one area. Header flag `0x4` adds the partition count and, for multiple partitions, their positions and flags after the owner field.
+The checked `CKSL` record uses format tag 4, a table dimensionality byte of 2 or 3 at offset 6, and header flags at offset 7. Header flag `0x1` enables the filtered record format. Header flag `0x2` requires `0x1` and adds a one-byte area count (1 through 64) to each slot with areas. Without `0x2`, an area filter stores one area. Header flag `0x4` adds the partition count and, for multiple partitions, their positions and flags after the owner field. Header flag `0x8` adds the channel list to each slot.
 Slot flag `0x40` records an owner. Slot flag `0x80` marks a slot that needs resync after restore, SWAP TABLES or quarantine. A partitioned slot sets it whenever any partition needs resync. A lost slot cannot carry `0x80`.
 The epoch, durable watermark, slot count, per-slot flags and projection IDs retain their checked meanings, and an AREA stores signed little-endian first coordinates followed by last coordinates for every active axis.
 Every AREA must match the record dimensionality, have ordered endpoints on all active axes, and have zero inactive coordinates; decoding with a known table dimensionality refuses a mismatch before returning records.
-The complete CRC, slot and byte limits are checked before publication, truncated or malformed records are refused without mutation, and earlier record tags require explicit recreation rather than a dimensionality fallback.
-
-## Validation
-
-Tests cover negative boundaries, coordinate extremes, dimension mismatches, x-fastest indexing, checked products and canonical path round trips.
-Format tests cover every truncated boundary, corrupt identity or checksum, reserved field, directory overlap, unknown section and unknown fixed type between known neighbours.
-Crash tests interrupt index publication, tombstone sync, image removal, archive-base publication, WAL rename, intent repair, compaction, backup and restore.
-Concurrency tests pin collection against writes, scans, schema changes and backup with deterministic hooks.
-Clients and CLI gain matching dimension-aware forms, metadata, version and unknown-section fixtures before the server switches the public format.
-Separate server-side budget windows measure timestamp bookkeeping, coordinate width, membership transitions, sectioned encoding and metadata against ordinary requests.
-
-## Measurements
-
-The cost of `commit_time_ms` was measured on its own: main d900641 against the same source built with `CHUNKDB_BENCH_CONSTANT_COMMIT_TIME`, 15 paired runs per profile on Linux (AMD Ryzen 5 4600H, ext4).
-Recording the commit time costs 0.8-1.3% in the relaxed profile (world 57,366 -> 56,643 req/s, canvas 49,891 -> 49,384, simulation 50,804 -> 50,265) and is within noise under fsync-wal; no scenario comes near the 5% budget.
-Raw report and setup: [comparison](../../bench/artifacts/manual-runs/commit-time-20261118-linux-comparison.md), [conditions](../../bench/artifacts/manual-runs/commit-time-20261118-linux-metadata.txt).
+The complete CRC, slot and byte limits are checked before publication, truncated or malformed records are refused without mutation, and another format tag is refused.

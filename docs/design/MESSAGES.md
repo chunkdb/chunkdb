@@ -1,11 +1,11 @@
 # Application messages
 
-A write or transaction can publish an application message that the change feed delivers in the same commit as its data ([#156](https://github.com/chunkdb/chunkdb/issues/156)).
+A write or transaction can publish an application message that the change feed delivers in the same commit as its data. The server implements this for every table with the `messages` feature.
 The supported forms are in [Blocks](../reference/blocks/publish.md#publish), [Protocol](../protocol/messages.md#messages) and [Storage format](../storage-format/wal-tlvs.md).
 
 ## Statement
 
-SET BLOCK and DELETE BLOCK accept `PUBLISH 'channel' message` after any IF and RETURNING clauses. Each SET CHUNK form accepts it after any IF clause. TAG and then ID can follow it.
+SET BLOCK and DELETE BLOCK accept `PUBLISH 'channel' message` after any IF and RETURNING clauses. Each SET CHUNK form accepts it after any IF clause. TAG and then ID can follow it. Area writes and SET CHUNKS take no PUBLISH, so run them in a transaction with a write that does.
 
 The channel is a quoted literal of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`, checked when the statement parses.
 The message is a text or bytes literal or a `$n` parameter frame of 0 to 16384 bytes, `limits.max_message_bytes` in HELLO; NULL is refused.
@@ -56,5 +56,5 @@ HELLO lists `messages` for publishing and `watch_channel` for filtering.
 
 ## Cost
 
-A write without PUBLISH writes the same frame bytes as before and does no new work but reading one thread-local pointer.
+A write without PUBLISH adds no bytes to its frame and reads one thread-local pointer.
 Channel matching runs on the watch readers. Ordinary watches with the same channel set and other filters share the ring projection and its encoded frame.

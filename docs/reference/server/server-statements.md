@@ -21,10 +21,13 @@ KILL CONNECTION id
 
 ## Returns
 
-- PING: `PONG`. A pipeline receives one reply per command in request order until the connection closes. Small replies, including block command replies, can arrive together. See [protocol framing](../../protocol/reply-encoding.md#pipelined-replies).
-- FLUSH WAL: `OK` after every write acknowledged before its arrival is durable.
-- A failed FLUSH WAL sync reports `OUTCOME_UNKNOWN stage=barrier_sync` and the affected table. Later barriers report the fence until RECOVER TABLE or a writer restart runs recovery. FLUSH WAL still attempts the other tables.
-- SHOW REPLICATION GROUP reports the local membership state. ALTER REPLICATION GROUP returns `OK` after the membership change commits. See [Replication group protocol](../../protocol/replication-group.md) for reply fields, errors and the statements that peers use.
-- See [Manual promotion](../tables/manual-promotion.md) for PROMOTE TABLE.
+- PING: `PONG`. A pipeline receives one reply per command in request order until the connection closes. See [protocol framing](../../protocol/reply-encoding.md#pipelined-replies).
+- FLUSH WAL: `OK` after every write acknowledged before its arrival is durable. It needs WRITE or higher in at least one grant. A failed sync returns `OUTCOME_UNKNOWN stage=barrier_sync` with the affected `table`, after the other tables were attempted. Later barriers report the fence until RECOVER TABLE or a writer restart. See [Make earlier writes durable](../../durability/flush-wal.md).
+- SHOW METRICS: Prometheus text. See [SHOW METRICS](metrics.md).
+- SHOW REPLICATION GROUP: the local membership state. ALTER REPLICATION GROUP returns `OK` after the membership change commits. See [Replication group membership](replication-group.md) for use and [Replication group protocol](../../protocol/replication-group.md) for reply fields and errors.
+- BACKUP TO, BACKUP STREAM and RESTORE TABLE: see [Online backup and restore](backup-and-restore.md).
+- PROMOTE TABLE: see [Manual promotion](../../protocol/manual-promotion.md).
+- RELOAD TLS: `OK`. See [RELOAD TLS](tls.md).
+- SHOW CONNECTIONS, CANCEL and KILL CONNECTION: see [Connection administration](connections.md).
 
 [Server reference index](../SERVER.md)

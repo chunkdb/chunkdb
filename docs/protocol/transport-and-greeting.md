@@ -16,7 +16,7 @@ The frame deadline restarts when the server grants input credit. If the wait rea
 Before authentication a request does not wait for input credit: each kept frame is charged the length its header gives when the header arrives, and a frame the server's login input credit cannot hold receives `BUSY reason=input_budget` and the connection closes.
 
 The first line must be HELLO 3. The closing reasons for an unsupported version, an early statement or AUTH without a pending SCRAM exchange are listed under [Connection-closing replies](connection-closing-replies.md#connection-closing-replies).
-`HELLO 3` alone is accepted only under `--auth none`; otherwise it receives AUTH_REQUIRED.
+`HELLO 3` alone is accepted only under `--auth none`; otherwise it receives AUTH_REQUIRED. Under `--auth none`, `HELLO 3 USER` receives INVALID_ARGUMENT.
 An authenticated exchange uses these grammar forms:
 
 ```text
@@ -38,6 +38,8 @@ Binding data that differs from what the server sees receives `AUTH_FAILED reason
 With `--auth-channel-binding require` a login that is not bound receives `AUTH_REQUIRED reason=channel_binding`; an unbound login of a user that requires binding fails like a wrong password.
 The client verifies the server-final signature before accepting the session.
 Wrong passwords and unknown names receive AUTH_FAILED with the same message.
+If the user is dropped or its login settings change while a login with a right proof runs, AUTH can receive `AUTH_FAILED reason=stale_login`, which does not count as a failed attempt. Send HELLO again.
+At the user's connection limit, AUTH receives `RATE_LIMITED reason=max_connections retry_after_ms=...`.
 The default limit is five failed HELLO or AUTH attempts per connection. The attempt that reaches `--auth-max-failures-per-connection` keeps its error code and message and closes with `reason=auth_failure_limit`. Use `login_reason` for the underlying diagnosis. A binding mismatch on that attempt sends `AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding`.
 A source address is an IPv4 address or an IPv6 /64.
 By default, 5 failed credential or channel-binding proofs from one source address ban that address for 1 second. Configure these with `--auth-ban-failures` and `--auth-ban-ms`.

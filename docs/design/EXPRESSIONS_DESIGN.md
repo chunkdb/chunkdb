@@ -1,5 +1,6 @@
-# Expressions (engine)
-The expression engine in `src/expr.hpp` handles IF in SET BLOCK and DELETE BLOCK, computed assignments such as `coins = coins + $1` in SET BLOCK and area writes, and WHERE in area writes, GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS.
+# Expressions
+
+The server uses this design for every condition and computed value. The expression engine in `src/expr.hpp` handles IF in SET BLOCK and DELETE BLOCK, computed assignments such as `coins = coins + $1` in SET BLOCK and area writes, and WHERE in area writes, GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS.
 
 ## Grammar
 
@@ -61,7 +62,7 @@ Arithmetic with NULL is NULL, without an error even for division by zero.
 Comparisons with NULL are unknown; AND, OR and NOT follow three-valued logic; `IS [NOT] NULL` is never unknown; IN and BETWEEN follow SQL.
 A condition that is unknown is false.
 COALESCE returns its first argument that is not NULL.
-LEAST and GREATEST ignore NULL arguments and return NULL only if all are NULL (as PostgreSQL); a NaN argument makes the result NaN, and of equal values the first is kept.
+LEAST and GREATEST ignore NULL arguments and return NULL only if all are NULL; a NaN argument makes the result NaN, and of equal values the first is kept.
 For an absent block, EXISTS is false and every block column is NULL; chunk columns keep their values.
 
 ## Evaluation order
@@ -104,7 +105,7 @@ In a transaction the expressions read the transaction's copy of the chunk, or th
 
 Block conditions, computed reads of the block and RETURNING record block dependencies. Reading a chunk column adds a whole-chunk dependency.
 
-`NOW()` is refused in a transaction's write, since its commit time is known only at COMMIT; a client passes the time as a parameter (decision).
+`NOW()` is refused in a transaction's write, since its commit time is known only at COMMIT; a client passes the time as a parameter.
 A condition needs READ and WRITE, which WRITE alone gives.
 
 ## WHERE in reads
@@ -121,8 +122,8 @@ LIMIT counts visited identities, so the page's reads stay bounded; the reply add
 ## CHECK constraints
 
 A table's checks ([Checks](../reference/tables/checks.md)) are conditions stored as text in the schema and planned once per schema version against its block columns.
-A block fails a check only when the condition is false (`EvaluatesFalse`): unknown passes, as in SQL, where IF and WHERE treat it as false.
+A block fails a check only when the condition is false (`EvaluatesFalse`): unknown passes.
 Checks refuse parameters, chunk columns, NOW() and EXISTS, so a block's result depends only on its own values and position.
 RENAME COLUMN rewrites the column's name in the text (`RenameColumnIn`), keeping a quoted name quoted and quoting a keyword; undoing the step renames it back.
 A table's checks are planned at the first write that needs them; a geometry that is only read never plans them.
-A write evaluates a check only for a block it adds, or whose columns read by the check it changes; a single-block write is evaluated before it reserves a version, and COMMIT evaluates under the commit locks against the chunks as the transaction read them.
+A write evaluates a check only for a block it adds, or whose columns read by the check it changes; a single-block write is evaluated before it reserves a version, and COMMIT evaluates it under the commit locks, against the rows it is about to write.

@@ -1,13 +1,13 @@
 # Connections and statement admission
 
-This note defines the ownership and cancellation invariants for #137.
+The server follows these rules for who owns a connection, when a statement is admitted and when it can still be cancelled.
 The [concurrency rules](CONCURRENCY.md) and [durability contract](../DURABILITY_CONTRACT.md) continue to govern irreversible publication.
 
 ## Ownership
 
 Each connection owns its socket, TLS state, input buffer, session and transaction independently of any worker stack.
 Exactly one owner may access its socket or TLS object at a time.
-The listener thread polls its nonblocking listener and a shutdown wake channel. The listener owns the descriptor through shutdown and uses the wake channel alone during the 250 ms accept-error backoff. A resource error in the poll itself uses a stop-aware 250 ms wait, and publishing the stop state wakes the listener before statement collection.
+The listener thread polls its nonblocking listener and a shutdown wake channel. The listener owns the descriptor through shutdown and uses the wake channel alone during the 250 ms accept-error backoff. A resource error in the poll itself uses a stop-aware 250 ms wait, and stopping the server wakes the listener first.
 An I/O owner handles idle sockets, partial input, TLS handshakes, authentication replies and output readiness.
 The I/O owner keeps socket interest registered with epoll on Linux and kqueue on macOS and FreeBSD, and reuses a poll array elsewhere.
 It serves connections with readiness events, due deadlines, buffered input or a state change, and retries connections waiting for queue space or line credit when it wakes.
@@ -77,13 +77,11 @@ Every durable mutation checks cancellation before its first irreversible decisio
 Decision-entered work completes with its real result, including existing ambiguous-outcome errors.
 No cancellation check follows an irreversible decision merely to replace its result.
 Read-only work checks cancellation at bounded traversal and lock-admission boundaries.
-Chunk admission keeps explicit reader, exclusive-owner and queued-writer state under one mutex and waits on a stop-aware condition.
-An uncontended acquisition checks that state before registering any stop callback; queued writers prevent new readers from overtaking them.
-Wait registration, predicate evaluation and ownership release share that mutex, so sleeping cannot lose a release notification or depend on a spurious native try-lock failure.
-A release notifies only while a thread waits; that count changes under the same mutex.
+Chunk admission keeps the reader count, the exclusive owner and the queued writer in one atomic word. An uncontended acquisition takes no mutex, and queued writers stop new readers from overtaking them.
+A waiter registers under the lock's mutex and checks the word again before it sleeps. A release that sees a waiter takes that mutex before it notifies, so no wake is lost.
 A statement waiting for a background checkpoint to release a chunk's files uses the same stop for that wait and for retaking the chunk lock after it.
 Statement admission uses cancellable overloads and adopts ownership only after checking the accepted stop; cancellation releases any concurrently acquired ownership before returning a not-applied result.
-Cleanup and background paths keep uncancellable lock operations, and the Windows serial-reader configuration continues to exclude simultaneous readers.
+Cleanup and background paths keep uncancellable lock operations, and a MinGW build admits one reader at a time.
 Cancelling one request never carries over to the next request on that connection.
 
 `--statement-timeout-ms` defaults to zero, which disables the timeout.
@@ -104,16 +102,7 @@ The read that buffers a request's first bytes takes one, and the Parse that foll
 The worker takes one more after execution. It starts the output deadline and, when the first nonblocking send finishes the reply, starts the idle deadline from that same reading.
 The bounded receive uses that reading and leaves room for twice its configured 2 ms interval before the idle deadline, including kernel timer rounding.
 Checking an in-flight frame on read readiness, a held-back reply, an unfinished reply's progress deadline, and the I/O owner's tracking of a statement deadline can add reads.
-For a request on a kept plain connection that arrives whole within the bounded receive, the transport reads the clock this often; execution adds the same two reads (start time and reply metrics) on both, and a configured slow-statement log one more.
-
-| Request | main | before (2f010ef3) | now |
-| --- | --- | --- | --- |
-| GET BLOCK, GET AREA, SET BLOCK without frames | 3 | 5 | 2 |
-| SET CHUNK and other requests with n parameter frames | 3 + 3n | 6 | 2 |
-| either, with a statement timeout (worker only) | no timeout | +1 | +0 |
-
-Main reads once when the line's first bytes arrive, once per frame header, body and terminator, once for the write deadline and once before its first send.
-Before, the worker read once for the first bytes, once when the line ended, once when frames ended, once for the output deadline, once when the reply finished and once before the bounded receive.
+So a request that arrives whole on a kept plain connection costs the transport two clock reads, with or without parameter frames. Execution adds two, for the start time and the metrics, and a slow-statement log one more. A statement deadline adds reads in its cancellation checks.
 Requests on the shared I/O owner use its normal readiness and deadline bookkeeping. See [request I/O costs](REQUEST_IO.md#costs).
 
 ## Session controls
@@ -144,26 +133,5 @@ CANCEL, KILL and ROLLBACK are exempt so rate limiting cannot prevent stopping wo
 A refusal consumes the complete request, returns `RATE_LIMITED` with a reason and checked `retry_after_ms`, and preserves transaction state.
 
 The checked users record appends mandatory little-endian `max_connections:u64` and `statements_per_sec:u64` to each user before the whole-file checksum.
-Earlier development users layouts are refused before permission or recovery bookkeeping changes.
 All writers validate field widths, verifiers, rights and limits before replacing a users file.
 Backup, restore, migrations, verification and offline password reset use that same codec.
-
-## Verification
-
-Deterministic ownership hooks cover worker release, cancellation/decision arbitration, output authorization and descriptor teardown.
-Regression tests prove both sides of every cancellation boundary and reopen durable state after failure.
-Raw and TLS tests fill statement workers while new HELLO and control requests complete, exercise partial records and pipelined parameters, and close idle transactions on shutdown.
-Idle handoff tests cover a queued request, cancellation, KILL, shutdown, an already-due idle deadline with readable input, partial lines and returned credit. Buffered statement tests cover timeouts before publication.
-Plain POSIX tests hold the worker just before its bounded receive while a request is queued, the connection is killed or the server stops. They also check socket mode and timeouts before and after handoff. Plain and TLS tests send a framed request byte by byte and limit each reply write to one byte. Handoff tests withhold readiness after a real reply byte and check that a second connection can get its reply before the slow connection's output deadline. The bounded TLS BIO test exercises record backpressure and retry state.
-TLS 1.3 tests arm a worker's readiness wait on an empty socket. One sends two requests in one record and checks ordered replies without redispatch. The other leaves the first connection silent and checks that a second client's queued work wakes the only worker. The TLS BIO suite checks that a fully buffered second record progresses after a reply with no readable bytes at the BIO. When the second record is incomplete, the test checks that `WANT_READ` clears the ready hint until the last byte arrives.
-Listener tests cover stale readiness, stop before statement collection, and recovery from a poll resource failure with an established session. A TLS test holds a valid Finished flight until the handshake deadline is due. Plain and TLS request tests buffer an 8193-byte frame's prefix behind an ordinary worker-owned request, send its body across the 4096-byte receive boundaries, serve another client with the only worker before the final LF, and verify the stored payload and following pipelined reply.
-Large-reply tests check exact framing, bounded encoded buffers, limit refusal before output and progress deadlines.
-The largest conditional chunk write test splits the command line, frame header, body and terminator at confirmed read registrations. Its stall diagnostics pair client byte progress with the latest incomplete frame, credit disposition, parse, execution and first-reply-byte observations. Each pause after renewed upload progress can report a fresh socket snapshot.
-Backup protocol tests cover a stalled stream with a single statement worker, the input guard before the terminal decision, and staging cleanup after cancellation, peer loss and server stop. They run over plain sockets and over TLS when enabled.
-Paused output races concurrent writes and ALTER to prove a fixed reply snapshot and bound.
-KILL and shutdown tests cover idle transactions and each COMMIT decision phase, verifying history and slot release without undoing a committed decision.
-An oversized session listing must explicitly refuse instead of hiding entries.
-User tests cover drop/recreate during authentication, admission races, rate-window boundaries, unchanged limits and exact ticket release.
-The complete platform suites and independent review precede review readiness.
-Hot-path budgets use paired runs and same-window noise controls on the measurement server, with scheduling and enabled-limit costs measured separately.
-See the [depth-one plain, paced and TLS pairs](REQUEST_IO.md#depth-one-handoff-pairs) for the handoff measurements.

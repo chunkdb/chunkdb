@@ -1,18 +1,19 @@
 # Initial commit owner admission
 
-This publication contract implements the bootstrap prerequisite of [#136](https://github.com/chunkdb/chunkdb/issues/136) and [recovery ownership](COMMIT_GROUP_RECOVERY.md).
+The server uses this path at every creation of a directory or standalone store and for `ENABLE FEATURE 'commit_groups'`.
+
 It installs only a generation-one INACTIVE owner and binds its immutable manifest scope before exposing stores or table leases.
-ACTIVE and PENDING publication, complete reference-tree authorization and grouped recovery remain separate prerequisites; this component refuses those owner states instead of serving through syntax-only admission.
+Every other owner state is refused.
 
 ## Manifest ownership
 
-The existing table and directory manifest envelopes retain their tags because the `commit_groups` incompatibility bit owns the added fields.
+The `commit_groups` incompatibility bit owns the scope fields.
 A table adds option TLV 16 and a directory adds option TLV 2, each containing the exact checked 40-byte [owner scope](COMMIT_GROUP_OWNER_FORMAT.md).
 Each option occurs once and is mandatory exactly when bit 64 is present; a known scope without its feature, duplicate scope, wrong length, zero identity or invalid role refuses.
 Unknown compatible features cannot exempt these known-field checks.
 The parsed scope is owned separately from mutable options, so option, schema, lineage and version-floor rewrites preserve it without duplicating its TLV.
 Codecs never generate identities or infer scope from paths, default feature masks or another artifact.
-An earlier feature-enabled development manifest without scope refuses; its missing binding is not repaired by inventing authority.
+A manifest with the feature and without a scope is refused.
 Manifests without the bit and without scope retain their ordinary ungrouped admission.
 
 A catalog directory scope is `{data_dir_id, owner_id, Catalog}`.
@@ -79,7 +80,6 @@ Temporary bytes never select identities or state: recovery recreates targets onl
 All temporary, manifest, root and inventory sources are admitted before mutation; existing stale-temporary cleanup may run only after this complete admission and must not remove an unadmitted candidate through a generic prefix rule.
 An unmanifested root without a checked CKGB cannot become fresh by deleting manifest or index temporary candidates: it refuses with those bytes unchanged.
 Initialized-store manifest cleanup follows actual scope admission; unused empty-inventory staging may remain unselected and is never a canonical inventory or recovery cut.
-The crash matrix includes the existing before/after manifest-publication cuts, empty-inventory temporary file sync, exact and partial prefixes, wrong-byte and unsafe-leaf refusal, and a later invalid root leaving every earlier candidate unchanged.
 
 Creation publishes in this order while no store or table lease can escape:
 
@@ -104,14 +104,14 @@ Both manifest-less constructor paths recognize checked pending bootstrap before 
 
 ## Checked feature activation
 
-Catalog `ENABLE FEATURE 'commit_groups'` uses the existing exclusive feature gate, complete table inventory and drained table admission.
+Catalog `ENABLE FEATURE 'commit_groups'` uses the exclusive feature gate, complete table inventory and drained table admission.
 It waits for leases before taking operations or resource-publication locks, and performs no late initialization from an already held table lease.
-The feature journal becomes CKFA tag 2: its existing 32-byte header is followed by a fixed 40-byte scope and the existing target-name/epoch records and final CRC32.
+The feature journal is CKFA tag 2: its 32-byte header is followed by a fixed 40-byte scope and the target-name and epoch records and final CRC32.
 For bit 64 the scope is the chosen nonzero catalog scope matching the journal directory identity; every other feature requires those 40 bytes to be zero.
-The minimum extent is 76 bytes and the existing measured byte and inventory bounds remain enforced.
-CKFA tag 1 retains its historical layout and recovery for known features other than bit 64, with no journal-owned scope and preservation of any independently admitted manifest scope.
+The minimum extent is 76 bytes and the measured byte and inventory bounds remain enforced.
+A CKFA tag 1 journal has no scope and is recovered for features other than bit 64.
 Tag 1 claiming bit 64 refuses; only tag 2 can authorize its recorded owner binding.
-No new standalone activation command is introduced: an existing unowned standalone store remains usable for ordinary operations and refuses grouped operations until an explicit checked activation interface admits it.
+There is no activation command for a standalone store: an existing unowned standalone store remains usable for ordinary operations and refuses grouped operations.
 
 Before its decision, activation admits every current participant and reserves its completion bookkeeping.
 Without a pending decision, the old inventory must be consistently unowned or consistently bound; a partial unexplained claim is damage rather than a no-op or repair opportunity.
@@ -125,13 +125,13 @@ A directory already carrying the claim cannot recover a missing canonical root b
 Each rewrite unions only the requested feature and binding into freshly validated manifests, preserving current schemas, options, lineage and unrelated feature masks.
 All table writes and their parent names are durable before the pending decision is removed and its parent synced.
 Only then are the prepared catalog/store contexts installed and all table admissions resumed.
-An uncertain or failed post-decision completion fences directory metadata and all participants through the existing feature-recovery health path until writer recovery finishes.
+An uncertain or failed post-decision completion fences directory metadata and all participants through the feature-recovery health path until writer recovery finishes.
 Read-only startup validates a pending decision but refuses repair, and offline verification reports a checked pending activation without selecting a mixed context.
 An already enabled no-op still validates the owner and every table binding and performs no initialization.
 
 ## Other publication and transfer paths
 
-CREATE and MIGRATE CREATE carry the admitted catalog scope in their privately staged manifests before the existing table-directory publication.
+CREATE and MIGRATE CREATE carry the admitted catalog scope in their privately staged manifests before the table-directory publication.
 Migration redo validates every before/after manifest scope against its directory owner before any file or directory action; generated identities come from its checked journal images.
 Mutable manifest replacements and feature activations for other bits preserve scope exactly.
 Fresh default constructors keep bit 64 but must use real bootstrap ownership; raw manifest fixture helpers must supply explicit scope and actual owner artifacts when testing an initialized store.
@@ -142,9 +142,9 @@ It reads the canonical root before the first table capture and again after the l
 The checks use new native opens of the fixed canonical leaf, not a second read of the initially pinned inode, and hold no owner gate while waiting for table or chunk admission.
 The never-reverting owner-state rule makes an unchanged generation-one INACTIVE observation sufficient for this restricted cut.
 Unselected private objects are omitted because an INACTIVE root references none; this rule cannot handle or silently strip an ACTIVE owner.
-Backup validation admits the root and every table scope against the directory before interpreting its chunks, and preserves existing exact inventory checks.
+Backup validation admits the root and every table scope against the directory before interpreting its chunks, and keeps the exact inventory checks.
 
-Restore of a fully admitted INACTIVE source chooses one new directory identity, one new owner identity and the existing new table epochs within its guarded private copy.
+Restore of a fully admitted INACTIVE source chooses one new directory identity, one new owner identity and new table epochs within its guarded private copy.
 A closed restore-plan admission binds the complete source backup and intended rewritten scope; its root publisher still constructs only INACTIVE and exposes no general root replacement.
 The source canonical file is replaced only inside that guarded private copy, and the new root is file-and-directory durable before destination manifest claims are installed.
 Every table receives the same destination catalog scope, then the complete rewritten inventory and contents are validated and synced before destination publication and guard removal.
@@ -154,21 +154,10 @@ It admits the source generation-one INACTIVE root and every directory/table scop
 The operation accepts no caller root, scope, callback or writer-permission flag and creates no ProcessLock artifacts in the copied inventory.
 The returned manifest's one chosen scope governs every later table and migration rewrite; a second invocation after root replacement fails source-context admission rather than creating another identity.
 Guard, copy, root-generation and extent substitution refuse without changing the external source backup or visible destination, and a crash after the private-root replacement remains guarded and cannot be opened or resumed.
-Restore cleanup retains the native no-follow safeguards of [#150](https://github.com/chunkdb/chunkdb/pull/191); this component depends on that change rather than recreating generic temporary-tree cleanup.
+Restore cleanup uses the no-follow deletion of temporary trees.
 A typed restore-ownership failure records that the pinned private directory no longer admits its current name, including failure to establish that native identity; the outer restore handler preserves that original error and retains the uncertain name instead of passing it to pathname cleanup.
 The exact copied source-root generation is admitted and file-synced through the pinned directory before reopening writable directory access; reopening and full native-identity failures retain the same uncertain-ownership outcome.
 That outcome owns bounded diagnostic bytes and has nonallocating, noexcept construction, copy and `what`, so allocation failure while establishing or formatting native identity cannot restore pathname cleanup authority.
 Other restore failures keep the existing native cleanup policy, and this boundary does not claim protection against arbitrary same-user namespace changes throughout ordinary restore I/O.
-ACTIVE/PENDING restore, grouped history, IDs, tags, split decisions and owner-reference rewriting require the separate complete recovery/restore owner and are explicitly refused by this INACTIVE-only component.
+A backup with an ACTIVE or PENDING owner is refused.
 Offline verification checks directory, root and table context before chunk replay and never initializes a missing owner; a table verified without its directory, as RESTORE TABLE does for its staged copy, is checked against its own manifest scope only.
-
-## Failure checks
-
-Crash children cover every decision, inventory, inactive-root, manifest and decision-removal publication boundary in standalone and catalog creation and every table position during feature activation.
-Restart retains the exact recorded IDs, admits only complete claimed ownership and exposes no table lease during incomplete activation.
-Wrong later participants, duplicate epochs, changed scopes, missing roots and conflicting decisions refuse before any earlier manifest, root, index or chunk is changed.
-Tests cover both coordinate dimensions, read-only isolation, explicit borrowed/bootstrap locks, fresh shared-writer initialization, default masks, CREATE, MIGRATE, option/schema/lineage rewrites and no-op activation.
-An interrupted tag-1 non-group activation recovers on writer restart and remains inspectable without repair by the verifier; read-only startup retains its existing pending-decision refusal.
-INACTIVE backup/restore tests retain data, producing identities and epochs while rewriting the complete scope; missing root inventory entries and an activation between the two capture observations refuse.
-Sparse and checksum-valid oversized decisions fail before body allocation, and native reparse/generation substitution preserves unrelated bytes.
-Isolated controls remove owner-root-before-manifest sync, recorded-ID reuse, context injection, all-participant preflight and upper identity checks and must fail the corresponding exact-byte or admission assertions.

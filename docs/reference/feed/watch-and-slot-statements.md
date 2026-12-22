@@ -26,7 +26,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 - `AREA`: inclusive chunk-coordinate rectangle or cuboid with exactly the table's active axes; transactions are clipped to it.
 - `AREA ..., AREA ...`: WATCH and CREATE SLOT take up to 64 areas with the same axes and keep a chunk inside any of them; WATCH SLOT accepts areas only when they are the slot's areas, in any order and with repeats.
 - `WATCH AREA`: replaces the areas of a streaming ordinary table watch without SLOT and takes the same areas as WATCH.
-- `COLUMNS`: project block values in declared order; column IDs preserve the projection across renames, and chunk metadata remains complete.
+- `COLUMNS`: send only these block columns, in the order you list them; column IDs preserve the projection across renames, and chunk metadata remains complete.
 - `NO BEFORE`: omit previous block and chunk-metadata rows from mutation events.
 - `CHUNKS`: receive each relevant committed chunk's version and whole form instead of block changes; while an ordinary watch or a watch of an unpartitioned slot lags, repeated changes of a chunk merge (see [Notes](#notes)).
 - `OWNER`: the user the slot belongs to; it defaults to the user running CREATE SLOT, and the user need not exist yet.
@@ -43,14 +43,14 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
   If an area restore discarded chunk state or `SKIP DAMAGED` omitted chunks from the restored table, a watch with or without SLOT receives `resync` for an AFTER position from the backed-up epoch, even at the backup cut.
   Its owner needs READ; another user also needs ADMIN on `*`, with or without AFTER or TAKEOVER, for as long as the watch lasts.
 - `CHANNEL` accepts up to 64 quoted channel names of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`. A change qualifies when its commit publishes on any of these channels.
-- `MEMBER` joins a partitioned slot's group under a quoted worker name. It requires ACK TIMEOUT and disallows PARTITION, AFTER and TAKEOVER. See [Member groups](member-groups.md#member-groups).
+- `MEMBER` joins a partitioned slot's group under a quoted worker name. It requires ACK TIMEOUT of at most 2147483647 ms and disallows PARTITION, AFTER and TAKEOVER. See [Member groups](member-groups.md#member-groups).
 - `IF EPOCH`: require the named table to match the quoted 32-digit hexadecimal epoch from DESCRIBE or WATCH. Use it in standalone CREATE SLOT and DROP SLOT, including conditional no-ops.
 
 ## Returns
 
 - CREATE and DROP SLOT: `OK`, including authorized conditional no-ops.
-- SHOW SLOTS returns visible slot maps with `table`, `name`, `epoch`, `acked`, `revision`, `lag_revisions`, `retained_bytes`, `attached`, `peer`, `last_ack_ms`, `lost`, `lost_reason`, `filters`, `owner`, and `partitions`, in that order. MONITOR can list slots on every table.
-  `filters.areas` lists the areas in coordinate order, or is null for the whole table. `filters.area` gives the only area, or is null with none or several. See [Protocol](../../protocol/watch-and-durable-slots.md#slot-filter-map) for the complete filters map.
+- SHOW SLOTS returns visible slot maps with `table`, `name`, `epoch`, `acked`, `revision`, `lag_revisions`, `retained_bytes`, `attached`, `peer`, `last_ack_ms`, `lost`, `lost_reason`, `filters`, `owner`, and `partitions`, in that order. Without ON it covers the tables you can access. SHOW SLOTS ON needs READ on the table. MONITOR can list slots on every table.
+  `filters.areas` lists the areas in coordinate order, or is null for the whole table. `filters.area` gives the only area, or is null with none or several. See [Protocol](../../protocol/watch-and-durable-slots.md#slot-filter-map) for the complete filters map and [SHOW SLOTS fields](slot-reporting.md) for the positions and attachment fields.
   The owner and users with MANAGES USERS can see `owner`. Other users receive null. An authorized conditional CREATE SLOT with OWNER still checks for a matching owner.
   `partitions` lists one `{partition, acked, attached, peer, last_ack_ms}` map per partition, including partition 0 for a slot created without PARTITIONS.
 - WATCH returns `{epoch, revision}` followed by pushes. A [replication watch](watch-replication.md) uses its own commit and maintenance pushes.
@@ -73,19 +73,14 @@ Under `--auth none`, CREATE SLOT without OWNER records no owner.
 A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. Concurrent attachments use the saved owner when checking access.
 
 Conditional slot creation preserves an existing position, owner and lost state when its filters and partition count match, and its OWNER when given.
-WATCH inherits omitted slot filters and rejects supplied filters that differ.
+WATCH inherits omitted slot filters and rejects supplied filters that differ. COLUMNS must list the same columns in the same order.
 For CHANNEL it compares distinct names, ignoring order and repeats. SHOW SLOTS and catalog slot records report `filters.channels` in lexical order, with null for a slot without CHANNEL.
 A matching commit carries its message and the same data it would carry without CHANNEL. AREA clips that data and drops the change and its message if no data remains inside the areas. COLUMNS, NO BEFORE and CHUNKS keep their usual effects.
 Without AREA a watch can receive a matching message from an unchanged write. Skipped commits can advance progress, and WATCH AREA changes only the areas.
 
 After a projected column is dropped, SHOW SLOTS reports `lost_reason=schema_filter`, keeps the column ID and sets its name to null. A new attachment returns `SLOT_LOST reason=schema_filter`.
 
-SHOW SLOTS `revision` is the durable revision recorded for the table's slots, which slot delivery never passes; it advances with each durable frontier pass (`--slot-sync-ms`).
-`lag_revisions` is how far `acked` is below `revision`, counted in revision numbers, gaps included.
-`retained_bytes` is the history the slot keeps after `acked`: how many bytes its consumer is behind.
-`attached` is true while any watch holds the slot or one of its partitions. A manual watch asking for a held partition receives SLOT_BUSY unless it can use TAKEOVER on another manual watch.
-
-See [Slot attachment reporting](slot-reporting.md) for `peer` and `last_ack_ms`.
+A manual watch asking for a held partition receives SLOT_BUSY unless it can use TAKEOVER on another manual watch.
 
 Expiry deletions ([Expiry](../tables/expiry.md#expiry)) are change events of user `@expire`, one per chunk. The deleted blocks have null after rows. Their before rows follow the watch's NO BEFORE option.
 No user name starts with `@`, so `@expire` never names a client.
@@ -99,31 +94,17 @@ Metadata-only changes remain visible under block-column projections.
 In both `change` and `chunks` pushes, `tag` is the commit's [write tag](../../protocol/write-tags.md#write-tags), a bulk value of 0 to 256 bytes, or null when absent.
 Live watches and durable slot replay deliver the same tag, including slot catch-up after a restart. Each fragment kept by AREA or a partitioned watch carries the transaction's tag.
 Watches have no idle timeout.
-A full WATCH on a connection that already watches receives PROTOCOL and closes. Use WATCH AREA to change the areas of an ordinary watch without SLOT.
+While a watch is open the connection takes only UNWATCH, WATCH AREA and, on a slot watch, ACK. Anything else, including a second WATCH or an ACK without SLOT, receives `PROTOCOL reason=watch_protocol` and closes.
+ACK, UNWATCH and WATCH AREA count toward the user's [`statements_per_sec`](../users/user-statements.md) limit. A refused one receives RATE_LIMITED between pushes, has no effect and leaves the watch open.
+WATCH, ACK, UNWATCH, CREATE SLOT, DROP SLOT and SHOW SLOTS do not run inside a transaction.
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
-Slot delivery stops at the durable frontier, including in relaxed mode.
-By default, the table worker waits 5 ms between frontier passes for native `fsync-wal` writer tables and 100 ms for other tables. Storage work and scheduling can extend the time to delivery. Set `--slot-sync-ms` to override the interval for every table.
-Slot watches catching up through the same archived range can share WAL replay. Slow watches can fall behind the shared window and continue from their own positions with the usual retention rules.
-
-An ACK may advance through the accepted WATCH start and fully sent change, chunks or progress pushes. Schema and resync pushes do not raise that bound. A member ACK requires its WATCH generation.
-
-ACK persistence is asynchronous. UNWATCH persists the watch's accepted ACK before returning OK.
-
-A periodic ACK that fails before the slot record is replaced starts a one-second retry window. During the window, retention defers marking affected slots lost. The table fences writes if the ACKs remain unresolved at the end of the window or immediately if the replacement's durability is uncertain. See [Periodic ACKs](../../durability/slot-handoffs.md#periodic-acks).
-On plain TCP, a client can send its last ACK and UNWATCH, half-close its write side, and read through OK.
-When a manual slot watch ends after losing access or exceeding an ACK or output deadline, its claim is released before the terminal reply or socket closure, so reconnecting can claim it immediately. For member lifecycle rules, see [Member groups](member-groups.md#member-groups).
-After a crash, changes can repeat.
-Store the applied position atomically with your own output to prevent duplicate effects.
+See [Slot delivery and ACKs](slot-delivery.md) for the durable frontier, `--slot-sync-ms`, the ACK bound and ACK persistence.
 
 ## Limits
 
 Defaults are 64 watches, 67108864 live feed bytes per table, and 1073741824 retained bytes per slot.
-Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches.
-A slot change larger than its share waits until the watch has sent its earlier output, then takes its turn, in arrival order, for a separate table pool of `feed_buffer_bytes`.
-While it waits, the watch sends no progress events.
-The server closes a connection sending any event larger than its share, including schema, progress and resync events, when no byte of it is written for `--client-io-timeout-ms`, which frees the pool; on TLS each completed record of up to 16 KiB counts as written.
-It reads no ACK until less than the watch's share of that change is unsent, so set ACK TIMEOUT above the time your connection needs to receive `feed_buffer_bytes`.
+Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches. See [Large slot changes](slot-delivery.md#large-changes) for a change above the share.
 Ordinary history lingers for 30000 ms after the last watch; slots keep history active independently.
 See [Change feed](../../CHANGE_FEED.md) and [Resume a consumer](../../FEED_RESUME.md) for overflow and recovery.
 

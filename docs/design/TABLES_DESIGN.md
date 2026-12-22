@@ -1,5 +1,6 @@
 # Table catalog
-The [CQL reference](../CQL.md) defines commands and the [storage reference](../storage-format/directory-layout.md) defines directory publication.
+
+The server implements everything on this page, except the data migration in the last paragraph. The [CQL reference](../CQL.md) defines commands and the [storage reference](../storage-format/directory-layout.md) defines directory publication.
 
 ## Catalog and identity
 
@@ -31,8 +32,8 @@ Migration units take the DDL locks of all existing members in table name order, 
 
 `CommitMigrationUnit` takes the complete prepared set. For several tables it syncs a [version-3 preparation](../storage-format/named-migrations.md), then publishes one exact ledger append. Completion closes the old stores, publishes each member's metadata and reopens all stores before resuming service. Startup uses the same images and validates every member before redo. The writer serializes `SHOW MIGRATIONS` with completion. Independent readers check for pending work after reading the ledger and recheck its record count across startup.
 
-The parser refuses data statements. The [commit group record](COMMIT_GROUP_FORMAT.md) describes chunk WAL members and per-table results. Schema, slots, and users are outside that member format. A COMMIT over several tables decides through the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions), and the retained journal's owner stays inactive.
+The parser refuses data statements. The [commit group record](COMMIT_GROUP_FORMAT.md) describes chunk WAL members and per-table results. Schema, slots, and users are outside that member format. A COMMIT over several tables decides through the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions).
 
 A pending slot and a pending migration never share a table. A unit drains the leases a COMMIT holds until it retires its slot, and refuses a table that a failed group left fenced. A migration that awaits recovery stops later transactions. Startup therefore settles migrations first and the slot after them, and the group finds the names, epochs and schemas it recorded.
 
-An atomic data migration needs a group decision that covers both chunks and metadata, which the slot does not carry. See [group recovery](COMMIT_GROUP_RECOVERY.md). The durable group outcome must identify the migration and its exact statement, with evidence retained until its ledger record is durable. Recovery must resolve the group before exposing tables or the ledger, and backup must capture the resolved outcome. An independent metadata redo decision cannot establish that a data group committed.
+The server has no atomic data migration. It would need a group decision that covers both chunks and metadata, which the slot does not carry.

@@ -1,6 +1,8 @@
-# Online table restore: design
+# Online table restore, swap and rename
 
-`RESTORE TABLE t FROM 'snapshot' [AS t_restored] [ALLOW SPLIT]` copies one table of a completed backup into a running writer as a new table (#158).
+The server implements this design.
+
+`RESTORE TABLE t FROM 'snapshot' [AS t_restored] [ALLOW SPLIT]` copies one table of a completed backup into a running writer as a new table.
 `SWAP TABLES t, t_restored` then exchanges the two names atomically; the restore itself never replaces a live table.
 `ALTER TABLE t RENAME TO u` moves one table to a free name with the same machinery.
 The [backup design](BACKUP_DESIGN.md) defines backups, cuts and lineage; the [table catalog](TABLES_DESIGN.md) defines table publication.
@@ -21,9 +23,10 @@ Its clock restarts at the cut's successor, the data directory's version floor or
 Under catalog admission just before publication, the copy raises its name floor to the directory floor as needed and refuses publication if a reservation above the resulting floor would exhaust the clock.
 Each chunk keeps its committed revision, commit time and deletion floor and reports the higher of its revision and the name floor to clients with a versioned read.
 Retained slots get the new epoch at the cut, with no archived history, exactly as the offline restore does.
-The table must have `table_lineage` and match the directory's table-owned feature bits apart from `commit_groups`, which follows the destination owner.
+The table must have `table_lineage` and match the directory's table-owned feature bits, with three exceptions. `commit_groups` follows the destination owner, `shared_durability_log` stays as the backup has it, and a missing `write_tags` is added.
+A table with `shared_durability_log` needs WAL archiving off.
 SWAP keeps each table's epoch: identity travels with the data, and only the name that reaches it changes.
-The 2.0 plan asked for new epochs on both tables; that would rewrite every file of both, and would end the exact-fork resume of a restored table, while a name reaching another epoch already makes its consumers resume by lineage or resync.
+New epochs would rewrite every file of both tables and end the exact-fork resume of a restored table. A name that reaches another epoch already makes its consumers resume by lineage or resync.
 
 ## Building and publication
 
@@ -31,7 +34,7 @@ The restore copies only the table's inventory files into a private directory und
 Before copying, it checks the source directory manifest and any claimed INACTIVE owner root against the backup inventory.
 Each copied file's length and CRC must match the backup inventory, and the table directory in the backup must hold exactly those files, all regular.
 The copy is then checked against its cut like a backup inventory check, rebound to the new identity with the offline restore's code, verified like `chunkdb_verify`, and synced.
-Online rebind adds the destination's `write_tags` bit to a legacy table only when it writes the staged manifest. All copied data are checked under the source feature masks first.
+The restore adds the destination's `write_tags` bit to a table without it only when it writes the staged manifest. All copied data are checked under the source feature masks first.
 Rebinding drops a column narrowing, DROP NULL check or ADD CHECK that the backup caught running: it belonged to the backed-up table, and the restored schema is the one before it.
 Until publication the table is in no catalog listing and no statement can name it.
 Publication takes the catalog's table operations, checks the name again and renames the directory into `tables/` without replacing anything, then syncs both parents.
@@ -106,16 +109,3 @@ A durable slot belongs to its table's data, so it moves with the data; a restore
 A slot's saved position then no longer matches its consumer, so the restore marks each slot to resync, and the swap marks both tables' slots durably before the exchange.
 A watch without AFTER on a marked slot starts with resync; one with AFTER follows the epoch and lineage rules; an acknowledgement past the position clears the mark.
 A crash before the exchange leaves the marks, costing one extra resync; a refused exchange puts the slot records back.
-
-## Checks
-
-Parser tests cover both statements and their errors; engine tests cover rights, read-only refusal, transactions and replies.
-A protocol test holds a restore after each progress report and checks SHOW CONNECTIONS against it, and that the table is not visible until the reply.
-Catalog tests restore into a new name, compare chunks, versions, tombstones and slots with the backup cut, and check the new epoch and lineage.
-Failure tests inject copy, verification and publication failures and show that no table or staging directory remains.
-Subprocess crash tests stop at every restore step and every swap step; the restarted catalog has the table completely or not at all, and both names or neither exchanged.
-Rename tests check epoch, data, tombstones and slots under the new name, the ended watch, the refusals and each injected failure, the grants after a failed journal, name floor, users write or open, and a REVOKE that waits for the rename.
-Crash tests stop before the rename, after it and after its sync, and with grants after the journal, after the name floor, after the move and around the users write.
-Feed tests watch a swapped name from the old epoch and receive resync, or continue from the exact fork revision.
-Slot tests watch restored and swapped slots without AFTER and receive resync until an acknowledgement, and check the marks after each swap crash point and a refused swap.
-`chunkdb_verify` reports pending Windows swaps and checks their guards and table identities.

@@ -68,12 +68,12 @@ block 0 0
 (nothing written)
 ```
 
-The first executable statement after BEGIN, including DESCRIBE, captures one cut. Both reads use that cut even if either table changes between them.
-Each table has its own revision. If two independent writes happen on either side of the cut, the reads can see the earlier write alone.
-For larger regions, use [GET AREA or GET BLOCKS](reference/chunks/chunk-statements.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and read-only SCAN CHUNKS pages also use the cut.
-READ ONLY skips the transaction's chunk-count limit. Per-statement limits and the transaction's duration and history budgets still apply. [Transaction limits](TRANSACTIONS.md#limits)
-Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction limits and errors](reference/transactions/errors.md#errors).
-To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing changes. With `commit_groups`, you can [write both tables together](TRANSACTIONS.md#write-several-tables).
+The first statement after BEGIN captures one snapshot of both tables. Both reads use it even if either table changes between them.
+Each table has its own revision. Two writes in separate commits can fall on either side of the snapshot, so the reads can see the earlier write alone.
+For larger regions, use [GET AREA or GET BLOCKS](reference/chunks/chunk-statements.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and SCAN CHUNKS pages also use the snapshot.
+A READ ONLY transaction has no limit on the chunks it reads. Per-statement limits and the [duration, memory and history limits](TRANSACTIONS.md#limits) still apply.
+Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction errors](reference/transactions/errors.md#errors).
+To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing changes. You can also [write both tables together](TRANSACTIONS.md#write-several-tables).
 
 ## Keep a derived table up to date
 

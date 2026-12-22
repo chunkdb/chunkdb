@@ -1,26 +1,79 @@
 # Design notes
 
-- [Backup](BACKUP_DESIGN.md): pinned cuts, metadata capture and guarded publication.
-- [Change feed](CHANGE_FEED_DESIGN.md): producer ordering, buffers and durable archives.
-- [Columns](COLUMNS_DESIGN.md): packed state, positional block addressing and schema translation.
-- [Concurrency](CONCURRENCY.md): lock admission, ownership and fail-closed paths.
-- [Connections](CONNECTIONS.md): socket ownership, sessions, cancellation and admission limits.
-- [Expressions](EXPRESSIONS_DESIGN.md): conditions and computed assignments, typing and evaluation.
-- [Extensible format](EXTENSIBLE_FORMAT_DESIGN.md): feature flags and typed extensions.
-- [Secondary indexes](INDEXES.md) covers index builds, maintenance and block lookups.
-- [Messages](MESSAGES.md): application messages in a commit, their WAL TLV and change feed representation.
-- [Replication apply](REPLICATION_APPLY.md) covers follower tables, APPLY of commits, schema changes and maintenance, cross-table groups and catalog apply.
-- [Failover](FAILOVER.md) covers promotion, discovery, lineage and replication durability.
-- [Revisions and frames](FORMAT_V2_DESIGN.md): persistent equality tokens and atomic mutations.
-- [Request I/O](REQUEST_IO.md): polling, reads, dispatch and replies on the request path, and how changes to them are measured.
-- [Table restore](RESTORE_TABLE.md): online RESTORE TABLE, SWAP TABLES, RENAME TO and feed resync.
-- [Swap guard](SWAP_GUARD.md): SWAP TABLES by guarded renames where no atomic exchange exists.
-- [Tables](TABLES_DESIGN.md): catalog leases and directory publication.
-- [Transactions](TRANSACTIONS_DESIGN.md): snapshot history and durable decisions.
-- [Users](USERS_DESIGN.md): SCRAM, rights and metadata recovery.
-- [WAL archive](WAL_ARCHIVE.md) covers continuous archiving, retention, backup scope and restore by seal, revision or commit time.
-- [Slot partitions](SLOT_PARTITIONS.md): partitioned slots, per-partition positions and consumer groups.
-- [Replication feed](REPLICATION_FEED.md) describes the single-table stream for follower updates.
+These notes explain how the server works inside, for people who change its code. Users find commands and guarantees in the [documentation index](../../README.md#documentation).
 
-- [Persistence design](PERSISTENCE.md) records checkpoint, rollback, publication, and platform sync details.
-- [Warm read costs](READ_PATH_COSTS.md) traces GET BLOCK, GET CHUNK and GET AREA from request bytes to reply bytes.
+"In use" means that the server runs the design. "Partly" and "Inactive" notes say at the top what the server does instead.
+
+## Storage
+
+| Note | Topic | Status |
+| --- | --- | --- |
+| [Chunk model](CHUNK_MODEL.md) | Geometry, chunk columns, coordinate index, tombstones | In use |
+| [Columns](COLUMNS_DESIGN.md) | Packed values, block positions, schema history | In use |
+| [Extensible storage](EXTENSIBLE_FORMAT_DESIGN.md) | Feature flags and typed extensions | In use |
+| [Revisions and frames](FORMAT_V2_DESIGN.md) | Revision tokens and atomic frames | In use |
+| [Persistence](PERSISTENCE.md) | Durability modes, checkpoints, barriers, fenced tables, platform syncs | In use |
+| [Shared durability log](WAL_FLUSH_SHARING.md) | One sync for the writes of several chunks | In use, default for new `fsync-wal` tables |
+| [Maintenance pool](MAINTENANCE_POOL.md) | Background checkpoints, eviction, expiry | In use |
+| [Secondary indexes](INDEXES.md) | Runs, builds and lookups by value | In use |
+| [Tables](TABLES_DESIGN.md) | Catalog leases, table publication, migrations | In use |
+| [Chunk registries](CHUNK_KEY_CACHE.md) | Coordinate hashes and cached chunk lookups | In use |
+| [Resident chunk memory](RESIDENT_CHUNK_MEMORY.md) | What a cached chunk costs | In use |
+
+## Transactions and concurrency
+
+| Note | Topic | Status |
+| --- | --- | --- |
+| [Concurrency](CONCURRENCY.md) | Lock order, ownership, failure rules | In use |
+| [Transactions](TRANSACTIONS_DESIGN.md) | Snapshots and commits | In use |
+| [Snapshot vectors](TRANSACTION_SNAPSHOT_VECTOR.md) | One cut across tables | In use |
+| [Block deltas](TRANSACTION_BLOCK_DELTAS.md) | Observed rows and rebased edits | In use |
+| [Block staging](TRANSACTION_BLOCK_STAGING.md) | Reserved memory and undo for a commit | In use |
+| [Transaction intents](TXN_INTENT_RECOVERY.md) | Admission of intents in recovery | In use |
+| [Expressions](EXPRESSIONS_DESIGN.md) | Conditions, computed values, checks | In use |
+| [Area pages](AREA_PAGING.md) | Limits and pages of GET AREA | In use |
+
+## Commit groups
+
+Cross-table commits and request IDs use a synced directory slot. The journal that the other notes describe has code and tests, but no statement activates it.
+
+| Note | Topic | Status |
+| --- | --- | --- |
+| [Commit groups](COMMIT_GROUPS.md) | The slot, request IDs, tags, and the retained journal | Partly: the journal is inactive |
+| [Group records](COMMIT_GROUP_FORMAT.md) | Bytes of decisions, receipts, seals, inventories | Partly: decisions only |
+| [Owner bootstrap](COMMIT_OWNER_BOOTSTRAP.md) | Creation of the owner and `ENABLE FEATURE 'commit_groups'` | In use |
+| [Owner artifact I/O](COMMIT_OWNER_ARTIFACT_IO.md) | Pinned reads and publication of owner files | Partly: the INACTIVE root only |
+| [Owner state and pages](COMMIT_GROUP_OWNER_FORMAT.md) | Bytes of owner roots and trees | Partly: the INACTIVE root only |
+| [Owner values](COMMIT_OWNER_VALUES.md) | Bytes of coverage, groups and the counter | Partly: the counter only |
+| [Group coordinator](COMMIT_GROUP_COORDINATOR.md) | Checks of a journal owner | Inactive |
+| [Group recovery](COMMIT_GROUP_RECOVERY.md) | Evidence that a journal owner needs | Inactive |
+| [WAL durability pins](WAL_DURABILITY_PINS.md) | Sync of an exact WAL file | Inactive |
+
+## Feeds, replication and backup
+
+| Note | Topic | Status |
+| --- | --- | --- |
+| [Change feed](CHANGE_FEED_DESIGN.md) | Order, buffers, archives, slot delivery | In use |
+| [Watch delivery](WATCH_DELIVERY_RATE.md) | Delay from a commit to a watch | In use |
+| [Slot partitions](SLOT_PARTITIONS.md) | Partitions and consumer groups | In use |
+| [Messages](MESSAGES.md) | Application messages in a commit | In use |
+| [Catalog revision](CATALOG_REVISION.md) | WATCH CATALOG positions across restarts | In use |
+| [Replication feed](REPLICATION_FEED.md) | The stream of a table for followers | In use |
+| [Replication apply](REPLICATION_APPLY.md) | Follower tables, APPLY, APPLY GROUP, APPLY CATALOG | In use |
+| [Failover](FAILOVER.md) | Promotion, managed groups, elections | Partly: groups refuse application writes |
+| [Backup](BACKUP_DESIGN.md) | Cuts, pins, streams, offline restore | In use |
+| [Restore, swap and rename](RESTORE_TABLE.md) | RESTORE TABLE, SWAP TABLES, RENAME TO | In use |
+| [Swap guard](SWAP_GUARD.md) | SWAP TABLES by renames | In use on Windows |
+| [WAL archive](WAL_ARCHIVE.md) | Continuous archive and point-in-time restore | In use |
+
+## Connections and requests
+
+| Note | Topic | Status |
+| --- | --- | --- |
+| [Reply shapes](PROTOCOL_FOUNDATION.md) | Extension rules, framing, errors, positions | In use |
+| [Connections](CONNECTIONS.md) | Socket ownership, credit, cancellation, limits | In use |
+| [Users](USERS_DESIGN.md) | SCRAM, rights, recovery | In use |
+| [Request I/O](REQUEST_IO.md) | Polling, dispatch, replies | In use |
+| [Request latency](REQUEST_LATENCY.md) | Where one request spends its time | In use |
+| [Warm read costs](READ_PATH_COSTS.md) | GET BLOCK, GET CHUNK, GET AREA | In use |
+| [SET BLOCK write path](SET_BLOCK_WRITE_PATH.md) | Steps of one small write | In use |

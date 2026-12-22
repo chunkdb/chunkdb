@@ -27,6 +27,8 @@ edit:
     DELETE x y [z]
 ```
 
+GET, SCAN CHUNKS and SHOW TABLE STATS need READ on the table; SHOW TABLE STATS also accepts MONITOR. SET and DELETE need WRITE. COMPACT TOMBSTONES needs ADMIN.
+
 ## Arguments
 
 - `cx`, `cy`, `cz`: signed chunk coordinates, from -9223372036854775808 to 9223372036854775807, rather than block coordinates.
@@ -36,7 +38,7 @@ edit:
 - `BLOCKS`: the blocks from one corner to the other in block coordinates, inclusive and ordered on every axis; it covers the chunks that hold any of them and keeps only these blocks of each.
 - `COLUMNS`: a block-column projection in requested order; chunk metadata remains complete.
 - `WITH SCHEMA`: return `[schema_version, result]` for either an array or a page, including when no chunks match.
-- `$1`: a chunk form supplied through your client. It must match the COLUMNS projection when given. See [Protocol](../../protocol/chunk-form.md#chunk-form).
+- `$1`: a [chunk form](../../protocol/chunk-form.md#chunk-form) supplied through your client. It must match the COLUMNS projection when given.
 - `IF VERSION`: a literal unsigned 64-bit version checked for equality against the destination chunk's current version.
 - `IF ABSENT`: require an unpopulated destination, including a retained empty chunk; conditions are unavailable inside transactions.
 - `META`: update named chunk columns atomically, preserving blocks and unnamed metadata.
@@ -44,14 +46,14 @@ edit:
 - `LIMIT`: requested cells per area page, or maximum positions per scan page. The scan range is 1 through 1024 and its default is 1024.
 - `SCALE k USING`: return each chunk downsampled by k with the named reduction; see [Downsampled areas](downsampled-areas.md#downsampled-areas).
 - `AREA`: in SCAN CHUNKS, list only the chunks inside the range or ball, in the same order.
-- AREA and AREA AROUND must immediately follow the table name in SCAN CHUNKS.
-- SCAN CHUNKS accepts BLOCKS among its trailing options, with no AREA selector. Its COLUMNS can be parenthesized.
+- `AREA` and `AREA AROUND` must immediately follow the table name in SCAN CHUNKS.
+- `BLOCKS` in SCAN CHUNKS can stand anywhere among the trailing options and excludes an AREA selector. COLUMNS can be parenthesized there.
 - `SINCE`: include current identities with producing revisions greater than this value, including retained deletions.
 - `WHERE`: keep only blocks for which a [condition](../../cql/conditions.md#conditions) is true; see [Filter a scan](examples.md#filter-a-scan).
 - `ALLOW SCAN`: for rectangular GET BLOCKS with TO and WHERE. Rectangles covering at most 16 chunks use a coordinate scan. For larger rectangles, `block_value_lookup=true` or ALLOW SCAN lets the server select a [qualifying index](../blocks/block-value-lookups.md). Leaving the option off and omitting ALLOW SCAN uses a coordinate scan. With the option on, omitting ALLOW SCAN requires a usable index within the page bounds. The server returns INVALID_ARGUMENT with `reason=no_index` if no index qualifies, `reason=index_unavailable` if the selected index is unavailable, or `reason=index_candidate_limit` if the plan exceeds a page bound. LIMIT bounds the requested cells on a page.
 - A rectangular index plan rechecks candidates inside the requested page. Equality and IN can restrict index seeks to the page's coordinate bounds. A plan can examine up to 16,384 positions, admit up to 4,096 candidates and read up to 64 candidate chunks. ALLOW SCAN permits coordinate fallback when a bound is reached or an index is unavailable. Indexed and scanned pages both return chunk forms in coordinate order.
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
-- `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
+- `WITH DATA` appends a chunk form or null to each scan row. COLUMNS in SCAN CHUNKS requires it.
 - `PUBLISH` publishes a message in the write's commit as for [blocks](../blocks/publish.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.
 - `TAG $n` supplies the commit's [write tag](../../protocol/write-tags.md#write-tags) as a parameter of 0 to 256 bytes.
 - `ID $n` lets you send the write again safely: a repeat returns the first revision without writing. See [Request IDs](../../protocol/request-ids.md).
@@ -79,7 +81,7 @@ edit:
 
 SET CHUNK with a full form replaces both column domains, including text and bytes.
 A projected write replaces presence and selected block columns while preserving metadata.
-Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
+Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero. A write that adds blocks must include every REQUIRED block column without a default.
 Absent positions lose all block values.
 The form's schema must match the table, and its projected flag and descriptors must match the requested columns.
 

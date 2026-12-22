@@ -31,21 +31,21 @@ table world: rebuilt, next revision 4294967813, highest on disk 517
 ```
 
 The tool prints one line per table, then you start the server again.
-The next write of a rebuilt table gets a revision at or above its printed next revision.
+The next write of a table gets a revision at or above its printed next revision.
 
 ## What the rebuild does
 
 - It needs the exclusive writer lock on a standalone directory. It refuses managed replication directories and any table with `shared_durability_log` before replacing clocks.
 - It runs the `chunkdb_verify` checks on authoritative table records and writes their findings to standard error. Secondary index runs are derived from those records.
 - It reads the highest revision of chunk images, WALs, archived WALs and their bases, coordinate files, transaction intents, slot positions and the restore lineage.
-- Damage other than a missing or malformed clock or initialized marker refuses the whole directory, and no file changes.
+- Errors other than a missing or malformed clock or initialized marker refuse the whole directory, and no file changes. Warnings do not.
 - A writer must finish any pending guarded swap or promotion before you rebuild clocks.
-- It refuses a directory or table that uses a feature this build can only read, as the server does.
+- It refuses a directory or table that uses a feature it can only read.
 - A table whose clock is readable and above every revision on disk keeps it and prints `kept`.
 - Any other table gets a clock 2^32 revisions above its highest revision on disk, or above the directory's version floor when that is higher, and prints `rebuilt`.
 - The margin covers revisions given out but never written, such as relaxed-durability writes lost in a crash.
 - A table whose marker is missing or invalid also gets a new one, and its line ends with `marker rewritten`.
-- A clock is never lowered.
+- A clock is never lowered. If a rebuilt clock would not fit in 64 bits, the tool refuses with `chunk version clock exhausted` and no file changes.
 - Before replacing a clock, it removes and syncs the affected secondary index manifests so the next writer rebuilds the runs. It writes the clock and then the initialized marker, each synced and replaced atomically.
 
 The tool refuses a backup directory; restore the backup with `chunkdb_restore` first.

@@ -1,5 +1,6 @@
 # Authentication and rights
-The user-facing [users guide](../USERS.md) and [protocol reference](../protocol/transport-and-greeting.md) define the supported surface.
+
+The server implements everything on this page. The [users guide](../USERS.md) and [protocol reference](../protocol/transport-and-greeting.md) define the supported surface.
 
 ## Exchange and storage
 
@@ -15,10 +16,8 @@ The server sends one salt and iteration count before the client proves its passw
 AUTH succeeds only while the user still has the verifier the proof matched.
 
 chunkdb.users is checksummed and atomically replaced with file/directory syncs.
-Its checked CKDU format stores users, verifier data, management capability, the channel binding requirement, grants,
-two unsigned limit fields and the unknown-user secret; see [storage format](../storage-format/users.md#users).
-Earlier development formats are refused before permission changes or bookkeeping,
-including in a standalone UserRegistry. There is no users feature bit or catalog ownership link.
+Its checked CKDU format stores users, verifier data, management capability, the channel binding requirement, grants, two unsigned limit fields and the unknown-user secret; see [storage format](../storage-format/users.md#users).
+An unknown format is refused before any change to permissions. There is no feature bit for users.
 Existing sessions consult current rights on each statement, so changes take effect without reconnecting.
 
 Open watches recheck current access when user records change. Table watches need READ and, for another user's slot, ADMIN on `*`. Catalog and replication watches check their respective server rights.

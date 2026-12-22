@@ -5,7 +5,22 @@ You can run a downloaded server or build one from source.
 ## Download
 
 Choose a 2.0 archive for your platform from [Releases](https://github.com/chunkdb/chunkdb/releases).
+
+| Archive suffix | Runs on |
+| --- | --- |
+| `linux-x86_64.tar.gz`, `linux-arm64.tar.gz` | Ubuntu 22.04 or later |
+| `macos-arm64.tar.gz` | macOS 14 or later on Apple silicon |
+| `windows-x86_64.zip` | Windows 10 or later |
+
 Follow [Verify a downloaded archive](VERIFY_RELEASE.md) before extracting it.
+Extract it into its own directory, because the files are at the top level of the archive:
+
+```sh
+mkdir chunkdb
+tar -xzf chunkdb-v2.0.0-linux-x86_64.tar.gz -C chunkdb
+cd chunkdb
+```
+
 The archive contains `chunkdb_server`, `chunkdb_verify`, `chunkdb_restore`, `chunkdb_admin`, and `chunkdb_exporter` ([metrics for Prometheus](EXPORTER.md)).
 Windows executables have the `.exe` suffix.
 

@@ -1,6 +1,8 @@
-# WAL archive and point-in-time restore: design
+# WAL archive and point-in-time restore
 
-A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound (#149).
+The server and `chunkdb_restore` implement this design. While archiving is on, the server refuses commits that write several tables and commits with a request ID, with `INVALID_ARGUMENT reason=archive_enabled`.
+
+A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound.
 `chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision. `--until-time` restores a catalog or one table through a chosen WAL commit time.
 See [Backup scope](#backup-scope) for the role of streamed backups.
 The [backup design](BACKUP_DESIGN.md) defines cuts, pins and publication; [Feed slots and archives](../storage-format/feed-archives.md) defines segments and base descriptors.
@@ -57,7 +59,7 @@ A seal record holds the data-directory id, its capture time, its predecessor's c
 Every table of the catalog appears in every record, including idle, busy and fenced tables.
 A record is published only after every file it names is durable in the archive.
 From format 4 the publisher freezes the coverage digest of each seal, including the shipped inventory and the SHA-256 of each file. Serialization writes the recorded coverage and computes the transport CRC separately. A removed or moved member therefore fails coverage even if the record's CRC is valid. Exact-seal restore also accepts format-3 records before the first covered seal in the restored chain, using the CRCs and chunk boundaries recorded by those writers. Revision restore requires format 4 or newer from the backup anchor.
-The local session records `CKA4` durably before the first covered seal can ship. A format-3 writer with either archive option refuses that session. Starting without archiving ends it.
+Starting without archiving ends the local session.
 Before staging an intent for a time-certified seal, the publisher syncs any advance of `.chunkdb.archive/time-floor`. The new chain pointer also records the floor, even if a later seal omits a table that helped establish it. Startup checks the floor against that published value and every staged certificate before opening tables. Every table opened or reopened in the chain starts at that floor.
 `.chunkdb.archive/chain` holds the last published record's name; a writer start with archiving reads it as the predecessor after finishing a staged record, and a writer start without archiving, or an offline tool that changes table files, removes `.chunkdb.archive/` before any table opens, so the next record starts a new chain.
 Two records naming the same predecessor are a fork, which only two writers of one copied data directory can make; restore refuses it.
@@ -86,7 +88,7 @@ Healthy tables still restore normally, and `chunkdb_verify --archive <path>` che
 
 `--until-revision n` selects the sole table in the backup or takes its name there from `--table`. It follows the backed-up epoch through renames and restores only that table into a new catalog. The inclusive range runs from the backup cut to the highest compatible `sealed` entry. Reserved revisions without a frame still denote a prefix. A busy or fenced entry adds no coverage. A drop or epoch replacement ends coverage. A higher deletion floor ends coverage for a pre-compaction backup, and a follower's first decreasing sealed revision ends coverage for the earlier anchor. Earlier compatible seals still certify their cuts. Take a fresh backup to resume roll-forward after either boundary. R is the first compatible seal that certifies n. Its table name, manifest, users and ledger determine the restored catalog.
 
-Revision restore verifies the ordered records from the exact backup anchor to the newest seal of that chain before selecting R. It verifies the selected epoch's listed files through R, including segments that overhang the requested cut. It verifies each pinned image against its descriptor, then reconstructs the archived state from that image, a retained-empty base or a never-written base. The join compares revision, WAL commit time, presence, values and chunk columns under the selected schema. This permits checkpoints re-encoded at the same revision after a schema change. At later joins restore checks the next descriptor base against the previous segment's result. All needed chunk chains are checked before appending archived frames. The append checks the source files again and takes whole frames. All members of a table transaction share the same revision. GROUP frames require directory admission and are refused while the restore path admits only INACTIVE commit owners.
+Revision restore verifies the ordered records from the exact backup anchor to the newest seal of that chain before selecting R. It verifies the selected epoch's listed files through R, including segments that overhang the requested cut. It verifies each pinned image against its descriptor, then reconstructs the archived state from that image, a retained-empty base or a never-written base. The join compares revision, WAL commit time, presence, values and chunk columns under the selected schema. This permits checkpoints re-encoded at the same revision after a schema change. At later joins restore checks the next descriptor base against the previous segment's result. All needed chunk chains are checked before appending archived frames. The append checks the source files again and takes whole frames. All members of a table transaction share the same revision. GROUP frames are refused.
 
 Revision and time restore claim the destination with an operation-specific payload in the existing incomplete restore guard and keep the writer lock while they work. Restore creates each missing ancestor with a marker for the outstanding parent sync. It clears the marker after the parent sync, including on retry. The guard records native identities before the private staging child or any installed entry appears at the destination. A retry takes the same lock, moves each candidate into a private sibling directory and verifies its identity there before deleting it. A foreign replacement stops the retry and is preserved. Restore installs the catalog manifest last, syncs the installed names, then records the request and catalog identities in the installed guard. A matching retry can finish guard removal after archive retention prunes its source seals. A sync failure after guard removal reports an unknown outcome and preserves the files because a read-only opener may already hold the generation.
 
@@ -106,13 +108,13 @@ Select the catalog record R as the newest record captured at or before the reque
 
 For each selected table, choose the first such certifying seal, then stop immediately before the lowest post-backup revision with a WAL frame whose commit time exceeds T. In the absence of such a frame, use the certifying seal's revision. This is the largest valid revision prefix. A later revision can have a lower timestamp after a write stamps before reserving its revision. File times play no part. Use the catalog seal's manifest unless an included frame needs a newer schema. In that case use a manifest for the exact required version from a seal through the certifier, or refuse the cut. Scan seal summaries one at a time, retaining seal identities, the selected catalog and terminal frontiers for the selected tables. Reopen the records for those tables' inventories and first certifying seals and check their coverage again. Verify the archive file inventories and joins for all selected tables before appending any WAL. Then publish the catalog under the same destination guard used for revision restore.
 
-Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark. When cross-table groups are admitted to archive restore, their shared decision must lower the per-table cuts together if any participant lies beyond its cut.
+Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark.
 
 A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it.
 
 ## Backup scope
 
-BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. Selecting tables with a TABLES clause is a proposal.
+BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. It cannot select tables.
 See the [backup stream protocol](../protocol/backup-stream.md#backup-stream) and [backup instructions](../BACKUP.md#download-a-backup).
 Archive roll-forward takes a BACKUP TO directory.
 
@@ -126,10 +128,3 @@ Archive roll-forward takes a BACKUP TO directory.
 - After the record, before staged removal: the next pass ships them again as equal and lists them again; a record may repeat a file.
 - During retention: the record is gone first; its remaining files are listed by no record and never read.
 - During revision restore, the claimed destination stays guarded through staging, rebinding and installation. A rerun replaces owned incomplete contents or finishes publication of the matching installed generation. Exact-seal restore uses guarded temporary-directory publication.
-
-## Checks
-
-Crash tests stop the archiver at each point above, including between shipping the record and replacing `chain`, and check that a restart ships again, the chain has no fork and the archive still restores.
-A restore test writes, backs up, then writes with ALTER, collection, transactions, CREATE and DROP TABLE, and compares a restore at a selected seal with the acknowledged state. Revision and time tests compare the restored state with the acknowledged writes at chosen cuts.
-Damage tests remove a listed segment, break a chunk chain, restart without archiving, fork a chain, and start the archive after the backup.
-The archive is off by default; a bench scenario with `--archive-dir` measures writes with archiving on.

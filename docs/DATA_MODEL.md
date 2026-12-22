@@ -8,7 +8,9 @@ A block is one cell at signed coordinates `x y` in 2D or `x y z` in 3D. SET BLOC
 
 A chunk is a rectangle or cuboid of blocks with a fixed shape. `CHUNK 2 x 2` creates four block positions per chunk. `CHUNK 2 x 2 x 2` creates eight and selects 3D. The default is 2D with 16 × 16 blocks per chunk. `LARGE` controls how chunks are grouped on disk. The default is 8 × 8 chunks in 2D and 8 × 8 × 1 in 3D. Set `LARGE 8 x 8 x 8` at creation to group eight chunks along each 3D axis. Both shapes are fixed at creation. See [Table geometry](reference/tables/table-statements.md#arguments).
 
-Chunk coordinates use the same number of axes as block coordinates. Divide each block coordinate by the corresponding chunk side and round down. In a table with chunk width 2, block x-coordinates `-2` and `-1` are in chunk x-coordinate `-1`, and `0` and `1` are in chunk x-coordinate `0`. GET CHUNK and GET AREA take chunk coordinates. GET BLOCK, point lists and rectangular GET BLOCKS use block coordinates. [GET BLOCKS FROM ... WHERE](reference/blocks/block-value-lookups.md) searches the table without input coordinates. See [Chunks and areas](reference/chunks/chunk-statements.md).
+Chunk coordinates use the same number of axes as block coordinates. Divide each block coordinate by the corresponding chunk side and round down. In a table with chunk width 2, block x-coordinates `-2` and `-1` are in chunk x-coordinate `-1`, and `0` and `1` are in chunk x-coordinate `0`. GET CHUNK and GET AREA take chunk coordinates. GET BLOCK, point lists and BLOCKS selections use block coordinates. [GET BLOCKS FROM ... WHERE](reference/blocks/block-value-lookups.md) searches the table without input coordinates. See [Chunks and areas](reference/chunks/chunk-statements.md).
+
+Each write that changes a chunk gives it a new version, which IF VERSION compares before a later write. See [Versions and positions](cql/versions-and-positions.md).
 
 ## Block columns and chunk columns
 

@@ -76,6 +76,6 @@ Migrations that change grants accept users images up to the 64 MiB users file li
 Existing names remain retryable when the ledger is full.
 Migrations require the server's data-directory writer lock.
 
-MIGRATE requires the recorded `migrations` feature, which every directory a 2.0 build creates has; see [Feature activation](../tables/feature-activation.md#feature-activation).
+MIGRATE requires the `migrations` feature, which new directories have; see [Feature activation](../tables/feature-activation.md#feature-activation).
 
 [Migration reference index](../MIGRATIONS.md)

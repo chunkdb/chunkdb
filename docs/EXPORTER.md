@@ -51,6 +51,7 @@ scrape_configs:
 | `--no-channel-binding` | off | Do not bind the login to its TLS connection; needed only when something between the exporter and the server ends TLS. |
 | `--timeout-ms` | `5000` | 1–600000 ms for one scrape: connecting, logging in and reading SHOW METRICS. |
 | `--log-level` | `info` | `info`, `warn` or `error`. |
+| `--help`, `-h` | | Print the options and exit. |
 
 SIGTERM or SIGINT stops the exporter on Linux and macOS. On Windows, use a console control event such as Ctrl+C.
 
@@ -68,7 +69,7 @@ Resolving the URI's host does not observe `--timeout-ms`. When the listener time
 `HEAD /metrics` returns the headers of `GET /metrics`.
 Other paths get `404`, other methods `405` with `Allow: GET, HEAD`, and a malformed request `400`.
 The listener replies `431` if it reads 8192 bytes without completing the headers. It uses a best-effort timeout of `--timeout-ms` plus 1000 ms for reading headers and for waiting for a scrape result. It replies `408` when its timeout check finds headers still pending and `503` when it finds a scrape still pending. A ready read or completed scrape can be handled first.
-The listener holds at most 16 connections; a slow client delays no other one.
+The listener holds at most 16 connections and closes an old one to accept another; a slow client delays no other one.
 
 ## Metrics
 

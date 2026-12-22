@@ -14,9 +14,4 @@ COMMIT of a read-only transaction checks the snapshots it used. The writes it ob
 
 DROP TABLE, SWAP TABLES and RENAME TO wait for COMMIT's leases. If the catalog change wins admission first, a transaction that used the changed table conflicts at COMMIT. See [Transactions](../TRANSACTIONS.md).
 
-<a name="commit-group-recovery-discovery"></a>
-<a name="retained-id-ownership"></a>
-<a name="joined-recovery-evidence"></a>
-<a name="whole-group-recovery-plans"></a>
-
-Startup refuses GROUP frames outside the synced directory decision, and RECOVER TABLE cannot settle a directory decision. Cross-table commits do not use the [commit-group owner](../storage-format/commit-group-owner.md#commit-group-owner), which stays INACTIVE. See the [group recovery design](../design/COMMIT_GROUP_RECOVERY.md) for how recovery evidence is checked.
+RECOVER TABLE cannot settle a directory decision. Restart the writer instead. The decision is separate from the directory's [commit-group owner](../storage-format/commit-group-owner.md#commit-group-owner) record.

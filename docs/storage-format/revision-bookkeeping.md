@@ -7,7 +7,7 @@
 | `chunkdb.snapshot` | `CKSG`, generation `u64`, CRC32 over the first 12 bytes |
 
 Clock reservations sync their complete record and directory entry before tokens are issued; first initialization publishes the clock before the initialized marker.
-A valid initialized marker with missing, unreadable, or malformed clock is damage and refuses writer opening.
+A valid initialized marker with a missing clock is damage and refuses writer opening. So does an unreadable or malformed clock or marker.
 
 Offline, `chunkdb_admin rebuild-version-clock` checks every table before repairing clocks or markers. It requires a standalone directory with no shared-log tables. See [Rebuild a lost version clock](../REBUILD_VERSION_CLOCK.md).
 

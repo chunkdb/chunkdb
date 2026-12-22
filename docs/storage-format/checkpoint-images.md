@@ -21,7 +21,7 @@ Types are strictly ascending, with no duplicates:
 | 2 | PRESENCE, required | `ceil(B/8)` bytes |
 | 3 | VARS, when entries exist | nonempty VARS encoding, at most 64 MiB |
 | 4 | SCHEMA | schema version `u64`, never compressed |
-| 5 | CHUNK_COLUMNS | complete metadata row, required when the stored chunk schema is nonempty |
+| 5 | CHUNK_COLUMNS | complete [metadata row](packed-chunk-state.md#chunk-metadata-row), required when the stored chunk schema is nonempty |
 
 Absent SCHEMA means version 1; writers include it when the schema version exceeds 1.
 A schema beyond the table's current version is damage; section sizes are checked against the stored schema and table geometry before translation.
