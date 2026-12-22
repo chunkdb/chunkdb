@@ -20,7 +20,9 @@ namespace {
 using namespace chunkdb;
 using namespace chunkdb::migration_test;
 
-struct Operation { const char* name; const char* statement; std::size_t files; bool directory; };
+// files counts replacements after the decision. For cross-table units the
+// ledger is the decision itself, so it is not replaced during redo.
+struct Operation { const char* name; const char* statement; std::size_t files; bool directory; bool cross_table = false; };
 const Operation kOperations[] = {
     {"noop_create", "CREATE TABLE IF NOT EXISTS realm (ignored i8 DEFAULT 1000) CHUNK 8 x 8", 1U, false},
     {"noop_add", "ALTER TABLE realm ADD COLUMN IF NOT EXISTS v u8", 1U, false},
@@ -55,6 +57,14 @@ const Operation kOperations[] = {
     {"unit_check", "ALTER TABLE realm ADD CHECK (v < 100); ALTER TABLE realm ADD COLUMN a u8 NULL", 2U, false},
     {"unit_drop_null", "ALTER TABLE realm ALTER COLUMN extra DROP NULL; ALTER TABLE realm ADD COLUMN a u8 NULL", 2U, false},
     {"unit_grants", "REVOKE READ ON realm FROM limited; GRANT ADMIN ON realm TO limited", 2U, false},
+    {"cross_slot", "ALTER TABLE realm ALTER COLUMN v TYPE u8; ALTER TABLE other ADD COLUMN b u8 NULL; "
+                   "ALTER TABLE realm ADD COLUMN a u8 NULL; CREATE SLOT 'second' ON other COLUMNS (b); "
+                   "GRANT WRITE ON realm TO limited; CREATE SLOT 'second' ON realm COLUMNS (a); "
+                   "GRANT READ ON other TO limited", 5U, false, true},
+    {"cross_create", "CREATE TABLE fresh (v u8) CHUNK 2 x 2; ALTER TABLE realm ADD COLUMN a u8 NULL; "
+                     "ALTER TABLE fresh ADD COLUMN b u8 NULL; GRANT WRITE ON realm TO limited", 4U, true, true},
+    {"cross_noop", "ALTER TABLE realm ADD COLUMN IF NOT EXISTS v u8; DROP SLOT IF EXISTS 'absent' ON other",
+        0U, false, true},
 };
 
 // The number of steps of a migration statement.
@@ -101,6 +111,10 @@ StoreId Seed(const std::filesystem::path& root, const Operation& operation) {
     if (std::string(operation.name) == "create" || std::string(operation.name) == "unit_create") return {};
     Reply(e.Run(kCreate), "+OK\r\n");
     assert(e.Run(std::string("SET BLOCK 0 0 IN realm v=") + (std::string(operation.name) == "clamp" ? "300" : "7")).front() == ':');
+    if (operation.cross_table && std::string_view(operation.name) != "cross_create") {
+        Reply(e.Run("CREATE TABLE other (v u8) CHUNK 2 x 2 x 2"), "+OK\r\n");
+        assert(e.Run("SET BLOCK 0 0 0 IN other v = 8").front() == ':');
+    }
     Reply(e.Run("FLUSH WAL"), "+OK\r\n");
     if (std::string(operation.name) == "drop_column") Reply(e.Run("ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+OK\r\n");
     if (std::string(operation.name) == "unit_drop_null") {
@@ -172,6 +186,41 @@ void Check(const std::filesystem::path& root, const Operation& operation, const 
         return;
     }
     const auto table = e.catalog->Find("realm");
+    if (operation.cross_table) {
+        const bool change = applied && name != "cross_noop";
+        const bool with_slots = applied && name == "cross_slot";
+        assert(table && table->store_id() == before);
+        const auto realm = table->Info();
+        assert(!realm.schema.pending && !ReadStoreManifest(root / "tables/realm")->schema.pending);
+        assert(realm.schema.columns.size() == (change ? 2U : 1U));
+        assert(realm.schema.columns.front().type.size == (with_slots ? 8U : 16U));
+        if (change) assert(realm.schema.columns.back().name == "a");
+        const auto grants = e.users->Find("limited")->grants;
+        assert(grants.at("realm") == (change ? Right::kWrite : Right::kRead));
+        assert(grants.contains("other") == with_slots);
+        assert(e.Run("GET BLOCK 0 0 FROM realm COLUMNS v").find(":7\r\n") != std::string::npos);
+        if (name == "cross_create") {
+            const auto fresh = e.catalog->Find("fresh");
+            assert(static_cast<bool>(fresh) == applied);
+            if (fresh) assert(fresh->Info().schema.columns.back().name == "b");
+        } else {
+            const auto other = e.catalog->Require("other");
+            assert(other->Info().schema.columns.size() == (change ? 2U : 1U));
+            if (change) assert(other->Info().schema.columns.back().name == "b");
+            assert(e.Run("GET BLOCK 0 0 0 FROM other COLUMNS v").find(":8\r\n") != std::string::npos);
+            for (const auto& member : {table, other}) {
+                const auto slots = member->ListFeedSlots();
+                const auto seeded = name == "cross_slot" && member == table ? 1U : 0U;
+                assert(slots.size() == seeded + (with_slots ? 1U : 0U));
+                if (seeded != 0U) assert(slots.front().name == "first");
+                if (with_slots) {
+                    assert(slots.back().name == "second" && slots.back().filters.column_ids);
+                    assert(slots.back().filters.column_ids->front() == member->Info().schema.columns.back().id);
+                }
+            }
+        }
+        return;
+    }
     if (name == "unit_create") {
         // Every step or none: the table, its added column and the grant.
         assert(static_cast<bool>(table) == applied);
@@ -294,6 +343,10 @@ void Matrix(const std::string& executable) {
             "CHUNKDB_FAILPOINT_MIGRATION_DECISION_SYNC_FAIL_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_PENDING_REMOVE_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_MIGRATION_AFTER_PENDING_REMOVE_ONCE"};
+        if (operation.cross_table) {
+            points.push_back("CHUNKDB_FAILPOINT_CRASH_MIGRATION_PREPARE_AFTER_RENAME_ONCE");
+            points.push_back("CHUNKDB_FAILPOINT_CRASH_MIGRATION_LEDGER_AFTER_RENAME_ONCE");
+        }
         for (std::size_t i = 0; i < operation.files; ++i) {
             const auto base = "CHUNKDB_FAILPOINT_CRASH_MIGRATION_FILE_" + std::to_string(i);
             points.push_back(base + "_BEFORE_PUBLISH_ONCE"); points.push_back(base + "_AFTER_PUBLISH_ONCE");
@@ -313,7 +366,17 @@ void Matrix(const std::string& executable) {
                 LoadFile(dir.path() / "tables/realm/chunkdb.slots") : std::vector<std::uint8_t>{};
             std::cout << operation.name << ' ' << point << '\n' << std::flush;
             assert(RunChild(executable, {"--crash", dir.path().string(), operation.name, point}) == 86);
-            const bool applied = point != "CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE";
+            const bool applied = point != "CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE" &&
+                                 point != "CHUNKDB_FAILPOINT_CRASH_MIGRATION_PREPARE_AFTER_RENAME_ONCE";
+            if (operation.cross_table) {
+                assert(ReadMigrationRecords(dir.path()).size() == (applied ? 1U : 0U));
+                if (point != "CHUNKDB_FAILPOINT_CRASH_MIGRATION_AFTER_PENDING_REMOVE_ONCE") {
+                    const auto journal = ReadMigrationJournal(dir.path());
+                    assert(journal && journal->cross_table() && journal->files.size() == operation.files + 1U);
+                    const auto state = ValidateMigrationJournal(dir.path(), *journal);
+                    assert(state == (applied ? MigrationJournalState::kDecided : MigrationJournalState::kPrepared));
+                }
+            }
             std::optional<StoreId> planned_id;
             if (const auto pending = ReadMigrationJournal(dir.path())) planned_id = pending->table_id;
             Check(dir.path(), operation, before, applied);
@@ -377,8 +440,12 @@ void RecoveryCrash(const std::string& executable) {
         refused = false;
         try { TableCatalog catalog(multi); } catch (const std::runtime_error&) { refused = true; }
         assert(refused && LoadFile(dir.path() / kMigrationPendingFileName) == image);
-        assert(RunChild(executable, {"--recover", dir.path().string(), operation.name,
-            "CHUNKDB_FAILPOINT_CRASH_MIGRATION_FILE_0_AFTER_PUBLISH_ONCE"}) == 86);
+        const auto replacements = operation.cross_table ? operation.files : 1U;
+        for (std::size_t i = 0; i < replacements; ++i) {
+            const auto point = "CHUNKDB_FAILPOINT_CRASH_MIGRATION_FILE_" + std::to_string(i) + "_AFTER_PUBLISH_ONCE";
+            assert(RunChild(executable, {"--recover", dir.path().string(), operation.name, point}) == 86);
+            assert(LoadFile(dir.path() / kMigrationPendingFileName) == image);
+        }
         Check(dir.path(), operation, before, true);
         Check(dir.path(), operation, before, true);
     }
@@ -394,12 +461,12 @@ void RecoveryCrash(const std::string& executable) {
         {"ALTER TABLE realm ADD COLUMN extra u8 NULL; SET BLOCK 0 0 IN other v = 9", "SYNTAX", "MIGRATE step 2 must be"},
         {"TRUNCATE TABLE realm", "SYNTAX", "MIGRATE step 1 at column"},
         {"ALTER TABLE realm ADD COLUMN extra u8 NULL; TRUNCATE TABLE other", "SYNTAX", "MIGRATE step 2 at column"},
-        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE other ADD COLUMN extra u8 NULL",
-            "INVALID_ARGUMENT", "use one table name or grant target"},
+        {"ALTER TABLE realm ADD COLUMN extra u8 NULL; DROP TABLE other",
+            "INVALID_ARGUMENT", "run DROP TABLE as a migration of its own"},
         {"GRANT WRITE ON realm TO limited; REVOKE READ ON other FROM limited",
-            "INVALID_ARGUMENT", "use one table name or grant target"},
+            "INVALID_ARGUMENT", "use one grant target"},
         {"CREATE SLOT 'second' ON realm; GRANT WRITE ON other TO limited",
-            "INVALID_ARGUMENT", "use one table name or grant target"},
+            "INVALID_ARGUMENT", "outside the migration's tables"},
     };
     for (const auto& test : cases) {
         const auto reply = e.Run(std::string("MIGRATE 'refused' ") + test.statement);

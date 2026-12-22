@@ -1281,11 +1281,13 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         ++counters->checked;
         try {
             if (const auto journal = chunkdb::ReadMigrationJournal(data_dir)) {
-                chunkdb::ValidateMigrationJournal(data_dir, *journal);
+                const auto state = chunkdb::ValidateMigrationJournal(data_dir, *journal);
                 Report(counters, false, "migration_recovery_pending", data_dir / chunkdb::kMigrationPendingFileName,
                        (journal->catalog_operation ? "DROP TABLE or RENAME TO of table '" + journal->table + "'"
                                                    : "migration '" + journal->record.name + "'") +
-                           " requires a writer start to finish publication");
+                           (state == chunkdb::MigrationJournalState::kPrepared
+                                ? " was not decided and requires a writer start to discard its preparation"
+                                : " requires a writer start to finish publication"));
             }
         } catch (const std::exception& error) {
             Report(counters, true, "migration_pending_invalid", data_dir / chunkdb::kMigrationPendingFileName, error.what());

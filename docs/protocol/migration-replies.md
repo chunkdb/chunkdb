@@ -14,4 +14,4 @@
 
 A `skipped` reply leaves the original record unchanged. A caller needs visibility rights for every step to see the unit. See [Migrations](../reference/migrations/migrate.md) for rights and recovery behavior.
 MIGRATION_MISMATCH identifies different text under a recorded migration name.
-MIGRATE returns SYNTAX with the step number for data writes and unknown commands inside a unit. Metadata steps that name different tables or grant targets receive INVALID_ARGUMENT. A refused unit executes no steps and adds no SHOW MIGRATIONS row. See [Migrations](../reference/migrations/migrate.md).
+One unit can change metadata on several tables. SHOW MIGRATIONS returns a single row with all steps in statement order. MIGRATE returns SYNTAX with the step number for data writes and unknown commands inside a unit. A grant outside the unit's tables or different targets in a grant-only unit receive INVALID_ARGUMENT. A refused unit leaves all steps unapplied and adds no SHOW MIGRATIONS row. See [Migrations](../reference/migrations/migrate.md).

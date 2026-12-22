@@ -1,6 +1,8 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,6 +47,11 @@ struct MigrationJournal {
     std::string table;
     StoreId table_id{};
     std::string operation_name;
+    // Version 3 binds every other table, including conditional no-ops.
+    // Only the first table can be a staged CREATE.
+    std::map<std::string, StoreId, std::less<>> additional_tables;
+
+    [[nodiscard]] bool cross_table() const noexcept { return !additional_tables.empty(); }
 };
 
 void RequireValidMigrationName(std::string_view name);
@@ -59,13 +66,20 @@ void RequireValidMigrationName(std::string_view name);
 [[nodiscard]] std::optional<MigrationJournal> ReadMigrationJournal(const std::filesystem::path& root);
 void WriteMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal, bool* published = nullptr);
 // Checks all participants and identities before any recovery mutation.
-void ValidateMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal);
+// Only a version-3 preparation can be waiting for its ledger decision.
+enum class MigrationJournalState { kPrepared, kDecided, kCatalogOperation };
+MigrationJournalState ValidateMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal);
+// The caller holds every existing member exclusively until publication
+// completes and fences on failure if the pending record may have survived.
+void CommitMigrationUnit(const std::filesystem::path& root, const MigrationJournal& journal,
+                         bool& recovery_required, const std::function<void()>& after_decision);
 void CompleteMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal);
 // For a catalog operation: whether its directory move happened, that is,
 // whether `tables/<table>` is gone.
 [[nodiscard]] bool CatalogOperationMoved(const std::filesystem::path& root, const MigrationJournal& journal);
-// Removes the journal of a catalog operation whose move did not happen.
-void DiscardCatalogOperation(const std::filesystem::path& root);
-void RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode);
+// Removes an undecided journal while holding exclusive writer admission.
+void DiscardMigrationJournal(const std::filesystem::path& root);
+// A read-only open uses the observed ledger count to recheck the inventory.
+std::size_t RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode);
 
 }  // namespace chunkdb

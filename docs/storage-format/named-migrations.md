@@ -1,6 +1,6 @@
 # Named migrations
 
-`data_dir/chunkdb.migrations` is a completed ledger bound to the data-directory identity, at most 16 MiB and 16384 records:
+`data_dir/chunkdb.migrations` is a ledger bound to the data-directory identity, at most 16 MiB and 16384 records:
 
 1. `CKML`, version `1:u16`, reserved zero `u16`, data-directory ID (16 bytes), record count `u32`.
 2. Each record: name length `u32` and name, applied Unix milliseconds `u64`, user length `u32` and user, statement length `u32` and statement.
@@ -12,7 +12,9 @@ Statements are nonempty UTF-8, at most 65536 bytes, without CR/LF/NUL; completed
 MIGRATE preserves keyword case and interior whitespace after trimming its separator and trailing spaces/tabs, and requires one supported schema statement without parameter frames, or 2 to 64 of them separated by `;`, which are one migration and one record.
 SHOW MIGRATIONS derives the ordered step text from the recorded statement and reports `outcome` as `applied` for each completed record. A skipped retry does not write a record or update the original one.
 
-`data_dir/chunkdb.migration.pending` stores the version-1 durable redo decision, at most 165 MiB:
+## Single-table and grant-only decisions
+
+For a migration on one table or a grant-only unit, `data_dir/chunkdb.migration.pending` stores the version-1 durable redo decision, at most 165 MiB:
 
 1. `CKMJ`, version `1:u16`, reserved zero `u16`, data-directory ID (16 bytes), one record encoded as above.
 2. Directory action `u8` (0 none, 1 create, 2 drop), table length `u32` and name, table StoreId (16 bytes), operation-name length `u32` and name.
@@ -32,7 +34,7 @@ Required participants depend on the operation:
 - Several steps: a manifest for ALTER TABLE, slot records and the table manifest for slot changes, users for GRANT or REVOKE, and a manifest and index for table creation.
 - A manifest or slot records file can be omitted when every conditional step that could change it is a no-op; recovery checks those conditions against the unchanged state on disk.
 
-Every operation includes the ledger and rejects unrelated participants. A journal binds at most one table epoch and carries metadata images only. Each unit names one table or one grant target.
+Every operation includes the ledger and rejects unrelated participants. Version 1 binds at most one table epoch and carries metadata images only.
 CREATE prepares its exact manifest under `.chunkdb.staging/<table>.<16 lowercase hex digits>/`; DROP uses the corresponding `.chunkdb.dropped/` operation name.
 Synced atomic journal publication decides the migration.
 Completion publishes DROP’s version floor first, applies any directory move, replaces metadata, publishes the ledger, then removes/syncs the journal.
@@ -44,6 +46,20 @@ Writer recovery validates every participant before changing any.
 
 Current bytes must equal before or after bytes, and prepared CREATE must match its image.
 A directory move must have exactly one expected identity at its two names.
+
+## Multi-table preparations
+
+Version 3 of `chunkdb.migration.pending` carries the prepared images for a unit with 2 to 64 tables. Its size limit is 417 MiB. It uses the version-1 layout with these changes.
+
+- The header version is `3:u16`. The table name and StoreId identify the first table or slot step. Only that table can have a directory action, either none or create.
+- After the operation name comes an additional table count `u32` (1–63), followed in ascending name order by each name length `u32`, name and 16-byte StoreId. Names and epochs are unique. Every table or slot step binds its table even when its condition already holds. Grants must name a member.
+- For N tables the file count is at most 2N + 2. Each table has up to two images per state, a manifest and either slot records or the initial empty coordinate inventory. The users file occurs at most once. The last participant contains the previous ledger, if present, and its exact next append. Native image limits and the final CRC32 apply as in version 1.
+
+The writer syncs this preparation and its directory before atomically replacing and syncing `chunkdb.migrations`. The ledger append decides the whole unit. The writer then publishes any CREATE directory, replaces the member files and users file, and removes the preparation with a directory sync. It does not append again during completion.
+
+Writer recovery checks all identities, paths, images and omitted conditional changes before modifying any file. If the ledger matches the previous image, every participant must still match its before-image. Recovery discards the preparation and startup cleans up private staging. If the ledger matches the exact next append, recovery syncs the directory before redoing all participants from their before or after states. Any other combination refuses recovery. Read-only and shared-writer opens refuse pending preparations.
+
+## Catalog operations
 
 DROP TABLE and ALTER TABLE ... RENAME TO outside MIGRATE use format version 2 for the grant change, written only when the users file holds grants the change alters:
 

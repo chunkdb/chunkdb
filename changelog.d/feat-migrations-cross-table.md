@@ -1,0 +1,1 @@
+- Apply schema, slot and grant changes across several tables in one MIGRATE unit. One ledger entry decides the whole unit, including after a crash. Grants must name a table the unit changes, and grant-only units keep one grant target. The audit log names every table of the unit. (#161)

@@ -1759,6 +1759,12 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::Ack&) { info.verb = "ACK"; },
             [&](const cql::Migrate& migrate) {
                 std::visit([&](const auto& inner) { DescribeStatement(cql::Statement(inner), info); }, migrate.statement);
+                // A unit can change several tables: name each once, in statement order.
+                std::set<std::string> named{info.table};
+                for (const auto& step : migrate.then) {
+                    const auto table = std::visit([](const auto& inner) { return inner.table; }, step);
+                    if (named.insert(table).second) info.table += "," + table;
+                }
                 info.verb = "MIGRATE";
                 info.audit_event = "migrate";
                 info.migration = migrate.name;
