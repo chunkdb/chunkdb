@@ -87,6 +87,23 @@ bool HasLaterBatch(const Bytes& bytes, std::size_t at) {
     }
 }
 
+// Whether the damaged batch is the interrupted append that ends the file. Its
+// payload can contain the bytes of a complete batch, so its own length and the
+// lengths of its entries decide when both reach the end.
+bool InterruptedAppend(const Bytes& bytes, std::size_t at) {
+    const std::uint64_t left = bytes.size() - at;
+    if (left < kBatchHeaderBytes) return true;
+    if (std::ranges::equal(kBatchMagic, std::span(bytes).subspan(at, kBatchMagic.size()))) {
+        const auto count = ReadLe32(bytes, at + 12U);
+        std::uint64_t end = kBatchHeaderBytes;
+        for (std::uint32_t i = 0U; i < count && end < left; ++i)
+            end += left - end < kEntryHeaderBytes ? left
+                : kEntryHeaderBytes + std::uint64_t{ReadLe32(bytes, at + static_cast<std::size_t>(end) + 16U)};
+        if (ReadLe32(bytes, at + 8U) >= left && end + kCrcBytes >= left) return true;
+    }
+    return !HasLaterBatch(bytes, at);
+}
+
 std::optional<std::uint64_t> SegmentNumber(const std::string& name) {
     if (name.size() != kSegmentPrefix.size() + 16U || !name.starts_with(kSegmentPrefix)) return {};
     std::uint64_t number = 0U;
@@ -198,7 +215,7 @@ ReplicationLogSegments::Contents ReplicationLogSegments::Load(std::uint64_t firs
             std::optional<Batch> batch;
             try {
                 batch = ParseBatch(*bytes, offset);
-                if (!batch && (!last || HasLaterBatch(*bytes, offset))) Damaged(path, "invalid batch before a later one");
+                if (!batch && (!last || !InterruptedAppend(*bytes, offset))) Damaged(path, "invalid batch before a later one");
             } catch (const std::runtime_error& error) {
                 Damaged(path, error.what());
             }
