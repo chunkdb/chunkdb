@@ -42,6 +42,18 @@ A refused push changes nothing.
 Retry a commit after a confirmed rollback using the same push.
 After OUTCOME_UNKNOWN, recover the table or restart before retrying.
 
+## APPLY GROUP
+
+`APPLY GROUP $1 [$2 ...]` applies all the chunks of one commit to one follower. It requires REPLICATION on `*` and runs outside transactions on a writable server. HELLO advertises `replication_apply_group`.
+
+`WATCH t REPLICATION` sends one `replication` push per commit, including transactions that read several tables and write several chunks of `t`. Pass that push unchanged as the binary parameter of `APPLY GROUP $1`. Use `APPLY $1` for progress.
+
+If you supply the chunks in several frames, send them together in one statement, such as `APPLY GROUP $1 $2`. Each parameter holds a complete [replication push](#apply) with a nonempty subset of the chunks. Number the parameters consecutively from `$1` in order. Include every chunk exactly once. The statement defines the complete set, so the receiver cannot detect a chunk omitted by the caller. Sending parts as separate statements can advance the revision after the first part and skip the rest.
+
+All frames must agree on epoch, positive revision, commit time, user and schema version. Every chunk version must equal the revision. The single-table rules for `tag`, `txn` and `txn_tables` apply to every frame. Repeated coordinates, mixed commits, progress and cross-table transactions receive INVALID_ARGUMENT. The entire statement shares the `--feed-buffer-bytes` and 1048576-value limits.
+
+The reply is `applied` once all chunks are durable, or `skipped` if the follower has already reached the revision. A successful new commit emits one replication push. Follow the [APPLY retry rules](#apply) with the whole group.
+
 ## APPLY CATALOG
 
 `APPLY CATALOG $1` takes the RESP3 bytes of one [WATCH CATALOG](watch-catalog.md#watch-catalog) `catalog` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. The value limit also applies to bootstrap and resync snapshots. Increasing the byte limit does not make a snapshot above the value limit applicable. APPLY CATALOG needs REPLICATION and an exclusive writer with the `catalog_revision` and `catalog_apply` directory features. Run it outside transactions.
@@ -58,9 +70,5 @@ Send a `snapshot` to initialize a receiver or start a different catalog epoch. S
 The response is the saved `{epoch, revision}`. A push at or below the saved revision in the same epoch returns the saved position. Use `SHOW APPLIED CATALOG` with REPLICATION to retrieve it after reconnecting to the exclusive writer. That query returns null before the first successful apply and on read-only and shared servers. SHOW STATUS also includes it under `applied_catalog`. Use the position in `WATCH CATALOG AFTER epoch revision` on the primary. If APPLY CATALOG fails, stop forwarding later pushes and resume from the stored position. Changes before the failure may already be visible and replay keeps matching epochs.
 
 Catalog replay sets up tables for an independent table replication stream. Table APPLY accepts single-table commit and progress pushes. Table `schema`, `collect`, and `compact` pushes receive INVALID_ARGUMENT.
-
-## APPLY GROUP availability
-
-`APPLY GROUP $1 [$2 ...]` requires REPLICATION and receives INVALID_ARGUMENT until commit group replication is available. The server discards the parameter frames. If their combined byte lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), it replies PROTOCOL and closes the connection. A replication push with a transaction id also receives INVALID_ARGUMENT through `APPLY $1`.
 
 [Feed reference index](../FEED.md)

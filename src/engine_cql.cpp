@@ -1482,8 +1482,6 @@ void RequireLocalWrites(const ChunkStore& store, std::string_view table, std::st
     return Protocol::SimpleString(applied ? "applied" : "skipped");
 }
 
-constexpr std::string_view kApplyGroupUnavailable = "APPLY GROUP requires commit group replication, which is not available yet";
-
 void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
     Protocol::AppendMapHeader(reply, 2U);
     Protocol::AppendBulk(reply, "epoch");
@@ -1499,13 +1497,13 @@ void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
         {{"current", std::to_string(current)}, {"actual", std::to_string(actual)}, {"table", table}});
 }
 
-// APPLY $1 into the follower whose epoch the push names.
-[[nodiscard]] std::string ApplyPush(
+// APPLY and APPLY GROUP share one lease, one apply lock and one durable
+// transaction for the entire source commit, regardless of the frame count.
+[[nodiscard]] std::string ApplyTablePushes(
     const TableCatalog& catalog, const std::function<std::shared_ptr<Table>(const StoreId&)>& find,
-    const std::optional<std::string>& frame) {
-    if (!frame.has_value()) throw std::invalid_argument("the push cannot be NULL");
-    const auto value = DecodeReplicationValue(*frame);
-    const auto header = ReadReplicationPushHeader(value);
+    std::span<const std::optional<std::string>> frames, bool group) {
+    const auto pushes = DecodeReplicationFrames(frames, catalog.feed_buffer_bytes());
+    const auto header = ReadReplicationPushHeader(pushes.front());
     const auto table = find(header.epoch);
     const auto lease = table != nullptr ? table->Acquire() : std::nullopt;
     if (!lease) throw TableNotFoundError("no table of this server has epoch " + StoreIdHex(header.epoch));
@@ -1514,7 +1512,8 @@ void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
     if (!store.follower())
         throw TableArgumentError("not_follower", "table '" + name + "' has the push's epoch but is not a follower");
     const Geometry& geometry = store.geometry();
-    const auto push = ReadReplicationPush(value, geometry.dims(), name);
+    const auto push = group ? ReadReplicationGroup(pushes, geometry.dims(), name)
+                            : ReadReplicationPush(pushes.front(), geometry.dims(), name);
     const auto apply = store.LockReplicationApply();
     if (const auto fence = catalog.Fence(name)) {
         throw TableFencedError("follower '" + name + "' is fenced; run RECOVER TABLE or restart");
@@ -2237,13 +2236,12 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         request.plan = PayloadPlan::kParameters;
         return request;
     }
-    if (const auto* apply = std::get_if<cql::Apply>(&parsed.statement)) {
+    if (std::holds_alternative<cql::Apply>(parsed.statement)) {
         // Only REPLICATION sends a push that large.
         if (!HasServerRight(session, ServerRight::kReplication))
             return reject(ErrorReply(PermissionDeniedError("REPLICATION")));
-        if (apply->kind == cql::Apply::Kind::kGroup)
-            return reject(Protocol::Error("INVALID_ARGUMENT", kApplyGroupUnavailable));
-        request.parameter_limits = {catalog_->feed_buffer_bytes()};
+        request.parameter_limits.assign(parsed.parameters, catalog_->feed_buffer_bytes());
+        request.parameter_bytes_limit = catalog_->feed_buffer_bytes();
         request.plan = PayloadPlan::kParameters;
         return request;
     }
@@ -4005,8 +4003,6 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::Apply& apply) {
                     command_class = MetricsRegistry::CommandClass::kChunkWrite;
                     RequireReplication(session);
-                    if (apply.kind == cql::Apply::Kind::kGroup)
-                        return Protocol::Error("INVALID_ARGUMENT", kApplyGroupUnavailable);
                     if (apply.kind == cql::Apply::Kind::kCatalog) {
                         command_class = MetricsRegistry::CommandClass::kAdmin;
                         const auto& frame = parameters[apply.push.index - 1U];
@@ -4015,8 +4011,8 @@ std::string CommandEngine::ExecuteStatement(
                         AppendAppliedPosition(reply, catalog_->ApplyCatalog(*frame));
                         return reply;
                     }
-                    return ApplyPush(*catalog_, [this](const StoreId& epoch) { return TableOfEpoch(epoch); },
-                        parameters[apply.push.index - 1U]);
+                    return ApplyTablePushes(*catalog_, [this](const StoreId& epoch) { return TableOfEpoch(epoch); },
+                        parameters, apply.kind == cql::Apply::Kind::kGroup);
                 },
                 [&](const cql::Backup& backup) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

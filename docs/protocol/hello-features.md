@@ -17,6 +17,7 @@ The HELLO reply advertises the following capabilities.
 - `read_metadata`
 - `read_only_transactions`
 - `replication_apply`
+- [`replication_apply_group`](../reference/feed/apply.md#apply-group)
 - `replication_watch`
 - `returning`
 - `scan_area`

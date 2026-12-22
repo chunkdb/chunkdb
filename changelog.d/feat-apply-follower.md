@@ -1,0 +1,1 @@
+- Add APPLY GROUP to replay all chunks of one single-table commit atomically on a follower, preserving the source epoch, revision, versions, commit time and user. It requires REPLICATION on `*`. (#146)

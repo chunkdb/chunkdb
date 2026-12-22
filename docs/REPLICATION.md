@@ -69,6 +69,8 @@ The relay must use a separate follower connection with REPLICATION on `*`. Forwa
 chunk-cli --uri "$FOLLOWER_URI" --in push.resp 'APPLY $1'
 ```
 
+For a transaction that wrote several chunks, the relay can also forward the complete push to [APPLY GROUP $1](reference/feed/apply.md#apply-group). This keeps every chunk at the same source revision. A transaction can read other tables, but all writes must belong to one table. [APPLY CATALOG](reference/feed/apply.md#apply-catalog) handles table creation, moves and drops on a separate stream.
+
 For human inspection, use an ordinary watch on the primary. The CLI renders changes as text or JSON. Use the protocol connection for binary replication frames.
 
 ```sh

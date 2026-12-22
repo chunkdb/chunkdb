@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <iterator>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -19,6 +21,15 @@ class Reader {
   public:
     Reader(std::string_view bytes, std::size_t max_values) : bytes_(bytes), values_left_(max_values) {}
 
+    ReplicationPushValue Read(std::size_t depth) {
+        auto value = Value(depth);
+        if (at_ != bytes_.size()) Bad("bytes follow the push");
+        return value;
+    }
+
+    [[nodiscard]] std::size_t values_left() const noexcept { return values_left_; }
+
+  private:
     ReplicationPushValue Value(std::size_t depth) {
         if (at_ >= bytes_.size()) Bad("it ends inside a value");
         if (values_left_ == 0U) Bad("it holds more than " + std::to_string(kMaxReplicationPushValues) + " values");
@@ -85,9 +96,6 @@ class Reader {
         }
     }
 
-    [[nodiscard]] bool done() const noexcept { return at_ == bytes_.size(); }
-
-  private:
     std::string_view Line() {
         const auto end = bytes_.find("\r\n", at_);
         if (end == std::string_view::npos) Bad("a line does not end with CRLF");
@@ -152,10 +160,25 @@ const std::vector<ReplicationPushValue>& PushItems(const ReplicationPushValue& p
 }  // namespace
 
 ReplicationPushValue DecodeReplicationValue(std::string_view bytes, std::size_t max_depth, std::size_t max_values) {
-    Reader reader(bytes, max_values);
-    auto value = reader.Value(max_depth);
-    if (!reader.done()) Bad("bytes follow the push");
-    return value;
+    return Reader(bytes, max_values).Read(max_depth);
+}
+
+std::vector<ReplicationPushValue> DecodeReplicationFrames(
+    std::span<const std::optional<std::string>> frames, std::size_t max_bytes, std::size_t max_values) {
+    if (frames.empty()) Bad("a push is required");
+    for (const auto& frame : frames) {
+        if (!frame) throw std::invalid_argument("the push cannot be NULL");
+        if (frame->size() > max_bytes) throw std::invalid_argument("APPLY parameters exceed --feed-buffer-bytes");
+        max_bytes -= frame->size();
+    }
+    std::vector<ReplicationPushValue> values;
+    values.reserve(frames.size());
+    for (const auto& frame : frames) {
+        Reader reader(*frame, max_values);
+        values.push_back(reader.Read(8U));
+        max_values = reader.values_left();
+    }
+    return values;
 }
 
 std::optional<StoreId> ParseEpochHex(std::string_view hex) {
@@ -206,14 +229,14 @@ ReplicationPush ReadReplicationPush(const ReplicationPushValue& value, std::uint
     if (!IsNull(items[4])) push.user = std::string(String(items[4], "the user"));
     push.schema_version = Unsigned(items[5], "the schema version");
     if (!IsNull(items[7])) throw std::invalid_argument("APPLY does not take a push with a tag yet");
-    if (!IsNull(items[8])) throw std::invalid_argument("a push of a cross-table transaction needs APPLY GROUP");
+    if (!IsNull(items[8])) throw std::invalid_argument("cross-table transaction pushes are not supported");
     if (items.size() == 10U && !IsNull(items[9])) {
         const auto& tables = items[9];
         if (tables.type != '*' || tables.items.size() != 1U ||
             (tables.items.front().type != '$' && tables.items.front().type != '+') ||
             tables.items.front().text != table) {
             throw std::invalid_argument("APPLY requires txn_tables to be null or a list naming only follower table '" +
-                std::string(table) + "'. Cross-table commits need APPLY GROUP");
+                std::string(table) + "'");
         }
     }
     const auto& chunks = Array(items[6], "the chunks");
@@ -254,6 +277,30 @@ ReplicationPush ReadReplicationPush(const ReplicationPushValue& value, std::uint
         push.chunks.push_back(std::move(chunk));
     }
     return push;
+}
+
+ReplicationPush ReadReplicationGroup(std::span<const ReplicationPushValue> pushes, std::uint8_t dims,
+    std::string_view table) {
+    if (pushes.empty()) Bad("APPLY GROUP needs a commit");
+    ReplicationPush group;
+    std::set<ChunkCoord> coordinates;
+    for (const auto& value : pushes) {
+        auto member = ReadReplicationPush(value, dims, table);
+        if (member.kind != ReplicationPushKind::kReplication || member.chunks.empty() || member.revision == 0U)
+            Bad("APPLY GROUP takes nonempty commits at a positive revision");
+        if (!group.chunks.empty() && (member.epoch != group.epoch || member.revision != group.revision ||
+            member.commit_time_ms != group.commit_time_ms || member.user != group.user ||
+            member.schema_version != group.schema_version))
+            Bad("APPLY GROUP needs one epoch, revision, commit time, user and schema version");
+        for (const auto& chunk : member.chunks) {
+            if (chunk.version != member.revision) Bad("a chunk version differs from the group revision");
+            if (!coordinates.insert(chunk.coord).second) Bad("APPLY GROUP writes a chunk twice");
+        }
+        if (group.chunks.empty()) group = std::move(member);
+        else group.chunks.insert(group.chunks.end(), std::make_move_iterator(member.chunks.begin()),
+            std::make_move_iterator(member.chunks.end()));
+    }
+    return group;
 }
 
 }  // namespace chunkdb

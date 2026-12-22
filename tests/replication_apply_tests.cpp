@@ -242,13 +242,13 @@ Chunk RowsChunk(std::int64_t cx, std::int64_t cy, std::uint64_t version, const s
 
 std::string CommitPush(const std::string& epoch, std::uint64_t revision, std::uint64_t time,
     std::optional<std::string> user, std::uint64_t schema, const std::vector<Chunk>& chunks,
-    const std::optional<std::string>& txn_tables = std::nullopt) {
+    const std::optional<std::string>& txn_tables = std::nullopt, std::optional<std::uint64_t> txn = {}) {
     std::string push = (txn_tables ? ">10\r\n" : ">9\r\n") + Bulk("replication") + Bulk(epoch) + UInt(revision) +
         UInt(time) + (user ? Bulk(*user) : Null()) + UInt(schema) +
         "*" + std::to_string(chunks.size()) + "\r\n";
     for (const auto& chunk : chunks)
         push += "*5\r\n" + Int(chunk.cx) + Int(chunk.cy) + UInt(chunk.version) + chunk.data;
-    return push + Null() + Null() + txn_tables.value_or(std::string{});
+    return push + Null() + (txn ? UInt(*txn) : Null()) + txn_tables.value_or(std::string{});
 }
 
 std::string ProgressPush(const std::string& epoch, std::uint64_t revision) {
@@ -302,7 +302,12 @@ std::string ForwardCatalogFrame(Server& follower, SessionState& watcher) {
     return expected;
 }
 
-std::unique_ptr<SessionState> WatchMirror(Server& server, const std::string& table,
+struct MirrorWatches {
+    std::unique_ptr<SessionState> replication;
+    std::unique_ptr<FeedSubscription> changes;
+};
+
+MirrorWatches WatchMirror(Server& server, const std::string& table,
     std::optional<FeedPosition> after = std::nullopt) {
     auto watcher = Greeted(*server.engine);
     std::string command = "WATCH " + table + " REPLICATION";
@@ -312,17 +317,19 @@ std::unique_ptr<SessionState> WatchMirror(Server& server, const std::string& tab
     const auto position = watcher->watch->position();
     assert(reply == CatalogPosition(StoreIdHex(position.epoch), position.revision));
     if (after) assert(position == *after);
-    return watcher;
+    return {std::move(watcher), server.catalog->Require(table)->SubscribeFeed()};
 }
 
-void ForwardMirrorCommit(Server& follower, SessionState& source_watch, SessionState& follower_watch,
+void ForwardMirrorCommit(Server& follower, MirrorWatches& source_watch, MirrorWatches& follower_watch,
     bool expect_rows, std::size_t expected_chunks = 1U, std::optional<std::string> expected_user = {}) {
-    const auto source = feed_test::Next(*source_watch.watch);
+    const auto source = feed_test::Next(*source_watch.replication->watch);
     assert(source->kind == FeedEntry::Kind::kReplication && source->protocol_frame);
     const auto input = ReadReplicationPush(DecodeReplicationValue(*source->protocol_frame), 2U, {});
     assert(input.user == expected_user && input.chunks.size() == expected_chunks);
-    assert(follower.Apply(*source->protocol_frame) == "+applied\r\n");
-    const auto mirror = feed_test::Next(*follower_watch.watch);
+    const auto command = expected_chunks > 1U ? "APPLY GROUP $1" : "APPLY $1";
+    assert(follower.Run(command, {*source->protocol_frame}) == "+applied\r\n");
+    assert(follower.Run(command, {*source->protocol_frame}) == "+skipped\r\n");
+    const auto mirror = feed_test::Next(*follower_watch.replication->watch);
     assert(mirror->kind == FeedEntry::Kind::kReplication && mirror->protocol_frame);
     const auto output = ReadReplicationPush(DecodeReplicationValue(*mirror->protocol_frame), 2U, {});
     assert(mirror->position == source->position && output.chunks.size() == expected_chunks);
@@ -335,13 +342,22 @@ void ForwardMirrorCommit(Server& follower, SessionState& source_watch, SessionSt
     }
     // APPLY writes through the transaction path and publishes whole forms.
     if (!expect_rows) assert(*mirror->protocol_frame == *source->protocol_frame);
+    // Ordinary watches expose the same before and after rows even when
+    // replication encodes the source as rows and the follower as forms.
+    const auto change = feed_test::Next(*source_watch.changes);
+    const auto replay = feed_test::Next(*follower_watch.changes);
+    assert(change->kind == FeedEntry::Kind::kChange && replay->kind == change->kind);
+    assert(change->position == source->position && replay->position == change->position);
+    assert(change->protocol_frame && replay->protocol_frame && *replay->protocol_frame == *change->protocol_frame);
 }
 
 void TestTwoTableMirrorAcrossRestart() {
     Server primary("chunkdb-mirror-primary");
-    Server follower("chunkdb-mirror-follower");
-    assert(primary.Run(std::string("CREATE TABLE cells ") + kColumns) == "+OK\r\n");
-    assert(primary.Run("CREATE TABLE jobs (v u8, until u64 NULL) CHUNK 2 x 2 WITH expire_column = until") == "+OK\r\n");
+    Server follower("chunkdb-mirror-follower", {}, 1U);
+    assert(primary.Run(std::string("CREATE TABLE cells ") + kColumns + " WITH feed_buffer_bytes = 16384") == "+OK\r\n");
+    assert(primary.Run("CREATE TABLE jobs (v u8, until u64 NULL) CHUNK 2 x 2 "
+        "WITH expire_column = until, feed_buffer_bytes = 16384") == "+OK\r\n");
+    assert(primary.Run("ALTER TABLE jobs ADD COLUMN note text(8) NULL") == "+OK\r\n");
     auto catalog_watch = Greeted(*primary.engine);
     assert(primary.engine->Execute(*catalog_watch, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
     ForwardCatalogFrame(follower, *catalog_watch);
@@ -349,7 +365,7 @@ void TestTwoTableMirrorAcrossRestart() {
     auto source_cells = WatchMirror(primary, "cells");
     auto mirror_cells = WatchMirror(follower, "cells");
     assert(primary.Run("SET BLOCK 0 0 IN cells n = 1, s = 'initial'").front() == ':');
-    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, true);
+    ForwardMirrorCommit(follower, source_cells, mirror_cells, true);
 
     const auto jobs_epoch = primary.catalog->Require("jobs")->store_id();
     assert(primary.Run("ALTER TABLE jobs RENAME TO tasks") == "+OK\r\n");
@@ -358,15 +374,17 @@ void TestTwoTableMirrorAcrossRestart() {
     auto source_tasks = WatchMirror(primary, "tasks");
     auto mirror_tasks = WatchMirror(follower, "tasks");
     assert(primary.Run("SET BLOCK 0 0 IN tasks v = 5, until = 1").front() == ':');
-    ForwardMirrorCommit(follower, *source_tasks, *mirror_tasks, true);
-    assert(primary.Run("SET BLOCK 1 0 IN tasks v = 6").front() == ':');
-    ForwardMirrorCommit(follower, *source_tasks, *mirror_tasks, true);
+    ForwardMirrorCommit(follower, source_tasks, mirror_tasks, true);
+    assert(primary.Run("SET BLOCK 1 0 IN tasks v = 6, note = 'queued'").front() == ':');
+    ForwardMirrorCommit(follower, source_tasks, mirror_tasks, true);
 
+    // The snapshot covers both tables. Only the written table emits a commit.
     assert(primary.Run("BEGIN") == "+OK\r\n");
+    assert(primary.Run("GET BLOCK 1 0 FROM tasks COLUMNS v") == "*1\r\n:6\r\n");
     assert(primary.Run("SET BLOCK 1 1 IN cells n = 2") == "_\r\n");
     assert(primary.Run("SET BLOCK 2 0 IN cells n = 3") == "_\r\n");
-    assert(!StartsWith(primary.Run("COMMIT"), "-ERR"));
-    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, false, 2U);
+    assert(primary.Run("COMMIT").front() == ':');
+    ForwardMirrorCommit(follower, source_cells, mirror_cells, false, 2U);
 
     const auto scan = [](Server& server, const std::string& table) {
         const auto reply = server.Run("SCAN CHUNKS FROM " + table + " SINCE 0 WITH DATA");
@@ -374,6 +392,11 @@ void TestTwoTableMirrorAcrossRestart() {
         return reply;
     };
     const auto expect_same_state = [&](const std::string& table) {
+        for (auto* server : {&primary, &follower}) {
+            const auto watched = server->catalog->Require(table);
+            assert(watched->FeedBufferBytes() == 16384U);
+            assert(FeedTestAccess::BufferedBytes(*watched) <= watched->FeedBufferBytes());
+        }
         const auto source = primary.catalog->Require(table)->Info();
         const auto mirror = follower.catalog->Require(table)->Info();
         assert(mirror.follower && source.store_id == mirror.store_id && source.schema == mirror.schema &&
@@ -386,15 +409,20 @@ void TestTwoTableMirrorAcrossRestart() {
     };
     const auto cells_before = expect_same_state("cells");
     const auto tasks_before = expect_same_state("tasks");
-    const auto cells_cut = mirror_cells->watch->position();
-    const auto tasks_cut = mirror_tasks->watch->position();
+    const auto cells_cut = mirror_cells.replication->watch->position();
+    const auto tasks_cut = mirror_tasks.replication->watch->position();
 
-    mirror_cells.reset();
-    mirror_tasks.reset();
+    mirror_cells = {};
+    mirror_tasks = {};
     follower.Close();
     assert(primary.Run("DELETE BLOCK 2 0 FROM cells").front() == ':');
     ExpiryTestAccess::RunSweep(*primary.catalog, "tasks");
     assert(primary.Run("SET BLOCK 0 1 IN cells n = 4").front() == ':');
+    assert(primary.Run("BEGIN") == "+OK\r\n");
+    assert(primary.Run("GET BLOCK 0 1 FROM cells COLUMNS n") == "*1\r\n:4\r\n");
+    assert(primary.Run("SET BLOCK 1 0 IN tasks note = 'done'") == "_\r\n");
+    assert(primary.Run("SET BLOCK -1 0 IN tasks v = 7") == "_\r\n");
+    assert(primary.Run("COMMIT").front() == ':');
 
     follower.Open();
     assert(follower.Run("SHOW APPLIED CATALOG") == catalog_position);
@@ -402,13 +430,15 @@ void TestTwoTableMirrorAcrossRestart() {
     assert(scan(follower, "cells") == cells_before && scan(follower, "tasks") == tasks_before);
     mirror_cells = WatchMirror(follower, "cells", cells_cut);
     mirror_tasks = WatchMirror(follower, "tasks", tasks_cut);
-    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, true);
-    ForwardMirrorCommit(follower, *source_tasks, *mirror_tasks, false, 1U, "@expire");
-    ForwardMirrorCommit(follower, *source_cells, *mirror_cells, true);
+    ForwardMirrorCommit(follower, source_cells, mirror_cells, true);
+    ForwardMirrorCommit(follower, source_tasks, mirror_tasks, false, 1U, "@expire");
+    ForwardMirrorCommit(follower, source_cells, mirror_cells, true);
+    ForwardMirrorCommit(follower, source_tasks, mirror_tasks, false, 2U);
     expect_same_state("cells");
     expect_same_state("tasks");
     assert(follower.Run("GET BLOCK 0 0 FROM tasks") == "_\r\n");
     assert(follower.Run("GET BLOCK 1 0 FROM tasks COLUMNS v") == "*1\r\n:6\r\n");
+    assert(follower.Run("GET BLOCK -1 0 FROM tasks COLUMNS v") == "*1\r\n:7\r\n");
     assert(follower.Run("GET BLOCK 2 0 FROM cells") == "_\r\n");
 }
 
@@ -876,7 +906,7 @@ void TestApplyCatalogRefusals() {
     ExpectError(follower.ApplyCatalog(mismatch), "INVALID_ARGUMENT ");
     ExpectError(follower.ApplyCatalog(push), "INVALID_ARGUMENT reason=catalog_conflict ");
     ExpectError(follower.ApplyCatalog(push + Null()), "INVALID_ARGUMENT ");
-    ExpectError(follower.Run("APPLY GROUP $1 $2", Parameters{push, push}), "INVALID_ARGUMENT reason=invalid_argument APPLY GROUP requires commit group replication");
+    ExpectError(follower.Run("APPLY GROUP $1 $2", Parameters{push, push}), "INVALID_ARGUMENT ");
     assert(follower.Run("BEGIN") == "+OK\r\n");
     ExpectError(follower.ApplyCatalog(push), "INVALID_ARGUMENT ");
     assert(follower.Run("ROLLBACK") == "+OK\r\n");
@@ -1402,6 +1432,17 @@ void TestDecoder() {
         over = true;
     }
     assert(over);
+    const Parameters frames{"*1\r\n_\r\n", "*1\r\n_\r\n"};
+    assert(DecodeReplicationFrames(frames, 14U, 4U).size() == 2U);
+    for (const auto& [bytes, count] : {std::pair{13U, 4U}, std::pair{14U, 3U}}) {
+        bool refused = false;
+        try {
+            (void)DecodeReplicationFrames(frames, bytes, count);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        assert(refused);
+    }
     assert(ParseEpochHex(std::string(32U, 'F')).has_value());
     assert(!ParseEpochHex(std::string(31U, 'f')).has_value());
     assert(!ParseEpochHex(std::string(32U, 'g')).has_value());
@@ -1515,20 +1556,102 @@ void TestAppliedAuthorSurvivesReopen() {
     ExpectReplayedCommit(pair, push, true);
 }
 
+Parameters TwoChunkMembers(const std::string& push) {
+    const auto commit = ReadReplicationPush(DecodeReplicationValue(push), 2U, "f");
+    assert(commit.chunks.size() == 2U);
+    Parameters members;
+    for (const auto& chunk : commit.chunks) {
+        assert(!chunk.rows);
+        members.emplace_back(CommitPush(StoreIdHex(commit.epoch), commit.revision, commit.commit_time_ms,
+            commit.user, commit.schema_version, {FormChunk(chunk.coord.x, chunk.coord.y, chunk.version, chunk.form)}, Null()));
+    }
+    return members;
+}
+
+void TestApplyGroup() {
+    Pair pair({}, 1U);
+    const auto push = TwoChunkCommit(pair);
+    auto members = TwoChunkMembers(push);
+    const auto commit = ReadReplicationPush(DecodeReplicationValue(push), 2U, "f");
+    const auto revision = commit.revision;
+    const auto time = commit.commit_time_ms;
+    const auto user = commit.user;
+    const auto chunk = FormChunk(1, 0, revision, commit.chunks[1].form);
+    // Deliver the second chunk as rows alongside the first chunk's form.
+    members[1] = CommitPush(pair.epoch, revision, time, user, 1U,
+        {RowsChunk(1, 0, revision, {Row{2, 0, std::vector<std::optional<std::string>>{U64Parameter(5U), "x"}}})}, Null());
+    auto& follower = pair.follower;
+    const auto apply = [&](const Parameters& frames) { return follower.Run("APPLY GROUP $1 $2", frames); };
+    auto other = pair.epoch;
+    other.front() = other.front() == '1' ? '2' : '1';
+    assert(follower.Run(std::string("CREATE TABLE g ") + kColumns + " WITH follower = '" + other + "'") == "+OK\r\n");
+    const auto another = CommitPush(other, revision, time, user, 1U, {chunk});
+    const auto empty = CommitPush(pair.epoch, revision, time, user, 1U, {});
+    const auto tables = "*2\r\n*2\r\n" + Bulk("t") + Bulk(pair.epoch) + "*2\r\n" + Bulk("u") + Bulk(other);
+    const auto transaction = CommitPush(pair.epoch, revision, time, user, 1U, {chunk}, tables, 1U);
+    ExpectError(apply({transaction, CommitPush(other, revision, time, user, 1U, {chunk}, tables, 1U)}),
+        "INVALID_ARGUMENT ");
+    for (const auto& bad : Parameters{std::nullopt, "bad", *members[1] + Null(), members[0], another, empty,
+             transaction, ProgressPush(pair.epoch, revision),
+             CommitPush(pair.epoch, revision + 1U, time, user, 1U, {FormChunk(1, 0, revision + 1U, std::nullopt)}),
+             CommitPush(pair.epoch, revision, time + 1U, user, 1U, {chunk}),
+             CommitPush(pair.epoch, revision, time, std::nullopt, 1U, {chunk}),
+             CommitPush(pair.epoch, revision, time, user, 2U, {chunk}),
+             CommitPush(pair.epoch, revision, time, user, 1U, {chunk}, "*2\r\n" + Bulk("f") + Bulk("g")),
+             CommitPush(pair.epoch, revision, time, user, 1U, {FormChunk(1, 0, revision + 1U, std::nullopt)}),
+             CommitPush(pair.epoch, revision, time, user, 1U, {RowsChunk(1, 0, revision, {Row{0, 0, std::nullopt}})})}) {
+        ExpectError(apply({members[0], bad}), "INVALID_ARGUMENT ");
+    }
+    ExpectError(follower.Run("APPLY GROUP $1", {ProgressPush(pair.epoch, revision)}), "INVALID_ARGUMENT ");
+    ExpectError(follower.Run("APPLY GROUP $1", {CommitPush(pair.epoch, revision, time, user, 2U, {chunk})}),
+        "SCHEMA_MISMATCH ");
+    ExpectError(pair.primary.Run("APPLY GROUP $1", {push}), "INVALID_ARGUMENT reason=not_follower ");
+    assert(follower.Run("BEGIN") == "+OK\r\n");
+    ExpectError(apply(members), "INVALID_ARGUMENT ");
+    assert(follower.Run("ROLLBACK") == "+OK\r\n");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":0");
+    assert(DescribeField(follower.Run("DESCRIBE g"), "revision") == ":0");
+
+    auto watcher = follower.catalog->Require("f")->SubscribeFeed(FeedOptions{.replication = true});
+    {
+        ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
+        ExpectError(apply(members), "INTERNAL ");
+    }
+    assert(follower.Run("GET CHUNK 0 0 FROM f") == "_\r\n" && follower.Run("GET CHUNK 1 0 FROM f") == "_\r\n");
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":0");
+    assert(apply({members[1], members[0]}) == "+applied\r\n");
+    const auto event = feed_test::Next(*watcher);
+    assert(event->kind == FeedEntry::Kind::kReplication && event->protocol_frame);
+    const auto replay = ReadReplicationPush(DecodeReplicationValue(*event->protocol_frame), 2U, "f");
+    assert(replay.chunks.size() == 2U && replay.epoch == commit.epoch && replay.revision == revision &&
+        replay.commit_time_ms == time && replay.user == user);
+    watcher.reset();
+    follower.Restart();
+    assert(apply(members) == "+skipped\r\n");
+    ExpectError(apply({members[0], another}), "INVALID_ARGUMENT ");
+    pair.ExpectSameChunk(0, 0);
+    pair.ExpectSameChunk(1, 0);
+    pair.ExpectSameRevision();
+    ExpectReplayedCommit(pair, push, true);
+}
+
 // The follower after a failed APPLY of TwoChunkCommit: both chunks or
 // neither, and sending the push again completes it.
-void ExpectWholeOrNothing(Pair& pair, const std::string& push, bool committed) {
+void ExpectWholeOrNothing(Pair& pair, const std::string& push, bool committed, bool group = false) {
     auto& follower = pair.follower;
+    const auto resend = [&] {
+        return group ? follower.Run("APPLY GROUP $1 $2", TwoChunkMembers(push)) : follower.Apply(push);
+    };
     if (committed) {
         pair.ExpectSameChunk(0, 0);
         pair.ExpectSameChunk(1, 0);
         pair.ExpectSameRevision();
-        assert(follower.Apply(push) == "+skipped\r\n");
+        assert(resend() == "+skipped\r\n");
     } else {
         assert(follower.Run("GET CHUNK 0 0 FROM f") == "_\r\n");
         assert(follower.Run("GET CHUNK 1 0 FROM f") == "_\r\n");
         assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":0");
-        assert(follower.Apply(push) == "+applied\r\n");
+        assert(resend() == "+applied\r\n");
     }
     pair.ExpectSameChunk(0, 0);
     pair.ExpectSameChunk(1, 0);
@@ -1546,19 +1669,22 @@ void TestApplyRollbackCanRetry() {
 }
 
 // Refuse a resend until recovery resolves the uncertain commit record.
-void TestOutcomeUnknownResend() {
+void TestOutcomeUnknownResend(bool group) {
     Pair pair;
     const auto push = TwoChunkCommit(pair);
+    const auto send = [&] {
+        return group ? pair.follower.Run("APPLY GROUP $1 $2", TwoChunkMembers(push)) : pair.follower.Apply(push);
+    };
     {
         ScopedEnv rename("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        ExpectError(pair.follower.Apply(push), "OUTCOME_UNKNOWN stage=transaction_commit_sync ");
+        ExpectError(send(), "OUTCOME_UNKNOWN stage=transaction_commit_sync ");
     }
     assert(pair.follower.catalog->Fence("f").has_value());
-    ExpectError(pair.follower.Apply(push), "INTERNAL ");
+    ExpectError(send(), "INTERNAL ");
     const auto revision = ReadReplicationPushHeader(DecodeReplicationValue(push)).revision;
     ExpectError(pair.follower.Apply(ProgressPush(pair.epoch, revision)), "INTERNAL ");
     pair.follower.Restart();
-    ExpectWholeOrNothing(pair, push, true);
+    ExpectWholeOrNothing(pair, push, true, group);
     ExpectReplayedCommit(pair, push, true);
 }
 
@@ -1600,7 +1726,7 @@ int RunChild(const std::string& executable, const std::vector<std::string>& args
 // Child: APPLY of the push in `push_file` into the catalog at `dir` with a
 // crash failpoint armed; returns only when it did not crash.
 int RunApplyCrashChild(const std::filesystem::path& dir, const std::filesystem::path& push_file,
-    const char* failpoint, const char* value, bool catalog_push) {
+    const char* failpoint, const char* value, std::string_view command) {
     std::ifstream input(push_file, std::ios::binary);
     const std::string push{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     CatalogConfig config;
@@ -1610,8 +1736,8 @@ int RunApplyCrashChild(const std::filesystem::path& dir, const std::filesystem::
     CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
     auto session = Greeted(engine);
     const ScopedEnv armed(failpoint, value);
-    const Parameters parameters{push};
-    (void)engine.Execute(*session, catalog_push ? "APPLY CATALOG $1\r\n" : "APPLY $1\r\n", parameters);
+    const auto parameters = command.starts_with("APPLY GROUP") ? TwoChunkMembers(push) : Parameters{push};
+    (void)engine.Execute(*session, command, parameters);
     return 3;
 }
 
@@ -1667,6 +1793,7 @@ void TestCrashDuringApply(const std::string& executable, DurabilityMode mode) {
         const char* failpoint;
         const char* value;
         bool committed;
+        bool group = false;
     };
     for (const auto& item : std::vector<Case>{
              {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false},
@@ -1675,7 +1802,9 @@ void TestCrashDuringApply(const std::string& executable, DurabilityMode mode) {
              {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "2", false},
              {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false},
              {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
-             {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true}}) {
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false, true},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true, true}}) {
         Pair pair({}, kCrashFollowerChunkLimit);
         assert(pair.follower.Run(std::string("ALTER TABLE f SET durability_mode = '") +
             DurabilityModeName(mode) + "'") == "+OK\r\n");
@@ -1687,15 +1816,16 @@ void TestCrashDuringApply(const std::string& executable, DurabilityMode mode) {
             output.write(push.data(), static_cast<std::streamsize>(push.size()));
         }
         pair.follower.Close();
+        const auto child = item.group ? "--group-apply-crash-child" : "--apply-crash-child";
         const int code = RunChild(executable,
-            {"--apply-crash-child", pair.follower.dir.path().string(), push_file.string(), item.failpoint, item.value});
+            {child, pair.follower.dir.path().string(), push_file.string(), item.failpoint, item.value});
         if (code != kCrashExit) {
             std::fprintf(stderr, "%s child for %s=%s exited with %d\n", DurabilityModeName(mode), item.failpoint, item.value, code);
             assert(false);
         }
         pair.follower.Open();
         ExpectReplayedCommit(pair, push, item.committed);
-        ExpectWholeOrNothing(pair, push, item.committed);
+        ExpectWholeOrNothing(pair, push, item.committed, item.group);
         pair.follower.Restart();
         pair.ExpectSameChunk(0, 0);
         pair.ExpectSameRevision();
@@ -2282,9 +2412,11 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--promote-crash-child")
         return RunPromoteCrashChild(argv[2], argv[3]);
     if (argc == 6 && std::string(argv[1]) == "--apply-crash-child")
-        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], false);
+        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], "APPLY $1\r\n");
+    if (argc == 6 && std::string(argv[1]) == "--group-apply-crash-child")
+        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], "APPLY GROUP $1 $2\r\n");
     if (argc == 6 && std::string(argv[1]) == "--catalog-apply-crash-child")
-        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], true);
+        return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], "APPLY CATALOG $1\r\n");
     assert(argc >= 1);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         TestCrashDuringApplyCatalog(argv[0]);
@@ -2322,8 +2454,10 @@ int main(int argc, char** argv) {
     TestDdlRacingReopen();
     TestFollowerCheckpoint();
     TestApplyRollbackCanRetry();
+    TestApplyGroup();
     TestAppliedAuthorSurvivesReopen();
-    TestOutcomeUnknownResend();
+    TestOutcomeUnknownResend(false);
+    TestOutcomeUnknownResend(true);
     TestApplyResendOnSnapshotFence();
     TestPromoteFollower();
     TestPromoteUnknownOutcome();

@@ -468,6 +468,7 @@ void TestServerRights() {
     constexpr std::string_view group = "APPLY GROUP $1 $2\r\n";
     for (auto* session : {&admin, &mon, &bk}) {
         ExpectError(server.Run(*session, "APPLY $1", {std::string("_\r\n")}), "PERMISSION_DENIED REPLICATION");
+        ExpectError(server.Run(*session, "APPLY GROUP $1 $2", {catalog, catalog}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "SHOW APPLIED CATALOG"), "PERMISSION_DENIED REPLICATION");
         const auto plan = server.engine->PlanPayload(*session, group);
@@ -475,8 +476,9 @@ void TestServerRights() {
         ExpectError(plan.reject_response, "PERMISSION_DENIED REPLICATION");
     }
     const auto group_plan = server.engine->PlanPayload(rep, group);
-    assert(group_plan.plan == CommandEngine::PayloadPlan::kDiscard && group_plan.frame_count == 2U);
-    ExpectError(group_plan.reject_response, "INVALID_ARGUMENT APPLY GROUP requires commit group replication");
+    assert(group_plan.plan == CommandEngine::PayloadPlan::kParameters && group_plan.frame_count == 2U);
+    assert(group_plan.parameter_limits == std::vector<std::size_t>(2U, server.catalog->feed_buffer_bytes()));
+    assert(group_plan.parameter_bytes_limit == server.catalog->feed_buffer_bytes());
     ExpectReply(server.Run(rep, "SHOW APPLIED CATALOG"), "_\r\n");
     const auto position = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n";
     ExpectReply(server.Run(rep, "APPLY CATALOG $1", {catalog}), position);
@@ -496,6 +498,12 @@ void TestServerRights() {
     ExpectReply(server.Run(admin, "GRANT ADMIN ON copy TO rep"), "+OK\r\n");
     ExpectReply(server.Run(promote_session, follower), "+OK\r\n");
     ExpectReply(server.Run(admin, "REVOKE ADMIN ON copy FROM rep"), "+OK\r\n");
+    const auto member = [](int x) {
+        return ">10\r\n+replication\r\n+" + std::string(32U, 'b') + "\r\n:7\r\n:99\r\n_\r\n:1\r\n*1\r\n*5\r\n:" +
+            std::to_string(x) + "\r\n:0\r\n:7\r\n+form\r\n_\r\n_\r\n_\r\n_\r\n";
+    };
+    const Parameters members{member(0), member(1)};
+    ExpectReply(server.Run(reconnected, "APPLY GROUP $1 $2", members), "+applied\r\n");
     ExpectError(server.Run(promote_session, "PROMOTE TABLE copy"), "PERMISSION_DENIED ADMIN on copy");
     ExpectError(server.Run(promote_session, "SET BLOCK 0 0 IN copy bits = b'1000'"), "INVALID_ARGUMENT reason=follower ");
     assert(server.Run(admin, "PROMOTE TABLE copy").starts_with("%4\r\n"));
@@ -515,7 +523,11 @@ void TestServerRights() {
     ExpectError(server.Run(mon, "SHOW TABLE STATS world"), "NO_TABLE");
     ExpectReply(server.Run(mon, "SHOW SLOTS"), "*0\r\n");
     assert(chunkdb::ReadUsersFile(server.dir.path())->users.at("mon").server_rights == 0U);
+    // A right lost between parameter admission and execution stops replay.
+    assert(server.engine->PlanPayload(reconnected, group).plan == CommandEngine::PayloadPlan::kParameters);
     ExpectReply(server.Run(admin, "REVOKE REPLICATION ON * FROM rep"), "+OK\r\n");
+    ExpectError(server.Run(reconnected, "APPLY GROUP $1 $2", members), "PERMISSION_DENIED REPLICATION");
+    ExpectError(server.Run(reconnected, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
     assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kNoRight);
 }
 
