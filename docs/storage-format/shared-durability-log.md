@@ -84,6 +84,10 @@ Writer recovery checks the cut against the segment header or the last group's en
 
 A log can mix segment versions 2 and 3. Other segment versions are refused. A materialized directory backup uses a version 2 segment.
 
+## Offline settlement
+
+`chunkdb_admin quarantine` removes one chunk's native files, so no redo for them may stay. Under the exclusive writer lock it first runs writer recovery of the log, which brings every native WAL up to the accepted groups. A damaged WAL without uncovered redo stays as it is, and quarantine refuses a chunk whose uncovered redo cannot be applied. Before it removes the files, it publishes a cut at the active segment's logical end, with the last revision `chunkdb.version` covers and snapshot generation zero. A certified clean close keeps its revision and generation. If the segment holds groups, it then publishes a header-only successor and a cut at that successor's header, and unlinks the earlier segments. Each step leaves a state that writer recovery accepts.
+
 ## Materialized backup cut
 
 After the cut's producers finish, BACKUP TO pins the native files, copies them through the cut and syncs the copies and their directories. It then installs two checked log files in the table inventory. The segment contains only its version 2 header. The version 2 settled record for a nonzero revision names segment 2 as both the first required and active segment, with offset 40, the backup cut revision, snapshot generation 2 and a zero sealed length. This uses the retired-prefix proof for marked WAL frames at or below the cut. At revision zero the backup uses segment 1 and the version 1 settled record because the cut contains no marked frames. Validation requires the settled record to match the backup epoch, cut and nonzero even snapshot generation.

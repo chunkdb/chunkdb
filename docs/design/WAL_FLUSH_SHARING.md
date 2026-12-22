@@ -57,7 +57,7 @@ If the disk is full, the next segment is created without the zeros. A table at i
 | Slots | Read the chunk WALs, which hold every frame. |
 | Backup | Copies the WALs of the cut and syncs them. BACKUP TO adds an empty log, and BACKUP STREAM produces a native table. |
 | Read-only server | Reads the WALs beside a live writer. If the writer stopped, it needs the record of a clean shutdown. |
-| Offline quarantine | Refuses a marked table. |
+| Offline quarantine | Settles the log into the native WALs and empties it before removing the chunk's files. |
 
 ## Measurements
 

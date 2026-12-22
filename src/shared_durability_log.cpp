@@ -609,6 +609,19 @@ std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
     return wal;
 }
 
+// Whether the native WAL alone fails its frame checks beyond a crash tail.
+bool NativeWalDamaged(const std::filesystem::path& table, const Geometry& geometry, const StoreId& epoch,
+    FeatureFlags features, const ChunkCoord& coord) {
+    try {
+        SharedFileInput input(ChunkWalPath(table, geometry, coord));
+        const auto size = input.Size();
+        (void)ScanCommitGroupWal(input, size, geometry, coord, epoch, features, [](const CommitGroupWalFrame&) {});
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
 void WriteRanges(RecoveryWal::Buffer& bytes, std::uint64_t at, std::uint64_t end, const AtomicFileSink& sink) {
     std::array<std::uint8_t, 64U * 1024U> buffer;
     while (at < end) {
@@ -825,7 +838,7 @@ bool SharedDurabilityRecovery::has_clean_close() const noexcept {
     return state_->clean;
 }
 
-std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding) {
+std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding, const ChunkCoord* removed) {
     auto& state = *state_;
     for (const auto number : state.temporary_segments)
         (void)CleanupAtomicTmpArtifacts(SegmentPath(state.directory, number), /*exclusively_owned=*/true);
@@ -860,8 +873,22 @@ std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding) {
 #ifdef CHUNKDB_FAILPOINTS
         if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->RecoveryWal(coord);
 #endif
-        auto wal = state.Plan(coord, cut == cuts.end() ? std::nullopt : std::optional{cut->second},
-            /*rewrite_redo=*/true);
+        std::unique_ptr<RecoveryWal> wal;
+        try {
+            wal = state.Plan(coord, cut == cuts.end() ? std::nullopt : std::optional{cut->second},
+                /*rewrite_redo=*/true);
+        } catch (const std::exception& error) {
+            if (removed == nullptr) throw;
+            const bool needed = std::binary_search(redo.begin(), redo.end(), coord);
+            if (needed && coord == *removed)
+                throw std::runtime_error("the shared durability log holds writes of this chunk that its damaged WAL "
+                    "cannot take (" + std::string(error.what()) + "); restore the table from a backup instead");
+            // Another damaged WAL keeps the table closed until its own chunk
+            // is taken out. Any other mismatch with the log stays an error.
+            if (needed || (coord != *removed && !NativeWalDamaged(state.table, state.geometry, state.epoch, state.features, coord)))
+                throw;
+            continue;
+        }
         if (!wal) continue;
         if (wal->needs_repair()) {
             RepairWal(state.table, *wal);
@@ -873,6 +900,45 @@ std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding) {
         }
     }
     return state.end;
+}
+
+SharedDurabilitySettlement::SharedDurabilitySettlement(const std::filesystem::path& table, const Geometry& geometry,
+    const StoreId& epoch, FeatureFlags features, std::uint64_t snapshot, const ChunkCoord& removed)
+    : epoch_(epoch), dims_(geometry.dims()), recovery_(std::in_place, table, geometry, epoch, features, snapshot),
+      end_(recovery_->Recover(/*keep_padding=*/false, &removed)) {}
+
+void SharedDurabilitySettlement::Publish(std::uint64_t issued_revision) {
+    const auto directory = recovery_->state_->directory;
+    const auto settled = recovery_->state_->settled;
+    const bool clean = recovery_->has_clean_close();
+    if (!clean && issued_revision < settled.revision)
+        BadLog(recovery_->active_path(), "version clock is behind the settled revision frontier");
+    // Closes the segments, which are removed below.
+    recovery_.reset();
+    const auto revision = clean ? settled.revision : issued_revision;
+    // A clean close stays certified, since no native WAL changed.
+    const auto snapshot = clean ? settled.snapshot : 0U;
+    auto active = settled.active;
+    // As at a writer start. A successor may only follow a cut in its
+    // immediate predecessor.
+    if (!clean) WriteSettledPrefix(directory, epoch_, {active, end_, revision, snapshot, active});
+    if (end_ != kSegmentHeaderBytes) {
+        // Offline verification reads every group of a required segment, so
+        // the settled ones leave with theirs.
+        if (active == std::numeric_limits<std::uint64_t>::max())
+            BadLog(SegmentPath(directory, active), "segment numbers exhausted");
+        ++active;
+        AtomicWrite(SegmentPath(directory, active), SegmentHeader(epoch_, dims_, active, SegmentFormat::kGrowing),
+            true, true, nullptr, nullptr, false);
+        WriteSettledPrefix(directory, epoch_, {active, kSegmentHeaderBytes, revision, snapshot, active});
+    }
+    std::vector<std::filesystem::path> retired;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto number = SegmentNumber(entry.path().filename().string());
+        if (number && *number < active) retired.push_back(entry.path());
+    }
+    for (const auto& path : retired) std::filesystem::remove(path);
+    if (!retired.empty()) SyncDirectoryPath(directory);
 }
 
 void RequireValidSharedDurabilitySegmentBytes(std::uint64_t segment_bytes) {

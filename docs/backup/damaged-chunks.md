@@ -33,7 +33,10 @@ Quarantine refuses:
 - a chunk that passes the checks, unless you add `--force`;
 - a chunk whose WAL a pending recovery needs, or whose deletion the coordinate inventory does not list yet. Restore the table from a backup instead;
 - a directory with a pending swap or promotion. Start the writer to finish recovery, stop it and retry;
-- a table marked `shared_durability_log`, a follower table and a managed replication directory, also with `--force`. For a follower, see [Resume or rebuild](../REPLICATION.md#resume-or-rebuild). For a marked table, restore from a backup or from one taken with SKIP DAMAGED.
+- a follower table and a managed replication directory, also with `--force`. For a follower, see [Resume or rebuild](../REPLICATION.md#resume-or-rebuild);
+- a `shared_durability_log` table whose log holds writes the chunk's damaged WAL cannot take. Restore the table from a backup instead.
+
+For a `shared_durability_log` table, quarantine first brings every WAL up to the shared log, as a start of the server does, and then empties the log.
 
 If quarantine stops partway, run it again before starting the server. Until then `chunkdb_verify` warns `quarantine_interrupted`. If a saved file is missing or differs from its record, the rerun refuses to remove any remaining live files. A run after a finished one reports the chunk as already quarantined. The moved files stay for inspection. `chunkdb_verify` lists them as `chunk_quarantined`, and you delete the entry when you no longer need it.
 

@@ -21,8 +21,10 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "quarantine_record.hpp"
+#include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -72,11 +74,16 @@ struct Fixture {
     std::filesystem::path table_dir = data / "tables" / "t";
     std::optional<Geometry> geometry;
 
-    explicit Fixture(std::string executable) : admin(std::move(executable)) {
+    // With `shared` the table acknowledges writes through its shared
+    // durability log.
+    explicit Fixture(std::string executable, bool shared = false) : admin(std::move(executable)) {
         TableCatalog catalog(Config());
         GeometryConfig config;
         config.chunk_width_blocks = 2U; config.chunk_height_blocks = 2U; config.block_bits = 8U;
-        const auto table = catalog.Create("t", config, catalog.default_options());
+        auto options = catalog.default_options();
+        if (shared) options.durability_mode = DurabilityMode::kFsyncWal;
+        const auto table = catalog.Create("t", config, options);
+        assert(((ReadStoreManifest(table_dir)->features.incompat & kFeatureSharedDurabilityLog) != 0U) == shared);
         (void)table->CreateFeedSlot("consumer");
         auto lease = table->Acquire();
         auto& store = lease->store();
@@ -129,8 +136,8 @@ struct Fixture {
 // A damaged image keeps the table from opening; quarantine sets the chunk
 // aside, records it and marks slots and their partitions, and the table
 // serves without the chunk.
-void QuarantinesDamagedImage(const std::string& admin) {
-    Fixture f(admin);
+void QuarantinesDamagedImage(const std::string& admin, bool shared) {
+    Fixture f(admin, shared);
     StoreId epoch{};
     {
         TableCatalog catalog(f.Config());
@@ -186,6 +193,70 @@ void QuarantinesDamagedImage(const std::string& admin) {
     assert(f.Block(0, 0) == "00001000");
 }
 
+// The machine stopped with acknowledged writes in the shared log that never
+// reached one native WAL, and one image is damaged. Quarantine settles the
+// log first: the other chunk keeps its write, and the quarantined chunk does
+// not come back from the log.
+#ifndef _WIN32
+void SettlesSharedRedo(const std::string& admin) {
+    Fixture f(admin, true);
+    const auto crashed = f.directory.path() / "crashed";
+    const auto native_bytes = std::filesystem::file_size(f.File(1, 0, true));
+    {
+        TableCatalog catalog(f.Config());
+        const auto table = catalog.Require("t");
+        // Without a slot nothing writes in the background during the copy,
+        // except the heartbeat in the lock directory.
+        table->DropFeedSlot("consumer");
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(1, 1, "00001001");
+        lease->store().SetBlockBits(3, 0, "00001010");
+        std::filesystem::create_directory(crashed);
+        for (const auto& entry : std::filesystem::directory_iterator(f.data))
+            if (entry.path().filename() != ".chunkdb.lock")
+                std::filesystem::copy(entry.path(), crashed / entry.path().filename(),
+                    std::filesystem::copy_options::recursive);
+    }
+    std::filesystem::remove_all(f.data);
+    std::filesystem::rename(crashed, f.data);
+    std::filesystem::resize_file(f.File(1, 0, true), native_bytes);
+    Damage(f.File(0, 0, false));
+    std::string output;
+    const int status = f.Run("quarantine --table t --chunk 0 0", &output);
+    if (status != 0) std::cerr << "exit " << status << ": " << output << "\n";
+    assert(status == 0 && Contains(output, "chunk_image_invalid"));
+    assert(std::filesystem::file_size(f.File(1, 0, true)) > native_bytes);
+    std::ostringstream findings;
+    const auto errors = VerifyDataDirectory(f.data, findings).errors;
+    if (errors != 0U) std::cerr << findings.str();
+    assert(errors == 0U);
+    assert(f.Block(0, 0).empty() && f.Block(1, 1).empty());
+    assert(f.Block(2, 0) == "00000100" && f.Block(3, 0) == "00001010");
+}
+#endif
+
+// Two damaged WALs under a shared log are quarantined one after the other,
+// also after a failed start.
+void QuarantinesTwoDamagedSharedWals(const std::string& admin) {
+    Fixture f(admin, true);
+    {
+        TableCatalog catalog(f.Config());
+        auto lease = catalog.Require("t")->Acquire();
+        lease->store().SetBlockBits(4, 0, "00000101");
+        lease->store().SetBlockBits(5, 0, "00000110");
+    }
+    Damage(f.File(0, 0, true));
+    Damage(f.File(2, 0, true));
+    assert(!f.Opens());
+    std::string output;
+    // The remaining damage is reported with exit status 1.
+    assert(f.Run("quarantine --table t --chunk 0 0", &output) == 1);
+    assert(Contains(output, "quarantined chunk 0 0") && Contains(output, "the table still has"));
+    assert(std::filesystem::exists(f.File(2, 0, true)) && !f.Opens());
+    assert(f.Run("quarantine --table t --chunk 2 0", &output) == 0 && Contains(output, "quarantined chunk 2 0"));
+    assert(f.Opens() && f.Block(0, 0).empty() && f.Block(4, 0).empty() && f.Block(2, 0) == "00000100");
+}
+
 // Refusals: sound files without --force, a missing chunk, table or
 // dimension, a running server, and invalid usage.
 void Refusals(const std::string& admin) {
@@ -238,9 +309,9 @@ void RefusesPendingSwapAndFollower(const std::string& admin) {
 
 // A crash at each step leaves a table that opens or keeps the chunk whole,
 // and running the command again finishes the quarantine.
-void Crashes(const std::string& admin) {
+void Crashes(const std::string& admin, bool shared) {
     for (const auto* point : {"BEFORE_RECORD", "AFTER_RECORD", "AFTER_REMOVE"}) {
-        Fixture f(admin);
+        Fixture f(admin, shared);
         // A damaged WAL over a sound image: without its WAL the chunk is the
         // image's older state.
         Damage(f.File(0, 0, true));
@@ -323,10 +394,16 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string admin = std::filesystem::absolute(argv[1]).string();
-    QuarantinesDamagedImage(admin);
+    for (const bool shared : {false, true}) {
+        QuarantinesDamagedImage(admin, shared);
+        Crashes(admin, shared);
+    }
+#ifndef _WIN32
+    SettlesSharedRedo(admin);
+#endif
+    QuarantinesTwoDamagedSharedWals(admin);
     Refusals(admin);
     RefusesPendingSwapAndFollower(admin);
-    Crashes(admin);
     RefusesResumeWithoutSavedFile(admin);
     QuarantineEndsArchiveChain(admin);
     std::cout << "admin_quarantine tests passed\n";
