@@ -451,6 +451,9 @@ void FeedSlots::Run() {
             }
             const auto acks = Clock::now();
             const auto acknowledgements = ack_due ? FlushAcks(false, ack_time(acks), true) : AckFlush::kIdle;
+            // A reader that ends during this pass still needs one more: it can
+            // release history that Retain just had to keep.
+            const bool last_pass = !WorkerRequired();
             if (fast_frontier_ || sync_due || acknowledgements == AckFlush::kPublished || !active()) Retain();
             // The next pass waits for these steps on this thread.
             auto elapsed = Clock::now() - acks;
@@ -468,7 +471,7 @@ void FeedSlots::Run() {
                 if (auto* hook = hook_.load(std::memory_order_acquire))
                     hook->Run(FeedSlotTestHook::Point::kFeedDisabled, 0U);
             }
-            if (!WorkerRequired()) return;
+            if (last_pass) return;
             if (ack_due) acknowledgements_->next_check = ack_time(Clock::now()) + ack_tick;
         } catch (const std::exception& error) {
             store_.PoisonDurability("feed slot sync failed: " + std::string(error.what()));
