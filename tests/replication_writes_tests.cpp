@@ -73,6 +73,23 @@ void Expect(const std::string& reply, std::string_view want) {
     std::abort();
 }
 
+// Copies the directory of a running member. Windows refuses to read a lock file
+// that is held, and nothing depends on its content.
+void CopyDirectory(const std::filesystem::path& from, const std::filesystem::path& to) {
+    std::filesystem::create_directories(to);
+    for (const auto& entry : std::filesystem::directory_iterator(from)) {
+        const auto target = to / entry.path().filename();
+        if (entry.is_directory()) {
+            CopyDirectory(entry.path(), target);
+            continue;
+        }
+        std::error_code error;
+        std::filesystem::copy_file(entry.path(), target, error);
+        if (error && from.filename() != kProcessLockDirName)
+            throw std::filesystem::filesystem_error("cannot copy", entry.path(), target, error);
+    }
+}
+
 void ExpectPart(const std::string& reply, std::string_view part) {
     if (reply.find(part) != std::string::npos) return;
     std::fprintf(stderr, "expected a part '%.*s', got '%s'\n", static_cast<int>(part.size()), part.data(), reply.c_str());
@@ -198,7 +215,7 @@ struct Cluster {
     void Kill(std::size_t i) {
         const auto copy = temp.path() / "crashed";
         std::filesystem::remove_all(copy);
-        std::filesystem::copy(Path(i), copy, std::filesystem::copy_options::recursive);
+        CopyDirectory(Path(i), copy);
         catalogs[i].reset();
         std::filesystem::remove_all(Path(i));
         std::filesystem::rename(copy, Path(i));
@@ -1955,7 +1972,7 @@ void InstallCrashBoundaries(const std::string& executable) {
     const auto copied = group.Writes(0U).CurrentCopy();
     assert(copied && copied->position == group[0].Status().committed);
     const auto copy = group.temp.path() / "copy";
-    std::filesystem::copy(copied->directory, copy, std::filesystem::copy_options::recursive);
+    CopyDirectory(copied->directory, copy);
     std::ofstream(copy / "position") << copied->position.term << ' ' << copied->position.index;
     std::ofstream(copy / "snapshot", std::ios::binary).write(
         reinterpret_cast<const char*>(copied->snapshot.data()), static_cast<std::streamsize>(copied->snapshot.size()));
@@ -1975,7 +1992,7 @@ void InstallCrashBoundaries(const std::string& executable) {
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_RETIRED_ONCE"}) {
         const auto root = group.temp.path() / "crashed";
         std::filesystem::remove_all(root);
-        std::filesystem::copy(group.Path(2U), root, std::filesystem::copy_options::recursive);
+        CopyDirectory(group.Path(2U), root);
         const auto code = Child(Quoted(executable) + " --install-child " + Quoted(root.string()) + ' ' +
             Quoted(copy.string()) + ' ' + point);
         if (code != 86) Expect(point + " exited " + std::to_string(code), "86");
@@ -2020,7 +2037,7 @@ void CrashBoundaries(const std::string& executable) {
              {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_AFTER_RENAME_ONCE", true}}) {
         const auto root = group.temp.path() / "crashed";
         std::filesystem::remove_all(root);
-        std::filesystem::copy(group.Path(0U), root, std::filesystem::copy_options::recursive);
+        CopyDirectory(group.Path(0U), root);
         const auto code = Child(quoted(executable) + " --write-child " + quoted(root.string()) + ' ' + point);
         if (code != 86) Expect(std::string(point) + " exited " + std::to_string(code), "86");
         {
@@ -2067,7 +2084,7 @@ void DefinitionCrashBoundaries(const std::string& executable) {
              {"CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_RENAME_ONCE", Step::kDrop}}) {
         const auto root = group.temp.path() / "crashed";
         std::filesystem::remove_all(root);
-        std::filesystem::copy(group.Path(0U), root, std::filesystem::copy_options::recursive);
+        CopyDirectory(group.Path(0U), root);
         const auto code = Child(Quoted(executable) + " --definition-child " + Quoted(root.string()) + ' ' + point);
         if (code != 86) Expect(std::string(point) + " exited " + std::to_string(code), "86");
         {
@@ -2109,7 +2126,7 @@ void CompactionCrashBoundaries(const std::string& executable) {
             "CHUNKDB_FAILPOINT_CRASH_INDEX_COMPACTION_AFTER_FINAL_INVENTORY_ONCE"}) {
         const auto root = group.temp.path() / "crashed";
         std::filesystem::remove_all(root);
-        std::filesystem::copy(group.Path(0U), root, std::filesystem::copy_options::recursive);
+        CopyDirectory(group.Path(0U), root);
         const auto code = Child(Quoted(executable) + " --compaction-child " + Quoted(root.string()) + ' ' + point);
         if (code != 86) Expect(point + " exited " + std::to_string(code), "86");
         auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
