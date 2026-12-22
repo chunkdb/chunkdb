@@ -37,7 +37,7 @@ std::shared_ptr<const std::string> Frame(const std::shared_ptr<const FeedEntry>&
 }
 }
 FeedIo::FeedIo(ChunkServer& server) : server_(server), poller_(server.config_.max_watches) {}
-std::size_t FeedIo::PlainSlotBatchSize() noexcept {
+std::size_t FeedIo::PlainBatchSize() noexcept {
 #ifndef _WIN32
     const auto maximum = sysconf(_SC_IOV_MAX);
     if (maximum > 0) return std::min(static_cast<std::size_t>(maximum), SlotWatch::kReadyBatch);
@@ -596,7 +596,25 @@ bool FeedIo::Permitted(Watch& watch) {
     watch.close_immediate = true; // One best-effort nonblocking terminal write, then close.
     return false;
 }
-void FeedIo::Pull(Watch& watch, std::size_t share) {
+void FeedIo::AdvanceOrdinary(Watch& watch, WireBatch frames, std::size_t written) {
+    // Only unsent frames need queue nodes. A short write can finish several
+    // pushes and pin the next one at an offset, including across a resync.
+    if (written != 0U) {
+        auto* observer = watch.observe_writes ? hook_.load(std::memory_order_acquire) : nullptr;
+        const auto sent_at = observer ? Clock::now() : Clock::time_point{};
+        while (!frames.empty() && written >= frames.front().bytes->size()) {
+            written -= frames.front().bytes->size();
+            if (observer) observer->ObserveOrdinaryFrame(FeedDeliveryTestHook::OrdinaryFrameStage::kSent,
+                frames.front().revision, sent_at);
+            frames.front().bytes.reset();
+            frames = frames.subspan(1U);
+        }
+    }
+    for (auto& frame : frames)
+        Queue(watch, std::move(frame.bytes), watch.observe_writes ? std::optional{frame.revision} : std::nullopt);
+    if (written != 0U) Advance(watch, written);
+}
+void FeedIo::Pull(Watch& watch, std::size_t share, WireBatch* direct) {
     if (watch.close || watch.dead) return;
     if (const auto& slot = watch.connection->session.slot_watch) {
         const bool takeover = slot->TakingOver();
@@ -628,7 +646,7 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         // already holds, and frames accepted before another watch reduced the
         // share. Take accepted output whenever it is ready; Read bounds the
         // uncharged replies queued beside it.
-        const auto limit = watch.connection->tls ? SlotWatch::kDeliveryBatch : plain_slot_batch_;
+        const auto limit = watch.connection->tls ? SlotWatch::kDeliveryBatch : plain_batch_;
         const auto batch = std::span{pulled_slot_output_}.first(limit);
         const auto taken = slot->TakeBatch(batch, share > 128U ? share - 128U : share);
         if (taken != 0U) {
@@ -710,17 +728,27 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
         if (frame->size() <= share && watch.bytes <= share - frame->size()) Queue(watch, std::move(frame));
     };
     if (!watch.held && watch.merge.empty()) {
-        std::array<FeedSubscription::WireFrame, kBatchSize> frames;
-        if (const auto batch = subscription->TakeFrames(frames, share - std::min(share, watch.bytes))) {
+        const auto frames = std::span{pulled_ordinary_output_}.first(watch.connection->tls ? kBatchSize : plain_batch_);
+        const auto available = share - std::min(share, watch.bytes);
+        // Let a plain socket try the fitting prefix before checking for
+        // overflow on the next turn. A writable socket can free its share.
+        const auto batch_bytes = watch.connection->tls ? std::numeric_limits<std::size_t>::max() :
+            std::min(available, SlotWatch::kDeliveryBatchBytes);
+        if (const auto batch = subscription->TakeFrames(frames, available, batch_bytes)) {
             if (batch->changed) defer_progress();
-            if (batch->overflow) { resync(); return; }
+            if (batch->overflow) {
+                for (auto& frame : frames.first(batch->count)) frame.bytes.reset();
+                resync();
+                return;
+            }
             if (batch->count != 0U) {
                 auto* hook = hook_.load(std::memory_order_acquire);
                 watch.observe_writes = hook && hook->ObserveOrdinaryFrames();
-                for (std::size_t i = 0U; i < batch->count; ++i) {
-                    auto& frame = frames[i];
-                    Queue(watch, std::move(frame.bytes), watch.observe_writes ? std::optional{frame.revision} : std::nullopt);
-                }
+                // A mutation batch defers progress, so no later output can
+                // overtake it before Serve checks permissions and writes.
+                if (direct && batch->changed && !watch.connection->tls && watch.output.empty() && !watch.write_blocked)
+                    *direct = frames.first(batch->count);
+                else AdvanceOrdinary(watch, frames.first(batch->count), 0U);
                 if (watch.observe_writes) {
                     const auto queued_at = Clock::now();
                     for (std::size_t i = 0U; i < batch->count; ++i)
@@ -728,7 +756,7 @@ void FeedIo::Pull(Watch& watch, std::size_t share) {
                 }
                 if (hook) hook->Run(FeedDeliveryTestHook::Point::kAfterOrdinaryFeedBatch, batch->count);
             }
-            if (batch->count == kBatchSize) watch.pull_again = true;
+            if (batch->more || batch->count == frames.size()) watch.pull_again = true;
             else if (!batch->changed) progress_if_due();
             return;
         }
@@ -927,6 +955,8 @@ void FeedIo::Write(Watch& watch) {
 }
 void FeedIo::Advance(Watch& watch, std::size_t bytes) {
     const auto& slot = watch.connection->session.slot_watch;
+    auto* const observer = watch.observe_writes ? hook_.load(std::memory_order_acquire) : nullptr;
+    Clock::time_point sent_at{};
     if (slot) slot->Count(SlotDeliveryMetrics::kWrittenBytes, bytes);
     std::size_t released = 0U;
     std::optional<std::uint64_t> sent;
@@ -937,9 +967,14 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
         watch.offset += take;
         bytes -= take;
         if (watch.offset == watch.output.front().bytes->size()) {
-            if (const auto revision = watch.output.front().revision; revision && slot) {
-                if (slot->options_.ack_timeout_ms) slot->Sent(*revision);
-                else if (!sent || *sent < *revision) sent = revision;
+            if (const auto revision = watch.output.front().revision) {
+                if (slot) {
+                    if (slot->options_.ack_timeout_ms) slot->Sent(*revision);
+                    else if (!sent || *sent < *revision) sent = revision;
+                } else if (observer) {
+                    if (sent_at == Clock::time_point{}) sent_at = Clock::now();
+                    observer->ObserveOrdinaryFrame(FeedDeliveryTestHook::OrdinaryFrameStage::kSent, *revision, sent_at);
+                }
             }
             if (watch.output.front().excess) --watch.excess_frames;
             watch.output.pop_front();
@@ -958,32 +993,32 @@ void FeedIo::Advance(Watch& watch, std::size_t bytes) {
         if (auto* hook = hook_.load(std::memory_order_acquire))
             hook->Run(FeedDeliveryTestHook::Point::kAfterPartialFeedWrite, watch.offset);
 }
-void FeedIo::WritePlain(Watch& watch) {
-    if (watch.output.empty()) return;
+void FeedIo::WritePlain(Watch& watch, WireBatch direct) {
+    const auto offered = direct.empty() ? watch.output.size() : direct.size();
+    if (offered == 0U) return;
 #ifdef _WIN32
     std::array<WSABUF, SlotWatch::kDeliveryBatch> buffers;
 #else
     std::array<iovec, SlotWatch::kReadyBatch> buffers;
 #endif
     const auto& slot = watch.connection->session.slot_watch;
-    const auto frame_limit = slot ? plain_slot_batch_ : SlotWatch::kDeliveryBatch;
-    auto* hook = slot ? hook_.load(std::memory_order_acquire) : nullptr;
+    const auto frame_limit = plain_batch_;
+    auto* hook = hook_.load(std::memory_order_acquire);
     auto limit = slot ? SlotWatch::kDeliveryBatchBytes : static_cast<std::size_t>(INT_MAX);
-    if (hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
+    if (slot && hook) limit = std::clamp(hook->PlainSlotWriteLimit(limit), std::size_t{1U}, limit);
     std::size_t count = 0U, total = 0U;
-    auto next = watch.output.begin();
-    do {
-        const auto& frame = *next;
+    while (count < offered && count < frame_limit && total < limit) {
+        const auto& bytes = direct.empty() ? watch.output[count].bytes : direct[count].bytes;
         const auto offset = count == 0U ? watch.offset : 0U;
-        const auto size = std::min(frame.bytes->size() - offset, limit - total);
+        const auto size = std::min(bytes->size() - offset, limit - total);
 #ifdef _WIN32
-        buffers[count] = {static_cast<ULONG>(size), const_cast<char*>(frame.bytes->data() + offset)};
+        buffers[count] = {static_cast<ULONG>(size), const_cast<char*>(bytes->data() + offset)};
 #else
-        buffers[count] = {const_cast<char*>(frame.bytes->data() + offset), size};
+        buffers[count] = {const_cast<char*>(bytes->data() + offset), size};
 #endif
         total += size;
-        if (++count == frame_limit || total == limit) break;
-    } while (++next != watch.output.end());
+        ++count;
+    }
     // Send shared frames directly, up to the socket turn's frame and byte limits.
     // A partial scatter write advances across complete frames and pins only
     // the actually started front frame for subsequent resync.
@@ -1004,6 +1039,7 @@ void FeedIo::WritePlain(Watch& watch) {
         if (result < 0 && IsSocketInterruptedError(CurrentSocketErrorCode())) continue;
         if (result < 0 && WouldBlock(CurrentSocketErrorCode())) {
             if (slot) slot->Count(SlotDeliveryMetrics::kWriteBlocked);
+            if (!direct.empty()) AdvanceOrdinary(watch, direct, 0U);
             watch.write_wait = POLLOUT;
             watch.write_blocked = true;
             if (auto* hook = hook_.load(std::memory_order_acquire))
@@ -1011,32 +1047,11 @@ void FeedIo::WritePlain(Watch& watch) {
             return;
         }
         if (result <= 0) { watch.dead = true; return; }
-        Advance(watch, static_cast<std::size_t>(result));
+        if (direct.empty()) Advance(watch, static_cast<std::size_t>(result));
+        else AdvanceOrdinary(watch, direct, static_cast<std::size_t>(result));
         watch.write_wait = POLLOUT;
         return;
     }
-}
-void FeedIo::WriteObserved(Watch& watch) {
-    auto* hook = hook_.load(std::memory_order_acquire);
-    if (!hook) { Write(watch); return; }
-    // Record only complete frames. Write may accept a partial frame, or no
-    // bytes at all, while the socket is blocked. It offers at most 64 frames.
-    struct End { std::optional<std::uint64_t> revision{}; std::size_t bytes = 0U; };
-    std::array<End, 64U> ends;
-    std::size_t count = 0U, end = 0U, offset = watch.offset;
-    for (const auto& frame : watch.output) {
-        end += frame.bytes->size() - offset;
-        ends[count++] = {frame.revision, end};
-        offset = 0U;
-        if (count == ends.size()) break;
-    }
-    const auto before = watch.bytes;
-    Write(watch);
-    const auto written = before - watch.bytes;
-    if (count == 0U || ends[0].bytes > written) return;
-    const auto sent_at = Clock::now();
-    for (std::size_t i = 0U; i < count && ends[i].bytes <= written; ++i)
-        if (ends[i].revision) hook->ObserveOrdinaryFrame(FeedDeliveryTestHook::OrdinaryFrameStage::kSent, *ends[i].revision, sent_at);
 }
 bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
     auto& connection = *watch.connection;
@@ -1069,8 +1084,9 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
                 {{"reason", "watch_feed_failed"}})));
         };
         watch.pull_again = false;
+        WireBatch direct;
         try {
-            Pull(watch, watch.share);
+            Pull(watch, watch.share, &direct);
         } catch (const std::logic_error& error) { feed_error(error); }
           catch (const std::runtime_error& error) { feed_error(error); }
         // After Pull and before Write: a frame pulled after a rights change is never written.
@@ -1084,13 +1100,15 @@ bool FeedIo::Serve(Watch& watch, std::uint64_t token, short ready) {
         const auto write_deadline = WriteDeadline(watch);
         // Give deadline-covered output its last nonblocking attempt before expiring it,
         // even if the socket became writable just after the wait returned.
-        if (!watch.dead && !close_wait && !handoff_wait && !watch.output.empty() &&
+        if (!direct.empty() && !watch.dead && !watch.close) {
+            WritePlain(watch, direct);
+        } else if (!watch.dead && !close_wait && !handoff_wait && !watch.output.empty() &&
             (!connection.tls || watch.read_wait != POLLOUT) &&
             (!watch.write_blocked || (ready & watch.write_wait) || watch.close_immediate || send_rebalance ||
              (write_deadline && Clock::now() >= *write_deadline))) {
-            if (watch.observe_writes) WriteObserved(watch);
-            else Write(watch);
+            Write(watch);
         }
+        if (watch.dead || watch.close) for (auto& frame : direct) frame.bytes.reset();
         // One worker wake covers ACKs, producer queue space and returned
         // byte credit. A blocked send still reports the space freed by Pull.
         if (slot)

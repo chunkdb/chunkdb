@@ -238,7 +238,7 @@ Watches beyond 64 raise the spawned server's watch limit; an external server nee
 
 ### Single-subscriber lag
 
-Run `world` with 16 clients and workers and pipeline depth 1. The relaxed profile uses one ordinary watch with a 5 ms p50 and 20 ms p99 budget from request send to push receipt. The fsync-wal profile uses one durable slot watch with a p50 budget under 10 ms. The lag check saves the tagged watched and unwatched JSON reports. Both profiles require an absolute requests/s floor, at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. The reports include end lag in revisions and watch CPU time. The ordinary watch also reports commit-to-receipt diagnostics.
+Run `world` with 16 clients and workers and pipeline depth 1. The relaxed profile uses one ordinary watch with a 5 ms p50 and 20 ms p99 budget from request send to push receipt. The fsync-wal profile uses one durable slot watch on a native WAL table with a p50 budget under 10 ms. The lag check saves the tagged watched and unwatched JSON reports. Both profiles require an absolute requests/s floor, at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. The reports include end lag in revisions and watch CPU time. The ordinary watch also reports commit-to-receipt diagnostics.
 
 Pass the benchmark binary, durability profile, minimum requests/s, and output prefix in that order. Calibrate the minimum rate per machine and profile from repeated baseline runs, then keep it fixed for the paired comparison. The lag targets in milliseconds apply independently of the machine's rate floor.
 

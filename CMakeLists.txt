@@ -36,6 +36,13 @@ endif()
 # Failure injection read from CHUNKDB_FAILPOINT_* environment variables, used
 # by the tests; without it the engine never reads them.
 option(CHUNKDB_FAILPOINTS "Compile test failure injection into the engine" ${CHUNKDB_BUILD_TESTS})
+# Every test links the whole core. With sanitizers that is hundreds of MiB per
+# program, so their CI build shares it.
+option(CHUNKDB_SHARED_CORE "Build the core and tools libraries as shared libraries, for sanitizer test builds" OFF)
+set(CHUNKDB_LIBRARY_TYPE STATIC)
+if(CHUNKDB_SHARED_CORE)
+    set(CHUNKDB_LIBRARY_TYPE SHARED)
+endif()
 if(CHUNKDB_FAILPOINTS)
     add_compile_definitions(CHUNKDB_FAILPOINTS=1)
 endif()
@@ -55,7 +62,7 @@ else()
     endif()
 endif()
 
-add_library(chunkdb_core STATIC
+add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/aggregate.cpp
     src/atomic_write.cpp
     src/barrier.cpp
@@ -303,7 +310,7 @@ target_link_libraries(chunkdb_crc32_bench PRIVATE chunkdb_core)
 target_include_directories(chunkdb_crc32_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Offline tools.
-add_library(chunkdb_tools STATIC
+add_library(chunkdb_tools ${CHUNKDB_LIBRARY_TYPE}
     src/admin.cpp
 )
 target_link_libraries(chunkdb_tools PUBLIC chunkdb_core)
@@ -1493,7 +1500,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feed_slots_verify COMMAND chunkdb_feed_slots_verify_test)
 
     add_executable(chunkdb_feed_slots_crash_test tests/feed_slots_crash_tests.cpp)
-    target_link_libraries(chunkdb_feed_slots_crash_test PRIVATE chunkdb_core)
+    target_link_libraries(chunkdb_feed_slots_crash_test PRIVATE chunkdb_core chunkdb_tools)
     target_include_directories(chunkdb_feed_slots_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     chunkdb_add_crash_test(feed_slots_crash chunkdb_feed_slots_crash_test)
     set_tests_properties(feed_slots_crash PROPERTIES TIMEOUT 300)

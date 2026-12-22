@@ -4,6 +4,8 @@ In chunkdb 2.0, a durable acknowledgement means the change survives a process cr
 
 Ordinary writes in `relaxed` mode can be lost after acknowledgement. Run [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged writes durable. A successful write COMMIT is durable in every mode. [Earlier relaxed inputs](durability/transaction-inputs.md) retain their own durability requirements.
 
+An ordinary or replication watch on a `relaxed` table can deliver a commit before its WAL batch is written, so a crash can lose a change that a consumer or [follower](durability/replication-watch.md) already applied. After such a crash, every saved position that could include a lost change receives [resync](protocol/watch-and-durable-slots.md#watch-and-durable-slots). A slot delivers only through its [durable frontier](durability/slot-handoffs.md#durable-slot-frontier).
+
 New `fsync-wal` primary tables use the [shared durability log](storage-format/shared-durability-log.md) by default when WAL archiving is off. `--no-shared-durability-log` selects native WAL for new tables. Existing tables keep their recorded path. A marked table requires synced durability and acknowledges ordinary writes only after the redo group is synced. See [What success means](durability/write-acknowledgements.md).
 
 The server runs due relaxed checkpoints on maintenance workers by default. A write rejected before a mutation because of a failed checkpoint applies nothing.

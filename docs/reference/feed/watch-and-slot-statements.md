@@ -104,7 +104,7 @@ See [Slot delivery and ACKs](slot-delivery.md) for the durable frontier, `--slot
 ## Limits
 
 Defaults are 64 watches, 67108864 live feed bytes per table, and 1073741824 retained bytes per slot.
-Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches. See [Large slot changes](slot-delivery.md#large-changes) for a change above the share.
+Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches. An ordinary watch that exhausts its share or falls behind the live history receives `resync`. See [Large slot changes](slot-delivery.md#large-changes) for a slot change above the share.
 Ordinary history lingers for 30000 ms after the last watch; slots keep history active independently.
 See [Change feed](../../CHANGE_FEED.md) and [Resume a consumer](../../FEED_RESUME.md) for overflow and recovery.
 

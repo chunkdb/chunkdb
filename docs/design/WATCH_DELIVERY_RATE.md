@@ -4,10 +4,12 @@ This note describes how a committed change reaches a watch in the current server
 
 ## Path of one change
 
-1. The writer copies the earlier row or chunk and the WAL frame into its own queue, then clears its revision bound.
+1. The writer copies the earlier row or chunk and the WAL frame into its own queue. A relaxed write then clears its revision bound once the change is published in memory, before any checkpoint work. A WAL append that can still reject the write happens before that.
 2. The table's sender reads the clock and every writer's bound. All revisions below that cut are complete.
-3. It decodes the changes of the cut in revision order, encodes each once and adds it to the ring in memory. It wakes the feed I/O thread after 64 entries and at the end of the cut.
-4. The feed I/O thread takes up to 64 encoded frames of the ring for an ordinary watch under one lock, and sends them with one call.
+3. It decodes the changes of the cut in revision order and encodes each once. It adds up to 16 entries to the ring in memory under one lock, and at most 64 KiB or an eighth of the feed budget unless one change is larger. It wakes the feed I/O thread after 64 entries and before it waits.
+4. The feed I/O thread takes encoded frames of the ring for an ordinary watch under one lock, and sends them with one call: up to 256 frames on plain TCP, 64 with TLS or on Windows, and about 64 KiB. Only an unsent rest enters the watch's queue.
+
+A change of one frame in a table with a single byte-aligned fixed column of up to 64 bits keeps its rows packed. The sender encodes them directly, and the first typed reader or projection expands them once outside the ring lock.
 
 Every watch with the same content shares one encoded frame. Watches with filters get their own projection.
 
@@ -34,11 +36,12 @@ tracked=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16
          --track-write-delivery --watch default:1 --watch-delivery measure --system-stats --report-cpu --output json)
 "$AFTER_BUILD_DIR/chunkdb_server_bench" "${tracked[@]}" > watch.json
 "$AFTER_BUILD_DIR/chunkdb_server_bench" "${tracked[@]}" --watch-stage-timing > watch.stages.json
-jq '.results[0].watchers[0].write_delivery.stages' watch.stages.json
+jq '.results[0].watchers[0].write_delivery | {producer_cut, stages}' watch.stages.json
 ```
 
 `--track-write-delivery` matches every pushed change with the write that caused it. `--watch-stage-timing` adds the stages below. Run a pair without it, because the timing itself has a cost.
-For a durable slot use `--watch default:1:slots`, `--durability-mode fsync-wal` and `--requests 5000`. Stage timing needs an ordinary watch.
+`producer_cut` shows how often an unfinished write limited the sender's cut. The [benchmark guide](../../bench/README.md) lists the delivery rates and CPU counters.
+For a durable slot use `--watch default:1:slots`, `--durability-mode fsync-wal`, `--no-shared-durability-log` and `--requests 5000`. Stage timing needs an ordinary watch.
 
 | Stage | Interval |
 | --- | --- |
@@ -46,6 +49,7 @@ For a durable slot use `--watch default:1:slots`, `--durability-mode fsync-wal` 
 | `write_reply_to_cut` | Reply to the start of the sender's cut that contains the change |
 | `cut_to_decode` | Start of that cut to the decode of this change |
 | `write_reply_to_decode` | The two intervals above together |
+| `version_clock_wait`, `wal_batch_flush`, `inline_checkpoint` | Work inside the write, for the writes that did it. The last needs `--foreground-relaxed-checkpoints`. |
 | `decode`, `encode` | WAL replay and expansion, then encoding |
 | `encode_to_ring` | Encoded frame to the ring, with the ring lock and eviction |
 | `ring_to_queue`, `queue_to_socket` | Ring to the watch's queue, then to the send that takes the last byte |
@@ -70,13 +74,14 @@ Compare the request rate, the reader's CPU time per change, the delivery counts,
 
 ## Measurements
 
-At `bdb6239b`, the relaxed command above without stage timing, AMD Ryzen 5 4600H, Linux, Release, four runs. Every run matched all 144,760 to 144,826 changes and had no resync.
+At `517b304b`, before rows were packed, the relaxed command above on AMD Ryzen 5 4600H, Linux, Release, four runs.
 
-| Requests/s | Send to receipt p50 ms | Send to receipt p99 ms | Revisions behind at the end |
-| ---: | ---: | ---: | ---: |
-| 99,763 | 40.49 | 223.37 | 5,611 |
-| 96,290 | 79.86 | 262.72 | 0 |
-| 106,694 | 68.64 | 150.11 | 0 |
-| 101,715 | 111.78 | 202.73 | 0 |
+| Requests/s | Send to receipt p50 ms | Send to receipt p99 ms |
+| ---: | ---: | ---: |
+| 98,408 | 7.4 | 61.9 |
+| 107,015 | 160.7 | 241.7 |
+| 107,496 | 243.0 | 312.0 |
+| 35,701, with a write stall | 80.0 | 171.6 |
 
+The jump between the first two rows fits a queue that forms near the delivery capacity. The budget of 5 ms p50 and 20 ms p99 is not yet verified at full rate.
 One sender per table decodes and encodes all its changes, so a table with a very high write rate can build a backlog there.

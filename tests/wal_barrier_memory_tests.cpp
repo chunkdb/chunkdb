@@ -67,7 +67,7 @@ struct UnsyncedTestAccess {
         store.RestoreUnsynced(std::move(drained));
     }
     static void CloseQuiescentChunks(ChunkStore& store) {
-        store.FlushAllPendingWalBatches();
+        (void)store.FlushAllPendingWalBatches();
         assert(store.CloseAllWalStreams());
     }
 };
