@@ -57,7 +57,6 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::size_t response_replies = 1U; // Logical replies in the current output buffer.
     std::shared_ptr<PipelineReply> response_prefix{}; // A batch, possibly followed by a standalone reply.
     std::shared_ptr<BackupOutput> backup_output{};
-    bool worker_admission_refusal = false; // Check its deadline when the I/O owner takes it back.
     int response_write_size = 0;
     std::unique_ptr<ReplyContinuation> reply_continuation;
     std::shared_ptr<server_detail::ConnectionByteBudget::Credit> line_credit, payload_credit;

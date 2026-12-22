@@ -30,7 +30,7 @@ struct VerifyCounters {
 // also has its canonical INACTIVE owner root checked.
 [[nodiscard]] VerifyCounters VerifyTableDirectory(
     const std::filesystem::path& table_dir,
-    std::ostream& out);
+    std::ostream& out, std::uint64_t* highest_revision = nullptr);
 
 // Checks sealed archive records and the files they reference without writing.
 [[nodiscard]] VerifyCounters VerifyWalArchive(const std::filesystem::path& archive, std::ostream& out);

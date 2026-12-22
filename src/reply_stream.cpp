@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace chunkdb {
 namespace {
@@ -78,8 +79,10 @@ std::size_t ChunkReplyCaptureBound(const ChunkLayout& layout, std::size_t state_
     return CaptureWithBuffers(bytes);
 }
 std::size_t BlockReplyCaptureBound(
-    const ChunkLayout& layout, std::span<const std::size_t> columns, bool all_columns) {
+    const ChunkLayout& layout, std::span<const std::size_t> columns, bool all_columns, std::size_t response_limit) {
     std::size_t bytes = 1024U;
+    // Decoded and retained values have one slot per schema column. The
+    // projection and encoded reply include every occurrence, even repeats.
     std::size_t variable = 0U;
     for (const auto& column : layout.schema().columns) {
         AddCapture(bytes, sizeof(ColumnValue) + 64U);
@@ -87,14 +90,27 @@ std::size_t BlockReplyCaptureBound(
         else variable += std::min<std::size_t>(column.type.size, kVarMaxChunkBytesLimit - variable);
     }
     AddCapture(bytes, variable);
-    std::size_t encoded = 0U;
     const auto count = all_columns ? layout.schema().columns.size() : columns.size();
+    // A chunk bounds its variable values together, so a wide projection needs
+    // that room once for each time its most repeated column occurs.
+    std::size_t repeats = 1U;
+    if (!all_columns && response_limit > kVarMaxChunkBytesLimit) {
+        std::vector<std::size_t> occurrences(layout.schema().columns.size());
+        for (const auto index : columns) repeats = std::max(repeats, ++occurrences.at(index));
+    }
+    const auto variable_limit = repeats > response_limit / kVarMaxChunkBytesLimit
+        ? response_limit : repeats * kVarMaxChunkBytesLimit;
+    std::size_t encoded_variable = 0U;
+    std::size_t encoded = 0U;
     for (std::size_t slot = 0U; slot < count; ++slot) {
         const auto index = all_columns ? slot : columns[slot];
-        AddCapture(bytes, 64U);
+        AddCapture(bytes, sizeof(std::size_t) + 64U);
         const auto& type = layout.schema().columns.at(index).type;
-        encoded += std::min<std::size_t>(std::max<std::size_t>(32U, type.size), kMaxChunkRangeResponseBytes - encoded);
+        const auto size = std::max<std::size_t>(32U, type.size);
+        if (IsFixedWidth(type.kind)) encoded += std::min<std::size_t>(size, response_limit - encoded);
+        else encoded_variable += std::min<std::size_t>(size, variable_limit - encoded_variable);
     }
+    encoded += std::min<std::size_t>(encoded_variable, response_limit - encoded);
     AddCapture(bytes, encoded);
     return CaptureWithBuffers(bytes);
 }

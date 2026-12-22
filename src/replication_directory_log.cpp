@@ -14,6 +14,7 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/logging.hpp"
 #include "replication_catalog_replay.hpp"
+#include "replication_snapshot.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 
@@ -235,7 +236,48 @@ ReplicationLogFetchView ReplicationDirectoryLog::TakeFetchView() && {
     for (const auto& entry : view.entries)
         view.prefixes.push_back(ExtendDirectoryLogPrefix(view.prefixes.back(), entry));
     if (view.prefixes.back() != applied_prefix_) InvalidLog("fetch prefix differs from the applied proof");
+    view.snapshot = std::move(snapshot_);
     return view;
+}
+
+void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const ReplicationMembership& membership,
+    const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const {
+    RequireUsable();
+    ReplicationDirectoryLog staged(stage / kReplicationDirectoryLogName, directory_, membership);
+    if (!confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
+        InvalidLog("installation requires a confirmed local membership");
+    staged.inventory_digest_ = inventory;
+    auto suffix = entries();
+    const auto& boundary = received ? *received : snapshot_;
+    auto position = boundary.entry.position;
+    auto proof = position.index == 0U ? crypto::Sha256Digest{}
+        : ExtendDirectoryLogPrefix(boundary.preceding_prefix, boundary.entry);
+    if (received) {
+        if (position.index <= committed_ || position.term < applied_position().term || applied_ != committed_)
+            InvalidLog("snapshot would replace committed history");
+        if (position.index <= last().index) {
+            const auto count = static_cast<std::size_t>(position.index - snapshot_.entry.position.index);
+            const auto& local = suffix[count - 1U];
+            if (local.position.term == position.term) {
+                auto prefix = applied_prefix_;
+                for (const auto& entry : suffix.first(count).subspan(applied_ - snapshot_.entry.position.index))
+                    prefix = ExtendDirectoryLogPrefix(prefix, entry);
+                if (prefix != proof) InvalidLog("same snapshot position has different payloads");
+                suffix = suffix.subspan(count);
+            } else {
+                suffix = {};
+            }
+        } else {
+            suffix = {};
+        }
+    } else {
+        for (const auto& entry : suffix.first(committed_ - position.index)) {
+            position = entry.position;
+            proof = ExtendDirectoryLogPrefix(proof, entry);
+        }
+    }
+    staged.Publish(boundary, suffix, position.index);
+    AtomicWrite(stage / kReplicationAppliedName, staged.EncodeApplied(position, proof), true, true);
 }
 
 std::span<const DirectoryLogEntry> ReplicationDirectoryLog::entries() const {
@@ -345,6 +387,9 @@ void ReplicationDirectoryLog::ReadApplied() {
 std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLogPosition previous,
     std::span<const DirectoryLogEntry> entries, std::uint64_t leader_commit) {
     RequireUsable();
+    if (std::filesystem::symlink_status(path_.parent_path() / kReplicationInstallName).type() !=
+        std::filesystem::file_type::not_found)
+        InvalidLog("pending snapshot installation requires recovery before append");
     if (!can_append_ || std::filesystem::symlink_status(path_.parent_path() / kReplicationGenesisFileName).type() !=
             std::filesystem::file_type::not_found)
         InvalidLog("append requires completed bootstrap and distinct peer endpoints");

@@ -11,7 +11,7 @@ ALTER TABLE and MIGRATE return `INVALID_ARGUMENT` when asked to set an existing 
 [CQL](CQL.md) defines statements and [Users and rights](USERS.md) defines access. See [Protocol compatibility](COMPATIBILITY.md#protocol) for extension rules and how to read [unknown column types](COMPATIBILITY.md#unknown-column-types).
 In relaxed mode, a successful write reply can arrive before the server's background checkpoint. Chunk revisions are ordered tokens and can have gaps after a restart. [Write acknowledgements](durability/write-acknowledgements.md)
 
-For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of retained committed directory log entries. The startup receiver uses those fetches to check the source's committed term and prove continuity from its local applied position. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and catalog replay belong to local storage.
+For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of committed directory log entries and snapshots. The receiver checks the pinned term and prefix proof before publishing a [local directory cut](storage-format/replication-membership.md#managed-directory-log).
 
 Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.md) continues to refuse unresolved GROUP WAL frames. Checked observation and restore witnesses belong to internal recovery and add no protocol capabilities or replies.
 

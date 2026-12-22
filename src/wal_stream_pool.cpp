@@ -456,10 +456,15 @@ void ChunkStore::EnsureWalParentDirectoryCached(
     };
 
     try {
-        // A directory this store has not prepared may have been made by a
-        // preparation that failed before its parent was synced, here or in an
-        // earlier process: its entry is durable only once that sync is done.
+        // A previous writer may have synced a new WAL and crashed before
+        // syncing its name. Confirm all existing WAL names and the directory's
+        // own entry before allowing any stream to reuse this preparation. An
+        // interrupted checkpoint can also leave a WAL unlink visible only in
+        // cache; it must settle before shared redo reuses the name.
+        // Empty-chunk collection can remove the directory meanwhile; the open
+        // then fails and prepares a new one.
         if (!EnsureDirectoryPathExists(wal_parent_path, durable_sync) && durable_sync) {
+            (void)SyncDirectoryPathIfPresent(wal_parent_path);
             SyncParentDirectory(wal_parent_path);
         }
         PauseWalDirPrepareForTests();
@@ -638,30 +643,19 @@ void ChunkStore::CloseWalAppendStream(const std::shared_ptr<RegularChunk>& chunk
     resources_->wal_stream_cv_.notify_all();
 }
 
-void ChunkStore::CloseAllWalStreams() noexcept {
-    std::vector<std::shared_ptr<LargeChunk>> large_chunks;
-    {
-        std::lock_guard lock(large_chunks_mutex_);
-        large_chunks.reserve(large_chunks_.size());
-        for (const auto& [_, large_chunk] : large_chunks_) {
-            large_chunks.push_back(large_chunk);
-        }
-    }
-    for (const auto& large_chunk : large_chunks) {
-        std::vector<std::shared_ptr<RegularChunk>> chunks;
-        {
-            std::lock_guard lock(large_chunk->mutex);
-            chunks.reserve(large_chunk->chunks.size());
-            for (const auto& [_, chunk] : large_chunk->chunks) {
-                chunks.push_back(chunk);
-            }
-        }
-        for (const auto& chunk : chunks) {
+bool ChunkStore::CloseAllWalStreams() noexcept {
+    // The registry is quiescent. Check for batches still pending after
+    // the closing barrier had its chance to flush them.
+    bool drained = true;
+    for (const auto& [_, large_chunk] : large_chunks_) {
+        for (const auto& [coord, chunk] : large_chunk->chunks) {
             std::unique_lock chunk_lock(chunk->mutex);
             AwaitChunkFilesLocked(chunk_lock, *chunk);
+            if (!chunk->wal_batch.empty()) drained = false;
             CloseWalAppendStream(chunk);
         }
     }
+    return drained;
 }
 
 std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::TakeIdleWalStreamLocked(

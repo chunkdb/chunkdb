@@ -1311,6 +1311,23 @@ void UnitRecordsFollowRights() {
     assert(as(keeper, "SHOW MIGRATIONS").find("$4\r\nboth\r\n") != std::string::npos);
 }
 
+// As CREATE SLOT outside a migration, a column named twice is a request error.
+void DuplicateSlotColumnsRefused() {
+    test::ScopedTempDir dir("chunkdb-migrations-slot-columns");
+    Engine e(dir.path());
+    Reply(e.Run(kCreate), "+OK\r\n");
+    for (const std::string text : {
+             "MIGRATE 'slot' CREATE SLOT 's' ON realm COLUMNS (v, v)",
+             "MIGRATE 'slot' ALTER TABLE realm ADD COLUMN a u8 NULL; CREATE SLOT 's' ON realm COLUMNS (a, v, a)"}) {
+        const auto refused = e.Run(text);
+        Error(refused, "INVALID_ARGUMENT");
+        assert(refused.find("duplicate feed column: ") != std::string::npos);
+        const auto table = e.catalog->Find("realm");
+        assert(e.catalog->Migrations().empty() && table->ListFeedSlots().empty() && table->Info().schema.version == 1U);
+    }
+    Reply(e.Run("MIGRATE 'slot' CREATE SLOT 's' ON realm COLUMNS (v)"), "+applied\r\n");
+}
+
 void GrantOnlyUnitsUseOneTarget() {
     test::ScopedTempDir dir("chunkdb-migrations-unit-grant-target");
     Engine e(dir.path(), true);
@@ -1334,7 +1351,7 @@ int main(int argc, char** argv) {
     SharedDurabilityOptionsRefuseRelaxedMigration(); MigrationCreateUsesFinalDurability();
     IncompatibleStoredOptionsFenceOnlyTheirTable();
     RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
-    ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
+    ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget(); DuplicateSlotColumnsRefused();
     LedgerLimit(false); LedgerLimit(true);
     OrdinaryMoveGrantFencing(false, false); OrdinaryMoveGrantFencing(false, true); OrdinaryMoveGrantFencing(true, true);
 }

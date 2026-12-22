@@ -12,12 +12,14 @@ data_dir/
   chunkdb.groups.counter              commit group transaction reservation, not created by this build
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  chunkdb.replication.log             checked managed directory log, required by membership version 2
-  chunkdb.replication.inventory       sealed genesis artifact inventory, bound by directory log version 2
+  chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 4
+  chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut
+  chunkdb.replication.install         checked snapshot, table or log installation decision
   chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
   chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
   .chunkdb.lock/                      process locks and writer diagnostics
   .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
+  .chunkdb.lock/replication.stage/    incoming files and parked tables during guarded installation
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog

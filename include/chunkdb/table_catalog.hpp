@@ -37,8 +37,12 @@ class WalArchiver;
 
 struct StoreManifest;
 class ReplicationGroup;
+struct ReplicationElectionOptions;
 class ReplicationDirectoryLog;
 struct ReplicationMembership;
+struct ReplicationTransfer;
+using ReplicationFetch = std::function<ReplicationTransfer(
+    const ReplicationMembership&, const ReplicationDirectoryLog&)>;
 struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
@@ -154,9 +158,10 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
-    // Fetches a checked committed suffix under exclusive startup admission.
-    std::function<std::vector<DirectoryLogEntry>(
-        const ReplicationMembership&, const ReplicationDirectoryLog&)> replication_startup_fetch{};
+    // Fetches a checked committed cut under exclusive startup admission.
+    ReplicationFetch replication_transfer{};
+    // Excludes `replication_transfer`. The election owns the directory log.
+    std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = true;
@@ -692,6 +697,10 @@ class TableCatalog {
     // Local role summary for HELLO, without inspecting individual stores.
     [[nodiscard]] std::string_view ReplicationRole() const;
     [[nodiscard]] const ReplicationGroup* replication_group() const noexcept { return replication_group_.get(); }
+    // Fetch and stage while statements keep reading the old cut, then publish
+    // under exclusive admission. A failure before that leaves the member
+    // serving. A later one fences statements until a restart recovers the cut.
+    void CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users);
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;

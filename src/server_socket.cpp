@@ -396,6 +396,46 @@ bool AcceptBackoff::OnError(int code, std::string_view message) {
     return true;
 }
 
+bool IsLoopbackAddress(const sockaddr_storage& address) {
+    if (address.ss_family == AF_INET) {
+        sockaddr_in v4{};
+        std::memcpy(&v4, &address, sizeof(v4));
+        unsigned char bytes[4];
+        std::memcpy(bytes, &v4.sin_addr, sizeof(bytes));
+        return bytes[0] == 127U;
+    }
+    if (address.ss_family == AF_INET6) {
+        sockaddr_in6 v6{};
+        std::memcpy(&v6, &address, sizeof(v6));
+        unsigned char bytes[16];
+        std::memcpy(bytes, &v6.sin6_addr, sizeof(bytes));
+        const bool zero_prefix = std::all_of(bytes, bytes + 10, [](unsigned char b) { return b == 0U; });
+        if (!zero_prefix) return false;
+        // ::1, or an IPv4-mapped 127.0.0.0/8 address.
+        if (bytes[10] == 0U && bytes[11] == 0U)
+            return std::all_of(bytes + 12, bytes + 15, [](unsigned char b) { return b == 0U; }) && bytes[15] == 1U;
+        return bytes[10] == 0xffU && bytes[11] == 0xffU && bytes[12] == 127U;
+    }
+    return false;
+}
+
+bool IsLoopbackHost(const std::string& host) {
+    if (host == "localhost") return true;
+    sockaddr_storage address{};
+    sockaddr_in v4{};
+    sockaddr_in6 v6{};
+    if (inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1) {
+        v4.sin_family = AF_INET;
+        std::memcpy(&address, &v4, sizeof(v4));
+    } else if (inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1) {
+        v6.sin6_family = AF_INET6;
+        std::memcpy(&address, &v6, sizeof(v6));
+    } else {
+        return false;
+    }
+    return IsLoopbackAddress(address);
+}
+
 SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port) {
     struct addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));

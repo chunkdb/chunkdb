@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -43,9 +44,13 @@ class ReturningRows {
     // text besides the rows array takes at most `framing_bytes`.
     ReturningRows(std::uint8_t dims, std::size_t max_rows, std::size_t max_bytes, std::size_t framing_bytes);
 
-    // Throws ReturningLimitError when the row would pass a bound, and
-    // keeps the rows added before.
-    void Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values);
+    // A projection indexes the values in wire order. An empty one returns
+    // every value. A refusal keeps the rows added before.
+    void Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values,
+        std::vector<std::size_t> projection = {});
+    // The block owns OLD. Measure it before copying the distinct slots.
+    void AddOld(std::int64_t x, std::int64_t y, std::int64_t z, const std::vector<ColumnValue>& block,
+        std::span<const std::size_t> slots, std::vector<std::size_t> projection);
 
     [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
     // The encoded bytes of the rows array.
@@ -62,9 +67,12 @@ class ReturningRows {
         std::int64_t y = 0;
         std::int64_t z = 0;
         std::vector<ColumnValue> values;
+        std::vector<std::size_t> projection;
     };
 
   private:
+    [[nodiscard]] std::size_t Measure(std::int64_t x, std::int64_t y, std::int64_t z,
+        const std::vector<ColumnValue>& values, std::span<const std::size_t> projection) const;
     std::uint8_t dims_;
     std::size_t max_rows_;
     std::size_t max_bytes_;

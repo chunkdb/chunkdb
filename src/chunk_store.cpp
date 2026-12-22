@@ -524,7 +524,7 @@ ChunkStore::ChunkStore(StoreConfig config)
     }
 
     if (access_mode_ == AccessMode::kReadWrite) {
-        EnsureDirectoryPathExists(data_dir_, false);
+        EnsureWriterDataDirectory(StoreManifestPath(data_dir_));
     } else {
         std::error_code data_dir_ec;
         const auto data_dir_status =
@@ -629,9 +629,18 @@ ChunkStore::ChunkStore(StoreConfig config)
             // previously initialized store uses durable checkpoint
             // replacement from this point forward.
             barrier_durability_floor_.store(true, std::memory_order_release);
+            // A process crash or a failed reopen can leave readable WALs
+            // and images without the previous writer's list of dirty paths.
+            recovery_sweep_pending_ = true;
         }
         RecoverConditionalRollbackIntents();
         RecoverTransactionIntents();
+        if (access_mode_ == AccessMode::kReadWrite) {
+            // A process may have unlinked a rollback intent and stopped
+            // before syncing the directory. Even an empty scan must settle
+            // that unlink before a later append can reuse the WAL boundary.
+            (void)SyncDirectoryPathIfPresent(ConditionalIntentDirectory(data_dir_));
+        }
         InitializeCoordinateIndex();
         // Recover the primary's exact position on a follower. Ordinary tables
         // raise their clocks to the local floors after recovering all revisions.
@@ -756,7 +765,8 @@ StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_o
 
 bool ChunkStore::SyncUnsyncedOnClose(bool flushed) noexcept {
     // A clean close makes what this store wrote without a sync durable, as
-    // WALFLUSH does: a WALFLUSH in the next process does not know about it.
+    // FLUSH WAL does. Files an earlier process left unsynced wait for the
+    // first FLUSH WAL after the next open.
     // A store that TABLESET or a failed TABLEDROP replaces hands it to the
     // new store instead.
     if (access_mode_ == AccessMode::kReadOnly || durability_poisoned_.load(std::memory_order_acquire)) {
@@ -785,7 +795,7 @@ bool ChunkStore::SyncUnsyncedOnClose(bool flushed) noexcept {
             failure_message = "close could not complete the native WAL barrier and shared log reclamation";
             ReclaimSharedLog(WalBarrierMode::kClose);
         } else {
-            WalBarrier();
+            (void)RunWalBarrier(WalBarrierMode::kClose);
         }
         if (shared_durability_log_ && !SnapshotGenerationFailed()) {
             failure_message = "close could not publish the settled shared durability prefix";
@@ -826,9 +836,9 @@ ChunkStore::~ChunkStore() {
     const bool synced = SyncUnsyncedOnClose(flushed);
     // The stream pool is shared with other stores: give its slots back now
     // instead of when the chunks are destroyed.
-    CloseAllWalStreams();
+    const bool drained = CloseAllWalStreams();
     resources_->ForgetWalStreams(this);
-    if (!shared_durability_log_ || shared_log_close_certified_) {
+    if (drained && (!shared_durability_log_ || shared_log_close_certified_)) {
         try {
             // The even snapshot record certifies read-only coherence. Keep
             // an independent feed cut if the close could leave live writes lost.
@@ -851,8 +861,10 @@ ChunkStore::~ChunkStore() {
             unsynced_handover_->files = std::move(unsynced_files_);
             unsynced_handover_->dirs = std::move(unsynced_dirs_);
             unsynced_handover_->swept_dirs = std::move(unsynced_swept_dirs_);
-            unsynced_handover_->overflow = unsynced_overflow_;
+            // An incomplete list still requires a full sync after another reopen.
+            unsynced_handover_->overflow = unsynced_overflow_ || recovery_sweep_pending_;
             unsynced_handover_->durability_failed_on_close = durability_poisoned_.load(std::memory_order_acquire);
+            if (!drained) unsynced_handover_->durability_failed_on_close = true;
         }
     }
     snapshot_generation_mapping_.reset();

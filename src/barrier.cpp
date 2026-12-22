@@ -394,8 +394,11 @@ void ChunkStore::HandOverUnsyncedOnClose(std::shared_ptr<UnsyncedArtifacts> sink
 }
 
 void ChunkStore::AdoptUnsynced(const UnsyncedArtifacts& artifacts) {
+    std::lock_guard barrier_lock(wal_barrier_mutex_);
     std::lock_guard lock(unsynced_mutex_);
     InsertUnsyncedLocked(artifacts);
+    // The previous store included any outstanding sweep in the handover.
+    recovery_sweep_pending_ = false;
 }
 
 void ChunkStore::RestoreUnsynced(UnsyncedArtifacts drained) {
@@ -942,31 +945,35 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     // without a sync and recorded as unsynced, so step 2 syncs it together
     // with every other file. A chunk whose WAL boundary this process already
     // made durable is synced here, so that boundary stays durable.
-    std::vector<std::shared_ptr<LargeChunk>> large_chunks;
-    {
-        std::lock_guard lock(large_chunks_mutex_);
-        large_chunks.reserve(large_chunks_.size());
-        for (const auto& [_, large_chunk] : large_chunks_) {
-            large_chunks.push_back(large_chunk);
+    const auto flush = [&](const ChunkCoord& coord, const std::shared_ptr<RegularChunk>& chunk) {
+        std::unique_lock chunk_lock(chunk->mutex);
+        AwaitChunkFilesLocked(chunk_lock, *chunk);
+        try {
+            FlushWalBatch(coord, chunk, /*force_sync=*/chunk->wal_boundary_durable);
+        } catch (const SyncFailedError& error) {
+            fail_sync(error);
         }
-    }
-    for (const auto& large_chunk : large_chunks) {
-        std::vector<std::pair<ChunkCoord, std::shared_ptr<RegularChunk>>> chunks;
+    };
+    if (mode == WalBarrierMode::kClose) {
+        // The store is quiescent. Retry any retained batch without first
+        // allocating a snapshot of the entire registry.
+        for (const auto& [_, large_chunk] : large_chunks_)
+            for (const auto& [coord, chunk] : large_chunk->chunks) flush(coord, chunk);
+    } else {
+        std::vector<std::shared_ptr<LargeChunk>> large_chunks;
         {
-            std::lock_guard lock(large_chunk->mutex);
-            chunks.reserve(large_chunk->chunks.size());
-            for (const auto& [coord, chunk] : large_chunk->chunks) {
-                chunks.emplace_back(coord, chunk);
-            }
+            std::lock_guard lock(large_chunks_mutex_);
+            large_chunks.reserve(large_chunks_.size());
+            for (const auto& [_, large_chunk] : large_chunks_) large_chunks.push_back(large_chunk);
         }
-        for (const auto& [coord, chunk] : chunks) {
-            std::unique_lock chunk_lock(chunk->mutex);
-            AwaitChunkFilesLocked(chunk_lock, *chunk);
-            try {
-                FlushWalBatch(coord, chunk, /*force_sync=*/chunk->wal_boundary_durable);
-            } catch (const SyncFailedError& error) {
-                fail_sync(error);
+        for (const auto& large_chunk : large_chunks) {
+            std::vector<std::pair<ChunkCoord, std::shared_ptr<RegularChunk>>> chunks;
+            {
+                std::lock_guard lock(large_chunk->mutex);
+                chunks.reserve(large_chunk->chunks.size());
+                for (const auto& [coord, chunk] : large_chunk->chunks) chunks.emplace_back(coord, chunk);
             }
+            for (const auto& [coord, chunk] : chunks) flush(coord, chunk);
         }
     }
 
@@ -1018,6 +1025,10 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_);
     barrier_durability_floor_.store(true, std::memory_order_release);
     auto drained = TakeUnsynced();
+    // Only an explicit barrier promises durability for writes made before
+    // this store opened. Reclamation relies on what recovery synced, and a
+    // close leaves the sweep to the next open, which requires it again.
+    if (mode == WalBarrierMode::kExplicit && recovery_sweep_pending_) drained.overflow = true;
 
     // Deterministic coordination hooks: pause after draining, while still
     // holding the publish lock, so a test can prove a concurrent checkpoint
@@ -1079,7 +1090,10 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
         }
         (void)SyncUnsynced(drained);
         const auto boundary_syncs = LockWalBoundarySyncCompletion();
-        if (drained.overflow) stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
+        if (drained.overflow) {
+            recovery_sweep_pending_ = false;
+            stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
+        }
     } catch (const SyncFailedError& error) {
         fail_sync(error, &drained);
     } catch (const std::exception&) {

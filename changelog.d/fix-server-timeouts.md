@@ -1,0 +1,3 @@
+- Enforce request line deadlines after login and reply deadlines even when the socket is ready again. An expired input credit wait returns `BUSY reason=input_budget` and closes the connection.
+- Keep the previous certificate when cancellation or a statement timeout stops `RELOAD TLS` before installation.
+- Allow cancellation of snapshot `GET AREA` reads waiting for a chunk lock. Return the last fitting cursor when the next empty cell would exceed the page byte limit.

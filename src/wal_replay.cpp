@@ -215,15 +215,14 @@ template <bool KeepReplay = true>
     bool* intact,
     std::optional<std::uint64_t> file_remaining = std::nullopt,
     [[maybe_unused]] CommitGroupWalSchema* discovery_schema = nullptr) {
-    // The ordinary replay tail test trusts a short header window or a
-    // checked frame extent that reaches the end of the file.
+    // Only a checked header establishes the declared extent. An incomplete
+    // header needs a separate check for later frames.
     *reaches_end = false;
     // A failure after the frame's checksums corroborate its layout is damage.
     *intact = false;
     const std::size_t remaining = wal.size() - cursor;
     if (remaining < kWalFrameFixedHeaderSize) {
         *stop_reason = "partial_frame_header";
-        *reaches_end = true;
         return false;
     }
     if (std::memcmp(wal.data() + cursor, kWalFrameMagic, kWalFrameMagicSize) != 0) {
@@ -239,7 +238,6 @@ template <bool KeepReplay = true>
     const std::size_t header_size = kWalFrameFixedHeaderSize + tlv_size + kWalFrameHeaderCrcSize;
     if (remaining < header_size) {
         *stop_reason = "partial_frame_header";
-        *reaches_end = true;
         return false;
     }
     const std::size_t crc_at = cursor + kWalFrameFixedHeaderSize + tlv_size;
@@ -519,8 +517,8 @@ template <bool KeepReplay = true>
     return true;
 }
 
-// A partial TLV area can contain arbitrary FRM2 bytes. For discovery only,
-// look for a preceding frame boundary independently of the later header:
+// A partial TLV area can contain arbitrary FRM2 bytes. Look for a
+// preceding frame boundary independently of the later header:
 // a complete TLV prefix and the original header CRC with the corrected length
 // must lead to that exact later header. The body may itself be damaged.
 [[nodiscard]] bool HasFrameAfterDamagedTlvLength(const std::vector<std::uint8_t>& wal, std::size_t at) {
@@ -534,7 +532,7 @@ template <bool KeepReplay = true>
     const auto prefix_crc = Crc32(wal.data() + at + kWalFrameMagicSize, length_at - kWalFrameMagicSize);
     auto budget = remaining;
     const auto charge = [&](std::size_t bytes) {
-        if (bytes > budget) throw std::runtime_error("commit group WAL: damaged TLV candidate checks exceed byte budget");
+        if (bytes > budget) throw std::runtime_error("WAL: damaged TLV candidate checks exceed byte budget");
         budget -= bytes;
     };
     for (auto end = at + fixed; end <= last;) {
@@ -676,25 +674,36 @@ void ApplyFrameVars(
         [](std::uint8_t byte) { return byte == 0U; });
 }
 
-// Whether a frame header with a valid CRC starts anywhere after `cursor`.
-// Acknowledged frames always have one, so a stop with none after it can only
-// have lost the frame it stopped at; that is the shape a crash leaves.
-[[nodiscard]] bool HasValidFrameHeaderAfter(
+// Within a binary TLV a checked header alone is inconclusive. When checking
+// complete frames, bound the work on overlapping candidates by the suffix.
+[[nodiscard]] bool HasValidFrameAfter(
     const std::vector<std::uint8_t>& wal,
-    std::size_t cursor) {
-    for (std::size_t at = cursor + 1U; at + kWalFrameFixedHeaderSize <= wal.size(); ++at) {
+    std::size_t cursor, bool require_body) {
+    auto budget = wal.size() - cursor - 1U;
+    const auto charge = [&](std::size_t bytes) {
+        if (!require_body) return;
+        if (bytes > budget) throw std::runtime_error("WAL: damaged tail candidate checks exceed byte budget");
+        budget -= bytes;
+    };
+    const auto required = kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + (require_body ? kWalFrameTrailerSize : 0U);
+    for (std::size_t at = cursor + 1U; wal.size() - at >= required; ++at) {
         if (std::memcmp(wal.data() + at, kWalFrameMagic, kWalFrameMagicSize) != 0) {
             continue;
         }
-        const std::uint16_t tlv_size = ReadLe16(wal, at + 22U);
-        const std::size_t crc_at = at + kWalFrameFixedHeaderSize + tlv_size;
-        if (crc_at + kWalFrameHeaderCrcSize > wal.size()) {
-            continue;
-        }
-        if (Crc32(wal.data() + at + kWalFrameMagicSize, crc_at - at - kWalFrameMagicSize) ==
-            ReadLe32(wal, crc_at)) {
-            return true;
-        }
+        charge(kWalFrameFixedHeaderSize);
+        const auto header_size = kWalFrameFixedHeaderSize + ReadLe16(wal, at + 22U) + kWalFrameHeaderCrcSize;
+        if (header_size > wal.size() - at) continue;
+        charge(header_size - kWalFrameFixedHeaderSize);
+        const auto crc_at = at + header_size - kWalFrameHeaderCrcSize;
+        if (Crc32(wal.data() + at + kWalFrameMagicSize, crc_at - at - kWalFrameMagicSize) !=
+            ReadLe32(wal, crc_at)) continue;
+        if (!require_body) return true;
+        const auto body_size = ReadLe32(wal, at + 28U);
+        const auto total = static_cast<std::uint64_t>(header_size) + body_size + kWalFrameTrailerSize;
+        if (total > wal.size() - at || total > kMaxWalFrameBytes) continue;
+        charge(body_size + kWalFrameTrailerSize);
+        const auto body = at + header_size;
+        if (Crc32(wal.data() + body, body_size) == ReadLe32(wal, body + body_size)) return true;
     }
     return false;
 }
@@ -715,6 +724,11 @@ std::optional<std::string> FrameWriteTag(const std::vector<std::uint8_t>& bytes,
 }
 
 }  // namespace
+
+bool wal_detail::HasFramingAfterPartialHeader(const FrameWindow& window) {
+    return HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
+        (!HasMatchingPartialHeaderChecksum(window) && HasValidFrameAfter(window.bytes, window.offset, /*require_body=*/true));
+}
 
 CommitGroupWalSchema::CommitGroupWalSchema(const Geometry& geometry) : geometry_(geometry) {
     const auto& schema = geometry.layout().schema();
@@ -925,8 +939,7 @@ CommitGroupWalScan wal_detail::ScanCommitGroupWalFromSource(GroupReplaySource& s
                 } else if (reason == "partial_frame_header" || reason == "frame_header_crc_mismatch") {
                     const bool later = reason == "frame_header_crc_mismatch"
                         ? source.HasLaterGroupFrameHeader(offset)
-                        : HasFrameAfterDamagedTlvLength(window.bytes, window.offset) ||
-                            (!HasMatchingPartialHeaderChecksum(window) && source.HasLaterCompleteFrame(offset));
+                        : HasFramingAfterPartialHeader(window);
                     if (!later)
                         return {CommitGroupWalEnd::kCrashTail, offset, prefix.Finish()};
                 } else if (reaches_end || !source.HasLaterGroupFrameHeader(offset)) {
@@ -1164,8 +1177,9 @@ WalReplayResult wal_detail::ReplayFromSource(
             // A whole, checksum-valid frame was written completely, so its
             // failure is damage (a writer bug, or a file from elsewhere) even
             // as the last frame; trimming it would drop a mutation silently.
-            result.stopped_at_crash_tail =
-                !intact && (reaches_end || !source.HasLaterFrameHeader(cursor));
+            result.stopped_at_crash_tail = !intact && (stop_reason == "partial_frame_header"
+                ? !HasFramingAfterPartialHeader(window)
+                : reaches_end || !source.HasLaterFrameHeader(cursor));
             break;
         }
         previous_revision = frame.revision;
@@ -1284,7 +1298,9 @@ WalReplayResult ReplayWal(const std::vector<std::uint8_t>& bytes, const Geometry
         const std::vector<std::uint8_t>& Header() const override { return bytes_; }
         wal_detail::FrameWindow Frame(std::size_t position) override { return {bytes_, position}; }
         bool AllZeroAfterHeader() override { return true; }
-        bool HasLaterFrameHeader(std::size_t position) override { return HasValidFrameHeaderAfter(bytes_, position); }
+        bool HasLaterFrameHeader(std::size_t position) override {
+            return HasValidFrameAfter(bytes_, position, /*require_body=*/false);
+        }
       private:
         const std::vector<std::uint8_t>& bytes_;
     } source(bytes);

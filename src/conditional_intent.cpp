@@ -319,6 +319,17 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
     }
 }
 
+void ChunkStore::EnsureIntentDirectoryPrepared(const std::filesystem::path& directory) {
+    if (intent_dir_prepared_.load(std::memory_order_acquire)) return;
+    // Another publisher can be between mkdir and its parent sync, or a
+    // previous attempt may have failed there. Only a completed parent sync
+    // lets either kind of writer rely on this directory.
+    if (!EnsureDirectoryPathExists(directory, /*durable_sync=*/true)) {
+        SyncParentDirectory(directory);
+    }
+    intent_dir_prepared_.store(true, std::memory_order_release);
+}
+
 std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
     const ChunkCoord& chunk_coord,
     RegularChunk& chunk,
@@ -328,9 +339,7 @@ std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
         chunk.wal_repair_failed = true;
         durability_poisoned_.store(true, std::memory_order_release);
     };
-    // Intent publication is durable in every mode, so its directory must be
-    // durably present as well.
-    EnsureDirectoryPathExists(intent_path.parent_path(), /*durable_sync=*/true);
+    EnsureIntentDirectoryPrepared(intent_path.parent_path());
 
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_INSPECT_FAIL_ONCE")) {
         throw std::runtime_error(

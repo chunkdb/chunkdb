@@ -145,7 +145,10 @@ std::optional<UserAuthenticationSnapshot> UserRegistry::AuthenticationSnapshot(c
         generation = at->second.verifier_generation;
         users = published_;
     }
-    return UserAuthenticationSnapshot{users->users.at(name), state, generation};
+    const auto& user = users->users.at(name);
+    return UserAuthenticationSnapshot{.verifier = user.verifier, .added_verifier = user.added_verifier,
+        .requires_channel_binding = user.requires_channel_binding, .state = std::move(state),
+        .verifier_generation = generation};
 }
 
 UserAdmissionResult UserRegistry::AcquireConnection(const UserAuthenticationSnapshot& expected) const {

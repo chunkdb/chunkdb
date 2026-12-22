@@ -32,8 +32,7 @@ struct DirectoryLogEntry {
 [[nodiscard]] crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix,
     const DirectoryLogEntry& entry);
 
-// The current catalog replay changes only two files. All other files at this
-// boundary are still described by the sealed genesis inventory.
+// These original digests remain in the inventory when table records change.
 struct DirectoryLogCatalogGenesis {
     crypto::Sha256Digest users{};
     std::optional<crypto::Sha256Digest> catalog{};
@@ -51,6 +50,7 @@ struct ReplicationLogFetchView {
     std::vector<DirectoryLogEntry> entries{};
     // Begins with the base (the zero digest for genesis), then one per entry.
     std::vector<crypto::Sha256Digest> prefixes{};
+    DirectoryLogSnapshot snapshot{};
 
     [[nodiscard]] DirectoryLogPosition committed() const noexcept {
         return entries.empty() ? base : entries.back().position;
@@ -83,6 +83,12 @@ class ReplicationDirectoryLog {
     // Consumes the startup log after replay and any compaction. Only the
     // base position and retained committed payloads belong in the fetch view.
     [[nodiscard]] ReplicationLogFetchView TakeFetchView() &&;
+
+    // Prepare the receiver's log and applied proof in a private directory.
+    // A received snapshot supersedes only history below its boundary. Local
+    // table replay keeps the existing log, including its uncommitted tail.
+    void StageCut(const std::filesystem::path& stage, const ReplicationMembership& membership,
+        const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const;
 
     // Startup confirms a replacement that may have survived before directory sync.
     void Confirm();

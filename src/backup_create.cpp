@@ -253,13 +253,36 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         auto& inventory = materialized_cut ? materialized_cut_files : files;
         inventory.push_back({relative, bytes.size(), bytes.size()});
     };
-    const auto link = [&](const std::filesystem::path& source, const std::filesystem::path& relative,
-                          std::uint64_t required, std::uint64_t observed) {
-        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(source)))
+    const auto link = [&](const backup_detail::OpenedDirectory& parent, const std::filesystem::path& source,
+                          const std::filesystem::path& relative, std::optional<std::uint64_t> required = {},
+                          bool missing_ok = false) -> std::uint64_t {
+        const auto target_path = capture / relative;
+#ifdef _WIN32
+        (void)parent;
+        const auto status = std::filesystem::symlink_status(source);
+        if (missing_ok && status.type() == std::filesystem::file_type::not_found) return 0U;
+        if (!std::filesystem::is_regular_file(status))
             throw std::runtime_error("backup source is not a regular file: " + source.string());
-        EnsureDirectoryPathExists((capture / relative).parent_path(), false);
-        std::filesystem::create_hard_link(source, capture / relative);
-        files.push_back({relative, required, observed});
+        const auto observed = std::filesystem::file_size(source);
+        EnsureDirectoryPathExists(target_path.parent_path(), false);
+        std::filesystem::create_hard_link(source, target_path);
+#else
+        const auto leaf = source.filename();
+        struct stat before{}, after{};
+        if (::fstatat(parent.fd(), leaf.c_str(), &before, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (missing_ok && errno == ENOENT) return 0U;
+            throw BuildErrnoError("cannot inspect backup source", source, errno);
+        }
+        if (!S_ISREG(before.st_mode)) throw std::runtime_error("backup source is not a regular file: " + source.string());
+        const auto observed = static_cast<std::uint64_t>(before.st_size);
+        EnsureDirectoryPathExists(target_path.parent_path(), false);
+        if (::linkat(parent.fd(), leaf.c_str(), AT_FDCWD, target_path.c_str(), 0) != 0)
+            throw BuildErrnoError("cannot pin backup source", source, errno);
+        if (::lstat(target_path.c_str(), &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino)
+            throw std::runtime_error("backup source changed while linking: " + source.string());
+#endif
+        files.push_back({relative, required.value_or(observed), observed});
+        return observed;
     };
     std::optional<CommitOwnerScope> commit_owner;
     std::vector<std::uint8_t> owner_bytes;
@@ -382,29 +405,47 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 std::lock_guard lock(store.large_chunks_mutex_);
                 for (const auto& [lc, _] : store.large_chunks_) names.insert(lc);
             }
-            for (const auto& large : backup_detail::DirectoryEntries(store.data_dir_)) {
+            const auto source_table = backup_detail::OpenDirectory(store.data_dir_, true);
+#ifndef _WIN32
+            std::map<LargeChunkCoord, backup_detail::DirectoryIdentity> bindings;
+#endif
+            for (const auto& large : source_table) {
                 const auto name = large.path().filename().string();
                 if (!name.starts_with("L_")) continue;
                 LargeChunkCoord lc;
                 if (!ParseLargeChunkName(name, store.geometry_.dims(), &lc))
                     throw std::runtime_error("backup large chunk name is not canonical");
+#ifdef _WIN32
                 if (!std::filesystem::is_directory(large.symlink_status()))
                     throw std::runtime_error("unsafe backup chunk directory: " + large.path().string());
+#else
+                bindings.emplace(lc, backup_detail::IdentifyDirectory(source_table.fd(), name, large.path()));
+#endif
                 if (large.path() != LargeChunkDirectory(store.data_dir_, lc, store.geometry_.dims()))
                     throw std::runtime_error("backup large chunk path is not canonical");
                 names.insert(lc);
             }
+            const auto open_shard = [&](const LargeChunkCoord& lc) {
+                const auto path = LargeChunkDirectory(store.data_dir_, lc, store.geometry_.dims());
+#ifdef _WIN32
+                return backup_detail::OpenDirectory(path, true);
+#else
+                backup_detail::OpenedDirectory shard(path, true, source_table.fd());
+                const auto binding = bindings.try_emplace(lc, shard.identity()).first;
+                shard.RequireBinding(source_table.fd(), binding->second);
+                return shard;
+#endif
+            };
             const auto table_root = std::filesystem::path("tables") / table->name();
             const auto inventory_path = store.data_dir_ / kChunkIndexFileName;
-            const auto inventory_bytes = std::filesystem::file_size(inventory_path);
-            link(inventory_path, table_root / kChunkIndexFileName, inventory_bytes, inventory_bytes);
+            const auto inventory_bytes = link(source_table, inventory_path, table_root / kChunkIndexFileName);
             SharedFileInput inventory(capture / table_root / kChunkIndexFileName);
             if (!inventory) throw std::runtime_error("failed to read pinned coordinate inventory");
             const auto index_header = ReadIndexInventory(inventory, inventory_bytes, store.geometry_, store.store_id_,
                 [&](const IndexInventoryEntry& entry) {
                     const auto relative = LargeChunkDirectory({}, entry.coord, store.geometry_.dims()) / kChunkIndexFileName;
                     const auto source = store.data_dir_ / relative;
-                    link(source, table_root / relative, entry.committed_bytes, std::filesystem::file_size(source));
+                    link(open_shard(entry.coord), source, table_root / relative, entry.committed_bytes);
                 });
             if (index_header.compaction_pending || index_header.retained_deletion_floor > cut)
                 throw std::runtime_error("backup coordinate inventory is not admitted at its revision cut");
@@ -426,11 +467,20 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 // populate the registry or eviction ring for cold files.
                 std::set<ChunkCoord> coords;
                 const auto directory = LargeChunkDirectory(store.data_dir_, lc, store.geometry_.dims());
-                if (std::filesystem::exists(directory)) {
-                    if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory)))
-                        throw std::runtime_error("unsafe backup chunk directory: " + directory.string());
+                std::optional<backup_detail::OpenedDirectory> shard;
+                const auto has_shard = [&] {
+#ifdef _WIN32
+                    return std::filesystem::symlink_status(directory).type() != std::filesystem::file_type::not_found;
+#else
+                    // A shard already seen in the table listing must open
+                    // successfully even if its name has since disappeared.
+                    return bindings.contains(lc) || source_table.HasChild(directory);
+#endif
+                };
+                if (has_shard()) {
                     hook(BackupTestHook::Point::kBeforeSourceDirectoryOpen, table->name(), cut);
-                    for (const auto& entry : backup_detail::OpenDirectory(directory, true)) {
+                    shard.emplace(open_shard(lc));
+                    for (const auto& entry : *shard) {
                         if (entry.path().extension() != ".chk" && entry.path().extension() != ".wal") continue;
                         if (!std::filesystem::is_regular_file(entry.symlink_status()))
                             throw std::runtime_error("unsafe backup chunk file: " + entry.path().string());
@@ -453,24 +503,37 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                             store.FlushWalBatch(coord, resident->second, false);
                         }
                     }
+                    // A batched-only chunk can create its directory on flush.
+                    if (!shard) {
+                        if (!has_shard()) continue;
+                        shard.emplace(open_shard(lc));
+                    }
                     // Cold chunks remain cold; WALs, including a crash-shaped
                     // tail, are validated only during the private copy phase.
                     for (const auto& path : {ChunkDataPath(store.data_dir_, store.geometry_, coord),
                                             ChunkWalPath(store.data_dir_, store.geometry_, coord)}) {
-                        if (!std::filesystem::exists(path)) continue;
-                        const auto bytes = std::filesystem::file_size(path);
 #ifdef _WIN32
                         const auto relative = store.data_dir_.native().starts_with(L"\\\\?\\")
                             ? std::filesystem::path(BackupWindowsRelativeName(path.native(), store.data_dir_.native()))
                             : path.lexically_relative(store.data_dir_);
-                        link(path, table_root / relative, bytes, bytes);
 #else
-                        link(path, table_root / std::filesystem::relative(path, store.data_dir_), bytes, bytes);
+                        const auto relative = path.lexically_relative(store.data_dir_);
 #endif
+                        link(*shard, path, table_root / relative, {}, /*missing_ok=*/true);
                     }
                 }
             }
             hook(BackupTestHook::Point::kAfterFlush, table->name(), cut);
+#ifndef _WIN32
+            // A removed cold shard cannot disappear from the cut, even
+            // when it contributed no resident keys or coordinate log.
+            source_table.RequireBinding(AT_FDCWD, source_table.identity());
+            for (const auto& [lc, expected] : bindings) {
+                const auto path = LargeChunkDirectory(store.data_dir_, lc, store.geometry_.dims());
+                if (backup_detail::IdentifyDirectory(source_table.fd(), path.filename(), path) != expected)
+                    throw std::runtime_error("backup chunk directory changed: " + path.string());
+            }
+#endif
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_FLUSH_ONCE");
             require_healthy();
             const auto table_manifest = LoadFile(StoreManifestPath(store.data_dir_), kStoreManifestMaxSize);

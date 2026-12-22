@@ -407,6 +407,13 @@ std::string CommandEngine::ExecutePlanned(
     BackupStreamTransport* backup_stream,
     const cql::Parsed* planned) {
     if (continuation) continuation->reset();
+    std::shared_lock<BackupMaintenanceGate> publication;
+    if (const auto* group = catalog_->replication_group()) {
+        publication = std::shared_lock(group->publication);
+        if (group->recovery_required)
+            return Protocol::Error("INVALID_ARGUMENT", "restart required after incomplete replication publication",
+                {{"reason", "replication_fenced"}});
+    }
     if (!std::exchange(session.request_admitted, false))
         if (auto refused = AdmitUserStatement(session, line)) return std::move(*refused);
     auto arguments = line;
@@ -1132,8 +1139,8 @@ std::string CommandEngine::HandleHello(
     }
     const auto found = config_.users->AuthenticationSnapshot(user);
     // A user with two verifiers logs in with either.
-    std::vector<scram::Verifier> verifiers{found.has_value() ? found->user.verifier : config_.users->DecoyVerifier(user)};
-    if (found.has_value() && found->user.added_verifier.has_value()) verifiers.push_back(*found->user.added_verifier);
+    std::vector<scram::Verifier> verifiers{found.has_value() ? found->verifier : config_.users->DecoyVerifier(user)};
+    if (found.has_value() && found->added_verifier.has_value()) verifiers.push_back(*found->added_verifier);
     session.pending_login = std::make_shared<PendingLogin>(PendingLogin{
         .user = user,
         .known = found.has_value(),
@@ -1141,7 +1148,7 @@ std::string CommandEngine::HandleHello(
         .bound = bound,
         .exchange = scram::ServerExchange(std::move(first), std::move(verifiers), scram::NewNonce(), binding_data),
         .options = std::move(options),
-        .unbound_refused = !bound && found.has_value() && found->user.requires_channel_binding,
+        .unbound_refused = !bound && found.has_value() && found->requires_channel_binding,
     });
     return Protocol::SimpleString("SCRAM " + session.pending_login->exchange.ServerFirst());
 }
@@ -1362,7 +1369,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
     if (group) {
         Protocol::AppendBulk(reply, "group");
-        AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);
+        session.replication_term = AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);
     }
     return reply;
 }

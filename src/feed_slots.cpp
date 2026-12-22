@@ -162,9 +162,9 @@ std::optional<ChunkStore::ArchiveSeal> ChunkStore::SealForArchive(std::optional<
     return ArchiveSeal{cut, sampled ? sampled->time_bound_ms : 0U};
 }
 
-std::size_t ChunkStore::StageForArchive(const std::filesystem::path& directory) {
+std::size_t ChunkStore::StageForArchive(const std::filesystem::path& directory, const std::function<void()>& before_links) {
     if (access_mode_ != AccessMode::kReadWrite || !feed_slots_) throw std::logic_error("only a writer archives its WAL");
-    const auto staged = feed_slots_->StageForArchive(directory);
+    const auto staged = feed_slots_->StageForArchive(directory, before_links);
     feed_slots_->Retain();
     return staged;
 }
@@ -1002,6 +1002,8 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_
 #endif
     }
     synced_ = true;
+    // The first pass covers the native files left by the previous writer.
+    store_.recovery_sweep_pending_ = false;
     const auto synced = now();
     timing.sync = synced - flushed;
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforePersist, completed);
@@ -1079,7 +1081,7 @@ void FeedSlots::Retain() {
     if (removed) SyncDirectoryPath(store_.data_dir_ / kFeedArchiveDirName);
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kAfterRetention, minimum);
 }
-std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
+std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory, const std::function<void()>& before_links) {
     store_.ThrowIfDurabilityPoisoned();
     std::vector<Segment> pending;
     {
@@ -1101,7 +1103,10 @@ std::size_t FeedSlots::StageForArchive(const std::filesystem::path& directory) {
         if (image_backed)
             (void)ReadPinnedFeedArchiveBase(segment.base, store_.geometry_, store_.store_id_, segment.coord,
                 store_.features_, *descriptor);
-        if (names.empty()) (void)EnsureDirectoryPathExists(directory, false);
+        if (names.empty()) {
+            (void)EnsureDirectoryPathExists(directory, false);
+            before_links();
+        }
         if (image_backed)
             LinkStaged(segment.base, directory / segment.base.filename());
         LinkStaged(segment.descriptor, directory / segment.descriptor.filename());
