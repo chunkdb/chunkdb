@@ -456,10 +456,13 @@ void ChunkStore::EnsureWalParentDirectoryCached(
     };
 
     try {
-        // A directory this store has not prepared may have been made by a
-        // preparation that failed before its parent was synced, here or in an
-        // earlier process: its entry is durable only once that sync is done.
+        // A previous writer may have synced a new WAL and crashed before
+        // syncing its name. Confirm all existing WAL names and the directory's
+        // own entry before allowing any stream to reuse this preparation.
+        // Empty-chunk collection can remove the directory meanwhile; the open
+        // then fails and prepares a new one.
         if (!EnsureDirectoryPathExists(wal_parent_path, durable_sync) && durable_sync) {
+            (void)SyncDirectoryPathIfPresent(wal_parent_path);
             SyncParentDirectory(wal_parent_path);
         }
         PauseWalDirPrepareForTests();
