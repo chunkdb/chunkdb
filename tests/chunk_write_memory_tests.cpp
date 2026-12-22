@@ -23,6 +23,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 // Not on MinGW: there the C++ runtime DLL allocates through its own
 // operator new, which this binary's replacement does not reach.
@@ -176,6 +177,7 @@ struct Fixture {
         catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
         config.require_auth = false;
         config.server_version = "test";
+        config.txn_max_duration = chunkdb::txn_test::kTxnDuration;
         engine = std::make_unique<CommandEngine>(config, catalog);
         for (auto* session : {&a, &b}) {
             ExpectReplyStarts(engine->Execute(*session, "HELLO 3\r\n"), "%");
