@@ -65,18 +65,17 @@ These settings apply only before users exist.
 
 ## Set server arguments
 
-Arguments after the image name replace the image's whole command, so repeat the address and the directories.
-The default command passes `--durability relaxed`, and a server given that flag refuses to start while a table stores another mode.
-Leave the flag out to use tables with [other durability modes](SERVER_FLAGS.md#persisted-table-options):
+Arguments after the image name replace the image's whole command, so repeat the address and the directories:
 
 ```sh
 docker run -d --name chunkdb -p 127.0.0.1:4242:4242 \
   -v chunkdb-data:/var/lib/chunkdb ghcr.io/chunkdb/chunkdb:2 \
-  --listen-uri chunk://0.0.0.0:4242/ --data-dir /var/lib/chunkdb/data --backup-dir /var/lib/chunkdb/backups
+  --listen-uri chunk://0.0.0.0:4242/ --data-dir /var/lib/chunkdb/data --backup-dir /var/lib/chunkdb/backups --workers 8
 ```
 
+To change only the default [durability mode](SERVER_FLAGS.md#persisted-table-options) of new tables, pass `-e CHUNKDB_DURABILITY=fsync-wal`, which adds the `--durability` flag.
+
 For TLS, mount a certificate and key that the container's user can read, use a `chunks://` listen URI, and add `--tls-cert` and `--tls-key`.
-The image's health check sends plain text, so also pass `--no-healthcheck` to `docker run` with TLS or with `--proxy-protocol v2`.
 To change the arguments of an existing container, recreate it with its [hostname](#data-and-health).
 See [Server flags](SERVER_FLAGS.md) for every argument.
 
@@ -94,6 +93,8 @@ Find its IDs with `docker run --rm --entrypoint id ghcr.io/chunkdb/chunkdb:2`.
 BACKUP TO 'snapshot' writes /var/lib/chunkdb/backups/snapshot; see [Backup and restore](BACKUP.md).
 
 `docker inspect --format '{{.State.Health.Status}}' chunkdb` prints `healthy` once the server answers.
+The check reads the server's arguments to find its address and to use TLS or a PROXY protocol header.
+With both TLS and `--proxy-protocol v2` it checks only that the port accepts connections.
 
 Removing a container retains the named volume; deleting the volume deletes the database and its backups.
 When recreating a container on the same Docker host with the same volume, get its hostname with `docker inspect --format '{{.Config.Hostname}}' chunkdb` before removing it and pass that value to `docker run --hostname`.
@@ -107,10 +108,10 @@ docker compose up -d --build
 docker compose logs chunkdb
 ```
 
-Compose publishes on loopback and uses one named volume.
-Add a fixed `hostname:` to the chunkdb service before the first start: Compose recreates the container after a rebuild, and a new container otherwise gets a new hostname.
-It accepts CHUNKDB_ADMIN_USER, CHUNKDB_ADMIN_PASSWORD, CHUNKDB_DURABILITY (relaxed), CHUNKDB_WORKERS (4), and CHUNKDB_DATA_DIR (/var/lib/chunkdb/data).
-CHUNKDB_DURABILITY becomes the `--durability` flag, so it must match the mode of every existing table.
+Compose publishes on loopback, uses one named volume and fixes the container's hostname to `chunkdb`, so a recreated container can open the volume.
+For a volume that a container with another hostname wrote, set `hostname:` to that name.
+It accepts CHUNKDB_ADMIN_USER, CHUNKDB_ADMIN_PASSWORD, CHUNKDB_DURABILITY (unset), CHUNKDB_WORKERS (4), and CHUNKDB_DATA_DIR (/var/lib/chunkdb/data).
+CHUNKDB_DURABILITY becomes the `--durability` flag, so `fsync-wal` or `fsync-checkpoint` must match the mode of every existing table.
 CHUNKDB_NOFILE_SOFT and CHUNKDB_NOFILE_HARD set the open file limits and default to 65536.
 Add service mounts and server arguments for password files or TLS certificates.
 
