@@ -461,18 +461,82 @@ std::error_code MovePathNoReplace(
     return ec;
 }
 
+namespace {
+// A directory cannot move while any process has a file below it open, and an
+// indexer or a scanner opens new files for a moment. Name those processes, so
+// a move that stays refused can be explained.
+void LogDirectoryUsers(const std::filesystem::path& directory) {
+    struct Users {
+        ULONG count;
+        ULONG_PTR ids[64];
+    };
+    using Query = LONG(NTAPI*)(HANDLE, ULONG_PTR*, void*, ULONG, int);
+    constexpr int kProcessIdsUsingFile = 47;
+    const auto module = GetModuleHandleW(L"ntdll.dll");
+    const auto address = module ? GetProcAddress(module, "NtQueryInformationFile") : nullptr;
+    if (!address) return;
+    Query query = nullptr;
+    static_assert(sizeof(query) == sizeof(address));
+    std::memcpy(&query, &address, sizeof(query));
+
+    std::vector<std::filesystem::path> paths{directory};
+    std::error_code error;
+    std::filesystem::recursive_directory_iterator it(directory, error);
+    for (const std::filesystem::recursive_directory_iterator end; !error && it != end && paths.size() < 256U; it.increment(error))
+        paths.push_back(it->path());
+    for (const auto& path : paths) {
+        const HANDLE handle = CreateFileW(path.wstring().c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        ULONG_PTR status[2]{};
+        Users users{};
+        const bool known = query(handle, status, &users, sizeof(users), kProcessIdsUsingFile) >= 0;
+        (void)CloseHandle(handle);
+        if (!known) continue;
+        for (ULONG i = 0; i < users.count && i < 64U; ++i) {
+            const auto id = static_cast<DWORD>(users.ids[i]);
+            std::wstring image(1024U, L'\0');
+            auto length = static_cast<DWORD>(image.size());
+            const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+            if (process == nullptr || QueryFullProcessImageNameW(process, 0, image.data(), &length) == 0) length = 0;
+            if (process != nullptr) (void)CloseHandle(process);
+            image.resize(length);
+            LogMessage(LogLevel::kWarn, LogComponent::kStore, "a process holds a file of a directory that cannot move",
+                {{"path", path.string()}, {"process", std::to_string(id)}, {"image", std::filesystem::path(image).string()}});
+        }
+    }
+}
+}  // namespace
+
 std::error_code MoveDirectoryNoReplace(
     const std::filesystem::path& from,
     const std::filesystem::path& to) {
-    // Without MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
-    if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
-        return {};
+    constexpr int kAttempts = 10;
+    for (int attempt = 1;; ++attempt) {
+        // Without MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
+        if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
+            return {};
+        }
+        const DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
+            return std::make_error_code(std::errc::file_exists);
+        }
+        const bool held = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+        if (!held || attempt == kAttempts) {
+            if (held) {
+                try {
+                    LogDirectoryUsers(from);
+                } catch (const std::exception&) {
+                    // The report is best effort; the move error is returned.
+                }
+            }
+            return std::error_code(static_cast<int>(error), std::system_category());
+        }
+        // The same wait as for a file replacement: the holder is another
+        // process, which gives no signal when it closes the file.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 * attempt));
     }
-    const DWORD error = GetLastError();
-    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
-        return std::make_error_code(std::errc::file_exists);
-    }
-    return std::error_code(static_cast<int>(error), std::system_category());
 }
 
 std::error_code ExchangeDirectories(const std::filesystem::path&, const std::filesystem::path&) {
