@@ -44,7 +44,7 @@ Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.m
 - <a name="slot-members"></a>[Slot members](protocol/slot-members.md)
 - <a name="ending-a-watch"></a>[Ending a watch](protocol/ending-a-watch.md)
 - [WATCH CATALOG protocol](protocol/watch-catalog.md)
-- [WATCH REPLICATION and APPLY protocol](protocol/watch-replication.md)
+- [WATCH REPLICATION, APPLY and APPLY GROUP protocol](protocol/watch-replication.md)
 - [APPLY CATALOG and SHOW APPLIED CATALOG](reference/feed/apply.md#apply-catalog)
 - [Slot takeover](protocol/slot-takeover.md)
 - <a name="errors-and-uris"></a>[Errors and URIs](protocol/errors.md)

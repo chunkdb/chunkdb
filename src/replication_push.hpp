@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,7 +24,7 @@ struct ReplicationPushValue {
     std::vector<ReplicationPushValue> items;
 };
 
-// The most values one push may hold, aggregates included.
+// The most values one APPLY may hold across all pushes, aggregates included.
 inline constexpr std::size_t kMaxReplicationPushValues = 1U << 20U;
 
 // Decodes exactly one RESP3 value filling `bytes`, which must outlive the
@@ -31,6 +32,12 @@ inline constexpr std::size_t kMaxReplicationPushValues = 1U << 20U;
 // `max_values`, and nesting by `max_depth`. Throws std::invalid_argument
 // for anything else.
 [[nodiscard]] ReplicationPushValue DecodeReplicationValue(std::string_view bytes, std::size_t max_depth = 8U,
+    std::size_t max_values = kMaxReplicationPushValues);
+
+// Each parameter holds one complete value. The frames back the decoded
+// strings and share both limits, including for direct engine callers.
+[[nodiscard]] std::vector<ReplicationPushValue> DecodeReplicationFrames(
+    std::span<const std::optional<std::string>> frames, std::size_t max_bytes,
     std::size_t max_values = kMaxReplicationPushValues);
 
 enum class ReplicationPushKind { kReplication, kProgress };
@@ -72,6 +79,9 @@ struct ReplicationPush {
 // The whole push, including any table list, for the follower selected by epoch.
 [[nodiscard]] ReplicationPush ReadReplicationPush(const ReplicationPushValue& push, std::uint8_t dims,
     std::string_view table);
+// All chunks of one single-table commit, with one identity and no repeats.
+[[nodiscard]] ReplicationPush ReadReplicationGroup(std::span<const ReplicationPushValue> pushes,
+    std::uint8_t dims, std::string_view table);
 
 // 32 hex digits to an epoch; std::nullopt for anything else.
 [[nodiscard]] std::optional<StoreId> ParseEpochHex(std::string_view hex);

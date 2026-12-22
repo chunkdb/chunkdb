@@ -1283,6 +1283,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"read_metadata", 2},
         {"read_only_transactions", 12},
         {"replication_apply", 19},
+        {"replication_apply_group"},
         {"replication_watch", 22},
         {"returning", 13},
         {"scan_area", 16},

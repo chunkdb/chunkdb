@@ -165,7 +165,11 @@ void TestChunkModelScan() {
     assert(Get<cql::ShowTableStats>("SHOW TABLE STATS t").table == "t");
     assert(Get<cql::Apply>("APPLY $1", 1U).push.index == 1U);
     assert(Get<cql::Apply>("APPLY CATALOG $1", 1U).kind == cql::Apply::Kind::kCatalog);
+    assert(Get<cql::Apply>("APPLY GROUP $1", 1U).kind == cql::Apply::Kind::kGroup);
     assert(Get<cql::Apply>("APPLY GROUP $1 $2", 2U).kind == cql::Apply::Kind::kGroup);
+    ExpectError("APPLY GROUP $2 $1", "APPLY GROUP starts with $1");
+    ExpectError("APPLY GROUP $1 $3", "APPLY GROUP parameters must be in order");
+    ExpectError("APPLY GROUP $1 $1", "$1 is used twice");
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");

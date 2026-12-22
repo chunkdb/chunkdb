@@ -20,6 +20,7 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 | TAG $n | The write tag as 0–256 binary bytes. |
+| APPLY, APPLY GROUP, APPLY CATALOG | One RESP3 push per parameter, up to `--feed-buffer-bytes` for all parameters together. See [APPLY](../reference/feed/apply.md). |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
 For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
