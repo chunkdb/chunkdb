@@ -30,6 +30,7 @@ struct Engine {
         catalog = std::make_shared<TableCatalog>(catalog_config);
         EngineConfig config;
         config.require_auth = auth;
+        config.txn_max_duration = txn_test::kTxnDuration;
         if (auth) config.users = users = test::MakeUsers(root, "admin", "admin-password");
         engine = std::make_unique<CommandEngine>(config, catalog);
         const auto hello = auth ? test::LoginOnEngine(*engine, session, "admin", "admin-password") : Run("HELLO 3");
