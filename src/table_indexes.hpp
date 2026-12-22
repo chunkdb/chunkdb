@@ -208,7 +208,7 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
                                   const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
                             emit(coord, presence, payload, vars);
                         });
-                    }));
+                    }, this));
                 }
             } catch (const std::exception&) {
                 owner->NoteFailedLayersLocked();

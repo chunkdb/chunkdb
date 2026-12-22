@@ -632,6 +632,18 @@ void TestLookupScanAdmission() {
     assert(f.engine->Execute(explicit_false, "HELLO 3 WITH block_value_lookup=false\r\n")
         .find("$18\r\nblock_value_lookup\r\n#f\r\n") != std::string::npos);
     assert(f.engine->Execute(explicit_false, large + "\r\n") == scan);
+    // The HELLO compatibility exception covers rectangles only. Even a
+    // one-row table-wide request needs explicit permission on every page.
+    const std::string first = "GET BLOCKS FROM t COLUMNS marker WHERE v = 1 LIMIT 1";
+    for (auto* session : {&legacy, &explicit_false, &f.session}) {
+        const auto run = [&](const std::string& query) { return f.engine->Execute(*session, query + "\r\n"); };
+        Error(run(first), "INVALID_ARGUMENT", "reason=no_index columns=v");
+        const auto page = Lookup(run(first + " ALLOW SCAN"));
+        assert((page.after && page.rows == std::vector<LookupRow>{{0, 0, 0, 5}}));
+        const auto next = first + " AFTER '" + *page.after + "'";
+        Error(run(next), "INVALID_ARGUMENT", "reason=no_index");
+        assert((Lookup(run(next + " ALLOW SCAN")).rows == std::vector<LookupRow>{{64, 0, 0, 6}}));
+    }
     SessionState parameterized;
     const std::vector<std::optional<std::string>> enabled{std::string(1U, '\1')};
     assert(f.engine->PlanPayload(parameterized, "HELLO 3 WITH block_value_lookup=$1").parameter_limits ==
@@ -662,6 +674,7 @@ void TestLookupScanAdmission() {
     assert(page.after && page.rows.size() == 1U);
     const auto indexed_after = " AFTER '" + *page.after + "'";
     f.Ok("DROP INDEX by_v ON t");
+    Error(f.Run(lookup + "v = 1"), "INVALID_ARGUMENT", "reason=no_index");
     Error(f.Run(lookup + "v = 1 ALLOW SCAN" + indexed_after), "INVALID_ARGUMENT", "reason=index_unavailable");
     assert(AllLookupRows(f, lookup + "v = 1 ALLOW SCAN LIMIT 1").size() == 2U);
     page = Lookup(f.Run(lookup + "v = 1 ALLOW SCAN LIMIT 1"));
