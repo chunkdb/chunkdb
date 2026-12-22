@@ -19,6 +19,7 @@
 #include "login_helpers.hpp"
 #include "returning.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 
@@ -107,7 +108,9 @@ struct Fixture {
         config.data_dir = dir.path();
         config.query_limits = limits;
         catalog = std::make_shared<chunkdb::TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(chunkdb::EngineConfig{.require_auth = false, .server_version = "test"}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            chunkdb::EngineConfig{.require_auth = false, .server_version = "test",
+                                  .txn_max_duration = chunkdb::txn_test::kTxnDuration}, catalog);
         Hello(session);
         ExpectReply(Run("CREATE TABLE bank (coins u16, bonus i8 NULL, rate f32 NULL, name text(8) NULL, a u8, b u8) "
                         "CHUNK 4 x 4 CHUNK COLUMNS (status u8 DEFAULT 0)"),
