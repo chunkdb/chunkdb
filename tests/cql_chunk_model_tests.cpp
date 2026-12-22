@@ -17,6 +17,7 @@
 #include "txn_test_utils.hpp"
 #include "login_helpers.hpp"
 #include "audit_log.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -33,7 +34,8 @@ struct Fixture {
         config.background_maintenance = false;
         config.query_limits = limits;
         catalog = std::make_shared<TableCatalog>(config);
-        engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
         assert(engine->Execute(session, "HELLO 3\r\n").starts_with("%"));
     }
     std::string Run(std::string_view statement, const Parameters& parameters = {}) {
@@ -492,7 +494,9 @@ void RetainedIdentityPermissionsAndAudit() {
     users->Grant("reader", "t", Right::kRead);
     const auto audit_path = f.directory.path() / "audit.log";
     const auto audit = std::make_shared<AuditLog>(audit_path);
-    CommandEngine engine(EngineConfig{.require_auth = true, .users = users, .audit = audit}, f.catalog);
+    CommandEngine engine(
+        EngineConfig{.require_auth = true, .users = users, .audit = audit, .txn_max_duration = txn_test::kTxnDuration},
+        f.catalog);
     SessionState reader, admin;
     assert(test::LoginOnEngine(engine, reader, "reader", std::string("reader-password")).starts_with("%"));
     assert(test::LoginOnEngine(engine, admin, "admin", std::string("admin-password")).starts_with("%"));

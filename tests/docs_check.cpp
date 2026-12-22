@@ -1289,7 +1289,7 @@ class Fixture {
             // Port 0: the server picks a free port and names it in its INFO ready line.
             std::vector<std::string>{server.string(), "--listen-uri", "chunk://127.0.0.1:0/", "--data-dir",
                                      directory + "/data", "--backup-dir", directory + "/backups", "--workers", "2",
-                                     "--log-level", "info"},
+                                     "--log-level", "info", "--txn-max-duration-ms", "60000"},
             env_, Input::kInherit, Output::kFile, log_);
     }
 
