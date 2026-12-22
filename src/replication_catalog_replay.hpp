@@ -17,6 +17,8 @@ struct DirectoryLogEntry;
 struct DirectoryLogPosition;
 struct ReplicationMembership;
 struct DirectoryLogCatalogGenesis;
+struct DirectoryLogSnapshot;
+struct ReceivedSnapshot;
 class ReplicationDirectoryLog;
 class ReplicationGenesis;
 
@@ -65,6 +67,16 @@ void CheckElectionTransition(const ElectionCatalogEntry& entry, DirectoryLogPosi
 // continuity from the already confirmed live cut under startup admission.
 void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataDirManifest& manifest,
     std::span<const DirectoryLogEntry> entries);
+void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
+    ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot, const std::function<void()>& recheck);
+
+// Replace history through a committed election record supplied by the elected
+// leader. The catalog and tables stay as they are: the record names the
+// digests this member has already applied. The caller owns the election,
+// authenticates the leader and compares the voter configurations. After an
+// error the outcome is unknown and startup must recover the log.
+void InstallElectionBase(const std::filesystem::path& root, const DataDirManifest& manifest,
+    ReplicationDirectoryLog& log, DirectoryLogSnapshot base);
 
 // Startup owns the exclusive member lock and has not opened client or peer
 // service. Verify-only admission performs the same checks without mutation.

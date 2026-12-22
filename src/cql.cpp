@@ -1738,6 +1738,7 @@ class Parser {
             constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
             if (Accept("fetch")) {
                 ReplicationFetch fetch;
+                fetch.snapshot = Accept("snapshot");
                 fetch.term = Unsigned("a preceding log term", limit);
                 fetch.index = Unsigned("a preceding log index", limit);
                 if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", limit);
@@ -1763,6 +1764,11 @@ class Parser {
                         rpc.payload = text();
                         if (!rpc.entry_term || rpc.payload.size() != 192U)
                             Fail(Peek().column, "expected a positive term and 96-byte election entry in hex");
+                    } else if (Accept("snapshot")) {
+                        rpc.snapshot = text();
+                        rpc.payload = text();
+                        if (rpc.snapshot.size() != 64U || rpc.payload.size() != 192U)
+                            Fail(Peek().column, "expected a 32-byte digest and 96-byte election entry in hex");
                     }
                 }
                 return rpc;

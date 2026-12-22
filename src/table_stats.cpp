@@ -15,6 +15,7 @@
 #include "chunk_store_internal.hpp"
 #include "feed_slot_records.hpp"
 #include "populated_index_format.hpp"
+#include "replication_group.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -268,6 +269,13 @@ void TableCatalog::StartTableStatsSampler() {
 }
 
 void TableCatalog::SampleTableFiles(std::stop_token stop, const std::function<void()>& between_batches) {
+    // The sampler pins a read-only store after releasing its lease. Keep
+    // its directory and chunk inventory together until the sample finishes.
+    std::shared_lock<BackupMaintenanceGate> publication;
+    if (replication_group_) {
+        publication = std::shared_lock(replication_group_->publication);
+        if (replication_group_->recovery_required) return;
+    }
     std::vector<std::shared_ptr<Table>> tables;
     {
         std::shared_lock lock(tables_mutex_);
@@ -279,7 +287,9 @@ void TableCatalog::SampleTableFiles(std::stop_token stop, const std::function<vo
         if (stop.stop_requested()) throw TableStatsSampleStopped{};
         if (++entries == kTableStatsBatchEntries) {
             entries = 0U;
-            if (between_batches) between_batches();
+            // Readers queue behind a waiting publisher. Do not pause then.
+            if (between_batches && (!publication || replication_group_->publication.SharedAdmissionOpen()))
+                between_batches();
         }
     };
     for (const auto& table : tables) {

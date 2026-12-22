@@ -199,6 +199,8 @@ add_library(chunkdb_core STATIC
     src/replication_directory_log.cpp
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
+    src/replication_snapshot.cpp
+    src/replication_transfer.cpp
 )
 
 target_include_directories(chunkdb_core
@@ -875,6 +877,8 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_replication_election_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_election_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_election COMMAND chunkdb_replication_election_test)
+    chunkdb_add_crash_test(replication_election_crash chunkdb_replication_election_test --crash)
+    set_tests_properties(replication_election replication_election_crash PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)

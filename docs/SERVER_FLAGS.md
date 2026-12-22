@@ -62,9 +62,10 @@ A successful login from a source address clears the failures of its own user nam
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
 | `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer password file. Excludes pinned catch-up. |
-| `--replication-catch-up-from` | unset | Fetch retained committed catalog entries from this roster member before serving reads. Supply with the catch-up term and peer password file. |
+| `--replication-catch-up-from` | unset | Fetch committed catalog and table changes or a snapshot from this roster member before serving reads. Supply with the catch-up term and peer password file. |
 | `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |
-| `--replication-catch-up-timeout-ms` | 30000 | One peer transfer deadline in milliseconds, from 1 to 3600000. It covers name resolution, connection setup, login, and committed log fetch. |
+| `--replication-catch-up-timeout-ms` | 30000 | Deadline per transfer in milliseconds, from 1 to 3600000. Covers connection setup, login, fragments and final snapshot confirmation. |
+| `--replication-catch-up-interval-ms` | unset | Repeat [catch-up while serving reads](reference/server/replication-group.md#keep-a-running-member-caught-up) after each interval of 1 to 3600000 milliseconds. Requires the source, term and password file. A failed round keeps the current cut in service and retries after a longer pause. |
 | `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password for catch-up or elections. POSIX requires an owner-only file. |
 | `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. |
 | `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |

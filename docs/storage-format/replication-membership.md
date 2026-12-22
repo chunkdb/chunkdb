@@ -53,7 +53,7 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 | 7 | Entries, each with term (`u64`), index (`u64`), payload length (`u32`), then that many payload bytes |
 | 8 | CRC32 of every preceding byte (`u32`) |
 
-Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed the entry count. The log stores payloads as bytes. Startup recognizes the managed catalog payload below.
+Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed the entry count. Startup recognizes the managed catalog and table payloads below.
 
 Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published membership versions 2 through 4 require a valid log, including at genesis. Appends require membership version 2 or later, a valid log, a retired bootstrap decision and distinct normalized peer endpoints.
 
@@ -67,9 +67,9 @@ Version 3 of `CKRL` uses the version 2 common header with version set to 3 and t
 | 2 | Applied-prefix SHA-256 immediately before the base entry (32 bytes) |
 | 3 | SHA-256 of the genesis users file (32 bytes) |
 | 4 | Genesis catalog file present (`u8`, 0 or 1), then its SHA-256 (32 bytes, all zero when absent) |
-| 5 | Base payload length (`u32`), then the complete applied `CKMC` or `CKME` payload at the base |
+| 5 | Base payload length (`u32`), then the complete applied `CKMC`, `CKMT` or `CKME` payload at the base |
 
-The snapshot represents the original sealed files with the catalog revision and users after-images from the base payload. An election base binds the unchanged live files by digest and stores the complete voter configuration. The log binds the original genesis inventory, receiving directory and local membership. A `CKMC` base retains both after-images even after later entries replace the live copies.
+A `CKMC` or `CKMT` base retains the catalog revision and users after-images, even after later entries replace the live copies. A `CKME` base binds the unchanged live files by digest and stores the complete voter configuration. The log binds the receiving directory, local membership and inventory. A guarded table installation replaces the table records in the inventory with those of the applied cut. All other inventory records retain their genesis values.
 
 Retained entries start at the base index plus one. The base term and retained terms are nondecreasing. The last durable index is the base index plus the retained count, with at most 65,536 retained entries. The committed index falls between the base and last durable indexes. The 64 MiB file limit includes the base. An append can match the base by term and index, and previous positions below the base return no match.
 
@@ -79,7 +79,7 @@ New members start with log version 2. Previous binaries that only recognize vers
 
 An authenticated [peer fetch](../protocol/replication-group.md#fetch-committed-log-entries) serves individual fields and payload fragments from the confirmed committed range. A matched preceding position also returns its applied-prefix digest, computed from the base and retained entries. The local log header, inventory and applied-position record stay local. The base position is available as a match boundary. Requests below it receive the snapshot-required state.
 
-Startup catch-up checks the received prefix and catalog after-images before appending a committed suffix. It uses the same local log, apply decision and applied-position formats. The local membership and inventory bindings continue to identify the receiver's own directory.
+Catch-up checks the received prefix and after-images before appending a committed suffix. The local membership and inventory bindings continue to identify the receiver's own directory.
 
 ## Managed catalog replay
 
@@ -97,9 +97,9 @@ The directory log CRC covers this payload. The resulting catalog record is settl
 
 `chunkdb.replication.apply` is the checked 76-byte startup apply decision. It contains `CKMA`, version `1` (`u16`), reserved zero (`u16`), receiving directory ID (16 bytes), term and index (`u64` each), SHA-256 of the committed payload (32 bytes), and CRC32 of the preceding bytes (`u32`). It may name the applied entry or the next committed entry. It is synced before either live file is replaced. The selected directory log supplies the complete after-images until the decision is retired.
 
-`chunkdb.replication.applied` is the 140-byte applied-position record. Its fields are `CKMP`, version `1` (`u16`), reserved zero (`u16`), receiving directory ID (16 bytes), SHA-256 of the version 1 membership encoding (32 bytes), SHA-256 of the genesis inventory (32 bytes), applied term and index (`u64` each), the applied-prefix SHA-256 (32 bytes), and CRC32 of the preceding bytes (`u32`). Absence represents term 0 and index 0. A stored position must match the committed prefix. The prefix digest starts at 32 zero bytes. For each entry through the applied index, hash the ASCII domain `chunkdb replication applied prefix v1`, the preceding prefix digest, and the entry's term, index, payload length and payload in directory log encoding. The result becomes the new prefix digest.
+`chunkdb.replication.applied` is the 140-byte applied-position record. Its fields are `CKMP`, version `1` (`u16`), reserved zero (`u16`), receiving directory ID (16 bytes), SHA-256 of the version 1 membership encoding (32 bytes), SHA-256 of `chunkdb.replication.inventory` (32 bytes), applied term and index (`u64` each), the applied-prefix SHA-256 (32 bytes), and CRC32 of the preceding bytes (`u32`). Absence represents term 0 and index 0. A stored position must match the committed prefix. The prefix digest starts at 32 zero bytes. For each entry through the applied index, hash the ASCII domain `chunkdb replication applied prefix v1`, the preceding prefix digest, and the entry's term, index, payload length and payload in directory log encoding. The result becomes the new prefix digest.
 
-Genesis excludes the root apply decision and applied position records and their atomic temporaries. It also excludes `chunkdb.replication.apply.users.tmp.*` and `chunkdb.replication.apply.catalog.tmp.*` in the root. Standalone users and catalog temporary files already in the genesis cut remain covered by its inventory. Replay checks live metadata against the applied after-image digests, or the next entry's preceding and resulting states while that entry's decision survives. All other files retain the genesis inventory checks.
+Genesis excludes the root apply decision, applied position and install guard and their atomic temporaries. It also excludes `chunkdb.replication.apply.users.tmp.*` and `chunkdb.replication.apply.catalog.tmp.*` in the root. Standalone users and catalog temporary files already in the genesis cut remain covered by its inventory. Replay checks live metadata against the applied after-image digests, or the next entry's preceding and resulting states while that entry's decision survives. Table files are checked against the inventory, which a table installation replaces. All other files retain the genesis inventory checks.
 
 ## Election catalog records
 
@@ -115,3 +115,15 @@ A participating member stores election records in the same checked directory log
 Kind 1 begins a higher term and preserves the latest configuration. Kind 2 changes exactly one voter and introduces a nonempty incoming set. Kind 3 replaces the voters with that set, clears the incoming set and retires removed identities. Retired identities cannot rejoin. A term start during a joint change preserves both sets.
 
 These entries leave both metadata files unchanged. The committed log and checked applied position publish the configuration without a file-move guard. Recovery checks the masks, transition sequence, metadata digests and applied-prefix proof, and completes any committed but unapplied entries. A compacted base keeps all three masks. Legacy catalog after-images cannot follow an election record.
+
+## Guarded directory installation
+
+A `CKMT` table entry contains version 1 and reserved zero (`u16` each), the SHA-256 of the preceding encoded table tree, the byte length of the resulting tree (`u32`), that tree and a complete `CKMC` payload. The directory log limit includes all those bytes. A binary that only understands `CKMC` refuses a committed `CKMT` entry.
+
+The tree contains at most 64 MiB of records sorted by relative path under `tables/`. Each record holds path length (`u32`), path bytes with forward slashes, type `D` or `F`, content length (`u32`), SHA-256 of the content and the content bytes. A directory has empty content. Locks and live snapshot coordination files stay local. The tree must hold native WAL tables, so a shared durability log or a pending native WAL conversion is refused. Installation checks the table names, epochs, lineage, ownership, manifests, clocks and chunk files before publication.
+
+The peer snapshot starts with `CKRS`, version 1 and reserved zero (`u16` each), group ID (16 bytes), genesis digest (32 bytes), roster digest (64 lowercase hexadecimal bytes), included term and index (`u64` each) and preceding prefix (32 bytes). Two `u32` length-prefixed values follow, the included entry payload and the table tree. [Peer transfer](../protocol/replication-group.md#fetch-a-snapshot) supplies the SHA-256 over the whole record.
+
+`chunkdb.replication.install` contains `CKRI`, version 1 and reserved zero (`u16` each), SHA-256 of the local directory manifest, previous and target applied positions (term then index, each `u64`), six pairs of SHA-256 digests and a final CRC32. Each pair identifies the previous and next bytes of one component, in order of publication. They cover the encoded table tree, users, catalog revision, inventory, directory log and applied position. A zero digest represents an absent previous catalog or applied position. The staged successors and parked predecessor live under `.chunkdb.lock/replication.stage/` until durable retirement of the guard.
+
+Version 2 of the guard is a log installation. It carries only the last two pairs, for the directory log and the applied position, and has the same other fields. An elected leader's `CKME` base uses it, because the tables, users, catalog revision and inventory stay in place.

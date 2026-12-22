@@ -422,6 +422,8 @@ struct ReplicationRpc {
     std::string prefix{};
     std::uint64_t commit = 0;
     std::uint64_t entry_term = 0;
+    // The digest preceding the leader's base. `payload` is then the base.
+    std::string snapshot{};
     std::string payload{};
 };
 struct ReplicationHello {
@@ -431,6 +433,7 @@ struct ReplicationHello {
     std::string roster;
 };
 struct ReplicationFetch {
+    bool snapshot = false;
     std::uint64_t term = 0U;
     std::uint64_t index = 0U;
     std::uint64_t offset = 0U;

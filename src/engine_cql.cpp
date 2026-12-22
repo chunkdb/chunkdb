@@ -4509,10 +4509,13 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "directory log fetch requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->fetch_view)
+                    if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
                             {{"reason", "replication_fenced"}});
-                    return FetchReplicationLog(*group->fetch_view, fetch.term, fetch.index, fetch.offset);
+                    if (fetch.snapshot)
+                        return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
+                            session.replication_snapshot);
+                    return group->FetchLog(fetch.term, fetch.index, fetch.offset);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

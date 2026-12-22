@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -142,7 +144,9 @@ void PrintUsage() {
         << "  --replication-catch-up-from <member> --replication-catch-up-term <term>\n"
         << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
         << "  --replication-catch-up-timeout-ms <ms>\n"
-        << "      Fetch the pinned member's committed catalog log before serving reads.\n"
+        << "      Fetch the pinned member's committed directory cut before serving reads.\n"
+        << "  --replication-catch-up-interval-ms <ms>\n"
+        << "      Keep catching up from the same member and term while serving reads.\n"
         << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
         << "      Convert the stopped directory's shared-log tables to native WAL before printing genesis.\n"
         << "  --read-only\n"
@@ -198,6 +202,7 @@ int main(int argc, char** argv) {
         std::string replication_member;
         chunkdb::ReplicationCatchUpOptions catch_up;
         bool elections = false;
+        std::optional<std::chrono::milliseconds> catch_up_interval;
         bool print_replication_genesis = false;
         bool convert_shared_logs = false;
         std::optional<bool> shared_durability_log_for_new_tables;
@@ -370,6 +375,8 @@ int main(int argc, char** argv) {
                     "--replication-catch-up-term", 1U, std::numeric_limits<std::uint64_t>::max());
             } else if (arg == "--replication-catch-up-timeout-ms") {
                 catch_up.timeout = std::chrono::milliseconds(number(1U, 3600000U));
+            } else if (arg == "--replication-catch-up-interval-ms") {
+                catch_up_interval = std::chrono::milliseconds(number(1U, 3600000U));
             } else if (arg == "--replication-peer-password-file") {
                 catch_up.password_file = require_value("--replication-peer-password-file");
                 if (catch_up.password_file.empty())
@@ -461,7 +468,8 @@ int main(int argc, char** argv) {
 
         engine_config.require_auth = auth_mode == "scram";
         const bool receive_replication = !catch_up.source.empty() || catch_up.term != 0U ||
-            (!elections && (!catch_up.password_file.empty() || !catch_up.ca_file.empty())) || catch_up.timeout.has_value();
+            (!elections && (!catch_up.password_file.empty() || !catch_up.ca_file.empty())) || catch_up.timeout ||
+            catch_up_interval;
         if (elections) {
             if (receive_replication || print_replication_genesis || catch_up.password_file.empty())
                 throw std::invalid_argument("elections require a peer password file and exclude pinned catch-up and genesis");
@@ -659,8 +667,8 @@ int main(int argc, char** argv) {
             // the listener and signal watcher have started.
             std::signal(SIGPIPE, SIG_IGN);
 #endif
-            catalog_config.replication_startup_fetch = [&](const auto& membership, const auto& log) {
-                return chunkdb::FetchReplicationSuffix(catch_up, membership, log);
+            catalog_config.replication_transfer = [&](const auto& membership, const auto& log) {
+                return chunkdb::FetchReplicationCut(catch_up, membership, log);
             };
         }
         std::shared_ptr<ssl_ctx_st> prepared_tls;
@@ -720,6 +728,50 @@ int main(int argc, char** argv) {
 #endif
         std::vector<std::jthread> election_workers;
         if (elections) election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), catch_up);
+        bool catch_up_failed = false;
+        std::jthread receiver;
+        if (catch_up_interval) {
+            receiver = std::jthread([&](std::stop_token stop) {
+                std::mutex mutex;
+                std::condition_variable_any wake;
+                std::unique_lock lock(mutex);
+                constexpr std::chrono::milliseconds kLongestRetry{60000};
+                auto pause = *catch_up_interval;
+                std::string reported;
+                while (!stop.stop_requested()) {
+                    wake.wait_for(lock, stop, pause, [] { return false; });
+                    if (stop.stop_requested()) return;
+                    try {
+                        catalog->CatchUpReplication([&](const auto& membership, const auto& log) {
+                            return chunkdb::FetchReplicationCut(catch_up, membership, log, stop);
+                        }, *engine_config.users);
+                        pause = *catch_up_interval;
+                        reported.clear();
+                    } catch (const chunkdb::ChunkConnectionStopped&) {
+                        return;
+                    } catch (const std::exception& error) {
+                        const auto* group = catalog->replication_group();
+                        const bool fenced = group == nullptr || group->RecoveryRequired();
+                        if (fenced || reported != error.what()) {
+                            reported = error.what();
+                            chunkdb::LogMessage(chunkdb::LogLevel::kError, chunkdb::LogComponent::kRecovery,
+                                fenced ? "replication publication failed; restart to recover the local cut"
+                                       : "replication catch-up round failed; serving the previous cut and retrying",
+                                {{"error", reported}});
+                        }
+                        if (!fenced) {
+                            // The previous cut is intact. A source that is down
+                            // must not take the reads of this member with it.
+                            pause = std::max(*catch_up_interval, std::min(pause * 2, kLongestRetry));
+                            continue;
+                        }
+                        catch_up_failed = true;
+                        g_shutdown_requested.store(true);
+                        return;
+                    }
+                }
+            });
+        }
         std::thread signal_watcher([&server, audit, tls_enabled]() {
             std::uint64_t hangups = 0;
             while (!g_shutdown_requested.load()) {
@@ -759,7 +811,11 @@ int main(int argc, char** argv) {
         g_shutdown_requested.store(true);
         signal_watcher.join();
         for (auto& worker : election_workers) worker.request_stop();
-        return 0;
+        if (receiver.joinable()) {
+            receiver.request_stop();
+            receiver.join();
+        }
+        return catch_up_failed ? 1 : 0;
     } catch (const std::exception& e) {
         chunkdb::SetLogLevel(log_level);
         chunkdb::LogMessage(

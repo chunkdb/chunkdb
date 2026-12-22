@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
@@ -22,6 +23,14 @@ struct ReplicationElectionOptions {
     std::optional<std::uint64_t> seed{};
 };
 
+// The leader's compacted base at the request's preceding position. The payload
+// is a committed election record, so it carries the voter configuration and
+// the digests of the catalog that every member of the election has applied.
+struct ElectionSnapshot {
+    crypto::Sha256Digest preceding{};
+    std::vector<std::uint8_t> payload{};
+};
+
 // The authenticated session supplies group, sender and destination. Requests
 // are correlated by the caller on a single, ordered peer connection.
 struct ElectionRequest {
@@ -31,6 +40,8 @@ struct ElectionRequest {
     crypto::Sha256Digest prefix{};
     std::uint64_t commit = 0;
     std::optional<DirectoryLogEntry> entry{};
+    // Sent without an entry to a peer whose log ends below the leader's base.
+    std::optional<ElectionSnapshot> snapshot{};
     // Local only. A delayed reply cannot refresh a newer probe's deadline.
     std::uint64_t sequence = 0;
     ElectionClock::time_point sent{};

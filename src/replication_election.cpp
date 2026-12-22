@@ -213,6 +213,40 @@ struct ReplicationElection::State {
         changed.notify_all();
     }
 
+    // Replace local history with the leader's committed base. The caller has
+    // checked the sender's term and that this log lacks the position. Neither
+    // the catalog nor the tables change after election admission, so the
+    // record, checked against the applied catalog, completes the cut.
+    bool Install(const ElectionRequest& request) {
+        const auto position = request.previous;
+        const auto& held = At(committed);
+        DirectoryLogSnapshot base{.entry = {position, request.snapshot->payload},
+            .preceding_prefix = request.snapshot->preceding};
+        if (position.index <= committed || request.commit < position.index || position.term < held.position.term ||
+                !IsElectionEntry(base.entry) ||
+                ExtendDirectoryLogPrefix(base.preceding_prefix, base.entry) != request.prefix ||
+                (position.index == committed + 1U && base.preceding_prefix != held.prefix))
+            return false;
+        // A committed member never leaves this record: a voter stays one or
+        // retires, and a retired identity cannot return. A committed joint
+        // change can still be pending there, but it cannot disappear.
+        const auto configuration = Decode(base.entry).configuration;
+        const auto& known = held.configuration;
+        const auto settled = configuration.voters | configuration.retired;
+        if (((known.voters | known.retired) & ~settled) || (known.incoming & ~(settled | configuration.incoming)) ||
+                (known.retired & ~configuration.retired))
+            return false;
+        Publish([&] {
+            InstallElectionBase(root, manifest, log, std::move(base));
+            boundaries.assign(1U, Boundary{position, request.prefix, configuration});
+            committed = log.committed();
+        });
+        // Slow storage must not count as silence of the leader.
+        ResetDeadline();
+        changed.notify_all();
+        return true;
+    }
+
     void Stage(ElectionRecord kind, VoterConfiguration configuration) {
         if (Last().index == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("replication log index exhausted");
@@ -354,8 +388,14 @@ std::optional<ElectionRequest> ReplicationElection::Request(std::string_view nam
         std::max({peer.probe, s.boundaries.front().position.index, s.legacy_end});
     const auto& boundary = s.At(previous);
     ElectionRequest request{vote, s.Hard().term, boundary.position, boundary.prefix, vote ? 0U : s.committed};
-    if (!vote && previous < s.Last().index)
-        request.entry = s.log.entries()[static_cast<std::size_t>(previous - s.boundaries.front().position.index)];
+    const auto base = s.boundaries.front().position.index;
+    if (!vote && peer.probe < base && s.legacy_end < base) {
+        // The peer ends below the retained suffix or conflicts at the base.
+        const auto& snapshot = s.log.snapshot();
+        request.snapshot = ElectionSnapshot{snapshot.preceding_prefix, snapshot.entry.payload};
+    } else if (!vote && previous < s.Last().index) {
+        request.entry = s.log.entries()[static_cast<std::size_t>(previous - base)];
+    }
     request.sequence = ++peer.sequence;
     request.sent = s.now();
     return request;
@@ -393,9 +433,11 @@ ElectionReply ReplicationElection::Receive(std::string_view name, std::string_vi
     s.Follow(name);
     s.ResetDeadline();
     const auto previous = request.previous;
-    if (previous.index < s.boundaries.front().position.index || previous.index > s.Last().index ||
-            s.At(previous.index).position != previous || s.At(previous.index).prefix != request.prefix)
-        return reject();
+    const bool present = previous.index >= s.boundaries.front().position.index && previous.index <= s.Last().index &&
+        s.At(previous.index).position == previous;
+    if (!present && request.snapshot && s.Install(request))
+        return {s.Hard().term, true, previous.index, request.prefix};
+    if (!present || s.At(previous.index).prefix != request.prefix) return reject();
     auto configuration = s.At(previous.index).configuration;
     auto matched = previous;
     if (request.entry) {

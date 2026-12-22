@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -9,10 +10,17 @@
 #include <string>
 #include <string_view>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "durability_io.hpp"
+#include "process_lock.hpp"
 #include "replication_election.hpp"
+#include "replication_snapshot.hpp"
+#include "replication_transfer.hpp"
 #include "scram.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
@@ -112,6 +120,29 @@ struct Cluster {
             assert(Deliver(0, i).accepted);
             assert((*this)[i].Status().committed.index == 1);
         }
+    }
+
+    // B and D elect A again and store its term start.
+    void LeadWithBAndD() {
+        for (unsigned int i = 0; i < 2 && (*this)[0].Status().role != "candidate"; ++i) Expire(0);
+        assert(Deliver(0, 1).accepted && Deliver(0, 3).accepted);
+        assert((*this)[0].Status().role == "leader");
+    }
+
+    // D gains a vote while C is away. A then restarts past its compaction
+    // cut, so its log no longer holds the entry that follows C's last one.
+    void CompactPastC() {
+        ElectA();
+        assert((*this)[0].Propose(1, true, "d").refusal.empty());
+        for (unsigned int i = 0; i < 2; ++i) assert(Deliver(0, 1).accepted && Deliver(0, 3).accepted);
+        assert((*this)[0].Status().configuration.voters == 15);
+        for (std::uint64_t index = 4; index <= 64; ++index) {
+            LeadWithBAndD();
+            assert(Deliver(0, 1).accepted && Deliver(0, 3).accepted);
+            assert((*this)[0].Status().committed.index == index);
+        }
+        Open(0);
+        assert((*this)[2].Status().last.index == 1 && (*this)[2].Status().configuration.voters == 7);
     }
 };
 
@@ -331,9 +362,9 @@ void FailedPublicationAndPinnedImport() {
     group.catalogs[2].reset();
     CatalogConfig config;
     config.data_dir = group.Path(2);
-    config.replication_startup_fetch = [](const auto&, const auto&) {
+    config.replication_transfer = [](const auto&, const auto&) {
         assert(false);
-        return std::vector<DirectoryLogEntry>{};
+        return ReplicationTransfer{};
     };
     try {
         TableCatalog refused(config);
@@ -341,7 +372,7 @@ void FailedPublicationAndPinnedImport() {
     } catch (const std::invalid_argument& error) {
         assert(std::string_view(error.what()).find("authenticated current leader") != std::string_view::npos);
     }
-    config.replication_startup_fetch = {};
+    config.replication_transfer = {};
     TableCatalog reader(config);
     assert(!reader.replication_group()->election->Status().enabled);
 }
@@ -368,6 +399,137 @@ void CompactedMembership() {
     assert(log.snapshot().entry.position.index == 64 && log.applied() == 64);
     std::ostringstream output;
     assert(VerifyDataDirectory(root, output).errors == 0);
+}
+
+void CompactedLeaderRestoresALaggingMember() {
+    Cluster group;
+    group.CompactPastC();
+    group.LeadWithBAndD();
+    assert(!group.Deliver(0, 2).accepted && group[2].Status().last.index == 1);
+    const auto base = group[0].Request("c").value();
+    assert(base.snapshot && !base.entry && base.previous.index == 64 && base.commit == 64);
+    const auto membership = group.catalogs[2]->replication_group()->membership.value();
+    const auto record = DecodeElectionEntry({base.previous, base.snapshot->payload}, membership);
+    assert(record.configuration.voters == 15);
+
+    auto damaged = base;
+    damaged.snapshot->preceding.front() ^= 1U;
+    assert(!group[2].Receive("a", group[0].instance, damaged).accepted);
+    auto uncommitted = base;
+    uncommitted.commit = 63;
+    assert(!group[2].Receive("a", group[0].instance, uncommitted).accepted);
+    assert(group[2].Status().committed.index == 1);
+    {
+        CommandEngine engine(EngineConfig{.require_auth = false}, group.catalogs[2]);
+        SessionState peer;
+        (void)engine.Execute(peer, "HELLO 3\r\n");
+        peer.replication_peer = std::make_shared<const ReplicationVoter>(membership.voters.front());
+        const auto statement = ReplicationRpcStatement(group[0].instance, base);
+        assert(statement.find(" 64 SNAPSHOT '") != std::string::npos);
+        assert(engine.Execute(peer, statement + "\r\n").find("matched\r\n#t\r\n") != std::string::npos);
+    }
+    const auto installed = group[2].Status();
+    assert(installed.enabled && installed.role == "follower" && installed.last == base.previous);
+    assert(installed.committed == base.previous && installed.configuration == record.configuration);
+    // The first reply was lost. The same base matches the installed log.
+    assert(group.Deliver(0, 2).accepted);
+    assert(group.Deliver(0, 1).accepted && group.Deliver(0, 3).accepted);
+    assert(group[0].Status().serving && group[0].Status().committed.index == 65);
+    group.CatchUp(0, 2);
+
+    // Neither an old base nor one with an older roster can move C back.
+    assert(group[2].Receive("a", group[0].instance, base).accepted);
+    assert(group[2].Status().committed.index == 65);
+    auto older = base;
+    const DirectoryLogEntry forged{{base.term, 100U}, EncodeElectionEntry({ElectionRecord::kTermStart,
+        VoterConfiguration{.voters = 7}, record.users, record.catalog})};
+    older.previous = forged.position;
+    older.commit = forged.position.index;
+    older.snapshot->payload = forged.payload;
+    older.prefix = ExtendDirectoryLogPrefix(older.snapshot->preceding, forged);
+    assert(!group[2].Receive("a", group[0].instance, older).accepted);
+    group.Expire(1);
+    assert(group.Deliver(1, 2).accepted && group.Deliver(1, 3).accepted);
+    const auto stale = group[2].Receive("a", group[0].instance, base);
+    assert(!stale.accepted && stale.term > base.term);
+    assert(group[2].Status().committed.index == 65 && group[2].Status().configuration.voters == 15);
+
+    group.Open(2);
+    assert(group[2].Status().committed.index == 65 && group[2].Status().configuration.voters == 15);
+    group.catalogs[2].reset();
+    const auto root = group.Path(2);
+    const auto log = ReplicationDirectoryLog::Read(root, ReadDataDirManifest(root).value(), std::nullopt).value();
+    assert(log.snapshot().entry.position == base.previous && log.applied() == 65);
+    std::ostringstream output;
+    assert(VerifyDataDirectory(root, output).errors == 0);
+}
+
+void RunningCatchUpIsRefusedDuringElections() {
+    Cluster group;
+    group.ElectA();
+    UserRegistry users(group.Path(1), std::nullopt, std::array<std::uint8_t, 32>{}, true);
+    bool fetched = false;
+    bool refused = false;
+    try {
+        group.catalogs[1]->CatchUpReplication([&](const auto&, const auto&) {
+            fetched = true;
+            return ReplicationTransfer{};
+        }, users);
+    } catch (const std::invalid_argument& error) {
+        refused = std::string_view(error.what()).find("takes part in elections") != std::string_view::npos;
+    }
+    assert(refused && !fetched && group[1].Status().enabled);
+    const auto& source = *group.catalogs[0]->replication_group();
+    assert(!source.fetch_view && source.FetchLog(0, 0, 0).find("replication_fenced") != std::string::npos);
+}
+
+int Child(const std::string& command) {
+#ifdef _WIN32
+    return std::system(("\"" + command + "\"").c_str());
+#else
+    const auto result = std::system(command.c_str());
+    return result >= 0 && WIFEXITED(result) ? WEXITSTATUS(result) : -1;
+#endif
+}
+
+void ElectionBaseCrashBoundaries(const std::string& executable) {
+    Cluster group;
+    group.CompactPastC();
+    for (auto& catalog : group.catalogs) catalog.reset();
+    for (const auto* point : {
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_RENAME_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_SYNC_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_LOG_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_APPLIED_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_RETIRED_ONCE"}) {
+        const auto root = group.temp.path() / "crashed";
+        std::filesystem::remove_all(root);
+        std::filesystem::copy(group.Path(2), root, std::filesystem::copy_options::recursive);
+        const auto quoted = [](const std::string& text) { return '"' + text + '"'; };
+        assert(Child(quoted(executable) + " --base-child " + quoted(root.string()) + ' ' +
+            quoted(group.Path(0).string()) + ' ' + point) == 86);
+        const bool before = std::string_view(point).ends_with("BEFORE_GUARD_ONCE");
+        const bool retired = std::string_view(point).ends_with("RETIRED_ONCE");
+        assert(std::filesystem::exists(root / kReplicationInstallName) == (!before && !retired));
+        if (!before && !retired) {
+            std::ostringstream pending;
+            assert(VerifyDataDirectory(root, pending).errors == 0);
+            assert(pending.str().find("replication_install_pending") != std::string::npos);
+        }
+        CatalogConfig config;
+        config.data_dir = root;
+        {
+            TableCatalog member(config);
+            const auto status = member.replication_group()->election->Status();
+            assert(status.committed.index == (before ? 1U : 64U) && status.last == status.committed);
+            assert(status.configuration.voters == (before ? 7U : 15U));
+        }
+        assert(!std::filesystem::exists(root / kReplicationInstallName));
+        assert(!std::filesystem::exists(root / ".chunkdb.lock" / "replication.stage"));
+        std::ostringstream output;
+        assert(VerifyDataDirectory(root, output).errors == 0);
+    }
 }
 
 void UncertainMembershipAppendFencesTheLeader() {
@@ -492,7 +654,27 @@ void PeerReconnectsPastADeadSession() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 5 && std::string_view(argv[1]) == "--base-child") {
+        const std::filesystem::path root(argv[2]);
+        const std::filesystem::path leader(argv[3]);
+        const ProcessLock writer(root);
+        const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+        auto manifest = ReadDataDirManifest(root).value();
+        auto log = ReplicationDirectoryLog::Read(root, manifest, std::nullopt).value();
+        log.Confirm();
+        const auto source = ReplicationDirectoryLog::Read(leader, ReadDataDirManifest(leader).value(), std::nullopt).value();
+        // A member stores the sender's term before it handles the base.
+        PersistReplicationTermVote(root, manifest,
+            {.term = source.snapshot().entry.position.term, .participating = true});
+        txn_test::ScopedEnv failpoint(argv[4], "1");
+        InstallElectionBase(root, manifest, log, source.snapshot());
+        return 3;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--crash") {
+        ElectionBaseCrashBoundaries(argv[0]);
+        return 0;
+    }
     SplitVote();
     VoteSurvivesRestart();
     MinorityAndHeal();
@@ -501,6 +683,8 @@ int main() {
     StaleConfirmationCannotFinishWrite();
     FailedPublicationAndPinnedImport();
     CompactedMembership();
+    CompactedLeaderRestoresALaggingMember();
+    RunningCatchUpIsRefusedDuringElections();
     UncertainMembershipAppendFencesTheLeader();
     NewVoterLeadsMembersMissingItsAdmission();
     LearnerVotesBeforeReceivingItsAdmission();
