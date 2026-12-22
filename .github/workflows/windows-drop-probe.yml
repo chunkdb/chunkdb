@@ -1,0 +1,49 @@
+name: Windows drop probe
+
+on:
+  push:
+    branches: ["probe/windows-drop"]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Drop probe (${{ matrix.mode }})
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ["full", "drop", "drop2"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCHUNKDB_WITH_TLS=OFF
+          cmake --build build --target chunkdb_backup_test
+      - name: Probe
+        shell: msys2 {0}
+        run: |
+          set +e +o pipefail
+          end=$((SECONDS + 2700))
+          for load in 1 2 3 4; do (
+            runs=0; while [ $SECONDS -lt $end ]; do
+              if [ "${{ matrix.mode }}" = full ]; then ./build/chunkdb_backup_test; else ./build/chunkdb_backup_test --drop-probe 50; fi > out-$load.txt 2>&1
+              rc=$?; runs=$((runs + 1)); grep PROBE out-$load.txt >> probe-$load.txt; [ $rc = 0 ] || { echo "run $runs rc=$rc"; tail -n 5 out-$load.txt; } >> failures.txt
+            done; echo "worker $load: $runs runs" >> runs.txt ) & done
+          wait
+          cat runs.txt
+          echo "denied: $(cat probe-*.txt 2>/dev/null | grep -c "PROBE denied")"
+          cat probe-*.txt 2>/dev/null | head -150
+          head -60 failures.txt 2>/dev/null
+          exit 0

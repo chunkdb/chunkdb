@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -431,18 +432,64 @@ std::error_code MovePathNoReplace(
     return ec;
 }
 
+// Diagnostic only: name every process and own handle that uses a file under
+// `from` at the moment its move is denied, then measure how long that lasts.
+static void ReportDirectoryUsers(const std::filesystem::path& from) {
+    struct Ids { ULONG count; ULONG_PTR ids[512]; };
+    using Query = LONG (NTAPI*)(HANDLE, void*, void*, ULONG, int);
+    const auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
+    std::vector<std::filesystem::path> paths{from};
+    std::error_code ignored;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(from, ignored)) paths.push_back(entry.path());
+    for (ULONG_PTR value = 4; value < 0x4000; value += 4) {
+        const auto handle = reinterpret_cast<HANDLE>(value);
+        if (GetFileType(handle) != FILE_TYPE_DISK) continue;
+        wchar_t name[1024];
+        const auto size = GetFinalPathNameByHandleW(handle, name, 1024, 0);
+        if (size && size < 1024) std::printf("PROBE own handle %ls\n", name);
+    }
+    for (const auto& path : paths) {
+        const auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) { std::printf("PROBE open %s error %lu\n", path.string().c_str(), GetLastError()); continue; }
+        ULONG_PTR io[2]{};
+        Ids ids{};
+        const auto status = query(handle, io, &ids, sizeof(ids), 47);
+        std::printf("PROBE path %s status %lx users %lu:", path.string().c_str(), static_cast<unsigned long>(status), ids.count);
+        for (ULONG i = 0; status >= 0 && i < ids.count && i < 512; ++i) {
+            wchar_t image[1024] = L"?";
+            DWORD length = 1024;
+            const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(ids.ids[i]));
+            if (process) { (void)QueryFullProcessImageNameW(process, 0, image, &length); (void)CloseHandle(process); }
+            std::printf(" %llu=%ls", static_cast<unsigned long long>(ids.ids[i]), image);
+        }
+        std::printf("\n");
+        (void)CloseHandle(handle);
+    }
+}
+
 std::error_code MoveDirectoryNoReplace(
     const std::filesystem::path& from,
     const std::filesystem::path& to) {
-    // Without MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
-    if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
-        return {};
+    const auto begin = std::chrono::steady_clock::now();
+    bool denied = false;
+    for (int attempt = 0; attempt < 2000; ++attempt) {
+        if (MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
+            if (denied) std::printf("PROBE moved after %d attempts %lld us\n", attempt + 1, static_cast<long long>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin).count()));
+            std::fflush(stdout);
+            return {};
+        }
+        const DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) return std::make_error_code(std::errc::file_exists);
+        if (!denied) { std::printf("PROBE denied error %lu\n", error); ReportDirectoryUsers(from); }
+        denied = true;
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) return std::error_code(static_cast<int>(error), std::system_category());
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
-    const DWORD error = GetLastError();
-    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
-        return std::make_error_code(std::errc::file_exists);
-    }
-    return std::error_code(static_cast<int>(error), std::system_category());
+    return std::error_code(ERROR_ACCESS_DENIED, std::system_category());
 }
 
 std::error_code ExchangeDirectories(const std::filesystem::path&, const std::filesystem::path&) {
