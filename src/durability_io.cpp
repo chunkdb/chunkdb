@@ -505,7 +505,8 @@ void SyncDirectoryHandle(HANDLE handle, const std::filesystem::path& path, bool 
 }
 
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
-bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
+bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure,
+    const std::function<void()>* rewrite = nullptr) {
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -519,6 +520,7 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
     try {
         {
             const DurabilitySyncState::Active sync(handle, path);
+            if (rewrite) (*rewrite)();
 #ifdef CHUNKDB_FAILPOINTS
             inject_failure = inject_failure || ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE");
 #endif
@@ -823,7 +825,8 @@ std::error_code ExchangeDirectories(
 // drive to flush its cache as well (F_FULLFSYNC); plain fsync does not.
 namespace {
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
-bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
+bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure,
+    const std::function<void()>* rewrite = nullptr) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         const int open_error = errno;
@@ -835,6 +838,7 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
     try {
         {
             const DurabilitySyncState::Active sync(fd, path);
+            if (rewrite) (*rewrite)();
             SyncFdDurably(fd, path, false, true, inject_failure);
         }
         CloseFdChecked(fd, path, "failed to close synced file");
@@ -937,6 +941,10 @@ void SyncNativeFilePath(NativeFilePath path, bool inject_failure) {
 
 void SyncFilePath(const std::filesystem::path& path) {
     SyncNativeFilePath(path);
+}
+
+void RewriteAndSyncFile(const std::filesystem::path& path, const std::function<void()>& rewrite) {
+    if (SyncFileAt(path, false, false, &rewrite)) NoteFileSynced(path);
 }
 
 bool SyncFilePathIfPresent(const std::filesystem::path& path) {

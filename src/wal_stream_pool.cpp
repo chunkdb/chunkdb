@@ -458,7 +458,9 @@ void ChunkStore::EnsureWalParentDirectoryCached(
     try {
         // A previous writer may have synced a new WAL and crashed before
         // syncing its name. Confirm all existing WAL names and the directory's
-        // own entry before allowing any stream to reuse this preparation.
+        // own entry before allowing any stream to reuse this preparation. An
+        // interrupted checkpoint can also leave a WAL unlink visible only in
+        // cache; it must settle before shared redo reuses the name.
         // Empty-chunk collection can remove the directory meanwhile; the open
         // then fails and prepares a new one.
         if (!EnsureDirectoryPathExists(wal_parent_path, durable_sync) && durable_sync) {

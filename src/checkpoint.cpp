@@ -393,6 +393,7 @@ bool ChunkStore::CheckpointChunk(
     std::size_t absorbed_batch_bytes = 0;
     std::size_t absorbed_flush_updates = 0;
     bool wal_removed_unlocked = false;
+    bool shared_wal_removal_pending = false;
 
     try {
         const bool archive_enabled = feed_slots_->ArchiveRequired();
@@ -548,6 +549,10 @@ bool ChunkStore::CheckpointChunk(
                 " (ec=" + std::to_string(ec.value()) +
                 ", msg='" + ec.message() + "')");
         }
+        // A new shared append can reuse offset zero without syncing the
+        // native directory. Fence on any failure until the unlink is durable,
+        // including a failure to open the directory for sync.
+        shared_wal_removal_pending = shared_durability_log_ != nullptr;
         // The WAL is gone even if a later step fails: the next append must
         // start a new WAL with its header (and sync its directory entry), and
         // the WAL size that schedules checkpoints starts again from zero.
@@ -571,6 +576,7 @@ bool ChunkStore::CheckpointChunk(
         // The image and the WAL share the chunk's large-chunk directory.
         if (strict) {
             SyncDirectoryPath(data_path.parent_path());
+            shared_wal_removal_pending = false;
         } else {
             NoteUnsyncedDir(data_path.parent_path());
         }
@@ -639,6 +645,7 @@ bool ChunkStore::CheckpointChunk(
         chunk->checkpoint_error = nullptr;
         return true;
     } catch (const std::exception& e) {
+        if (shared_wal_removal_pending) ScopedDurabilitySync::Fail();
         if (files.active) {
             files.Retake();
             if (wal_removed_unlocked) {
