@@ -3869,6 +3869,12 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                             [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); },
                             store.wal_durability_timing_.get(), !participant.options.max_disk_bytes,
                             config_.shared_durability_segment_bytes);
+                        // Native appends can cache a directory without syncing a
+                        // previous WAL unlink. Require shared preparation on reuse.
+                        {
+                            std::lock_guard lock(store.wal_parent_cache_mutex_);
+                            store.wal_parent_dir_cache_.clear();
+                        }
                         store.feed_slots_->UseSharedDurability();
                     }
                     store.features_ = features;

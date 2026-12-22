@@ -17,6 +17,9 @@ bool EnsureDirectoryPathExists(
     const std::filesystem::path& path,
     bool durable_sync);
 void SyncFilePath(const std::filesystem::path& path);
+// Open the sync descriptor before the first in-place write so writeback
+// errors during the rewrite cannot predate the descriptor's error cursor.
+void RewriteAndSyncFile(const std::filesystem::path& path, const std::function<void()>& rewrite);
 void SyncNativeFilePath(NativeFilePath path, bool inject_failure = false);
 void SyncDirectoryPath(const std::filesystem::path& path);
 // As above, but return false instead of failing when `path` does not exist.

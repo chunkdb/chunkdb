@@ -460,6 +460,11 @@ void ChunkStore::EnsureWalParentDirectoryCached(
         // preparation that failed before its parent was synced, here or in an
         // earlier process: its entry is durable only once that sync is done.
         if (!EnsureDirectoryPathExists(wal_parent_path, durable_sync) && durable_sync) {
+            // An interrupted checkpoint can leave a WAL unlink visible
+            // only in cache. Settle it before shared redo reuses the name.
+            // Empty-chunk collection can remove the directory meanwhile; the
+            // open then fails and prepares a new one.
+            if (shared_durability_log_) (void)SyncDirectoryPathIfPresent(wal_parent_path);
             SyncParentDirectory(wal_parent_path);
         }
         PauseWalDirPrepareForTests();
