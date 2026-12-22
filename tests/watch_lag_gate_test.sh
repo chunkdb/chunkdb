@@ -60,7 +60,7 @@ case "$WATCH_LAG_CASE" in
     resync) resyncs=1 ;;
     counts) after=1 ;;
     wrong-watch) watch=other ;;
-    slow-slot) p50=10; p99=10 ;;
+    slow-slot) p50=25; p99=25 ;;
     wrong-slot) slot=false ;;
 esac
 cat <<JSON

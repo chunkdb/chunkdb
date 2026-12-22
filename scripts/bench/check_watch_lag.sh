@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ "$#" != 4 || ! "${3:-}" =~ ^[1-9][0-9]*$ ]]; then
-    echo 'usage: check_watch_lag.sh CHUNKDB_SERVER_BENCH relaxed|fsync-wal MIN_REQUESTS_PER_SECOND OUTPUT_PREFIX' >&2
+if [[ "$#" -lt 4 || "$#" -gt 5 || ! "${3:-}" =~ ^[1-9][0-9]*$ || ! "${5:-1}" =~ ^[1-9][0-9]*$ ]]; then
+    echo 'usage: check_watch_lag.sh CHUNKDB_SERVER_BENCH relaxed|fsync-wal MIN_REQUESTS_PER_SECOND OUTPUT_PREFIX [REQUEST_RATE]' >&2
     exit 2
 fi
 
@@ -18,9 +18,12 @@ esac
 
 args=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16
       --server-workers 16 --pipeline 1 --durability-mode "$profile" --requests "$requests"
-      --track-write-delivery --system-stats --report-cpu --output json)
-# The slot budget covers the 5 ms frontier interval of native WAL tables.
+      --track-write-delivery --system-stats --report-cpu --log-level error --output json)
+# The slot budget covers the 5 ms frontier interval of native WAL tables and
+# the syncs of the slot record that end each pass.
 if [[ "$profile" == fsync-wal ]]; then args+=(--no-shared-durability-log); fi
+# Without a rate the clients send as fast as they can and share the processor with the server.
+if [[ -n "${5:-}" ]]; then args+=(--request-rate "$5"); fi
 "$bench" "${args[@]}" > "$out.control.json"
 "$bench" "${args[@]}" --watch "$watch" --watch-delivery measure > "$out.watch.json"
 
@@ -33,7 +36,7 @@ summary=$(jq -ce --arg profile "$profile" --argjson requests "$requests" --argjs
             (.throughput_req_s | type == "number" and . > 0));
     $control[0].results[0].throughput_req_s as $baseline |
     .results[0] as $run | $run.watchers[0] as $watch | $watch.write_delivery as $delivery |
-    {profile: $profile, control_req_s: $baseline, throughput_req_s: $run.throughput_req_s,
+    {profile: $profile, request_rate: (.request_rate // 0), control_req_s: $baseline, throughput_req_s: $run.throughput_req_s,
      changes_per_second_during_writes: $delivery.changes_per_second_during_writes,
      changes_after_writes: $delivery.changes_after_writes, matched_changes: $delivery.matched_changes,
      resyncs: $watch.resyncs, send_lag_p50_ms: $delivery.send_lag_p50_ms,
@@ -50,7 +53,7 @@ summary=$(jq -ce --arg profile "$profile" --argjson requests "$requests" --argjs
             (.changes_per_second_during_writes | type == "number" and . >= 0) and
             .send_lag_p50_ms >= 0 and .send_lag_p99_ms >= .send_lag_p50_ms and
             (if $profile == "relaxed" then .send_lag_p50_ms <= 5 and .send_lag_p99_ms <= 20
-             else .send_lag_p50_ms < 10 end)))}
+             else .send_lag_p50_ms < 25 end)))}
 ' "$out.watch.json")
 printf '%s\n' "$summary"
 jq -e '.passed' <<< "$summary" >/dev/null

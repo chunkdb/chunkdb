@@ -2449,10 +2449,20 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                 };
                 const auto run_sequential = [&]<bool Measure, bool Spin>() {
                     const auto gap = std::chrono::milliseconds(args.request_gap_ms);
+                    // A rate is an open schedule: a late request does not move the ones after it.
+                    const auto slot = [&](std::size_t request) {
+                        return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
+                            static_cast<double>(request * args.clients + work.client_id) / static_cast<double>(args.request_rate)));
+                    };
                     std::optional<std::condition_variable_any> pace;
                     std::mutex pace_mutex;
-                    Clock::time_point next_send{};
-                    if (args.request_gap_ms != 0U) pace.emplace();
+                    const auto schedule_start = Clock::now();
+                    Clock::time_point next_send = schedule_start;
+                    if (args.request_gap_ms != 0U || args.request_rate != 0U) pace.emplace();
+                    if (args.request_rate != 0U) next_send += slot(0U);
+                    const auto plan_next = [&](Clock::time_point completed, std::size_t i) {
+                        next_send = args.request_rate != 0U ? schedule_start + slot(i + 1U) : completed + gap;
+                    };
                     [[maybe_unused]] std::size_t quick_replies = 0U;
                     [[maybe_unused]] const auto read_first = [&]([[maybe_unused]] Clock::time_point sent_at,
                         std::optional<Clock::time_point>& first_byte) {
@@ -2471,7 +2481,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                         const bool tagged = args.track_write_delivery && IsWriteRequest(plan.kind);
                         if (tagged) TagWrite(plan, request);
                         const bool track = tagged && audit.has_value();
-                        if (pace && i != 0U) {
+                        if (pace && (i != 0U || args.request_rate != 0U)) {
                             std::unique_lock lock(pace_mutex);
                             (void)pace->wait_until(lock, stop, next_send, [] { return false; });
                             if (stop.stop_requested()) return false;
@@ -2486,7 +2496,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                                 const auto completed = consume(*sample.send_return, plan.expected, plan.kind,
                                     request, track ? sample.sent : std::nullopt);
                                 sample.validated = completed;
-                                if (pace) next_send = completed + gap;
+                                if (pace) plan_next(completed, i);
                                 continue;
                             }
                         }
@@ -2499,7 +2509,7 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
                             read_first(sent_at, first_byte);
                         }
                         const auto completed = consume(sent_at, plan.expected, plan.kind, request, write_started);
-                        if (pace) next_send = completed + gap;
+                        if (pace) plan_next(completed, i);
                     }
                     local_max_in_flight = 1U;
                     return true;
@@ -2936,6 +2946,10 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false)
         throw std::invalid_argument("--request-gap-ms must be between 0 and 86400000");
     if (args.request_gap_ms && (args.pipeline != 1U || args.pipeline_burst || takeover))
         throw std::invalid_argument("--request-gap-ms requires pipeline depth 1, no --pipeline-burst and no takeover");
+    if (args.request_rate > 1000000000U)
+        throw std::invalid_argument("--request-rate must be between 0 and 1000000000");
+    if (args.request_rate && (args.request_gap_ms || args.pipeline != 1U || args.pipeline_burst || takeover))
+        throw std::invalid_argument("--request-rate requires pipeline depth 1, no --request-gap-ms, no --pipeline-burst and no takeover");
     if (args.create_default && args.server_mode != ServerMode::kExternal)
         throw std::invalid_argument("--create-default requires --server-mode external");
     if (args.tls) {
@@ -3128,6 +3142,7 @@ std::string UsageText() {
         << "  --clients <N>                    default: 50\n"
         << "  --pipeline <N>                   default: 1\n"
         << "  --request-gap-ms <N>            pause after each depth-one reply before the next request\n"
+        << "  --request-rate <N>              send N requests/s in all, spread over the clients; 0 sends without a pause\n"
         << "  --request-timing <N>             sample one in N requests (spawn, depth 1)\n"
         << "  --request-timing-fifo            use the shared worker queue for the timing control\n"
         << "  --pipeline-burst                 send up to N requests in one batch, then read replies\n"
@@ -3252,6 +3267,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         }
         if (arg == "--request-gap-ms") {
             args.request_gap_ms = ParseSize(require_value("--request-gap-ms"), "--request-gap-ms", 0U);
+            continue;
+        }
+        if (arg == "--request-rate") {
+            args.request_rate = ParseSize(require_value("--request-rate"), "--request-rate", 0U);
             continue;
         }
         if (arg == "--request-timing") {
@@ -3529,6 +3548,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.report_cpu = args.report_cpu;
     report.idle_connections = args.idle_connections;
     report.request_gap_ms = args.request_gap_ms;
+    report.request_rate = args.request_rate;
     report.tls = args.tls;
     if (!args.watch_table.empty()) {
         report.watch = args.watch_table;
@@ -3773,6 +3793,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
         << " seed=" << report.seed
         << " keepalive=on\n";
     if (report.request_gap_ms) out << "request_gap_ms=" << report.request_gap_ms << "\n";
+    if (report.request_rate) out << "request_rate=" << report.request_rate << "\n";
     if (!report.durability_mode.empty()) {
         out << "durability_mode=" << report.durability_mode << "\n";
     }
@@ -3917,6 +3938,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     out << "\"active_clients\":" << report.active_clients << ",";
     out << "\"pipeline\":" << report.pipeline << ",";
     if (report.request_gap_ms) out << "\"request_gap_ms\":" << report.request_gap_ms << ",";
+    if (report.request_rate) out << "\"request_rate\":" << report.request_rate << ",";
     if (report.tls) out << "\"tls_version\":\"1.3\",";
     if (report.pipeline_burst) out << "\"pipeline_burst\":true,";
     if (report.request_timing_every) out << "\"request_timing_every\":" << report.request_timing_every << ",";
