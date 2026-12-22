@@ -1929,7 +1929,8 @@ void TestReplicationCatchUpResumesTables(const std::string& binary) {
         CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
         SessionState session;
         assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
-        assert(engine.Execute(session, "CREATE TABLE extra (label text(1000)) CHUNK 16 x 16\r\n") == "+OK\r\n");
+        const auto created = engine.Execute(session, "CREATE TABLE extra (n u8 DEFAULT 0, label text(1000)) CHUNK 16 x 16\r\n");
+        if (created != "+OK\r\n") throw std::runtime_error(created);
         // Hexadecimal noise keeps the files large even if they are compressed.
         std::mt19937_64 random(7U);
         constexpr std::string_view digits = "0123456789abcdef";
