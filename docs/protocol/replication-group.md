@@ -69,7 +69,7 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, could not claim the chunks within the wait limit, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit exceeds 20 MiB. |
 | `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot, user and grant statement, or this member failed and needs a restart. |
 | `INVALID_ARGUMENT reason=table_grants` | Not applied. A user has a grant on the table of `DROP TABLE`, and the group cannot take it away. |

@@ -4,6 +4,7 @@
 |---|---|
 | `.chunkdb.initialized` | `CKID`, value `1:u64`, CRC32 over the first 12 bytes |
 | `chunkdb.version` | `CKVR`, nonzero exclusive reserved ceiling `u64`, CRC32 over the first 12 bytes |
+| `chunkdb.position` | `CKPO`, revision `u64`, CRC32 over the first 12 bytes. Only in a group with synchronous writes: the last revision of a table change, a collection or a compaction, which no chunk holds |
 | `chunkdb.snapshot` | `CKSG`, generation `u64`, CRC32 over the first 12 bytes |
 
 Clock reservations sync their complete record and directory entry before tokens are issued; first initialization publishes the clock before the initialized marker.

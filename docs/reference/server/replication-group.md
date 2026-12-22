@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed members serve reads from a durable directory cut. Before election admission they can fetch committed catalog and table changes at startup and continue catching up while running. With elections they choose a leader and change voting membership. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH, FLUSH WAL and BACKUP are refused too. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
+Managed members serve reads from a durable directory cut. Before election admission they can fetch committed catalog and table changes at startup and continue catching up while running. With elections they choose a leader and change voting membership. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH and FLUSH WAL are refused too. BACKUP is refused in both cases. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
 
 ## Bootstrap a group
 
@@ -105,13 +105,15 @@ Create the indexes, users and grants before bootstrapping the group, and drop fe
 chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-password-file ./peer-password --replication-sync-writes on
 ```
 
-The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
+The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. A group has no online backup and no way back to standalone tables, so take a [backup](backup-and-restore.md) of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
 
 Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
 
 Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away.
 
 A member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps shows `needs_snapshot` in the leader's `progress`. It then takes a copy of the leader's directory by itself. Leave space for a second copy of the tables on both servers. The member serves its old cut during the transfer, closes its tables to switch, and follows the log again. A retention bound above the volume of writes during one such transfer avoids a second round.
+
+`COMPACT TOMBSTONES` and changes of a table close that table on every member, one after another. Other tables go on. A second statement of this kind waits for the first one up to `--replication-quorum-timeout-ms` and then gets `no_quorum`.
 
 A member whose disk is slower than the writes holds up the group if the majority needs it. Watch `applied_index` and `applied_durable_index` against `commit_index`.
 

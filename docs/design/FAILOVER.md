@@ -79,7 +79,7 @@ A peer session checks the login, the roster, the genesis digest and the identity
 ### Membership changes
 
 `ALTER REPLICATION GROUP ADD MEMBER` and `REMOVE MEMBER` first commit a joint configuration of old and new voters, then the final one. Each member uses the newest configuration in its own log, committed or not.
-A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind. A removed member cannot return under the same identity. If the leader is removed, it steps down when the change commits.
+A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. A removed member cannot return under the same identity. If the leader is removed, it steps down when the change commits.
 
 ### What a failure does
 
@@ -107,4 +107,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers renames, `SWAP TABLES`, index, slot, user, grant, migration and restore statements with `replication_fenced`. A rename and a grant change the users file, whose digest every election record repeats and every member must match, so they need an entry that moves both together. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. A `DROP TABLE` of a table with its own grants is refused with `table_grants`, because a later table of the name would inherit them.
+A group with synchronous writes answers renames, `SWAP TABLES`, index, slot, user, grant, migration, backup and restore statements with `replication_fenced`. A rename and a grant change the users file, whose digest every election record repeats and every member must match, so they need an entry that moves both together. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, but a backup of a member names its membership, and a restore refuses that. A `DROP TABLE` of a table with its own grants is refused with `table_grants`, because a later table of the name would inherit them.

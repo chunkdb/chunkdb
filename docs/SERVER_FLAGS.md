@@ -16,7 +16,7 @@ Numeric flags take decimal digits. Values must be positive unless a row permits 
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms per [handshake or input phase](protocol/transport-and-greeting.md), input credit wait or period without [reply progress](protocol/deadlines.md). |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
-| `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Statements of replication group peers go first and do not count against it. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
+| `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Statements of replication group peers have their own workers and do not count against it. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
 | `--max-handshakes-per-ip` | `64` | Concurrent connections from an IPv4 address or IPv6 /64 that have yet to authenticate. Excess connections close, with a BUSY reply on a plaintext listener. `0` disables the limit. |
 | `--max-line-bytes` | `65536` | Request and frame header line limit including the terminator. Before authentication those lines and the `client_name` payload take at most 8192 bytes, or this limit when smaller. Other parameter payloads have their own bounds. |
 | `--max-unparsed-parameter-bytes` | `1048576` | Payload bytes drained after a statement cannot parse or its parameter types cannot resolve; excess closes with PROTOCOL. |
@@ -68,7 +68,7 @@ A successful login from a source address clears the failures of its own user nam
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
 | `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer password file. Excludes pinned catch-up. |
 | `--replication-sync-writes` | `off` | Set to `on` to take writes on the elected leader and acknowledge them once a majority has them durable. Requires elections. The first start with it changes the directory for good, and later starts need only elections. |
-| `--replication-quorum-timeout-ms` | 5000 | The longest wait of a synchronous write for its chunks, and then for the majority, from 100 to 60000 milliseconds. |
+| `--replication-quorum-timeout-ms` | 5000 | The longest wait of a synchronous write for its chunks, and then for the majority, and of a table change for another one, from 100 to 60000 milliseconds. |
 | `--replication-log-retain-bytes` | 268435456 | Payload of applied log entries kept in memory and on disk for members that are away, at least 1048576. A member that missed more takes a copy of the leader's directory. The leader keeps up to twice this while another member reads one. |
 | `--replication-catch-up-from` | unset | Fetch committed catalog and table changes or a snapshot from this roster member before serving reads. Supply with the catch-up term and peer password file. |
 | `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |

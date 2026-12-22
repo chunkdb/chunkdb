@@ -37,6 +37,7 @@ data_dir/
     table.manifest                    identity, geometry, options, schema history
     chunkdb.native-wal.pending        decided conversion to native WAL, until it completes
     chunkdb.version                   reserved revision ceiling
+    chunkdb.position                  last revision without a chunk, replication groups only
     chunkdb.snapshot                  checked writer-session crash fence
     chunkdb.snapshot.live             volatile mapped artifact generation
     chunkdb.snapshot.changes          volatile coordinate change ring
