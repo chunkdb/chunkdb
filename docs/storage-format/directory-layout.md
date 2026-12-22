@@ -25,6 +25,7 @@ data_dir/
   .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
   .chunkdb.lock/replication.stage/    incoming files and parked tables during guarded installation
   .chunkdb.lock/replication.trees/    received table trees until their installation
+  .chunkdb.lock/replication.copies/   private copies of the leader's tables for other members, removed at startup
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog

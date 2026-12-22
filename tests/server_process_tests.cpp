@@ -1558,6 +1558,7 @@ void TestSynchronousWrites(const std::string& binary) {
             SessionState session;
             assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
             assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
+            assert(engine.Execute(session, "CREATE TABLE large (n u32) CHUNK 128 x 128\r\n") == "+OK\r\n");
         }
         const auto users = test::MakeUsers(seed, "admin", "secret");
         for (const auto* id : names) {
@@ -1583,7 +1584,7 @@ void TestSynchronousWrites(const std::string& binary) {
         }
         const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
             "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-sync-writes", "on", "--replication-log-retain-bytes", "4096",
+            "--replication-sync-writes", "on", "--replication-log-retain-bytes", "1048576",
             "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
             "--replication-peer-ca-file", cert.string()};
         servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
@@ -1650,11 +1651,21 @@ void TestSynchronousWrites(const std::string& binary) {
     relays[first].clear();
     check(leader(), 100U);
     write(200U);
+    // More than the log retains: each statement rewrites a chunk of 64 KiB.
+    {
+        auto client = connect(leader());
+        for (unsigned int n = 1U; n <= 24U; ++n) {
+            const auto line = "SET BLOCKS 0 0 TO 127 127 IN large n = pos_x + " + std::to_string(1000U * n) +
+                " WHERE NOT EXISTS OR n >= 0";
+            while (client->Command(line).type != '%') client = connect(leader());
+        }
+    }
     // A barrier makes the tables durable, and then the log can drop entries.
     const auto second = leader();
     assert(second != first && connect(second)->Command("FLUSH WAL").value == "OK");
     start(first, false);
     for (std::size_t i = 0; i < names.size(); ++i) check(i, 200U);
+    ExpectSameReply(connect(first)->Command("GET BLOCK 127 127 FROM large"), {'*', "1", {{':', "24127", {}}}});
     write(300U);
     for (std::size_t i = 0; i < names.size(); ++i) check(i, 300U);
 

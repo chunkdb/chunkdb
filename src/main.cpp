@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--replication-quorum-timeout-ms") {
                 write_options.quorum_timeout = std::chrono::milliseconds(number(100U, 60000U));
             } else if (arg == "--replication-log-retain-bytes") {
-                write_options.retain_bytes = number(16U * 1024U * 1024U);
+                write_options.retain_bytes = number(1024U * 1024U);
             } else if (arg == "--replication-catch-up-from") {
                 catch_up.source = require_value("--replication-catch-up-from");
                 chunkdb::RequireValidTableName(catch_up.source);

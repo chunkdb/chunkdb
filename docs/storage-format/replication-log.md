@@ -16,11 +16,11 @@ A member with [synchronous writes](../reference/server/replication-group.md#take
 | 6 | The base record |
 | 7 | CRC32 of every preceding byte (`u32`) |
 
-Without the flag the base record is the entry at the base, as in version 3. With the flag it is an [election record](replication-membership.md#election-catalog-records) that holds the voter configuration at the base, and the entry itself is gone.
+Without the flag the base record is the entry at the base, as in version 3. With the flag it is an [election record](replication-membership.md#election-catalog-records) that holds the voter configuration at the base, and the entry itself is gone. A directory copy from the leader installs such a base with a new, empty segment.
 
 ## Segments
 
-`chunkdb.replication.segments/segment-<16 hex digits>` files are numbered from 1 without gaps. Each begins with `CKRS`, version `1` (`u16`), reserved zero (`u16`), the directory ID (16 bytes), the membership digest (32 bytes), its number (`u64`), the index that precedes its first batch (`u64`) and a CRC32 (`u32`). Batches follow until the file has about 16 MiB. A larger batch still goes into one segment.
+`chunkdb.replication.segments/segment-<16 hex digits>` files are numbered without gaps from the first one that the header names. Each begins with `CKRS`, version `1` (`u16`), reserved zero (`u16`), the directory ID (16 bytes), the membership digest (32 bytes), its number (`u64`), the index that precedes its first batch (`u64`) and a CRC32 (`u32`). Batches follow until the file has about 16 MiB. A larger batch still goes into one segment.
 
 | Order | Batch field |
 |---|---|
@@ -43,7 +43,24 @@ A write entry begins with `CKMW`, version `1` (`u16`) and reserved zero (`u16`).
 
 The commit comes first, then each table with its chunks. Tables ascend by epoch and chunks by coordinate. The preceding revision is 0 for a chunk without content. An entry has at most 20 MiB and 512 tables.
 
-The prefix digest of a write entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
+## Maintenance entries
+
+An entry that changes only what a table remembers about deleted chunks begins with `CKMX`, version `1` (`u16`) and reserved zero (`u16`).
+
+| Order | Field |
+|---|---|
+| 1 | Table epoch (16 bytes) |
+| 2 | Revision (`u64`), nonzero |
+| 3 | Compaction bound (`u64`), or 0 for a collection |
+| 4 | Collected chunk count (`u32`, at most 1,024), 0 for a compaction |
+| 5 | Table name (text) |
+| 6 | Collected chunks, each with coordinates (three `i64`), the version of its deletion (`u64`) and its commit time (`u64`) |
+
+Chunks ascend by coordinate. Each one after the first takes the next revision. A compaction drops the tombstones below its bound, as `COMPACT TOMBSTONES` does, and always raises the deletion floor of the table to one less than the bound.
+
+## Prefix digest
+
+The prefix digest of a write or maintenance entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
 
 ## Applied position
 

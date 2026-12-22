@@ -103,7 +103,7 @@ Keep majorities of both rosters reachable during the transition. Removing a lead
 
 ## Take writes with a quorum
 
-Create the tables, indexes and users before bootstrapping the group, and drop feed slots. Later changes to them are refused. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
+Create the tables, indexes and users before bootstrapping the group, and drop feed slots. Later changes to them are refused: members keep the same content in different files, and the log has no entry yet that describes such a change without naming files. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
 
 ```sh
 chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-password-file ./peer-password --replication-sync-writes on
@@ -111,9 +111,13 @@ chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-c
 
 The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
 
-Send writes to the leader. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
+Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES` too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
 
-Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away. `needs_snapshot` in the leader's `progress` marks a member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps.
+Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away.
+
+A member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps shows `needs_snapshot` in the leader's `progress`. It then takes a copy of the leader's directory by itself. Leave space for a second copy of the tables on both servers. The member serves its old cut during the transfer, closes its tables to switch, and follows the log again. A retention bound above the volume of writes during one such transfer avoids a second round.
+
+A member whose disk is slower than the writes holds up the group if the majority needs it. Watch `applied_index` and `applied_durable_index` against `commit_index`.
 
 ## Inspect membership
 

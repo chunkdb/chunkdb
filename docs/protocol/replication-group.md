@@ -45,15 +45,15 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes and `COMPACT TOMBSTONES` need the leader and a session that logged in during its term.
 
 | Error | Meaning |
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, or could not claim the chunks within the wait limit. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, could not claim the chunks within the wait limit, or found an undecided write on the table of `COMPACT TOMBSTONES`. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit exceeds 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every `CREATE`, `ALTER`, `RENAME`, `SWAP`, `DROP`, index and user statement, or this member failed and needs a restart. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |
@@ -87,11 +87,13 @@ Send these statements only on admitted election connections. The numbers are uns
 
 A leader sends SNAPSHOT after a refusal shows that the peer ends below the leader's compacted base or conflicts there. The payload is then the record at the named position itself, and the preceding prefix is the digest just before it. A receiver that already holds the position treats the statement as a heartbeat. Otherwise it checks the record against the prefix, its applied catalog and its committed configuration, makes the base durable and reports a match. It refuses a base at or below its committed index, above the advertised commit index, or without a voter or retirement that it has committed. A catalog or table entry is never sent this way. If one lies at the base or above it, the leader names its last committed election record instead.
 
-A receiver whose applied catalog differs from the record refuses the statement and needs the leader's directory. It opens another peer session to the leader and [fetches a snapshot](#fetch-a-snapshot) at the named position or above.
+A leader with synchronous writes sends SNAPSHOT to a peer in the same mode that misses entries below its base. The record then states only the voter configuration at that position, since the entry there can be a write, and the preceding prefix repeats the prefix. The receiver never installs it from this statement.
 
-A member with synchronous writes sends ENTRIES instead of ENTRY. The parameter is one checked [batch](../storage-format/replication-log.md#segments) that follows the named position, with up to 1 MiB of entries or a single larger one. The receiver syncs the whole batch before it reports a match. It refuses a write entry unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`.
+A receiver in that mode, or one whose applied catalog differs from the record, refuses the statement and needs the leader's directory. It opens another peer session to the leader and [fetches a snapshot](#fetch-a-snapshot) at the named position or above.
 
-Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+A member with synchronous writes sends ENTRIES instead of ENTRY. The parameter is one checked [batch](../storage-format/replication-log.md#segments) that follows the named position, with up to 1 MiB of entries or a single larger one. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. It refuses a [write or maintenance entry](../storage-format/replication-log.md) unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
+
+Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. A member with synchronous writes does so for every position that it does not hold. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
 ## Fetch committed log entries
 
@@ -136,6 +138,8 @@ The receiver checks the common digest, lengths, offsets, group, genesis, roster 
 
 During elections, send the leader's current term. The snapshot then ends at the leader's last committed election record and carries the users and catalog that the record names. The receiver installs it only while it still follows that leader in that term and its own committed index is lower. No further exchange with the leader is needed. [Managed directory log durability](../durability/replication-group.md)
 
+A leader with synchronous writes serves a private copy of its directory at one applied index. While it makes that copy, the reply has only `state` equal to `preparing`, `commit_term` and `commit_index`. Repeat the request at offset zero after a second, also on another connection. In a `snapshot` reply `commit_index` is then the index of the copy. One copy serves every peer until ten minutes pass without a request or the term ends.
+
 ## Fetch a table tree
 
 A table entry and a snapshot name their tables by a [tree digest](../storage-format/replication-membership.md#guarded-directory-installation). Request the tree in pieces on an admitted connection.
@@ -148,6 +152,6 @@ The digest is 64 lowercase hexadecimal digits. Without `FILE` the piece comes fr
 
 Every reply is a map with bulk-string `state` and unsigned `commit_term` and `commit_index`. State `tree` adds the unsigned `offset` and the binary bulk strings `sha256` and `data`. The digest covers this piece alone. State `no_tree` means that the source holds other tables now. Read its log or snapshot again to learn the new tree. A position outside the tree receives `INVALID_ARGUMENT`.
 
-Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. A source without election service refuses that session with `duplicate_peer` until it has closed the lost one, so repeat the HELLO within the deadline. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The serving member reads each piece from its live files and keeps no copy for the receiver.
+Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. A source without election service refuses that session with `duplicate_peer` until it has closed the lost one, so repeat the HELLO within the deadline. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The serving member reads each piece from its live files and keeps no copy for the receiver. A leader with synchronous writes serves the tree of its latest directory copy instead.
 
 A source serves only the tree of its current applied cut. When a received log suffix has several table entries, only the tree of the last one is needed. The earlier digests link the history.

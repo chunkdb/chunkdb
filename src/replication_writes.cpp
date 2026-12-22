@@ -18,6 +18,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "file_permissions.hpp"
 #include "replication_group.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
@@ -901,8 +902,11 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
     try {
         const auto& root = catalog_.data_dir();
         const auto& membership = catalog_.replication_group()->membership.value();
-        const auto copy = std::make_shared<DirectoryCopy>(root / ".chunkdb.lock" / kCopiesName / StoreIdHex(NewStoreId()));
-        (void)EnsureDirectoryPathExists(copy->directory, /*durable_sync=*/false);
+        const auto copies = root / ".chunkdb.lock" / kCopiesName;
+        (void)EnsureDirectoryPathExists(copies, /*durable_sync=*/false);
+        const auto copy = std::make_shared<DirectoryCopy>(copies / StoreIdHex(NewStoreId()));
+        // It holds the users of this directory too.
+        if (!CreateOwnerOnlyDirectory(copy->directory)) throw std::runtime_error("the directory copy already exists");
         std::optional<DirectoryLogSnapshot> boundary;
         RetainedCommits commits;
         {

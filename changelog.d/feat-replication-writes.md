@@ -1,3 +1,6 @@
 - Take writes on the elected leader of a replication group with `--replication-sync-writes on` and acknowledge them only after a majority of voters has them durable (#155)
-- Apply single writes, transactions over several tables, conditions, messages, tags, request IDs and expiry on every member from one log, with the same epochs, revisions and feed events (#155)
+- Apply single writes, area writes, `SET CHUNKS`, transactions over several tables, conditions, messages, tags, request IDs and expiry on every member from one log, with the same epochs, revisions and feed events (#155)
+- Collect empty chunks and run `COMPACT TOMBSTONES` on every member of such a group through its log (#155)
+- Bring a member that missed more than the retained log up to date with a copy of the leader's directory while the group takes writes (#155)
+- Bound the entries a slow member holds in memory and on disk, and keep heartbeats going while a large entry is on its way (#155)
 - Store the replication log of such a group in append-only segments, so that concurrent writes share one sync and one network round (#155)

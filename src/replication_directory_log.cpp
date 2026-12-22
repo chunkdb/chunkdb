@@ -271,7 +271,8 @@ void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const
     const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const {
     RequireUsable();
     ReplicationDirectoryLog staged(stage / kReplicationDirectoryLogName, directory_, membership);
-    if ((segments_ != nullptr) != (received && received->covered) || !confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
+    const bool covers = received != nullptr && received->covered.has_value();
+    if (segmented() != covers || !confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
         InvalidLog("installation requires a confirmed local membership");
     staged.inventory_digest_ = inventory;
     if (segments_) {
