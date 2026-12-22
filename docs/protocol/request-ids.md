@@ -19,7 +19,7 @@ A write with an ID that changes no value still commits a new chunk revision.
 BEGIN ID covers the text of BEGIN and every statement up to COMMIT, in order, including statements that failed. PING and the session controls are left out.
 Send the whole transaction again. Its statements run in a private view and their replies show current data. COMMIT compares the statements and returns the first result without writing, also when a statement of the repeat reported a conflict or a missing table.
 COMMIT of a transaction with an ID returns the `txn` and `versions` map for one table as for several. A transaction that stages no write returns null and leaves its ID free.
-A write inside a transaction takes no ID of its own.
+A write inside a transaction takes no ID of its own. [Area writes and SET CHUNKS](area-writes.md) take none anywhere, because their reply is more than the retained revision: run them after BEGIN ID.
 If a statement never ran, because of a rate limit, a full budget or a timeout in the queue, COMMIT returns `INVALID_ARGUMENT reason=id_transcript` and writes nothing. Send the whole transaction again with the same ID.
 
 ## Look up a result

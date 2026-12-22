@@ -35,7 +35,7 @@ struct TxnGroupEdit {
 // Borrowed under a complete, epoch-ordered catalog lease cohort.
 struct TxnGroupTable {
     ChunkStore* store;
-    // Null only with `edit`.
+    // Null only with `edit` or `statement`.
     TxnSnapshot* snapshot;
     std::string name;
     std::vector<ChunkCoord> reads;
@@ -45,6 +45,9 @@ struct TxnGroupTable {
     bool writer = false;
     bool publishes_message = false;
     TxnGroupEdit* edit = nullptr;
+    // A standalone statement over the chunks that `writes` names, whose states
+    // it makes under the locks. Only a managed commit takes one.
+    const ChunkStore::StatementGroup* statement = nullptr;
     // APPLY only: the source's revision and commit time of this table.
     std::uint64_t source_revision = 0U;
     std::uint64_t source_time_ms = 0U;

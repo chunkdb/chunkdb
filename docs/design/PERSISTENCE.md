@@ -33,6 +33,7 @@ FLUSH WAL serializes concurrent barriers, flushes pending batches, and syncs tra
 It writes pending batches without a sync and syncs them with the other tracked files, from up to 16 threads.
 Above 65,536 tracked entries, files are tracked by their large-chunk directory, and every file in it is synced.
 Above 65,536 such directories, every file and directory of the table is synced.
+The first explicit barrier on a reopened store does the same, because the list of files an earlier store left unsynced is lost in a process crash or a failed reopen. A complete handover from the previous store or a first slot pass replaces this sweep.
 The barrier drains its tracked set and sets the durability floor under the checkpoint publication lock, then releases the lock before syncing, except on Windows.
 A publication before the drain left its unsynced artifacts in the drained set.
 A later one sees the floor and syncs its replacement before removing or replacing a WAL.
@@ -41,7 +42,7 @@ Before acknowledging a barrier or persisting a slot frontier, the pass waits for
 Writes acknowledged after it started may require the next barrier.
 A failed sync fences the table and reports an unknown barrier outcome. An error before the sync leaves the tracking set eligible for retry while the table is healthy.
 File and directory path syncs identify the opened object by its native file ID, including through archive links. Each table tracks active syncs under a short mutex and waits for a device sync only when the native ID matches. The barrier still syncs independent files in parallel.
-A clean shutdown attempts barrier work on writable tables and logs failure.
+A clean shutdown attempts barrier work on writable tables and logs failure. It syncs what its own stores wrote and leaves a pending first sweep to the next open.
 After a crash, a new process's barrier cannot recover acknowledged writes already lost by that crash.
 
 ## Commit decisions and failures

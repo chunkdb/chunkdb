@@ -1,0 +1,1 @@
+- Add SET and DELETE over AREA, AREA AROUND and BLOCKS with WHERE and RETURNING, and SET CHUNKS with per-chunk IF VERSION or IF ABSENT. They also run inside transactions. Outside one each statement commits its changes together, reports changed chunk and block counts and new versions, and publishes one change at a shared revision. HELLO advertises `area_writes` (#145)

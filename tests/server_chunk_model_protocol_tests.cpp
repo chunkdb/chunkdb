@@ -83,6 +83,58 @@ void Area(bool tls, unsigned dims) {
     assert(Number(empty.items[0]) == 1U && empty.items[1].items.empty());
 }
 
+void GroupWrites(bool tls, unsigned dims) {
+    Harness harness(tls);
+    auto client = harness.Connect();
+    Create(*client, dims);
+    const auto left = Coordinates(dims, -1), right = Coordinates(dims, 0);
+    const auto first = Number(client->Command("SET BLOCK " + left + " IN t n=5,label='left'"));
+    const auto other = Number(client->Command("SET BLOCK " + right + " IN t n=7,label='right'"));
+    const auto a = client->Command("GET CHUNK " + left + " FROM t").value;
+    const auto b = client->Command("GET CHUNK " + right + " FROM t").value;
+    const auto frame = [](const std::string& value) {
+        return "$" + std::to_string(value.size()) + "\r\n" + value + "\r\n";
+    };
+    const auto put = [&](const std::string& condition, const std::string& second) {
+        client->Send("SET CHUNKS IN t (" + right + " $2 " + condition + "), (" + left + " $1 IF VERSION " +
+            std::to_string(first) + ")\r\n" + frame(b) + frame(second) + "PING\r\n");
+        auto reply = client->Read();
+        assert(client->Read().value == "PONG");
+        return reply;
+    };
+    const auto failed = put("IF ABSENT", a);
+    assert(failed.type == '-' && failed.value.find("VERSION_MISMATCH reason=if_absent chunk=" +
+        std::string(dims == 3U ? "0,0,0" : "0,0") + " current=" + std::to_string(other)) != std::string::npos);
+    assert(put("IF VERSION 0", a).value.find("reason=if_version") != std::string::npos);
+    assert(put("IF VERSION " + std::to_string(other), "broken").type == '-');
+    assert(client->Command("GET CHUNK " + left + " FROM t").value == a);
+    assert(client->Command("GET CHUNK " + right + " FROM t").value == b);
+    const auto swapped = put("IF VERSION " + std::to_string(other), a);
+    assert(Number(Field(swapped, "chunks")) == 2U && Number(Field(swapped, "blocks")) == 4U);
+    const auto& versions = Field(swapped, "versions").items;
+    assert(versions.size() == 2U && versions[0].items.size() == dims + 1U);
+    const auto revision = Number(versions[0].items[dims]);
+    assert(revision > other && Number(versions[1].items[dims]) == revision);
+    for (unsigned axis = 0U; axis < dims; ++axis)
+        assert(versions[0].items[axis].value == "-1" && versions[1].items[axis].value == "0");
+    const auto updated = Parse(client->Command("GET CHUNK " + left + " FROM t").value).header;
+    assert(updated.chunk_version == revision && updated.commit_time_ms != 0U);
+    assert(Parse(client->Command("GET CHUNK " + right + " FROM t").value).header.commit_time_ms == updated.commit_time_ms);
+    const auto selection = "BLOCKS " + Coordinates(dims, -2) + " TO " + Coordinates(dims, 1);
+    std::string increment(8U, '\0');
+    increment[0] = 2;
+    client->Send("SET " + selection + " IN t n=n+$2 WHERE label=$1 RETURNING n,label\r\n" +
+        frame("right") + frame(increment));
+    const auto changed = client->Read();
+    assert(Number(Field(changed, "chunks")) == 1U && Number(Field(changed, "blocks")) == 1U);
+    const auto& rows = Field(changed, "rows").items;
+    assert(rows.size() == 1U && rows[0].items.size() == dims + 2U);
+    assert(rows[0].items[0].value == "-2" && Number(rows[0].items[dims]) == 9U && rows[0].items.back().value == "right");
+    client->Send("DELETE " + selection + " FROM t WHERE n=$1 RETURNING OLD n\r\n" + frame(std::string(1U, 5) + std::string(7U, '\0')));
+    const auto removed = client->Read();
+    assert(Number(Field(removed, "blocks")) == 1U && Field(removed, "rows").items[0].items[0].value == "1");
+}
+
 void Put(Bytes& bytes, std::size_t at, std::uint64_t value, unsigned width) {
     for (unsigned i = 0; i < width; ++i) bytes[at + i] = static_cast<std::uint8_t>(value >> (i * 8U));
 }
@@ -356,6 +408,7 @@ int main(int argc, char** argv) {
                 catch (const std::exception& error) { std::cerr << "FAILED " << label << ": " << error.what() << std::endl; }
             };
             run("area", Area); run("unknown-sections", UnknownSections); run("scan", Scan);
+            run("group-writes", GroupWrites);
             run("scan-then-watch", ScanThenWatch);
         }
     }

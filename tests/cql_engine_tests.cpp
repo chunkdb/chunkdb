@@ -360,6 +360,7 @@ void TestHello() {
         "slot_members",
         "block_batches",
         "secondary_indexes",
+        "area_writes",
         "block_value_lookup",
         "failover",
         "feed_transactions",

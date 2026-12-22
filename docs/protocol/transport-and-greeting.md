@@ -9,8 +9,8 @@ A PROXY protocol v2 header and the TLS handshake each have their own `--client-i
 For the PROXY header and the TLS handshake, the server checks the phase deadline before processing its bytes, including the last bytes needed to finish the phase; the greeting deadline is checked after the bytes that arrived are parsed.
 Until authentication succeeds, HELLO, AUTH and all their parameter frames must arrive within `--client-io-timeout-ms` of that start. An unfinished greeting receives `PROTOCOL reason=hello_timeout` before the connection closes if the server can send a reply.
 After authentication, each request line must arrive within `--client-io-timeout-ms` of its first byte, each frame header within it of the end of the line or of the previous frame, and each frame body, kept or drained, within it of the end of its header. A stalled line closes the connection. A frame that misses its deadline receives `PROTOCOL reason=parameter_timeout` before the connection closes.
-The server checks the frame deadline before decoding buffered or newly readable bytes that could finish the frame.
-Waiting for the server's input credit does not count: a request's frame deadline starts again when the credit is granted, and a wait longer than `--client-io-timeout-ms` receives `BUSY reason=input_budget` and the connection closes.
+The server checks each line and frame deadline before consuming buffered or newly readable bytes.
+The frame deadline restarts when the server grants input credit. If the wait reaches `--client-io-timeout-ms`, the server replies with `BUSY reason=input_budget` and closes the connection even if credit has since become available.
 Before authentication a request does not wait for input credit: each kept frame is charged the length its header gives when the header arrives, and a frame the server's login input credit cannot hold receives `BUSY reason=input_budget` and the connection closes.
 
 The first line must be HELLO 3. The closing reasons for an unsupported version, an early statement or AUTH without a pending SCRAM exchange are listed under [Connection-closing replies](connection-closing-replies.md#connection-closing-replies).
@@ -51,7 +51,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `max_line_bytes` | Configured request-line limit. |
 | `max_parameters` | 65535. |
 | `max_area_chunks` | Configured requested cells per area or page; default 4096. |
-| `max_response_bytes` | Configured reply byte limit for GET AREA, all GET BLOCKS forms, AGGREGATE and replies with RETURNING rows. Default 67108864. |
+| `max_response_bytes` | Configured reply byte limit for GET AREA, all GET BLOCKS forms, AGGREGATE, area writes, SET CHUNKS and replies with RETURNING rows. Default 67108864. |
 | `max_scan_limit` | 1024. |
 | `server_signature` | Bulk SCRAM `v=<signature>`, or null without authentication. |
 | `connection_id` | Nonzero unsigned process-local connection identifier. |

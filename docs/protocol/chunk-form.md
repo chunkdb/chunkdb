@@ -32,6 +32,7 @@ Scalar value bytes use the [parameter encodings above](parameters.md); null valu
 
 Read clients validate the complete directory and may retain unknown sections or fixed types as opaque data.
 SET CHUNK refuses unknown sections and section 7, and requires exactly the current schema and requested projection.
+[SET CHUNKS](area-writes.md) checks each form the same way and requires full forms for all destinations.
 A full write replaces both domains; a projected write preserves chunk metadata and unnamed continuing block values.
 The server ignores supplied producing version and time and assigns its own committed identity.
 SCHEMA_MISMATCH reports a different supplied schema revision.

@@ -61,6 +61,36 @@ cql::Literal ValueOf(const std::string& literal) {
     return set.values[0].value;
 }
 
+void TestGroupWrites() {
+    const auto area = Get<cql::WriteArea>(
+        "SET AREA AROUND -1 2 3 RADIUS 4 IN t v=v+$2, n=pos_z WHERE v>$1 RETURNING NEW v TAG $3", 3);
+    assert(area.table == "t" && area.dims == 3U && area.around && area.z0 == 3 && area.radius == 4);
+    assert(!area.blocks && !area.remove && area.expressions->condition && area.expressions->assignments.size() == 2U);
+    assert(area.returning->new_values && area.tag.index == 3U);
+    const auto blocks = Get<cql::WriteArea>("DELETE BLOCKS -2 3 TO 1 4 FROM t WHERE EXISTS RETURNING OLD *");
+    assert(blocks.remove && blocks.blocks && blocks.dims == 2U && blocks.x0 == -2 && blocks.y1 == 4);
+    assert(blocks.expressions->condition && !blocks.returning->new_values);
+    assert(Get<cql::WriteArea>("SET BLOCKS 1 2 TO 3 4 IN t n=1 WHERE NOT EXISTS").blocks);
+    assert(Get<cql::WriteArea>("DELETE AREA 0 0 TO 3 4 FROM t").remove);
+    const auto batch = Get<cql::SetChunks>(
+        "SET CHUNKS IN t (1 0 -1 $2 IF ABSENT), (0 0 0 $1 IF VERSION 18446744073709551615), (2 3 4 $3) TAG $4", 4);
+    assert(batch.dims == 3U && batch.chunks.size() == 3U && batch.tag.index == 4U);
+    assert(batch.chunks[0].coord.z == -1 && batch.chunks[0].state.index == 2U && batch.chunks[0].if_absent);
+    assert(batch.chunks[1].if_version == UINT64_MAX && !batch.chunks[2].if_version);
+    ExpectError("SET BLOCKS 1 1 TO 2 2 2 IN t n=1", "different dimensions");
+    ExpectError("SET AREA 0 0 TO 0 1 IN t n=1 IF VERSION 1", "expected the end");
+    ExpectError("SET AREA 0 0 TO 0 1 IN t n=n+1 WHERE n=1 RETURNING n ID $1", "take no ID");
+    ExpectError("DELETE BLOCKS 0 0 TO 1 1 FROM t TAG $1 ID $2", "take no ID");
+    ExpectError("SET CHUNKS IN t (1 2 $1) ID $2", "take no ID");
+    ExpectError("DELETE AREA 0 0 TO 1 1 FROM t RETURNING NEW *", "only OLD");
+    ExpectError("DELETE BLOCKS 0 0 TO 1 1 FROM t WHERE EXISTS WHERE EXISTS", "expected the end");
+    ExpectError("SET CHUNKS IN t (1 2 $1), (3 4 5 $2)", "different dimensions");
+    ExpectError("SET CHUNKS IN t (1 2 NULL)", "parameter");
+    ExpectError("SET CHUNKS IN t (1 2 $1 IF ABSENT IF VERSION 2)", "expected )");
+    ExpectError("SET CHUNKS IN t (1 2 $2)", "without gaps");
+    ExpectError("SET CHUNKS IN t (1 2 $1), (2 2 $1)", "$1");
+}
+
 void TestChunkModelCoordinates() {
     const auto read = Get<cql::GetBlock>("GET BLOCK -1 2 -3 FROM t COLUMNS a WITH VERSION WITH SCHEMA");
     assert(read.dims == 3U && read.x == -1 && read.y == 2 && read.z == -3 && read.with_version && read.with_schema);
@@ -1224,6 +1254,7 @@ int main() {
         assert(refused);
     }
     TestChunkModelCoordinates();
+    TestGroupWrites();
     TestChunkModelSchemaAndWrites();
     TestChunkModelScan();
     TestHelloOptions();

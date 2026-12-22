@@ -2,7 +2,7 @@
 
 A secondary index finds blocks by the value of one block column without reading every chunk.
 The internal component implements key encoding, files, layers, recovery and verification against a caller-supplied chunk source.
-Fixed-width and prefix index definitions, maintenance, verification and current-state queries are integrated with tables.
+Fixed-width and prefix indexes support current-state queries, transaction snapshots and validated read-only views.
 Chunk state stays the only source of truth: an index is derived data, every index candidate is checked against the chunk, and a lost or damaged index is rebuilt from chunk state.
 
 ## Statements
@@ -49,9 +49,9 @@ The layer component can retain entries supplied with removal revisions until old
 
 ## Write maintenance
 
-SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expiry, and APPLY prepare a complete replacement entry set per changed chunk and index before the durability decision.
+SET BLOCK, DELETE BLOCK, SET CHUNK, area writes, SET CHUNKS, conditional writes, transaction COMMIT, expiry, and APPLY prepare a complete replacement entry set per changed chunk and index before the durability decision.
 They publish the prepared replacements before finishing their producer bounds, while their chunk locks still hold, next to coordinate index publication. The component's `Replace` operation stores a complete replacement in the delta, which takes precedence over older runs. Area writes use the same mutation paths.
-Group commits can stage all members the same way once the group commit path is active.
+A COMMIT that writes several tables stages the replacements of every member before its directory decision and publishes them with the member tables.
 A mutation on a table without indexes checks one empty pointer and uses the resulting flush selection at its inline checkpoint. Independently entered checkpoints check for indexes themselves.
 An indexed write uses each key's width and the number of present blocks to reserve resident staging bytes before encoding. For nullable prefix columns it counts the indexed column's VARS entries to size the reservation and entry vector. It takes per-table admission before chunk locks so WAL stream admission can evict another chunk's cached stream. The gate serializes indexed mutations through their WAL decision and replacement publication. Checkpoints use the independent layer lock.
 
@@ -120,17 +120,16 @@ The reader checks for a new persisted manifest on each indexed request, so a che
 
 ## Commit groups
 
-Until #136 activates commit groups, each chunk's index entries change in the same per-chunk or per-table commit as the chunk.
-With commit groups, one group publishes several chunks and tables together: the group stages each member's index changes while it holds the members' locks and applies them all before the group's producer bound completes.
-Recovery needs no change: a group is atomic in chunk state, and the index is recomputed from chunk state.
-No index change is ever a group member, so a group's record and its durability do not change either.
+An ordinary shared-log write and its index changes follow the same redo group decision. A multi-chunk COMMIT or APPLY of one table uses one transaction intent. The writer stages each changed chunk's replacement for every index before the decision and publishes them together under the table's layer lock after it. The index has no independent commit record. Recovery resolves the chunk writes before comparing index coverage with the recovered revisions.
+
+A COMMIT over several tables, and an APPLY GROUP into several followers, stage the replacements of every table under all member locks before the [directory decision](../storage-format/transaction-intents.md#cross-table-decisions). Once every member has its native frame, the writer publishes each table's replacements with its chunks, before it completes the group's producer bounds. Startup settles the decision before any table opens, so each index recovers from chunks that already hold all of the group or none of it. The retained [coordinator journal](COMMIT_GROUP_COORDINATOR.md) stays inactive in the server.
 
 ## Backup, restore and verify
 
 BACKUP copies index definitions with the table manifest. A restored table builds its indexes at open.
 `chunkdb_verify` checks each run's checksums and order and compares ordered entry digests with recovered chunk state where the revisions match. It keeps a digest per chunk and encodes expected keys one chunk at a time. For a prefix index it sorts views of the expected prefixes and encodes one key at a time.
 It requires persisted coverage of checkpoint images and retained deletion boundaries. WAL-only revisions with stale or missing coverage are checked by replay. Empty chunk covers keep the producing revision, and a run that leads a checkpoint can demonstrate coverage. A missing index manifest is rebuildable.
-Component crash tests interrupt run publication, manifest publication, merge and rebuild and compare the recovered entries with the supplied chunk source. The table cases also interrupt index slot creation and retirement, then check the reopened table's layers.
+Component crash tests interrupt run publication, manifest publication, merge and rebuild and compare the recovered entries with the supplied chunk source. Table cases interrupt slot creation and retirement, redo groups, a multi-chunk commit, a commit over two indexed tables with its first recovery, and checkpoint publication. They also damage listed runs and a manifest after checkpoint, interrupt the rebuild and compare recovered lookups with scans.
 The layer tests exercise retention and pruning across a supplied snapshot revision.
 
 ## Limits

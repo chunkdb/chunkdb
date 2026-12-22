@@ -34,11 +34,9 @@ struct WalReplayResult {
     bool torn_creation = false;
     // Replay stopped before the end of the file (torn or invalid frame).
     bool tail_truncated_or_corrupt = false;
-    // The stop has a shape a crash can leave: the failing frame reaches the
-    // end of the file (cut short, or failing a checksum as the last bytes),
-    // or no frame header with a valid checksum follows the stop. A frame that
-    // is complete with both checksums valid was written whole, so its failure
-    // is damage even as the last frame, like bytes after a failing frame.
+    // A checked frame extent reaches EOF or there is no evidence of a later
+    // frame. An incomplete header's TLV length cannot establish the extent.
+    // A complete frame with both checksums valid is damage if parsing fails.
     bool stopped_at_crash_tail = false;
     // Bytes from the start of the file through the last applied frame (the
     // header alone when none applied); what a writer keeps before appending.
@@ -185,9 +183,11 @@ struct WalStreamInfo {
 
 // Validate every whole frame in a measured WAL without retaining the file
 // or constructing chunk state. Empty WALs have zero first/last revisions.
+// checked_bytes receives the validated header and whole frames in file order.
 [[nodiscard]] WalStreamInfo InspectWalStream(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void()>& read_checkpoint = {});
+    const std::function<void()>& read_checkpoint = {},
+    const std::function<void(std::span<const std::uint8_t>)>& checked_bytes = {});
 // Same validation, with a borrowed frame for each validated revision.
 [[nodiscard]] WalStreamInfo VisitWalStream(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,

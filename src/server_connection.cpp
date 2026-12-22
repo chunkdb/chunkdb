@@ -351,8 +351,9 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                     if (connection->pending.empty()) return !connection->record->killed.load() && park();
                 }
             }
-            try { (void)io->Parse<Measure>(*connection, true, record_lock.owns_lock()); }
-            catch (const std::runtime_error& error) {
+            try {
+                if (!io->Parse<Measure>(*connection, true, record_lock.owns_lock())) return false;
+            } catch (const std::runtime_error& error) {
                 if (record_lock.owns_lock()) record_lock.unlock();
                 if (!io->RejectProtocol(*connection, error)) return false;
             } catch (const std::invalid_argument& error) {

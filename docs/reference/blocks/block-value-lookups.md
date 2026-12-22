@@ -6,6 +6,8 @@ GET BLOCKS FROM table WHERE condition [COLUMNS column, ...] [LIMIT n] [AFTER 'cu
 
 The statement requires READ. Check HELLO for `block_value_lookup` before sending it. It returns a page of rows `[x, y(, z), values...]` for present blocks with coordinates in the signed 64-bit range. Values follow COLUMNS or table schema order. Options may appear in any order, once each.
 
+Without a usable index, include `ALLOW SCAN` on every page, even for `LIMIT 1`. This rule applies to table-wide lookups in every session. The HELLO option `block_value_lookup=true` controls scan permission for [rectangular filters](../chunks/chunk-statements.md#arguments) over more than 16 chunks.
+
 Run this example as an administrator on a writer where `lookup_demo` is unused. The output shows versions from a fresh data directory.
 
 ```cql docs-check

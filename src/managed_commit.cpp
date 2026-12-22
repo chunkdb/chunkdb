@@ -145,6 +145,11 @@ void ChunkStore::StageManagedCommit(ReplicationWrites& writes, ManagedCommit& co
         if (!table.writer) continue;
         auto& output = entry.tables[written++];
         if (!output.chunks.empty()) output.revision = writes.NextRevision(*table.store);
+        if (!table.statement) continue;
+        std::vector<ChunkCoord> changed;
+        changed.reserve(output.chunks.size());
+        for (const auto& chunk : output.chunks) changed.push_back(chunk.coord);
+        table.statement->reply(table.store->ReportedVersion(output.revision), changed);
     }
     for (auto& frame : frames) {
         const auto& table = entry.tables[frame.table];

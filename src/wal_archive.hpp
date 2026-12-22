@@ -201,9 +201,10 @@ class WalArchiver {
     [[nodiscard]] std::uint64_t StagedBytes() const;
     void SampleUsage(std::stop_token stop);
     void InvalidateUsage(const StoreId& epoch);
-    // Ships the local file `source` as `<relative_dir>/<name>`.
+    // Ships the local file `source` as `<relative_dir>/<name>`. A checked
+    // segment or a retried seal dependency must match its original inventory.
     [[nodiscard]] WalArchiveFile Ship(const std::filesystem::path& source, const std::string& relative_dir,
-        const std::string& name);
+        const std::string& name, const WalArchiveFile* expected = nullptr);
 
     TableCatalog& catalog_;
     const WalArchiveConfig config_;

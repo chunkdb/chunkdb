@@ -1,0 +1,3 @@
+- Reject damaged WAL segments and changes to checked bytes during archive shipment or retry before advancing the seal. (#149)
+- Require ordinary and slot watches to resync from the parent epoch of a restored table if `SKIP DAMAGED` omitted any of its chunks. (#149)
+- Preserve files that appear at the destination during a directory or stream restore. (#149)

@@ -43,6 +43,7 @@
 #include "server_feed.hpp"
 #include "server_idle.hpp"
 #include "server_request_timing.hpp"
+#include "statement_control.hpp"
 #include "user_registry.hpp"
 
 namespace chunkdb {
@@ -179,6 +180,7 @@ void ChunkServer::ReloadTls() {
     }
     {
         std::lock_guard lock(tls_context_mutex_);
+        EnterStatementDecision();
         tls_context_.swap(next);
     }
     // Open sessions hold their own reference to the previous context.

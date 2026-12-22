@@ -9,12 +9,13 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
 | Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
 | Write or COMMIT with an [ID](../protocol/request-ids.md) | The change and its ID are durable together in every mode. |
+| [Area writes and SET CHUNKS](../reference/chunks/area-writes.md) | Outside a transaction each statement durably commits all its changed chunks together in every mode, including `relaxed`. |
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
 | FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
 | PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
 | Write or COMMIT in a group with [synchronous writes](replication-group.md#synchronous-writes) | A majority of voters has the change in a synced log, in every durability mode of the table. |
 
-Writers on different chunks of a marked table can share one log sync. An acknowledgement requires a synced complete group even when that group uses prewritten space. On restart, an incomplete final group and unmatched tentative native frames are discarded. A failed group sync fences the table. A successful FLUSH WAL syncs the tracked native WALs and directory entries. See [Shared durability log](../storage-format/shared-durability-log.md) and [Feature activation](../reference/tables/feature-activation.md).
+Writers on different chunks of a marked table can share one log sync. An acknowledgement requires a synced complete group even when that group uses prewritten space. On restart, an incomplete final group and unmatched tentative native frames are discarded. If a group sync fails or a checkpoint cannot confirm that WAL removal is durable, the table refuses writes until [RECOVER TABLE](../reference/tables/recovery.md) or a writer restart. A successful FLUSH WAL syncs the tracked native WALs and directory entries. See [Shared durability log](../storage-format/shared-durability-log.md) and [Feature activation](../reference/tables/feature-activation.md).
 
 A checkpoint that publishes a changed coordinate-index count syncs its image and directory even in relaxed mode, then syncs the replacement count file before removing or archiving the WAL. Recovery derives the live count from committed chunk state. A failure specific to publishing or removing the derived count file leaves the WAL in place and the table serving. A later checkpoint retries the publication or collects the empty chunk.
 

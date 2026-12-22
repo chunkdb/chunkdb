@@ -26,7 +26,7 @@ To write several tables, use an exclusive writer with `commit_groups` enabled an
 ## Returns
 
 - BEGIN and ROLLBACK: `OK`.
-- Writes before COMMIT encode null unless they use RETURNING. The CLI prints the null as `(applies at COMMIT)`.
+- Writes before COMMIT encode null unless they use RETURNING. Area writes and SET CHUNKS return their [map](../../protocol/area-writes.md) with null `versions`. The CLI prints the null as `(applies at COMMIT)`.
 - COMMIT with writes in one table returns one revision shared by every changed chunk. With BEGIN ID it returns the map of a multi-table group.
 - COMMIT that publishes a multi-table group returns a [map](../../protocol/transactions.md) with a directory transaction ID (`txn`) and per-table revisions (`versions`). Unchanged write tables have null revisions. SHOW STATUS reports the most recently committed `txn`.
 - A successful COMMIT that publishes no changes encodes null, printed as `(nothing written)` in the CLI shell. A READ ONLY COMMIT also encodes null.
@@ -34,11 +34,11 @@ To write several tables, use an exclusive writer with `commit_groups` enabled an
 
 ## Notes
 
-Allowed statements are GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION, plus COMMIT and ROLLBACK.
-A READ ONLY transaction refuses SET BLOCK, DELETE BLOCK and SET CHUNK and also allows SCAN CHUNKS without SINCE.
+Allowed statements are GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, [SET and DELETE over an area](../chunks/area-writes.md), DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION, plus COMMIT and ROLLBACK.
+A READ ONLY transaction refuses every SET and DELETE and also allows SCAN CHUNKS without SINCE.
 Its SCAN CHUNKS pages, with or without WHERE and WITH DATA, list the chunks populated at the snapshot, also those emptied since, and report the snapshot's revision as `position`.
 [GET BLOCKS by value](../blocks/block-value-lookups.md) and opted-in rectangular filters can use an index inside a transaction. Both plans use the snapshot and see staged writes and deletes. ALLOW SCAN permits a scan when an index is unavailable.
-SCAN CHUNKS checks the snapshot even for an empty page. GET AREA, GET BLOCKS and AGGREGATE check it even when they read only staged writes or the area cursor has no cells left. An expired or evicted snapshot returns a conflict.
+Each table statement checks its snapshot, including GET CHUNK and SET CHUNK on private copies and queries that return an empty page. An expired or evicted snapshot returns a conflict.
 COMMIT checks the identities and snapshot registrations of the tables used by a READ ONLY transaction. It keeps no chunk read set, and `--txn-max-read-chunks` does not apply.
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a COMMIT that has already admitted the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed` for an affected table the transaction used.
 DESCRIBE inside a transaction reports the snapshot revision for its table as metadata. COMMIT checks the table identity and snapshot registration. It validates data through the transaction's block and whole-chunk dependencies.
@@ -48,7 +48,7 @@ CANCEL and a statement timeout can stop a running statement before its decision.
 An IF condition of SET BLOCK or DELETE BLOCK, a value computed from the block, and RETURNING observe the block in the transaction's view. CONDITION_FAILED leaves the transaction open. [Expressions](../expressions/expressions.md#in-writes)
 Block reads and writes depend on the block's original presence and exact stored values. Disjoint edits in one chunk can both commit.
 Changing a block and restoring its original presence and values, including floating-point bit patterns, passes that check.
-GET CHUNK, SET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, and expressions that read chunk columns make the affected chunks depend on their snapshot producing revisions. Pending block edits in those chunks remain visible to the transaction.
+GET CHUNK, SET CHUNK, SET CHUNKS, GET AREA, GET BLOCKS, AGGREGATE, area writes, and expressions that read chunk columns make the affected chunks depend on their snapshot producing revisions. Pending block edits in those chunks remain visible to the transaction.
 Adding a block to a never-written chunk and deleting it before COMMIT can still produce an empty chunk at the commit revision.
 A failed block condition can retain an observation of the block. A condition or expression that reads chunk columns can register a whole-chunk dependency before a write limit refuses the write. Changes to those dependencies can make COMMIT with staged writes conflict.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
@@ -64,7 +64,8 @@ Earlier relaxed writes that supplied inputs can still be lost. Run FLUSH WAL aft
 
 ## Limits
 
-The read and write bounds count distinct table and chunk-coordinate pairs across all tables. See [Transactions](../../TRANSACTIONS.md#limits) for duration, memory and history bounds.
+The read and write bounds count distinct table and chunk-coordinate pairs across all tables. A cancelled GET BLOCK or one refused for reply size consumes no read slot and adds no COMMIT dependency.
+The lifetime starts at BEGIN. COMMIT after expiry returns `CONFLICT reason=duration` even if no snapshot was taken. ROLLBACK still succeeds. See [Transactions](../../TRANSACTIONS.md#limits) for duration, memory and history bounds.
 Use [Retry a transaction](../../TRANSACTION_RETRY.md) for a two-session conflict example.
 
 [Transaction reference index](../TRANSACTION_STATEMENTS.md)

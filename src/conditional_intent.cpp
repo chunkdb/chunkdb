@@ -304,6 +304,17 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
     }
 }
 
+void ChunkStore::EnsureIntentDirectoryPrepared(const std::filesystem::path& directory) {
+    if (intent_dir_prepared_.load(std::memory_order_acquire)) return;
+    // Another transaction can be between mkdir and its parent sync, or a
+    // previous attempt may have failed there. Only a completed parent sync
+    // lets a transaction rely on this directory.
+    if (!EnsureDirectoryPathExists(directory, /*durable_sync=*/true)) {
+        SyncParentDirectory(directory);
+    }
+    intent_dir_prepared_.store(true, std::memory_order_release);
+}
+
 void ChunkStore::PoisonDurability(std::string reason) noexcept {
     try {
         std::lock_guard lock(poison_mutex_);

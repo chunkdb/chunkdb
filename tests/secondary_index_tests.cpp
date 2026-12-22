@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -1677,6 +1678,47 @@ void ReadOnlyIndexWaitsForManifestRecovery() {
     assert(reader.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
 }
 
+void ReadOnlyIndexWaitsForSpillMergeRecovery() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-index-spill-merge");
+    auto config = TableFixture::Config(directory.path(), 1024U);
+    TableFixture writer(config);
+    assert(writer.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    // Each one-entry checkpoint stays below a quarter of the five-entry base.
+    for (int x = 0; x < 5; ++x)
+        assert(writer.Run("SET BLOCK " + std::to_string(x) + " 0 IN t n = 7").starts_with(":"));
+    assert(writer.Run("CREATE INDEX by_n ON t (n)") == "+OK\r\n");
+    const auto slot = directory.path() / "tables" / "t" / "indexes" / "1";
+    {
+        const auto lease = writer.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        for (std::size_t i = 1U; i < kMaxIndexRuns; ++i) {
+            const auto chunk = static_cast<std::int64_t>(i + 1U);
+            assert(writer.Run("SET BLOCK " + std::to_string(chunk * 4) + " 0 IN t n = 8").starts_with(":"));
+            store.CheckpointForTests(chunk, 0);
+        }
+        assert(ReadIndexManifest(slot).runs.size() == kMaxIndexRuns);
+        TableIndexTestAccess::SetStagingBudget(store, 1U);
+    }
+    config.access_mode = AccessMode::kReadOnly;
+    TableFixture reader(config);
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+    const auto before = reader.Run(lookup);
+    assert(before.starts_with("%3\r\n$4\r\nrows\r\n*5\r\n"));
+    {
+        // Preparing the spill merges the existing runs before the WAL decision.
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
+        assert(writer.Run("SET BLOCK 0 0 IN t n = 9").starts_with("-ERR "));
+        assert(ReadIndexManifest(slot).runs.size() == 1U);
+    }
+    assert(reader.Run(lookup).starts_with("-ERR BUSY reason=index_changed "));
+    assert(reader.Run(lookup + " ALLOW SCAN").starts_with("-ERR BUSY reason=index_changed "));
+    assert(writer.Run("RECOVER TABLE t") == "+OK\r\n");
+    assert(reader.Run(lookup) == before && writer.Run(lookup) == before);
+    assert(writer.Run("GET BLOCK 0 0 FROM t COLUMNS n") == "*1\r\n:7\r\n");
+}
+
 void ReadOnlyIndexRecheckWhileWriterIsPublishing() {
     test::ScopedTempDir directory("chunkdb-read-only-index-recheck-odd");
     auto config = TableFixture::Config(directory.path(), 1024U);
@@ -2812,7 +2854,8 @@ int OnlineBuildCrashChild(const std::filesystem::path& root, std::string_view po
     return 1;
 }
 
-int TableSpillCrashChild(const std::filesystem::path& root, bool before_wal, bool prefix) {
+int TableSpillCrashChild(const std::filesystem::path& root, std::string_view point) {
+    const bool prefix = point.starts_with("prefix-");
     TableFixture fixture(root);
     assert(fixture.Run(std::string(prefix ? kPrefixTable : kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
     assert(fixture.Run(prefix ? "SET BLOCK 0 0 IN t label = 'abc-old'" : "SET BLOCK 0 0 IN t n = 7").starts_with(":"));
@@ -2821,13 +2864,152 @@ int TableSpillCrashChild(const std::filesystem::path& root, bool before_wal, boo
     assert(lease);
     TableIndexTestAccess::SetStagingBudget(lease->store(), 1U);
     const auto* update = prefix ? "SET BLOCK 0 0 IN t label = 'abd-new'" : "SET BLOCK 0 0 IN t n = 9";
-    if (before_wal) {
-        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE", "1");
+    if (!point.ends_with("after-wal")) {
+        const auto* failpoint = point.ends_with("before-wal") ? "CHUNKDB_FAILPOINT_CRASH_INDEX_RUN_AFTER_RENAME_ONCE" :
+            point.ends_with("torn") ? "CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_TORN_RECORD_ONCE" :
+            "CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_AFTER_SYNC_ONCE";
+        txn_test::ScopedEnv crash(failpoint, "1");
         (void)fixture.Run(update);
         return 1;
     }
     assert(fixture.Run(update).starts_with(":"));
     ExitAbruptly(86);  // The WAL is synced, while the staged run is still unlisted.
+}
+
+void SeedIndexedCommit(TableFixture& fixture, const std::string& table = "t", const std::string& durability = "fsync-wal") {
+    assert(fixture.Run("CREATE TABLE " + table + " (n u16, label text(300) NULL, data bytes(300)) CHUNK 4 x 4 "
+        "WITH durability_mode = '" + durability + "', checkpoint_updates = 1000") == "+OK\r\n");
+    const auto in = " IN " + table;
+    assert(fixture.Run("SET BLOCK 0 0" + in + " n = 7, label = 'apple', data = x'000001'").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 4 0" + in + " n = 7, label = 'apple', data = x'000001'").starts_with(":"));
+    // The unchanged neighbor shares both new prefixes.
+    assert(fixture.Run("SET BLOCK 1 0" + in + " n = 8, label = 'bean', data = x'12ff02'").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX by_n ON " + table + " (n)") == "+OK\r\n");
+    assert(fixture.Run("CREATE INDEX by_label ON " + table + " (label PREFIX 2)") == "+OK\r\n");
+    assert(fixture.Run("CREATE INDEX by_data ON " + table + " (data PREFIX 2)") == "+OK\r\n");
+    const auto lease = fixture.catalog->Require(table)->Acquire();
+    assert(lease);
+    lease->store().CheckpointForTests(0, 0);
+    lease->store().CheckpointForTests(1, 0);
+}
+
+// Mixes a whole-chunk write with rebased block changes and a deletion.
+void StageIndexedCommit(TableFixture& fixture, const std::string& table = "t") {
+    assert(fixture.Run("GET CHUNK 2 0 FROM " + table) == "_\r\n");
+    assert(fixture.Run("SET BLOCK 8 0 IN " + table + " n = 9, label = 'beet', data = x'12ff01'") == "_\r\n");
+    assert(fixture.Run("DELETE BLOCK 4 0 FROM " + table) == "_\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN " + table + " n = 9, label = 'beet', data = x'12ff01'") == "_\r\n");
+}
+
+void CheckIndexedCommit(TableFixture& fixture, bool committed, const std::string& table = "t") {
+    const std::string lookup = "GET BLOCKS FROM " + table + " COLUMNS n WHERE ";
+    const auto check = [&](const std::string& condition, const char* rows) {
+        const auto indexed = fixture.Run(lookup + condition);
+        assert(indexed == std::string("%3\r\n$4\r\nrows\r\n") + rows + "$4\r\nmore\r\n#f\r\n$5\r\nafter\r\n_\r\n");
+        assert(indexed == fixture.Run(lookup + "NOT (NOT (" + condition + ")) ALLOW SCAN"));
+    };
+    for (const auto* condition : {"n = 7", "label = 'apple'", "data = x'000001'"})
+        check(condition, committed ? "*0\r\n" : "*2\r\n*3\r\n:0\r\n:0\r\n:7\r\n*3\r\n:4\r\n:0\r\n:7\r\n");
+    for (const auto* condition : {"n = 9", "label = 'beet'", "data = x'12ff01'"})
+        check(condition, committed ? "*2\r\n*3\r\n:0\r\n:0\r\n:9\r\n*3\r\n:8\r\n:0\r\n:9\r\n" : "*0\r\n");
+    check("label = 'bean'", "*1\r\n*3\r\n:1\r\n:0\r\n:8\r\n");
+}
+
+int IndexedCommitCrashChild(const std::filesystem::path& root, std::string_view point) {
+    if (point == "indexed-rebuild") {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_INDEX_REBUILD_BEFORE_READY_ONCE", "1");
+        TableFixture fixture(root);
+        return 1;
+    }
+    TableFixture fixture(root);
+    SeedIndexedCommit(fixture);
+    const auto lease = fixture.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    if (point.starts_with("indexed-spill-")) TableIndexTestAccess::SetStagingBudget(store, 1U);
+    assert(fixture.Run("BEGIN") == "+OK\r\n");
+    StageIndexedCommit(fixture);
+    if (point == "indexed-partial" || point == "indexed-published") {
+        txn_test::ScopedEnv crash(point == "indexed-partial" ? "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES" :
+            "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1");
+        (void)fixture.Run("COMMIT");
+        return 1;
+    }
+    if (point.starts_with("indexed-spill-")) {
+        // At the decision all three runs have synced, but none is listed.
+        // The intent directory sync precedes in-memory index publication.
+        bool entered = false;
+        const ScopedDecisionHook hook([&] {
+            if (point == "indexed-spill-before") ExitAbruptly(86);
+            SetDirectorySyncObserverForTests([intents = ConditionalIntentDirectory(store.data_dir())](const auto& path) {
+                if (path == intents) ExitAbruptly(86);
+            });
+        }, entered);
+        (void)fixture.Run("COMMIT");
+        SetDirectorySyncObserverForTests({});
+        return 1;
+    }
+    assert(fixture.Run("COMMIT").starts_with(":"));
+    CheckIndexedCommit(fixture, true);
+    if (point == "indexed-checkpoint") {
+        // Interrupt the first index merge before the other two are flushed.
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_INDEX_MERGE_AFTER_MANIFEST_ONCE", "1");
+        store.CheckpointForTests(0, 0);
+        return 1;
+    }
+    assert(point == "indexed-images");
+    for (int x = 0; x < 3; ++x) {
+        store.CheckpointForTests(x, 0);
+        assert(!std::filesystem::exists(ChunkWalPath(store.data_dir(), store.geometry(), {x, 0})));
+        assert(std::filesystem::exists(ChunkDataPath(store.data_dir(), store.geometry(), {x, 0})) == (x != 1));
+    }
+    assert(store.RetainedTombstoneCount() == 1U);
+    ExitAbruptly(86);
+}
+
+// One COMMIT over a relaxed table and one with a shared durability log.
+constexpr std::array kGroupTables{"a", "b"};
+
+struct IndexedGroupCase {
+    std::string_view name;
+    const char* failpoint;
+    const char* value;
+    bool committed;
+};
+// Three member frames per table, in table epoch order.
+constexpr IndexedGroupCase kIndexedGroupCases[] = {
+    {"prepared", "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false},
+    {"frames", "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "4", false},
+    {"undecided", "CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false},
+    {"decided", "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
+    {"installing", "CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true},
+    {"installed", "CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true},
+};
+
+int IndexedTablesCrashChild(const std::filesystem::path& root, std::string_view point) {
+    if (point == "group-recovery") {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_RECOVERY_AFTER_MEMBER_ONCE", "1");
+        TableFixture fixture(root);
+        return 1;
+    }
+    TableFixture fixture(root);
+    SeedIndexedCommit(fixture, kGroupTables[0], "relaxed");
+    SeedIndexedCommit(fixture, kGroupTables[1]);
+    if (point.starts_with("group-spill-")) {
+        for (const auto* table : kGroupTables) {
+            const auto lease = fixture.catalog->Require(table)->Acquire();
+            assert(lease);
+            TableIndexTestAccess::SetStagingBudget(lease->store(), 1U);
+        }
+    }
+    assert(fixture.Run("BEGIN") == "+OK\r\n");
+    for (const auto* table : kGroupTables) StageIndexedCommit(fixture, table);
+    for (const auto& item : kIndexedGroupCases) {
+        if (!point.ends_with("-" + std::string(item.name))) continue;
+        txn_test::ScopedEnv crash(item.failpoint, item.value);
+        (void)fixture.Run("COMMIT");
+    }
+    return 1;
 }
 
 int TableIndexDirectoryCrashChild(const std::filesystem::path& root, std::string_view point) {
@@ -3056,8 +3238,9 @@ void OnlineBuildCrashBoundaries(const char* executable) {
 
 void TableSpillCrashBoundaries(const char* executable) {
     if (!kFailpointsCompiled) return;
-    for (const std::string_view point : {"spill-before-wal", "spill-after-wal", "prefix-spill-before-wal", "prefix-spill-after-wal"}) {
-        const bool before_wal = point.ends_with("before-wal");
+    for (const std::string_view point : {"spill-before-wal", "spill-group-torn", "spill-group-synced", "spill-after-wal",
+             "prefix-spill-before-wal", "prefix-spill-group-torn", "prefix-spill-group-synced", "prefix-spill-after-wal"}) {
+        const bool committed = point.ends_with("group-synced") || point.ends_with("after-wal");
         const bool prefix = point.starts_with("prefix-");
         test::ScopedTempDir directory("chunkdb-index-spill-crash");
         assert(CrashChild(executable, directory.path(), point.data()) == 86);
@@ -3068,19 +3251,26 @@ void TableSpillCrashBoundaries(const char* executable) {
         assert(before.runs.size() == 1U && before.identity.prefix == (prefix ? 3U : 0U));
         const auto unlisted = Files(path);
         const auto is_spill = [](const auto& file) { return file.string().starts_with("spill-"); };
-        assert(std::any_of(unlisted.begin(), unlisted.end(), is_spill) == before_wal);
+        assert(std::any_of(unlisted.begin(), unlisted.end(), is_spill) == point.ends_with("before-wal"));
         // The orphan has a higher generation and is absent even if recovery
         // incorporates the WAL write into a different run.
         const auto orphan = SecondaryIndex::RunPath(path, before.generation + 1U);
         assert(std::filesystem::exists(orphan));
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+        assert((findings.str().find("shared_durability_group_torn") != std::string::npos) == point.ends_with("torn"));
         TableFixture fixture(directory.path());
         if (prefix) {
-            const std::string retained = before_wal ? "abc-old" : "abd-new";
-            const std::string discarded = before_wal ? "abd-new" : "abc-old";
+            const std::string retained = committed ? "abd-new" : "abc-old";
+            const std::string discarded = committed ? "abc-old" : "abd-new";
             const std::string lookup = "GET BLOCKS FROM t COLUMNS label WHERE label = '";
             assert(fixture.Run("GET BLOCK 0 0 FROM t COLUMNS label") == "*1\r\n$7\r\n" + retained + "\r\n");
             assert(fixture.Run(lookup + retained + "'").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n*3\r\n:0\r\n:0\r\n$7\r\n" + retained + "\r\n"));
             assert(fixture.Run(lookup + discarded + "'").starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
+        } else {
+            const std::string lookup = "GET BLOCKS FROM t COLUMNS n WHERE n = ";
+            assert(fixture.Run(lookup + (committed ? "9" : "7")).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+            assert(fixture.Run(lookup + (committed ? "7" : "9")).starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
         }
         assert(!std::filesystem::exists(orphan));
         const auto recovered = Files(path);
@@ -3089,7 +3279,118 @@ void TableSpillCrashBoundaries(const char* executable) {
         assert(lease);
         lease->store().CheckpointForTests(0, 0);
         if (!prefix)
-            (void)CheckTableRun(root, lease->store(), {{0, 0}}, {before_wal ? std::uint16_t{7U} : std::uint16_t{9U}});
+            (void)CheckTableRun(root, lease->store(), {{0, 0}}, {committed ? std::uint16_t{9U} : std::uint16_t{7U}});
+    }
+}
+
+// After recovery a table holds all or none of the commit, its indexes answer
+// as a scan does, and their persisted runs cover every chunk.
+void CheckRecoveredCommit(TableFixture& fixture, const std::filesystem::path& data_dir, const std::string& table,
+    bool committed) {
+    const auto root = data_dir / "tables" / table;
+    assert(!txn_test::HasTxnIntent(root));
+    CheckIndexedCommit(fixture, committed, table);
+    const auto lease = fixture.catalog->Require(table)->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    const auto version = store.GetChunkVersion(0, 0);
+    assert(version != 0U);
+    assert((store.GetChunkVersion(1, 0) == version) == committed);
+    assert(store.GetChunkVersion(2, 0) == (committed ? version : 0U));
+    const auto manifest = ReadStoreManifest(root);
+    assert(manifest && manifest->indexes.size() == 3U);
+    for (const auto& definition : manifest->indexes) {
+        const auto slot = TableIndexDirectory(root, manifest->store_id, definition.id);
+        SecondaryIndex index(slot, store.geometry().layout(), RequireIndexColumn(manifest->schema, definition),
+            TableIndexIdentity(*manifest, definition), true);
+        // Open only listed runs, without synthesizing missing coverage.
+        index.OpenPersisted(ReadIndexManifest(slot), {});
+        for (int x = 0; x < (committed ? 3 : 2); ++x) {
+            std::uint64_t revision = 0U;
+            assert(index.Covered({x, 0}, &revision) && revision == store.GetChunkVersion(x, 0));
+        }
+    }
+}
+
+// A COMMIT over two indexed tables stops before its directory decision, after
+// it and while its members are installed, and once more in the first recovery.
+void IndexedTablesCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const std::string staging : {"group-delta-", "group-spill-"}) {
+        for (const auto& item : kIndexedGroupCases) {
+            test::ScopedTempDir directory("chunkdb-indexed-group-crash");
+            const auto point = staging + std::string(item.name);
+            assert(CrashChild(executable, directory.path(), point.c_str()) == 86);
+            for (const bool recovery_crashed : {false, true}) {
+                if (recovery_crashed) assert(CrashChild(executable, directory.path(), "group-recovery") == 86);
+                std::ostringstream findings;
+                assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+                assert(findings.str().find("transaction_group_pending") != std::string::npos);
+            }
+            {
+                TableFixture fixture(directory.path());
+                for (const auto* table : kGroupTables)
+                    CheckRecoveredCommit(fixture, directory.path(), table, item.committed);
+                assert((fixture.Run("SHOW STATUS").find("$3\r\ntxn\r\n:1\r\n") != std::string::npos) == item.committed);
+            }
+            std::ostringstream repaired;
+            assert(VerifyDataDirectory(directory.path(), repaired).errors == 0U);
+            assert(repaired.str().find("transaction_group_pending") == std::string::npos);
+        }
+    }
+}
+
+void IndexedCommitCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    for (const std::string_view point : {"indexed-partial", "indexed-spill-before", "indexed-spill-synced",
+             "indexed-published", "indexed-checkpoint", "indexed-images"}) {
+        test::ScopedTempDir directory("chunkdb-indexed-commit-crash");
+        const auto root = directory.path() / "tables" / "t";
+        assert(CrashChild(executable, directory.path(), point.data()) == 86);
+        const bool committed = point != "indexed-partial" && point != "indexed-spill-before";
+        const bool checkpoint = point == "indexed-checkpoint" || point == "indexed-images";
+        // Inspect the actual crash cut before any writer can repair it.
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(directory.path(), findings).errors == 0U);
+        if (!checkpoint) {
+            const auto* pending = committed ? "txn_commit_cleanup_pending" : "txn_rollback_pending";
+            assert(findings.str().find(pending) != std::string::npos);
+        }
+        std::vector<std::filesystem::path> unlisted;
+        if (point.starts_with("indexed-spill-")) {
+            for (const auto* id : {"1", "2", "3"}) {
+                const auto slot = root / "indexes" / id;
+                const auto manifest = ReadIndexManifest(slot);
+                assert(manifest.runs.size() == 1U);
+                unlisted.push_back(SecondaryIndex::RunPath(slot, manifest.generation + 1U));
+                assert(std::filesystem::exists(unlisted.back()));
+            }
+        }
+        if (point == "indexed-images") {
+            // Both images and the retained deletion have replaced their WALs.
+            // Lose one run, corrupt another and damage the third manifest.
+            const auto indexes = root / "indexes";
+            const auto run = [&](const auto& slot) {
+                const auto manifest = ReadIndexManifest(slot);
+                assert(!manifest.runs.empty());
+                return SecondaryIndex::RunPath(slot, manifest.runs.front().generation);
+            };
+            assert(std::filesystem::remove(run(indexes / "1")));
+            FlipByte(run(indexes / "2"), 0U);
+            FlipByte(SecondaryIndex::ManifestPath(indexes / "3"), 0U);
+            std::ostringstream damaged;
+            assert(VerifyDataDirectory(directory.path(), damaged).errors == 3U);
+            assert(damaged.str().find("secondary_index_invalid") != std::string::npos);
+            assert(CrashChild(executable, directory.path(), "indexed-rebuild") == 86);
+            assert(ReadIndexManifest(indexes / "1").state == IndexState::kBuilding);
+        }
+        {
+            TableFixture fixture(directory.path());
+            for (const auto& file : unlisted) assert(!std::filesystem::exists(file));
+            CheckRecoveredCommit(fixture, directory.path(), "t", committed);
+        }
+        std::ostringstream repaired;
+        assert(VerifyDataDirectory(directory.path(), repaired).errors == 0U);
     }
 }
 
@@ -3178,7 +3479,9 @@ int main(int argc, char** argv) {
         if (point == "prefix-building" || point == "prefix-published")
             return PrefixBuildCrashChild(argv[2], point == "prefix-published");
         if (point.starts_with("spill-") || point.starts_with("prefix-spill-"))
-            return TableSpillCrashChild(argv[2], point.ends_with("before-wal"), point.starts_with("prefix-"));
+            return TableSpillCrashChild(argv[2], point);
+        if (point.starts_with("indexed-")) return IndexedCommitCrashChild(argv[2], point);
+        if (point.starts_with("group-")) return IndexedTablesCrashChild(argv[2], point);
         if (point.starts_with("index-directory-"))
             return TableIndexDirectoryCrashChild(argv[2], point);
         if (point.starts_with("online-build-"))
@@ -3192,6 +3495,8 @@ int main(int argc, char** argv) {
         TableCrashBoundaries(argv[0]);
         PrefixBuildCrashBoundaries(argv[0]);
         TableSpillCrashBoundaries(argv[0]);
+        IndexedCommitCrashBoundaries(argv[0]);
+        IndexedTablesCrashBoundaries(argv[0]);
         TableIndexDirectoryCrashBoundaries(argv[0]);
         TableManifestCrashBoundaries(argv[0]);
         OnlineBuildCrashBoundaries(argv[0]);
@@ -3246,6 +3551,7 @@ int main(int argc, char** argv) {
     if (all || group == "read_only") {
         run("ReadOnlySecondaryIndexRefreshAndRefusal", ReadOnlySecondaryIndexRefreshAndRefusal);
         run("ReadOnlyIndexWaitsForManifestRecovery", ReadOnlyIndexWaitsForManifestRecovery);
+        run("ReadOnlyIndexWaitsForSpillMergeRecovery", ReadOnlyIndexWaitsForSpillMergeRecovery);
         run("ReadOnlyIndexRecheckWhileWriterIsPublishing", ReadOnlyIndexRecheckWhileWriterIsPublishing);
     }
     if (all || group == "read_only_cache") {

@@ -86,8 +86,9 @@ struct ChunkStore::TxnStage {
     std::uint64_t commit_time_ms = 0U;
     bool keep_states = false;
 
+    // Without a deadline every target is a write.
     static void Lock(std::pmr::vector<Target>& targets, HeldLocks& locks,
-        std::chrono::steady_clock::time_point deadline);
+        std::optional<std::chrono::steady_clock::time_point> deadline);
     void ValidateLocked(ChunkStore& store, std::vector<TxnChunkWrite>& writes) const;
 
     template <typename Visit>

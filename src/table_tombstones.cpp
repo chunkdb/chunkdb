@@ -134,14 +134,13 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
             have_cursor = true;
             cursor = page.coords.back();
         }
+        const auto replication = store->replication_checkpoint_feed_;
         {
             // Collection cannot overlap staged decisions or their bracket.
             std::unique_lock maintenance(store->backup_maintenance_mutex_);
             std::unique_lock publication(store->checkpoint_publish_mutex_);
             ChunkStore::SnapshotGenerationWriteGuard snapshot(store.get());
             store->coordinate_index_->Compact(before, frontier);
-            if (store->replication_checkpoint_feed_)
-                store->replication_checkpoint_feed_->RecordCompaction(*store, std::min(before - 1U, frontier) + 1U, replicated);
             snapshot.Finish();
         }
         store.reset();
@@ -149,8 +148,14 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
             throw std::runtime_error("table durability failed while closing after tombstone compaction");
         store = OpenStore(table->name_, table->dir_, table->geometry().config(), 0U, options);
         store->AdoptUnsynced(*unsynced);
-        // The new store recovered the last commit's revision. As for progress,
-        // a restart returns there and the source sends the compaction again.
+        // An ordinary store opens at its reserved ceiling, above every
+        // revision it issued. As for a schema step, the event takes its
+        // revision there, so a follower that applied it is at the source's.
+        if (replication)
+            replication->RecordCompaction(*store, std::min(before - 1U, frontier) + 1U, replicated);
+        // The new follower store recovered the last commit's revision. As for
+        // progress, a restart returns there and the source sends the
+        // compaction again.
         if (replicated) (void)store->ApplyReplicatedProgress(*replicated);
         const auto floor = store->RetainedDeletionFloor();
         table->EndExclusive(store, options);

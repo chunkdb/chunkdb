@@ -9,6 +9,8 @@ DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [
 
 A `value` and a `condition` follow [Conditions](../../cql/conditions.md#conditions). The same condition rules apply to WHERE in GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS. See [Blocks](../blocks/publish.md#publish) for PUBLISH.
 
+[Area writes](../chunks/area-writes.md) use the same expressions with WHERE. Each false or unknown result skips that position. The IF and RETURNING rules below apply to single-block writes.
+
 ## In writes
 
 A statement whose values are all single values or parameters writes as without expressions; one computed value makes every value an expression.

@@ -413,14 +413,32 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     const bool sparse_writes = deltas && std::any_of(deltas->rows().begin(), deltas->rows().end(),
         [](const auto& entry) { return entry.second.action != TxnBlockAction::kObserve; });
     return WithSecondaryIndexMutation([&]<bool Indexed>() {
-        return CommitTransactionAdmitted<Indexed>(snapshot, read_set, std::move(writes), replicated,
-            std::move(other_reads), deltas, block_memory, sparse_writes);
+        return CommitTransactionAdmitted<Indexed>(&snapshot, read_set, std::move(writes), replicated,
+            std::move(other_reads), deltas, block_memory, sparse_writes, nullptr);
     }, !writes.empty() || sparse_writes);
 }
 
+void ChunkStore::CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group) {
+    if (writes.empty()) throw std::logic_error("a statement group needs a target");
+    if (allow_multiple_processes_)
+        throw std::invalid_argument("grouped writes require an exclusive writer process");
+    (void)WithSecondaryIndexMutation([&]<bool Indexed>() {
+        return CommitTransactionAdmitted<Indexed>(nullptr, {}, std::move(writes), nullptr, {}, nullptr, nullptr,
+            false, &group);
+    });
+}
+
+bool ChunkStore::PrepareStatementWrite(const StatementGroup& group, const RegularChunk& chunk,
+    std::uint64_t commit_time_ms, TxnChunkWrite& write) const {
+    CheckStatementCancellation();
+    if (!group.prepare(chunk, commit_time_ms, write)) return false;
+    PrepareTxnChunkState(write.state, chunk.vars, chunk.written ? chunk.chunk_columns.get() : nullptr);
+    write.state.written = true;
+    return true;
+}
 
 void ChunkStore::TxnStage::Lock(std::pmr::vector<Target>& targets, HeldLocks& locks,
-    std::chrono::steady_clock::time_point deadline) {
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
     std::sort(targets.begin(), targets.end(), [](const Target& lhs, const Target& rhs) {
         if (lhs.store != rhs.store) return lhs.store->store_id() < rhs.store->store_id();
         return TxnCoordLess{}(lhs.coord, rhs.coord);
@@ -431,20 +449,21 @@ void ChunkStore::TxnStage::Lock(std::pmr::vector<Target>& targets, HeldLocks& lo
         throw std::logic_error("a transaction chunk has both sparse and whole state");
     // Loaded and pinned before any is locked: a load may evict, and a
     // pinned chunk is never evicted.
+    const auto stop = StatementStopToken();
     for (auto& target : targets) {
-        target.chunk = target.store->GetOrLoadRegularChunk(target.coord, kNoChunkLoadCheckpoint, deadline);
+        CheckStatementCancellation();
+        target.chunk = target.store->GetOrLoadRegularChunk(target.coord, kNoChunkLoadCheckpoint, deadline, stop);
     }
 
     locks.held.reserve(targets.size());
     ReserveThreadChunkLocks(targets.size());
-    const auto stop = StatementStopToken();
     for (;;) {
         bool waited_for_queue = false;
         for (const auto& target : targets) {
             const bool exclusive = target.write != kNoWrite || target.sparse_write;
             auto& mutex = target.chunk->mutex;
-            const bool locked = exclusive ? mutex.lock_until(deadline, stop)
-                                          : mutex.lock_shared_until(deadline, stop);
+            const bool locked = !deadline ? mutex.lock(stop)
+                : exclusive ? mutex.lock_until(*deadline, stop) : mutex.lock_shared_until(*deadline, stop);
             if (!locked) {
                 CheckStatementCancellation();
                 throw TransactionConflictError(TxnConflictReason::kDuration,
@@ -479,7 +498,7 @@ void ChunkStore::TxnStage::Lock(std::pmr::vector<Target>& targets, HeldLocks& lo
     }
 }
 
-void ChunkStore::ValidateTxnWrites(std::vector<TxnChunkWrite>& writes) const {
+void ChunkStore::ValidateTxnWrites(std::vector<TxnChunkWrite>& writes, bool with_states) const {
     std::sort(writes.begin(), writes.end(), [](const TxnChunkWrite& lhs, const TxnChunkWrite& rhs) {
         return TxnCoordLess{}(lhs.coord, rhs.coord);
     });
@@ -487,6 +506,7 @@ void ChunkStore::ValidateTxnWrites(std::vector<TxnChunkWrite>& writes) const {
         if (i > 0 && writes[i].coord == writes[i - 1].coord) {
             throw std::invalid_argument("chunk " + CoordText(writes[i].coord) + " is written twice");
         }
+        if (!with_states) continue;
         auto& state = writes[i].state;
         if (state.payload.size() != geometry_.ChunkPayloadBytes()) {
             throw std::invalid_argument("payload byte length does not match configured chunk size");
@@ -807,12 +827,13 @@ void ChunkStore::PublishTxnStage(TxnStage& plan, TxnBlockMemoryResource* block_m
 
 template <bool Indexed>
 std::uint64_t ChunkStore::CommitTransactionAdmitted(
-    TxnSnapshot& snapshot,
+    TxnSnapshot* snapshot,
     const std::vector<ChunkCoord>& read_set,
     std::vector<TxnChunkWrite> writes,
     const ReplicatedIdentity* replicated, std::vector<TxnTableReads> other_reads,
-    const TxnBlockDeltas* deltas, TxnBlockMemoryResource* block_memory, bool sparse_writes) {
-    RequireOwnTxnSnapshot(snapshot);
+    const TxnBlockDeltas* deltas, TxnBlockMemoryResource* block_memory, bool sparse_writes,
+    const StatementGroup* group) {
+    if (snapshot) RequireOwnTxnSnapshot(*snapshot);
     if (access_mode_ == AccessMode::kReadOnly) {
         throw std::invalid_argument("store is read-only");
     }
@@ -864,7 +885,9 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         read_count += participant.coords.size();
         participant.store->ThrowIfDurabilityPoisoned();
     }
-    ValidateTxnWrites(writes);
+    // A statement supplies coordinates first. PrepareTxnChunkState validates
+    // each result against its locked source below.
+    ValidateTxnWrites(writes, /*with_states=*/group == nullptr);
 
     // From here the transaction ends whatever happens, except for an invalid
     // value found under the locks.
@@ -874,7 +897,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         EndSnapshotOnExit(const EndSnapshotOnExit&) = delete;
         EndSnapshotOnExit& operator=(const EndSnapshotOnExit&) = delete;
         ~EndSnapshotOnExit() {
-            if (armed_) {
+            if (armed_ && snapshot_) {
                 store_->EndTxnSnapshot(*snapshot_);
             }
         }
@@ -884,11 +907,11 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
         ChunkStore* store_;
         TxnSnapshot* snapshot_;
         bool armed_ = true;
-    } end_snapshot(this, &snapshot);
+    } end_snapshot(this, snapshot);
     if (writes.empty() && !sparse_writes) {
         // A transaction that wrote nothing read one consistent snapshot; it
         // only has to still be registered.
-        txn_history_->ValidateAndEnd(snapshot, {});
+        txn_history_->ValidateAndEnd(*snapshot, {});
         return 0;
     }
     ThrowIfDurabilityPoisoned();
@@ -941,16 +964,23 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     add_sparse(this, deltas);
     for (const auto& participant : other_reads) add_sparse(participant.store, participant.deltas);
     TxnStage::HeldLocks locks(memory);
-    TxnStage::Lock(targets, locks, snapshot.deadline_);
+    TxnStage::Lock(targets, locks, snapshot ? std::optional{snapshot->deadline_} : std::nullopt);
     TxnStage plan(memory);
     plan.targets = targets;
     ThrowIfDurabilityPoisoned();
     for (const auto& participant : other_reads) participant.store->ThrowIfDurabilityPoisoned();
-    try {
-        plan.ValidateLocked(*this, writes);
-    } catch (const std::invalid_argument&) {
-        end_snapshot.Disarm();
-        throw;
+    if (group) {
+        // NOW() and DEFAULT COMMIT_TIME see one time across all members.
+        for (const auto& target : targets) plan.commit_time_ms = NextCommitTimeMs(*target.chunk);
+        for (auto& target : targets)
+            if (!PrepareStatementWrite(*group, *target.chunk, plan.commit_time_ms, writes[target.write])) target.write = kNoWrite;
+    } else {
+        try {
+            plan.ValidateLocked(*this, writes);
+        } catch (const std::invalid_argument&) {
+            end_snapshot.Disarm();
+            throw;
+        }
     }
 
     // With every touched chunk locked no write can come between this check
@@ -958,7 +988,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     // cannot both commit.
     // This checks the read dependency, while durability is provided for
     // the changed chunks below. Relaxed inputs need their own WAL barrier.
-    {
+    if (snapshot) {
         std::vector<ChunkCoord> coords;
         coords.reserve(writes.size() + reads.size());
         for (const auto& target : targets) {
@@ -980,10 +1010,14 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
             (void)PlanTxnBlockRebase(*participant.deltas, store.store_id(), store.geometry_, current,
                 store.var_max_chunk_bytes_, memory);
         }
-        txn_history_->ValidateAndEnd(snapshot, coords);
+        txn_history_->ValidateAndEnd(*snapshot, coords);
     }
 
     PlanTxnStage(plan, writes, replicated, deltas, write_metadata);
+    if (group) {
+        for (const auto& change : plan.changes) group->changed(*change.target->chunk, *change.write);
+        if (plan.changes.empty()) group->reply(0U, {});
+    }
     if (plan.changes.empty()) return 0U;
     BuildTxnStage(plan, replicated, block_memory, write_metadata,
         replicated != nullptr ? replicated->txn : std::span<const std::uint8_t>{});
@@ -1006,10 +1040,11 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     std::vector<ChunkCoord> changed_coordinates;
     changed_coordinates.reserve(changes.size());
     for (const auto& change : changes) changed_coordinates.push_back(change.target->coord);
+    if (group) group->reply(ReportedVersion(version), changed_coordinates);
     SnapshotGenerationWriteGuard snapshot_write(this, changed_coordinates);
     bool intent_visible = false;
     try {
-        EnsureDirectoryPathExists(intent_dir, /*durable_sync=*/true);
+        EnsureIntentDirectoryPrepared(intent_dir);
         AtomicWrite(intent_path, rollback_record, /*fsync_file=*/true, /*fsync_directory=*/true, &intent_visible);
     } catch (const std::exception&) {
         bool cleaned = true;
@@ -1296,7 +1331,8 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
     for (auto& table : tables) {
         auto& store = *table.store;
         if (table.snapshot) store.RequireOwnTxnSnapshot(*table.snapshot);
-        else if (!table.edit || !table.writer) throw std::logic_error("a transaction table has no snapshot");
+        else if ((!table.edit && !(table.statement && managed)) || !table.writer)
+            throw std::logic_error("a transaction table has no snapshot");
         store.ThrowIfDurabilityPoisoned();
         if (!table.writer) continue;
         RequireFeature(store.features_, *FindFeature("commit_groups"));
@@ -1310,7 +1346,7 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
             throw std::invalid_argument("the push's revision is not above the follower's revision");
         // An edit has its state, and that state its checks, under the locks.
         if (table.edit) table.writes.assign(1U, TxnChunkWrite{.coord = table.edit->coord, .state = {}});
-        else store.ValidateTxnWrites(table.writes);
+        else store.ValidateTxnWrites(table.writes, /*with_states=*/table.statement == nullptr);
         // A managed commit changes no index here: applying it does.
         if (store.secondary_indexes_ && !managed)
             group.admissions.push_back(LockSecondaryIndexMutation(*store.secondary_indexes_));
@@ -1372,7 +1408,14 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
             if (!edit->apply(state, plan.commit_time_ms)) return false;
             store.ValidateTxnWrites(table.writes);
         }
-        plan.ValidateLocked(store, table.writes);
+        if (const auto* statement = table.statement) {
+            for (const auto& target : plan.targets) plan.commit_time_ms = store.NextCommitTimeMs(*target.chunk);
+            for (auto& target : std::span(targets).subspan(begin, offset - begin))
+                if (!store.PrepareStatementWrite(*statement, *target.chunk, plan.commit_time_ms, table.writes[target.write]))
+                    target.write = kNoWrite;
+        } else {
+            plan.ValidateLocked(store, table.writes);
+        }
         if (table.snapshot) store.txn_history_->ValidateAndEnd(*table.snapshot, whole);
         part.metadata = {.message = table.publishes_message && metadata ? metadata->message : nullptr,
             .tag = table.writer && metadata ? metadata->tag : nullptr};
@@ -1387,6 +1430,10 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
         store.PlanTxnStage(plan, table.writes, source != nullptr ? &part.replicated : nullptr, table.deltas,
             &part.metadata, force_last);
         if (!table.writer && !plan.changes.empty()) throw std::logic_error("read participant has changes");
+        if (table.statement) {
+            for (const auto& change : plan.changes) table.statement->changed(*change.target->chunk, *change.write);
+            if (plan.changes.empty()) table.statement->reply(0U, {});
+        }
         member_count += plan.changes.size();
     }
     if (offset != targets.size()) throw std::logic_error("unordered transaction tables");

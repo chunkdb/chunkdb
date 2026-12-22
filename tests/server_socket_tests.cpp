@@ -166,6 +166,12 @@ void Keepalive() {
         assert(!ConfigureTcpKeepalive(connection.accepted, interval, &error) && !error.empty());
     assert(!ConfigureTcpKeepalive(kInvalidSocket, 60000U, &error) && !error.empty());
 }
+void LoopbackHosts() {
+    for (const auto* host : {"localhost", "127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1"}) assert(IsLoopbackHost(host));
+    // A name is not an address, whatever it starts with.
+    for (const auto* host : {"", "0.0.0.0", "::", "192.0.2.1", "::ffff:192.0.2.1", "127.db.example", "127.0.0.1.example"})
+        assert(!IsLoopbackHost(host));
+}
 void InvalidDescriptorRemainsFailure() {
     std::string error; int code = 0;
     assert(!ConfigureSocketRecvTimeout(kInvalidSocket, 5000U, &error, &code));
@@ -176,6 +182,7 @@ void InvalidDescriptorRemainsFailure() {
 int main() {
     Keepalive(); LiveClientAndPendingData(); ClosedPeer(false); ClosedPeer(true); InvalidDescriptorRemainsFailure();
     BoundedReceiveSpin();
+    LoopbackHosts();
     ListenerBindingAndAcceptBackoff();
     std::puts("socket timeout passed: live, pending data, FIN, reset, invalid descriptor");
 }

@@ -235,7 +235,7 @@ void ChunkStore::PrepareSecondaryIndexes(std::uint64_t revision, Visit&& visit, 
                                   const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
                             emit(coord, presence, payload, vars);
                         });
-                    }));
+                    }, this));
                 }
             } catch (const std::exception&) {
                 owner->NoteFailedLayersLocked();

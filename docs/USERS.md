@@ -71,7 +71,7 @@ REPLICATION permits [WATCH REPLICATION](reference/feed/watch-replication.md#watc
 | GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, ordinary WATCH | READ on the table |
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on all tables |
-| SET BLOCK, DELETE BLOCK, SET CHUNK | WRITE on the table |
+| SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, SET or DELETE over AREA or BLOCKS | WRITE on the table |
 | ALTER TABLE, DROP TABLE, RECOVER TABLE, PROMOTE TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
 | CREATE TABLE | ADMIN on the name, on a matching prefix, or on all tables; WITH follower also needs REPLICATION |
 | APPLY, APPLY GROUP | REPLICATION |
@@ -100,6 +100,7 @@ Changing your own password is the exception to the user-management requirement.
 A table with no rights for your user appears absent with NO_TABLE in statements that require an existing table. CREATE TABLE, the destination of RENAME TO, and RESTORE TABLE check the right to use the name and can return PERMISSION_DENIED even when that name is absent.
 Missing rights otherwise produce PERMISSION_DENIED.
 Rights changes affect existing connections immediately.
+A right belongs to the table a statement uses: when another table takes the name while a statement starts, the right is checked again for that table.
 An ordinary table watch, including a slot watch, ends when its user loses READ on the table. The server sends NO_TABLE best-effort and closes the connection.
 A replication watch continues through changes to table READ. Losing REPLICATION on `*` ends it with a best-effort PERMISSION_DENIED and closes the connection.
 A watch of a slot its user does not own ends the same way when that user loses ADMIN on `*`.

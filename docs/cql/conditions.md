@@ -2,6 +2,8 @@
 
 WHERE keeps only present blocks for which the condition is true in GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS. [GET BLOCKS by value](../reference/blocks/block-value-lookups.md) needs a usable index or explicit ALLOW SCAN. IF in SET BLOCK and DELETE BLOCK also requires true. A table CHECK rejects false and accepts unknown. See [Table checks](../reference/tables/checks.md#checks).
 
+[Area writes](../reference/chunks/area-writes.md) without WHERE affect present blocks. DELETE with WHERE also visits only present blocks. SET with WHERE creates a block at each absent position where the condition is true. Use `WHERE NOT EXISTS` to fill gaps.
+
 For a rectangular GET BLOCKS WHERE covering more than 16 chunks, a session with `block_value_lookup=true` needs a usable index or ALLOW SCAN. Without ALLOW SCAN, the server returns INVALID_ARGUMENT if no index qualifies (`reason=no_index`), the index is unavailable (`reason=index_unavailable`), or the plan exceeds a page bound (`reason=index_candidate_limit`). See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
 
 Use boolean values, EXISTS, comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), IS [NOT] NULL, [NOT] BETWEEN, or [NOT] IN with a list of literals or parameters. Combine conditions with NOT, AND, and OR in that precedence order, or use parentheses. Values can use `+`, `-`, `*`, `/`, `%`, and unary minus.
