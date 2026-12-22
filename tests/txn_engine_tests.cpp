@@ -1237,7 +1237,10 @@ void TestGroupFeedIdentity() {
         ExpectReply(run("BEGIN"), "+OK\r\n");
         ExpectReply(run("GET BLOCK 0 0 FROM c"), "_\r\n");
         ExpectReply(run("SET BLOCK 0 0 IN a n = 1"), "_\r\n");
-        ExpectReply(run("SET BLOCK 2 0 IN a n = 2"), "_\r\n");
+        // Several chunks: the replay below must not follow the order in which
+        // the file system lists their WALs.
+        for (const auto* x : {"14", "2", "10", "6", "4", "12", "8"})
+            ExpectReply(run(std::string("SET BLOCK ") + x + " 0 IN a n = 2"), "_\r\n");
         ExpectReply(run("SET BLOCK 0 0 IN b n = 3"), "_\r\n");
         assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n"));
         std::string tables = "*2\r\n";
@@ -1273,7 +1276,8 @@ void TestGroupFeedIdentity() {
     const auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
     auto reader = catalog->Require("a")->ReadFeedArchive(start);
     const auto replayed = reader.Next();
-    assert(replayed && replayed->txn && *replayed->txn == expected && *replayed->protocol_frame == live);
+    assert(replayed && replayed->txn && *replayed->txn == expected);
+    ExpectReply(*replayed->protocol_frame, live);
     const auto alone = reader.Next();
     assert(alone && alone->txn && alone->txn->id == 2U);
     const auto single = reader.Next();
