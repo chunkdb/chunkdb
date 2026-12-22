@@ -73,7 +73,9 @@ RETURNING reads the block the same way, so it needs WRITE, which includes READ.
 ## Limits
 
 Value bounds follow the table's column types and `var_max_chunk_bytes`.
+GET BLOCK has a fixed 64 MiB reply limit. A larger reply returns OUT_OF_RANGE.
 RETURNING produces at most one row for a block write. HELLO reports `limits.max_returning_rows` (65536) and `max_response_bytes`. A row that exceeds either reply bound causes `OUT_OF_RANGE reason=returning_limit` and leaves the write unapplied.
+For both GET BLOCK and RETURNING, the byte limit includes framing and every occurrence of a repeated column.
 A message has at most `limits.max_message_bytes` (16384) bytes, reported by HELLO. The same syntax and limits apply to SET CHUNK.
 See [Transactions](../../TRANSACTIONS.md#limits) for transaction bounds and [Protocol](../../protocol/parameters.md#parameters) for parameter bounds.
 

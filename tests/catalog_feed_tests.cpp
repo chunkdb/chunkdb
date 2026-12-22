@@ -32,8 +32,35 @@
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 
+// Fails one allocation on the calling thread, as in the poller tests.
+namespace allocation { thread_local long fail_after = -1; }
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void* operator new(std::size_t bytes) {
+    if (allocation::fail_after == 0) { allocation::fail_after = -1; throw std::bad_alloc(); }
+    if (allocation::fail_after > 0) --allocation::fail_after;
+    if (auto* memory = std::malloc(bytes == 0U ? 1U : bytes)) return memory;
+    throw std::bad_alloc();
+}
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { ::operator delete(memory); }
+
 namespace chunkdb {
 struct CatalogFeedTestAccess {
+    static void BeforeRegistration(CatalogFeed& feed, std::function<void()> run) { feed.before_registration_ = std::move(run); }
+    // Whether another thread could take the feed's lock now.
+    static bool Unlocked(CatalogFeed& feed) {
+        bool taken = false;
+        std::thread([&] {
+            taken = feed.mutex_.try_lock();
+            if (taken) feed.mutex_.unlock();
+        }).join();
+        return taken;
+    }
     static bool HoldsDdl(Table& table) {
         std::lock_guard lock(table.ddl_mutex_.mutex_);
         return table.ddl_mutex_.locked_;
@@ -892,6 +919,56 @@ void TestResumeAfter() {
     assert(Render(CatalogPush(NextBytes(*ahead)).events) == "table create t . two");
 }
 
+// The last watch leaves while another resumes: the resumed watch keeps the
+// records it found and receives the next change.
+void TestLastUnwatchDuringResume() {
+    FakeCatalog catalog;
+    catalog.SetTable("t", "one");
+    auto feed = MakeFeed(catalog);
+    auto first = feed->Subscribe(true, {});
+    (void)NextBytes(*first);
+    const auto position = At(feed->epoch(), first->revision());
+    std::thread leaving;
+    CatalogFeedTestAccess::BeforeRegistration(*feed, [&] {
+        // An UNWATCH started here waits until the resumed watch is registered.
+        assert(!CatalogFeedTestAccess::Unlocked(*feed));
+        leaving = std::thread([&] { first.reset(); });
+    });
+    auto resumed = feed->Subscribe(true, {}, position);
+    leaving.join();
+    CatalogFeedTestAccess::BeforeRegistration(*feed, {});
+    assert(catalog.reads == 1U && resumed->revision() == position.revision);
+    catalog.SetTable("t", "two");
+    Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
+    assert(Render(CatalogPush(NextPushBytes(*resumed)).events) == "table alter t . two");
+}
+
+// Any allocation of a new watch may fail: the feed keeps serving statements
+// and later watches, and keeps no records without a watch.
+void TestFailedSubscribeAllocation() {
+    for (const bool watched : {false, true}) {
+        FakeCatalog catalog;
+        catalog.SetTable("t", "one");
+        auto feed = MakeFeed(catalog);
+        const auto keeper = watched ? feed->Subscribe(true, {}) : nullptr;
+        for (long allowed = 0; ; ++allowed) {
+            assert(allowed < 1000);
+            std::shared_ptr<CatalogSubscription> watch;
+            allocation::fail_after = allowed;
+            try { watch = feed->Subscribe(true, {}); } catch (const std::bad_alloc&) { assert(allocation::fail_after == -1); }
+            allocation::fail_after = -1;
+            const auto text = std::to_string(allowed);
+            catalog.SetTable("t", text);
+            const auto reads = catalog.reads;
+            Change(*feed, CatalogScope{.tables = {"t"}, .all_tables = false}, "admin");
+            assert(catalog.reads == (watched || watch ? reads + 1U : reads));
+            const auto next = feed->Subscribe(true, {});
+            assert(Render(CatalogPush(NextBytes(*next)).events) == "table create t . " + text);
+            if (watch) break;
+        }
+    }
+}
+
 void TestProgressCoalesces() {
     FakeCatalog catalog;
     catalog.SetTable("t", "one");
@@ -1310,6 +1387,8 @@ int main() {
     TestResyncWithSmallBudget();
     TestSecondWatchRefused();
     TestResumeAfter();
+    TestLastUnwatchDuringResume();
+    TestFailedSubscribeAllocation();
     TestProgressCoalesces();
     TestDurableClock();
     TestCancelKeepsNeededMark();

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,8 +51,12 @@ struct UserAdmissionResult {
     std::uint64_t retry_after_ms = 0U;
     std::shared_ptr<UserConnectionTicket> ticket{};
 };
+// What a login is checked against. A login waiting for its proof holds it, so
+// it has a bounded size: the user's rights are not part of it.
 struct UserAuthenticationSnapshot {
-    User user;
+    scram::Verifier verifier;
+    std::optional<scram::Verifier> added_verifier;
+    bool requires_channel_binding = false;
     std::shared_ptr<UserAdmissionState> state;
     std::uint64_t verifier_generation = 0U;
 };

@@ -16,13 +16,24 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace chunkdb {
 struct IdleTransportTestAccess {
     static void SetPools(IdleIo& io, const std::shared_ptr<server_detail::ConnectionByteBudget>& pool) {
         io.login_line_credit_ = pool;
         io.line_credit_ = pool;
+        io.data_line_credit_ = pool;
         io.control_output_credit_ = pool;
+    }
+    static auto HoldInputCredit(IdleIo& io) {
+        io.data_credit_ = std::make_shared<server_detail::ConnectionByteBudget>(1U, [] {});
+        return io.data_credit_->TryAcquire(1U);
+    }
+    static auto Pump(IdleIo& io) {
+        io.PumpCredits<false>();
+        assert(io.data_waiter_count_.load() == io.data_waiters_.size());
+        return std::exchange(io.credit_ready_, {});
     }
     static bool Progress(IdleIo& io, ServerConnection& connection) { return io.Progress(connection); }
     static bool Read(IdleIo& io, ServerConnection& connection) { return io.Read(connection); }
@@ -219,6 +230,43 @@ void ReadAheadSurvivesReply(Transport& transport, bool split_record) {
     assert(connection.response.find("HELLO was already sent on this connection") != std::string::npos);
 }
 
+void GreetingParsesReadyBytesBeforeExpiry(Transport& transport) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.pending.append("HELLO ", 6U);
+    assert(SSL_write(pair.client.get(), "3\r\n", 3) == 3);
+    connection.handshake_deadline = Clock::now();
+    connection.input_deadline = connection.handshake_deadline;
+    connection.read_ready = true;
+    auto ready = pair.owned;
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    assert(ready && connection.session.greeted && connection.phase == Phase::kReply);
+    assert(connection.response.starts_with('%') && !connection.session.close_after_reply);
+}
+
+void ExpiredLineDoesNotConsumeRemainder(Transport& transport, bool buffered) {
+    TlsPair pair(transport);
+    pair.FinishHandshake();
+    auto& connection = pair.connection;
+    connection.session.greeted = true;
+    connection.pending.append("PI", 2U);
+    assert(SSL_write(pair.client.get(), "NG\r\n", 4) == 4);
+    if (buffered) assert(IdleTransportTestAccess::Read(transport.io, connection));
+    auto* input = SSL_get_rbio(pair.server.get());
+    const auto queued = BIO_ctrl_pending(input);
+    assert((queued == 0U) == buffered);
+    // Only a later service can find the deadline expired, not the parse right after the read.
+    connection.received_at.reset();
+    connection.input_deadline = Clock::now();
+    connection.read_ready = !buffered;
+    auto ready = pair.owned;
+    IdleTransportTestAccess::Serve(transport.io, ready);
+    assert(!ready && !connection.session.request_admitted && connection.request_line.empty());
+    assert(BIO_ctrl_pending(input) == queued);
+    assert(connection.pending.unconsumed_size() == (buffered ? 6U : 2U));
+}
+
 void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
     TlsPair pair(transport);
     pair.FinishHandshake();
@@ -252,6 +300,38 @@ void ExpiredFrameRefusesReadableRemainder(Transport& transport) {
     assert(reply == expected);
 }
 
+void ExpiredCreditWaitYieldsToNextRequest(Transport& transport) {
+    auto held = IdleTransportTestAccess::HoldInputCredit(transport.io);
+    assert(held);
+    auto expired = std::make_shared<ServerConnection>();
+    auto next = std::make_shared<ServerConnection>();
+    for (const auto& connection : {expired, next}) {
+        connection->socket = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(connection->socket != kInvalidSocket);
+        connection->phase = Phase::kInput;
+        connection->session.greeted = true;
+        connection->request_line = "SET BLOCK 0 0 IN default bits=$1\r\n";
+        connection->payload.plan = CommandEngine::PayloadPlan::kParameters;
+        connection->payload.parameter_limits = {1U};
+        connection->pending.append("$1\r\nx\r\n", 7U);
+        assert(IdleTransportTestAccess::Progress(transport.io, *connection));
+        assert(connection->waiting_credit && connection->credit_deadline);
+    }
+    assert(IdleTransportTestAccess::Pump(transport.io).empty());
+    // The only byte is returned after the first wait expires, before the next scan.
+    expired->credit_deadline = Clock::now();
+    held.reset();
+    const auto ready = IdleTransportTestAccess::Pump(transport.io);
+    assert(ready.size() == 2U && ready[0] == expired && ready[1] == next);
+    assert(next->payload_credit && !next->waiting_credit && next->input_deadline);
+    IdleTransportTestAccess::Serve(transport.io, expired);
+    assert(expired && expired->session.close_after_reply && expired->phase == Phase::kReply);
+    assert(expired->response.starts_with("-ERR BUSY reason=input_budget "));
+    assert(!expired->payload_credit && !expired->session.request_admitted && !expired->framing_started);
+    assert(expired->pending.unconsumed_size() == 7U);
+    for (const auto& connection : ready) CloseSocket(std::exchange(connection->socket, kInvalidSocket));
+}
+
 void WriteTimeoutCountsCompletedTlsRecord(Transport& transport) {
     TlsPair pair(transport);
     pair.FinishHandshake();
@@ -274,6 +354,10 @@ void WriteTimeoutCountsCompletedTlsRecord(Transport& transport) {
     assert(connection.response_offset == 16384U && connection.response_write_size == 16384);
     assert(connection.io_wait == POLLOUT && connection.output_deadline == extended);
 
+    // A retry could now write the next record. Expiry must win over readiness.
+    std::string record(16384U, '\0');
+    assert(SSL_read(pair.client.get(), record.data(), static_cast<int>(record.size())) == static_cast<int>(record.size()));
+    assert(record == std::string(record.size(), 'w'));
     std::string log;
     SetLogSinkForTests([&](const std::string& line) { log += line; });
     connection.output_deadline = Clock::now() - std::chrono::milliseconds(1);
@@ -283,9 +367,7 @@ void WriteTimeoutCountsCompletedTlsRecord(Transport& transport) {
     assert(!ready);
     assert(log.find("reply progress deadline exceeded after 16384 of 65536 bytes in the current reply buffer") !=
         std::string::npos);
-    std::string record(16384U, '\0');
-    assert(SSL_read(pair.client.get(), record.data(), static_cast<int>(record.size())) == static_cast<int>(record.size()));
-    assert(record == std::string(record.size(), 'w'));
+    assert(connection.response_offset == 16384U);
 }
 }
 
@@ -304,7 +386,11 @@ int main(int argc, char** argv) {
     PriorThreadErrorDoesNotEndWrite(transport);
     ReadAheadSurvivesReply(transport, false);
     ReadAheadSurvivesReply(transport, true);
+    GreetingParsesReadyBytesBeforeExpiry(transport);
+    ExpiredLineDoesNotConsumeRemainder(transport, false);
+    ExpiredLineDoesNotConsumeRemainder(transport, true);
     ExpiredFrameRefusesReadableRemainder(transport);
+    ExpiredCreditWaitYieldsToNextRequest(transport);
     WriteTimeoutCountsCompletedTlsRecord(transport);
-    std::puts("TLS transport passed: error queue, buffered reads, late frame refusal and record write progress");
+    std::puts("TLS transport tests passed for error handling, buffered reads, input credit and I/O deadlines");
 }

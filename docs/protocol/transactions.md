@@ -10,7 +10,9 @@ Both bounds count distinct table and chunk-coordinate pairs across ordinary BEGI
 
 BEGIN opens a transaction on the connection. Its first executable statement, including PING or DESCRIBE, captures one directory cut for tables the session can read and records errors for authorized tables unavailable at that cut. The server charges snapshot bookkeeping to the transaction and server byte limits before registering snapshots.
 An authorized statement that uses a table that was busy or advanced during capture receives `CONFLICT reason=snapshot_busy`.
-Transactional GET AREA, GET BLOCKS and AGGREGATE check the table's snapshot even when the selection is empty or reads only staged writes. SCAN CHUNKS in a READ ONLY transaction checks its snapshot even for an empty page. If the snapshot was evicted for history space, the statement returns `CONFLICT reason=history_limit`.
+Every transactional table statement checks its snapshot, including empty pages and reads or edits served entirely from a private chunk. If the snapshot was evicted for history space, the statement returns `CONFLICT reason=history_limit`.
+GET BLOCK records its read only after preparing the reply. Cancellation or a reply over the byte limit adds no dependency to COMMIT.
+The lifetime starts at BEGIN, including BEGIN READ ONLY. COMMIT after expiry returns `CONFLICT reason=duration` even if no snapshot was captured. With BEGIN ID it first looks for the result of an earlier commit with that ID, and an expired COMMIT leaves the ID free for a retry.
 COMMIT returns null when it publishes nothing. With one write table it returns the table revision as an integer. With several write tables and at least one change it returns a RESP3 map with two fields. A transaction opened by BEGIN ID that stages a write returns the map for one table too, and its COMMIT can answer an earlier commit with that ID. See [Request IDs](request-ids.md).
 
 | Key | RESP3 value |

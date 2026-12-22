@@ -230,6 +230,41 @@ void RepeatedTransactions() {
     Expect(s.Value(), Row(3U));
 }
 
+// COMMIT past the transaction's lifetime writes nothing and leaves the ID
+// free. The result of an earlier commit is still answered.
+void ExpiredTransactionFreesItsId() {
+    ScopedTempDir dir("chunkdb-id-expired");
+    Server s(dir.path());
+    s.Tables();
+    const auto expire = [&] { s.session.transaction->started -= 60s; };
+    const std::vector<std::string> body{"SET BLOCK 0 0 IN t n = 1", "SET AREA 0 0 TO 0 0 IN other n = 2 WHERE NOT EXISTS"};
+    // Before the first snapshot, then with writes in one table and in two.
+    for (std::size_t writes = 0U; writes <= body.size(); ++writes) {
+        Expect(s.Run("BEGIN ID $1", {"late"}), "+OK\r\n");
+        for (std::size_t i = 0U; i < writes; ++i) assert(!s.Run(body[i]).starts_with('-'));
+        expire();
+        ExpectError(s.Run("COMMIT"), "CONFLICT reason=duration ");
+        assert(s.session.transaction == nullptr);
+        Expect(s.Run("SHOW COMMIT $1", {"late"}), "_\r\n");
+    }
+    Expect(s.Value(), "_\r\n");
+    for (const std::string line : {"SET AREA 0 0 TO 0 0 IN t n = 3", "DELETE AREA 0 0 TO 0 0 FROM t"}) {
+        Expect(s.Run("BEGIN"), "+OK\r\n");
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 2"), "_\r\n");
+        expire();
+        ExpectError(s.Run(line), "CONFLICT reason=duration ");
+        Expect(s.Run("ROLLBACK"), "+OK\r\n");
+    }
+    const auto first = Transaction(s, {"late"}, body);
+    assert(first.starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n$8\r\nversions\r\n%2\r\n"));
+    Expect(s.Run("BEGIN ID $1", {"late"}), "+OK\r\n");
+    for (const auto& line : body) (void)s.Run(line);
+    expire();
+    Expect(s.Run("COMMIT"), first);
+    Expect(s.Value(), Row(1U));
+    Expect(s.Value("other"), Row(2U));
+}
+
 void ShowCommitReports() {
     ScopedTempDir dir("chunkdb-id-show");
     Server s(dir.path());
@@ -621,6 +656,7 @@ void ArchivingAnswersButTakesNoIds() {
 int main() {
     RepeatedWrites();
     RepeatedTransactions();
+    ExpiredTransactionFreesItsId();
     ShowCommitReports();
     SurvivesLifecycleAndRestart();
     DrainedStatements();

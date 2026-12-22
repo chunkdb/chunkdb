@@ -65,10 +65,6 @@ void OnHangup(int) {
 }
 #endif
 
-bool IsLoopbackBindAddress(const std::string& host) {
-    return host == "localhost" || host == "::1" ||
-           host == "127.0.0.1" || host.rfind("127.", 0) == 0;
-}
 
 void PrintUsage() {
     std::cout
@@ -546,7 +542,7 @@ int main(int argc, char** argv) {
                 {{"workers", "4"}});
         }
 
-        if (!engine_config.require_auth && !IsLoopbackBindAddress(server_config.host)) {
+        if (!engine_config.require_auth && !chunkdb::server_detail::IsLoopbackHost(server_config.host)) {
             chunkdb::LogMessage(
                 chunkdb::LogLevel::kWarn,
                 chunkdb::LogComponent::kServer,
@@ -557,7 +553,7 @@ int main(int argc, char** argv) {
                 });
         }
 
-        if (!server_config.tls_enabled && !IsLoopbackBindAddress(server_config.host)) {
+        if (!server_config.tls_enabled && !chunkdb::server_detail::IsLoopbackHost(server_config.host)) {
             // SCRAM keeps passwords off the wire, but values and statements
             // travel in the clear (docs/design/USERS_DESIGN.md).
             chunkdb::LogMessage(

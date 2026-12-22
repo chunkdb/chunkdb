@@ -54,7 +54,11 @@ FeedSlotFilters MigrationSlotFilters(const MigrationRequest& request, std::uint8
         for (const auto& name : *request.slot_columns) {
             const auto at = std::find_if(schema.columns.begin(), schema.columns.end(), [&](const auto& column) { return column.name == name; });
             if (at == schema.columns.end()) throw std::invalid_argument("unknown feed column: " + name);
-            filters.column_ids->push_back(at->id);
+            auto& ids = *filters.column_ids;
+            // As CREATE SLOT outside a migration (Table::ResolveFeedColumns).
+            if (std::find(ids.begin(), ids.end(), at->id) != ids.end())
+                throw std::invalid_argument("duplicate feed column: " + name);
+            ids.push_back(at->id);
         }
     }
     for (const auto id : filters.column_ids.value_or(std::vector<std::uint32_t>{}))

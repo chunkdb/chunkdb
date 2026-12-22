@@ -271,6 +271,31 @@ void SelectionVariableValues() {
     Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS a"), "*1\r\n$8\r\n12345678\r\n");
 }
 
+// A column named twice is returned twice, and each time counts toward the
+// reply limit.
+void SelectionReturnsRepeatedColumns() {
+    const std::string seed = "SET BLOCK 0 0 IN t n=1,name='" + std::string(64U, 'x') + "'";
+    const std::string name = "$64\r\n" + std::string(64U, 'x') + "\r\n";
+    Fixture f(QueryLimits{.max_area_response_bytes = 240U});
+    Reply(f.Run("CREATE TABLE t (n u8, name text(64)) CHUNK 2 x 2"), "+OK\r\n");
+    Revision(f.Run(seed));
+    const auto once = f.Run("SET AREA 0 0 TO 0 0 IN t n=n+1 RETURNING NEW name, n, n");
+    assert(once.starts_with("%4\r\n") &&
+        once.ends_with("$4\r\nrows\r\n*1\r\n*5\r\n:0\r\n:0\r\n" + name + ":2\r\n:2\r\n"));
+    for (const std::string statement : {"SET AREA 0 0 TO 0 0 IN t n=n+1 RETURNING OLD name, name, name",
+             "SET AREA 0 0 TO 0 0 IN t n=n+1 RETURNING NEW name, name, name",
+             "DELETE AREA 0 0 TO 0 0 FROM t RETURNING name, name, name"}) {
+        const auto refused = f.Run(statement);
+        Error(refused, "OUT_OF_RANGE");
+        assert(refused.find("reason=returning_limit") != std::string::npos);
+        Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS n"), "*1\r\n:2\r\n");
+    }
+    Reply(f.Run("BEGIN"), "+OK\r\n");
+    Reply(f.Run("DELETE AREA 0 0 TO 0 0 FROM t RETURNING n, name, n"), PrivateReply(1U, 1U, true) +
+        "*1\r\n*5\r\n:0\r\n:0\r\n:2\r\n" + name + ":2\r\n");
+    Reply(f.Run("ROLLBACK"), "+OK\r\n");
+}
+
 void ConcurrentChunkBatches() {
     Fixture f;
     Reply(f.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
@@ -784,6 +809,7 @@ int main(int argc, char** argv) {
         assert(argc == 1);
         SelectionWrites();
         SelectionVariableValues();
+        SelectionReturnsRepeatedColumns();
         GroupWritesInTransactions();
         ConditionalChunkBatch();
         ConcurrentChunkBatches();
