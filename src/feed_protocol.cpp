@@ -1,4 +1,5 @@
 #include "feed_protocol.hpp"
+#include "chunkdb/migration_health.hpp"
 #include "chunkdb/protocol.hpp"
 #include "store_manifest.hpp"
 #include "chunkdb/feed_slots.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <stdexcept>
+#include <tuple>
 #include <limits>
 #include <type_traits>
 namespace chunkdb {
@@ -15,18 +17,21 @@ namespace {
 void ValidateDims(std::uint8_t dims) {
     if (dims != 2U && dims != 3U) throw std::logic_error("feed entry has invalid dimensions");
 }
-void ValidateArea(std::uint8_t dims, const std::optional<FeedArea>& area) {
+void ValidateArea(std::uint8_t dims, std::span<const FeedArea> areas) {
     ValidateDims(dims);
-    if (!area) return;
-    if (area->dims != dims || (dims == 2U && (area->first.z != 0 || area->last.z != 0)))
-        throw std::invalid_argument("feed area dimensions differ from entry");
-    if (area->first.x > area->last.x || area->first.y > area->last.y ||
-        (dims == 3U && area->first.z > area->last.z)) throw std::invalid_argument("feed area is reversed");
+    for (const auto& area : areas) {
+        if (area.dims != dims || (dims == 2U && (area.first.z != 0 || area.last.z != 0)))
+            throw std::invalid_argument("feed area dimensions differ from entry");
+        if (area.first.x > area.last.x || area.first.y > area.last.y ||
+            (dims == 3U && area.first.z > area.last.z)) throw std::invalid_argument("feed area is reversed");
+    }
 }
-bool InArea(ChunkCoord coord, std::uint8_t dims, const std::optional<FeedArea>& area) {
-    return !area || (coord.x >= area->first.x && coord.x <= area->last.x &&
-        coord.y >= area->first.y && coord.y <= area->last.y &&
-        (dims != 3U || (coord.z >= area->first.z && coord.z <= area->last.z)));
+bool InArea(ChunkCoord coord, std::uint8_t dims, std::span<const FeedArea> areas) {
+    return areas.empty() || std::any_of(areas.begin(), areas.end(), [&](const FeedArea& area) {
+        return coord.x >= area.first.x && coord.x <= area.last.x &&
+            coord.y >= area.first.y && coord.y <= area.last.y &&
+            (dims != 3U || (coord.z >= area.first.z && coord.z <= area.last.z));
+    });
 }
 void ValidateCoord(ChunkCoord coord, std::uint8_t dims) {
     if (dims == 2U && coord.z != 0) throw std::logic_error("feed entry has an inactive chunk coordinate");
@@ -119,6 +124,17 @@ struct CoordinateEncoding {
 };
 }
 namespace {
+// The trailing messages element of a change or chunks push, present only
+// when the commit published one: [[channel, payload], ...].
+void AppendMessages(std::string& out, const std::vector<FeedMessage>& messages) {
+    if (messages.empty()) return;
+    Protocol::AppendArrayHeader(out, messages.size());
+    for (const auto& message : messages) {
+        Protocol::AppendArrayHeader(out, 2U);
+        Protocol::AppendBulk(out, message.channel);
+        Protocol::AppendBulk(out, message.payload);
+    }
+}
 [[nodiscard]] std::pair<std::size_t, std::size_t> SectionOf(
     const ChunkLayout& layout,
     const ChunkLayout::FixedColumn& fixed) {
@@ -141,7 +157,7 @@ std::string EncodeChunkForm(
     const auto little = [](std::string& out, std::uint64_t value, std::size_t bytes) {
         for (std::size_t i = 0U; i < bytes; ++i) out.push_back(static_cast<char>((value >> (8U * i)) & 0xffU));
     };
-    const auto bytes_of = [](const std::vector<std::uint8_t>& data, std::size_t offset, std::size_t size) {
+    const auto bytes_of = [](std::span<const std::uint8_t> data, std::size_t offset, std::size_t size) {
         return std::string_view(reinterpret_cast<const char*>(data.data()) + offset, size);
     };
     std::string form;
@@ -175,10 +191,10 @@ std::string EncodeChunkForm(
 }
 
 std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
-    const Geometry& geometry, const std::optional<FeedArea>& area,
-    const std::optional<std::vector<std::uint32_t>>& ids) {
+    const Geometry& geometry, std::span<const FeedArea> areas,
+    const std::optional<std::vector<std::uint32_t>>& ids, bool keep_message_only) {
     if (entry->kind != FeedEntry::Kind::kChange && entry->kind != FeedEntry::Kind::kChunks) return entry;
-    ValidateArea(entry->dims, area);
+    ValidateArea(entry->dims, areas);
     if (entry->dims != geometry.dims()) throw std::logic_error("feed entry dimensions differ from table");
     if (ids && ids->empty()) throw std::invalid_argument("feed projection must not be empty");
     if (!entry->chunk_forms_complete) throw std::logic_error("chunk feed requires a complete preimage");
@@ -188,13 +204,16 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
     result->schema_version = entry->schema_version; result->commit_time_ms = entry->commit_time_ms; result->user = entry->user;
     result->dims = entry->dims;
     result->chunk_columns = entry->chunk_columns;
+    result->messages = entry->messages;
+    result->message_chunk = entry->message_chunk;
+    result->tag = entry->tag;
     const auto& layout = geometry.LayoutAt(entry->schema_version);
     std::vector<std::size_t> selected;
     if (ids) selected = FeedProjectionIndexes(layout.schema().columns, *ids);
     std::optional<Geometry> historical;
     for (auto chunk : entry->chunk_forms) {
         ValidateCoord(chunk.chunk, entry->dims);
-        if (!InArea(chunk.chunk, entry->dims, area)) continue;
+        if (!InArea(chunk.chunk, entry->dims, areas)) continue;
         if (ids && chunk.form) {
             const auto& form = *chunk.form;
             if (!historical) {
@@ -215,22 +234,24 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
         }
         result->chunk_forms.push_back(std::move(chunk));
     }
-    return result->chunk_forms.empty() ? nullptr : result;
+    if (result->chunk_forms.empty() && !keep_message_only) return nullptr;
+    result->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*result));
+    return result;
 }
 
 std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
-    const std::optional<FeedArea>& area, const std::optional<std::vector<std::uint32_t>>& ids,
+    std::span<const FeedArea> areas, const std::optional<std::vector<std::uint32_t>>& ids,
     bool no_before, const std::vector<Column>& columns) {
     if (entry->kind != FeedEntry::Kind::kChange && entry->kind != FeedEntry::Kind::kSchema) return entry;
-    ValidateArea(entry->dims, area);
+    ValidateArea(entry->dims, areas);
     if (ids && ids->empty()) throw std::invalid_argument("feed projection must not be empty");
-    if (!area && !ids && !no_before) return entry;
+    if (areas.empty() && !ids && !no_before) return entry;
     if (entry->kind == FeedEntry::Kind::kSchema && !ids) return entry;
-    if (entry->kind == FeedEntry::Kind::kChange && area && !ids && !no_before &&
+    if (entry->kind == FeedEntry::Kind::kChange && !areas.empty() && !ids && !no_before &&
         std::all_of(entry->blocks.begin(), entry->blocks.end(), [&](const auto& block) {
-            return InArea(block.chunk, entry->dims, area);
+            return InArea(block.chunk, entry->dims, areas);
         }) && std::all_of(entry->chunk_changes.begin(), entry->chunk_changes.end(), [&](const auto& change) {
-            return InArea(change.chunk, entry->dims, area);
+            return InArea(change.chunk, entry->dims, areas);
         })) return entry->blocks.empty() && entry->chunk_changes.empty() ? nullptr : entry;
     std::vector<std::size_t> selected;
     if (ids) selected = FeedProjectionIndexes(columns, *ids);
@@ -241,15 +262,19 @@ std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const Fee
             filtered->columns.clear();
             for (const auto index : selected) filtered->columns.push_back(columns[index]);
         }
+        filtered->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*filtered));
         return filtered;
     }
-    if (area) std::erase_if(filtered->blocks, [&](const auto& block) {
-        return !InArea(block.chunk, entry->dims, area);
+    if (!areas.empty()) std::erase_if(filtered->blocks, [&](const auto& block) {
+        return !InArea(block.chunk, entry->dims, areas);
     });
-    if (area) std::erase_if(filtered->chunk_changes, [&](const auto& change) {
-        return !InArea(change.chunk, entry->dims, area);
+    if (!areas.empty()) std::erase_if(filtered->chunk_changes, [&](const auto& change) {
+        return !InArea(change.chunk, entry->dims, areas);
     });
-    if (filtered->blocks.empty() && filtered->chunk_changes.empty()) return nullptr;
+    // AREA drops a change that keeps no data, with its messages; otherwise a
+    // change that carries a message is sent even without data.
+    if (filtered->blocks.empty() && filtered->chunk_changes.empty() && (!areas.empty() || entry->messages.empty()))
+        return nullptr;
     const auto project = [&](auto& row) {
         if (!row || !ids) return;
         if (row->size() != columns.size()) throw std::logic_error("feed row does not match its historical schema");
@@ -262,30 +287,220 @@ std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const Fee
         project(block.after);
     }
     if (no_before) for (auto& change : filtered->chunk_changes) change.before.reset();
+    filtered->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*filtered));
     return filtered;
 }
 
+namespace {
+void AppendSchema(std::string& out, const FeedEntry& entry, std::size_t extra_fields) {
+    out = ">2\r\n";
+    Protocol::AppendBulk(out, "schema");
+    Protocol::AppendMapHeader(out, 6U + extra_fields);
+    Protocol::AppendBulk(out, "epoch");
+    Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch));
+    Protocol::AppendBulk(out, "revision");
+    Number(out, ':', entry.position.revision);
+    Protocol::AppendBulk(out, "schema_version");
+    Number(out, ':', entry.schema_version);
+    Protocol::AppendBulk(out, "dims");
+    Number(out, ':', entry.dims);
+    Protocol::AppendBulk(out, "columns");
+    Protocol::AppendColumns(out, entry.columns);
+    Protocol::AppendBulk(out, "chunk_columns");
+    Protocol::AppendColumns(out, entry.chunk_columns);
+}
+
+void AppendPosition(std::string& out, FeedPosition position) {
+    Protocol::AppendBulk(out, StoreIdHex(position.epoch));
+    Number(out, ':', position.revision);
+}
+
+void AppendCoordinates(std::string& out, ChunkCoord coord, std::uint8_t dims) {
+    Number(out, ':', coord.x);
+    Number(out, ':', coord.y);
+    if (dims == 3U) Number(out, ':', coord.z);
+}
+
+void AppendParameter(std::string& out, const ColumnValue& value) {
+    std::visit([&](const auto& v) {
+        using T = std::decay_t<decltype(v)>;
+        const auto little = [&](std::uint64_t bits, std::size_t length) {
+            char bytes[8];
+            for (std::size_t i = 0; i < length; ++i) bytes[i] = static_cast<char>((bits >> (i * 8U)) & 0xffU);
+            Protocol::AppendBulk(out, std::string_view(bytes, length));
+        };
+        if constexpr (std::is_same_v<T, std::uint64_t> || std::is_same_v<T, std::int64_t>)
+            little(static_cast<std::uint64_t>(v), 8U);
+        else if constexpr (std::is_same_v<T, bool>) little(v ? 1U : 0U, 1U);
+        else if constexpr (std::is_same_v<T, float>) little(std::bit_cast<std::uint32_t>(v), 4U);
+        else if constexpr (std::is_same_v<T, double>) little(std::bit_cast<std::uint64_t>(v), 8U);
+        else Value(out, value); // The remaining feed value encodings are bulk strings or NULL.
+    }, value);
+}
+
+void AppendParameterRow(std::string& out, const std::optional<std::vector<ColumnValue>>& row) {
+    if (!row) { Protocol::AppendNull(out); return; }
+    Protocol::AppendArrayHeader(out, row->size());
+    for (const auto& value : *row) AppendParameter(out, value);
+}
+
+void AppendReplicationChunk(std::string& out, const FeedEntry& entry, ChunkCoord coord, std::string_view kind) {
+    ValidateCoord(coord, entry.dims);
+    Protocol::AppendArrayHeader(out, static_cast<std::size_t>(entry.dims) + 3U);
+    AppendCoordinates(out, coord, entry.dims);
+    Number(out, ':', entry.position.revision);
+    Protocol::AppendBulk(out, kind);
+}
+
+std::string_view StepName(SchemaChange::Kind kind) {
+    switch (kind) {
+        case SchemaChange::Kind::kAddColumn: return "add";
+        case SchemaChange::Kind::kDropColumn: return "drop";
+        case SchemaChange::Kind::kRenameColumn: return "rename";
+        case SchemaChange::Kind::kChangeType: return "retype";
+        case SchemaChange::Kind::kChangeAttributes: return "attributes";
+        case SchemaChange::Kind::kAddCheck: return "add_check";
+        case SchemaChange::Kind::kDropCheck: return "drop_check";
+        case SchemaChange::Kind::kOtherDomain: break;
+    }
+    throw std::logic_error("unknown replication schema operation");
+}
+
+void AppendCheck(std::string& out, const CheckConstraint& check) {
+    Protocol::AppendMapHeader(out, 2U);
+    Protocol::AppendBulk(out, "name"); Protocol::AppendBulk(out, check.name);
+    Protocol::AppendBulk(out, "expression"); Protocol::AppendBulk(out, check.expression);
+}
+}  // namespace
+
+std::string BeginReplicationCommit(const FeedEntry& entry, std::size_t chunks) {
+    ValidateDims(entry.dims);
+    std::string out = ">10\r\n";
+    Protocol::AppendBulk(out, "replication");
+    AppendPosition(out, entry.position);
+    Number(out, ':', entry.commit_time_ms);
+    if (entry.user) Protocol::AppendBulk(out, *entry.user); else Protocol::AppendNull(out);
+    Number(out, ':', entry.schema_version);
+    Protocol::AppendArrayHeader(out, chunks);
+    return out;
+}
+
+void AppendReplicationForm(std::string& out, const FeedEntry& entry, ChunkCoord coord,
+    std::optional<std::string_view> form) {
+    AppendReplicationChunk(out, entry, coord, "form");
+    if (form) Protocol::AppendBulk(out, *form); else Protocol::AppendNull(out);
+}
+
+void AppendReplicationBlock(std::string& out, const FeedEntry& entry, ChunkCoord coord,
+    std::int64_t x, std::int64_t y, std::int64_t z,
+    const std::optional<std::vector<ColumnValue>>& after,
+    const std::optional<std::vector<ColumnValue>>& chunk_row) {
+    AppendReplicationChunk(out, entry, coord, "rows");
+    out += "*2\r\n*1\r\n";
+    Protocol::AppendArrayHeader(out, static_cast<std::size_t>(entry.dims) + 1U);
+    Number(out, ':', x); Number(out, ':', y);
+    if (entry.dims == 3U) Number(out, ':', z);
+    AppendParameterRow(out, after);
+    AppendParameterRow(out, chunk_row);
+}
+
+std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& blocks, const TableSchema& chunks) {
+    std::string out;
+    AppendSchema(out, entry, 2U);
+    Protocol::AppendBulk(out, "checks");
+    Protocol::AppendArrayHeader(out, blocks.checks.size());
+    for (const auto& check : blocks.checks) AppendCheck(out, check);
+    Protocol::AppendBulk(out, "step");
+    const auto& block_changes = blocks.history.back().changes;
+    const auto& chunk_changes = chunks.history.back().changes;
+    const auto count = [](const auto& changes) {
+        return static_cast<std::size_t>(std::count_if(changes.begin(), changes.end(), [](const SchemaChange& change) {
+            return change.kind != SchemaChange::Kind::kOtherDomain;
+        }));
+    };
+    Protocol::AppendArrayHeader(out, count(block_changes) + count(chunk_changes));
+    const auto append = [&](const auto& changes, bool chunk) {
+        for (const auto& change : changes) {
+            using Kind = SchemaChange::Kind;
+            if (change.kind == Kind::kOtherDomain) continue;
+            const bool check = change.kind == Kind::kAddCheck || change.kind == Kind::kDropCheck;
+            Protocol::AppendMapHeader(out, check ? 2U : 3U + (change.kind == Kind::kChangeType ? 1U : 0U));
+            Protocol::AppendBulk(out, "kind");
+            const auto kind = StepName(change.kind);
+            Protocol::AppendBulk(out, chunk ? "chunk_" + std::string(kind) : std::string(kind));
+            if (check) {
+                Protocol::AppendBulk(out, "check"); AppendCheck(out, change.check);
+                continue;
+            }
+            Protocol::AppendBulk(out, "column_id"); Number(out, ':', change.column.id);
+            Protocol::AppendBulk(out, "default");
+            const auto& column = change.column;
+            if (!column.has_default) Protocol::AppendNull(out);
+            else AppendParameter(out, IsFixedWidth(column.type.kind)
+                ? DecodeColumnValue(column, column.default_value.data()) : DecodeVarValue(column, column.default_value));
+            if (change.kind == Kind::kChangeType) {
+                Protocol::AppendBulk(out, "conversion");
+                constexpr std::string_view conversions[]{"exact", "clamp", "default", "truncate"};
+                Protocol::AppendBulk(out, conversions[static_cast<std::size_t>(change.conversion)]);
+            }
+        }
+    };
+    append(block_changes, false);
+    append(chunk_changes, true);
+    return out;
+}
+
+std::string EncodeReplicationCollect(const FeedEntry& entry, ChunkCoord coord, std::uint64_t version,
+    std::uint64_t commit_time_ms) {
+    ValidateDims(entry.dims);
+    ValidateCoord(coord, entry.dims);
+    std::string out = ">4\r\n";
+    Protocol::AppendBulk(out, "collect");
+    AppendPosition(out, entry.position);
+    Protocol::AppendArrayHeader(out, 1U);
+    Protocol::AppendArrayHeader(out, static_cast<std::size_t>(entry.dims) + 2U);
+    AppendCoordinates(out, coord, entry.dims);
+    Number(out, ':', version);
+    Number(out, ':', commit_time_ms);
+    return out;
+}
+
+std::string EncodeReplicationCompact(FeedPosition position, std::uint64_t before) {
+    std::string out = ">4\r\n";
+    Protocol::AppendBulk(out, "compact");
+    AppendPosition(out, position);
+    Number(out, ':', before);
+    return out;
+}
+
+std::string_view FeedEndMessage(FeedEndCause cause) {
+    switch (cause) {
+        case FeedEndCause::kStopped: return "watched feed was stopped; watch it again";
+        case FeedEndCause::kDropped: return "watched table was dropped";
+        case FeedEndCause::kFenced: return "watched table is fenced; watch it again after RECOVER TABLE";
+        case FeedEndCause::kRecovered: return "watched table was recovered; watch it again to resume";
+        case FeedEndCause::kSwapped: return "watched table was swapped; watch it again";
+        case FeedEndCause::kRenamed: return "watched table was renamed; watch it again";
+        case FeedEndCause::kMigrationRecovery: return kMigrationRecoveryRequiredMessage;
+        case FeedEndCause::kPromoted: return "watched table was promoted; watch it again";
+    }
+    throw std::logic_error("unknown watch end cause");
+}
+
+std::string EncodeFeedEnd(FeedEndCause cause) {
+    if (cause == FeedEndCause::kDropped)
+        return Protocol::Error("NO_TABLE", FeedEndMessage(cause), {{"reason", "watch_table_dropped"}});
+    return Protocol::Error("INTERNAL", FeedEndMessage(cause), {{"reason", "watch_feed_failed"}});
+}
+
 std::string EncodeFeedEntry(const FeedEntry& entry) {
-    if (entry.kind == FeedEntry::Kind::kEnd) return Protocol::Error("NO_TABLE", "watched table was dropped");
+    if (entry.kind == FeedEntry::Kind::kEnd)
+        return entry.protocol_frame ? *entry.protocol_frame : EncodeFeedEnd(FeedEndCause::kStopped);
     if (entry.kind == FeedEntry::Kind::kResync) return EncodeFeedResync(entry.position, std::nullopt);
     if (entry.kind != FeedEntry::Kind::kProgress) ValidateDims(entry.dims);
     std::string out;
     if (entry.kind == FeedEntry::Kind::kSchema) {
-        out = ">2\r\n";
-        Protocol::AppendBulk(out, "schema");
-        Protocol::AppendMapHeader(out, 6U);
-        Protocol::AppendBulk(out, "epoch");
-        Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch));
-        Protocol::AppendBulk(out, "revision");
-        Number(out, ':', entry.position.revision);
-        Protocol::AppendBulk(out, "schema_version");
-        Number(out, ':', entry.schema_version);
-        Protocol::AppendBulk(out, "dims");
-        Number(out, ':', entry.dims);
-        Protocol::AppendBulk(out, "columns");
-        Protocol::AppendColumns(out, entry.columns);
-        Protocol::AppendBulk(out, "chunk_columns");
-        Protocol::AppendColumns(out, entry.chunk_columns);
+        AppendSchema(out, entry, 0U);
         return out;
     }
     if (entry.kind == FeedEntry::Kind::kProgress) {
@@ -296,7 +511,7 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         return out;
     }
     if (entry.kind == FeedEntry::Kind::kChunks) {
-        out = ">9\r\n"; Protocol::AppendBulk(out, "chunks");
+        out = entry.messages.empty() ? ">9\r\n" : ">10\r\n"; Protocol::AppendBulk(out, "chunks");
         Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch)); Number(out, ':', entry.position.revision);
         Number(out, ':', entry.commit_time_ms);
         if (entry.user) Protocol::AppendBulk(out, *entry.user); else Protocol::AppendNull(out);
@@ -309,11 +524,13 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
             Number(out, ':', chunk.version);
             if (chunk.form) Protocol::AppendBulk(out, *chunk.form); else Protocol::AppendNull(out);
         }
-        out += "_\r\n_\r\n";
+        if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
+        Protocol::AppendNull(out);  // Reserved transaction id.
+        AppendMessages(out, entry.messages);
         return out;
     }
     if (entry.kind != FeedEntry::Kind::kChange) throw std::logic_error("unknown feed entry kind");
-    out = ">10\r\n";
+    out = entry.messages.empty() ? ">10\r\n" : ">11\r\n";
     Protocol::AppendBulk(out, "change");
     Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch));
     Number(out, ':', entry.position.revision);
@@ -334,7 +551,8 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         before.Append(out, block.before);
         after.Append(out, block.after);
     }
-    out += "_\r\n_\r\n";  // Reserved tag and transaction id.
+    if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
+    Protocol::AppendNull(out);  // Reserved transaction id.
     Number(out, '*', entry.chunk_changes.size());
     for (const auto& change : entry.chunk_changes) {
         ValidateCoord(change.chunk, entry.dims);
@@ -344,6 +562,7 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         before.Append(out, change.before);
         after.Append(out, change.after);
     }
+    AppendMessages(out, entry.messages);
     return out;
 }
 
@@ -395,12 +614,35 @@ std::size_t FeedChangeItemMinimumEncodedBytes(std::uint8_t dims,
     const std::optional<std::vector<ColumnValue>>& before, const std::optional<std::vector<ColumnValue>>& after) {
     return 4U + 4U * static_cast<std::size_t>(dims) + FeedRowMinimumEncodedBytes(before) + FeedRowMinimumEncodedBytes(after);
 }
-std::size_t FeedChunkFormMinimumEncodedBytes(std::uint8_t dims, const std::shared_ptr<const std::string>& form) {
+std::size_t FeedChunkFormMinimumEncodedBytes(std::uint8_t dims, std::optional<std::size_t> form_bytes) {
     // The array header, the coordinates and version, then the form as a bulk string or a null.
-    return 4U + 3U * (static_cast<std::size_t>(dims) + 1U) + (form ? form->size() + 5U : 3U);
+    return 4U + 3U * (static_cast<std::size_t>(dims) + 1U) + (form_bytes ? *form_bytes + 5U : 3U);
 }
-bool FeedAreaHolds(const std::optional<FeedArea>& area, std::uint8_t dims, ChunkCoord coord) {
-    return InArea(coord, dims, area);
+void SortFeedAreas(std::vector<FeedArea>& areas) {
+    std::sort(areas.begin(), areas.end(), [](const FeedArea& a, const FeedArea& b) {
+        return std::tie(a.first.x, a.first.y, a.first.z, a.last.x, a.last.y, a.last.z) <
+            std::tie(b.first.x, b.first.y, b.first.z, b.last.x, b.last.y, b.last.z);
+    });
+    areas.erase(std::unique(areas.begin(), areas.end()), areas.end());
+}
+bool FeedAreaHolds(std::span<const FeedArea> areas, std::uint8_t dims, ChunkCoord coord) {
+    return InArea(coord, dims, areas);
+}
+void NormalizeFeedChannels(std::vector<std::string>& channels) {
+    if (channels.size() > kMaxFeedChannels) throw std::invalid_argument("a watch or slot takes at most 64 channels");
+    if (std::any_of(channels.begin(), channels.end(), [](const auto& channel) { return !IsValidFeedChannel(channel); }))
+        throw std::invalid_argument("channel names must match [a-z_][a-z0-9_.]* and have 1 to 63 bytes");
+    std::sort(channels.begin(), channels.end());
+    channels.erase(std::unique(channels.begin(), channels.end()), channels.end());
+}
+bool FeedChannelHolds(std::span<const std::string> channels, const std::string& channel) {
+    return std::binary_search(channels.begin(), channels.end(), channel);
+}
+bool FeedEntryMatchesChannels(const FeedEntry& entry, std::span<const std::string> channels) {
+    if (channels.empty() || (entry.kind != FeedEntry::Kind::kChange && entry.kind != FeedEntry::Kind::kChunks)) return true;
+    return std::any_of(entry.messages.begin(), entry.messages.end(), [&](const auto& message) {
+        return FeedChannelHolds(channels, message.channel);
+    });
 }
 std::vector<std::size_t> FeedProjectionIndexes(const std::vector<Column>& columns, const std::vector<std::uint32_t>& ids) {
     if (ids.empty()) throw std::invalid_argument("feed projection must not be empty");
@@ -426,16 +668,123 @@ std::size_t FeedEntryRetainedBytes(const FeedEntry& entry) {
     bytes.Add(sizeof(FeedEntry)); bytes.Add(2U * sizeof(void*));
     if (entry.protocol_frame) { bytes.Add(entry.protocol_frame->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     if (entry.user) bytes.Add(entry.user->capacity());
+    if (entry.tag) { bytes.Add(entry.tag->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     bytes.Storage(entry.blocks.capacity(), sizeof(FeedBlockChange));
     for (const auto& block : entry.blocks) { bytes.Add(FeedRowRetainedBytes(block.before)); bytes.Add(FeedRowRetainedBytes(block.after)); }
     bytes.Storage(entry.chunk_changes.capacity(), sizeof(FeedChunkChange));
     for (const auto& change : entry.chunk_changes) { bytes.Add(FeedRowRetainedBytes(change.before)); bytes.Add(FeedRowRetainedBytes(change.after)); }
+    bytes.Storage(entry.messages.capacity(), sizeof(FeedMessage));
+    for (const auto& message : entry.messages) { bytes.Add(message.channel.capacity()); bytes.Add(message.payload.capacity()); }
     bytes.Storage(entry.chunk_forms.capacity(), sizeof(FeedChunkForm));
     for (const auto& chunk : entry.chunk_forms) if (chunk.form) {
         bytes.Add(chunk.form->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*));
     }
     columns(entry.columns); columns(entry.chunk_columns);
     return bytes.total;
+}
+namespace {
+// RESP sizes as EncodeFeedEntry writes them: a number takes a prefix, its
+// digits and CRLF; a bulk string adds its length line.
+std::size_t Digits(std::uint64_t value) noexcept {
+    std::size_t digits = 1U;
+    for (; value >= 10U; value /= 10U) ++digits;
+    return digits;
+}
+std::size_t NumberBytes(std::uint64_t value) noexcept { return Digits(value) + 3U; }
+std::size_t SignedBytes(std::int64_t value) noexcept {
+    return value < 0 ? Digits(0U - static_cast<std::uint64_t>(value)) + 4U : NumberBytes(static_cast<std::uint64_t>(value));
+}
+std::size_t BulkBytes(std::size_t size) noexcept { return Digits(size) + size + 5U; }
+std::size_t ChunkItemBytes(std::uint8_t dims, const FeedChunkForm& chunk) noexcept {
+    return 4U + SignedBytes(chunk.chunk.x) + SignedBytes(chunk.chunk.y) + (dims == 3U ? SignedBytes(chunk.chunk.z) : 0U) +
+        NumberBytes(chunk.version) + (chunk.form ? BulkBytes(chunk.form->size()) : 3U);
+}
+// The trailing messages element, as AppendMessages writes it.
+std::size_t MessagesBytes(const std::vector<FeedMessage>& messages) noexcept {
+    if (messages.empty()) return 0U;
+    std::size_t bytes = NumberBytes(messages.size());
+    for (const auto& message : messages) bytes += 4U + BulkBytes(message.channel.size()) + BulkBytes(message.payload.size());
+    return bytes;
+}
+// Everything but the chunk items, for a push with `count` chunks.
+std::size_t ChunksHeaderBytes(const FeedEntry& entry, std::size_t count) {
+    return (entry.messages.empty() ? 4U : 5U) + BulkBytes(6U) + BulkBytes(StoreIdHex(entry.position.epoch).size()) +
+        NumberBytes(entry.position.revision) +
+        NumberBytes(entry.commit_time_ms) + (entry.user ? BulkBytes(entry.user->size()) : 3U) +
+        NumberBytes(entry.schema_version) + NumberBytes(count) + (entry.tag ? BulkBytes(entry.tag->size()) : 3U) +
+        3U + MessagesBytes(entry.messages);
+}
+}
+std::size_t FeedChunksEncodedBytes(const FeedEntry& entry) {
+    if (entry.kind != FeedEntry::Kind::kChunks) throw std::logic_error("feed entry is not a chunks push");
+    std::size_t bytes = ChunksHeaderBytes(entry, entry.chunk_forms.size());
+    for (const auto& chunk : entry.chunk_forms) bytes += ChunkItemBytes(entry.dims, chunk);
+    return bytes;
+}
+bool FeedChunksMerge::Add(const std::shared_ptr<const FeedEntry>& entry, std::size_t limit) {
+    if (entry->kind != FeedEntry::Kind::kChunks) throw std::logic_error("only chunks pushes merge");
+    if (!newest_) {
+        const auto bytes = entry->protocol_frame ? entry->protocol_frame->size() : FeedChunksEncodedBytes(*entry);
+        if (bytes > limit) return false;
+        items_.clear();
+        item_bytes_ = 0U;
+        for (std::size_t i = 0U; i < entry->chunk_forms.size(); ++i) {
+            const auto item = ChunkItemBytes(entry->dims, entry->chunk_forms[i]);
+            items_[entry->chunk_forms[i].chunk] = {i, item};
+            item_bytes_ += item;
+        }
+        newest_ = entry;
+        return true;
+    }
+    if (entry->position.epoch != newest_->position.epoch || entry->position.revision <= newest_->position.revision ||
+        entry->dims != newest_->dims) throw std::logic_error("merged chunks pushes are out of order");
+    if (entry->schema_version != newest_->schema_version) return false;
+    // Messages and tags belong to their own commits.
+    if (!entry->messages.empty() || !newest_->messages.empty() || entry->tag || newest_->tag) return false;
+    // A push names each chunk once, so each replaced chunk is counted once.
+    auto bytes = item_bytes_;
+    auto count = items_.size();
+    for (const auto& chunk : entry->chunk_forms) {
+        bytes += ChunkItemBytes(entry->dims, chunk);
+        if (const auto found = items_.find(chunk.chunk); found != items_.end()) bytes -= found->second.bytes;
+        else ++count;
+    }
+    if (ChunksHeaderBytes(*entry, count) + bytes > limit) return false;
+    if (!merged_) {
+        merged_ = std::make_shared<FeedEntry>(*newest_);
+        merged_->protocol_frame.reset();
+    }
+    for (const auto& chunk : entry->chunk_forms) {
+        const auto item = ChunkItemBytes(entry->dims, chunk);
+        if (const auto found = items_.find(chunk.chunk); found != items_.end()) {
+            merged_->chunk_forms[found->second.index] = chunk;
+            found->second.bytes = item;
+        } else {
+            items_[chunk.chunk] = {merged_->chunk_forms.size(), item};
+            merged_->chunk_forms.push_back(chunk);
+        }
+    }
+    item_bytes_ = bytes;
+    merged_->position = entry->position;
+    merged_->commit_time_ms = entry->commit_time_ms;
+    merged_->user = entry->user;
+    newest_ = entry;
+    return true;
+}
+std::shared_ptr<const FeedEntry> FeedChunksMerge::Take() {
+    std::shared_ptr<const FeedEntry> result = newest_;
+    if (merged_) {
+        merged_->protocol_frame = std::make_shared<const std::string>(EncodeFeedEntry(*merged_));
+        result = std::move(merged_);
+    }
+    Clear();
+    return result;
+}
+void FeedChunksMerge::Clear() noexcept {
+    newest_.reset();
+    merged_.reset();
+    items_.clear();
+    item_bytes_ = 0U;
 }
 std::string EncodeFeedResync(FeedPosition position, const std::optional<TableLineage>& lineage) {
     std::string out = ">5\r\n";

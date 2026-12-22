@@ -13,7 +13,6 @@ struct FeedWalPrefix;
 struct ChunkStateImage;
 
 // A short-lived native read that permits live WAL/image replacement on Windows.
-[[nodiscard]] std::vector<std::uint8_t> ReadFeedSnapshotFile(const std::filesystem::path& path);
 [[nodiscard]] std::optional<ArchiveBaseDescriptor> ReadFeedArchiveBaseDescriptor(
     const std::filesystem::path& path, const Geometry& geometry, const StoreId& epoch,
     ChunkCoord coord, std::uint64_t first);

@@ -1,0 +1,1 @@
+- Add opt-in warm-up and write-window diagnostics to the large-world sparse-write benchmark, including Linux writer CPU time, available scheduler and I/O delays, and sampling skew (#326)

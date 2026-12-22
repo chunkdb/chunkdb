@@ -12,7 +12,9 @@
 //   - oversized-geometry rejection for conditional mutations
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -21,9 +23,15 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -34,9 +42,12 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "chunk_file_header.hpp"
 #include "checkpoint.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "test_utils.hpp"
 
 #ifndef _WIN32
@@ -229,7 +240,7 @@ void TestRadiusReads() {
     }
 
     // Negative radius is rejected; an over-large radius is rejected before any
-    // read (disc would exceed 256 chunks).
+    // read (disc would exceed the configured chunk bound).
     bool neg_threw = false;
     try {
         (void)store.ReadChunkRadius(0, 0, -1);
@@ -248,7 +259,7 @@ void TestRadiusReads() {
 
 // ---- Conditional-mutation failure atomicity --------------------------------
 
-void TestBatchCheckpointFailureRollsBackAcrossRestart() {
+void TestBatchCheckpointFailureKeepsCommitAcrossReopen() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-batch-atomic");
     auto config = BaseConfig(dir.path());
     config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
@@ -279,7 +290,7 @@ void TestBatchCheckpointFailureRollsBackAcrossRestart() {
         assert(store.GetBlockBits(0, 0) == "01010");
     }
 
-    // 5. Crash-style restart: the rejected batch must remain absent.
+    // Reopening preserves the acknowledged batch and the later write.
     {
         chunkdb::ChunkStore recovered(config);
         assert(recovered.GetBlockBits(0, 0) == "01010");
@@ -287,11 +298,15 @@ void TestBatchCheckpointFailureRollsBackAcrossRestart() {
     }
 }
 
-void TestCasCheckpointFailureRollsBack() {
+void TestCasCheckpointFailureKeepsCommitAcrossReopen() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-cas-atomic");
     auto config = BaseConfig(dir.path());
     config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
     config.checkpoint_update_interval = 1;
+    const chunkdb::Geometry geometry(config.geometry);
+    const std::string payload(geometry.ChunkPayloadBits(), '0');
+    const std::string presence(geometry.ChunkBlockCount(), '1');
+    std::uint64_t committed_version = 0U;
 
     {
         chunkdb::ChunkStore store(config);
@@ -301,21 +316,26 @@ void TestCasCheckpointFailureRollsBack() {
 
         chunkdb::ChunkMutationResult result;
         {
-            ScopedEnv fp(
-                "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", "1");
+            constexpr const char* kFailpoint = "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE";
+            ScopedEnv fp(kFailpoint, "1");
             result = store.CasChunkState(
                 0,
                 0,
                 version,
-                std::string(store.geometry().ChunkPayloadBits(), '0'),
-                std::string(store.geometry().ChunkBlockCount(), '1'));
+                payload,
+                presence);
+            const char* armed = std::getenv(kFailpoint);
+            assert(armed == nullptr || armed[0] == '\0');
         }
-        assert(result.ok);
+        assert(result.ok && result.version > version);
+        committed_version = result.version;
         assert(store.GetChunkStateBits(0, 0) != state_before);
     }
     {
         chunkdb::ChunkStore recovered(config);
         assert(recovered.GetBlockBits(0, 0) == "00000");
+        assert(recovered.GetChunkStateBits(0, 0) == payload + "|" + presence);
+        assert(recovered.GetChunkVersion(0, 0) == committed_version);
     }
 }
 
@@ -345,6 +365,107 @@ void TestVersionMonotonicAcrossManyReloads() {
             last = v;
         }
     }
+}
+
+// A clock whose durable ceiling is at the top of the token range refuses
+// every write, however many follow, and never wraps to token zero.
+void TestExhaustedVersionClockRefusesEveryWrite() {
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+    for (const std::uint64_t ceiling : {kMax, kMax - 1U}) {
+        chunkdb::test::ScopedTempDir dir("chunkdb-reg-version-exhausted");
+        const auto config = BaseConfig(dir.path());
+        std::uint64_t revision = 0;
+        std::string bits;
+        {
+            chunkdb::ChunkStore store(config);
+            store.SetBlockBits(0, 0, "10101");
+            revision = store.GetChunkVersion(0, 0);
+            bits = store.GetBlockBits(0, 0);
+        }
+        const auto clock_path = dir.path() / "chunkdb.version";
+        WriteFileBytes(clock_path, chunkdb::SerializeVersionClockRecord(ceiling));
+        for (int reopen = 0; reopen < 2; ++reopen) {
+            chunkdb::ChunkStore store(config);
+            for (int write = 0; write < 3; ++write) {
+                bool refused = false;
+                try {
+                    store.SetBlockBits(write, 0, "01010");
+                } catch (const std::overflow_error& error) {
+                    refused = std::string(error.what()).find("chunk version clock exhausted") != std::string::npos;
+                }
+                assert(refused);
+            }
+            assert(store.GetChunkVersion(0, 0) == revision);
+            assert(store.GetBlockBits(0, 0) == bits);
+            assert(store.GetBlockBits(1, 0) == "00000");
+            assert(ReadFileBytes(clock_path) == chunkdb::SerializeVersionClockRecord(ceiling));
+        }
+    }
+}
+
+// Writers that reach an exhausted clock at the same time all take the
+// refusal path: none is issued a token, and the clock record stays as it was.
+void TestExhaustedVersionClockRefusesConcurrentWrites() {
+    constexpr auto kCeiling = std::numeric_limits<std::uint64_t>::max();
+    constexpr int kThreads = 8;
+    constexpr int kWritesPerThread = 8;
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-version-exhausted-mt");
+    const auto config = BaseConfig(dir.path());
+    std::uint64_t revision = 0;
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+        revision = store.GetChunkVersion(0, 0);
+    }
+    const auto clock_path = dir.path() / "chunkdb.version";
+    WriteFileBytes(clock_path, chunkdb::SerializeVersionClockRecord(kCeiling));
+
+    chunkdb::ChunkStore store(config);
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> refused{0};
+    std::atomic<int> other{0};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < kThreads; ++t) {
+        writers.emplace_back([&, t] {
+            ready.fetch_add(1);
+            while (!go.load()) {
+                std::this_thread::yield();
+            }
+            for (int write = 0; write < kWritesPerThread; ++write) {
+                try {
+                    // Distinct chunks, so the writers meet only at the clock.
+                    store.SetBlockBits(16 + t * 16, write * 16, "01010");
+                    other.fetch_add(1);
+                } catch (const std::overflow_error& error) {
+                    if (std::string(error.what()).find("chunk version clock exhausted") != std::string::npos) {
+                        refused.fetch_add(1);
+                    } else {
+                        other.fetch_add(1);
+                    }
+                } catch (...) {
+                    other.fetch_add(1);
+                }
+            }
+        });
+    }
+    while (ready.load() < kThreads) {
+        std::this_thread::yield();
+    }
+    go.store(true);
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    assert(refused.load() == kThreads * kWritesPerThread);
+    assert(other.load() == 0);
+    assert(store.GetChunkVersion(0, 0) == revision);
+    assert(store.GetBlockBits(0, 0) == "10101");
+    for (int t = 0; t < kThreads; ++t) {
+        for (int write = 0; write < kWritesPerThread; ++write) {
+            assert(store.GetBlockBits(16 + t * 16, write * 16) == "00000");
+        }
+    }
+    assert(ReadFileBytes(clock_path) == chunkdb::SerializeVersionClockRecord(kCeiling));
 }
 
 // A pre-2.0 artifact inside a store can only be damage or a copied file: the
@@ -526,13 +647,16 @@ void TestVersionBookkeepingDamageFailsClosed() {
     }
     auto valid_record = ReadFileBytes(version_path);
     assert(valid_record.size() == 16);
+    const auto marker_path = dir.path() / ".chunkdb.initialized";
+    const auto valid_marker = ReadFileBytes(marker_path);
+    assert(std::filesystem::remove(marker_path));
 
-    // A healthy restart keeps the persisted revision, so the retained token
-    // still matches unchanged content; the next mutation moves past it and
-    // the old token is rejected from then on.
+    // The valid clock restores the missing marker and keeps the persisted
+    // revision. The retained token matches until the next mutation advances it.
     std::uint64_t advanced = 0;
     {
         chunkdb::ChunkStore store(config);
+        assert(ReadFileBytes(marker_path) == valid_marker);
         assert(store.GetChunkVersion(0, 0) == stale);
         const std::vector<chunkdb::ChunkBatchOp> ops = {
             {.set = true, .x = 0, .y = 0, .bits = "01010"}};
@@ -635,6 +759,7 @@ void RunIntentEstablishmentFailureCase(
     config.checkpoint_update_interval = 1'000'000;
     config.checkpoint_wal_bytes = 1'000'000;
 
+    const bool published = std::string_view(failpoint) == "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE";
     std::uint64_t expected = 0;
     {
         chunkdb::ChunkStore store(config);
@@ -653,17 +778,22 @@ void RunIntentEstablishmentFailureCase(
         assert(threw);
         assert(store.GetChunkVersion(0, 0) == expected);
         assert(store.GetBlockBits(0, 0) == "10101");
-        assert(!HasRollbackIntent(dir.path()));
+        assert(HasRollbackIntent(dir.path()) == published);
 
-        // This targets the original moved-from-vector crash: an ordinary write
-        // in the same chunk must remain usable after intent establishment
-        // rejects the conditional command.
-        store.SetBlockBits(1, 1, "11100");
-        store.WalBarrier();
+        bool refused = false;
+        try { store.SetBlockBits(1, 1, "11100"); }
+        catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
+        }
+        assert(refused == published);
     }
     {
         chunkdb::ChunkStore restarted(config);
         assert(restarted.GetBlockBits(0, 0) == "10101");
+        if (published) {
+            assert(!restarted.BlockExists(1, 1));
+            restarted.SetBlockBits(1, 1, "11100");
+        }
         assert(restarted.GetBlockBits(1, 1) == "11100");
         assert(!HasRollbackIntent(dir.path()));
     }
@@ -744,75 +874,58 @@ void TestPreExistingCommittedIntentFailuresAreSafe() {
     }
 }
 
-void RunCommittedIntentCleanupFailureCase(
-    ConditionalKind kind,
-    const char* failpoint,
-    bool arm_rollback_failure) {
-    chunkdb::test::ScopedTempDir dir("chunkdb-reg-intent-commit-cleanup");
-    auto config = BaseConfig(dir.path());
-    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
-    config.checkpoint_update_interval = 1'000'000;
-    config.checkpoint_wal_bytes = 1'000'000;
-
-    {
-        chunkdb::ChunkStore store(config);
-        store.SetBlockBits(0, 0, "10101");
-        const auto expected = store.GetChunkVersion(0, 0);
-        {
-            ScopedEnv cleanup_failure(failpoint, "1");
-            if (arm_rollback_failure) {
-                ScopedEnv commit_boundary_failure(
-                    "CHUNKDB_FAILPOINT_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE",
-                    "1");
-                ScopedEnv commit_completion_failure(
-                    "CHUNKDB_FAILPOINT_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE",
-                    "1");
-                ScopedEnv rollback_failure(
-                    "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE", "1");
-                ApplyConditional(kind, &store, expected);
-            } else {
-                ApplyConditional(kind, &store, expected);
-            }
-        }
-        assert(store.GetBlockBits(0, 0) ==
-               (kind == ConditionalKind::kCas ? "11111" : "01010"));
-        store.SetBlockBits(1, 1, "11001");
-        store.WalBarrier();
-    }
-    {
-        chunkdb::ChunkStore restarted(config);
-        assert(restarted.GetBlockBits(0, 0) ==
-               (kind == ConditionalKind::kCas ? "11111" : "01010"));
-        assert(restarted.GetBlockBits(1, 1) == "11001");
-        assert(!HasRollbackIntent(dir.path()));
-    }
-}
-
 void TestCommittedIntentCleanupFailuresRemainCommitted() {
     for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
-        RunCommittedIntentCleanupFailureCase(
-            kind,
-            "CHUNKDB_FAILPOINT_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE",
-            false);
-        RunCommittedIntentCleanupFailureCase(
-            kind,
-            "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE",
-            false);
-        RunCommittedIntentCleanupFailureCase(
-            kind,
-            "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_AFTER_UNLINK_BEFORE_DIR_SYNC_ONCE",
-            false);
-        RunCommittedIntentCleanupFailureCase(
-            kind,
-            "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_AFTER_UNLINK_BEFORE_DIR_SYNC_ONCE",
-            true);
+        for (const bool sync_failure : {false, true}) {
+            chunkdb::test::ScopedTempDir dir("chunkdb-reg-intent-commit-cleanup");
+            auto config = BaseConfig(dir.path());
+            config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+            config.checkpoint_update_interval = 1'000'000;
+            config.checkpoint_wal_bytes = 1'000'000;
+            const auto committed = kind == ConditionalKind::kCas ? "11111" : "01010";
+            {
+                chunkdb::ChunkStore store(config);
+                store.SetBlockBits(0, 0, "10101");
+                ScopedEnv failure(sync_failure ?
+                    "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_AFTER_UNLINK_BEFORE_DIR_SYNC_ONCE" :
+                    "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE", "1");
+                ApplyConditional(kind, &store, store.GetChunkVersion(0, 0));
+                assert(store.GetBlockBits(0, 0) == committed);
+                bool fenced = false;
+                try { store.WalBarrier(); }
+                catch (const std::runtime_error& error) {
+                    fenced = std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
+                }
+                assert(fenced == sync_failure);
+            }
+            chunkdb::ChunkStore restarted(config);
+            assert(restarted.GetBlockBits(0, 0) == committed);
+            assert(!HasRollbackIntent(dir.path()));
+        }
     }
 }
+
+// Fails every log line containing `needle` while it exists.
+class FailingLogSink {
+  public:
+    FailingLogSink(const char* needle, int* failed) {
+        chunkdb::SetLogSinkForTests([needle, failed](const std::string& line) {
+            if (line.find(needle) != std::string::npos) {
+                ++*failed;
+                throw std::bad_alloc();
+            }
+        });
+    }
+    ~FailingLogSink() { chunkdb::ResetLogSinkForTests(); }
+    FailingLogSink(const FailingLogSink&) = delete;
+    FailingLogSink& operator=(const FailingLogSink&) = delete;
+};
 
 void RunRejectedConditionalRollbackCase(
     ConditionalKind kind,
     const char* rollback_failpoint,
-    bool seed_existing_wal) {
+    bool seed_existing_wal,
+    const char* failing_log = nullptr) {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-rollback");
     auto config = BaseConfig(dir.path());
     config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
@@ -827,10 +940,14 @@ void RunRejectedConditionalRollbackCase(
         const auto expected = store.GetChunkVersion(0, 0);
 
         bool threw = false;
+        std::string error;
+        int failed_logs = 0;
         {
             ScopedEnv after_append(
                 "CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "1");
             ScopedEnv rollback_failure(rollback_failpoint, "1");
+            std::optional<FailingLogSink> sink;
+            if (failing_log != nullptr) sink.emplace(failing_log, &failed_logs);
             try {
                 if (kind == ConditionalKind::kCas) {
                     (void)store.CasChunkState(
@@ -844,11 +961,15 @@ void RunRejectedConditionalRollbackCase(
                         {.set = true, .x = 0, .y = 0, .bits = "01010"}};
                     (void)store.ApplyChunkBatch(0, 0, true, expected, ops);
                 }
-            } catch (const std::exception&) {
+            } catch (const std::exception& e) {
                 threw = true;
+                error = e.what();
             }
         }
         assert(threw);
+        // A failed log line neither replaces the error nor skips failing closed.
+        assert(failed_logs == (failing_log != nullptr ? 1 : 0));
+        assert(error.find("injected conditional-mutation failure after WAL append") != std::string::npos);
         assert(store.GetBlockBits(0, 0) ==
                (seed_existing_wal ? "10101" : "00000"));
 
@@ -890,6 +1011,16 @@ void TestConditionalRollbackFailuresRecoverFailClosed() {
             kind, "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", true);
         RunRejectedConditionalRollbackCase(
             kind, "CHUNKDB_FAILPOINT_WAL_ROLLBACK_SYNC_FAIL_ONCE", true);
+        RunRejectedConditionalRollbackCase(
+            kind,
+            "CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE",
+            false,
+            "failed to neutralize WAL after rejected conditional mutation");
+        RunRejectedConditionalRollbackCase(
+            kind,
+            "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE",
+            true,
+            "failed to neutralize WAL after rejected conditional mutation");
     }
 }
 
@@ -1004,6 +1135,136 @@ void TestConditionalCheckpointFailuresDoNotBecomePostCommitErrors() {
     }
 }
 
+void RunCommittedWarningFailureCase(
+    ConditionalKind kind,
+    const char* failpoint,
+    bool checkpoint_each_write) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-warning");
+    auto config = BaseConfig(dir.path());
+    if (checkpoint_each_write) {
+        config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
+        config.checkpoint_update_interval = 1;
+    } else {
+        config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+        config.checkpoint_update_interval = 1'000'000;
+        config.checkpoint_wal_bytes = 1'000'000;
+    }
+    const std::string committed =
+        kind == ConditionalKind::kCas ? "11111" : "01010";
+
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+        const auto expected = store.GetChunkVersion(0, 0);
+        int failed_warnings = 0;
+        bool threw = false;
+        {
+            FailingLogSink sink("conditional mutation committed", &failed_warnings);
+            ScopedEnv fp(failpoint, "1");
+            try {
+                ApplyConditional(kind, &store, expected);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+        }
+        assert(failed_warnings == 1);
+        assert(!threw);
+        assert(store.GetBlockBits(0, 0) == committed);
+    }
+    chunkdb::ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == committed);
+}
+
+void TestConditionalCommittedWarningFailuresKeepTheCommit() {
+    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
+        RunCommittedWarningFailureCase(
+            kind, "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE", false);
+        RunCommittedWarningFailureCase(
+            kind, "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE", true);
+        RunCommittedWarningFailureCase(
+            kind, "CHUNKDB_FAILPOINT_SNAPSHOT_GENERATION_END_FAIL_ONCE", false);
+    }
+}
+
+// Throws a value that is not a std::exception from one post-commit step: the
+// intent directory sync after its unlink, or an inline checkpoint directory sync.
+void RunCommittedNonStdFailureCase(ConditionalKind kind, bool checkpoint_each_write) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-conditional-nonstd");
+    auto config = BaseConfig(dir.path());
+    if (checkpoint_each_write) {
+        config.durability_mode = chunkdb::DurabilityMode::kFsyncCheckpoint;
+        config.checkpoint_update_interval = 1;
+    } else {
+        config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+        config.checkpoint_update_interval = 1'000'000;
+        config.checkpoint_wal_bytes = 1'000'000;
+    }
+    const std::string committed =
+        kind == ConditionalKind::kCas ? "11111" : "01010";
+
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+        const auto expected = store.GetChunkVersion(0, 0);
+        const chunkdb::ChunkCoord coord;
+        const auto root = std::filesystem::weakly_canonical(dir.path());
+        const auto intent = chunkdb::ConditionalIntentPath(root, store.geometry(), coord);
+        const auto image_dir = chunkdb::ChunkDataPath(root, store.geometry(), coord).parent_path();
+        int injected = 0;
+        bool intent_seen = false;
+        bool intent_cleared = false;
+        bool threw = false;
+        {
+            struct ResetObservers {
+                ~ResetObservers() {
+                    chunkdb::SetDirectorySyncObserverForTests({});
+                }
+            } reset;
+            chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+                if (injected != 0) return;
+                if (intent_cleared) {
+                    // Past the commit point only the inline checkpoint
+                    // syncs the image directory.
+                    if (checkpoint_each_write && path == image_dir) {
+                        ++injected;
+                        throw 7;
+                    }
+                    return;
+                }
+                if (path != intent.parent_path()) return;
+                // The first sync without the intent after it was written
+                // follows its unlink, past the commit point.
+                if (std::filesystem::exists(intent)) {
+                    intent_seen = true;
+                } else if (intent_seen) {
+                    intent_cleared = true;
+                    if (!checkpoint_each_write) {
+                        ++injected;
+                        throw 7;
+                    }
+                }
+            });
+            try {
+                ApplyConditional(kind, &store, expected);
+            } catch (...) {
+                threw = true;
+            }
+        }
+        assert(injected == 1);
+        assert(!threw);
+        assert(store.GetBlockBits(0, 0) == committed);
+    }
+    chunkdb::ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == committed);
+}
+
+void TestConditionalCommittedNonStdFailuresKeepTheCommit() {
+    for (const auto kind : {ConditionalKind::kCas, ConditionalKind::kBatch}) {
+        RunCommittedNonStdFailureCase(kind, false);
+        RunCommittedNonStdFailureCase(kind, true);
+    }
+}
+
 // ---- WALFLUSH overflow fallback --------------------------------------------
 
 // Records the files synced through SyncFilePath while it exists.
@@ -1049,44 +1310,58 @@ void TestBarrierOverflowFallbackSucceeds() {
     assert(store.RuntimeStats().wal_barriers >= 1);
 }
 
-void TestBarrierFailClosedRetainsBookkeeping() {
-    chunkdb::test::ScopedTempDir dir("chunkdb-reg-barrier-failclosed");
+void AssertBarrierFenced(chunkdb::ChunkStore& store) {
+    try {
+        store.WalBarrier();
+        assert(false);
+    } catch (const std::runtime_error& error) {
+        assert(std::string_view(error.what()).find("fail-closed") != std::string_view::npos);
+    }
+}
+
+void TestBarrierSyncFailureFencesStore() {
+    for (const bool overflow : {false, true}) {
+        chunkdb::test::ScopedTempDir dir("chunkdb-reg-barrier-failclosed");
+        chunkdb::ChunkStore store(BaseConfig(dir.path()));
+        store.SetBlockBits(0, 0, "10101");
+        if (overflow) store.ForceUnsyncedOverflowForTests();
+        {
+            ScopedEnv fp("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
+            try {
+                store.WalBarrier();
+                assert(false);
+            } catch (const chunkdb::WriteOutcomeUnknownError& error) {
+                assert(error.stage() == "barrier_sync");
+            }
+        }
+        AssertBarrierFenced(store);
+        assert(store.RuntimeStats().wal_barriers == 0U);
+        assert(store.GetBlockBits(0, 0) == "10101");
+        try {
+            store.SetBlockBits(1, 0, "11111");
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find("fail-closed") != std::string_view::npos);
+        }
+    }
+}
+
+void TestBarrierInterruptedBeforeSyncCanRetry() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-barrier-interrupted");
     chunkdb::ChunkStore store(BaseConfig(dir.path()));
     store.SetBlockBits(0, 0, "10101");
-
-    // Normal (non-overflow) barrier that fails: the drained file/dir set must
-    // be restored so a retry still covers the same writes.
-    bool threw = false;
     {
-        ScopedEnv fp("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE", "1");
+        ScopedEnv failure("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE", "1");
         try {
             store.WalBarrier();
-        } catch (const std::exception&) {
-            threw = true;
+            assert(false);
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).find("injected barrier sync failure") != std::string_view::npos);
         }
     }
-    assert(threw);
-    assert(store.UnsyncedTrackedCountForTests() > 0);  // bookkeeping retained
-    // A retry (no fault) now succeeds and drains the set.
+    assert(store.UnsyncedTrackedCountForTests() > 0U);
     store.WalBarrier();
-    assert(store.UnsyncedTrackedCountForTests() == 0);
-
-    // Same guarantee on the overflow path.
-    store.SetBlockBits(8, 8, "11111");
-    store.ForceUnsyncedOverflowForTests();
-    bool overflow_threw = false;
-    {
-        ScopedEnv fp("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE", "1");
-        try {
-            store.WalBarrier();
-        } catch (const std::exception&) {
-            overflow_threw = true;
-        }
-    }
-    assert(overflow_threw);
-    assert(store.UnsyncedOverflowFlagForTests());  // overflow retained for retry
-    store.WalBarrier();
-    assert(!store.UnsyncedOverflowFlagForTests());
+    assert(store.UnsyncedTrackedCountForTests() == 0U);
 }
 
 void RunBarrierCheckpointReplacementCase(bool overflow) {
@@ -1304,7 +1579,7 @@ void TestBarrierTracksDirectoriesAboveLimit() {
     assert(recovered.GetBlockBits(32, 0) == "11111");
 }
 
-void TestBarrierParallelSyncFailureRetainsBookkeeping() {
+void TestBarrierParallelSyncFailureFencesStore() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-barrier-parallel-fail");
     chunkdb::ChunkStore store(BaseConfig(dir.path()));
     // Enough files for the barrier to sync them on several threads.
@@ -1315,20 +1590,19 @@ void TestBarrierParallelSyncFailureRetainsBookkeeping() {
     assert(tracked >= 64U);
 
     // One file sync fails, on whichever thread takes it: the barrier reports
-    // it and keeps everything it drained for the retry.
+    // it and refuses any retry.
     bool threw = false;
     {
         ScopedEnv fp("CHUNKDB_FAILPOINT_BARRIER_FILE_SYNC_FAIL_ONCE", "1");
         try {
             store.WalBarrier();
-        } catch (const std::exception&) {
-            threw = true;
+        } catch (const chunkdb::WriteOutcomeUnknownError& error) {
+            threw = error.stage() == "barrier_sync";
         }
     }
     assert(threw);
-    assert(store.UnsyncedTrackedCountForTests() == tracked);
-    store.WalBarrier();
-    assert(store.UnsyncedTrackedCountForTests() == 0U);
+    AssertBarrierFenced(store);
+    assert(store.RuntimeStats().wal_barriers == 0U);
 }
 
 void TestBarrierSyncsPendingBatchesInItsSyncStep() {
@@ -1344,20 +1618,20 @@ void TestBarrierSyncsPendingBatchesInItsSyncStep() {
         assert(store.UnsyncedTrackedCountForTests() == 0U);
 
         // The barrier writes them without a sync and leaves their WALs to its
-        // sync step, which keeps them for the retry when it fails.
+        // sync step. A failure there fences the store.
         bool threw = false;
         {
-            ScopedEnv fp("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE", "1");
+            ScopedEnv fp("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE", "1");
             try {
                 store.WalBarrier();
-            } catch (const std::exception&) {
-                threw = true;
+            } catch (const chunkdb::WriteOutcomeUnknownError& error) {
+                threw = error.stage() == "barrier_sync";
             }
         }
         assert(threw);
-        assert(store.UnsyncedTrackedCountForTests() >= 32U);
-        store.WalBarrier();
-        assert(store.UnsyncedTrackedCountForTests() == 0U);
+        assert(std::filesystem::exists(
+            chunkdb::ChunkWalPath(dir.path(), store.geometry(), store.geometry().BlockToChunk(31 * 4, 0))));
+        AssertBarrierFenced(store);
     }
     chunkdb::ChunkStore recovered(config);
     assert(recovered.GetBlockBits(31 * 4, 0) == "10101");
@@ -1556,9 +1830,9 @@ void TestBarrierCoversConcurrentRollbackBoundary() {
     RunBarrierConcurrentBoundaryCase(/*transaction=*/true);
 }
 
-// A boundary whose own syncs fail after a barrier drained its chunk's files
-// tracks them again, so the next barrier syncs them.
-void TestFailedBoundaryAfterDrainIsSyncedByNextBarrier() {
+// The first barrier can finish before the concurrent boundary fails.
+// That failure must still fence the next barrier.
+void TestFailedBoundaryAfterDrainFencesNextBarrier() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-barrier-boundary-fail");
     auto config = BaseConfig(dir.path());
     config.wal_group_commit_updates = 8;
@@ -1601,11 +1875,9 @@ void TestFailedBoundaryAfterDrainIsSyncedByNextBarrier() {
         boundary.join();
     }
     assert(boundary_failed);
-    assert(store.UnsyncedTrackedCountForTests() > 0U);
     const SyncedFileLog synced;
-    store.WalBarrier();
-    assert(synced.Contains(wal));
-    assert(store.UnsyncedTrackedCountForTests() == 0U);
+    AssertBarrierFenced(store);
+    assert(!synced.Contains(wal));
 }
 
 // A failed append to a WAL with another link (a backup's hard link) replaces
@@ -1684,24 +1956,6 @@ void TestEvictionKeepsRecentlyUsedResident() {
 
 // ---- Scan contention fallback ----------------------------------------------
 
-constexpr const char* kNoCacheReadHold = "CHUNKDB_FAILPOINT_NOCACHE_READ_DISK_HOLD_MS_ONCE";
-
-// True once a read consumed the armed hold, that is while it sleeps inside
-// one attempt's disk read.
-bool WaitForNoCacheReadHold() {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (;;) {
-        const char* armed = std::getenv(kNoCacheReadHold);
-        if (armed == nullptr || armed[0] == '\0') {
-            return true;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-}
-
 // A scan whose disk read of a chunk is raced on every attempt falls back to
 // the cache path: the chunk is then cached, and the scan and the cached
 // state agree with the last write.
@@ -1720,32 +1974,32 @@ void TestScanContentionFallbackCachesTheChunk() {
     assert(!store.IsChunkLoadedForTests(0, 0));
     assert(store.IsChunkLoadedForTests(-16, 0));
 
-    SetEnvVar(kNoCacheReadHold, "1000");
-    chunkdb::ChunkScanPage page;
-    std::exception_ptr scan_error;
-    std::thread scan([&] {
-        try {
-            page = store.ScanPopulatedChunks(false, {}, 16);
-        } catch (...) {
-            scan_error = std::current_exception();
-        }
-    });
+    const chunkdb::ChunkCoord raced{0, 0};
+    constexpr auto before_disk = chunkdb::CachePausePoint::kNoCacheReadBeforeDisk;
+    constexpr auto before_wal = chunkdb::CachePausePoint::kNoCacheReadBeforeWal;
+    store.ArmCachePauseForTests(before_wal, raced);
+    auto scan = std::async(std::launch::async, [&] { return store.ScanPopulatedChunks(false, {}, 16); });
     // One raced attempt per kNoCacheReadAttempts in src/world_read.cpp.
     // Inside each hold, (0, 0) is loaded and evicted again: the eviction
     // makes the attempt retry, and the next attempt finds it uncached.
     const char* const values[] = {"10001", "10010", "10011"};
     for (std::size_t attempt = 0; attempt < std::size(values); ++attempt) {
-        assert(WaitForNoCacheReadHold());
+        assert(store.WaitForCachePauseForTests(before_wal));
         store.SetBlockBits(0, 0, values[attempt]);
         store.SetBlockBits(-64, 0, "01110");
         assert(!store.IsChunkLoadedForTests(0, 0));
-        if (attempt + 1 < std::size(values)) {
-            SetEnvVar(kNoCacheReadHold, "1000");
+        const bool next = attempt + 1U < std::size(values);
+        if (next) store.ArmCachePauseForTests(before_disk, raced);
+        store.ResumeCachePauseForTests(before_wal);
+        if (next) {
+            // Once the next attempt arrives, the previous WAL pause has
+            // returned and its slot can safely be rearmed.
+            assert(store.WaitForCachePauseForTests(before_disk));
+            store.ArmCachePauseForTests(before_wal, raced);
+            store.ResumeCachePauseForTests(before_disk);
         }
     }
-    scan.join();
-    UnsetEnvVar(kNoCacheReadHold);
-    assert(scan_error == nullptr);
+    const auto page = scan.get();
 
     // The fallback inserted the chunk into the cache.
     assert(store.IsChunkLoadedForTests(0, 0));
@@ -1849,6 +2103,307 @@ void TestWritesDoNotWaitForBackgroundCheckpointSyncs() {
     assert(reopened.GetBlockBits(2, 0) == "11100");
     assert(reopened.GetBlockBits(3, 0) == "00111");
     assert(reopened.GetBlockBits(0, 1) == "11011");
+}
+
+void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-checkpoint");
+    auto config = BaseConfig(dir.path());
+    config.checkpoint_update_interval = 1U;
+    config.checkpoint_wal_bytes = wal_threshold;
+    config.background_checkpoint_queue_limit = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    const auto width = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+    constexpr std::int64_t queued_chunks = 12;
+    {
+        chunkdb::ChunkStore store(config);
+        store.WalBarrier();
+        store.ArmCheckpointBeforeWalRemovalPauseForTests();
+        auto trigger = std::async(std::launch::async, [&] { store.SetBlockBits(0, 0, "10101"); });
+        const bool checkpoint_started = store.WaitForCheckpointBeforeWalRemovalForTests();
+        const bool trigger_returned = trigger.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        const auto checkpoint_stats = store.RuntimeStats();
+        assert(checkpoint_stats.background_checkpoint_attempts == 1U && checkpoint_stats.background_checkpoints == 0U);
+        auto other = std::async(std::launch::async, [&] {
+            store.SetBlockBits(1, 0, "11111");  // The active checkpoint's suffix fits in the backlog.
+            for (std::int64_t x = 1; x <= queued_chunks; ++x)
+                for (const auto bits : {"11111", "00001", "10001", "01010"})
+                    store.SetBlockBits(x * width, 0, bits);
+        });
+        assert(other.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        other.get();
+        assert(store.RuntimeStats().background_queue_depth == static_cast<std::size_t>(queued_chunks));
+
+        // None of these four chunks can accept a fifth write while their
+        // jobs are still behind the paused checkpoint.
+        std::vector<std::future<void>> blocked;
+        for (std::int64_t x = 1; x <= 4; ++x)
+            blocked.push_back(std::async(std::launch::async, [&, x] { store.SetBlockBits(x * width, 0, "11100"); }));
+        chunkdb::BackupTestAccess::WaitForQueuedWriters(store, blocked.size());
+        for (std::int64_t x = 1; x <= 4; ++x) assert(store.GetBlockBits(x * width, 0) == "01010");
+
+        // A transaction reads an earlier queued chunk and writes a later
+        // one. It must release the earlier lock before waiting on the queue.
+        auto transaction = std::async(std::launch::async, [&] {
+            auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+            auto state = store.ReadChunkStateAt(*snapshot, {queued_chunks, 0});
+            chunkdb::BitCodec::WriteBits(state.payload, 0, "10101");
+            return store.CommitTransaction(*snapshot, {{5, 0}, {queued_chunks, 0}},
+                {{.coord = {queued_chunks, 0}, .state = std::move(state)}});
+        });
+        chunkdb::BackupTestAccess::WaitForQueuedWriters(store, blocked.size() + 1U);
+        store.ResumeCheckpointBeforeWalRemovalForTests();
+        trigger.get();
+        for (auto& writer : blocked) writer.get();
+        assert(transaction.get() != 0U);
+        assert(checkpoint_started && trigger_returned);
+        store.WalBarrier();
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+        assert(store.RuntimeStats().background_queue_full_inline == 0U);
+        assert(store.RuntimeStats().inline_checkpoint_us == 0U);
+    }
+    // The live worker advanced every queued chunk, including the idle ones.
+    const chunkdb::Geometry geometry(config.geometry);
+    for (std::int64_t x = 0; x <= queued_chunks; ++x)
+        assert(std::filesystem::exists(chunkdb::ChunkDataPath(dir.path(), geometry, {x, 0})));
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+    assert(reopened.GetBlockBits(1, 0) == "11111");
+    for (std::int64_t x = 1; x <= queued_chunks; ++x)
+        assert(reopened.GetBlockBits(x * width, 0) == (x <= 4 ? "11100" : x == queued_chunks ? "10101" : "01010"));
+}
+
+void TestMaintenancePauseAndCloseKeepQueuedWal() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-pause-queued-checkpoint");
+    auto config = BaseConfig(dir.path());
+    config.maintenance_workers = 1;
+    config.background_relaxed_checkpoints = true;
+    config.checkpoint_update_interval = 1;
+    config.wal_group_commit_updates = 100;
+    const auto width = config.geometry.chunk_width_blocks;
+    auto store = std::make_unique<chunkdb::ChunkStore>(config);
+    const auto pool = chunkdb::BackupTestAccess::MaintenanceWorkers(*store);
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto image = chunkdb::ChunkDataPath(dir.path(), geometry, {0, 0});
+
+    // Keep the table's job queued behind an unrelated task. Pausing the
+    // table must complete while that other task still occupies the worker.
+    std::promise<void> first_entered, first_release;
+    const auto first_released = first_release.get_future();
+    const auto first = pool->MakeTask([&] {
+        first_entered.set_value();
+        first_released.wait();
+        return false;
+    });
+    assert(pool->Notify(first));
+    assert(first_entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    store->SetBlockBits(0, 0, "10101");
+    auto stopped = std::async(std::launch::async, [&] { chunkdb::BackupTestAccess::StopMaintenance(*store); });
+    const bool stopped_while_queued = stopped.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    first_release.set_value();
+    stopped.get();
+    assert(stopped_while_queued);
+    assert(store->RuntimeStats().background_queue_depth == 1U && !std::filesystem::exists(image));
+    chunkdb::BackupTestAccess::StartMaintenance(*store);
+    chunkdb::BackupTestAccess::WaitForMaintenance(*store);
+    assert(std::filesystem::exists(image));
+
+    // Closing a store with another queued checkpoint flushes its pending
+    // batch into the WAL without waiting for the image to be written.
+    std::promise<void> second_entered, second_release;
+    const auto second_released = second_release.get_future();
+    const auto second = pool->MakeTask([&] {
+        second_entered.set_value();
+        second_released.wait();
+        return false;
+    });
+    assert(pool->Notify(second));
+    assert(second_entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    store->SetBlockBits(width, 0, "01010");
+    auto closed = std::async(std::launch::async, [&] { store.reset(); });
+    const bool closed_while_queued = closed.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    second_release.set_value();
+    closed.get();
+    assert(!pool->Wait(second));
+    assert(closed_while_queued);
+    assert(!std::filesystem::exists(chunkdb::ChunkDataPath(dir.path(), geometry, {1, 0})));
+    assert(std::filesystem::exists(chunkdb::ChunkWalPath(dir.path(), geometry, {1, 0})));
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+    assert(reopened.GetBlockBits(width, 0) == "01010");
+}
+
+void TestRelaxedServerDefersCompactionOnEviction() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-eviction");
+    auto config = BaseConfig(dir.path());
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+        store.WalBarrier();
+    }
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto image = chunkdb::ChunkDataPath(dir.path(), geometry, {0, 0});
+    assert(!std::filesystem::exists(image));
+    config.checkpoint_wal_bytes = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    {
+        chunkdb::ChunkStore store(config);
+        assert(store.GetBlockBits(0, 0) == "10101");
+        chunkdb::BackupTestAccess::Evict(store, {0, 0});
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+        const auto stats = store.RuntimeStats();
+        assert(stats.background_checkpoints == 1U && stats.inline_checkpoint_us == 0U);
+        assert(std::filesystem::exists(image));
+    }
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+}
+
+void TestReportsPersistentRelaxedCheckpointError(bool background) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-bg-checkpoint-error");
+    auto config = BaseConfig(dir.path());
+    config.background_maintenance = !background;
+    config.background_relaxed_checkpoints = background;
+    config.checkpoint_update_interval = 1U;
+    config.measure_io_phases = true;
+    chunkdb::ChunkStore store(config);
+    constexpr const char* failpoint = "CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE";
+    for (const auto bits : {"11111", "00001", "10001", "01010"}) {
+        ScopedEnv fail(failpoint, "1");
+        store.SetBlockBits(0, 0, bits);
+        if (background) chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    }
+    const auto version = store.GetChunkVersion(0, 0);
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal_bytes = ReadFileBytes(wal);
+    assert(!wal_bytes.empty());
+    const auto expect_disk_error = [&](const auto& mutate) {
+        bool refused = false;
+        try {
+            mutate();
+        } catch (const std::system_error& error) {
+            refused = error.code() == std::errc::no_space_on_device;
+        }
+        assert(refused && store.GetChunkVersion(0, 0) == version && store.GetBlockBits(0, 0) == "01010");
+        if (background) chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    };
+    const auto expect_persistent_error = [&](const auto& mutate) {
+        ScopedEnv fail(failpoint, "1");
+        const auto before = store.RuntimeStats();
+        expect_disk_error(mutate);
+        assert(ReadFileBytes(wal) == wal_bytes);
+        if (background) {
+            const auto after = store.RuntimeStats();
+            assert(after.background_checkpoint_attempts == before.background_checkpoint_attempts + 1U);
+            assert(after.background_checkpoint_failures == before.background_checkpoint_failures + 1U);
+            assert(after.inline_checkpoint_us == 0U);
+        }
+    };
+    const auto ordinary_write = [&] { store.SetBlockBits(0, 0, "10011"); };
+    expect_persistent_error(ordinary_write);
+    if (background) {
+        const auto change = [](chunkdb::ChunkState& state) { chunkdb::BitCodec::WriteBits(state.payload, 0, "10011"); };
+        auto changed = store.ReadChunkState(0, 0);
+        change(changed);
+        expect_persistent_error([&] {
+            (void)store.CasChunkStateBytes(0, 0, version, changed.payload, changed.presence_bitmap);
+        });
+        expect_persistent_error([&] {
+            (void)store.ApplyChunkBatch(0, 0, true, version, {{.set = true, .x = 0, .y = 0, .bits = "10011"}});
+        });
+        expect_persistent_error([&] { (void)store.WriteChunkState({0, 0}, changed, version); });
+        expect_persistent_error([&] { (void)store.TransformChunkState({0, 0}, version, false, change); });
+        expect_persistent_error([&] {
+            auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+            auto state = store.ReadChunkStateAt(*snapshot, {0, 0});
+            change(state);
+            (void)store.CommitTransaction(*snapshot, {{0, 0}}, {{.coord = {0, 0}, .state = std::move(state)}});
+        });
+        expect_disk_error(ordinary_write);  // This request schedules a successful retry.
+    }
+    ordinary_write();
+    assert(store.GetBlockBits(0, 0) == "10011");
+}
+
+void TestReportsRelaxedCheckpointErrorDuringRetry(bool disk_full_first, bool replace_in_catch) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-bg-checkpoint-error-retry");
+    auto config = BaseConfig(dir.path());
+    config.background_relaxed_checkpoints = true;
+    config.checkpoint_update_interval = 1U;
+    chunkdb::ChunkStore store(config);
+    constexpr const char* disk_full = "CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE";
+    constexpr const char* wal_remove = "CHUNKDB_FAILPOINT_CHECKPOINT_WAL_REMOVE_FAIL_ONCE";
+    for (const auto bits : {"11111", "00001", "10001", "01010"}) {
+        ScopedEnv fail(disk_full_first ? disk_full : wal_remove, "1");
+        store.SetBlockBits(0, 0, bits);
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    }
+    const auto version = store.GetChunkVersion(0, 0);
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto image = chunkdb::ChunkDataPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal_bytes = ReadFileBytes(wal);
+    assert(!wal_bytes.empty());
+    const auto failures = store.RuntimeStats().background_checkpoint_failures;
+    ScopedEnv fail_retry(disk_full_first ? wal_remove : disk_full, "1");
+    std::promise<void> retry_failed;
+    auto failure_logged = retry_failed.get_future();
+    std::atomic<int> resume_retry{0};
+    chunkdb::SetLogSinkForTests([&](const std::string& line) {
+        // The inner checkpoint catches and logs either failure before the
+        // worker's outer handler replaces the saved error.
+        if (line.find(" checkpoint failed ") == std::string::npos ||
+            line.find(" image_committed=") == std::string::npos) return;
+        retry_failed.set_value();
+        resume_retry.wait(0, std::memory_order_relaxed);
+    });
+    const auto finish_retry = [&] {
+        resume_retry.store(1, std::memory_order_relaxed);
+        resume_retry.notify_one();
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+        chunkdb::ResetLogSinkForTests();
+    };
+    const auto check_error = [&](const std::runtime_error& error, bool expect_disk_full) {
+        const auto* io = dynamic_cast<const std::system_error*>(&error);
+        if (expect_disk_full) {
+            const std::system_error expected(ENOSPC, std::generic_category(),
+                "injected ENOSPC while writing checkpoint image " + image.string());
+            assert(io && io->code() == std::errc::no_space_on_device);
+            assert(std::string_view(error.what()) == expected.what());
+        } else {
+            assert(!io);
+            assert(std::string_view(error.what()) == "injected checkpoint WAL removal failure: " + wal.string());
+        }
+    };
+    try {
+        store.SetBlockBits(0, 0, "10011");
+        assert(false && "write at the backlog bound must report the checkpoint error");
+    } catch (const std::runtime_error& error) {
+        assert(failure_logged.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        check_error(error, disk_full_first);
+        if (replace_in_catch) {
+            finish_retry();
+            check_error(error, disk_full_first);
+        }
+    }
+    // Releasing after the catch leaves the writer's reads and destruction
+    // unordered with the worker's replacement under ThreadSanitizer.
+    if (!replace_in_catch) finish_retry();
+
+    assert(store.RuntimeStats().background_checkpoint_failures == failures + 1U);
+    assert(ReadFileBytes(wal) == wal_bytes);
+    if (replace_in_catch) {
+        // This refusal reports the replacement and queues a successful retry.
+        try {
+            store.SetBlockBits(0, 0, "10011");
+            assert(false && "the next write must report the retry failure");
+        } catch (const std::runtime_error& error) {
+            check_error(error, !disk_full_first);
+        }
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    }
+    assert(store.GetChunkVersion(0, 0) == version);
+    assert(store.GetBlockBits(0, 0) == "01010");
 }
 
 // A background checkpoint that fails after taking its image, with the WAL
@@ -2007,10 +2562,6 @@ void TestLargeGeometryConditionalMutationIsAtomic() {
     }
 }
 
-// WAL file header and an untagged frame header (docs/STORAGE_FORMAT.md §4).
-constexpr std::size_t kWalHeaderBytes = 60U;
-constexpr std::size_t kFrameHeaderBytes = 36U;
-
 void TestTornFrameIsIgnoredAsAWhole() {
     chunkdb::test::ScopedTempDir dir("chunkdb-reg-torn-frame");
     const auto config = LargeGeometryConfig(dir.path());
@@ -2029,19 +2580,16 @@ void TestTornFrameIsIgnoredAsAWhole() {
     // Cut the WAL in the middle of the second mutation's frame: replay must
     // drop the whole frame, never a prefix of its records.
     const auto full = ReadFileBytes(wal_path);
-    const auto after_first = [&] {
-        // Frame boundaries: header + (frame header + records + trailer) per
-        // mutation; recompute the first frame's end from its header. The
-        // frames carry no TLV field, so a frame header is 36 bytes with
-        // body_size at 28..32.
-        std::size_t cursor = kWalHeaderBytes;
-        const std::uint32_t body_size = static_cast<std::uint32_t>(full[cursor + 28]) |
-                                        (static_cast<std::uint32_t>(full[cursor + 29]) << 8) |
-                                        (static_cast<std::uint32_t>(full[cursor + 30]) << 16) |
-                                        (static_cast<std::uint32_t>(full[cursor + 31]) << 24);
-        return cursor + kFrameHeaderBytes + body_size + 4U;
-    }();
+    const auto first_frame = chunkdb::ChunkWalHeaderBytes(geometry.dims());
+    const auto first_record = first_frame + chunkdb::kWalFrameFixedHeaderSize + chunkdb::kWalFrameHeaderCrcSize;
+    assert(full.size() > first_record);
+    // These writes carry no frame TLVs. The body size is the last fixed field.
+    assert(chunkdb::ReadLe16(full, first_frame + 22U) == 0U);
+    const auto body_size = chunkdb::ReadLe32(full, first_frame + chunkdb::kWalFrameFixedHeaderSize - 4U);
+    const auto after_first = first_record + body_size + chunkdb::kWalFrameTrailerSize;
     assert(after_first < full.size());
+    assert(chunkdb::ReadLe64(full, first_frame + chunkdb::kWalFrameMagicSize) == first_version);
+    assert(chunkdb::ReadLe64(full, after_first + chunkdb::kWalFrameMagicSize) > first_version);
     const std::size_t cut = after_first + (full.size() - after_first) / 2U;
     std::vector<std::uint8_t> torn(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(cut));
     WriteFileBytes(wal_path, torn);
@@ -2055,26 +2603,30 @@ void TestTornFrameIsIgnoredAsAWhole() {
     // rather than applied at the wrong place. The first
     // record's offset follows its type (1 byte) and size (4 bytes).
     auto flipped = full;
-    const std::size_t first_record_offset_field = kWalHeaderBytes + kFrameHeaderBytes + 5U;
+    assert(full[first_record] == chunkdb::kWalRecordSpan);
+    const auto first_record_offset_field = first_record + chunkdb::kWalRecordHeaderSize;
     flipped[first_record_offset_field + 1] ^= 0x01U;
     // A flipped frame header field is caught by the header CRC.
     auto header_flip = full;
-    header_flip[kWalHeaderBytes + 5U] ^= 0x01U;  // revision byte
+    header_flip[first_frame + chunkdb::kWalFrameMagicSize] ^= 0x01U;  // revision byte
     // Either damages the first frame while the second, acknowledged one
     // follows it: that is not a crash artifact, so the load fails and the
     // file is left exactly as it is instead of losing the second frame.
-    for (const auto& damaged : {flipped, header_flip}) {
+    const auto require_checksum_failure = [&](const std::vector<std::uint8_t>& damaged, std::string_view reason) {
         WriteFileBytes(wal_path, damaged);
         bool refused = false;
         try {
             chunkdb::ChunkStore recovered(config);
             (void)recovered.ChunkExists(0, 0);
-        } catch (const std::exception& e) {
-            refused = std::string(e.what()).find("damaged before its end") != std::string::npos;
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find(
+                "damaged before its end (" + std::string(reason) + " at byte ") != std::string_view::npos;
         }
         assert(refused);
         assert(ReadFileBytes(wal_path) == damaged);
-    }
+    };
+    require_checksum_failure(flipped, "frame_crc_mismatch");
+    require_checksum_failure(header_flip, "frame_header_crc_mismatch");
 }
 
 void TestRevisionStableAcrossEviction() {
@@ -2201,9 +2753,11 @@ int main() {
     TestRangeExtremeCoordinatesTerminate();
     TestRangeByteBudget();
     TestRadiusReads();
-    TestBatchCheckpointFailureRollsBackAcrossRestart();
-    TestCasCheckpointFailureRollsBack();
+    TestBatchCheckpointFailureKeepsCommitAcrossReopen();
+    TestCasCheckpointFailureKeepsCommitAcrossReopen();
     TestVersionMonotonicAcrossManyReloads();
+    TestExhaustedVersionClockRefusesEveryWrite();
+    TestExhaustedVersionClockRefusesConcurrentWrites();
     TestPre20ArtifactsAreRejected();
     TestVersionBookkeepingDamageFailsClosed();
     TestBothVersionRecordsMissingRefusesWithoutPublication();
@@ -2215,23 +2769,36 @@ int main() {
     TestConditionalRollbackFailuresRecoverFailClosed();
     TestConditionalPreCommitFailuresRemainAbsent();
     TestConditionalCheckpointFailuresDoNotBecomePostCommitErrors();
+    TestConditionalCommittedWarningFailuresKeepTheCommit();
+    TestConditionalCommittedNonStdFailuresKeepTheCommit();
     TestBarrierOverflowFallbackSucceeds();
-    TestBarrierFailClosedRetainsBookkeeping();
+    TestBarrierSyncFailureFencesStore();
+    TestBarrierInterruptedBeforeSyncCanRetry();
     TestBarrierCoversConcurrentCheckpointReplacement();
     TestBarrierAfterDrainReplacementCannotDowngradeDurability();
     TestBarrierCoversConcurrentEmptyChunkGc();
     TestBarrierTracksDirectoriesAboveLimit();
-    TestBarrierParallelSyncFailureRetainsBookkeeping();
+    TestBarrierParallelSyncFailureFencesStore();
     TestBarrierSyncsPendingBatchesInItsSyncStep();
     TestBarrierAllowsCheckpointsWhileSyncing();
     TestSweptDirectoryCountsOnce();
     TestBarrierCoversConcurrentRollbackBoundary();
-    TestFailedBoundaryAfterDrainIsSyncedByNextBarrier();
+    TestFailedBoundaryAfterDrainFencesNextBarrier();
     TestRollbackReplaceAfterFloorSyncsEntry();
     TestEvictionKeepsRecentlyUsedResident();
     TestScanContentionFallbackCachesTheChunk();
     TestBackgroundCheckpointFailureRetriesAndRecovers();
     TestWritesDoNotWaitForBackgroundCheckpointSyncs();
+    TestRelaxedServerQueuesOrdinaryCheckpoints(1U << 20U);
+    TestRelaxedServerQueuesOrdinaryCheckpoints(std::numeric_limits<std::size_t>::max() / 4U + 1U);
+    TestMaintenancePauseAndCloseKeepQueuedWal();
+    TestRelaxedServerDefersCompactionOnEviction();
+    TestReportsPersistentRelaxedCheckpointError(false);
+    TestReportsPersistentRelaxedCheckpointError(true);
+    for (const bool disk_full_first : {true, false}) {
+        TestReportsRelaxedCheckpointErrorDuringRetry(disk_full_first, /*replace_in_catch=*/false);
+        TestReportsRelaxedCheckpointErrorDuringRetry(disk_full_first, /*replace_in_catch=*/true);
+    }
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();
     TestBackgroundCheckpointsKeepConcurrentWrites();
     TestEmptyChunkGcOrderingAndRecovery();

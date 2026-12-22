@@ -1,535 +1,609 @@
-#include <algorithm>
 #include "chunkdb/server.hpp"
 
-#include <array>
-#include <chrono>
-#include <cstddef>
-#include <cstdint>
-#include <optional>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <vector>
-
 #include "chunkdb/logging.hpp"
-#include "chunkdb/protocol.hpp"
-
-#include "server_socket.hpp"
-#include "server_io.hpp"
-#include "server_tls.hpp"
+#include "cql_lexer.hpp"
 #include "server_feed.hpp"
-#include "proxy_protocol.hpp"
-#include "source_address.hpp"
+#include "server_idle.hpp"
+#include "server_request_timing.hpp"
+#include "server_receive_spin.hpp"
+
+#include <algorithm>
+#include <optional>
+#include <span>
 
 namespace chunkdb {
-
 using namespace server_detail;
 
-bool ChunkServer::HandleClient(
-#ifdef _WIN32
-    std::uintptr_t client_socket
-#else
-    int client_socket
-#endif
-    , ServerConnection& connection
-) {
-    auto session = std::move(connection.session);
-    struct SlotCleanup {
-        SessionState& session;
-        ~SlotCleanup() { if (session.slot_watch) session.slot_watch->Cancel(); }
-    } slot_cleanup{session};
-    if (session.connection_id == 0U) {
-        // A new connection. Its source is the socket's peer, or with
-        // --proxy-protocol v2 the client the header names; the header comes
-        // first, before TLS, and nothing else is trusted to carry it.
-        session.connection_id = NewConnectionId();
-        if (config_.proxy_protocol_v2) {
-            // Until its header arrives a connection is known only by the
-            // socket's peer, which holds a handshake slot meanwhile: a host
-            // that reaches the port directly cannot hold more workers this
-            // way than the handshake limit allows.
-            const std::string socket_source =
-                SourceAddressKey(PeerAddressForSocket(static_cast<SocketHandle>(client_socket)));
-            const bool header_limited = config_.max_handshakes_per_ip != 0;
-            if (header_limited && !TryAcquireHandshake(socket_source)) {
-                engine_->metrics()->CountConnectionRejected();
-                if (!handshake_limit_warned_.exchange(true, std::memory_order_relaxed)) {
-                    LogMessage(
-                        LogLevel::kWarn,
-                        LogComponent::kServer,
-                        "connections before HELLO from one source reached the limit; rejecting more",
-                        {{"source", socket_source}, {"max_handshakes_per_ip", std::to_string(config_.max_handshakes_per_ip)}});
-                }
-                return false;
-            }
-            struct HeaderSlot {
-                ChunkServer* server;
-                const std::string& source;
-                bool held;
-                ~HeaderSlot() {
-                    if (held) server->ReleaseHandshake(source);
-                }
-            } header_slot{this, socket_source, header_limited};
-            proxy_protocol::Source source;
-            ConnectionTermination refused;
-            if (!proxy_protocol::Read(static_cast<SocketHandle>(client_socket), config_.client_io_timeout_ms, &source,
-                                      &refused)) {
-                engine_->metrics()->CountConnectionRejected();
-                // Logged once: a host that keeps sending bad headers must not
-                // fill the log; later refusals are counted as rejections.
-                if (!proxy_header_refusal_warned_.exchange(true, std::memory_order_relaxed)) {
-                    LogMessage(LogLevel::kWarn, LogComponent::kServer,
-                               "connection refused without a valid PROXY header; later refusals are only counted", {
-                        {"reason", refused.reason}, {"error", refused.error},
-                        {"proxy", PeerEndpointForSocket(static_cast<SocketHandle>(client_socket))},
-                    });
-                }
-                return false;
-            }
-            if (!source.use_peer) {
-                connection.peer_address = std::move(source.address);
-                connection.peer_endpoint = std::move(source.endpoint);
-            }
-        }
-        if (connection.peer_address.empty()) {
-            connection.peer_address = PeerAddressForSocket(static_cast<SocketHandle>(client_socket));
-            connection.peer_endpoint = PeerEndpointForSocket(static_cast<SocketHandle>(client_socket));
-        }
+namespace {
+enum class BufferedRequest { kNone, kPing, kPoint };
+
+// Only admit a complete frame-free point request or a bare PING while output
+// is pending. Everything else uses the normal parser after that output drains.
+BufferedRequest LookAhead(const PendingLineBuffer& pending, std::size_t max_line_bytes) {
+    const auto input = std::string_view(pending.bytes).substr(pending.cursor);
+    if (input.size() >= 5U && Protocol::CommandEquals(input.substr(0U, 4U), "PING") &&
+        ((max_line_bytes >= 5U && input[4] == '\n') ||
+            (max_line_bytes >= 6U && input.substr(4U, 2U) == "\r\n"))) return BufferedRequest::kPing;
+    const auto end = input.substr(0U, max_line_bytes).find('\n');
+    if (end == std::string_view::npos) return BufferedRequest::kNone;
+    const auto line = input.substr(0U, end + 1U);
+    auto words = line;
+    const auto verb = cql::lexer::TakeRequestWord(words);
+    if ((Protocol::CommandEquals(verb, "GET") || Protocol::CommandEquals(verb, "SET") ||
+        Protocol::CommandEquals(verb, "DELETE")) &&
+        Protocol::CommandEquals(cql::lexer::TakeRequestWord(words), "BLOCK") && !cql::MayHaveParameters(line))
+        return BufferedRequest::kPoint;
+    return BufferedRequest::kNone;
+}
+}
+
+template <bool Measure, typename Lookup>
+bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection, Lookup lookup) {
+    try {
+        if (const auto& io = lookup(); io && io->template Add<Measure>(connection)) return true;
+    } catch (const std::exception& error) {
+        LogMessage(LogLevel::kError, LogComponent::kServer,
+            "connection transport hand-off failed", {{"error", error.what()}});
     }
-    session.remote_address = connection.peer_address;
-        // Ring and slot-output budgets come from the table, not the server default.
-        session.watch_options.progress_interval = std::chrono::milliseconds(config_.feed_progress_ms);
-        session.watch_options.notify = [weak = std::weak_ptr<FeedIo>(FeedIoHandle())] {
-            if (auto io = weak.lock()) io->Wake();
-        };
-        session.register_slot_watch = [weak = std::weak_ptr<FeedIo>(FeedIoHandle())](std::shared_ptr<SlotWatch> state) {
-            if (auto io = weak.lock()) return io->RegisterSlot(std::move(state));
-            return false;
-        };
-
-
-    // Until HELLO succeeds a connection has proved nothing: with
-    // max_handshakes_per_ip, one source may hold only that many workers in
-    // that state. The slot is released at HELLO or when the connection ends.
-    constexpr std::string_view kTooManyHandshakes = "too many connections before HELLO from this address";
-    const std::string source = SourceAddressKey(session.remote_address);
-    const bool limited = !session.greeted && config_.max_handshakes_per_ip != 0;
-    if (limited && !TryAcquireHandshake(source)) {
-        engine_->metrics()->CountConnectionRejected();
-#ifdef CHUNKDB_WITH_OPENSSL
-        if (!config_.tls_enabled) {
-            SendPlainBusyResponse(static_cast<SocketHandle>(client_socket), config_.client_io_timeout_ms, kTooManyHandshakes);
-        }
-#else
-        SendPlainBusyResponse(static_cast<SocketHandle>(client_socket), config_.client_io_timeout_ms, kTooManyHandshakes);
-#endif
-
-        if (!handshake_limit_warned_.exchange(true, std::memory_order_relaxed)) {
-            LogMessage(
-                LogLevel::kWarn,
-                LogComponent::kServer,
-                "connections before HELLO from one source reached the limit; rejecting more",
-                {{"source", source}, {"max_handshakes_per_ip", std::to_string(config_.max_handshakes_per_ip)}});
-        }
-        return false;
-    }
-    struct HandshakeSlot {
-        ChunkServer* server;
-        const std::string& source;
-        bool held;
-        void Release() noexcept {
-            if (held) {
-                held = false;
-                server->ReleaseHandshake(source);
-            }
-        }
-        ~HandshakeSlot() { Release(); }
-    } handshake_slot{this, source, limited};
-    std::string line;
-    auto pending_buffer = std::move(connection.pending);
-    PhaseDeadline request_line_deadline;
-    ConnectionTermination termination;
-    std::optional<std::size_t> current_recv_timeout_ms;
-    const auto socket_text = std::to_string(client_socket);
-    const auto& peer_endpoint = connection.peer_endpoint;
-    std::string last_command;
-    std::size_t completed_replies = 0U;
-    const auto log_termination = [&](const ConnectionTermination& ended) {
-        if (!ended.should_log) return;
-        LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
-            {"phase", ended.phase}, {"reason", ended.reason}, {"error", ended.error},
-            {"socket", socket_text}, {"peer", peer_endpoint}, {"last_command", last_command},
-            {"recv_timeout_ms", current_recv_timeout_ms ? std::to_string(*current_recv_timeout_ms) : "unset"},
-        });
-    };
-
-    auto set_recv_timeout = [&](std::size_t timeout_ms, std::string_view phase) -> bool {
-        if (current_recv_timeout_ms.has_value() && *current_recv_timeout_ms == timeout_ms) {
-            return true;
-        }
-        std::string timeout_error;
-        int timeout_code = 0;
-        const bool recv_timeout_ok =
-            !ConsumeTestFailureBudget(&g_test_recv_timeout_config_failures) &&
-            ConfigureSocketRecvTimeout(static_cast<SocketHandle>(client_socket), timeout_ms, &timeout_error, &timeout_code);
-        if (!recv_timeout_ok) {
-            if (SocketTimeoutFailureIsPeerClose(static_cast<SocketHandle>(client_socket), timeout_code)) return false;
-            if (timeout_error.empty()) {
-                timeout_error = "injected timeout config failure";
-            }
-            LogMessage(
-                LogLevel::kWarn,
-                LogComponent::kServer,
-                "failed to configure client receive timeout; closing connection",
-                {
-                    {"phase", phase},
-                    {"timeout_ms", std::to_string(timeout_ms)},
-                    {"error", timeout_error},
-                    {"socket", socket_text}, {"peer", peer_endpoint}, {"last_command", last_command},
-                });
-            return false;
-        }
-        current_recv_timeout_ms = timeout_ms;
-        return true;
-    };
-
-#ifdef CHUNKDB_WITH_OPENSSL
-    SSL*& tls_session = connection.tls;
-    if (config_.tls_enabled && tls_session == nullptr) {
-        {
-            std::lock_guard lock(tls_context_mutex_);
-            tls_session = SSL_new(tls_context_);
-        }
-        if (tls_session == nullptr) {
-
-            return false;
-        }
-
-        std::string nonblocking_error;
-        if (!SetSocketNonBlocking(static_cast<SocketHandle>(client_socket), true, &nonblocking_error)) {
-            termination.should_log = true;
-            termination.phase = "handshake";
-            termination.reason = "socket_error";
-            termination.error = "failed to enable nonblocking handshake mode: " + nonblocking_error;
-            log_termination(termination);
-
-
-            return false;
-        }
-        SSL_set_fd(tls_session, static_cast<int>(client_socket));
-        if (!CompleteTlsHandshake(
-                tls_session,
-                static_cast<SocketHandle>(client_socket),
-                config_.client_io_timeout_ms,
-                &termination)) {
-            log_termination(termination);
-
-
-            return false;
-        }
-        if (!SetSocketNonBlocking(static_cast<SocketHandle>(client_socket), false, &nonblocking_error)) {
-            termination.should_log = true;
-            termination.phase = "handshake";
-            termination.reason = "socket_error";
-            termination.error = "failed to restore blocking TLS socket mode: " + nonblocking_error;
-            log_termination(termination);
-
-
-            return false;
-        }
-        if (!set_recv_timeout(config_.idle_connection_timeout_ms, "idle")) {
-
-
-            return false;
-        }
-        session.channel_bindings = TlsChannelBindings(tls_session);
-    }
-#endif
-
-    { std::lock_guard lock(lifecycle_mutex_); session.backup_cancelled = backup_stop_.get_token(); }
-
-    session.idle_timeout_ms = config_.idle_connection_timeout_ms;
-    session.max_watches = config_.max_watches;
-
-    // After authentication each line and each frame body has a deadline of
-    // its own, from its first byte. Before it, every read of the connection
-    // ends at the HELLO deadline, frames included.
-    auto end_read = [&](bool ok) {
-        if (ok && session.greeted) request_line_deadline = std::nullopt;
-        return ok;
-    };
-    auto read_line = [&](std::string& out) -> bool {
-#ifdef CHUNKDB_WITH_OPENSSL
-        if (config_.tls_enabled) {
-            return end_read(ReadLineTls(
-                tls_session,
-                out,
-                pending_buffer,
-                config_.max_line_bytes,
-                config_.client_io_timeout_ms,
-                current_recv_timeout_ms.value_or(config_.client_io_timeout_ms),
-                &request_line_deadline,
-                &termination,
-                set_recv_timeout));
-        }
-#endif
-        return end_read(ReadLinePlain(
-            static_cast<SocketHandle>(client_socket),
-            out,
-            pending_buffer,
-            config_.max_line_bytes,
-            config_.client_io_timeout_ms,
-            &request_line_deadline,
-            &termination,
-            set_recv_timeout));
-    };
-    auto read_bytes = [&](std::string& out, std::size_t total) -> bool {
-#ifdef CHUNKDB_WITH_OPENSSL
-        if (config_.tls_enabled) {
-            return end_read(ReadBytesTls(
-                tls_session,
-                out,
-                total,
-                pending_buffer,
-                config_.client_io_timeout_ms,
-                &request_line_deadline,
-                &termination,
-                set_recv_timeout));
-        }
-#endif
-        return end_read(ReadBytesPlain(
-            static_cast<SocketHandle>(client_socket),
-            out,
-            total,
-            pending_buffer,
-            config_.client_io_timeout_ms,
-            &request_line_deadline,
-            &termination,
-            set_recv_timeout));
-    };
-    // Each wait for a frame header ends by the deadline that applies (the
-    // HELLO deadline before authentication), even with nothing buffered.
-    auto read_frame_line = [&](std::string& out) -> bool {
-        return set_recv_timeout(ReadWaitMs(&request_line_deadline, config_.client_io_timeout_ms), "partial_request") &&
-            read_line(out);
-    };
-    auto write_all = [&](const std::string& data, ConnectionTermination* write_termination) -> bool {
-        const PhaseDeadline write_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.client_io_timeout_ms);
-#ifdef CHUNKDB_WITH_OPENSSL
-        if (config_.tls_enabled) {
-            return WriteAllTls(tls_session, data.data(), data.size(), write_deadline, write_termination);
-        }
-#endif
-        return WriteAllPlain(
-            static_cast<SocketHandle>(client_socket),
-            data.data(),
-            data.size(),
-            write_deadline,
-            write_termination);
-    };
-    // Reply with an error and drop the connection: the request stream can no
-    // longer be trusted (oversized line, parameter frames that cannot be bounded, bad frame
-    // terminator).
-    auto reject_and_close = [&](const std::string& response, std::string_view reason) {
-        engine_->metrics()->CountMalformedRequest();
-        LogMessage(
-            LogLevel::kWarn,
-            LogComponent::kServer,
-            "bad request disconnect",
-            {{"reason", std::string(reason)}});
-        (void)write_all(response, nullptr);
-    };
-
-    // HELLO must succeed within the I/O timeout of the connection's start
-    // (after a TLS handshake): before it, a connection has proved nothing,
-    // so it cannot hold a worker longer than that.
-    const auto handshake_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.client_io_timeout_ms);
-    // A slow client, not a malformed request: told why, then closed.
-    auto refuse_late_hello = [&]() {
-        (void)write_all(Protocol::Error("PROTOCOL", "HELLO 3 was not completed within the I/O timeout"), nullptr);
-        log_termination(ConnectionTermination{
-            .should_log = true,
-            .phase = "handshake",
-            .reason = "timeout",
-            .error = "HELLO 3 was not completed within the I/O timeout",
-        });
-    };
-    while (running_.load()) {
-        bool has_line = false;
-        if (!session.greeted && std::chrono::steady_clock::now() >= handshake_deadline) {
-            refuse_late_hello();
-            break;
-        }
-        // Whether the HELLO deadline, not the idle timeout, ends this wait.
-        bool waiting_on_hello_deadline = false;
-        try {
-            // Only a greeted connection may idle for the idle timeout; before
-            // HELLO succeeds every wait is bounded by the I/O timeout.
-            const bool idle = pending_buffer.empty() && session.greeted;
-            std::size_t wait_ms = idle ? config_.idle_connection_timeout_ms : config_.client_io_timeout_ms;
-            if (!session.greeted) {
-                if (pending_buffer.empty()) {
-                    wait_ms = std::min(config_.idle_connection_timeout_ms, config_.client_io_timeout_ms);
-                }
-                const auto left = std::chrono::ceil<std::chrono::milliseconds>(
-                    handshake_deadline - std::chrono::steady_clock::now());
-                const auto left_ms = static_cast<std::size_t>(std::max<std::int64_t>(left.count(), 1));
-                waiting_on_hello_deadline = !pending_buffer.empty() || left_ms <= wait_ms;
-                wait_ms = std::min(wait_ms, left_ms);
-                // A line begun before the deadline must also end by it.
-                if (!request_line_deadline.has_value() || *request_line_deadline > handshake_deadline) {
-                    request_line_deadline = handshake_deadline;
-                }
-            }
-            if (!set_recv_timeout(
-                    wait_ms,
-                    idle ? "idle" : (pending_buffer.empty() ? "handshake_wait" : "partial_request"))) {
-                break;
-            }
-            // Isolated observer for a greeted connection entering idle I/O.
-            if (idle) {
-                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                    hook->Run(FeedDeliveryTestHook::Point::kBeforeClientIdleRead,
-                              completed_replies);
-            }
-            if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeClientRead, completed_replies);
-            has_line = read_line(line);
-            if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kAfterClientRead, completed_replies);
-        } catch (const std::exception& e) {
-            reject_and_close(Protocol::Error("PROTOCOL", e.what()), e.what());
-            break;
-        }
-
-        if (!has_line) {
-            if (!session.greeted && termination.reason == "timeout" &&
-                (waiting_on_hello_deadline || std::chrono::steady_clock::now() >= handshake_deadline)) {
-                refuse_late_hello();
-            } else {
-                log_termination(termination);
-            }
-            break;
-        }
-
-        // Record only the command verb, never credentials or parameter values.
-        last_command = line.substr(0U, std::min<std::size_t>(line.find_first_of(" \t\r\n"), 32U));
-        const auto payload_request = engine_->PlanPayload(session, line);
-        std::vector<std::optional<std::string>> parameters;
-        std::string payload_rejection;
-        const bool discard = payload_request.plan == CommandEngine::PayloadPlan::kDiscard;
-        if (discard || payload_request.plan == CommandEngine::PayloadPlan::kParameters) {
-            // Each frame is `$<length>` (or `$-1` for NULL), the bytes and an
-            // empty line; a length above what the parameter's column holds
-            // is refused unread.
-            bool frames_ok = true;
-            bool frame_total_too_large = false;
-            const auto total_limit = discard ? config_.max_unparsed_parameter_bytes : payload_request.parameter_bytes_limit;
-            try {
-                const ParameterFrameRules rules{
-                    .frame_count = discard ? payload_request.frame_count : payload_request.parameter_limits.size(),
-                    .limits = payload_request.parameter_limits,
-                    .total_limit = total_limit,
-                    .discard = discard,
-                    .opaque = &payload_request.opaque_parameters,
-                    .rejections = &payload_request.parameter_rejections,
-                    .opaque_limit = config_.max_unparsed_parameter_bytes,
-                };
-                frames_ok = ReadParameterFrames(rules, &parameters, read_frame_line, read_bytes, &frame_total_too_large, &payload_rejection);
-            } catch (const std::exception& e) {
-                reject_and_close(Protocol::Error("PROTOCOL", e.what()), e.what());
-                break;
-            }
-            if (frame_total_too_large) {
-                reject_and_close(Protocol::Error(
-                    discard ? "PROTOCOL" : "INVALID_ARGUMENT",
-                    "the parameters of one statement take at most " +
-                        std::to_string(total_limit) + " bytes together"),
-                    "rejected parameter frames");
-                break;
-            }
-            if (!frames_ok) {
-                // Before authentication every read ends at the HELLO deadline.
-                if (!session.greeted && termination.reason == "timeout") {
-                    refuse_late_hello();
-                } else {
-                    (void)write_all(Protocol::Error("PROTOCOL", "incomplete parameter frame"), nullptr);
-                    log_termination(termination);
-                }
-                break;
-            }
-        }
-        // The request is complete: the next one starts without a deadline.
-        request_line_deadline = std::nullopt;
-
-        std::string response = discard ? engine_->RejectPayload(session, line, payload_request.reject_response) :
-            !payload_rejection.empty() ? engine_->RejectPayload(session, line, std::move(payload_rejection)) :
-            engine_->Execute(session, line, parameters);
-        if (session.watch || session.slot_watch) {
-            auto count = watch_count_.load();
-            while (count < config_.max_watches && !watch_count_.compare_exchange_weak(count, count + 1U)) {}
-            if (count >= config_.max_watches) {
-                session.watch.reset();
-                if (session.slot_watch) session.slot_watch->Cancel();
-                session.slot_watch.reset();
-                response = Protocol::Error("BUSY", "maximum watches reached");
-            } else connection.watch_slot = true;
-        }
-        if (session.greeted) {
-            handshake_slot.Release();
-        }
-        const PhaseDeadline reply_write_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.client_io_timeout_ms);
-#ifdef CHUNKDB_WITH_OPENSSL
-        const bool write_ok = config_.tls_enabled
-                                  ? WriteAllTls(
-                                        tls_session,
-                                        response.data(),
-                                        response.size(),
-                                        reply_write_deadline,
-                                        &termination)
-                                  : WriteAllPlain(
-                                        static_cast<SocketHandle>(client_socket),
-                                        response.data(),
-                                        response.size(),
-                                        reply_write_deadline,
-                                        &termination);
-#else
-        const bool write_ok =
-            WriteAllPlain(
-                static_cast<SocketHandle>(client_socket),
-                response.data(),
-                response.size(),
-                reply_write_deadline,
-                &termination);
-#endif
-        if (!write_ok) {
-            log_termination(termination);
-            break;
-        }
-
-        ++completed_replies;
-
-        if (session.watch || session.slot_watch) {
-            connection.session = std::move(session);
-            connection.pending = std::move(pending_buffer);
-            return HandOff(connection);
-        }
-
-        if (session.close_after_reply) {
-            break;
-        }
-    }
-
-#ifdef CHUNKDB_WITH_OPENSSL
-    if (tls_session != nullptr) {
-        const int result = SSL_shutdown(tls_session);
-        if (result < 0) log_termination(ClassifyTlsFailure(tls_session, result, "shutdown", false));
-    }
-#endif
     return false;
 }
 
+template <bool Measure, bool Spin>
+bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,
+    bool keep_connection) {
+    if (connection->phase != ServerConnection::Phase::kReady)
+        throw std::logic_error("statement worker requires a complete request");
+    const auto io = IdleIoHandle();
+    if (!io) return false;
+    auto& session = connection->session;
+    // Authentication can wait in user admission or on a rights snapshot.
+    // Slow-statement logging and deadline registration can also wait. Drain
+    // the previous reply before admitting another command in those modes.
+    const bool gather = keep_connection && !engine_->config_.require_auth && engine_->config_.slow_statement_ms == 0U &&
+        session.hello_options.statement_timeout_ms.value_or(config_.statement_timeout_ms) == 0U;
+    // A connection handed back is the I/O thread's to dispatch. Release idle
+    // credits and count the worker as free before publishing the handoff.
+    const auto park = [&] {
+        if constexpr (Spin) connection->quick_worker_reads = 0U;
+        // The I/O thread needs its nonblocking socket back.
+        if (connection->worker_blocking) {
+            std::string error;
+            if (!SetSocketNonBlocking(connection->socket, true, &error)) {
+                LogMessage(LogLevel::kWarn, LogComponent::kServer,
+                    "failed to restore nonblocking client I/O; closing connection", {{"error", error}});
+                return false;
+            }
+            connection->worker_blocking = false;
+        }
+        io->ReleaseKept(*connection);
+        FreeWorker(worker);
+        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire);
+            hook && connection->phase == ServerConnection::Phase::kInput && !connection->input_deadline &&
+            connection->pending.empty() && connection->request_line.empty() && !session.Watching())
+            hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerIdleHandoff, session.connection_id);
+        return ParkClient<Measure>(connection, [&io]() -> const auto& { return io; });
+    };
+    std::shared_ptr<PipelineReply> prefix;
+    struct ReleasePrefix {
+        IdleIo& io;
+        const std::shared_ptr<PipelineReply>& reply;
+        ~ReleasePrefix() { if (reply && reply->armed) io.ReleasePipelineReply(reply); }
+    } release{*io, prefix};
+    // Try the record mutex before staging output. Only a bare PING can keep
+    // it through publication; point admission can wait while output drains.
+    std::unique_lock record_lock(connection->record->mutex, std::defer_lock);
+    const auto stage_reply = [&](std::chrono::steady_clock::time_point replied) {
+        if (!prefix) {
+            auto credit = io->pipeline_output_credit_->TryAcquire(PipelineReply::kMaxBytes);
+            if (!credit) return false;
+            prefix = std::make_shared<PipelineReply>(std::move(credit), *connection->output_deadline);
+        }
+        std::unique_lock lock(prefix->mutex, std::defer_lock);
+        if (prefix->armed) lock.lock();
+        if (prefix->writing || prefix->failed || replied >= prefix->deadline || !record_lock.try_lock()) {
+            return false;
+        }
+        prefix->Append(connection->response);
+        return true;
+    };
+    const auto pack_replies = [&] {
+        if (!prefix) return true;
+        if (prefix->armed) io->ReleasePipelineReply(prefix);
+        if (prefix->failed) return false;
+        if (prefix->offset == prefix->size) {
+            connection->completed_replies += prefix->replies;
+            prefix.reset();
+            return true;
+        }
+        connection->response_replies = prefix->replies + 1U;
+        connection->output_deadline = prefix->deadline;
+        connection->io_wait = prefix->wait;
+        if (!prefix->writing && !connection->reply_continuation && !session.Watching() &&
+            connection->response.size() <= PipelineReply::kMaxBytes - prefix->size) {
+            prefix->Append(connection->response);
+            std::string{}.swap(connection->response);
+        }
+        connection->response_prefix = std::move(prefix);
+        return true;
+    };
+    try {
+        while (running_.load()) {
+            // A statement this worker parsed was published running already.
+            auto control = std::move(connection->started_statement);
+            if (!control) {
+                std::lock_guard lock(connection->record->mutex);
+                control = connection->record->statement;
+                connection->record->state = "running";
+            }
+            connection->worker_queued = false;
+            if (!io->ReserveReply(*connection, 65536U, false)) {
+                if (record_lock.owns_lock()) record_lock.unlock();
+                const auto stopped = control->Complete();
+                connection->parameters.clear();
+                connection->payload_credit.reset();
+                if (stopped) io->ReplyStopped(*connection, *stopped);
+                else io->Reply(*connection, Protocol::Error("BUSY", "reply admission budget is full", {{"reason", "reply_budget"}}));
+                if (!pack_replies()) return false;
+                return park();
+            }
+            std::optional<StatementStopReason> stopped;
+            const bool in_transaction = !connection->pending.empty() && session.transaction != nullptr;
+            {
+                ScopedStatementControl context(control.get());
+                bool close_on_stream_error = false;
+                const auto prepare_backup = [&](const auto& prepare) {
+                    io->PrepareBackup(*connection, control, prepare, close_on_stream_error);
+                };
+                struct Transport final : BackupStreamTransport {
+                    Transport(const decltype(prepare_backup)& prepare, ServerConnection& connection)
+                        : prepare(prepare), connection(connection) {}
+                    void Prepare(const std::function<std::unique_ptr<BackupStreamSource>()>& factory) override {
+                        prepare(factory);
+                    }
+                    bool DeferCompletion(std::chrono::steady_clock::time_point started, StatementLogInfo&& info) override {
+                        if (!connection.backup_output) return false;
+                        connection.backup_output->admitted = started;
+                        connection.backup_output->log = std::move(info);
+                        return true;
+                    }
+                    const decltype(prepare_backup)& prepare;
+                    ServerConnection& connection;
+                } transport(prepare_backup, *connection);
+                const std::function<void(std::size_t)> reserve_reply = [&](std::size_t bytes) {
+                    if (!io->ReserveReply(*connection, bytes, false))
+                        throw ReplyAdmissionError("reply capture budget is full");
+                };
+                const auto& plan = connection->payload;
+                if (prefix && prefix->armed) {
+                    // Starting execution and failing the deferred transport
+                    // arbitrate here. Storage runs with neither mutex held.
+                    std::lock_guard lock(prefix->mutex);
+                    if (prefix->failed || (prefix->offset != prefix->size &&
+                        std::chrono::steady_clock::now() >= prefix->deadline)) return false;
+                }
+                const auto execute = [&] {
+                    connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
+                        engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
+                        !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
+                            std::move(connection->payload_rejection)) :
+                        engine_->ExecutePlanned(session, connection->request_line, connection->parameters,
+                            &connection->reply_continuation, &reserve_reply, &transport, plan.parsed_block.get());
+                };
+                if constexpr (Measure) {
+                    if (const auto& timing = connection->request_timing) {
+                        timing->ExecutionStarted();
+                        const ScopedRequestStorageTiming sample(timing->ActiveStorageTiming());
+                        execute();
+                    } else {
+                        execute();
+                    }
+                } else {
+                    execute();
+                }
+                if (connection->backup_output) {
+                    connection->phase = ServerConnection::Phase::kBackup;
+                    connection->io_wait = 0;
+                    connection->read_ready = false;
+                    if (park()) return true;
+                    io->CancelPreparedBackup(*connection);
+                    return false;
+                }
+                if constexpr (Measure) {
+                    if (const auto& timing = connection->request_timing) timing->ReplyBuilt();
+                }
+                connection->payload.parsed_block.reset();
+                if (close_on_stream_error) return false;
+                stopped = control->Complete(&connection->irreversible_reply);
+                if (stopped) {
+                    connection->reply_continuation.reset();
+                    if (*stopped != StatementStopReason::kKilled) connection->response = StatementStoppedReply(*stopped);
+                    session.watch.reset();
+                    session.catalog_watch.reset();
+                    if (session.slot_watch) session.slot_watch->Cancel();
+                    session.slot_watch.reset();
+                }
+            }
+            connection->parameters.clear();
+            connection->payload_credit.reset();
+            if (stopped == StatementStopReason::kKilled) {
+                if (record_lock.owns_lock()) record_lock.unlock();
+                io->ReplyStopped(*connection, *stopped, static_cast<bool>(prefix));
+                if (!pack_replies()) return false;
+                return park();
+            }
+            const auto encoded_buffer = connection->response.capacity() + (connection->reply_continuation ? 65536U : 0U);
+            if (connection->record->killed.load() && !connection->irreversible_reply) return false;
+            if (!io->ReserveReply(*connection, encoded_buffer, false)) {
+                // A lost reply after an irreversible decision is ambiguous, never a retryable refusal.
+                if (connection->irreversible_reply) return false;
+                if (record_lock.owns_lock()) record_lock.unlock();
+                connection->reply_continuation.reset();
+                std::string{}.swap(connection->response);
+                io->Reply(*connection, Protocol::Error("BUSY", "reply capture budget is full", {{"reason", "reply_budget"}}));
+                if (!pack_replies()) return false;
+                return park();
+            }
+            if (connection->watch_slot) {
+                // Failed watch admission returns capacity before the refusal is sent.
+                if (!session.Watching()) {
+                    connection->watch_slot = false;
+                    watch_count_.fetch_sub(1U);
+                } else if (session.slot_watch && connection->response.starts_with('%')) {
+                    // The reply can be observed before the feed I/O thread starts
+                    // delivery. From here the socket goes to that thread or closes.
+                    session.slot_watch->MarkTakeoverReady();
+                }
+            }
+            connection->response_offset = 0U;
+            if (!record_lock.owns_lock()) record_lock.lock();
+            connection->record->state = "writing";
+            record_lock.unlock();
+            connection->response_write_size = 0;
+            connection->phase = ServerConnection::Phase::kReply;
+            connection->io_wait = POLLOUT;
+            // The one clock reading after execution starts the output deadline,
+            // and the idle deadline and bounded receive of a reply finished at once.
+            const auto replied = std::chrono::steady_clock::now();
+            connection->output_deadline = replied + std::chrono::milliseconds(config_.client_io_timeout_ms);
+            auto next_request = BufferedRequest::kNone;
+            if (!connection->pending.empty() && gather && (!prefix || prefix->replies < PipelineReply::kMaxReplies - 1U) &&
+                !connection->response.empty() && connection->response.size() < PipelineReply::kMaxBytes - (prefix ? prefix->size : 0U) &&
+                !connection->reply_continuation && !connection->irreversible_reply && !session.close_after_reply &&
+                !session.Watching() && !in_transaction && !session.transaction &&
+                (next_request = LookAhead(connection->pending, config_.max_line_bytes)) != BufferedRequest::kNone &&
+                io->data_line_credit_->Owns(connection->line_credit) && stage_reply(replied)) {
+                std::string{}.swap(connection->response);
+                io->ResetRequest(*connection, true);
+                connection->phase = ServerConnection::Phase::kInput;
+                if (prefix->armed || next_request == BufferedRequest::kPoint) record_lock.unlock();
+                if (next_request == BufferedRequest::kPoint && !prefix->armed) {
+                    // Publish before parsing or registering the successor.
+                    // Session controls can take the record mutex even if
+                    // publication stalls, and IdleIo can send the prefix.
+                    const auto timeout = std::chrono::milliseconds(config_.client_io_timeout_ms);
+                    auto delay = std::chrono::milliseconds(2);
+                    if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                        delay = hook->PipelineFlushDelay(delay);
+                    const auto ready = prefix->deadline - timeout + std::min(delay, timeout / 2);
+                    io->ArmPipelineReply(connection, prefix, ready);
+                }
+            } else {
+                next_request = BufferedRequest::kNone;
+                if (!pack_replies()) return false;
+                if (!keep_connection) return park();
+                if (!io->Write<Measure>(*connection, true, replied)) return false;
+                if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
+                if constexpr (Spin) {
+                    if (!connection->tls && !session.transaction && !connection->pending.empty() &&
+                        worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort) return park();
+                }
+            }
+            // Take buffered input or make a bounded attempt to keep the worker.
+            if (connection->pending.empty()) {
+                int recv_flags = 0;
+                bool readable = false;
+                [[maybe_unused]] std::optional<std::chrono::steady_clock::time_point> spin_deadline;
+#ifndef _WIN32
+                if constexpr (Spin) {
+                    if (!connection->tls && !session.transaction &&
+                        connection->idle_deadline - replied > std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) {
+                        const auto yield = [&] {
+                            return !running_.load() ||
+                                worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort ||
+                                connection->record->killed.load();
+                        };
+                        if (!yield()) {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (connection->idle_deadline - now <= std::chrono::milliseconds(2 * kWorkerReceiveWaitMs))
+                                return park();
+                            spin_deadline = now + std::chrono::microseconds(config_.worker_recv_spin_us);
+                            if (connection->quick_worker_reads == kReceiveSpinWarmReads) {
+                                const auto outcome = SpinForSocketRead(connection->socket, *spin_deadline, yield,
+                                    config_.worker_recv_spin_counter.get());
+                                if (outcome == ReceiveSpinOutcome::kYield || yield())
+                                    return !connection->record->killed.load() && park();
+                                readable = outcome == ReceiveSpinOutcome::kReady;
+                                if (readable) recv_flags = MSG_DONTWAIT;
+                            }
+                        }
+                    }
+                }
+#endif
+                const auto next = readable ? NextRequest::kRead : PrepareWorkerReceive(worker, *connection, replied);
+                if (next == NextRequest::kClose) return false;
+                connection->read_ready = false;
+                if (next != NextRequest::kRead) return park();
+                if (!io->Read(*connection, recv_flags)) return false;
+                if constexpr (Spin) {
+                    auto& streak = connection->quick_worker_reads;
+                    streak = ReceiveSpinStreak(streak,
+                        spin_deadline && connection->received_at && *connection->received_at <= *spin_deadline);
+                }
+                if (connection->pending.empty()) {
+#ifndef _WIN32
+                    // The ordinary fast receive stays ahead of the private poll.
+                    if (!connection->tls && !connection->input_deadline && !connection->waiting_line_credit) {
+                        const auto retained = AwaitWorkerInput(worker, *connection, replied + kPlainWorkerRetention);
+                        if (retained == NextRequest::kClose) return false;
+                        if (retained == NextRequest::kRead && !io->Read(*connection, MSG_DONTWAIT)) return false;
+                    }
+#endif
+                    if (connection->pending.empty()) return !connection->record->killed.load() && park();
+                }
+            }
+            try { (void)io->Parse<Measure>(*connection, true, record_lock.owns_lock()); }
+            catch (const std::runtime_error& error) {
+                if (record_lock.owns_lock()) record_lock.unlock();
+                if (!io->RejectProtocol(*connection, error)) return false;
+            } catch (const std::invalid_argument& error) {
+                if (record_lock.owns_lock()) record_lock.unlock();
+                if (!io->RejectProtocol(*connection, error)) return false;
+            }
+            if (connection->phase != ServerConnection::Phase::kReady) {
+                if (record_lock.owns_lock()) record_lock.unlock();
+                if (prefix) {
+                    // A complete frame-free request cannot need another read or
+                    // a control handoff. An admission error follows the prefix.
+                    if (connection->phase != ServerConnection::Phase::kReply)
+                        throw std::logic_error("buffered request did not reach admission");
+                    if (!pack_replies()) return false;
+                }
+                return park();
+            }
+            if (next_request == BufferedRequest::kPoint)
+                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kBeforeBufferedPointExecution, session.connection_id);
+        }
+    } catch (const std::exception& error) {
+        if (connection->backup_output) io->CancelPreparedBackup(*connection);
+        LogMessage(LogLevel::kError, LogComponent::kServer,
+            "statement connection closed", {{"error", error.what()}});
+    }
+    return false;
+}
+
+template bool ChunkServer::HandleClient<false, false>(
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+template bool ChunkServer::HandleClient<true, false>(
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+
+template bool ChunkServer::HandleClient<false, true>(
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+template bool ChunkServer::HandleClient<true, true>(
+    const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
+
+bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection) {
+    return ParkClient<false>(connection, [this] { return IdleIoHandle(); });
+}
+
+ChunkServer::NextRequest ChunkServer::AwaitWorkerInput(WorkerState& worker, ServerConnection& connection,
+    std::optional<std::chrono::steady_clock::time_point> plain_until) {
+    using Clock = std::chrono::steady_clock;
+    if (!plain_until && connection.read_ready) return NextRequest::kRead;
+    if (worker.input_poll_failed || (plain_until ? config_.worker_threads == 1U : !worker.input_poller))
+        return NextRequest::kReturn;
+    const auto availability = worker_availability_.load(std::memory_order_acquire);
+    if ((plain_until ? availability != WorkerAvailability::kSpare : availability == WorkerAvailability::kShort) ||
+        !running_.load())
+        return NextRequest::kReturn;
+    if (connection.record->killed.load()) return NextRequest::kClose;
+    if (!plain_until && connection.idle_deadline - Clock::now() <=
+        std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) return NextRequest::kReturn;
+
+    bool yielded = false;
+    SocketInterest input{connection.socket, POLLIN, 0};
+    try {
+        if (plain_until && !worker.input_poller) worker.input_poller.emplace(1U);
+        auto& poller = *worker.input_poller;
+        // Drain before publishing the waiter. Dispatch and stop publish under
+        // the same mutex, so a wake in the gap before poll stays readable.
+        poller.DrainWake();
+        {
+            std::lock_guard lock(pending_clients_mutex_);
+            if (connection.record->killed.load()) return NextRequest::kClose;
+            if (!running_.load() || (plain_until ? pending_clients_.size() >= free_workers_ :
+                pending_clients_.size() > free_workers_ + yielding_workers_))
+                return NextRequest::kReturn;
+            input_waiters_.push_back(&worker); // Reserved at worker startup.
+            worker.input_wait_index = input_waiters_.size() - 1U;
+            connection.input_waiter = &worker;
+        }
+        struct Registration {
+            ChunkServer& server;
+            WorkerState& worker;
+            ServerConnection& connection;
+            bool& yielded;
+            ~Registration() {
+                std::lock_guard lock(server.pending_clients_mutex_);
+                connection.input_waiter = nullptr;
+                yielded = !worker.input_wait_index;
+                if (yielded) --server.yielding_workers_;
+                else server.RemoveInputWaiterLocked(worker);
+            }
+        } registration{*this, worker, connection, yielded};
+        auto timeout_ms = static_cast<int>(kWorkerReceiveWaitMs);
+        if (plain_until) {
+            const auto until = std::min(*plain_until, connection.idle_deadline);
+            const auto remaining = std::chrono::floor<std::chrono::milliseconds>(until - Clock::now());
+            timeout_ms = static_cast<int>(std::max(remaining, std::chrono::milliseconds::zero()).count());
+        }
+        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire)) {
+            const auto id = connection.session.connection_id;
+            if (plain_until) {
+                timeout_ms = hook->PlainWorkerWaitTimeout(id, timeout_ms);
+                hook->Run(FeedDeliveryTestHook::Point::kBeforePlainWorkerWait, id);
+            } else {
+                timeout_ms = hook->TlsWorkerWaitTimeout(id, timeout_ms);
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerReceive, id);
+            }
+        }
+        if (timeout_ms == 0) return NextRequest::kReturn;
+        (void)poller.Wait(std::span(&input, 1U), timeout_ms);
+    } catch (const std::runtime_error& error) {
+        // The registration is gone before the wake channel is closed.
+        worker.input_poller.reset();
+        worker.input_poll_failed = true;
+        LogMessage(LogLevel::kWarn, LogComponent::kServer,
+            "worker readiness wait failed; returning connections to the I/O owner", {{"error", error.what()}});
+        return NextRequest::kReturn;
+    }
+    // When yielding races readiness, IdleIo will see the unread bytes.
+    if (connection.record->killed.load()) return NextRequest::kClose;
+    if (yielded || input.ready == 0 || !running_.load() ||
+        worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort ||
+        (plain_until && Clock::now() >= connection.idle_deadline))
+        return NextRequest::kReturn;
+    return NextRequest::kRead;
+}
+
+ChunkServer::NextRequest ChunkServer::PrepareWorkerReceive(
+    [[maybe_unused]] WorkerState& worker, ServerConnection& connection, std::chrono::steady_clock::time_point replied) {
+#ifdef CHUNKDB_WITH_OPENSSL
+    if (connection.tls) return AwaitWorkerInput(worker, connection);
+#endif
+#ifdef _WIN32
+    // A Windows socket remains nonblocking during and after the poll.
+    return AwaitWorkerInput(worker, connection, replied + kPlainWorkerRetention);
+#else
+    // Use the same clock reading as the writer. Leave room for the receive
+    // and timer rounding before the idle deadline.
+    if (connection.idle_deadline - replied <= std::chrono::milliseconds(2 * kWorkerReceiveWaitMs))
+        return NextRequest::kReturn;
+    // A request queued after this check waits for the receive like one
+    // queued during it, so the published shortage needs no mutex here.
+    if (!running_.load() || worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort)
+        return NextRequest::kReturn;
+    if (connection.record->killed.load()) return NextRequest::kClose;
+    std::string error;
+    if (!connection.worker_recv_timeout) {
+        // Set once per connection; a nonblocking socket ignores it.
+        if (!ConfigureSocketRecvTimeout(connection.socket, kWorkerReceiveWaitMs, &error)) {
+            LogMessage(LogLevel::kWarn, LogComponent::kServer,
+                "worker receive timeout unavailable; returning to the I/O owner", {{"error", error}});
+            return NextRequest::kReturn;
+        }
+        connection.worker_recv_timeout = true;
+    }
+    if (!connection.worker_blocking) {
+        if (!SetSocketNonBlocking(connection.socket, false, &error)) {
+            LogMessage(LogLevel::kWarn, LogComponent::kServer,
+                "worker blocking receive unavailable; returning to the I/O owner", {{"error", error}});
+            return NextRequest::kReturn;
+        }
+        connection.worker_blocking = true;
+    }
+    // From here on a queued request, KILL or stop waits for the receive to end.
+    if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+        hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerReceive, connection.session.connection_id);
+    return NextRequest::kRead;
+#endif
+}
+
+void ChunkServer::FreeWorker(WorkerState& worker) noexcept {
+    if (!std::exchange(worker.holding, false)) return;
+    std::lock_guard lock(pending_clients_mutex_);
+    ++free_workers_;
+    PublishWorkerAvailabilityLocked();
+}
+
+void ChunkServer::PublishWorkerAvailabilityLocked() noexcept {
+    const auto queued = pending_clients_.size();
+    const auto availability = queued < free_workers_ ? WorkerAvailability::kSpare :
+        queued == free_workers_ ? WorkerAvailability::kCovered : WorkerAvailability::kShort;
+    worker_availability_.store(availability, std::memory_order_release);
+}
+
+void ChunkServer::RemoveInputWaiterLocked(WorkerState& worker) noexcept {
+    const auto index = *worker.input_wait_index;
+    auto* last = input_waiters_.back();
+    input_waiters_[index] = last;
+    last->input_wait_index = index;
+    input_waiters_.pop_back();
+    worker.input_wait_index.reset();
+}
+
+void ChunkServer::WakeWorkerInput(const ServerConnection& connection) noexcept {
+    if (!config_.tls_enabled && config_.worker_threads == 1U) return;
+    std::lock_guard lock(pending_clients_mutex_);
+    if (auto* waiter = connection.input_waiter) waiter->input_poller->Wake();
+}
+
+template <bool Measure>
+void ChunkServer::DispatchClient(std::shared_ptr<ServerConnection>& connection) {
+    // IdleIo dispatches and is joined before the worker states are destroyed.
+    // Wake after releasing the mutex the selected worker needs to take its slot.
+    struct DirectWake {
+        WorkerState* worker = nullptr;
+        ~DirectWake() { if (worker) worker->pending_ready.notify_one(); }
+    } wake;
+    {
+        std::lock_guard lock(pending_clients_mutex_);
+        if (running_.load()) {
+            if (pending_clients_.size() >= config_.max_pending_clients) {
+                dispatch_refused_ = true;
+                if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedDeliveryTestHook::Point::kIdleQueueBackpressure, pending_clients_.size());
+                return;
+            }
+            auto* hook = delivery_test_hook_.load(std::memory_order_acquire);
+            if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforeResumedClientQueue, 0U);
+            PendingClient client{.resumed = connection, .statement = connection->record->statement};
+            // Plain workers park only when the FIFO is empty. Prefer the
+            // last to park so sparse arrivals can reuse a warm worker.
+            if (!parked_workers_.empty()) {
+                wake.worker = parked_workers_.back();
+                parked_workers_.pop_back();
+                wake.worker->assigned = std::move(client);
+                if (--free_workers_ == 0U) PublishWorkerAvailabilityLocked();
+            } else pending_clients_.push(std::move(client));
+            const auto dispatched = std::move(connection);
+            dispatched->worker_queued = true;
+            if constexpr (Measure) {
+                if (const auto& timing = dispatched->request_timing) timing->Dispatched(wake.worker != nullptr);
+            }
+            if (!wake.worker) {
+                PublishWorkerAvailabilityLocked();
+                if (!input_waiters_.empty() && pending_clients_.size() > free_workers_ + yielding_workers_) {
+                    auto& waiter = *input_waiters_.back();
+                    RemoveInputWaiterLocked(waiter);
+                    ++yielding_workers_;
+                    waiter.input_poller->Wake();
+                }
+                if (shared_worker_queue_) pending_clients_cv_.notify_one();
+                engine_->metrics()->SetPendingConnections(pending_clients_.size());
+            }
+            if (hook) {
+                hook->Run(FeedDeliveryTestHook::Point::kAfterStatementQueued, dispatched->session.connection_id);
+                if (wake.worker)
+                    hook->Run(FeedDeliveryTestHook::Point::kAfterDirectWorkerDispatch, dispatched->session.connection_id);
+            }
+            return;
+        }
+    }
+    CloseClient(*connection);
+    connection.reset();
+}
+
+template void ChunkServer::DispatchClient<false>(std::shared_ptr<ServerConnection>&);
+template void ChunkServer::DispatchClient<true>(std::shared_ptr<ServerConnection>&);
 }  // namespace chunkdb

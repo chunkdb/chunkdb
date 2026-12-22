@@ -7,9 +7,17 @@
 #include <stdexcept>
 
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "shared_file_input.hpp"
 
 namespace chunkdb {
 namespace {
+
+// The 2.0 geometry limit is 1,048,576 blocks. The record's former three
+// reserved bytes can carry a 21-bit count and a 3-bit version tag.
+constexpr unsigned kCountBits = 21U;
+constexpr std::uint64_t kCountMask = (1ULL << kCountBits) - 1U;
+constexpr std::uint64_t kCountRecordVersion = 2U;
 
 std::uint64_t ReadLe(const std::uint8_t* at, unsigned width) noexcept {
     std::uint64_t value = 0;
@@ -60,6 +68,9 @@ void RequireRecord(const ChunkIndexRecord& record, const Geometry& geometry, con
         throw std::invalid_argument("index record belongs to another large chunk");
     if (record.revision == 0 || record.schema_version == 0)
         throw std::invalid_argument("index record revision and schema version must be nonzero");
+    if (record.present_blocks && (record.kind != ChunkIndexKind::kLive ||
+        *record.present_blocks > kCountMask || *record.present_blocks > geometry.ChunkBlockCount()))
+        throw std::invalid_argument("invalid index present-block count");
 }
 
 void RequireInventory(const IndexInventoryHeader& header) {
@@ -118,32 +129,84 @@ bool HasRecordChecksum(std::span<const std::uint8_t> bytes) noexcept {
 
 void AddRecord(CheckedChunkIndexLog* log, const ChunkIndexRecord& record) {
     const auto previous = log->latest.find(record.coord);
-    if (previous == log->latest.end()) {
+    ValidateChunkIndexTransition(record, previous == log->latest.end() ? nullptr : &previous->second);
+    if (previous == log->latest.end()) log->latest.emplace(record.coord, record);
+    else previous->second = record;
+    if (record.kind != ChunkIndexKind::kLive) log->empty_boundaries[record.coord] = record;
+}
+
+}  // namespace
+
+void ValidateChunkIndexTransition(const ChunkIndexRecord& record, const ChunkIndexRecord* previous) {
+    if (!previous) {
         if (record.kind == ChunkIndexKind::kForget)
             throw std::invalid_argument("index forget record has no deleted predecessor");
-        log->latest.emplace(record.coord, record);
-        if (record.kind != ChunkIndexKind::kLive) log->empty_boundaries[record.coord] = record;
         return;
     }
-    const auto& old = previous->second;
+    const auto& old = *previous;
     if (record.revision < old.revision || record.schema_version < old.schema_version)
         throw std::invalid_argument("index record producing identity moves backwards");
     if (record.revision == old.revision) {
-        if (record.commit_time_ms != old.commit_time_ms || record.schema_version != old.schema_version)
-            throw std::invalid_argument("index record conflicts with producing identity");
         const bool same = record.kind == old.kind;
         const bool collection = old.kind == ChunkIndexKind::kLive && record.kind == ChunkIndexKind::kDeleted;
         const bool forget = old.kind == ChunkIndexKind::kDeleted && record.kind == ChunkIndexKind::kForget;
+        // Metadata can become default after a schema change without a write.
+        // Legacy live hints did not distinguish metadata-only chunks.
+        const bool migrated_empty = collection && old.present_blocks.value_or(0U) == 0U;
+        if (record.commit_time_ms != old.commit_time_ms ||
+            (record.schema_version != old.schema_version && !migrated_empty) ||
+            (same && old.present_blocks && old.present_blocks != record.present_blocks) ||
+            (collection && old.present_blocks.value_or(0U) != 0U))
+            throw std::invalid_argument("index record conflicts with producing identity");
         if (!same && !collection && !forget)
             throw std::invalid_argument("index record has an invalid equal-version transition");
     } else if (record.kind == ChunkIndexKind::kForget) {
         throw std::invalid_argument("index forget record changes the deleted version");
     }
-    previous->second = record;
-    if (record.kind != ChunkIndexKind::kLive) log->empty_boundaries[record.coord] = record;
 }
 
-}  // namespace
+bool IsChunkCountFileName(const std::filesystem::path& path) {
+    if (path.extension() != kChunkCountExtension) return false;
+    const auto name = path.filename().native();
+    return name.size() >= 2U && name[0] == 'C' && name[1] == '_';
+}
+
+std::filesystem::path ChunkCountPath(const std::filesystem::path& root, const Geometry& geometry, const ChunkCoord& coord) {
+    auto path = ChunkDataPath(root, geometry, coord);
+    path.replace_extension(kChunkCountExtension);
+    return path;
+}
+
+bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* out) {
+    ChunkCoord coord;
+    if (!out || !ParseChunkFileStem(relative.stem().string(), geometry.dims(), &coord) ||
+        relative != ChunkCountPath({}, geometry, coord)) return false;
+    *out = coord;
+    return true;
+}
+
+ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
+    SharedFileInput input(path);
+    if (!input) throw std::runtime_error("missing or unreadable coordinate count " + path.string());
+    return ReadChunkCountRecord(input, geometry, table_id, coord);
+}
+
+ChunkIndexRecord ReadChunkCountRecord(std::istream& input,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
+    std::array<std::uint8_t, 60U> buffer{};
+    const auto large = geometry.ChunkToLarge(coord);
+    const auto header = std::span(buffer).first(28U + 8U * geometry.dims());
+    ReadExact(input, header);
+    (void)ParseChunkIndexHeader(header, geometry, table_id, large);
+    const auto bytes = std::span(buffer).first(36U + 8U * geometry.dims());
+    ReadExact(input, bytes);
+    const auto record = ParseChunkIndexRecord(bytes, geometry, large);
+    RequireEnd(input);
+    if (record.coord != coord || !record.present_blocks || record.schema_version > geometry.layout().schema().version)
+        throw std::invalid_argument("coordinate count record does not match its chunk");
+    return record;
+}
 
 std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header) {
     RequireLargeCoord(header.large_coord, header.dims);
@@ -184,7 +247,7 @@ std::vector<std::uint8_t> SerializeChunkIndexRecord(
     bytes.reserve(36U + 8U * geometry.dims());
     WriteLe(&bytes, 36U + 8U * geometry.dims(), 4);
     bytes.push_back(static_cast<std::uint8_t>(record.kind));
-    bytes.insert(bytes.end(), 3, 0);
+    WriteLe(&bytes, record.present_blocks ? (kCountRecordVersion << kCountBits) | *record.present_blocks : 0U, 3);
     WriteCoord(&bytes, {record.coord.x, record.coord.y, record.coord.z}, geometry.dims());
     WriteLe(&bytes, record.revision, 8);
     WriteLe(&bytes, record.commit_time_ms, 8);
@@ -197,8 +260,9 @@ ChunkIndexRecord ParseChunkIndexRecord(
     std::span<const std::uint8_t> bytes, const Geometry& geometry, const LargeChunkCoord& large_coord) {
     if (bytes.size() != 36U + 8U * geometry.dims() || ReadLe(bytes.data(), 4) != bytes.size())
         throw std::invalid_argument("index record has wrong length");
-    if (bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0)
-        throw std::invalid_argument("index record reserved field is nonzero");
+    const auto count_field = ReadLe(bytes.data() + 5, 3);
+    if (count_field != 0U && (count_field >> kCountBits) != kCountRecordVersion)
+        throw std::invalid_argument("index record reserved count field or version is invalid");
     RequireChecksum(bytes);
     const auto coord = ReadCoord(bytes.data() + 8, geometry.dims());
     const auto fields = 8U + 8U * geometry.dims();
@@ -208,14 +272,18 @@ ChunkIndexRecord ParseChunkIndexRecord(
         .commit_time_ms = ReadLe(bytes.data() + fields + 8U, 8),
         .schema_version = ReadLe(bytes.data() + fields + 16U, 8),
     };
+    if (count_field != 0U) record.present_blocks = static_cast<std::uint32_t>(count_field & kCountMask);
     RequireRecord(record, geometry, large_coord);
     return record;
 }
 
-CheckedChunkIndexLog ReadChunkIndexLog(
+namespace {
+template <bool PointProof>
+CheckedChunkIndexLog ReadIndexLog([[maybe_unused]] const ChunkCoord* selected,
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
     const StoreId& table_id, const LargeChunkCoord& large_coord,
-    std::optional<std::uint64_t> committed_bytes) {
+    std::optional<std::uint64_t> committed_bytes,
+    const std::function<void(const ChunkIndexRecord&)>& counted) {
     const auto header_bytes = static_cast<std::size_t>(28U + 8U * geometry.dims());
     const auto record_bytes = static_cast<std::size_t>(36U + 8U * geometry.dims());
     if (file_bytes < header_bytes) throw std::invalid_argument("index log header is truncated");
@@ -242,7 +310,14 @@ CheckedChunkIndexLog ReadChunkIndexLog(
             const auto parsed = ParseChunkIndexRecord(record, geometry, large_coord);
             if (parsed.schema_version > geometry.layout().schema().version)
                 throw std::invalid_argument("index record schema is newer than table schema");
+            if constexpr (PointProof) {
+                if (parsed.coord != *selected) {
+                    log.valid_bytes += record_bytes;
+                    continue;
+                }
+            }
             AddRecord(&log, parsed);
+            if (counted && parsed.present_blocks) counted(parsed);
             log.valid_bytes += record_bytes;
             continue;
         }
@@ -263,6 +338,22 @@ CheckedChunkIndexLog ReadChunkIndexLog(
     RequireEnd(input);
     return log;
 }
+}  // namespace
+
+CheckedChunkIndexLog ReadChunkIndexLog(
+    std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
+    const StoreId& table_id, const LargeChunkCoord& large_coord, std::optional<std::uint64_t> committed_bytes,
+    const std::function<void(const ChunkIndexRecord&)>& counted) {
+    return ReadIndexLog<false>(nullptr, input, file_bytes, geometry, table_id, large_coord, committed_bytes, counted);
+}
+
+std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(std::istream& input, std::uint64_t committed_bytes,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
+    const auto log = ReadIndexLog<true>(&coord, input, committed_bytes, geometry, table_id, geometry.ChunkToLarge(coord),
+        committed_bytes, {});
+    const auto found = log.empty_boundaries.find(coord);
+    return found == log.empty_boundaries.end() ? std::nullopt : std::optional(found->second);
+}
 
 crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_bytes) {
     if (file_bytes > std::numeric_limits<std::uint64_t>::max() / 8U)
@@ -282,9 +373,9 @@ crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_byt
 std::uint64_t IndexInventoryFileBytes(const IndexInventoryHeader& header) {
     RequireInventory(header);
     const auto entry_bytes = static_cast<std::uint64_t>(8U * header.dims + 48U);
-    if (header.count > (std::numeric_limits<std::uint64_t>::max() - 64U) / entry_bytes)
+    if (header.count > (std::numeric_limits<std::uint64_t>::max() - kEmptyIndexInventoryBytes) / entry_bytes)
         throw std::invalid_argument("index inventory length overflows");
-    return 64U + header.count * entry_bytes;
+    return kEmptyIndexInventoryBytes + header.count * entry_bytes;
 }
 
 namespace {
@@ -318,9 +409,13 @@ IndexInventoryHeader ReadIndexInventoryHeader(std::istream& input, std::uint64_t
     return ParseInventoryHeader(fixed, file_bytes, geometry, table_id);
 }
 
-IndexInventoryHeader ReadIndexInventory(
+namespace {
+// One pass from the start of the inventory: checks the header, every entry,
+// the checksum and the end of the file, and hands each entry to `deliver`
+// when it is set.
+IndexInventoryHeader ReadInventoryPass(
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry, const StoreId& table_id,
-    const std::function<void(const IndexInventoryEntry&)>& candidate) {
+    const std::function<void(const IndexInventoryEntry&)>* deliver) {
     std::array<std::uint8_t, 60> fixed{};
     ReadExact(input, fixed);
     const auto header = ParseInventoryHeader(fixed, file_bytes, geometry, table_id);
@@ -339,7 +434,7 @@ IndexInventoryHeader ReadIndexInventory(
         std::copy_n(entry.begin() + static_cast<std::ptrdiff_t>(fields + 16U), parsed.replacement_sha256.size(),
             parsed.replacement_sha256.begin());
         RequireInventoryEntry(header, parsed);
-        if (candidate) candidate(parsed);
+        if (deliver != nullptr) (*deliver)(parsed);
         previous = coord;
     }
     std::array<std::uint8_t, 4> checksum{};
@@ -354,6 +449,28 @@ IndexInventoryHeader ReadIndexInventory(
         if (input.bad() || !input.eof()) throw;
     }
     if (input.bad() || !input.eof()) throw std::invalid_argument("index inventory stream is unreadable");
+    return header;
+}
+}  // namespace
+
+IndexInventoryHeader ReadIndexInventory(
+    std::istream& input, std::uint64_t file_bytes, const Geometry& geometry, const StoreId& table_id,
+    const std::function<void(const IndexInventoryEntry&)>& candidate) {
+    if (!candidate) return ReadInventoryPass(input, file_bytes, geometry, table_id, nullptr);
+    // Entries reach `candidate` only once the checksum and the end of the
+    // file are checked: a caller acts on them (backup staging links files),
+    // and a damaged inventory must not have been acted on in part. Reading
+    // the stream twice keeps memory constant for any number of entries.
+    const auto start = input.tellg();
+    if (start == std::istream::pos_type(std::istream::off_type(-1)))
+        throw std::invalid_argument("index inventory stream cannot be read twice");
+    const auto checked = ReadInventoryPass(input, file_bytes, geometry, table_id, nullptr);
+    input.clear();
+    input.seekg(start);
+    if (!input) throw std::invalid_argument("index inventory stream cannot be read twice");
+    const auto header = ReadInventoryPass(input, file_bytes, geometry, table_id, &candidate);
+    if (header.count != checked.count || header.generation != checked.generation)
+        throw std::invalid_argument("index inventory changed while it was read");
     return header;
 }
 

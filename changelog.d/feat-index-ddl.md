@@ -1,0 +1,5 @@
+- Add fixed-width CREATE INDEX and DROP INDEX, with build progress, checkpointed indexes, recovery checks, and definitions in DESCRIBE and WATCH CATALOG (#147)
+- Bound resident staging for indexed writes and stream oversized replacements through temporary index files (#147)
+- Gate secondary index creation on directory feature activation, make slot changes crash-safe, and expose index recovery and disk usage (#147)
+- Rebuild indexes with damaged ownership, defer index checkpoints during inline eviction, and settle recovered catalog revisions without watchers (#147)
+- Refuse indexed restores in multi-process writer mode before publishing a table (#147)

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <condition_variable>
 #include <future>
@@ -8,11 +10,13 @@
 #include "migrations_test_utils.hpp"
 #include "catalog_test_utils.hpp"
 #include "../src/chunk_store_internal.hpp"
+#include "../src/checkpoint.hpp"
 #include "../src/cql.hpp"
 #include "../src/feed_slot_records.hpp"
 #include "../src/feed_slots.hpp"
 #include "../src/feature_flags.hpp"
 #include "../src/scram.hpp"
+#include "../src/shared_durability_log.hpp"
 #include "../src/store_manifest.hpp"
 
 namespace {
@@ -40,7 +44,7 @@ void GrammarAndRecords() {
         Reply(e.Run("MIGRATE 'add' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+applied\r\n");
         Reply(e.Run("MIGRATE 'add' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
         assert(e.catalog->Find("realm")->Info().schema.version == 2U);
-        Error(e.Run(std::string("MIGRATE 'retry' ") + kCreate), "TABLE_EXISTS");
+        Error(e.Run(std::string("MIGRATE 'retry' ") + kCreate), "TABLE_EXISTS reason=table_exists table 'realm' already exists; use another name,");
         Reply(e.Run("MIGRATE 'retry' ALTER TABLE realm RENAME COLUMN extra TO other"), "+applied\r\n");
         const auto records = e.catalog->Migrations();
         assert(records.size() == 3U && records[0].name == "create_realm" && records[1].name == "add" && records[2].name == "retry");
@@ -53,6 +57,113 @@ void GrammarAndRecords() {
     assert(e.catalog->Find("realm")->store_id() == table_id);
     assert(e.catalog->Find("realm")->Info().schema.version == 3U);
     Reply(e.Run("MIGRATE 'retry' ALTER TABLE realm RENAME COLUMN extra TO other"), "+skipped\r\n");
+}
+
+void SharedDurabilityOptionsRefuseRelaxedMigration() {
+    test::ScopedTempDir dir("chunkdb-migrations-shared-durability");
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = true;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view text) { return engine.Execute(session, text); };
+    assert(run("HELLO 3").starts_with('%'));
+    Reply(run("CREATE TABLE realm (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
+    const auto table = catalog->Require("realm");
+    const auto manifest = StoreManifestPath(dir.path() / "tables/realm");
+    const auto original = LoadFile(manifest);
+    assert((ParseStoreManifest(original).features.incompat & kFeatureSharedDurabilityLog) != 0U);
+
+    for (const auto* statement : {
+             "ALTER TABLE realm SET durability_mode = 'relaxed'",
+             "MIGRATE 'alter' ALTER TABLE realm SET durability_mode = 'relaxed'",
+             "MIGRATE 'unit' ALTER TABLE realm ADD COLUMN extra u8 NULL; ALTER TABLE realm SET durability_mode = 'relaxed'"}) {
+        const auto reply = run(statement);
+        Error(reply, "INVALID_ARGUMENT");
+        assert(reply.find("shared_durability_log requires synced table durability") != std::string::npos);
+        assert(!ReadMigrationJournal(dir.path()) && catalog->Migrations().empty());
+        assert(LoadFile(manifest) == original);
+        assert(catalog->Find("realm") == table && !catalog->Fence("realm"));
+    }
+    assert(run("SET BLOCK 0 0 IN realm v = 7").starts_with(':'));
+    Reply(run("MIGRATE 'alter' ALTER TABLE realm SET durability_mode = 'fsync-checkpoint'"), "+applied\r\n");
+    assert(table->Info().options.durability_mode == DurabilityMode::kFsyncCheckpoint);
+    Reply(run("GET BLOCK 0 0 FROM realm"), "*1\r\n:7\r\n");
+}
+
+void MigrationCreateUsesFinalDurability() {
+    for (const bool shared_log : {false, true}) {
+        test::ScopedTempDir dir("chunkdb-migrations-final-durability");
+        Engine e(dir.path(), false, shared_log);
+        Reply(e.Run("MIGRATE 'to_relaxed' CREATE TABLE relaxed (v u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'; "
+                    "ALTER TABLE relaxed SET durability_mode = 'relaxed'"), "+applied\r\n");
+        Reply(e.Run("MIGRATE 'to_synced' CREATE TABLE synced (v u8) CHUNK 2 x 2 WITH durability_mode = 'relaxed'; "
+                    "ALTER TABLE synced SET durability_mode = 'fsync-wal'"), "+applied\r\n");
+        for (const auto* name : {"relaxed", "synced"}) {
+            const bool synced = std::string_view(name) == "synced";
+            const bool marked = synced && shared_log;
+            const auto path = dir.path() / "tables" / name;
+            assert(e.catalog->Require(name)->Info().options.durability_mode ==
+                (synced ? DurabilityMode::kFsyncWal : DurabilityMode::kRelaxed));
+            const auto manifest = ReadStoreManifest(path);
+            assert(manifest && ((manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U) == marked);
+            assert(std::filesystem::exists(path / kSharedDurabilityDirectory) == marked);
+            assert(e.Run(std::string("SET BLOCK 0 0 IN ") + name + " v=7").front() == ':');
+        }
+    }
+}
+
+void IncompatibleStoredOptionsFenceOnlyTheirTable() {
+    test::ScopedTempDir dir("chunkdb-startup-shared-durability-options");
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = true;
+    const auto damaged_dir = dir.path() / "tables/damaged";
+    {
+        TableCatalog catalog(config);
+        const GeometryConfig geometry{1U, 1U, 2U, 2U, 8U};
+        const auto damaged = catalog.Create("damaged", geometry, config.default_options);
+        const auto healthy = catalog.Create("healthy", geometry, config.default_options);
+        damaged->Acquire()->store().SetBlockBits(0, 0, "10101010");
+        healthy->Acquire()->store().SetBlockBits(0, 0, "01010101");
+    }
+    auto manifest = *ReadStoreManifest(damaged_dir);
+    assert((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U);
+    const auto original_options = manifest.options;
+    auto options = DecodeTableOptions(manifest.options);
+    options.durability_mode = DurabilityMode::kRelaxed;
+    manifest.options = EncodeTableOptions(options);
+    const auto incompatible = SerializeStoreManifest(manifest);
+    AtomicWrite(StoreManifestPath(damaged_dir), incompatible, true, true);
+
+    for (const auto mode : {AccessMode::kReadOnly, AccessMode::kReadWrite}) {
+        config.access_mode = mode;
+        TableCatalog catalog(config);
+        assert(!catalog.Find("damaged"));
+        const auto fence = catalog.Fence("damaged");
+        assert(fence && fence->reason.find("stored options conflict") != std::string::npos);
+        const auto status = catalog.FeatureStatus();
+        const auto damaged = std::find_if(status.tables.begin(), status.tables.end(),
+            [](const auto& entry) { return entry.name == "damaged"; });
+        assert(damaged != status.tables.end() && damaged->fence == fence->reason && !damaged->features);
+        const auto healthy = catalog.Require("healthy")->Acquire();
+        assert(healthy->store().GetBlockBits(0, 0) == "01010101");
+        assert(LoadFile(StoreManifestPath(damaged_dir)) == incompatible);
+        if (mode == AccessMode::kReadWrite) {
+            healthy->store().SetBlockBits(0, 0, "10101010");
+            bool refused = false;
+            try {
+                catalog.RecoverTable("damaged");
+            } catch (const IncompatibleTableOptionsError& error) {
+                refused = std::string_view(error.what()) == "shared_durability_log requires synced table durability";
+            }
+            assert(refused && catalog.Fence("damaged"));
+            manifest.options = original_options;
+            AtomicWrite(StoreManifestPath(damaged_dir), SerializeStoreManifest(manifest), true, true);
+            catalog.RecoverTable("damaged");
+            assert(!catalog.Fence("damaged"));
+            assert(catalog.Require("damaged")->Acquire()->store().GetBlockBits(0, 0) == "10101010");
+        }
+    }
 }
 
 void ConditionalDdl() {
@@ -112,13 +223,14 @@ void ConditionalDdl() {
     assert(!e.catalog->Find("realm"));
 }
 
-void ConditionalColumnsRefusePoisonedStore() {
+void ConditionalColumnsRefusePoisonedStore(bool shared_log) {
     test::ScopedTempDir dir("chunkdb-migrations-conditional-poison");
-    Engine e(dir.path());
+    Engine e(dir.path(), false, shared_log);
     Reply(e.Run(std::string(kCreate) + " WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
     assert(e.Run("SET BLOCK 0 0 IN realm v=1").front() == ':');
     {
-        txn_test::ScopedEnv sync_failure("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync_failure(shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+            "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv rollback_failure("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN");
     }
@@ -330,7 +442,8 @@ struct PauseNarrowingScan : MigrationTestHook {
     void Run(Point point, std::string_view) override {
         std::unique_lock lock(mutex);
         if (point == Point::kBeforeNarrowingScan && !rewrite) {
-            scanning = true; cv.notify_all(); cv.wait(lock, [&] { return release; });
+            scanning = true; cv.notify_all();
+            assert(cv.wait_for(lock, 10s, [&] { return release; }));
         }
         if (point == Point::kBeforeNarrowingScan) scanning = true;
         // Between the scan and the migration's exclusive admission of the
@@ -511,7 +624,7 @@ void RecordedNamesFollowRights() {
     Error(refused, "PERMISSION_DENIED");
     assert(refused.find("ALTER") == std::string::npos && refused.find("realm") == std::string::npos);
     Reply(as(owner, "MIGRATE 'add_flag' ALTER TABLE own ADD COLUMN other u8 NULL"), refused);
-    Reply(as(owner, "MIGRATE 'create_realm' DROP TABLE own"), "-ERR PERMISSION_DENIED reason=permission_denied migration name 'create_realm' is recorded for a change outside your rights; ask an administrator to grant this right\r\n");
+    Reply(as(owner, "MIGRATE 'create_realm' DROP TABLE own"), "-ERR PERMISSION_DENIED reason=permission_denied right=MIGRATION%20ACCESS table= migration name 'create_realm' is recorded for a change outside your rights; ask an administrator to grant this right\r\n");
     assert(e.catalog->Find("own")->Info().schema.columns.size() == 1U && e.catalog->Migrations().size() == 4U);
     Reply(as(owner, "MIGRATE 'own_flag' ALTER TABLE own ADD COLUMN flag u8 NULL"), "+applied\r\n");
     Reply(as(owner, "MIGRATE 'own_flag' ALTER TABLE own ADD COLUMN flag u8 NULL"), "+skipped\r\n");
@@ -566,7 +679,9 @@ void UnparseableRecordNeedsEveryTable() {
     const auto refused = e.engine->Execute(owner, "MIGRATE 'hidden' ALTER TABLE own ADD COLUMN flag u8 NULL");
     Error(refused, "PERMISSION_DENIED");
     assert(refused.find("own_text") == std::string::npos);
-    assert(e.Run("SHOW MIGRATIONS").find("own_text") != std::string::npos);
+    const auto admin_listing = e.Run("SHOW MIGRATIONS");
+    assert(admin_listing.starts_with("*2\r\n") && admin_listing.find("own_text") != std::string::npos);
+    assert(admin_listing.ends_with("$7\r\noutcome\r\n$7\r\napplied\r\n$5\r\nsteps\r\n_\r\n"));
     Error(e.Run("MIGRATE 'hidden' ALTER TABLE own ADD COLUMN flag u8 NULL"), "MIGRATION_MISMATCH");
 }
 
@@ -596,22 +711,61 @@ struct Pause : MigrationTestHook {
     bool prepared = false, release = false;
     Point pause_at = Point::kPrepared;
     std::size_t arrivals = 0U, user_entries = 0U, table_entries = 0U;
+    bool listing = false;
     void Run(Point point, std::string_view) override {
         std::unique_lock lock(mutex);
         if (point == Point::kBeforeAdmission) { ++arrivals; cv.notify_all(); }
         if (point == Point::kBeforeUserUpdate) { ++user_entries; cv.notify_all(); }
         if (point == Point::kBeforeTableExclusive) { ++table_entries; cv.notify_all(); }
+        if (point == Point::kBeforeListingAdmission) { listing = true; cv.notify_all(); }
         if (point == pause_at && !prepared) {
-            prepared = true; cv.notify_all(); cv.wait(lock, [&] { return release; });
+            prepared = true; cv.notify_all();
+            assert(cv.wait_for(lock, 10s, [&] { return release; }));
         }
     }
-    void WaitPrepared() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return prepared; }); }
-    void WaitSecond() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return arrivals >= 2U; }); }
-    void WaitAdmission() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return arrivals >= 1U; }); }
-    void WaitUser() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return user_entries >= 1U; }); }
-    void WaitTableSecond() { std::unique_lock lock(mutex); cv.wait(lock, [&] { return table_entries >= 2U; }); }
+    void WaitPrepared() { Wait([&] { return prepared; }); }
+    void WaitSecond() { Wait([&] { return arrivals >= 2U; }); }
+    void WaitAdmission() { Wait([&] { return arrivals >= 1U; }); }
+    void WaitUser() { Wait([&] { return user_entries >= 1U; }); }
+    void WaitTableSecond() { Wait([&] { return table_entries >= 2U; }); }
+    void WaitListing() { Wait([&] { return listing; }); }
     void Release() { std::lock_guard lock(mutex); release = true; cv.notify_all(); }
+
+  private:
+    template <typename Predicate>
+    void Wait(Predicate ready) {
+        std::unique_lock lock(mutex);
+        assert(cv.wait_for(lock, 10s, ready));
+    }
 };
+
+void ListingUsesRightsAtLedgerAdmission() {
+    test::ScopedTempDir dir("chunkdb-migrations-listing-admission");
+    Engine e(dir.path(), true);
+    Reply(e.Run(kCreate), "+OK\r\n");
+    const auto verifier = scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations);
+    e.users->Create("limited", verifier, true);
+    e.users->Grant("limited", "realm", Right::kAdmin);
+    SessionState limited;
+    assert(test::LoginOnEngine(*e.engine, limited, "limited", "pw").front() == '%');
+
+    Pause pause;
+    e.catalog->SetMigrationTestHook(&pause);
+    auto migration = std::async(std::launch::async, [&] {
+        return e.Run("MIGRATE 'revoke_admin' ALTER TABLE realm ADD COLUMN a u8 NULL; REVOKE ADMIN ON realm FROM limited");
+    });
+    pause.WaitPrepared();
+    auto listed = std::async(std::launch::async, [&] { return e.engine->Execute(limited, "SHOW MIGRATIONS"); });
+    pause.WaitListing();
+    // The listing reached catalog admission while the revocation was still unpublished.
+    pause.Release();
+    Reply(migration.get(), "+applied\r\n");
+    Reply(listed.get(), "*0\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    const auto user = e.users->Find("limited");
+    assert(user && user->manages_users && RightOn(*user, "realm") == Right::kWrite);
+    assert(e.Run("SHOW MIGRATIONS").starts_with("*1\r\n%6\r\n"));
+}
 
 void ConcurrentNameAndDdl() {
     test::ScopedTempDir dir("chunkdb-migrations-concurrent");
@@ -684,8 +838,8 @@ void UserAndSlotFencing() {
     }
 }
 
-void OrdinaryDropGrantFencing() {
-    test::ScopedTempDir dir("chunkdb-migrations-normal-drop");
+void OrdinaryMoveGrantFencing(bool rename, bool unit) {
+    test::ScopedTempDir dir("chunkdb-migrations-normal-move");
     Engine e(dir.path(), true);
     Reply(e.Run(kCreate), "+OK\r\n");
     e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
@@ -693,18 +847,30 @@ void OrdinaryDropGrantFencing() {
     SessionState second;
     assert(test::LoginOnEngine(*e.engine, second, "admin", "admin-password").front() == '%');
     Pause pause;
-    pause.pause_at = MigrationTestHook::Point::kBeforeUserUpdate;
+    // DROP and RENAME publish their journal directly. The catalog's kPrepared
+    // hook pauses the move with the journal durable and both locks held.
     e.catalog->SetMigrationTestHook(&pause);
-    e.users->SetMigrationTestHook(&pause);
-    auto drop = std::async(std::launch::async, [&] { return e.Run("DROP TABLE realm"); });
+    auto move = std::async(std::launch::async, [&] {
+        return e.Run(rename ? "ALTER TABLE realm RENAME TO renamed" : "DROP TABLE realm");
+    });
     pause.WaitPrepared();
-    auto grant = std::async(std::launch::async, [&] { return e.engine->Execute(second, "MIGRATE 'grant' GRANT WRITE ON realm TO limited"); });
+    const auto pending = ReadMigrationJournal(dir.path());
+    assert(pending && pending->catalog_operation && pending->table == "realm");
+    assert(pending->directory_action == (rename ? MigrationDirectoryAction::kRename : MigrationDirectoryAction::kDrop));
+    assert(e.users->Find("limited")->grants.at("realm") == Right::kRead);
+    std::string statement = "MIGRATE 'grant' GRANT WRITE ON realm TO limited";
+    if (unit) statement += "; GRANT READ ON realm TO admin";
+    auto grant = std::async(std::launch::async, [&] { return e.engine->Execute(second, statement); });
     pause.WaitAdmission();
-    assert(grant.wait_for(30ms) == std::future_status::timeout);
     pause.Release();
-    Reply(drop.get(), "+OK\r\n"); Reply(grant.get(), "+applied\r\n");
-    e.users->SetMigrationTestHook(nullptr); e.catalog->SetMigrationTestHook(nullptr);
-    assert(e.users->Find("limited")->grants.at("realm") == Right::kWrite);
+    Reply(move.get(), "+OK\r\n");
+    Reply(grant.get(), "+applied\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    const auto grants = e.users->Find("limited")->grants;
+    assert(grants.at("realm") == Right::kWrite && !e.catalog->Find("realm"));
+    if (rename) assert(e.catalog->Find("renamed") && grants.at("renamed") == Right::kRead);
+    if (unit) assert(e.users->Find("admin")->grants.at("realm") == Right::kRead);
+    assert(e.catalog->Migrations().size() == 1U && !ReadMigrationJournal(dir.path()));
 }
 
 // A watch rechecks READ from the published rights view: a migration holding
@@ -841,6 +1007,7 @@ void UnboundMetadataRefused() {
 
 void FailedDecisionAndRecovery() {
     test::ScopedTempDir dir("chunkdb-migrations-failure");
+    const std::string unit = "MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL; CREATE SLOT 'after' ON realm COLUMNS (extra)";
     {
         Engine e(dir.path(), true);
         Reply(e.Run(kCreate), "+OK\r\n");
@@ -849,7 +1016,7 @@ void FailedDecisionAndRecovery() {
         pause.pause_at = MigrationTestHook::Point::kAfterDecision;
         e.catalog->SetMigrationTestHook(&pause);
         txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
-        auto migration = std::async(std::launch::async, [&] { return e.Run("MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL"); });
+        auto migration = std::async(std::launch::async, [&] { return e.Run(unit); });
         pause.WaitPrepared();
         auto blocked = std::async(std::launch::async, [&] { try { (void)table->Acquire(); } catch (const std::runtime_error&) { return true; } return false; });
         assert(blocked.wait_for(30ms) == std::future_status::timeout);
@@ -867,8 +1034,12 @@ void FailedDecisionAndRecovery() {
     }
     Engine e(dir.path(), true);
     assert(!ReadMigrationJournal(dir.path()));
-    assert(e.catalog->Find("realm")->Info().schema.version == 2U);
-    Reply(e.Run("MIGRATE 'one' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
+    const auto table = e.catalog->Find("realm");
+    assert(table->Info().schema.version == 2U && table->ListFeedSlots().size() == 1U);
+    const auto listed = e.Run("SHOW MIGRATIONS");
+    assert(listed.starts_with("*1\r\n%6\r\n") && listed.find("$5\r\nsteps\r\n*2\r\n") != std::string::npos);
+    Reply(e.Run(unit), "+skipped\r\n");
+    Reply(e.Run("SHOW MIGRATIONS"), listed);
 }
 
 class LeaseDrainHook final : public MigrationTestHook {
@@ -908,11 +1079,262 @@ void UsersProgressDuringDropLeaseDrain() {
     assert(e.catalog->Migrations().size() == 1U);
 }
 
+void UnitRejectsMissingJournalParticipants() {
+    test::ScopedTempDir dir("chunkdb-migrations-unit-participants");
+    const std::string grant = "GRANT WRITE ON realm TO limited";
+    const std::string unit = "MIGRATE 'unit' ALTER TABLE realm ADD COLUMN a u8 NULL; " + grant;
+    {
+        Engine e(dir.path(), true);
+        Reply(e.Run(kCreate), "+OK\r\n");
+        Reply(e.Run("CREATE SLOT 'first' ON realm"), "+OK\r\n");
+        e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
+        const auto manifest = LoadFile(dir.path() / "tables/realm/table.manifest");
+        const auto users = LoadFile(dir.path() / "chunkdb.users");
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
+        Error(e.Run(unit), "OUTCOME_UNKNOWN stage=migration_completion");
+        const auto pending = LoadFile(dir.path() / kMigrationPendingFileName);
+        const auto journal = ReadMigrationJournal(dir.path());
+        assert(journal && journal->files.size() == 3U);
+        ValidateMigrationJournal(dir.path(), *journal);
+        const auto reject = [&](const MigrationJournal& incomplete, std::string_view expected = {}) {
+            bool refused = false;
+            try { CompleteMigrationJournal(dir.path(), incomplete); }
+            catch (const std::runtime_error& error) {
+                assert(expected.empty() || std::string_view(error.what()).find(expected) != std::string_view::npos);
+                refused = true;
+            }
+            assert(refused);
+            assert(LoadFile(dir.path() / kMigrationPendingFileName) == pending);
+            assert(LoadFile(dir.path() / "tables/realm/table.manifest") == manifest);
+            assert(LoadFile(dir.path() / "chunkdb.users") == users);
+            assert(ReadMigrationRecords(dir.path()).empty());
+        };
+        for (const auto* path : {"tables/realm/table.manifest", "chunkdb.users"}) {
+            auto incomplete = *journal;
+            assert(std::erase_if(incomplete.files, [&](const auto& file) { return file.path == path; }) == 1U);
+            reject(incomplete);
+        }
+        auto users_only = *journal;
+        users_only.files.erase(users_only.files.begin());
+        const auto with_first_step = [&](std::string_view first) {
+            auto modified = users_only;
+            modified.record.statement = std::string(first) + "; " + grant;
+            modified.files.back().after = EncodeMigrationRecords(modified.data_dir_id, {modified.record});
+            return modified;
+        };
+        ValidateMigrationJournal(dir.path(), with_first_step("ALTER TABLE realm ADD COLUMN IF NOT EXISTS v u8"));
+        ValidateMigrationJournal(dir.path(), with_first_step("CREATE SLOT IF NOT EXISTS 'first' ON realm"));
+        for (const auto* first : {"ALTER TABLE realm ADD COLUMN IF NOT EXISTS v u8",
+                                  "CREATE SLOT IF NOT EXISTS 'first' ON realm"}) {
+            auto missing_table = with_first_step(first);
+            missing_table.table.clear();
+            missing_table.table_id = {};
+            reject(missing_table, "migration steps table differs from participants");
+        }
+        reject(with_first_step("ALTER TABLE realm ADD COLUMN IF NOT EXISTS a u8"));
+        reject(with_first_step("DROP SLOT IF EXISTS 'first' ON realm"));
+        reject(with_first_step("DROP SLOT 'first' ON realm"));
+        reject(with_first_step(kCreate));
+    }
+    Engine recovered(dir.path(), true);
+    assert(!ReadMigrationJournal(dir.path()) && recovered.catalog->Migrations().size() == 1U);
+    assert(recovered.catalog->Find("realm")->Info().schema.columns.back().name == "a");
+    assert(recovered.users->Find("limited")->grants.at("realm") == Right::kWrite);
+    Reply(recovered.Run(unit), "+skipped\r\n");
+}
+
+void ConditionalUnitUsesConcurrentCreate() {
+    test::ScopedTempDir dir("chunkdb-migrations-unit-concurrent-create");
+    Engine e(dir.path());
+    Reply(e.Run("CREATE TABLE other (v u8) CHUNK 2 x 2"), "+OK\r\n");
+    Pause pause;
+    pause.pause_at = MigrationTestHook::Point::kMigrationCreateStaged;
+    e.catalog->SetMigrationTestHook(&pause);
+    SessionState second;
+    assert(e.engine->Execute(second, "HELLO 3").front() == '%');
+    auto unit = std::async(std::launch::async, [&] {
+        return e.Run("MIGRATE 'unit' CREATE TABLE IF NOT EXISTS realm (ignored u8) CHUNK 2 x 2; "
+                     "ALTER TABLE realm ADD COLUMN a u8 NULL");
+    });
+    pause.WaitPrepared();
+    const auto staging = dir.path() / ".chunkdb.staging";
+    assert(!std::filesystem::is_empty(staging));
+    auto create = std::async(std::launch::async, [&] {
+        assert(e.engine->Execute(second, "SET BLOCK 0 0 IN other v = 7").front() == ':');
+        assert(e.engine->Execute(second, "GET BLOCK 0 0 FROM other COLUMNS v").find(":7\r\n") != std::string::npos);
+        return e.engine->Execute(second, kCreate);
+    });
+    assert(create.wait_for(10s) == std::future_status::ready);
+    Reply(create.get(), "+OK\r\n");
+    const auto winner = e.catalog->Find("realm");
+    assert(winner);
+    pause.Release();
+    Reply(unit.get(), "+applied\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    assert(e.catalog->Find("realm") == winner && std::filesystem::is_empty(staging));
+    const auto schema = winner->Info().schema;
+    assert(schema.columns.size() == 2U && schema.columns[0].name == "v" && schema.columns[1].name == "a");
+    assert(e.catalog->Migrations().size() == 1U);
+}
+
+void UnitSlotBaselineOnlyForNewSlot() {
+    struct SyncCount : FeedSlotTestHook {
+        std::atomic<unsigned> syncs{0U};
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kBeforeSync) ++syncs;
+        }
+    } count;
+    test::ScopedTempDir dir("chunkdb-migrations-unit-slot-baseline");
+    Engine e(dir.path());
+    Reply(e.Run(kCreate), "+OK\r\n");
+    Reply(e.Run("CREATE SLOT 'first' ON realm"), "+OK\r\n");
+    const auto table = e.catalog->Find("realm");
+    const auto path = dir.path() / "tables/realm/chunkdb.slots";
+    const auto before = LoadFile(path);
+    FeedSlotTestAccess::SetHook(*table, &count);
+    Reply(e.Run("MIGRATE 'keep_slot' CREATE SLOT IF NOT EXISTS 'first' ON realm; "
+                "ALTER TABLE realm ADD COLUMN IF NOT EXISTS v u8"), "+applied\r\n");
+    assert(count.syncs.load() == 0U && LoadFile(path) == before);
+
+    // The unit reopens the store, so install the hook on its replacement.
+    FeedSlotTestAccess::SetHook(*table, &count);
+    Reply(e.Run("MIGRATE 'add_slots' CREATE SLOT 'second' ON realm; CREATE SLOT 'third' ON realm"), "+applied\r\n");
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    assert(count.syncs.load() == 1U && table->ListFeedSlots().size() == 3U);
+}
+
+// A migration of several steps on one table applies every step or none, and
+// records one ledger entry for the whole text.
+void UnitsAllOrNothing() {
+    test::ScopedTempDir dir("chunkdb-migrations-units");
+    const std::string unit =
+        "ALTER TABLE realm ADD COLUMN a u8 NULL; ALTER TABLE realm ADD COLUMN b u8 NULL; CREATE SLOT 's' ON realm COLUMNS (a)";
+    {
+        Engine e(dir.path());
+        Reply(e.Run(kCreate), "+OK\r\n");
+        const auto table = e.catalog->Find("realm");
+        const auto unchanged = [&](std::uint64_t version, std::size_t slots, std::size_t records) {
+            assert(e.catalog->Find("realm") != nullptr && e.catalog->Find("realm")->Info().schema.version == version);
+            assert(e.catalog->Find("realm")->ListFeedSlots().size() == slots && e.catalog->Migrations().size() == records);
+            assert(!ReadMigrationJournal(dir.path()));
+        };
+        // A later step that fails leaves the earlier steps unapplied.
+        for (const auto* broken : {"ALTER TABLE realm ADD COLUMN a u8 NULL; ALTER TABLE realm DROP COLUMN absent",
+                                   "ALTER TABLE realm ADD COLUMN a u8 NULL; CREATE SLOT 's' ON realm COLUMNS (absent)",
+                                   "ALTER TABLE realm ADD COLUMN a u8 NULL; GRANT READ ON realm TO nobody"}) {
+            const auto reply = e.Run(std::string("MIGRATE 'broken' ") + broken);
+            assert(reply.rfind("-ERR ", 0U) == 0U);
+            unchanged(1U, 0U, 0U);
+        }
+        for (std::size_t step = 1U; step <= 3U; ++step) {
+            const std::string point = "CHUNKDB_FAILPOINT_MIGRATION_UNIT_STEP_" + std::to_string(step) + "_FAIL_ONCE";
+            txn_test::ScopedEnv fail(point.c_str(), "1");
+            Error(e.Run("MIGRATE 'unit' " + unit), "INTERNAL");
+            unchanged(1U, 0U, 0U);
+        }
+        // The shape of a migration is checked before any step runs.
+        Reply(e.Run("CREATE TABLE other (v u8) CHUNK 2 x 2"), "+OK\r\n");
+        for (const auto* refused : {"ALTER TABLE realm ADD COLUMN c u8 NULL; ALTER TABLE other ADD COLUMN c u8 NULL",
+                                    "ALTER TABLE realm ADD COLUMN c u8 NULL; DROP TABLE realm",
+                                    "ALTER TABLE realm ADD COLUMN c u8 NULL; CREATE TABLE realm (v u8) CHUNK 2 x 2",
+                                    "ALTER TABLE realm ADD COLUMN c u8 NULL; ALTER TABLE realm ADD CHECK (v < 100)",
+                                    "ALTER TABLE realm ADD COLUMN c u8 NULL; ALTER TABLE realm ALTER COLUMN v TYPE u8",
+                                    "CREATE TABLE fresh (v u8) CHUNK 2 x 2; CREATE SLOT 'f' ON fresh"}) {
+            Error(e.Run(std::string("MIGRATE 'shape' ") + refused), "INVALID_ARGUMENT");
+            unchanged(1U, 0U, 0U);
+            assert(!e.catalog->Find("fresh"));
+        }
+        Reply(e.Run("MIGRATE 'unit' " + unit), "+applied\r\n");
+        assert(e.catalog->Find("realm") == table);
+        unchanged(3U, 1U, 1U);
+        const auto info = table->Info();
+        assert(info.schema.columns.size() == 3U && info.schema.columns[1].name == "a" && info.schema.columns[2].name == "b");
+        const auto slots = table->ListFeedSlots();
+        assert(slots[0].name == "s" && slots[0].filters.column_ids && slots[0].filters.column_ids->size() == 1U);
+        assert(slots[0].filters.column_ids->front() == info.schema.columns[1].id);
+        const auto records = e.catalog->Migrations();
+        assert(records[0].name == "unit" && records[0].statement == unit);
+        Reply(e.Run("MIGRATE 'unit' " + unit), "+skipped\r\n");
+        Error(e.Run("MIGRATE 'unit' ALTER TABLE realm ADD COLUMN a u8 NULL"), "MIGRATION_MISMATCH");
+        // A unit whose every condition holds records its name and changes nothing.
+        const auto manifest = LoadFile(dir.path() / "tables/realm/table.manifest");
+        Reply(e.Run("MIGRATE 'noop' ALTER TABLE realm ADD COLUMN IF NOT EXISTS a u8; DROP SLOT IF EXISTS 'absent' ON realm"),
+              "+applied\r\n");
+        assert(LoadFile(dir.path() / "tables/realm/table.manifest") == manifest);
+        unchanged(3U, 1U, 2U);
+        // CREATE TABLE as the first step: the table is created with every step.
+        Reply(e.Run("MIGRATE 'fresh' CREATE TABLE fresh (v u8) CHUNK 2 x 2; ALTER TABLE fresh ADD COLUMN w u8 NULL"), "+applied\r\n");
+        const auto fresh = e.catalog->Find("fresh");
+        assert(fresh && fresh->Info().schema.version == 2U && fresh->Info().schema.columns.size() == 2U);
+        // CREATE TABLE IF NOT EXISTS of a table that exists applies the other steps to it.
+        Reply(e.Run("MIGRATE 'again' CREATE TABLE IF NOT EXISTS fresh (v u8) CHUNK 2 x 2; ALTER TABLE fresh ADD COLUMN x u8 NULL"),
+              "+applied\r\n");
+        assert(e.catalog->Find("fresh") == fresh && fresh->Info().schema.version == 3U);
+        // The most steps a migration takes, through the engine.
+        std::string wide = "CREATE TABLE wide (v u8) CHUNK 2 x 2";
+        for (std::size_t i = 1U; i < cql::kMaxMigrationSteps; ++i) wide += "; ALTER TABLE wide ADD COLUMN c" + std::to_string(i) + " u8 NULL";
+        Reply(e.Run("MIGRATE 'wide' " + wide), "+applied\r\n");
+        const auto info_wide = e.catalog->Find("wide")->Info();
+        assert(info_wide.schema.columns.size() == cql::kMaxMigrationSteps && info_wide.schema.version == cql::kMaxMigrationSteps);
+        Error(e.Run("MIGRATE 'wider' " + wide + "; ALTER TABLE wide ADD COLUMN extra u8 NULL"), "SYNTAX");
+    }
+    Engine e(dir.path());
+    assert(e.catalog->Find("realm")->Info().schema.version == 3U && e.catalog->Find("realm")->ListFeedSlots().size() == 1U);
+    assert(e.catalog->Find("fresh")->Info().schema.version == 3U && e.catalog->Migrations().size() == 5U);
+    Reply(e.Run("MIGRATE 'unit' " + unit), "+skipped\r\n");
+}
+
+// A recorded migration of several steps is within a user's rights only when
+// every step is.
+void UnitRecordsFollowRights() {
+    test::ScopedTempDir dir("chunkdb-migrations-unit-rights");
+    Engine e(dir.path(), true);
+    const auto verifier = scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations);
+    e.users->Create("owner", verifier, false);
+    e.users->Create("keeper", verifier, true);
+    e.users->Grant("owner", "realm", Right::kAdmin);
+    e.users->Grant("keeper", "realm", Right::kAdmin);
+    Reply(e.Run(kCreate), "+OK\r\n");
+    const std::string both = "ALTER TABLE realm ADD COLUMN a u8 NULL; GRANT READ ON realm TO owner";
+    SessionState owner, keeper;
+    assert(test::LoginOnEngine(*e.engine, owner, "owner", "pw").front() == '%');
+    assert(test::LoginOnEngine(*e.engine, keeper, "keeper", "pw").front() == '%');
+    const auto as = [&](SessionState& session, const std::string& text) { return e.engine->Execute(session, text); };
+    // Each step checks its own right: the GRANT step needs MANAGES USERS.
+    Error(as(owner, "MIGRATE 'both' " + both), "PERMISSION_DENIED");
+    assert(e.catalog->Find("realm")->Info().schema.version == 1U && e.catalog->Migrations().empty());
+    Reply(as(keeper, "MIGRATE 'both' " + both), "+applied\r\n");
+    assert(e.catalog->Find("realm")->Info().schema.version == 2U && e.users->Find("owner")->grants.at("realm") == Right::kAdmin);
+    Error(as(owner, "MIGRATE 'both' " + both), "PERMISSION_DENIED");
+    Reply(as(keeper, "MIGRATE 'both' " + both), "+skipped\r\n");
+    Reply(as(owner, "SHOW MIGRATIONS"), "*0\r\n");
+    assert(as(keeper, "SHOW MIGRATIONS").find("$4\r\nboth\r\n") != std::string::npos);
+}
+
+void GrantOnlyUnitsUseOneTarget() {
+    test::ScopedTempDir dir("chunkdb-migrations-unit-grant-target");
+    Engine e(dir.path(), true);
+    e.users->Create("limited", scram::MakeVerifier("pw", crypto::RandomBytes(16), scram::kMinIterations), false);
+    Error(e.Run("MIGRATE 'grants' GRANT READ ON * TO limited; GRANT WRITE ON realm* TO limited"), "INVALID_ARGUMENT");
+    assert(e.catalog->Migrations().empty());
+    Reply(e.Run("MIGRATE 'all_tables' GRANT READ ON * TO limited; GRANT WRITE ON * TO limited"), "+applied\r\n");
+    Reply(e.Run("MIGRATE 'prefix' GRANT ADMIN ON realm* TO limited; REVOKE ADMIN ON realm* FROM limited"), "+applied\r\n");
+    const auto user = e.users->Find("limited");
+    assert(user->grants.at("*") == Right::kWrite && user->prefix_grants.at("realm") == Right::kWrite);
+    assert(e.catalog->Migrations().size() == 2U);
+}
+
 }  // namespace
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-records") { LedgerLimit(false); return 0; }
     if (argc == 2 && std::string(argv[1]) == "--ledger-limit-bytes") { LedgerLimit(true); return 0; }
-    ConditionalDdl(); ConditionalColumnsRefusePoisonedStore(); ConditionalJournalValidationAndRecovery();
-    UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing(); OrdinaryDropGrantFencing(); RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery();
+    ConditionalDdl(); ConditionalColumnsRefusePoisonedStore(false); ConditionalColumnsRefusePoisonedStore(true);
+    ConditionalJournalValidationAndRecovery();
+    UsersProgressDuringDropLeaseDrain(); GrammarAndRecords(); NarrowingAndSlots(); SlotOwnersInMigrations(); NarrowingScanOutsideCatalogAdmission(); NarrowingRefusalLeavesNoTrace(); NarrowingEndFailureFences(); RightsAndDrop(); RecordedNamesFollowRights(); UnparseableRecordNeedsEveryTable(); ListingWithoutAdminSkipsLedger(); ConcurrentNameAndDdl(); UserAndSlotFencing();
+    SharedDurabilityOptionsRefuseRelaxedMigration(); MigrationCreateUsesFinalDurability();
+    IncompatibleStoredOptionsFenceOnlyTheirTable();
+    RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
+    ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); ConditionalUnitUsesConcurrentCreate(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
     LedgerLimit(false); LedgerLimit(true);
+    OrdinaryMoveGrantFencing(false, false); OrdinaryMoveGrantFencing(false, true); OrdinaryMoveGrantFencing(true, true);
 }

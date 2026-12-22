@@ -1,85 +1,39 @@
-# Durability
+# Durability contract
 
-Durability means an acknowledged change survives a crash or power loss.
-Each table records its durability mode.
-Your filesystem and device must honor the required sync and atomic publication operations.
+In chunkdb 2.0, a durable acknowledgement means the change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
 
-Restore publishes its checked successor clock and immediate-parent lineage inside a guarded private copy before exposing the new epoch.
-Committed revisions keep their values; missing chunks after a later crash do not prove that replay history remains available.
+New single-process `fsync-wal` primary tables use the shared durability log by default when WAL archiving is off. `--no-shared-durability-log` selects native WAL for new tables. Ordinary opens use the feature recorded in the table manifest. A marked synced table acknowledges an ordinary write after its complete redo group is synced, including groups that overwrite previously synced zeros. Writer startup recognizes unused zero padding, discards an interrupted terminal group, restores missing native frames and discards unmatched tentative native frames before serving. Maintenance retires a segment after a native WAL barrier makes its effects independently durable and a synced cut records that proof. This can run below the configured segment target when the table reaches its sampled disk limit. Both backup forms sync their native file copies. A directory backup preserves the feature with a materialized cut that restore rebinds to the new epoch. A stream backup encodes the same cut as native WAL for the existing stream readers. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
 
-## Guarantees
+ALTER TABLE and MIGRATE refuse to set an existing marked table to `relaxed`. A migration unit that creates a table selects its WAL path from the final table options. If startup encounters a stored mark with `relaxed` durability, it fences the table before opening it.
 
-| Operation | Success guarantees |
-| --- | --- |
-| Ordinary write, relaxed | Applied in memory; power loss can lose acknowledged writes, and a process crash can lose those not yet written to the WAL, up to four checkpoint intervals per chunk while a background checkpoint syncs it. |
-| Ordinary write, fsync-wal | The WAL and required directory entries are synced before success. |
-| Ordinary write, fsync-checkpoint | Synced WAL acknowledgement and synced checkpoint publication. |
-| FLUSH WAL, every mode | All writes acknowledged before its arrival are durable in every table. |
-| Transaction COMMIT, every mode | All changed chunks commit together durably, or none commit. |
+A shared-log rotation can retry with a header-only successor when preparation of the private padding reports exhausted space or filesystem quota. The successor and active cut must still be synced before appends switch segments, and the existing native WAL barrier and durable retirement cut still precede deletion. A failed feature activation can discard empty preparations only when the activation decision is confirmed absent. [Shared durability log](storage-format/shared-durability-log.md#settled-prefix-and-segment-rotation)
 
-The **WAL**, or write-ahead log, records changes used during recovery.
-A **checkpoint** saves a chunk image so recovery can discard earlier log records safely.
-Ordinary writes to several chunks are not atomic together; use [Transactions](TRANSACTIONS.md).
+Offline genesis conversion recovers each marked table, completes native WAL barriers and durably checkpoints every live chunk. It syncs retained WALs in native form and closes the shared writer before recording its conversion decision. The native manifest and its directory are durable before the shared log can be removed. The decision remains through the durable removal, so another conversion invocation can resume after an interruption. [Native WAL conversion format](storage-format/shared-durability-log.md#native-wal-conversion)
 
-## Make earlier writes durable
+The server runs due relaxed checkpoints on maintenance workers by default. Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
 
-```cql docs-check
-CREATE TABLE world (kind u8) CHUNK 2 x 2
-SET BLOCK 0 0 IN world kind = 1
-FLUSH WAL
-```
+To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
-```output
-OK
-1
-OK
-```
+The internal commit-group planner distinguishes an incomplete relaxed observation from damage or loss required by certified durability. [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
 
-FLUSH WAL is a barrier: writes acknowledged after it starts may need another barrier.
-Changing a table's durability mode first flushes pending writes.
-A later checkpoint cannot discard state protected by a successful barrier.
+## Contents
 
-Clean shutdown attempts pending barrier work and logs failure.
-It does not replace receiving a successful explicit FLUSH WAL.
-After a crash, a new barrier cannot recover writes already lost.
-
-## Barrier cost
-
-FLUSH WAL and clean shutdown sync each file and directory written without a sync since the previous barrier.
-In relaxed mode that is about one sync per chunk written since then, so their time grows with the number of changed chunks.
-The syncs run on up to 16 threads per table.
-FLUSH WAL schedules table barriers on the shared maintenance pool; `--maintenance-workers` bounds the number of tables flushing concurrently.
-If a table fails, the other submitted tables still finish before the error is returned.
-Outside Windows, writes and checkpoints continue while they run.
-On Windows, a write that checkpoints its chunk or undoes a failed WAL append waits until the syncs end.
-Above 65,536 tracked files and directories, a table tracks its changed large-chunk directories (`L_<lx>_<ly>`) instead, and the barrier syncs every file in each of them.
-Above 65,536 changed large-chunk directories, the barrier syncs every file and directory of the table.
-
-## Failures
-
-An ordinary rejected mutation changes nothing, except when its error explicitly reports an unknown write outcome.
-An unknown outcome means the durable decision could not be confirmed.
-Run RECOVER TABLE on that table, or restart the writer, for recovery before retrying application work.
-A failed rollback also requires that recovery before durability-changing operations resume.
-
-Named migrations use a durable decision containing their metadata change and completion record.
-After an unknown migration outcome, restart and retry the same name and text.
-Checkpoint or collection failures do not silently weaken synced durability.
-Malformed WAL headers and interior frames are refused; only crash-shaped incomplete tails are repaired during writer recovery.
-
-Keep `chunkdb.version` and `.chunkdb.initialized` with every table's artifacts.
-With both records missing, a writer refuses chunk artifacts or a startup inventory that is capped or unavailable.
-It leaves revision and recovery records unchanged; restore a consistent backup or reinitialize the whole store.
-Read-only inspection remains available and reports an unknown completed revision as null.
-
-## Platforms and scope
-
-- Linux uses fdatasync where applicable, with fsync fallback and directory fsync.
-- macOS requests F_FULLFSYNC and falls back to fsync for unsupported operations.
-- Windows requires FlushFileBuffers and the directory-sync capability used by publication and snapshot bookkeeping.
-- Required atomic publication or sync failures return errors, including required Windows bookkeeping in relaxed mode.
-- Replication and durability across machines are unavailable.
-
-`chunkdb_verify` inspects files without modifying them; the server always opens its data directory for writing.
-See [Storage format](STORAGE_FORMAT.md), [Backup and restore](BACKUP.md), and [Limitations](KNOWN_LIMITATIONS.md).
-Implementation details are in [Persistence design](design/PERSISTENCE.md).
+- <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
+- [Message durability](durability/messages.md)
+- [Write tag durability](durability/write-tags.md)
+- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery) · [Retained-ID ownership](durability/transaction-inputs.md#retained-id-ownership) · [Joined recovery evidence](durability/transaction-inputs.md#joined-recovery-evidence) · [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
+- <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
+- [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
+- <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
+- <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
+- [Replication group bootstrap, serving lease, guarded catalog replay, log compaction and startup catch-up](durability/replication-group.md)
+- <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
+- <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
+- <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)
+- <a name="backup-and-name-changes"></a>[Backup and name changes](durability/backup-and-name-changes.md)
+- <a name="failures"></a>[Failures](durability/failures.md)
+- [Catalog decision failures](durability/catalog-failures.md)
+- <a name="disk-full"></a>[Disk full](durability/disk-full.md)
+- <a name="replication-watch"></a>[Replication watch](durability/replication-watch.md)
+- <a name="platform-requirements"></a>[Platform requirements](durability/platform-requirements.md)
+- [Periodic slot ACKs and retention after a deferred write](durability/slot-handoffs.md#periodic-acks)

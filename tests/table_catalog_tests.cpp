@@ -11,18 +11,27 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
+#include "change_feed.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "checkpoint.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "store_manifest.hpp"
+#include "statement_control.hpp"
 #include "populated_index_format.hpp"
 #include "feature_flags.hpp"
 #include "chunk_store_internal.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "test_utils.hpp"
 #include "catalog_test_utils.hpp"
 #include "maintenance_pool.hpp"
@@ -100,6 +109,91 @@ std::string ReadBits(TableCatalog& catalog, const std::string& table, std::int64
     return lease->store().GetBlockBits(x, y);
 }
 
+// An entry of tables/ with a table name that is a symlink is skipped with a
+// warning in a catalog without commit_groups, as before owners existed, and
+// refuses opening in a catalog with them.
+void TestSymlinkedTableEntry() {
+#ifndef _WIN32
+    chunkdb::test::ScopedTempDir ungrouped("chunkdb-catalog-link-ungrouped");
+    const auto plain = std::filesystem::canonical(ungrouped.path());
+    chunkdb::DataDirManifest manifest{.data_dir_id = chunkdb::NewStoreId(), .options = {}};
+    {
+        const auto bytes = chunkdb::SerializeDataDirManifest(manifest);
+        std::ofstream out(chunkdb::DataDirManifestPath(plain), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    std::filesystem::create_directories(plain / "tables");
+    std::filesystem::create_directories(plain / "elsewhere");
+    std::filesystem::create_directory_symlink(plain / "elsewhere", plain / "tables" / "linked");
+    {
+        TableCatalog catalog(Config(plain));
+        assert(catalog.Find("linked") == nullptr);
+    }
+    chunkdb::test::ScopedTempDir grouped("chunkdb-catalog-link-grouped");
+    const auto owned = std::filesystem::canonical(grouped.path());
+    { TableCatalog catalog(Config(owned)); }
+    assert((chunkdb::ReadDataDirManifest(owned)->features.incompat & chunkdb::kFeatureCommitGroups) != 0U);
+    std::filesystem::create_directories(owned / "elsewhere");
+    std::filesystem::create_directory_symlink(owned / "elsewhere", owned / "tables" / "linked");
+    assert(Contains(ErrorOf([&] { TableCatalog catalog(Config(owned)); }), "redirected managed table directory"));
+#endif
+}
+
+void TestInterruptedOperationsRequireWriterLockForCleanup() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-interrupted-operations");
+    const auto exclusive = Config(dir.path());
+    { TableCatalog catalog(exclusive); }
+
+    const auto staging = dir.path() / ".chunkdb.staging" / "creating.0123456789abcdef";
+    const auto dropped = dir.path() / ".chunkdb.dropped" / "dropping.0123456789abcdef";
+    for (const auto& operation : {staging, dropped}) {
+        std::filesystem::create_directories(operation);
+        std::ofstream(operation / "sentinel") << "in use";
+    }
+    auto shared = exclusive;
+    shared.allow_multiple_processes = true;
+    {
+        TableCatalog catalog(shared);
+        assert(std::filesystem::is_regular_file(staging / "sentinel"));
+        assert(std::filesystem::is_regular_file(dropped / "sentinel"));
+    }
+    {
+        TableCatalog catalog(exclusive);
+        assert(!std::filesystem::exists(staging));
+        assert(!std::filesystem::exists(dropped));
+    }
+}
+
+void TestMixedWriterModesCannotRaceTablePublication() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-mixed-writers");
+    const auto exclusive = Config(dir.path());
+    auto shared = exclusive;
+    shared.allow_multiple_processes = true;
+    const auto active_writer = "already has an active writer";
+    {
+        TableCatalog writer(shared);
+        // A second shared writer can join the newly initialized catalog.
+        TableCatalog peer(shared);
+        bool entered = false;
+        bool observed_stage = false;
+        const auto staging = dir.path() / ".chunkdb.staging";
+        chunkdb::ScopedDecisionHook hook([&] {
+            const auto before = Names(staging);
+            assert(before.size() == 1U && before.front().starts_with("creating."));
+            assert(Contains(ErrorOf([&] { TableCatalog cleanup(exclusive); }), active_writer));
+            assert(Names(staging) == before);
+            observed_stage = true;
+        }, entered);
+        assert(writer.Create("creating", kDefaultGeometry, writer.default_options()));
+        assert(entered && observed_stage && writer.Find("creating"));
+    }
+    {
+        TableCatalog writer(exclusive);
+        assert(writer.Find("creating"));
+        assert(Contains(ErrorOf([&] { TableCatalog peer(shared); }), active_writer));
+    }
+}
+
 void TestNewDataDirectoryStartsEmpty() {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-new");
     {
@@ -112,9 +206,13 @@ void TestNewDataDirectoryStartsEmpty() {
     assert(Names(dir.path() / "tables").empty());
     for (const auto& name : Names(dir.path())) {
         assert(name == "chunkdb.manifest" || name == "tables" || name == ".chunkdb.lock" ||
-               name == ".chunkdb.staging");
+               name == ".chunkdb.staging" || name == "chunkdb.groups.owner");
     }
-    assert(chunkdb::ReadDataDirManifest(dir.path()).has_value());
+    const auto manifest = chunkdb::ReadDataDirManifest(dir.path());
+    assert(manifest && manifest->commit_owner);
+    chunkdb::CommitOwnerRoot inactive; inactive.scope = *manifest->commit_owner;
+    assert(chunkdb::ParseCommitOwnerRoot(chunkdb::LoadFile(dir.path() / "chunkdb.groups.owner"),
+        *manifest->commit_owner) == inactive);
     { TableCatalog reopened(Config(dir.path())); assert(reopened.TableCount() == 0U); }
     auto read_only = Config(dir.path());
     read_only.access_mode = chunkdb::AccessMode::kReadOnly;
@@ -218,6 +316,100 @@ void TestCreateUndoneWhenNotDurable() {
     assert(Names(dir.path() / ".chunkdb.dropped").empty());
     const auto created = catalog.Create("terrain", kTerrainGeometry, {});
     assert(created != nullptr);
+}
+
+// What serving a created table needs is allocated before the table reaches
+// tables/, and a failure while it is served is undone like a failed sync.
+void TestCreateUndoneWhenNotServed() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-create-serve");
+    TableCatalog catalog(Config(dir.path()));
+    const auto create_fails = [&](const char* failpoint) {
+#ifdef _WIN32
+        _putenv_s(failpoint, "1");
+#else
+        setenv(failpoint, "1", 1);
+#endif
+        bool failed = false;
+        try {
+            (void)catalog.Create("terrain", kTerrainGeometry, {});
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        assert(failed);
+        assert(catalog.Find("terrain") == nullptr);
+        assert(!catalog.Fence("terrain"));
+        assert(!std::filesystem::exists(dir.path() / "tables" / "terrain"));
+        assert(Names(dir.path() / ".chunkdb.staging").empty());
+        assert(Names(dir.path() / ".chunkdb.dropped").empty());
+    };
+    create_fails("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE");
+    create_fails("CHUNKDB_FAILPOINT_TABLE_CREATE_SERVE_ALLOC_FAIL_ONCE");
+    const auto created = catalog.Create("terrain", kTerrainGeometry, {});
+    assert(created != nullptr && catalog.Find("terrain") == created);
+    WriteBits(catalog, "terrain", 1, 1, "110000011");
+    assert(ReadBits(catalog, "terrain", 1, 1) == "110000011");
+}
+
+// A created table leaves tables/, or its name is fenced, before the failure
+// is logged: a log line that cannot be written does not keep the table there.
+void TestCreateUndoneBeforeItsLog() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-create-undo-log");
+    TableCatalog catalog(Config(dir.path()));
+    struct FailingErrorLog {
+        FailingErrorLog() {
+            chunkdb::SetLogSinkForTests([](const std::string& line) {
+                if (line.find(" ERROR ") != std::string::npos) throw std::bad_alloc();
+            });
+        }
+        ~FailingErrorLog() { chunkdb::ResetLogSinkForTests(); }
+    };
+    const auto set = [](const char* failpoint) {
+#ifdef _WIN32
+        _putenv_s(failpoint, "1");
+#else
+        setenv(failpoint, "1", 1);
+#endif
+    };
+    {
+        FailingErrorLog log;
+        set("CHUNKDB_FAILPOINT_TABLE_CREATE_SYNC_FAIL_ONCE");
+        assert(!ErrorOf([&] { (void)catalog.Create("terrain", kTerrainGeometry, {}); }).empty());
+    }
+    assert(catalog.Find("terrain") == nullptr);
+    assert(!catalog.Fence("terrain"));
+    assert(!std::filesystem::exists(dir.path() / "tables" / "terrain"));
+    {
+        FailingErrorLog log;
+        set("CHUNKDB_FAILPOINT_TABLE_CREATE_SYNC_FAIL_ONCE");
+        set("CHUNKDB_FAILPOINT_TABLE_CREATE_UNDO_FAIL_ONCE");
+        assert(!ErrorOf([&] { (void)catalog.Create("terrain", kTerrainGeometry, {}); }).empty());
+    }
+    assert(catalog.Find("terrain") == nullptr);
+    assert(catalog.Fence("terrain"));
+    assert(std::filesystem::exists(dir.path() / "tables" / "terrain"));
+    catalog.RecoverTable("terrain");
+    WriteBits(catalog, "terrain", 1, 1, "110000011");
+    assert(ReadBits(catalog, "terrain", 1, 1) == "110000011");
+}
+
+// A created table is served before its success is logged: a log line that
+// cannot be written does not turn the CREATE into a failure.
+void TestCreateSucceedsWhenItsLogFails() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-create-log");
+    TableCatalog catalog(Config(dir.path()));
+    std::shared_ptr<chunkdb::Table> created;
+    const auto level = chunkdb::GetLogLevel();
+    chunkdb::SetLogLevel(chunkdb::LogLevel::kInfo);
+    chunkdb::SetLogSinkForTests([](const std::string& line) {
+        if (line.find("table created") != std::string::npos) throw std::bad_alloc();
+    });
+    const auto error = ErrorOf([&] { created = catalog.Create("terrain", kTerrainGeometry, {}); });
+    chunkdb::ResetLogSinkForTests();
+    chunkdb::SetLogLevel(level);
+    assert(error.empty());
+    assert(created != nullptr && catalog.Find("terrain") == created);
+    WriteBits(catalog, "terrain", 1, 1, "110000011");
+    assert(ReadBits(catalog, "terrain", 1, 1) == "110000011");
 }
 
 void TestDrop() {
@@ -353,8 +545,8 @@ void TestFailedTableOperationsDoNotHang() {
     assert(Contains(ErrorOf([&] { catalog.Drop("terrain"); }), "injected failure"));
     assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
 
-    // A table whose new store cannot open is taken out of service until
-    // restart; connections holding it get "gone" instead of waiting.
+    // A table whose new store cannot open is fenced until recovery.
+    // Connections holding the old handle stop waiting for it.
     const auto handle = catalog.Find("terrain");
 #ifdef _WIN32
     _putenv_s("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE", "1");
@@ -364,7 +556,87 @@ void TestFailedTableOperationsDoNotHang() {
     assert(Contains(ErrorOf([&] { catalog.SetOptions("terrain", update); }), "injected failure"));
     assert(!handle->Acquire().has_value());
     assert(catalog.Find("terrain") == nullptr);
-    catalog.WalBarrier();  // does not wait for the retired table
+    assert(catalog.Fence("terrain"));
+    try {
+        catalog.WalBarrier();
+        assert(false);
+    } catch (const chunkdb::TableFencedError& error) {
+        assert(Contains(error.what(), "RECOVER TABLE terrain"));
+    }
+    catalog.RecoverTable("terrain");
+    catalog.WalBarrier();
+    assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
+}
+
+// A failure to allocate the fallback of an option change comes before the
+// manifest is replaced: the table keeps serving its old options.
+void TestSetOptionsFenceAllocationFailureKeepsTable() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-fence-alloc");
+    TableCatalog catalog(Config(dir.path()));
+    (void)catalog.Create("terrain", kTerrainGeometry, {});
+    WriteBits(catalog, "terrain", 4, 4, "110000011");
+    const auto handle = catalog.Find("terrain");
+    const auto manifest_path = chunkdb::StoreManifestPath(dir.path() / "tables" / "terrain");
+    const auto read_manifest = [&] {
+        std::ifstream in(manifest_path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto manifest = read_manifest();
+    assert(!manifest.empty());
+    const auto interval = handle->Info().options.checkpoint_update_interval;
+    chunkdb::TableOptionsUpdate update;
+    update.checkpoint_update_interval = interval + 7U;
+#ifdef _WIN32
+    _putenv_s("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE", "1");
+#else
+    setenv("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE", "1", 1);
+#endif
+    bool failed = false;
+    try {
+        catalog.SetOptions("terrain", update);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    assert(failed);
+    // Not left busy: commands on it would wait until a restart.
+    assert(!chunkdb::FeedTestAccess::WaitLingerDraining(*handle, std::chrono::milliseconds(0)));
+    assert(catalog.Find("terrain") == handle);
+    assert(!catalog.Fence("terrain"));
+    assert(handle->Info().options.checkpoint_update_interval == interval);
+    assert(read_manifest() == manifest);
+    assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
+    catalog.SetOptions("terrain", update);
+    assert(handle->Info().options.checkpoint_update_interval == interval + 7U);
+}
+
+// A failure to allocate the fallback of a drop comes before the table is
+// closed: the table keeps serving.
+void TestDropFenceAllocationFailureKeepsTable() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-drop-fence-alloc");
+    TableCatalog catalog(Config(dir.path()));
+    (void)catalog.Create("terrain", kTerrainGeometry, {});
+    WriteBits(catalog, "terrain", 4, 4, "110000011");
+    const auto handle = catalog.Find("terrain");
+#ifdef _WIN32
+    _putenv_s("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE", "1");
+#else
+    setenv("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE", "1", 1);
+#endif
+    bool failed = false;
+    try {
+        catalog.Drop("terrain");
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    assert(failed);
+    // Not left busy: commands on it would wait until a restart.
+    assert(!chunkdb::FeedTestAccess::WaitLingerDraining(*handle, std::chrono::milliseconds(0)));
+    assert(catalog.Find("terrain") == handle);
+    assert(!catalog.Fence("terrain"));
+    assert(ReadBits(catalog, "terrain", 4, 4) == "110000011");
+    catalog.Drop("terrain");
+    assert(catalog.Find("terrain") == nullptr);
+    assert(!std::filesystem::exists(dir.path() / "tables" / "terrain"));
 }
 
 // TABLESET changes only the options it names.
@@ -517,7 +789,7 @@ void TestDirectoryRules() {
         // only ever published complete.
         std::filesystem::create_directories(dir.path() / "tables" / "orphan");
         const auto error = ErrorOf([&] { TableCatalog catalog(Config(dir.path())); });
-        assert(Contains(error, "has no table.manifest"));
+        assert(Contains(error, "managed table manifest is missing"));
         assert(std::filesystem::is_directory(dir.path() / "tables" / "orphan"));
     }
 }
@@ -582,13 +854,15 @@ void TestSingleWriter() {
     // process writer lock. Each table keeps only its snapshot ownership lock.
     assert(!std::filesystem::exists(dir.path() / "tables" / "default" / ".chunkdb.lock" / "writer.lock"));
     assert(std::filesystem::exists(dir.path() / "tables" / "default" / ".chunkdb.lock" / "snapshot.writer"));
-    // A store opened directly on a table takes the data directory's lock, so
-    // it cannot write beside the catalog that owns it.
+    // An isolated catalog table has no checked directory admission, even if
+    // its path or an alias resolves to the existing writer's table.
     chunkdb::StoreConfig store_config;
     store_config.geometry = kDefaultGeometry;
     store_config.data_dir = dir.path() / "tables" / "default";
+    const auto manifest = chunkdb::LoadFile(chunkdb::StoreManifestPath(store_config.data_dir));
+    const auto inventory = chunkdb::LoadFile(store_config.data_dir / chunkdb::kChunkIndexFileName);
     assert(Contains(ErrorOf([&] { chunkdb::ChunkStore store(store_config); }),
-                    "already has an active writer"));
+                    "catalog-owned table requires its checked directory admission"));
     // The same through other names for that directory.
     std::vector<std::filesystem::path> aliases = {dir.path() / "tables" / "." / "default"};
     if (std::filesystem::exists(dir.path() / "TABLES")) {  // case-insensitive file system
@@ -601,7 +875,10 @@ void TestSingleWriter() {
     for (const auto& alias : aliases) {
         store_config.data_dir = alias;
         assert(Contains(ErrorOf([&] { chunkdb::ChunkStore store(store_config); }),
-                        "already has an active writer"));
+                        "catalog-owned table requires its checked directory admission"));
+        assert(chunkdb::LoadFile(chunkdb::StoreManifestPath(store_config.data_dir)) == manifest);
+        assert(chunkdb::LoadFile(store_config.data_dir / chunkdb::kChunkIndexFileName) == inventory);
+        assert(!std::filesystem::exists(store_config.data_dir / ".chunkdb.lock/writer.lock"));
     }
 }
 
@@ -793,10 +1070,11 @@ void RunChild(const std::string& executable, const std::filesystem::path& data_d
     const int status = std::system(command.c_str());
 #ifdef _WIN32
     _putenv_s(failpoint, "");
+    assert(status == 86);
 #else
     unsetenv(failpoint);
+    assert(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 86);
 #endif
-    assert(status != 0);
 }
 
 void TestCrashBoundaries(const std::string& executable) {
@@ -907,17 +1185,21 @@ void TestParallelBarrierFailureStillFlushesOtherTables() {
     auto second = catalog.Create("beta", kDefaultGeometry, {});
     WriteBits(catalog, "alpha", 0, 0, "1111");
     WriteBits(catalog, "beta", 0, 0, "1001");
-    SetFailpoint("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE");
+    SetFailpoint("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE");
     const auto error = ErrorOf([&] { catalog.WalBarrier(); });
-    ClearFailpoint("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE");
-    assert(Contains(error, "injected barrier sync failure"));
+    ClearFailpoint("CHUNKDB_FAILPOINT_BARRIER_FSYNC_EIO_ONCE");
+    assert(Contains(error, "injected barrier fsync failure"));
     const auto barriers = [&] {
         return first->Acquire()->store().RuntimeStats().wal_barriers +
             second->Acquire()->store().RuntimeStats().wal_barriers;
     };
     assert(barriers() == 1U);
+    assert(Contains(ErrorOf([&] { catalog.WalBarrier(); }), "fail-closed"));
+    assert(barriers() == 2U);
+    assert(catalog.Fence("alpha") && !catalog.Fence("beta"));
+    assert(ReadBits(catalog, "alpha", 0, 0) == "1111");
+    catalog.RecoverTable("alpha");
     catalog.WalBarrier();
-    assert(barriers() == 3U);
 }
 
 // Holds the single maintenance worker after the next turn it ends.
@@ -976,8 +1258,8 @@ void TestWalBarrierLeavesNoDroppedTableOnWorker() {
 }
 
 // TABLESET and a failed TABLEDROP replace the table's store. Acknowledged
-// writes still in a group-commit batch are flushed first (a failure fails
-// TABLESET and leaves the table as it was), and what the old store wrote
+// writes still in a group-commit batch are flushed first (a failed drain
+// leaves the original store serving), and what the old store wrote
 // without a sync is still synced by the next WALFLUSH.
 void TestReopenKeepsAcknowledgedWrites() {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-reopen-batch");
@@ -1030,29 +1312,58 @@ void TestReopenKeepsAcknowledgedWrites() {
         TableCatalog catalog(Config(dir.path()));
         assert(ReadBits(catalog, "t", 0, 0) == "0011");
         assert(ReadBits(catalog, "t", 1, 0) == "0101");
-        // A drop goes ahead when the batch cannot be written: the table is
-        // being deleted, and a full disk is a reason to delete one.
-        WriteBits(catalog, "t", 2, 0, "1111");  // batch only
+        // A fresh chunk has no WAL. Closing on the first failure would lose
+        // the batch if the close drain and the directory move both failed.
+        WriteBits(catalog, "t", 8, 0, "1111");
         SetFailpoint("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
-        catalog.Drop("t");
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        SetFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+        const auto failure = ErrorOf([&] { catalog.Drop("t"); });
         ClearFailpoint("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
+        assert(ReadBits(catalog, "t", 8, 0) == "1111");
+        assert(Contains(failure, "injected WAL open failure"));
+        assert(Contains(ErrorOf([&] { catalog.Drop("t"); }), "injected WAL failure after open"));
+        ClearFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        assert(ReadBits(catalog, "t", 8, 0) == "1111");
+        assert(Contains(ErrorOf([&] { catalog.Drop("t"); }), "injected failure before moving a dropped table"));
+        ClearFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+        catalog.WalBarrier();
+    }
+    {
+        TableCatalog catalog(Config(dir.path()));
+        assert(ReadBits(catalog, "t", 8, 0) == "1111");
+        // A failed repair of the drain fences the store. This drop is
+        // refused with a definite outcome, and the fenced table can go.
+        WriteBits(catalog, "t", 64, 0, "1111");
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE");
+        const auto refused = ErrorOf([&] { catalog.Drop("t"); });
+        ClearFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        ClearFailpoint("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE");
+        assert(refused.starts_with("table 't' was not dropped: "));
+        assert(catalog.Find("t") != nullptr);
+        catalog.Drop("t");
         assert(catalog.Find("t") == nullptr);
     }
 }
 
 // TABLESET refuses a table that failed closed: its memory holds state its
 // files lack, which a reopened store would not have. TABLEDROP still works.
-void TestSetOptionsRefusesFailClosedTable() {
+void TestSetOptionsRefusesFailClosedTable(bool shared_log) {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-fail-closed");
-    TableCatalog catalog(Config(dir.path()));
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = shared_log;
+    TableCatalog catalog(config);
     TableOptions options;
     options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     (void)catalog.Create("p", kDefaultGeometry, options);
     WriteBits(catalog, "p", 0, 0, "0001");
-    SetFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
+    const auto* sync_failure = shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+        "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE";
+    SetFailpoint(sync_failure);
     SetFailpoint("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
     assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
-    ClearFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
+    ClearFailpoint(sync_failure);
     ClearFailpoint("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
     chunkdb::TableOptionsUpdate interval;
     interval.checkpoint_update_interval = 50;
@@ -1068,6 +1379,53 @@ void TestSetOptionsRefusesFailClosedTable() {
     assert(ReadBits(catalog, "p", 0, 0) == "0001");
     catalog.Drop("p");
     assert(catalog.Find("p") == nullptr);
+}
+
+void TestFailedDropCannotReopenAfterSyncError(bool shared_log) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-fenced-drop");
+    auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = shared_log;
+    TableCatalog catalog(config);
+    TableOptions options;
+    options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+    (void)catalog.Create("p", kDefaultGeometry, options);
+    WriteBits(catalog, "p", 0, 0, "0001");
+    const auto* sync_failure = shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+        "CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE";
+    SetFailpoint(sync_failure);
+    assert(!ErrorOf([&] { WriteBits(catalog, "p", 0, 0, "0010"); }).empty());
+    ClearFailpoint(sync_failure);
+    SetFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+    assert(!ErrorOf([&] { catalog.Drop("p"); }).empty());
+    ClearFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+    assert(catalog.Fence("p") && !catalog.Find("p"));
+    catalog.RecoverTable("p");
+    assert(ReadBits(catalog, "p", 0, 0) == "0001");
+}
+
+void TestSnapshotCloseSyncFailureFencesManifestReopen() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-close-sync");
+    TableCatalog catalog(Config(dir.path()));
+    (void)catalog.Create("p", kDefaultGeometry, {});
+    const auto table_dir = std::filesystem::weakly_canonical(dir.path() / "tables" / "p");
+    bool armed = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == table_dir && !armed) {
+            // The new manifest is already durable. Fail the directory sync
+            // of the outgoing store's snapshot session record.
+            armed = true;
+            SetFailpoint("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE");
+        }
+    });
+    chunkdb::TableOptionsUpdate update;
+    update.checkpoint_update_interval = 50;
+    const auto failure = ErrorOf([&] { catalog.SetOptions("p", update); });
+    chunkdb::SetDirectorySyncObserverForTests({});
+    ClearFailpoint("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE");
+    assert(armed && Contains(failure, "fail-closed"));
+    assert(catalog.Fence("p") && !catalog.Find("p"));
+    catalog.RecoverTable("p");
+    assert(catalog.Find("p")->Info().options.checkpoint_update_interval == 50U);
 }
 
 std::uint64_t ChunkVersion(TableCatalog& catalog, const std::string& table) {
@@ -1107,6 +1465,37 @@ void TestRecreatedTableNeverReusesVersionTokens() {
         ClearFailpoint("CHUNKDB_FAILPOINT_VERSION_FLOOR_WRITE_FAIL_ONCE");
         assert(ReadBits(catalog, "t", 0, 0) == "0001");
     }
+}
+
+// A table whose clock is below the data directory's version floor opens at
+// it, with its clock record raised before its first version; its feed still
+// continues from just below its old clock, since the skipped versions hold no
+// change.
+void TestOpenRaisesClockToVersionFloor() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-catalog-open-floor");
+    std::uint64_t floor = 0;
+    {
+        TableCatalog catalog(Config(dir.path()));
+        (void)catalog.Create("low", kDefaultGeometry, {});
+        (void)catalog.Create("high", kDefaultGeometry, {});
+        WriteBits(catalog, "high", 0, 0, "0001");
+        catalog.Drop("high");
+        floor = chunkdb::DataDirVersionFloor(*chunkdb::ReadDataDirManifest(dir.path()));
+    }
+    std::uint64_t ceiling = 0;
+    const auto record = dir.path() / "tables" / "low" / "chunkdb.version";
+    assert(chunkdb::TryParseVersionClockRecord(chunkdb::LoadFile(record), &ceiling) && ceiling < floor);
+    TableCatalog catalog(Config(dir.path()));
+    assert(chunkdb::TryParseVersionClockRecord(chunkdb::LoadFile(record), &ceiling) && ceiling > floor);
+    const auto table = catalog.Find("low");
+    chunkdb::FeedOptions after;
+    after.after = chunkdb::FeedPosition{table->store_id(), 0U};
+    auto watch = table->SubscribeFeed(after);
+    WriteBits(catalog, "low", 0, 0, "0001");
+    const auto version = ChunkVersion(catalog, "low");
+    assert(version >= floor);
+    const auto change = watch->Next(std::chrono::seconds(5));
+    assert(change && change->kind == chunkdb::FeedEntry::Kind::kChange && change->position.revision == version);
 }
 
 void TestConditionalCatalogOperations() {
@@ -1171,13 +1560,21 @@ int main(int argc, char** argv) {
     chunkdb::SetLogLevel(chunkdb::LogLevel::kWarn);
     TestConditionalCatalogOperations();
     TestNewDataDirectoryStartsEmpty();
+    TestInterruptedOperationsRequireWriterLockForCleanup();
+    TestMixedWriterModesCannotRaceTablePublication();
+    TestSymlinkedTableEntry();
     TestTablesWithDifferentGeometry();
     TestTableNames();
     TestCreateUndoneWhenNotDurable();
+    TestCreateUndoneWhenNotServed();
+    TestCreateUndoneBeforeItsLog();
+    TestCreateSucceedsWhenItsLogFails();
     TestDrop();
     TestDropWaitsForRunningCommands();
     TestAcquireDuringDropWaitsThenFails();
     TestFailedTableOperationsDoNotHang();
+    TestSetOptionsFenceAllocationFailureKeepsTable();
+    TestDropFenceAllocationFailureKeepsTable();
     TestOptionUpdatesArePatches();
     TestSetOptions();
     TestPersistedOptionFlags();
@@ -1192,8 +1589,13 @@ int main(int argc, char** argv) {
     TestParallelBarrierFailureStillFlushesOtherTables();
     TestWalBarrierLeavesNoDroppedTableOnWorker();
     TestReopenKeepsAcknowledgedWrites();
-    TestSetOptionsRefusesFailClosedTable();
+    for (const bool shared_log : {false, true}) {
+        TestSetOptionsRefusesFailClosedTable(shared_log);
+        TestFailedDropCannotReopenAfterSyncError(shared_log);
+    }
+    TestSnapshotCloseSyncFailureFencesManifestReopen();
     TestRecreatedTableNeverReusesVersionTokens();
+    TestOpenRaisesClockToVersionFloor();
     TestCrashBoundaries(argv[0]);
     std::cout << "table catalog tests passed\n";
     return 0;

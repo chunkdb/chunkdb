@@ -1,4 +1,5 @@
 #include "docs_check.hpp"
+#include "listener_port_test_utils.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -308,8 +310,12 @@ Span SlotEpoch(const std::string& text, std::size_t line) {
     const std::size_t begin = s.pos();
     if (!s.Epoch()) return std::nullopt;
     const std::size_t end = s.pos();
-    if (!s.Newline() || !s.Literal("  acked = ") || !s.Digits() || !s.Newline() ||
-        !s.Literal("  retained_bytes = ") || !s.Digits() || !s.Newline() || !s.Literal("  lost = ") ||
+    if (!s.Newline() || !s.Literal("  acked = ") || !s.Digits() || !s.Newline() || !s.Literal("  revision = ") ||
+        !s.Digits() || !s.Newline() || !s.Literal("  lag_revisions = ") || !s.Digits() || !s.Newline() ||
+        !s.Literal("  retained_bytes = ") || !s.Digits() || !s.Newline() || !s.Literal("  attached = ") ||
+        !(s.Literal("true") || s.Literal("false")) || !s.Newline() || !s.Literal("  peer = ") || !s.RestOfLine() ||
+        !s.Newline() || !s.Literal("  last_ack_ms = ") || !(s.Digits() || s.Literal("NULL")) || !s.Newline() ||
+        !s.Literal("  lost = ") ||
         !(s.Literal("true") || s.Literal("false")) || !s.Newline() || !s.Literal("  lost_reason = ") ||
         !s.RestOfLine() || !s.Newline() || !s.Literal("  filters:") || !s.Newline()) {
         return std::nullopt;
@@ -374,8 +380,21 @@ Span ScanEpoch(const std::string& text, std::size_t line) {
         }
         if (!any) return std::nullopt;
     } else if (!s.Literal("chunks = []") || !s.Newline()) return std::nullopt;
-    if (!s.Literal("more = ") || !(s.Literal("true") || s.Literal("false")) ||
-        !s.Newline() || !s.Literal("epoch = ")) return std::nullopt;
+    if (!s.Literal("more = ") || !(s.Literal("true") || s.Literal("false")) || !s.Newline()) return std::nullopt;
+    // A scan with WHERE adds its continuation.
+    if (s.Literal("after = ")) {
+        if (s.Literal("[")) {
+            std::size_t values = 0U;
+            do {
+                s.Literal("-");
+                if (!s.Digits()) return std::nullopt;
+                ++values;
+            } while (s.Literal(", "));
+            if ((values != 2U && values != 3U) || !s.Literal("]")) return std::nullopt;
+        } else if (!s.Literal("NULL")) return std::nullopt;
+        if (!s.Newline()) return std::nullopt;
+    }
+    if (!s.Literal("epoch = ")) return std::nullopt;
     const auto begin = s.pos();
     if (!s.Epoch()) return std::nullopt;
     const auto end = s.pos();
@@ -394,15 +413,25 @@ Span ChangeTime(const std::string& text, std::size_t line) {
     return std::pair{begin, s.pos()};
 }
 
-// ^(\d+\) name = [a-z_][a-z0-9_]*, applied_ms = )\d+
 Span MigrationTime(const std::string& text, std::size_t line) {
     Scanner s(text, line);
-    if (!s.Digits() || !s.Literal(") name = ") || !s.Name(true) || !s.Literal(", applied_ms = ")) {
-        return std::nullopt;
-    }
+    if (!s.Digits() || !s.Literal(")")) return std::nullopt;
+    const bool multiline = s.Newline();
+    if (!s.Literal(multiline ? "  name = " : " name = ") || !s.Name(true)) return std::nullopt;
+    if (multiline && !s.Newline()) return std::nullopt;
+    if (!s.Literal(multiline ? "  applied_ms = " : ", applied_ms = ")) return std::nullopt;
     const std::size_t begin = s.pos();
     if (!s.Digits()) return std::nullopt;
-    return std::pair{begin, s.pos()};
+    const auto end = s.pos();
+    if (multiline) {
+        if (!s.Newline() || !s.Literal("  user = ")) return std::nullopt;
+        s.RestOfLine(); // The applying user can be empty with authentication disabled.
+        if (!s.Newline() || !s.Literal("  statement = ") || !s.RestOfLine() ||
+            !s.Newline() || !s.Literal("  outcome = applied") || !s.Newline() || !s.Literal("  steps = [")) {
+            return std::nullopt;
+        }
+    }
+    return std::pair{begin, end};
 }
 
 // ^(server_version = )[^\r\n]+
@@ -646,6 +675,56 @@ std::u32string RemoveFences(const std::u32string& text) {
     return out;
 }
 
+std::size_t BacktickRunEnd(std::u32string_view text, std::size_t start) {
+    return std::min(text.find_first_not_of(U'`', start), text.size());
+}
+
+std::size_t SkipCodeSpan(std::u32string_view text, std::size_t start) {
+    const std::size_t opening_end = BacktickRunEnd(text, start);
+    for (std::size_t at = text.find_first_of(U"`\n", opening_end); at != text.npos;) {
+        if (text[at] == U'\n') {
+            // Inline code can span a line break within a paragraph.
+            const std::size_t next = text.find_first_not_of(U" \t", at + 1);
+            if (next == text.npos || text[next] == U'\n') break;
+            ++at;
+        } else {
+            const std::size_t end = BacktickRunEnd(text, at);
+            if (end - at == opening_end - start) return end;
+            at = end;
+        }
+        at = text.find_first_of(U"`\n", at);
+    }
+    return opening_end;
+}
+
+void AddNamedAnchors(const std::u32string& text, std::set<std::string>& anchors) {
+    constexpr std::u32string_view kNamedAnchor = U"<a name=\"";
+    constexpr std::u32string_view kAnchorEnd = U"\"></a>";
+    for (std::size_t at = 0; at < text.size();) {
+        if (text[at] == U'\\' && at + 1 < text.size() &&
+            std::u32string_view(U"\\`<").find(text[at + 1]) != std::u32string_view::npos) {
+            at += 2;
+        } else if (text[at] == U'`') {
+            at = SkipCodeSpan(text, at);
+        } else if (StartsWithAt(text, at, U"<!--")) {
+            const std::size_t end = text.find(U"-->", at + 4);
+            if (end == text.npos) break;
+            at = end + 3;
+        } else if (StartsWithAt(text, at, kNamedAnchor)) {
+            const std::size_t name = at + kNamedAnchor.size();
+            const std::size_t end = text.find_first_of(U"\"\n", name);
+            if (end != text.npos && end != name && StartsWithAt(text, end, kAnchorEnd)) {
+                anchors.insert(EncodeUtf8(std::u32string_view(text).substr(name, end - name)));
+                at = end + kAnchorEnd.size();
+            } else {
+                at = name;
+            }
+        } else {
+            ++at;
+        }
+    }
+}
+
 // \s*#*$ at `pos`: the end of the match, as the regex engine would choose it.
 std::optional<std::size_t> HeadingTail(const std::u32string& text, std::size_t pos) {
     const std::size_t n = text.size();
@@ -775,7 +854,8 @@ void CloseFd(int& fd) {
 }
 
 enum class Input { kInherit, kPipe };
-enum class Output { kNull, kMerge, kSeparate };
+// kFile writes stdout and stderr to a file a Child names.
+enum class Output { kNull, kMerge, kSeparate, kFile };
 
 struct Completed {
     int returncode = 0;
@@ -783,10 +863,25 @@ struct Completed {
     std::string err;
 };
 
+// fork fails with EAGAIN when this user reaches its process limit, which a
+// host running many tests at once can reach; the error names that limit.
+std::string ForkError(int error) {
+    std::string message = std::string("fork: ") + std::strerror(error);
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NPROC, &limit) == 0) {
+        const auto text = [](rlim_t value) {
+            return value == RLIM_INFINITY ? std::string("unlimited") : std::to_string(value);
+        };
+        message += " (process limit RLIMIT_NPROC soft=" + text(limit.rlim_cur) + " hard=" + text(limit.rlim_max) + ")";
+    }
+    return message;
+}
+
 // A child process with optional stdin and output pipes.
 class Child {
   public:
-    Child(const std::vector<std::string>& argv, const Environment& env, Input input, Output output)
+    Child(const std::vector<std::string>& argv, const Environment& env, Input input, Output output,
+          const fs::path& output_file = {})
         : description_(Repr(argv)) {
         const std::string path = FindExecutable(argv.at(0), env);
         std::vector<char*> args;
@@ -802,19 +897,20 @@ class Child {
         int out_pipe[2] = {-1, -1};
         int err_pipe[2] = {-1, -1};
         int exec_pipe[2] = {-1, -1};
-        int null_fd = -1;
+        int file_fd = -1;
         auto close_all = [&] {
             for (int* fd : {&in_pipe[0], &in_pipe[1], &out_pipe[0], &out_pipe[1], &err_pipe[0], &err_pipe[1],
-                            &exec_pipe[0], &exec_pipe[1], &null_fd}) {
+                            &exec_pipe[0], &exec_pipe[1], &file_fd}) {
                 CloseFd(*fd);
             }
         };
         try {
             if (input == Input::kPipe) MakePipe(in_pipe);
-            if (output == Output::kNull) {
-                null_fd = ::open("/dev/null", O_WRONLY);
-                if (null_fd < 0) throw std::runtime_error(std::string("/dev/null: ") + std::strerror(errno));
-                SetCloseOnExec(null_fd);
+            if (output == Output::kNull || output == Output::kFile) {
+                const std::string target = output == Output::kFile ? output_file.string() : "/dev/null";
+                file_fd = ::open(target.c_str(), O_WRONLY | (output == Output::kFile ? O_CREAT | O_TRUNC : 0), 0600);
+                if (file_fd < 0) throw std::runtime_error(target + ": " + std::strerror(errno));
+                SetCloseOnExec(file_fd);
             } else {
                 MakePipe(out_pipe);
                 if (output == Output::kSeparate) MakePipe(err_pipe);
@@ -829,13 +925,13 @@ class Child {
         if (pid_ < 0) {
             const int error = errno;
             close_all();
-            throw std::runtime_error(std::string("fork: ") + std::strerror(error));
+            throw std::runtime_error(ForkError(error));
         }
         if (pid_ == 0) {
             // Only async-signal-safe calls until exec. The child starts with
             // default SIGPIPE and SIGINT and no blocked signals.
             if (in_pipe[0] >= 0) ::dup2(in_pipe[0], 0);
-            const int out_fd = output == Output::kNull ? null_fd : out_pipe[1];
+            const int out_fd = file_fd >= 0 ? file_fd : out_pipe[1];
             ::dup2(out_fd, 1);
             ::dup2(output == Output::kSeparate ? err_pipe[1] : out_fd, 2);
             ::signal(SIGPIPE, SIG_DFL);
@@ -853,7 +949,7 @@ class Child {
         CloseFd(out_pipe[1]);
         CloseFd(err_pipe[1]);
         CloseFd(exec_pipe[1]);
-        CloseFd(null_fd);
+        CloseFd(file_fd);
         int exec_error = 0;
         ssize_t n = 0;
         while ((n = ::read(exec_pipe[0], &exec_error, sizeof(exec_error))) < 0 && errno == EINTR) {
@@ -1143,24 +1239,6 @@ class Shell {
     Reader reader_;
 };
 
-int ReservePort() {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) throw std::runtime_error(std::string("socket: ") + std::strerror(errno));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = 0;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t length = sizeof(address);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        const int error = errno;
-        ::close(fd);
-        throw std::runtime_error(std::string("bind: ") + std::strerror(error));
-    }
-    ::close(fd);
-    return ntohs(address.sin_port);
-}
-
 // TMPDIR, TEMP or TMP, else /tmp.
 std::string TempRoot() {
     for (const char* name : {"TMPDIR", "TEMP", "TMP"}) {
@@ -1199,25 +1277,32 @@ class TempDir {
 class Fixture {
   public:
     Fixture(const fs::path& server, const fs::path& cli, const std::string& directory)
-        : cli_(cli), env_(CurrentEnvironment()) {
-        const std::string port = std::to_string(ReservePort());
+        : cli_(cli), env_(CurrentEnvironment()), log_(fs::path(directory) / "server.log") {
         env_["CHUNKDB_ADMIN_USER"] = "admin";
         env_["CHUNKDB_ADMIN_PASSWORD"] = "docs-fixture-private-password";
         env_["CHUNKDB_PASSWORD"] = env_["CHUNKDB_ADMIN_PASSWORD"];
         env_.erase("CHUNKDB_ADMIN_PASSWORD_FILE");
-        env_["CHUNKDB_URI"] = "chunk://admin@127.0.0.1:" + port + "/";
         env_["EXAMPLE_DIR"] = directory;
+        env_["EXAMPLE_SERVER"] = server.string();
         env_["PATH"] = cli.parent_path().string() + ":" + env_.at("PATH");
         process_ = std::make_unique<Child>(
-            std::vector<std::string>{server.string(), "--listen-uri", "chunk://127.0.0.1:" + port + "/", "--data-dir",
-                                     directory + "/data", "--backup-dir", directory + "/backups", "--workers", "2"},
-            env_, Input::kInherit, Output::kNull);
+            // Port 0: the server picks a free port and names it in its INFO ready line.
+            std::vector<std::string>{server.string(), "--listen-uri", "chunk://127.0.0.1:0/", "--data-dir",
+                                     directory + "/data", "--backup-dir", directory + "/backups", "--workers", "2",
+                                     "--log-level", "info", "--txn-max-duration-ms", "60000"},
+            env_, Input::kInherit, Output::kFile, log_);
     }
 
     void Start() {
-        // A real PING is the readiness signal. Startup races are bounded by an
-        // explicit deadline; they do not weaken any production behavior.
         const auto deadline = Clock::now() + std::chrono::seconds(20);
+        std::optional<std::uint16_t> port;
+        while (!(port = chunkdb::test::ReadyLinePort(log_))) {
+            if (process_->Poll()) throw std::runtime_error("server exited before listening; its log is " + log_.string());
+            if (Clock::now() >= deadline) throw std::runtime_error("server did not report listening in 20 s");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));  // Server startup only.
+        }
+        env_["CHUNKDB_URI"] = "chunk://admin@127.0.0.1:" + std::to_string(*port) + "/";
+        // A real PING is the readiness signal.
         while (true) {
             Completed result = Run({cli_.string(), "--uri", env_.at("CHUNKDB_URI"), "PING"}, env_,
                                    std::chrono::seconds(5), Output::kSeparate);
@@ -1308,6 +1393,7 @@ class Fixture {
   private:
     fs::path cli_;
     Environment env_;
+    fs::path log_;
     std::unique_ptr<Child> process_;
     std::vector<std::pair<std::string, std::unique_ptr<Shell>>> shells_;
     std::unique_ptr<Child> watch_;
@@ -1773,6 +1859,7 @@ std::string Unquote(std::string_view text) {
 std::set<std::string> Anchors(const std::string& source) {
     const std::u32string text = RemoveFences(DecodeUtf8(source));
     std::set<std::string> result;
+    AddNamedAnchors(text, result);
     std::map<std::u32string, int> counts;
     const std::size_t n = text.size();
     std::size_t line = 0;
@@ -1859,8 +1946,8 @@ int RunLinks(const fs::path& root_input, std::ostream& out, std::ostream& err) {
 
 // --- Docker quick-start ----------------------------------------------------------------
 
-const std::vector<std::string> kQuickStartBlocks{"start", "health", "login", "write", "read",
-                                                 "watch", "watch-update", "reset", "reset-login"};
+const std::vector<std::string> kQuickStartBlocks{"start", "health", "install", "login", "write",
+                                                 "read", "watch", "watch-update", "reset", "reset-login"};
 
 // <!-- docker-quickstart:([\w-]+) -->\s*```(sh(?: docs-check-watch)?|cql docs-check[^\n]*)\n(.*?)\n```
 std::map<std::string, std::string> ExtractQuickStart(const std::string& source) {
@@ -2068,8 +2155,8 @@ int RunExamples(const ExamplesOptions& options, std::ostream& out) {
 int RunWalkthrough(const ExamplesOptions& options, std::ostream& out) {
     const fs::path root = Resolve(options.root);
     const fs::path server = Resolve(options.server.empty() ? root / "build/chunkdb_server" : options.server);
-    const std::vector<std::string> pages{"docs/QUICK_START.md", "README.md", "docs/reference/BLOCKS.md",
-                                         "docs/reference/MIGRATIONS.md", "docs/reference/FEED.md"};
+    const std::vector<std::string> pages{"docs/QUICK_START.md", "README.md", "docs/reference/blocks/examples.md",
+                                         "docs/reference/migrations/examples.md", "docs/reference/feed/examples.md"};
     TempDir directory("chunkdb-walkthrough-");
     Fixture fixture(server, Resolve(options.cli), directory.path());
     std::size_t count = 0;
@@ -2077,6 +2164,7 @@ int RunWalkthrough(const ExamplesOptions& options, std::ostream& out) {
         fixture.Start();
         for (const std::string& page : pages) {
             const std::vector<Example> blocks = Examples(ReadText(root / page));
+            if (blocks.empty()) throw DocsError(page + ": no checked examples found for the walkthrough");
             std::vector<std::string> results;
             std::optional<std::size_t> watcher;
             for (std::size_t index = 0; index < blocks.size(); ++index) {
@@ -2137,10 +2225,28 @@ int RunImageTags(const fs::path& workflow, std::ostream& out, std::ostream& err)
         line = end + 1;
     }
 
+    // Lines ^          (SOURCE|MAJOR_TAG|LATEST_TAG): (ghcr.io/chunkdb/chunkdb:[^\n]+)$ in
+    // the docker-tags job, which moves the major and latest tags after the page check.
+    std::vector<std::pair<std::string, std::string>> moved;
+    for (const std::string& line : SplitLines(source)) {
+        for (const std::string key : {"SOURCE", "MAJOR_TAG", "LATEST_TAG"}) {
+            const std::string prefix = "          " + key + ": ";
+            if (StartsWith(line, prefix + "ghcr.io/chunkdb/chunkdb:")) moved.emplace_back(key, line.substr(prefix.size()));
+        }
+    }
+    for (const std::string needs : {"  release:\n    needs: [build, docker-tags]\n",
+                                    "  docker-tags:\n    name: Tag the checked image as major and latest\n"
+                                    "    needs: [docker-image, docker-quickstart]\n"}) {
+        if (source.find(needs) == std::string::npos) {
+            throw std::runtime_error("the release workflow does not wait for the page check: " + needs);
+        }
+    }
+
     struct Calculation {
         Completed result;
         std::vector<std::pair<std::string, std::string>> values;
         std::vector<std::string> tags;
+        std::vector<std::pair<std::string, std::string>> moved;
     };
     auto calculate = [&](const std::string& tag) {
         TempDir directory("chunkdb-image-tags-");
@@ -2168,9 +2274,13 @@ int RunImageTags(const fs::path& workflow, std::ostream& out, std::ostream& err)
             }
         }
         calculation.tags = published;
+        calculation.moved = moved;
         for (const auto& [key, value] : calculation.values) {
             for (std::string& item : calculation.tags) {
                 item = ReplaceAll(item, "${{ steps.image.outputs." + key + " }}", value);
+            }
+            for (auto& item : calculation.moved) {
+                item.second = ReplaceAll(item.second, "${{ needs.docker-image.outputs." + key + " }}", value);
             }
         }
         return calculation;
@@ -2189,9 +2299,11 @@ int RunImageTags(const fs::path& workflow, std::ostream& out, std::ostream& err)
     for (const auto& [tag, version, major_tag] : valid) {
         ++cases;
         const Calculation c = calculate(tag);
-        const std::vector<std::string> expected{"ghcr.io/chunkdb/chunkdb:" + version,
-                                                "ghcr.io/chunkdb/chunkdb:" + major_tag,
-                                                "ghcr.io/chunkdb/chunkdb:latest"};
+        const std::vector<std::string> expected{"ghcr.io/chunkdb/chunkdb:" + version};
+        const std::vector<std::pair<std::string, std::string>> expected_moved{
+            {"SOURCE", "ghcr.io/chunkdb/chunkdb:" + version},
+            {"MAJOR_TAG", "ghcr.io/chunkdb/chunkdb:" + major_tag},
+            {"LATEST_TAG", "ghcr.io/chunkdb/chunkdb:latest"}};
         if (c.result.returncode != 0) {
             failures.push_back(tag + ": exit status " + std::to_string(c.result.returncode) + "\n" +
                                Sanitize(c.result.out));
@@ -2199,6 +2311,10 @@ int RunImageTags(const fs::path& workflow, std::ostream& out, std::ostream& err)
             failures.push_back(tag + ": unexpected outputs");
         } else if (c.tags != expected) {
             failures.push_back(tag + ": unexpected image tags: " + Join(c.tags, ", "));
+        } else if (c.moved != expected_moved) {
+            std::vector<std::string> moved_text;
+            for (const auto& [key, value] : c.moved) moved_text.push_back(key + "=" + value);
+            failures.push_back(tag + ": unexpected moved image tags: " + Join(moved_text, ", "));
         }
     }
     for (const std::string tag : {"2.0.0", "vnext", "v3", "v2.0", "v02.0.0", "v2.0.0+build", "v2.0.0;echo bad"}) {

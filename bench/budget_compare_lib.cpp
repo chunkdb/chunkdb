@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -20,10 +21,16 @@ namespace {
 
 constexpr std::string_view kScenarios = "world,canvas,simulation";
 constexpr std::array<std::string_view, 3> kScenarioNames = {"world", "canvas", "simulation"};
+constexpr std::string_view kWalWorldProfile = "fsync-wal-world";
+constexpr std::string_view kSharedWalWorldProfile = "fsync-wal-world-shared";
 constexpr std::array<std::string_view, 6> kKinds = {"ping", "set_block", "get_block", "set_chunk", "get_chunk", "get_area"};
-constexpr std::array<std::string_view, 6> kBuildFields = {"source_commit", "source_state", "build_type",
-                                                         "benchmark_source_sha256", "chunk_width_blocks",
-                                                         "chunk_height_blocks"};
+constexpr std::array<std::string_view, 9> kBuildFields = {
+    "source_commit", "source_state", "build_type", "benchmark_source_sha256",
+    "chunk_width_blocks", "chunk_height_blocks", "chunk_lock_mode", "failpoints", "commit_time_mode",
+};
+constexpr std::array<std::string_view, 5> kMatchingBuildFields = {
+    "chunk_width_blocks", "chunk_height_blocks", "build_type", "chunk_lock_mode", "failpoints",
+};
 constexpr int kResamples = 100000;
 constexpr std::uint64_t kBootstrapSeed = 20261011;
 
@@ -36,10 +43,30 @@ struct Profile {
     bool gates;
 };
 
-constexpr std::array<Profile, 2> kProfiles = {{
+constexpr std::array<Profile, 6> kProfiles = {{
     {"relaxed", "relaxed", 200000, 4, 2048, true},
     {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
+    {kWalWorldProfile, "fsync-wal", 5000, 16, 2048, true},
+    {kSharedWalWorldProfile, "fsync-wal", 5000, 16, 2048, true},
+    {"relaxed-world-tail", "relaxed", 200000, 16, 2048, false},
+    {"relaxed-world-sustained", "relaxed", 1600000, 16, 2048, false},
 }};
+
+constexpr std::string_view kSustainedProfile = "relaxed-world-sustained";
+constexpr std::int64_t kWorldMaxLatencyMs = 100;
+
+bool IsWalWorldProfile(std::string_view profile) {
+    return profile == kWalWorldProfile || profile == kSharedWalWorldProfile;
+}
+
+bool IsWorldTailProfile(std::string_view profile) {
+    return profile == "relaxed-world-tail" || profile == kSustainedProfile;
+}
+
+std::span<const std::string_view> ScenarioNames(std::string_view profile) {
+    const std::span<const std::string_view> names = kScenarioNames;
+    return IsWalWorldProfile(profile) || IsWorldTailProfile(profile) ? names.first(1U) : names;
+}
 
 std::string_view Description(std::string_view scenario) {
     if (scenario == "world") {
@@ -434,8 +461,25 @@ double Type7(const std::vector<double>& sorted, double probability) {
     return low_value + step;
 }
 
+namespace {
+Value WorldTailMaximum(const Value& row, std::string_view profile) {
+    const auto& maximum = GetItem(GetItem(row, "latency_ms"), "max");
+    PositiveNumber(maximum, "maximum latency", true);
+    if (Less(maximum, GetItem(GetItem(row, "latency_ms"), "p99"))) {
+        Fail(ErrorKind::kValue, "Maximum latency is below p99");
+    }
+    if (profile == kSustainedProfile) {
+        const auto& extensions = GetItem(GetItem(row, "system"), "engine_version_clock_extensions");
+        if (!extensions.IsInt() || Less(extensions, I(1))) {
+            Fail(ErrorKind::kValue, "Sustained world run completed no revision extension in the measured window");
+        }
+    }
+    return maximum;
+}
+}  // namespace
+
 void ValidateRun(const Value& report, const Value& mode, const Value& requests, const Value& clients,
-                 const Value& keyspace, const Value& seed) {
+                 const Value& keyspace, const Value& seed, std::string_view profile) {
     const std::array<std::pair<std::string_view, Value>, 8> expected = {{
         {"server_mode", S("spawn")},
         {"requests", requests},
@@ -459,6 +503,17 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
                                         "; rebuild both benchmarks with reporting support");
         }
     }
+    if (!GetItem(report, "failpoints").IsBool()) {
+        Fail(ErrorKind::kValue, "Invalid benchmark failpoints metadata (expected a boolean)");
+    }
+    const Value& commit_time_mode = GetItem(report, "commit_time_mode");
+    if (!PyEqual(commit_time_mode, S("wall-clock")) && !PyEqual(commit_time_mode, S("constant"))) {
+        Fail(ErrorKind::kValue, "Invalid benchmark commit_time_mode metadata");
+    }
+    const Value& lock_mode = GetItem(report, "chunk_lock_mode");
+    if (!PyEqual(lock_mode, S("serial-mutex")) && !PyEqual(lock_mode, S("shared-mutex"))) {
+        Fail(ErrorKind::kValue, "Invalid benchmark chunk_lock_mode metadata");
+    }
     if (!IsHexDigest(GetItem(report, "benchmark_source_sha256"))) {
         Fail(ErrorKind::kValue, "Invalid benchmark source SHA256");
     }
@@ -471,7 +526,8 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
         Fail(ErrorKind::kValue, "Invalid benchmark chunk geometry");
     }
     const Value rows = GetOr(report, "results", Value::Array());
-    bool complete = Len(rows) == kScenarioNames.size();
+    const auto scenarios = ScenarioNames(profile);
+    bool complete = Len(rows) == scenarios.size();
     if (complete) {
         std::vector<std::string> names;
         bool all_strings = true;
@@ -485,19 +541,35 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
             }
         }
         complete = all_strings;
-        for (const std::string_view scenario : kScenarioNames) {
+        for (const std::string_view scenario : scenarios) {
             complete = complete && std::find(names.begin(), names.end(), scenario) != names.end();
-        }
-        for (const std::string& name : names) {
-            complete = complete && std::find(kScenarioNames.begin(), kScenarioNames.end(), name) != kScenarioNames.end();
         }
     }
     if (!complete) {
         Fail(ErrorKind::kValue, "Benchmark scenario set is incomplete or duplicated");
     }
+    const bool wal_world = IsWalWorldProfile(profile);
+    if (wal_world) {
+        const auto path = GetOr(report, "wal_durability_path");
+        if (!PyEqual(path, S("native-wal")) && !PyEqual(path, S("shared-durability-log")))
+            Fail(ErrorKind::kValue, "Benchmark " + std::string(profile) + " requires wal_durability_path from the spawned table");
+    }
     for (const Value& row : rows.Items()) {
         if (!PyEqual(GetOr(row, "completed_requests"), requests)) {
             Fail(ErrorKind::kValue, "Benchmark request count mismatch");
+        }
+        if (wal_world) {
+            const Value* system = row.Find("system");
+            const Value* flushes = system && system->IsObject() ? system->Find("engine_wal_batch_flushes") : nullptr;
+            if (flushes == nullptr || !flushes->IsInt() || !Greater(*flushes, I(0))) {
+                Fail(ErrorKind::kValue,
+                    "Benchmark " + std::string(profile) + " requires a positive integer system.engine_wal_batch_flushes");
+            }
+            for (const auto metric : {"engine_wal_batch_syncs", "engine_wal_batch_synced_updates"}) {
+                const Value* count = system->Find(metric);
+                if (count == nullptr || !count->IsInt() || !Greater(*count, I(0)))
+                    Fail(ErrorKind::kValue, "Benchmark " + std::string(profile) + " requires a positive integer system." + metric);
+            }
         }
         const Value mix = GetOr(row, "request_mix");
         bool valid_mix = mix.IsObject() && mix.Members().size() == kKinds.size();
@@ -543,6 +615,7 @@ void ValidateRun(const Value& report, const Value& mode, const Value& requests, 
             const Value latency = GetOr(row, "latency_ms", Value::Object());
             PositiveNumber(GetOr(latency, name), std::string(name), true);
         }
+        if (IsWorldTailProfile(profile)) (void)WorldTailMaximum(row, profile);
         const Value per_request = Abs(Sub(GetItem(row, "blocks_per_request"), Div(blocks, requests)));
         if (Greater(per_request, Value::Float(0.0000005001))) {
             Fail(ErrorKind::kValue, "Benchmark blocks/request denominator mismatch");
@@ -582,7 +655,7 @@ Value Summary(const std::vector<Value>& values) {
 
 namespace {
 
-Value SummarizeSide(const Value& samples, std::string_view scenario) {
+Value SummarizeSide(const Value& samples, std::string_view scenario, bool wal_world) {
     std::vector<Value> rows;
     for (const Value& sample : Iterate(samples)) {
         std::optional<Value> found;
@@ -612,6 +685,15 @@ Value SummarizeSide(const Value& samples, std::string_view scenario) {
             values.push_back(GetItem(GetItem(row, "latency_ms"), name));
         }
         result.Set(std::string(name) + "_ms", Summary(values));
+    }
+    if (wal_world) {
+        std::vector<Value> sharing;
+        for (const Value& row : rows) {
+            const auto& system = GetItem(row, "system");
+            sharing.push_back(Div(GetItem(system, "engine_wal_batch_synced_updates"),
+                GetItem(system, "engine_wal_batch_syncs")));
+        }
+        result.Set("wal_changed_writes_per_sync", Summary(sharing));
     }
     Value mix = Value::Object();
     for (const std::string_view kind : kKinds) {
@@ -794,15 +876,16 @@ std::string CanonicalWatch(std::string watch) {
 
 Value SummarizeProfile(const Value& name, const Value& mode, const Value& requests, const Value& clients,
                        const Value& keyspace, const Value& gates, const Value& samples, const Value& budget,
-                       const Value& watch, bool watch_both) {
+                       const Value& watch, bool watch_both, bool commit_time_experiment,
+                       bool gate_shared_durability, bool noise_floor) {
     if (!samples.IsObject()) {
         Fail(ErrorKind::kAttribute, "'" + TypeName(samples) + "' object has no attribute 'items'");
     }
     Value builds = Value::Object();
     std::vector<Value> observations;
     for (const Member& member : samples.Members()) {
-        if (watch_both) {
-            const auto expected_watch = Value::Str(CanonicalWatch(watch.AsString()));
+        if (watch_both || commit_time_experiment) {
+            const auto expected_watch = watch_both ? S(CanonicalWatch(watch.AsString())) : S("");
             for (const auto& sample : member.value.Items()) {
                 if (!PyEqual(GetOr(GetItem(sample, "report"), "watch"), expected_watch))
                     Fail(ErrorKind::kValue, "Subscriber settings do not match the raw benchmark report");
@@ -840,24 +923,93 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
         }
         builds.Set(member.key, std::move(build));
     }
-    for (const std::string_view field : {"chunk_width_blocks", "chunk_height_blocks", "build_type"}) {
+    for (const std::string_view field : kMatchingBuildFields) {
         if (!PyEqual(GetItem(GetItem(builds, "before"), field), GetItem(GetItem(builds, "after"), field))) {
-            Fail(ErrorKind::kValue, "Compared builds must use the same geometry and build type");
+            Fail(ErrorKind::kValue, "Compared builds must use the same " + std::string(field));
+        }
+    }
+    const auto& before_time = GetItem(GetItem(builds, "before"), "commit_time_mode");
+    const auto& after_time = GetItem(GetItem(builds, "after"), "commit_time_mode");
+    if (commit_time_experiment) {
+        const auto& before = GetItem(builds, "before");
+        const auto& after = GetItem(builds, "after");
+        const auto& commit = GetItem(before, "source_commit");
+        if (!commit.IsString() || commit.AsString().empty() || commit.AsString() == "unknown" ||
+            !PyEqual(commit, GetItem(after, "source_commit")) ||
+            !PyEqual(GetItem(before, "source_state"), S("clean")) ||
+            !PyEqual(GetItem(after, "source_state"), S("clean")) ||
+            !PyEqual(GetItem(before, "benchmark_source_sha256"), GetItem(after, "benchmark_source_sha256"))) {
+            Fail(ErrorKind::kValue, "--commit-time-experiment requires matching clean source provenance");
+        }
+        if (!PyEqual(before_time, S("constant")) || !PyEqual(after_time, S("wall-clock"))) {
+            Fail(ErrorKind::kValue, "--commit-time-experiment requires constant before and wall-clock after");
+        }
+    } else if (!PyEqual(before_time, after_time)) {
+        Fail(ErrorKind::kValue, "Compared builds must use the same commit_time_mode");
+    }
+    Value tail;
+    bool tail_passed = true;
+    if (IsWorldTailProfile(name.AsString())) {
+        tail = Value::Object();
+        tail.Set("maximum_budget_ms", I(kWorldMaxLatencyMs));
+        for (const std::string_view side : {"before", "after"}) {
+            std::vector<Value> maxima;
+            for (const auto& sample : GetItem(samples, side).Items()) {
+                const auto& row = GetIndex(GetItem(GetItem(sample, "report"), "results"), 0);
+                maxima.push_back(WorldTailMaximum(row, name.AsString()));
+            }
+            const auto worst = Extreme(maxima, true);
+            if (side == "after" || noise_floor) tail_passed = tail_passed && !Greater(worst, I(kWorldMaxLatencyMs));
+            tail.Set(std::string(side) + "_worst_ms", worst);
         }
     }
     Value results = Value::Array();
     bool any_unknown = false;
     bool any_regression = false;
-    for (const std::string_view scenario : kScenarioNames) {
-        Value before = SummarizeSide(GetItem(samples, "before"), scenario);
-        Value after = SummarizeSide(GetItem(samples, "after"), scenario);
+    const std::string_view profile_name = name.AsString();
+    const bool wal_world = IsWalWorldProfile(profile_name);
+    const bool sharing_gate = gate_shared_durability && profile_name == kWalWorldProfile;
+    const auto uses_path = [&](std::string_view side, std::string_view path) {
+        for (const auto& sample : Iterate(GetItem(samples, side))) {
+            if (!PyEqual(GetOr(GetItem(sample, "report"), "wal_durability_path"), S(std::string(path)))) return false;
+        }
+        return true;
+    };
+    if (profile_name == kWalWorldProfile && !sharing_gate &&
+        !(uses_path("before", "native-wal") && uses_path("after", "native-wal")))
+        Fail(ErrorKind::kValue, "The fsync-wal-world noise control requires native WAL on both sides");
+    if (profile_name == kSharedWalWorldProfile &&
+        !(uses_path("before", "shared-durability-log") && uses_path("after", "shared-durability-log")))
+        Fail(ErrorKind::kValue, "The fsync-wal-world-shared profile requires shared durability on both sides");
+    bool sharing_failed = false;
+    for (const std::string_view scenario : ScenarioNames(profile_name)) {
+        Value before = SummarizeSide(GetItem(samples, "before"), scenario, wal_world);
+        Value after = SummarizeSide(GetItem(samples, "after"), scenario, wal_world);
         const Value change = Mul(I(100), Sub(Div(GetItem(GetItem(after, "throughput_req_s"), "median"),
                                                  GetItem(GetItem(before, "throughput_req_s"), "median")),
                                              I(1)));
         FiniteNumber(change, "ratio-of-medians change");
         Value paired = PairedStatistics(samples, scenario, budget);
         const Value& regression = GetItem(paired, "regression");
-        const std::string verdict = regression.IsNull() ? "insufficient inference"
+        Value targets;
+        if (sharing_gate) {
+            const bool native_baseline = uses_path("before", "native-wal");
+            const bool shared_candidate = uses_path("after", "shared-durability-log");
+            const bool writes = !Less(GetItem(GetItem(after, "wal_changed_writes_per_sync"), "median"), I(4));
+            const bool throughput = !Less(GetItem(paired, "median_ratio"), I(2));
+            const bool p99 = !Greater(GetItem(GetItem(after, "p99_ms"), "median"),
+                GetItem(GetItem(before, "p99_ms"), "median"));
+            sharing_failed = !(native_baseline && shared_candidate && writes && throughput && p99);
+            targets = Value::Object();
+            targets.Set("native_baseline", Value::Bool(native_baseline));
+            targets.Set("shared_durability_candidate", Value::Bool(shared_candidate));
+            targets.Set("at_least_four_writes_per_sync", Value::Bool(writes));
+            targets.Set("at_least_double_throughput", Value::Bool(throughput));
+            targets.Set("p99_no_worse", Value::Bool(p99));
+        }
+        const std::string verdict = sharing_failed ? "OVER BUDGET"
+                                    : !tail.IsNull() ? (tail_passed ? "PASS" : "OVER BUDGET")
+                                    : regression.IsNull() ? "insufficient inference"
                                     : !Truthy(gates)    ? "reported only"
                                     : Truthy(regression) ? "OVER BUDGET"
                                                          : PyStr(GetItem(paired, "decision"));
@@ -870,6 +1022,7 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
         row.Set("after", std::move(after));
         row.Set("change_percent", change);
         row.Set("paired", std::move(paired));
+        if (sharing_gate) row.Set("shared_durability_targets", std::move(targets));
         row.Set("verdict", Value::Str(verdict));
         results.Append(std::move(row));
     }
@@ -905,7 +1058,12 @@ Value SummarizeProfile(const Value& name, const Value& mode, const Value& reques
     profile.Set("load_average_range", std::move(load));
     profile.Set("results", std::move(results));
     profile.Set("samples", samples);
-    profile.Set("passed", any_unknown ? Value() : Value::Bool(!Truthy(gates) || !any_regression));
+    profile.Set("passed", sharing_failed ? Value::Bool(false) :
+        any_unknown ? Value() : Value::Bool(!Truthy(gates) || !any_regression));
+    if (!tail.IsNull()) {
+        profile.Set("tail_latency", std::move(tail));
+        profile.Set("passed", Value::Bool(tail_passed));
+    }
     return profile;
 }
 
@@ -1039,7 +1197,8 @@ Value ReadNoiseReference(const std::string& filename, const std::string& window_
                 }
                 ValidateRun(GetItem(sample, "report"), GetItem(profile, "durability_mode"),
                             GetItem(profile, "requests_per_run"), GetItem(profile, "clients"),
-                            GetItem(profile, "keyspace_blocks_per_axis"), Value::Int(BigInt(1336) + pair.AsInt()));
+                            GetItem(profile, "keyspace_blocks_per_axis"), Value::Int(BigInt(1336) + pair.AsInt()),
+                            GetItem(profile, "name").AsString());
                 if (!IsHexDigest(GetItem(sample, "binary_sha256"))) {
                     Fail(ErrorKind::kValue, "Invalid noise binary SHA256");
                 }
@@ -1061,7 +1220,7 @@ Value ReadNoiseReference(const std::string& filename, const std::string& window_
             GetItem(profile, "name"), GetItem(profile, "durability_mode"), GetItem(profile, "requests_per_run"),
             GetItem(profile, "clients"), GetItem(profile, "keyspace_blocks_per_axis"), GetItem(profile, "gates"),
             GetItem(profile, "samples"), GetItem(profile, "budget_percent"), GetItem(profile, "watch_after"),
-            !GetItem(profile, "watch_before").IsNull());
+            !GetItem(profile, "watch_before").IsNull(), false, /*gate_shared_durability=*/false, /*noise_floor=*/true);
         if (!SameProfile(recomputed, profile)) {
             Fail(ErrorKind::kValue, "Noise reference summaries/provenance do not match raw samples");
         }
@@ -1158,10 +1317,17 @@ std::string RenderMarkdown(const Value& report) {
                         PyStr(GetItem(profile, "keyspace_blocks_per_axis")) + " blocks/axis; " +
                         PyStr(GetItem(profile, "runs_per_build")) +
                         " alternating runs/build; load average ranges (1/5/15 min) " + load + ".");
-        lines.push_back(Truthy(GetItem(profile, "gates"))
-                            ? "Gate: paired upper95% ratio CI below1\xE2\x88\x92" +
-                                  PyStr(GetItem(profile, "budget_percent")) + "/100"
-                            : std::string("Gate: reported only (does not affect exit status)."));
+        if (const auto* tail = profile.Find("tail_latency")) {
+            lines.push_back("Maximum request latency budget " + PyStr(GetItem(*tail, "maximum_budget_ms")) +
+                " ms. Worst before " + FormatNumber(GetItem(*tail, "before_worst_ms"), ".3f") +
+                " ms, worst after " + FormatNumber(GetItem(*tail, "after_worst_ms"), ".3f") + " ms. " +
+                (Truthy(GetItem(profile, "passed")) ? "PASS." : "OVER BUDGET."));
+        } else {
+            lines.push_back(Truthy(GetItem(profile, "gates"))
+                                ? "Gate: paired upper95% ratio CI below1\xE2\x88\x92" +
+                                      PyStr(GetItem(profile, "budget_percent")) + "/100"
+                                : std::string("Gate: reported only (does not affect exit status)."));
+        }
         lines.push_back("WATCH before: " + OrUnavailable(GetItem(profile, "watch_before"), "none") +
                         "; after: " + OrUnavailable(GetItem(profile, "watch_after"), "none") + ".");
         const Value& builds = GetItem(profile, "builds");
@@ -1173,11 +1339,26 @@ std::string RenderMarkdown(const Value& report) {
             lines.push_back(Capitalize(member.key) + ": `" + PyStr(GetItem(build, "source_commit")) + "` (" +
                             PyStr(GetItem(build, "source_state")) + "), " + PyStr(GetItem(build, "build_type")) +
                             "; chunk " + PyStr(GetItem(build, "chunk_width_blocks")) + "x" +
-                            PyStr(GetItem(build, "chunk_height_blocks")) + "; binary SHA256 `" +
+                            PyStr(GetItem(build, "chunk_height_blocks")) + "; locks " +
+                            PyStr(GetItem(build, "chunk_lock_mode")) + "; failpoints " +
+                            (GetItem(build, "failpoints").AsBool() ? "on" : "off") + "; commit time " +
+                            PyStr(GetItem(build, "commit_time_mode")) + "; binary SHA256 `" +
                             PyStr(GetItem(build, "binary_sha256")) + "`; benchmark source SHA256 `" +
                             PyStr(GetItem(build, "benchmark_source_sha256")) + "`.");
         }
         lines.push_back("");
+        if (IsWalWorldProfile(GetItem(profile, "name").AsString())) {
+            const auto& row = GetIndex(GetItem(profile, "results"), 0);
+            const auto& before = GetItem(row, "before");
+            const auto& after = GetItem(row, "after");
+            lines.push_back("Changed writes per durability sync, before / after. " +
+                Metric(GetItem(before, "wal_changed_writes_per_sync"), 3) + " / " +
+                Metric(GetItem(after, "wal_changed_writes_per_sync"), 3) + ".");
+            if (row.Find("shared_durability_targets"))
+                lines.push_back("The comparison requires native WAL before, shared durability after, at least four changed "
+                    "writes per durability sync, twice the requests/s and p99 no worse.");
+            lines.push_back("");
+        }
         lines.push_back(
             "| Scenario / request | Actual mix before / after (%) | Blocks/request before / after | Before req/s | "
             "After req/s | Before blocks/s | After blocks/s | Before p50 ms | After p50 ms | Before p99 ms | After p99 "
@@ -1678,13 +1859,15 @@ std::optional<std::int64_t> ParseIsoTime(const std::string& text) {
 
 Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
     const std::string bench = AbsolutePath(PathJoin(request.build_dir, BenchBinaryName()));
+    const bool wal_world = IsWalWorldProfile(request.profile);
     std::vector<std::string> command = {bench,
                                         "--server-mode",
                                         "spawn",
                                         "--port",
                                         std::to_string(environment.free_port()),
                                         "--tests",
-                                        std::string(kScenarios),
+                                        std::string((wal_world || IsWorldTailProfile(request.profile))
+                                            ? kScenarioNames.front() : kScenarios),
                                         "--requests",
                                         std::to_string(request.requests),
                                         "--clients",
@@ -1703,6 +1886,10 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
                                         "error",
                                         "--output",
                                         "json"};
+    if (request.native_wal) command.push_back("--no-shared-durability-log");
+    else if (wal_world) command.push_back("--shared-durability-log");
+    if (wal_world || IsWorldTailProfile(request.profile)) command.push_back("--system-stats");
+    if (IsWorldTailProfile(request.profile)) command.push_back("--report-cpu");
     if (request.watch && !request.watch->empty()) {
         command.push_back("--watch");
         command.push_back(*request.watch);
@@ -1744,7 +1931,7 @@ Value RunOnce(const RunRequest& request, const RunEnvironment& environment) {
     }
     Value parsed = ParseJson(std::string_view(out).substr(brace));
     ValidateRun(parsed, S(request.mode), I(request.requests), I(request.clients), I(request.keyspace),
-                I(request.seed));
+                I(request.seed), request.profile);
     Value sample = Value::Object();
     sample.Set("command", std::move(command_value));
     sample.Set("binary_sha256", Value::Str(binary_hash));
@@ -1775,12 +1962,16 @@ constexpr std::string_view kHelp =
     "\n"
     "Compare two builds with self-contained hot-path budget tables.\n"
     "\n"
-    "Alternate builds for 15 runs per profile by default. The relaxed profile gates\n"
-    "the upper 95% paired-bootstrap median-ratio bound at a 5% drop; fsync-wal is\n"
-    "reported only. Use --noise-floor with the same binary twice at the start of each\n"
-    "window; source comparisons require that completed --noise-reference and\n"
-    "--window-id. Rebuild both benchmarks with block-count and build-provenance\n"
-    "reporting before comparing them. Each benchmark process's stdout, stderr, exit\n"
+    "Alternate builds for 15 runs per profile by default. The paired throughput gate\n"
+    "uses the upper 95% bootstrap median-ratio bound and a 5% budget by default.\n"
+    "The fsync-wal-world-shared profile gates two builds using shared durability.\n"
+    "The fsync-wal-world comparison runs native WAL before and shared durability after\n"
+    "with targets of four changed writes per sync, twice the requests/s and p99 no worse.\n"
+    "The fsync-wal profile is reported only. Use --noise-floor with\n"
+    "the same binary twice at the start of each window. Source comparisons require\n"
+    "that completed --noise-reference and --window-id. Rebuild both benchmarks\n"
+    "with block-count and build-provenance reporting before comparing them.\n"
+    "Each benchmark process's stdout, stderr, exit\n"
     "status and UTC start/end are saved before parsing, in FILE.runs/ next to the\n"
     "--json FILE or in a new directory under the temporary directory.\n"
     "See CONTRIBUTING.md, \"Hot-path budgets\".\n"
@@ -1795,11 +1986,15 @@ constexpr std::string_view kHelp =
     "  -h, --help            show this help message and exit\n"
     "  --runs RUNS           alternating runs per build (default 15)\n"
     "  --budget BUDGET       paired CI regression threshold (default 5%)\n"
-    "  --profiles PROFILES\n"
+    "  --profiles PROFILES   relaxed,fsync-wal by default. The fsync-wal-world,\n"
+    "                        fsync-wal-world-shared, relaxed-world-tail and\n"
+    "                        relaxed-world-sustained profiles use 16 clients and system stats\n"
     "  --watch WATCH         attach a WATCH only to the after build (table name)\n"
     "  --watch-both WATCH    attach TABLE[:N][:slots] watches to both builds\n"
     "  --json [FILE]         write full artifact JSON; omit FILE for stdout\n"
     "  --markdown [FILE]     write pasteable Markdown; omit FILE for stdout\n"
+    "  --commit-time-experiment\n"
+    "                        compare constant before and wall-clock after from the same clean source\n"
     "  --noise-floor         same-binary window-start calibration without older reference\n"
     "  --window-id WINDOW_ID\n"
     "                        measurement window identity shared by its control and comparisons\n"
@@ -1819,6 +2014,7 @@ struct Options {
     std::optional<std::string> json;
     std::optional<std::string> markdown;
     bool noise_floor = false;
+    bool commit_time_experiment = false;
     std::optional<std::string> window_id;
     std::optional<std::string> noise_reference;
     BigInt relaxed_concurrency = BigInt(4);
@@ -1832,7 +2028,7 @@ struct OptionSpec {
     Arity arity;
 };
 
-constexpr std::array<OptionSpec, 12> kOptionSpecs = {{
+constexpr std::array<OptionSpec, 13> kOptionSpecs = {{
     {"--help", Arity::kHelp},
     {"--runs", Arity::kOne},
     {"--budget", Arity::kOne},
@@ -1842,6 +2038,7 @@ constexpr std::array<OptionSpec, 12> kOptionSpecs = {{
     {"--json", Arity::kOptional},
     {"--markdown", Arity::kOptional},
     {"--noise-floor", Arity::kFlag},
+    {"--commit-time-experiment", Arity::kFlag},
     {"--window-id", Arity::kOne},
     {"--noise-reference", Arity::kOne},
     {"--relaxed-concurrency", Arity::kOne},
@@ -2140,7 +2337,8 @@ Options ParseOptions(const std::vector<std::string>& args) {
                     throw UsageError{"argument " + option + ": ignored explicit argument " +
                                      PyRepr(Value::Str(*explicit_value))};
                 }
-                options.noise_floor = true;
+                if (option == "--commit-time-experiment") options.commit_time_experiment = true;
+                else options.noise_floor = true;
                 break;
             case Arity::kOne:
                 if (explicit_value) {
@@ -2273,6 +2471,12 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
     }
     const bool watch_both = options.watch_both.has_value();
     if (watch_both) options.watch = options.watch_both;
+    if (options.noise_floor && options.commit_time_experiment) {
+        return usage_error("--commit-time-experiment cannot be used with --noise-floor");
+    }
+    if (options.commit_time_experiment && options.watch && !watch_both) {
+        return usage_error("--commit-time-experiment requires symmetric WATCH settings; use --watch-both");
+    }
     const bool watch_set = options.watch && !options.watch->empty();
     const bool reference_set = options.noise_reference && !options.noise_reference->empty();
     if (StripText(*options.window_id).empty() || (options.noise_floor && ((watch_set && !watch_both) || reference_set))) {
@@ -2336,7 +2540,8 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
         Value report = Value::Object();
         report.Set("schema_version", I(2));
         report.Set("window_id", Value::Str(*options.window_id));
-        report.Set("measurement_kind", S(options.noise_floor ? "noise-floor" : "source-comparison"));
+        report.Set("measurement_kind", S(options.noise_floor ? "noise-floor" :
+            options.commit_time_experiment ? "commit-time-experiment" : "source-comparison"));
         report.Set("paired_method", BootstrapMethod());
         report.Set("noise_reference", std::move(reference));
         report.Set("started_utc", Value::Str(IsoUtc(started)));
@@ -2368,6 +2573,8 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
                     request.clients = profile.clients;
                     request.keyspace = profile.keyspace;
                     request.seed = 1337 + run;
+                    request.profile = profile.name;
+                    request.native_wal = profile.name == kWalWorldProfile && (side == "before" || options.noise_floor);
                     if (side == "after" || watch_both) {
                         request.watch = options.watch;
                     }
@@ -2382,7 +2589,9 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
             report.Find("profiles")->Append(SummarizeProfile(S(profile.name), S(profile.mode), I(profile.requests),
                                                              I(profile.clients), I(profile.keyspace),
                                                              Value::Bool(profile.gates), samples,
-                                                             Value::Float(options.budget), watch, watch_both));
+                                                             Value::Float(options.budget), watch, watch_both,
+                                                             options.commit_time_experiment, !options.noise_floor,
+                                                             options.noise_floor));
         }
         if (options.noise_floor) {
             std::vector<std::string_view> fields(kBuildFields.begin(), kBuildFields.end());
@@ -2398,13 +2607,13 @@ int Main(const std::vector<std::string>& args, const Hooks& hooks, std::ostream&
         }
         report.Set("finished_utc", Value::Str(IsoUtc(hooks.now_micros())));
         bool unknown = false;
-        bool all_passed = true;
+        bool failed = false;
         for (const Value& profile : report.Find("profiles")->Items()) {
             const Value& passed = GetItem(profile, "passed");
             unknown = unknown || passed.IsNull();
-            all_passed = all_passed && Truthy(passed);
+            failed = failed || (passed.IsBool() && !passed.AsBool());
         }
-        report.Set("passed", unknown ? Value() : Value::Bool(all_passed));
+        report.Set("passed", failed ? Value::Bool(false) : unknown ? Value() : Value::Bool(true));
         std::vector<std::pair<std::string, std::string>> outputs;
         if (options.json) {
             outputs.emplace_back(*options.json, DumpJson(report) + "\n");

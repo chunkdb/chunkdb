@@ -1,0 +1,1 @@
+- Document measured one-chunk coordinate lookup costs and how to isolate bucket depth and query hashing (#324)

@@ -1,3 +1,5 @@
+#include "bench_args.hpp"
+#include "bench_statistics.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/logging.hpp"
 
@@ -7,7 +9,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -18,16 +19,6 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-
-std::size_t Positive(const std::string& text) {
-    std::size_t used = 0U;
-    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
-        throw std::invalid_argument("expected a positive integer");
-    const auto number = std::stoull(text, &used);
-    if (used != text.size() || number == 0U || number > std::numeric_limits<std::size_t>::max())
-        throw std::invalid_argument("expected a positive integer");
-    return static_cast<std::size_t>(number);
-}
 
 bool Switch(const std::string& text) {
     if (text == "on") return true;
@@ -79,13 +70,6 @@ double TimedBarrier(chunkdb::TableCatalog& catalog) {
     return Milliseconds(Clock::now() - started);
 }
 
-// Nearest-rank percentile of a non-empty sample.
-double Percentile(std::vector<double> samples, double fraction) {
-    std::sort(samples.begin(), samples.end());
-    const auto rank = static_cast<std::size_t>(fraction * static_cast<double>(samples.size()) + 0.999999);
-    return samples[std::clamp<std::size_t>(rank, 1U, samples.size()) - 1U];
-}
-
 void PrintStat(const char* name, const std::optional<ProcessStats>& stats, std::uint64_t ProcessStats::*field) {
     std::cout << ",\"" << name << "\":";
     if (stats) std::cout << (*stats).*field; else std::cout << "null";
@@ -103,10 +87,11 @@ CheckpointCounts Checkpoints(const std::vector<std::shared_ptr<chunkdb::Table>>&
     return counts;
 }
 
-void PrintSamples(const char* name, const std::vector<double>& samples) {
-    std::cout << ",\"" << name << "_p50\":" << Percentile(samples, 0.50)
-        << ",\"" << name << "_p99\":" << Percentile(samples, 0.99)
-        << ",\"" << name << "_max\":" << Percentile(samples, 1.0);
+void PrintSamples(const char* name, std::vector<double> samples) {
+    std::sort(samples.begin(), samples.end());
+    std::cout << ",\"" << name << "_p50\":" << chunkdb::bench::PercentileFromSorted(samples, 50.0)
+        << ",\"" << name << "_p99\":" << chunkdb::bench::PercentileFromSorted(samples, 99.0)
+        << ",\"" << name << "_max\":" << chunkdb::bench::PercentileFromSorted(samples, 100.0);
 }
 
 struct Options {
@@ -190,10 +175,10 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::invalid_argument("missing option value");
             const std::string value(argv[++i]);
             if (option == "--data-dir") directory = value;
-            else if (option == "--tables") counts = {Positive(value)};
-            else if (option == "--requests") options.requests = Positive(value);
-            else if (option == "--flushes") options.flushes = Positive(value);
-            else if (option == "--maintenance-workers") options.workers = Positive(value);
+            else if (option == "--tables") counts = {chunkdb::bench::ParseSize(value, option.c_str())};
+            else if (option == "--requests") options.requests = chunkdb::bench::ParseSize(value, option.c_str());
+            else if (option == "--flushes") options.flushes = chunkdb::bench::ParseSize(value, option.c_str());
+            else if (option == "--maintenance-workers") options.workers = chunkdb::bench::ParseSize(value, option.c_str());
             else if (option == "--background-maintenance") options.background_maintenance = Switch(value);
             else throw std::invalid_argument("unknown option: " + option);
         }

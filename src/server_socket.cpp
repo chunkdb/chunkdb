@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -25,7 +26,7 @@ namespace chunkdb {
 namespace server_detail {
 
 std::atomic<std::size_t> g_test_send_timeout_config_failures{0};
-std::atomic<std::size_t> g_test_recv_timeout_config_failures{0};
+std::atomic<std::size_t> g_test_nonblocking_config_failures{0};
 std::atomic<std::uint64_t> g_test_recv_timeout_config_calls{0};
 
 bool ConsumeTestFailureBudget(std::atomic<std::size_t>* counter) {
@@ -61,14 +62,6 @@ std::string FormatSocketError(int code) {
 #endif
 }
 
-bool IsSocketTimeoutError(int code) {
-#ifdef _WIN32
-    return code == WSAETIMEDOUT || code == WSAEWOULDBLOCK;
-#else
-    return code == EAGAIN || code == EWOULDBLOCK;
-#endif
-}
-
 bool IsSocketInterruptedError(int code) {
 #ifdef _WIN32
     return code == WSAEINTR;
@@ -86,40 +79,15 @@ bool IsSocketPeerCloseError(int code) {
 #endif
 }
 
-ConnectionTermination MakeSocketTermination(
-    std::string_view phase,
-    int socket_error_code,
-    bool log_peer_close) {
-    ConnectionTermination termination;
-    termination.phase = std::string(phase);
-    termination.error = FormatSocketError(socket_error_code);
-    termination.should_log = true;
-    if (IsSocketTimeoutError(socket_error_code)) {
-        termination.reason = "timeout";
-        return termination;
-    }
-    if (IsSocketPeerCloseError(socket_error_code)) {
-        termination.reason = "peer_close";
-        termination.should_log = log_peer_close;
-        return termination;
-    }
-    termination.reason = "socket_error";
-    return termination;
-}
-
-void LogConnectionTermination(const ConnectionTermination& termination) {
-    if (!termination.should_log) {
-        return;
-    }
-    LogMessage(
-        LogLevel::kWarn,
-        LogComponent::kServer,
-        "connection terminated",
-        {
-            {"phase", termination.phase},
-            {"reason", termination.reason},
-            {"error", termination.error.empty() ? "unknown" : termination.error},
+void DeferWriteDeadlineTermination(std::size_t written, std::size_t size) noexcept {
+    try {
+        const auto termination = MakeWriteDeadlineTermination(written, size);
+        DeferLogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
+            {"phase", termination.phase}, {"reason", termination.reason}, {"error", termination.error},
         });
+    } catch (const std::bad_alloc&) {
+        // A diagnostic must not interfere with cleanup already queued.
+    }
 }
 
 ConnectionTermination MakePhaseDeadlineTermination(
@@ -131,6 +99,11 @@ ConnectionTermination MakePhaseDeadlineTermination(
     termination.reason = "timeout";
     termination.error = std::string(detail);
     return termination;
+}
+
+ConnectionTermination MakeWriteDeadlineTermination(std::size_t written, std::size_t size) {
+    return MakePhaseDeadlineTermination("write", "reply progress deadline exceeded after " +
+        std::to_string(written) + " of " + std::to_string(size) + " bytes in the current reply buffer");
 }
 
 void CloseSocket(SocketHandle socket_fd) {
@@ -211,13 +184,6 @@ bool SocketTimeoutFailureIsPeerClose(SocketHandle socket_fd, int socket_error_co
     const auto result = recv(socket_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
 #endif
     return result == 0 || (result < 0 && IsSocketPeerCloseError(CurrentSocketErrorCode()));
-}
-
-bool PendingClientExpired(
-    std::chrono::steady_clock::time_point accepted_at,
-    std::chrono::steady_clock::time_point now,
-    std::size_t timeout_ms) {
-    return now - accepted_at >= std::chrono::milliseconds(timeout_ms);
 }
 
 std::string SocketErrorText() {
@@ -416,6 +382,20 @@ SocketWaitResult WaitForSocketReady(
     return SocketWaitResult::kError;
 }
 
+bool AcceptBackoff::OnError(int code, std::string_view message) {
+    if (IsSocketInterruptedError(code)) return false;
+#ifdef _WIN32
+    if (code == WSAEWOULDBLOCK || code == WSAECONNRESET) return false;
+#else
+    if (code == EAGAIN || code == EWOULDBLOCK || code == ECONNABORTED) return false;
+#endif
+    if (until_ == Clock::time_point::min()) {
+        LogMessage(LogLevel::kWarn, LogComponent::kServer, message, {{"error", FormatSocketError(code)}});
+    }
+    until_ = Clock::now() + kDelay;
+    return true;
+}
+
 SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port) {
     struct addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));
@@ -445,15 +425,17 @@ SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port) {
             continue;
         }
 
-        int reuse = 1;
 #ifdef _WIN32
-        setsockopt(
-            listen_socket,
-            SOL_SOCKET,
-            SO_REUSEADDR,
-            reinterpret_cast<const char*>(&reuse),
-            sizeof(reuse));
+        const int exclusive = 1;
+        if (setsockopt(listen_socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0) {
+            const int code = CurrentSocketErrorCode();
+            CloseSocket(listen_socket);
+            freeaddrinfo(result);
+            throw std::runtime_error("cannot set SO_EXCLUSIVEADDRUSE on the listener: " + FormatSocketError(code));
+        }
 #else
+        const int reuse = 1;
         setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
 
@@ -487,6 +469,20 @@ SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port) {
     }
 
     return listen_socket;
+}
+
+std::uint16_t ListenSocketPort(SocketHandle socket_fd) {
+    sockaddr_storage address{};
+#ifdef _WIN32
+    int length = static_cast<int>(sizeof(address));
+#else
+    socklen_t length = static_cast<socklen_t>(sizeof(address));
+#endif
+    if (getsockname(socket_fd, reinterpret_cast<sockaddr*>(&address), &length) != 0)
+        throw std::runtime_error("cannot read the listener port: " + FormatSocketError(CurrentSocketErrorCode()));
+    if (address.ss_family == AF_INET) return ntohs(reinterpret_cast<const sockaddr_in*>(&address)->sin_port);
+    if (address.ss_family == AF_INET6) return ntohs(reinterpret_cast<const sockaddr_in6*>(&address)->sin6_port);
+    throw std::runtime_error("cannot read the listener port: address family " + std::to_string(address.ss_family));
 }
 
 }  // namespace server_detail

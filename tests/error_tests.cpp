@@ -155,7 +155,7 @@ int main() {
         // Other protocol versions are refused and the connection closes.
         for (const char* other : {"HELLO 2", "HELLO 4", "HELLO", "HELLO 2 TABLE default"}) {
             chunkdb::SessionState hello;
-            assert(engine.Execute(hello, std::string(other) + "\r\n") == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+            assert(engine.Execute(hello, std::string(other) + "\r\n") == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
             assert(hello.close_after_reply && !hello.greeted);
         }
 
@@ -169,16 +169,16 @@ int main() {
                               "CHUNKSCAN", "USE default", "INFO", "TABLEINFO default", "WALFLUSH", "QUIT"};
         for (const char* command : removed) {
             chunkdb::SessionState early;
-            assert(engine.Execute(early, std::string(command) + "\r\n") == "-ERR PROTOCOL reason=protocol expected HELLO 3\r\n");
+            assert(engine.Execute(early, std::string(command) + "\r\n") == "-ERR PROTOCOL reason=hello_required expected HELLO 3\r\n");
             assert(early.close_after_reply);
         }
         // AUTH now continues HELLO 3 USER; alone it closes the connection.
         {
             chunkdb::SessionState early;
-            assert(engine.Execute(early, "AUTH x\r\n") == "-ERR PROTOCOL reason=protocol AUTH follows HELLO 3 USER <name> $1\r\n");
+            assert(engine.Execute(early, "AUTH x\r\n") == "-ERR PROTOCOL reason=auth_without_hello AUTH follows HELLO 3 USER <name> $1\r\n");
             assert(early.close_after_reply);
         }
-        assert(engine.Execute(session, "hello 3\r\n").rfind("%14\r\n", 0) == 0);
+        assert(engine.Execute(session, "hello 3\r\n").rfind("%15\r\n", 0) == 0);
         for (const char* command : removed) {
             // GET and SET remain known verbs, but their old grammar is invalid.
             const bool known_verb = std::string_view(command) == "GET 1 2" ||
@@ -200,7 +200,7 @@ int main() {
         assert(err("SET BLOCK 1 2 IN default nope = b'1111'", "INVALID_ARGUMENT"));
         assert(err("SET BLOCK 1 2 IN nope bits = b'1111'", "NO_TABLE"));
         assert(err("SET BLOCK 1 2 IN default bits = b'1111' IF", "SYNTAX"));
-        assert(err("SET BLOCK 1 2 IN default bits = b'1111' IF 1", "SYNTAX"));
+        assert(err("SET BLOCK 1 2 IN default bits = b'1111' IF 1", "INVALID_ARGUMENT"));
         assert(err("SET BLOCK 1 2 IN default bits = b'1111' IF VERSION x", "SYNTAX"));
         // A parameter frame of the wrong size, or with bits past the width.
         assert(err("SET BLOCK 1 2 IN default bits = $1", "INVALID_ARGUMENT", Parameters{std::string(2, '\x01')}));
@@ -303,38 +303,38 @@ int main() {
         assert(chunk_of(0, 0) == std::string("\xff\xff", 2) + payload);
         (void)engine.Execute(session, "GET BLOCK 3 3 FROM default\r\n");
 
-        // Store counters, summed over the tables.
+        // Store counters, per table.
         const std::string metrics_payload =
             ExtractBulkPayload(engine.Execute(session, "SHOW METRICS\r\n"));
         const auto metrics = ParseMetrics(metrics_payload);
 
         assert(metrics.contains("chunkdb_loaded_chunks"));
-        assert(metrics.contains("chunkdb_evictions_total"));
-        assert(metrics.contains("chunkdb_checkpoints_total"));
-        assert(metrics.contains("chunkdb_wal_batch_flushes_total"));
-        assert(metrics.contains("chunkdb_unique_loaded_chunks_total"));
-        assert(metrics.contains("chunkdb_open_wal_streams"));
+        assert(metrics.contains("chunkdb_evictions_total{table=\"default\"}"));
+        assert(metrics.contains("chunkdb_checkpoints_total{table=\"default\"}"));
+        assert(metrics.contains("chunkdb_wal_batch_flushes_total{table=\"default\"}"));
+        assert(metrics.contains("chunkdb_unique_loaded_chunks_total{table=\"default\"}"));
+        assert(metrics.contains("chunkdb_open_wal_streams{table=\"default\"}"));
         for (const char* eviction :
-             {"chunkdb_eviction_snapshot_builds_total", "chunkdb_eviction_probes_total",
-              "chunkdb_eviction_no_progress_cycles_total", "chunkdb_eviction_forced_wal_flushes_with_data_total",
-              "chunkdb_eviction_forced_wal_flushes_empty_batch_total"}) {
+             {"chunkdb_eviction_snapshot_builds_total{table=\"default\"}", "chunkdb_eviction_probes_total{table=\"default\"}",
+              "chunkdb_eviction_no_progress_cycles_total{table=\"default\"}", "chunkdb_eviction_forced_wal_flushes_with_data_total{table=\"default\"}",
+              "chunkdb_eviction_forced_wal_flushes_empty_batch_total{table=\"default\"}"}) {
             assert(metrics.contains(eviction));
             (void)std::stoull(metrics.at(eviction));
         }
 
         assert(std::stoull(metrics.at("chunkdb_loaded_chunks")) >= 1U);
-        (void)std::stoull(metrics.at("chunkdb_evictions_total"));
-        (void)std::stoull(metrics.at("chunkdb_checkpoints_total"));
-        (void)std::stoull(metrics.at("chunkdb_wal_batch_flushes_total"));
-        assert(std::stoull(metrics.at("chunkdb_unique_loaded_chunks_total")) >= 1U);
-        (void)std::stoull(metrics.at("chunkdb_open_wal_streams"));
+        (void)std::stoull(metrics.at("chunkdb_evictions_total{table=\"default\"}"));
+        (void)std::stoull(metrics.at("chunkdb_checkpoints_total{table=\"default\"}"));
+        (void)std::stoull(metrics.at("chunkdb_wal_batch_flushes_total{table=\"default\"}"));
+        assert(std::stoull(metrics.at("chunkdb_unique_loaded_chunks_total{table=\"default\"}")) >= 1U);
+        (void)std::stoull(metrics.at("chunkdb_open_wal_streams{table=\"default\"}"));
     }
 
     RemoveAllWithRetry(data_dir);
 
     // A write whose failed append cannot be repaired may be replayed after a
     // restart: the reply says the outcome is unknown, not just "internal".
-    {
+    for (const bool shared_log : {false, true}) {
         const auto dir = TempDataDir();
         chunkdb::StoreConfig config{
             .geometry = {
@@ -348,26 +348,30 @@ int main() {
             .durability_mode = chunkdb::DurabilityMode::kFsyncWal,
         };
         {
-            auto catalog = std::make_shared<chunkdb::TableCatalog>(chunkdb::CatalogConfigFromStoreConfig(config));
+            auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
+            catalog_config.shared_durability_log_for_new_tables = shared_log;
+            auto catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
             (void)chunkdb::test::CreateBitsTable(*catalog, config.geometry);
             chunkdb::CommandEngine engine(
                 chunkdb::EngineConfig{.require_auth = false, .max_auth_failures = 3}, catalog);
             chunkdb::SessionState session;
-            assert(engine.Execute(session, "HELLO 3\r\n").rfind("%14\r\n", 0) == 0);
+            assert(engine.Execute(session, "HELLO 3\r\n").rfind("%15\r\n", 0) == 0);
             assert(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'0001'\r\n").rfind(":", 0) == 0);
+            const auto* sync_failure = shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+                "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE";
 #ifdef _WIN32
-            _putenv_s("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+            _putenv_s(sync_failure, "1");
             _putenv_s("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
 #else
-            setenv("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1", 1);
+            setenv(sync_failure, "1", 1);
             setenv("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1", 1);
 #endif
             const auto reply = engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'0010'\r\n");
 #ifdef _WIN32
-            _putenv_s("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "");
+            _putenv_s(sync_failure, "");
             _putenv_s("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "");
 #else
-            unsetenv("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
+            unsetenv(sync_failure);
             unsetenv("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE");
 #endif
             assert(reply.rfind("-ERR OUTCOME_UNKNOWN stage=wal_append_repair reason=outcome_unknown write outcome unknown", 0) == 0);

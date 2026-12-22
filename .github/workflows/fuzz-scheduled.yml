@@ -20,7 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [cql, request, chunk_form, wal, image, manifest, slots, migrations, backup]
+        target: [cql, request, chunk_form, wal, image, manifest, slots, migrations, backup,
+                 users, index_manifest, txn_intent, wal_archive, coordinate_index, commit_group, commit_owner, replication]
     steps:
       - uses: actions/checkout@v5
       - name: Install Clang

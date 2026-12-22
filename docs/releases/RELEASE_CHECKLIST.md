@@ -42,17 +42,18 @@ Reference:
 Suggested commands:
 
 ```bash
-cmake -S . -B build-release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
-cmake --build build-release --parallel
-cpack --config build-release/CPackConfig.cmake -B build-release/packages
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WITH_TLS=OFF
+cmake --build build-release --config Release --parallel
+cpack --config build-release/CPackConfig.cmake -C Release -B build-release/packages
 scripts/release/generate_checksums.sh build-release/packages
 ```
 
 ## 4) Documentation Consistency
 
+- [ ] `scripts/release/gather-changelog.sh` has moved every `changelog.d/` fragment into `CHANGELOG.md`, and the `## Unreleased` heading carries the version and date
 - [ ] CLI uses module `github.com/chunkdb/chunk-cli/v2` and tag `v2.0.0` exists before the server 2.0 release is announced
 
-- [ ] `README.md` support matrix matches current platform claims
+- [ ] The installation and compatibility pages match the supported platforms
 - [ ] `docs/KNOWN_LIMITATIONS.md` includes current caveats
 - [ ] `docs/DURABILITY_CONTRACT.md` aligned with code/tests
 
@@ -70,8 +71,8 @@ release.
 
 `release-binaries.yml` runs only on a pushed `v*` tag and attaches archives and
 SHA256 sidecars to that tag's GitHub release after all four builds succeed.
-Each archive contains `chunkdb_server`, `chunkdb_verify`, `chunkdb_restore`, `chunkdb_admin`, the
-license and server help; Windows files have `.exe` suffixes.
+Each archive contains `chunkdb_server`, `chunkdb_verify`, `chunkdb_restore`, `chunkdb_admin`, `chunkdb_exporter`, the
+license, server help, and documentation under `share/doc/chunk`. Windows binaries have `.exe` suffixes.
 The targets are Linux x86-64/arm64 (Ubuntu 22.04 or later), macOS arm64 (macOS 14
 or later) and Windows x86-64 (MSYS2 UCRT64, Windows 10 or later).
 OpenSSL is linked statically; Windows also links the compiler runtime statically.
@@ -82,11 +83,13 @@ Build success alone does not establish archive compatibility.
 
 ## Docker release image
 
-- [ ] Source/runtime version and the intended `v*` tag agree before tagging; check the CMake project version before the 2.0 release.
+- [ ] `project(VERSION)` in `CMakeLists.txt` equals the tag without `v`; the release workflow's `version-gate` job (`scripts/release/check_tag_version.sh`) refuses any other tag before it builds or publishes anything.
 - [ ] The Docker quick-start PR job passes the commands extracted from `docs/QUICK_START.md`.
-- [ ] After all binary builds pass, the release workflow publishes `ghcr.io/chunkdb/chunkdb:<version>` (the tag without `v`) and `:latest` using `GITHUB_TOKEN` with job-scoped `packages: write`.
-- [ ] Both tags contain `linux/amd64` and `linux/arm64`; check with `docker buildx imagetools inspect ghcr.io/chunkdb/chunkdb:2.0.0`.
-- [ ] On the first publication, set the GHCR package visibility to public and verify an anonymous pull of the version tag.
+- [ ] After all binary builds pass, the release workflow publishes `ghcr.io/chunkdb/chunkdb:<version>` (the tag without `v`) using `GITHUB_TOKEN` with job-scoped `packages: write`, runs `docs/QUICK_START.md` against it on a fresh runner, and only then points `:<major>` and `:latest` at it and creates the GitHub release.
+- [ ] If the quick-start job fails, `:<major>`, `:latest` and the GitHub release stay unchanged; fix the cause and re-run the failed jobs.
+- [ ] All three tags contain `linux/amd64` and `linux/arm64`; check with `docker buildx imagetools inspect ghcr.io/chunkdb/chunkdb:2.0.0`.
+- [ ] The version image carries the `org.opencontainers.image.*` labels; check with `docker image inspect --format '{{json .Config.Labels}}' ghcr.io/chunkdb/chunkdb:2.0.0`.
+- [ ] On the first publication, set the GHCR package visibility to public and verify an anonymous pull of the version tag; the quick-start job pulls without logging in, so re-run it after the change.
 - [ ] Pull the published version and run the quick-start checker with the matching CLI; check health, generated login, reads and offline password reset.
 
 The tag workflow publishes images only for a pushed `v*` tag. Local image builds and PR checks do not publish to GHCR.

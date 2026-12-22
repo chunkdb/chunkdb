@@ -3,6 +3,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "chunkdb/table_catalog.hpp"
 #include "migrations_records.hpp"
@@ -22,8 +23,14 @@ struct MigrationRequest {
     TableSchema schema;
     std::function<void(StoreManifest&)> alter;
     std::optional<std::pair<std::string, ColumnType>> narrowing;
+    // ALTER COLUMN ... DROP NULL of this column, checked as a narrowing is.
+    std::optional<std::string> drop_null{};
+    // ALTER TABLE ... ADD CHECK: the check made from the current schema,
+    // whose stored blocks are evaluated as a narrowing checks values.
+    std::function<CheckConstraint(const TableSchema&)> add_check{};
     std::string user;
-    Right right = Right::kRead;
+    std::optional<Right> right;
+    std::uint8_t server_rights = 0U;
     bool revoke = false;
     std::string slot;
     FeedSlotFilters slot_filters{};
@@ -39,6 +46,10 @@ struct MigrationRequest {
     // Throws when the caller may not learn whether a recorded name is skipped
     // or conflicts; runs before a recorded name is compared.
     std::function<void(const MigrationRecord&)> require_recorded_access;
+    // The steps after this one in a migration of several steps, which apply
+    // with it as one unit; `record`, `cancelled` and `require_recorded_access`
+    // are this request's.
+    std::vector<MigrationRequest> then{};
 };
 
 }  // namespace chunkdb

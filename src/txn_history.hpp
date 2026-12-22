@@ -17,6 +17,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/types.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "txn_retained_state.hpp"
 
 namespace chunkdb {
 
@@ -32,12 +33,25 @@ struct TxnKeptState {
     std::uint64_t tag = 0;
     ChunkCoord coord{};
     ChunkState state{};
+    std::optional<TxnRetainedState> physical;
+    bool physical_published = false;
     // What the state counts toward the history's byte limit.
     std::size_t bytes = 0;
     // Every kept state of the history in ascending tag order, linked through
     // the states themselves so that linking allocates nothing.
     TxnKeptState* older = nullptr;
     TxnKeptState* newer = nullptr;
+    [[nodiscard]] TxnRetainedStateView View() const noexcept { return physical ? physical->View() : ViewTxnState(state); }
+};
+
+// Only the existing history-byte counter lives here; it owns no nodes or locks.
+// Release may run after a final policy owner outlives the history index.
+struct TxnHistoryAccounting final : detail::ChunkStorageAccount {
+    std::atomic<std::size_t> bytes{0U};
+    // The server-wide limit these bytes also count toward; null when off.
+    std::shared_ptr<ServerByteBudget> total;
+    void Reserve(std::size_t) override;
+    void Release(std::size_t amount) noexcept override;
 };
 
 // The snapshots of a store's open transactions and the chunk states they
@@ -59,12 +73,14 @@ struct TxnKeptState {
 // loads a chunk while holding it.
 class TxnHistory {
   public:
-    using KeptByChunk = std::multimap<ChunkCoord, TxnKeptState, TxnCoordLess>;
+    using KeptByChunk = std::multimap<ChunkCoord, TxnKeptState, TxnCoordLess,
+        detail::ChunkStorageAllocator<std::pair<const ChunkCoord, TxnKeptState>>>;
     // A kept state built before a write's commit point, so publishing it
     // afterwards allocates nothing.
     using Reservation = KeptByChunk::node_type;
 
-    explicit TxnHistory(std::size_t limit_bytes);
+    // `total`, when given, is shared with the histories of the other tables.
+    explicit TxnHistory(std::size_t limit_bytes, std::shared_ptr<ServerByteBudget> total = nullptr);
 
     TxnHistory(const TxnHistory&) = delete;
     TxnHistory& operator=(const TxnHistory&) = delete;
@@ -116,6 +132,7 @@ class TxnHistory {
     // Whether a kept state of `coord` is tagged above the snapshot; throws as
     // RequireRegisteredLocked.
     [[nodiscard]] bool ChangedSince(const TxnSnapshot& snapshot, const ChunkCoord& coord);
+    void RequireRegistered(const TxnSnapshot& snapshot);
     // Commit validation, with every chunk in `coords` locked: throws
     // TransactionConflictError when the snapshot is not registered or a
     // kept state of one of them is tagged above it. The snapshot ends either
@@ -124,7 +141,16 @@ class TxnHistory {
 
     [[nodiscard]] std::size_t KeptCount() const;
     [[nodiscard]] std::size_t KeptBytes() const;
+    // The counter owner remains alive with this history; observing it neither
+    // acquires the history mutex nor enters storage from account callbacks.
+    [[nodiscard]] const std::atomic<std::size_t>& KeptBytesCounter() const noexcept { return accounting_->bytes; }
     [[nodiscard]] std::size_t RegisteredCount() const;
+    // What writes paid to keep open snapshots: the chunk states they copied
+    // and those states' bytes with their bookkeeping, whether or not a
+    // snapshot still needed them when the write published. Read without the
+    // history lock.
+    [[nodiscard]] std::uint64_t CopiedStates() const noexcept { return copied_states_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t CopiedBytes() const noexcept { return copied_bytes_.load(std::memory_order_relaxed); }
 
     void ArmPauseForTests(TxnPausePoint point);
     [[nodiscard]] bool WaitForPauseForTests(TxnPausePoint point);
@@ -133,6 +159,9 @@ class TxnHistory {
     void PauseForTests(TxnPausePoint point);
 
   private:
+    friend class PreparedTxnBlockStage;
+    [[nodiscard]] Reservation ReservePhysical(const ChunkCoord& coord, const TxnRetainedStateView& state,
+        ChunkVars& original_vars, const std::shared_ptr<detail::ChunkStorageAccount>& account);
     // Throws TransactionConflictError when a limit unregistered the snapshot
     // and std::invalid_argument when it ended or was never registered.
     void RequireRegisteredLocked(const TxnSnapshot& snapshot) const;
@@ -149,12 +178,16 @@ class TxnHistory {
     std::atomic<std::uint64_t> open_count_{0};
 
     mutable std::mutex mutex_;
+    // Written only under mutex_, beside it, so a write that keeps a state
+    // adds no shared read-modify-write; read without it.
+    std::atomic<std::uint64_t> copied_states_{0};
+    std::atomic<std::uint64_t> copied_bytes_{0};
     std::multimap<std::uint64_t, TxnSnapshot*> by_version_;
     std::multimap<std::chrono::steady_clock::time_point, TxnSnapshot*> by_deadline_;
     KeptByChunk kept_;
     TxnKeptState* oldest_ = nullptr;
     TxnKeptState* newest_ = nullptr;
-    std::size_t kept_bytes_ = 0;
+    std::shared_ptr<TxnHistoryAccounting> accounting_;
 
     // Test pause points; a leaf lock of their own. Once a point was armed,
     // reaching any point takes the pause lock.
@@ -167,7 +200,7 @@ class TxnHistory {
     std::mutex pause_mutex_;
     std::condition_variable pause_cv_;
     static constexpr auto kPauseCount = static_cast<std::size_t>(TxnPausePoint::kCount);
-    static_assert(kPauseCount == static_cast<std::size_t>(TxnPausePoint::kBeforePostCommitOutcome) + 1U);
+    static_assert(kPauseCount == static_cast<std::size_t>(TxnPausePoint::kBeforePostCommitCheckpoints) + 1U);
     std::array<PauseState, kPauseCount> pauses_{};
 };
 
@@ -186,7 +219,7 @@ void NoteThreadReleasedChunkLock(const void* chunk) noexcept;
 // Room for `count` more entries, so noting a lock cannot fail.
 void ReserveThreadChunkLocks(std::size_t count);
 
-// Transaction intents (docs/STORAGE_FORMAT.md): `.chunkdb.intents/txn-<T>.rollback`.
+// Transaction intents (docs/storage-format/transaction-intents.md): `.chunkdb.intents/txn-<T>.rollback`.
 enum class TxnIntentState {
     kRollback,
     kCommitted,
@@ -209,6 +242,8 @@ inline constexpr std::string_view kTxnIntentSuffix = ".rollback";
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeTxnIntent(
     const TxnIntent& intent, std::uint8_t dims, const StoreId& table_id);
+[[nodiscard]] std::vector<std::uint8_t> SerializeTxnIntent(
+    const TxnIntent& intent, std::uint8_t dims, const StoreId& table_id, std::size_t written_chunk_limit);
 // False for anything but a well-formed record.
 [[nodiscard]] bool TryParseTxnIntent(const std::vector<std::uint8_t>& bytes, TxnIntent* out,
     std::uint8_t dims, const StoreId& table_id);
@@ -217,9 +252,9 @@ inline constexpr std::string_view kTxnIntentSuffix = ".rollback";
 [[nodiscard]] bool IsTxnIntentFileName(std::string_view name) noexcept;
 // A transaction intent's name or one of its temporary files.
 [[nodiscard]] bool IsTxnIntentArtifactName(std::string_view name) noexcept;
-// For a read-only load: the WAL boundary that pending rollback intents set for
-// `coord` (the smallest when several list it), from the intents' bytes.
-// Throws std::runtime_error for a malformed intent.
+// For a read-only load, returns the WAL boundary set by pending rollback
+// intents for `coord`, or nullopt when none names it. Throws std::runtime_error
+// for malformed intents or conflicting boundaries.
 [[nodiscard]] std::optional<std::uint64_t> TxnRollbackBoundaryForChunk(
     const std::vector<std::vector<std::uint8_t>>& intents,
     const ChunkCoord& coord, const Geometry& geometry, const StoreId& table_id);

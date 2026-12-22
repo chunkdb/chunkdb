@@ -1,91 +1,13 @@
-# GET BLOCK, SET BLOCK, DELETE BLOCK
+# GET BLOCK, GET BLOCKS by point or value, SET BLOCK, DELETE BLOCK
 
-You read, update, or remove one grid cell in a table.
+You can read one or several grid cells and update or remove individual cells.
 Run examples in the [CLI shell](../QUICK_START.md#2-connect-the-shell).
 
-## Examples
+## Contents
 
-These examples create `block_demo`; use a server where that table does not exist.
-
-```cql docs-check session=main
-CREATE TABLE block_demo (kind u8, name text(16) NULL) CHUNK 2 x 2
-SET BLOCK 0 0 IN block_demo kind = 1, name = 'grass'
-GET BLOCK 0 0 FROM block_demo
-GET BLOCK 0 0 FROM block_demo COLUMNS name
-DELETE BLOCK 0 0 FROM block_demo
-GET BLOCK 0 0 FROM block_demo
-```
-
-```output
-OK
-1
-kind = 1
-name = 'grass'
-name = 'grass'
-2
-NULL
-```
-
-## Syntax
-
-```text
-GET BLOCK x y [z] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
-SET BLOCK x y [z] IN table column = value [, ...] [IF VERSION version]
-DELETE BLOCK x y [z] FROM table [IF VERSION version]
-```
-
-## Arguments
-
-- `x`, `y`, `z`: signed block coordinates, from -9223372036854775808 to 9223372036854775807.
-- Supply exactly two coordinates for a two-dimensional table and three for a three-dimensional table, including when `z` is zero.
-- `table`: the table containing the block.
-- `COLUMNS`: returned columns, in your requested order; omitting it uses schema order.
-- `WITH VERSION`: include the containing chunk's committed version with the row.
-- `WITH SCHEMA`: include the table's schema version with the row.
-- `column = value`: values to change; unspecified columns of an existing block retain their values.
-- `IF VERSION`: update only when the containing chunk still has this version; another block's change can invalidate it.
-
-## Returns
-
-- GET: one `column = value` line per column, or `NULL` when the block is absent.
-- SET and DELETE: the containing chunk's version after the statement.
-- Transaction writes: `(applies at COMMIT)` in the CLI shell.
-
-WITH VERSION returns `[chunk_version, row_or_null]`; WITH SCHEMA returns `[schema_version, row_or_null]`.
-Combining them returns `[chunk_version, schema_version, row_or_null]` in either clause order.
-The metadata describes the returned row, including transaction snapshot reads.
-Transaction-private modified chunks have null versions until COMMIT.
-
-An absent block retains a version when its containing chunk retains a committed version.
-Collection preserves an empty chunk's producing version and time in a tombstone.
-Never-written chunks and chunks forgotten by [tombstone compaction](CHUNKS.md#tombstones) have null versions.
-The schema version is present even when the row is absent.
-
-## Errors
-
-| Error | When | What to do |
-| --- | --- | --- |
-| NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
-| PERMISSION_DENIED | You lack READ or WRITE. | Request the required right. |
-| INVALID_ARGUMENT | A value, column, or required field is invalid. | Check [Tables](TABLES.md). |
-| INVALID_ARGUMENT | You run SET BLOCK or DELETE BLOCK on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
-| VERSION_MISMATCH | Another write changed the chunk. | Read it again and recompute your update. |
-| CONFLICT | Your transaction loses its snapshot. | Follow [Retry a transaction](../TRANSACTION_RETRY.md). |
-
-## Notes
-
-A new block uses each omitted column's default, then NULL if allowed, then zero or empty.
-A REQUIRED column without a default must be supplied.
-A REQUIRED chunk column without a default must be initialized by a complete chunk form or `SET CHUNK ... META` before the first block write.
-Absent blocks differ from present blocks whose values are zero or NULL.
-A rejected value changes nothing.
-
-A committed chunk version is its producing commit revision, never a timestamp.
-Compare revisions only within the same table epoch, obtained from DESCRIBE.
-IF VERSION still compares for equality; another chunk's write does not change this chunk's version.
-An absent chunk supplies no token, and zero does not mean create-if-absent.
-
-## Limits
-
-Value bounds follow the table's column types and `var_max_chunk_bytes`.
-See [Transactions](../TRANSACTIONS.md#limits) for transaction bounds and [Protocol](../PROTOCOL.md#parameters) for parameter bounds.
+- <a name="examples"></a>[Examples](blocks/examples.md)
+- [Single-block statements](blocks/block-statements.md) · <a name="syntax"></a>[Syntax](blocks/block-statements.md#syntax) · <a name="arguments"></a>[Arguments](blocks/block-statements.md#arguments) · <a name="returns"></a>[Returns](blocks/block-statements.md#returns) · <a name="notes"></a>[Notes](blocks/block-statements.md#notes) · <a name="limits"></a>[Limits](blocks/block-statements.md#limits)
+- <a name="errors"></a>[Errors](blocks/errors.md)
+- <a name="read-several-specified-points"></a>[Read several specified points](blocks/point-list-reads.md)
+- <a name="find-blocks-by-value"></a>[Find blocks by value](blocks/block-value-lookups.md)
+- <a name="publish"></a>[Publish](blocks/publish.md)

@@ -161,7 +161,7 @@ void InterruptedCreationAndInteriorSearch() {
     assert(!Run(tail, geometry, true).result.stopped_at_crash_tail);
 }
 
-void SchemaMetadataAndFinalInvariants() {
+void SchemaMetadataAndFrameInvariants() {
     const auto initial = MakeGeometry();
     auto chunks = AddChunkColumn(TableSchema{}, {.id = 0U, .name = "owner",
         .type = {ColumnKind::kUnsigned, 8U}, .has_default = true, .default_value = {7U}});
@@ -215,8 +215,10 @@ void SchemaMetadataAndFinalInvariants() {
         frame.AppendSpan(2U, &present, 1U);
         (void)frame.Finish(2U, 20U);
     }
+    // Every frame's state keeps the invariants: a later frame that makes
+    // the block present does not hide the first one.
     Check(bytes, variable_geometry);
-    assert(Run(bytes, variable_geometry, true).result.vars_problem.empty());
+    assert(!Run(bytes, variable_geometry, true).result.vars_problem.empty());
 
     config = initial.config();
     config.dims = 3U;
@@ -400,12 +402,43 @@ void CollectionRequiresEmptyMetadataAtFrameSchema() {
 }
 }
 
+// A checksum-valid GROUP frame, admitted by explicit test flags, is refused
+// by the inspections that admit archive WALs and prepare slot archives.
+void GroupFramesRefusedAtInspection() {
+    const auto geometry = MakeGeometry();
+    const FeatureFlags groups{.incompat = kFeatureChunkModel | kFeatureCommitGroups};
+    Bytes grouped;
+    WalFrameBuilder frame(&grouped, 1U, {}, {}, false, WalGroupRef{.id = {1U}, .member_count = 2U, .member_ordinal = 0U});
+    const Bytes state{2U, 42U, 3U};
+    frame.AppendSpan(0U, state.data(), state.size());
+    (void)frame.Finish(2U, 20U);
+    const auto refused = [](auto&& inspect) {
+        std::string error;
+        try { inspect(); } catch (const std::runtime_error& failure) { error = failure.what(); }
+        assert(error == "WAL group frame requires directory admission");
+    };
+    for (const bool first : {true, false}) {
+        auto bytes = BuildWalHeader({0, 0}, kId, groups);
+        if (!first) Append(bytes, Frame(1U));
+        Append(bytes, grouped);
+        refused([&] {
+            std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+            (void)InspectWalStream(input, bytes.size(), geometry, {0, 0}, kId, groups);
+        });
+        if (first) refused([&] {
+            std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+            (void)InspectFirstWalFrameStream(input, bytes.size(), geometry, {0, 0}, kId, groups);
+        });
+    }
+}
+
 int main() {
     CutsAndDamage();
     InterruptedCreationAndInteriorSearch();
-    SchemaMetadataAndFinalInvariants();
+    SchemaMetadataAndFrameInvariants();
     BoundedReadsAndExtent();
     InspectionAndCancellation();
+    GroupFramesRefusedAtInspection();
     CollectionRequiresEmptyMetadataAtFrameSchema();
     const auto geometry = MakeGeometry();
     auto bytes = Header(); Append(bytes, Frame(7U));

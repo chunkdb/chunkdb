@@ -1,12 +1,17 @@
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
+#include <utility>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
@@ -14,14 +19,65 @@
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
 
+namespace chunkdb {
+struct LargeChunkCacheTestAccess {
+    struct Resident {
+        std::shared_ptr<const void> large{};
+        std::shared_ptr<const void> regular{};
+        std::size_t large_buckets = 0U;
+        std::size_t regular_buckets = 0U;
+    };
+
+    static Resident Pin(const ChunkStore& store, const ChunkCoord& key) {
+        std::lock_guard lock(store.large_chunks_mutex_);
+        const auto& registry = store.large_chunks_;
+        const auto large = registry.find(store.geometry_.ChunkToLarge(key));
+        assert(large != registry.end() && registry.bucket_count() >= 2U * registry.size());
+        std::lock_guard container(large->second->mutex);
+        const auto& regular = large->second->chunks;
+        const auto chunk = regular.find(key);
+        assert(chunk != regular.end() && regular.bucket_count() >= 2U * regular.size());
+        return {large->second, chunk->second, registry.bucket_count(), regular.bucket_count()};
+    }
+
+    static void CheckOuterLocked(const ChunkStore& store) {
+        const std::unique_lock lock(store.large_chunks_mutex_, std::try_to_lock);
+        assert(!lock.owns_lock());
+    }
+
+    static void CheckInnerLocked(const ChunkStore& store, const LargeChunkCoord& key) {
+        const std::unique_lock lock(store.large_chunks_mutex_, std::try_to_lock);
+        assert(lock.owns_lock());
+        const auto large = store.large_chunks_.find(key);
+        assert(large != store.large_chunks_.end());
+        const std::unique_lock container(large->second->mutex, std::try_to_lock);
+        assert(!container.owns_lock());
+    }
+
+    static auto PinContainer(const ChunkStore& store, const LargeChunkCoord& key) {
+        std::lock_guard lock(store.large_chunks_mutex_);
+        const auto found = store.large_chunks_.find(key);
+        assert(found != store.large_chunks_.end());
+        return found->second;
+    }
+
+    static auto HoldWakeMutex(ChunkStore& store) { return std::unique_lock(store.cache_lock_wait_.mutex); }
+
+    static void SetCacheLockHook(ChunkStore& store, const CacheLockTestHook* hook) {
+        store.cache_lock_wait_.test_hook.store(hook, std::memory_order_release);
+    }
+};
+}  // namespace chunkdb
+
 namespace {
 using namespace chunkdb;
 
 class PausedRead {
   public:
-    PausedRead(ChunkStore& store, CachePausePoint point) : store_(store), point_(point) {
-        store_.ArmCachePauseForTests(point_, {});
-        result_ = std::async(std::launch::async, [&store] { return store.ReadChunkState(ChunkCoord{}); });
+    PausedRead(ChunkStore& store, CachePausePoint point, ChunkCoord input = {}, ChunkCoord pause_key = {})
+        : store_(store), point_(point) {
+        store_.ArmCachePauseForTests(point_, pause_key);
+        result_ = std::async(std::launch::async, [&store, input] { return store.ReadChunkState(input); });
     }
     ~PausedRead() { Release(); if (result_.valid()) result_.wait(); }
     void Wait() { assert(store_.WaitForCachePauseForTests(point_)); }
@@ -48,6 +104,129 @@ StoreConfig Config(const std::filesystem::path& root, const std::shared_ptr<Stor
     config.background_maintenance = false;
     config.durability_mode = DurabilityMode::kRelaxed;
     return config;
+}
+
+void PointReadNotificationLeavesRegistryAvailable() {
+    using namespace std::chrono_literals;
+    test::ScopedTempDir temporary("point-read-cache-notification");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 2U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10000000");
+    store.SetBlockBits(1, 0, "01000000");
+    const auto container = LargeChunkCacheTestAccess::PinContainer(store, {0, 0});
+
+    std::promise<void> owner_locked, release_owner, waiter_registered, owner_waking, reader_waking;
+    const auto await = [](std::promise<void>& signal) {
+        assert(signal.get_future().wait_for(5s) == std::future_status::ready);
+    };
+    std::atomic<unsigned> wake_calls{0U};
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kBeforeWait) waiter_registered.set_value();
+        if (point == CacheLockTestPoint::kBeforeWake) {
+            const auto call = wake_calls.fetch_add(1U);
+            if (call == 0U) owner_waking.set_value();
+            if (call == 1U) reader_waking.set_value();
+        }
+    };
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, &hook);
+    auto registration = LargeChunkCacheTestAccess::HoldWakeMutex(store);
+
+    auto owner = std::async(std::launch::async, [&] {
+        std::lock_guard lock(container->mutex);
+        owner_locked.set_value();
+        release_owner.get_future().wait();
+    });
+    await(owner_locked);
+    auto waiter = std::async(std::launch::async, [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const bool acquired = container->mutex.lock_wait(deadline, std::stop_token{});
+        if (acquired) container->mutex.unlock();
+        return acquired;
+    });
+    await(waiter_registered);
+    release_owner.set_value();
+    await(owner_waking);
+
+    // A's native mutex is free, while the registered timed waiter cannot
+    // recheck it. Keep the wake mutex held until B has had a chance to read.
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    await(reader_waking);
+    auto neighbor = std::async(std::launch::async, [&] { return store.GetBlockBits(1, 0); });
+    const bool neighbor_ready = neighbor.wait_for(5s) == std::future_status::ready;
+    registration.unlock();
+
+    owner.get();
+    assert(waiter.get());
+    assert(reader.get() == "10000000");
+    assert(neighbor.get() == "01000000");
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, nullptr);
+    assert(neighbor_ready);
+}
+
+void WarmPointReadFallsBackOnBusyContainer() {
+    using namespace std::chrono_literals;
+    test::ScopedTempDir temporary("point-read-container-busy");
+    auto config = Config(temporary.path(), nullptr);
+    config.max_loaded_chunks = 2U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10000000");
+    store.SetBlockBits(1, 0, "01000000");
+    const auto initial = LargeChunkCacheTestAccess::Pin(store, {0, 0});
+    const auto before = store.RuntimeStats();
+    const auto probes = store.ChunkFileProbeCountForTests();
+    const auto container = LargeChunkCacheTestAccess::PinContainer(store, {0, 0});
+    std::promise<void> failed_try_lock;
+    auto fallback = failed_try_lock.get_future();
+    const CacheLockTestHook hook = [&](CacheLockTestPoint point) {
+        if (point == CacheLockTestPoint::kPointReadContainerBusy) failed_try_lock.set_value();
+    };
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, &hook);
+
+    std::unique_lock hold(container->mutex);
+    auto reader = std::async(std::launch::async, [&] { return store.GetBlockBits(0, 0); });
+    assert(fallback.wait_for(5s) == std::future_status::ready);
+    auto neighbor = std::async(std::launch::async, [&] { return store.GetBlockBits(1, 0); });
+    const bool neighbor_ready = neighbor.wait_for(5s) == std::future_status::ready;
+    assert(reader.wait_for(0s) != std::future_status::ready);
+    hold.unlock();
+
+    assert(reader.get() == "10000000");
+    assert(neighbor.get() == "01000000");
+    LargeChunkCacheTestAccess::SetCacheLockHook(store, nullptr);
+    assert(neighbor_ready);
+    const auto after = LargeChunkCacheTestAccess::Pin(store, {0, 0});
+    assert(after.regular == initial.regular && after.large == initial.large);
+    assert(store.RuntimeStats().unique_loaded_chunks == before.unique_loaded_chunks);
+    assert(store.ChunkFileProbeCountForTests() == probes);
+}
+
+void RegistriesGrowUnderCacheLocks() {
+    test::ScopedTempDir temporary("large-container-registry-growth");
+    auto config = Config(temporary.path(), nullptr);
+    config.geometry.large_chunk_width_chunks = 8U;
+    config.max_loaded_chunks = 64U;
+    ChunkStore store(std::move(config));
+    store.SetBlockBits(0, 0, "10100101");
+    const auto initial = LargeChunkCacheTestAccess::Pin(store, {});
+
+    PausedRead sibling(store, CachePausePoint::kColdChunkBeforeLoad, {1, 0}, {1, 0});
+    sibling.Wait();
+    LargeChunkCacheTestAccess::CheckInnerLocked(store, {});
+    assert(!sibling.Get().written);
+    const auto inner_grown = LargeChunkCacheTestAccess::Pin(store, {});
+    assert(inner_grown.regular_buckets > initial.regular_buckets);
+    assert(inner_grown.large_buckets == initial.large_buckets);
+    assert(inner_grown.large == initial.large && inner_grown.regular == initial.regular);
+
+    PausedRead another(store, CachePausePoint::kLargeChunkAfterReservation, {8, 0}, {1, 0});
+    another.Wait();
+    LargeChunkCacheTestAccess::CheckOuterLocked(store);
+    assert(!another.Get().written);
+    const auto outer_grown = LargeChunkCacheTestAccess::Pin(store, {});
+    assert(outer_grown.large_buckets > initial.large_buckets);
+    assert(outer_grown.large == initial.large && outer_grown.regular == initial.regular);
+    assert(store.GetBlockBits(0, 0) == "10100101");
 }
 
 void SharedConstructionAndReply() {
@@ -153,20 +332,30 @@ void AllocationRollback() {
     test::ScopedTempDir temporary("large-container-allocation");
     auto resources = std::make_shared<StoreResources>(1U, 16U);
     ChunkStore store(Config(temporary.path(), resources));
-    for (const auto name : {"CHUNKDB_FAILPOINT_LARGE_CHUNK_AFTER_RESERVATION_ONCE",
-                           "CHUNKDB_FAILPOINT_LARGE_CHUNK_BEFORE_RING_ONCE"}) {
+    const auto reject_read = [&](const char* name, const ChunkCoord& key) {
 #ifdef _WIN32
         assert(_putenv_s(name, "1") == 0);
 #else
         assert(setenv(name, "1", 1) == 0);
 #endif
         bool rejected = false;
-        try { (void)store.ReadChunkState(ChunkCoord{}); }
+        try { (void)store.ReadChunkState(key); }
         catch (const std::bad_alloc&) { rejected = true; }
-        assert(rejected && resources->LargeChunkCount() == 0U && store.ApproxLoadedChunkCount() == 0U);
+        assert(rejected);
+    };
+    for (const auto name : {"CHUNKDB_FAILPOINT_LARGE_CHUNK_AFTER_RESERVATION_ONCE",
+                           "CHUNKDB_FAILPOINT_LARGE_CHUNK_BEFORE_RING_ONCE"}) {
+        reject_read(name, {});
+        assert(resources->LargeChunkCount() == 0U && store.ApproxLoadedChunkCount() == 0U);
         assert(store.EvictionLargeChunkRingSizeForTests() == 0U);
     }
     assert(!store.ReadChunkState(ChunkCoord{}).written && resources->LargeChunkCount() == 1U);
+    const auto before = LargeChunkCacheTestAccess::Pin(store, {});
+    reject_read("CHUNKDB_FAILPOINT_LARGE_CHUNK_BEFORE_RING_ONCE", {1, 0});
+    const auto after = LargeChunkCacheTestAccess::Pin(store, {});
+    assert(after.large_buckets > before.large_buckets && after.large == before.large && after.regular == before.regular);
+    assert(resources->LargeChunkCount() == 1U && store.ApproxLoadedChunkCount() == 1U);
+    assert(store.EvictionLargeChunkRingSizeForTests() == 1U && !store.IsChunkLoadedForTests(1, 0));
     bool overflow = false;
     try { StoreResources invalid(std::numeric_limits<std::size_t>::max(), 16U); }
     catch (const std::invalid_argument&) { overflow = true; }
@@ -206,6 +395,17 @@ void CompactionAtCapacity() {
     }
     CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
     SessionState session;
+    // Names the step that fails and the container counts at that moment.
+    const auto step = [&](const char* name, const auto& run) {
+        try { run(); }
+        catch (const std::exception& error) {
+            std::cerr << "CompactionAtCapacity: " << name << " failed: " << error.what()
+                      << " containers=" << resources->LargeChunkCount() << '/' << resources->max_large_chunks()
+                      << " refusals=" << resources->LargeChunkRefusals()
+                      << " loaded=" << resources->LoadedChunkCount() << std::endl;
+            throw;
+        }
+    };
     assert(engine.Execute(session, "HELLO 3").starts_with("%"));
     for (const auto name : {"a", "b", "c"})
         assert(engine.Execute(session, "CREATE TABLE " + std::string(name) +
@@ -217,16 +417,20 @@ void CompactionAtCapacity() {
     PausedRead third(c->store(), CachePausePoint::kLargeChunkAfterReservation); third.Wait();
     ReleaseReads release{{&first, &second, &third}};
     assert(resources->LargeChunkCount() == resources->max_large_chunks());
-    assert(catalog->CompactTombstones("t", deleted + 1U) == deleted);
+    step("COMPACT TOMBSTONES", [&] { assert(catalog->CompactTombstones("t", deleted + 1U) == deleted); });
     assert(resources->LargeChunkCount() == resources->max_large_chunks() && resources->LargeChunkRefusals() == 0U);
     first.Release(); second.Release(); third.Release();
-    (void)first.Get(); (void)second.Get(); (void)third.Get();
+    step("first read", [&] { (void)first.Get(); });
+    step("second read", [&] { (void)second.Get(); });
+    step("third read", [&] { (void)third.Get(); });
     auto lease = catalog->Require("t")->Acquire();
-    const auto actual = lease->store().ReadChunkState(ChunkCoord{1, 0});
+    ChunkState actual;
+    step("read of t", [&] { actual = lease->store().ReadChunkState(ChunkCoord{1, 0}); });
     assert(actual.written && actual.version == expected.version && actual.commit_time_ms == expected.commit_time_ms);
     assert(actual.payload == expected.payload && actual.presence_bitmap == expected.presence_bitmap);
     assert(actual.chunk_columns && expected.chunk_columns && actual.chunk_columns->bytes == expected.chunk_columns->bytes);
-    const auto forgotten = lease->store().ReadChunkState(ChunkCoord{0, 0});
+    ChunkState forgotten;
+    step("read of the forgotten chunk", [&] { forgotten = lease->store().ReadChunkState(ChunkCoord{0, 0}); });
     assert(!forgotten.written);
     assert(forgotten.version == 0U);
     assert(lease->store().CompletedRevision() == completed);
@@ -355,6 +559,9 @@ void DropReleasesOwnership() {
 }
 
 int main() {
+    PointReadNotificationLeavesRegistryAvailable();
+    WarmPointReadFallsBackOnBusyContainer();
+    RegistriesGrowUnderCacheLocks();
     SharedConstructionAndReply();
     RetiredOwnerKeepsCredit();
     AllocationRollback();

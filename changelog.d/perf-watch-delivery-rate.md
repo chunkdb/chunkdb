@@ -1,0 +1,1 @@
+- Batch ordinary watch reads and report verified delivery latency and optional stage timings in the benchmark (#431)

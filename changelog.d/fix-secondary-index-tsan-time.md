@@ -1,0 +1,2 @@
+- Split secondary index smoke tests into separate CTest runs with full workloads, per-case progress, and timings (#130)
+- Synchronize the online index checkpoint-drain test on eviction registry contention so it detects a skipped drain (#130)

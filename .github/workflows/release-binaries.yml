@@ -8,7 +8,19 @@ permissions:
   contents: read
 
 jobs:
+  version-gate:
+    name: Tag matches the build version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Refuse a tag that differs from CMakeLists.txt
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: scripts/release/check_tag_version.sh "$RELEASE_TAG"
+
   build:
+    needs: version-gate
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -65,9 +77,10 @@ jobs:
             -DCHUNKDB_BUILD_TESTS=OFF -DCHUNKDB_WERROR=ON \
             -DCHUNKDB_WITH_TLS=ON -DOPENSSL_USE_STATIC_LIBS=TRUE "${extra[@]}"
           grep -q '^FIND_PACKAGE_MESSAGE_DETAILS_OpenSSL:INTERNAL=' build/CMakeCache.txt
-          nice -n 10 cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin
+          nice -n 10 cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin chunkdb_exporter
           mkdir -p package artifacts
-          cp build/chunkdb_server build/chunkdb_verify build/chunkdb_restore build/chunkdb_admin LICENSE package/
+          cp build/chunkdb_server build/chunkdb_verify build/chunkdb_restore build/chunkdb_admin build/chunkdb_exporter LICENSE package/
+          cmake --install build --prefix "$PWD/package" --component release_docs
           build/chunkdb_server --help > package/SERVER_HELP.txt
           if [ "$RUNNER_OS" = macOS ]; then
             ! otool -L build/chunkdb_server | grep -E 'lib(ssl|crypto).*dylib'
@@ -87,14 +100,15 @@ jobs:
             -DCHUNKDB_WITH_TLS=ON -DOPENSSL_USE_STATIC_LIBS=TRUE \
             -DCMAKE_EXE_LINKER_FLAGS=-static
           grep -q '^FIND_PACKAGE_MESSAGE_DETAILS_OpenSSL:INTERNAL=' build/CMakeCache.txt
-          nice -n 10 cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin
+          nice -n 10 cmake --build build --parallel 3 --target chunkdb_server chunkdb_verify chunkdb_restore chunkdb_admin chunkdb_exporter
           mkdir -p package artifacts
-          cp build/chunkdb_server.exe build/chunkdb_verify.exe build/chunkdb_restore.exe build/chunkdb_admin.exe LICENSE package/
+          cp build/chunkdb_server.exe build/chunkdb_verify.exe build/chunkdb_restore.exe build/chunkdb_admin.exe build/chunkdb_exporter.exe LICENSE package/
+          cmake --install build --prefix "$PWD/package" --component release_docs
           build/chunkdb_server.exe --help > package/SERVER_HELP.txt
           for binary in package/*.exe; do
             ! objdump -p "$binary" | grep -Ei 'DLL Name:.*(libssl|libcrypto|libstdc|libgcc|libwinpthread)'
           done
-          (cd package && zip -q "../artifacts/chunkdb-${GITHUB_REF_NAME}-${PLATFORM}.zip" *)
+          (cd package && zip -qr "../artifacts/chunkdb-${GITHUB_REF_NAME}-${PLATFORM}.zip" *)
           scripts/release/generate_checksums.sh artifacts
       - uses: actions/upload-artifact@v6
         with:
@@ -103,7 +117,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build, docker-tags]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -126,12 +140,15 @@ jobs:
 
   docker-image:
     name: Publish multi-architecture Docker image
-    needs: build
+    needs: [version-gate, build]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.image.outputs.version }}
+      major: ${{ steps.image.outputs.major }}
     steps:
       - uses: actions/checkout@v5
       - name: Image tags from release tag
@@ -149,6 +166,9 @@ jobs:
           echo "major=${version%%.*}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
+      - name: Image creation time
+        id: created
+        run: echo "value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
@@ -163,5 +183,83 @@ jobs:
           push: true
           tags: |
             ghcr.io/chunkdb/chunkdb:${{ steps.image.outputs.version }}
-            ghcr.io/chunkdb/chunkdb:${{ steps.image.outputs.major }}
-            ghcr.io/chunkdb/chunkdb:latest
+          labels: |
+            org.opencontainers.image.title=chunkdb
+            org.opencontainers.image.version=${{ steps.image.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.created=${{ steps.created.outputs.value }}
+            org.opencontainers.image.licenses=MIT
+
+  # Runs QUICK_START.md as written on a fresh runner against the version tag:
+  # the page's image is replaced by it, and chunk-cli comes from the page's own
+  # go install command. The major and latest tags and the GitHub release wait
+  # for this job.
+  docker-quickstart:
+    name: Quick start on the published image
+    needs: docker-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.6'
+          cache: false
+      - name: Build documentation checks
+        run: |
+          cmake -S . -B build-docs -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_WITH_TLS=OFF -DCHUNKDB_WERROR=ON
+          nice -n 10 cmake --build build-docs --target chunkdb_docs_check --parallel "$(nproc)"
+      - name: Check the page names the released major tag
+        env:
+          MAJOR: ${{ needs.docker-image.outputs.major }}
+        run: |
+          if ! grep -qE "ghcr\.io/chunkdb/chunkdb:${MAJOR}(\s|$)" docs/QUICK_START.md; then
+            echo "docs/QUICK_START.md does not start the :$MAJOR image"
+            exit 1
+          fi
+      - name: Run commands from QUICK_START.md
+        env:
+          VERSION: ${{ needs.docker-image.outputs.version }}
+        run: |
+          bash scripts/test/docker-quickstart.sh --published --image "ghcr.io/chunkdb/chunkdb:$VERSION" \
+            --tool build-docs/chunkdb_docs_check --logs docker-quickstart-logs
+      - name: Upload page check logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: docker-quickstart-published-logs
+          path: docker-quickstart-logs
+          if-no-files-found: warn
+
+  # Points the tags the page and new users pull at the version image only after
+  # the page passed on it.
+  docker-tags:
+    name: Tag the checked image as major and latest
+    needs: [docker-image, docker-quickstart]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Point the major and latest tags at the version image
+        env:
+          SOURCE: ghcr.io/chunkdb/chunkdb:${{ needs.docker-image.outputs.version }}
+          MAJOR_TAG: ghcr.io/chunkdb/chunkdb:${{ needs.docker-image.outputs.major }}
+          LATEST_TAG: ghcr.io/chunkdb/chunkdb:latest
+        run: |
+          docker buildx imagetools create --tag "$MAJOR_TAG" --tag "$LATEST_TAG" "$SOURCE"
+          docker pull "$SOURCE"
+          docker pull "$MAJOR_TAG"
+          test "$(docker image inspect --format '{{.Id}}' "$SOURCE")" = \
+            "$(docker image inspect --format '{{.Id}}' "$MAJOR_TAG")"

@@ -3,7 +3,9 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <future>
 #include <limits>
+#include <new>
 #include <string_view>
 #include <thread>
 
@@ -13,6 +15,9 @@
 #include "scram.hpp"
 #include "feed_test_utils.hpp"
 #include "feed_protocol.hpp"
+#include "feature_flags.hpp"
+#include "wal_replay.hpp"
+#include "wal_writer.hpp"
 #include "user_registry.hpp"
 
 namespace {
@@ -281,7 +286,7 @@ void WritingUser(bool authenticated) {
     if (authenticated) users = std::make_shared<UserRegistry>(dir.path(),
         std::make_pair(std::string("admin"), scram::MakeVerifier("secret", crypto::RandomBytes(16), scram::kMinIterations)),
         std::array<std::uint8_t, 32>{7});
-    CommandEngine engine({.require_auth = authenticated, .users = users}, catalog);
+    CommandEngine engine({.require_auth = authenticated, .users = users, .txn_max_duration = txn_test::kTxnDuration}, catalog);
     SessionState session;
     if (authenticated) {
         const auto login = scram::StartClientLogin("admin", scram::NewNonce());
@@ -297,16 +302,204 @@ void WritingUser(bool authenticated) {
     assert(engine.Execute(session, write).front() != '-');
     auto entry = Next(*feed);
     assert(entry->user == (authenticated ? std::optional<std::string>("admin") : std::nullopt));
-    assert(engine.Execute(session, "BEGIN\r\n") == "+OK\r\n");
-    assert(engine.Execute(session, "SET BLOCK 4 0 IN default bits = b'" + Bits(2) + "'\r\n").front() != '-');
-    assert(engine.Execute(session, "COMMIT\r\n").front() != '-');
-    assert(Next(*feed)->user == entry->user);
+    ExpectReply(engine.Execute(session, "BEGIN\r\n"), "+OK\r\n");
+    ExpectReply(engine.Execute(session, "SET BLOCK 4 0 IN default bits = b'" + Bits(2) + "'\r\n"), "_\r\n");
+    const auto revision = VersionReply(engine.Execute(session, "COMMIT\r\n"));
+    const auto committed = Next(*feed);
+    assert(committed->position.revision == revision && committed->user == entry->user);
     // The engine restores the surrounding C++ identity when it returns.
     {
         auto lease = catalog->Find("default")->Acquire();
         lease->store().SetBlockBits(8, 0, Bits(3));
     }
     assert(!Next(*feed)->user);
+}
+
+// Whether the entry carries exactly this one message.
+bool OnlyMessage(const FeedEntry& entry, std::string_view channel, std::string_view payload) {
+    return entry.messages.size() == 1U && entry.messages[0].channel == channel && entry.messages[0].payload == payload;
+}
+
+// A message rides the commit of its write or transaction, with that commit's
+// data (docs/design/MESSAGES.md).
+void MessagesRideTheirCommit() {
+    ScopedTempDir dir("chunkdb-feed-messages");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    assert(engine.Execute(session, "CREATE TABLE notes (kind u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    auto feed = catalog->Find("notes")->SubscribeFeed();
+
+    const auto first = VersionReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 1 PUBLISH 'orders.paid' 'order 7'\r\n"));
+    auto entry = Next(*feed);
+    assert(entry->position.revision == first && entry->blocks.size() == 1U);
+    assert(OnlyMessage(*entry, "orders.paid", "order 7"));
+    assert(entry->protocol_frame->starts_with(">11\r\n$6\r\nchange\r\n"));
+    assert(entry->protocol_frame->ends_with("*1\r\n*2\r\n$11\r\norders.paid\r\n$7\r\norder 7\r\n"));
+
+    // A write that publishes commits even when it changes nothing.
+    const auto second = VersionReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 1 PUBLISH 'orders' x'00ff'\r\n"));
+    assert(second > first);
+    entry = Next(*feed);
+    assert(entry->position.revision == second && entry->blocks.empty());
+    assert(OnlyMessage(*entry, "orders", std::string_view("\0\xff", 2U)));
+    // Without a message it commits nothing; the next change is the DELETE.
+    assert(VersionReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 1\r\n")) == second);
+    const std::vector<std::optional<std::string>> payload{std::string("\0\1", 2U)};
+    const auto third = VersionReply(engine.Execute(session, "DELETE BLOCK 0 0 FROM notes PUBLISH 'orders' $1\r\n", payload));
+    entry = Next(*feed);
+    assert(entry->position.revision == third && entry->blocks.size() == 1U && !entry->blocks[0].after);
+    assert(entry->messages.size() == 1U && entry->messages[0].payload == *payload[0]);
+    const std::vector<std::optional<std::string>> null{std::nullopt};
+    assert(engine.Execute(session, "SET BLOCK 1 1 IN notes kind = 4 PUBLISH 'orders' $1\r\n", null).starts_with("-ERR INVALID_ARGUMENT"));
+    assert(engine.Execute(session, "SET BLOCK 1 1 IN notes kind = 4 IF kind = 9 PUBLISH 'orders' 'no'\r\n").starts_with("-ERR CONDITION_FAILED"));
+    const auto conditional = VersionReply(engine.Execute(session, "SET BLOCK 1 1 IN notes kind = 4 IF kind IS NULL PUBLISH 'orders' 'expr'\r\n"));
+    entry = Next(*feed);
+    assert(entry->position.revision == conditional && entry->messages.size() == 1U && entry->messages[0].payload == "expr");
+
+    // One transaction is one change with its message, from any statement.
+    ExpectReply(engine.Execute(session, "BEGIN\r\n"), "+OK\r\n");
+    ExpectReply(engine.Execute(session, "SET BLOCK 0 0 IN notes kind = 2\r\n"), "_\r\n");
+    ExpectReply(engine.Execute(session, "SET BLOCK 2 2 IN notes kind = 3 PUBLISH 'orders' 'both'\r\n"), "_\r\n");
+    const auto duplicate = engine.Execute(session, "SET BLOCK 3 3 IN notes kind = 3 PUBLISH 'orders' 'again'\r\n");
+    test::RequireReply(duplicate.starts_with("-ERR INVALID_ARGUMENT"), duplicate, "a duplicate PUBLISH error");
+    const auto committed = VersionReply(engine.Execute(session, "COMMIT\r\n"));
+    entry = Next(*feed);
+    assert(entry->position.revision == committed && entry->blocks.size() == 2U);
+    assert(OnlyMessage(*entry, "orders", "both"));
+    // A transaction that publishes commits even when it changes nothing.
+    ExpectReply(engine.Execute(session, "BEGIN\r\n"), "+OK\r\n");
+    ExpectReply(engine.Execute(session, "SET BLOCK 2 2 IN notes kind = 3 PUBLISH 'audit' 'same'\r\n"), "_\r\n");
+    const auto unchanged = VersionReply(engine.Execute(session, "COMMIT\r\n"));
+    entry = Next(*feed);
+    assert(entry->position.revision == unchanged && entry->blocks.empty());
+    assert(OnlyMessage(*entry, "audit", "same"));
+}
+
+// AREA drops changes without data in its bounds, with their messages.
+void MessagesFollowAreaFilters() {
+    auto entry = std::make_shared<FeedEntry>();
+    entry->messages.push_back({"orders", std::string("\0\r\n", 3U)});
+    const std::vector<FeedArea> elsewhere{FeedArea{.first = {5, 5, 0}, .last = {6, 6, 0}, .dims = 2U}};
+    assert(!FilterFeedEntry(entry, elsewhere, std::nullopt, false, {}));
+    const auto kept = FilterFeedEntry(entry, {}, std::nullopt, true, {});
+    assert(kept && kept->messages == entry->messages);
+    const auto tail = std::string("_\r\n_\r\n*0\r\n*1\r\n*2\r\n$6\r\norders\r\n$3\r\n") + std::string("\0\r\n", 3U) + "\r\n";
+    assert(kept->protocol_frame->starts_with(">11\r\n$6\r\nchange\r\n") && kept->protocol_frame->ends_with(tail));
+    FeedEntry chunks = *entry;
+    chunks.kind = FeedEntry::Kind::kChunks;
+    const auto encoded = EncodeFeedEntry(chunks);
+    assert(encoded.starts_with(">10\r\n$6\r\nchunks\r\n"));
+    assert(encoded.ends_with(std::string("*0\r\n_\r\n_\r\n*1\r\n*2\r\n$6\r\norders\r\n$3\r\n") + std::string("\0\r\n", 3U) + "\r\n"));
+}
+
+void ChannelWatchProjection() {
+    ScopedTempDir dir("chunkdb-feed-channel-projection");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
+    SessionState writer, first, second, other, all, chunks;
+    for (auto* session : {&writer, &first, &second, &other, &all, &chunks})
+        assert(engine.Execute(*session, "HELLO 3\r\n")[0] == '%');
+    assert(engine.Execute(writer, "CREATE TABLE t (n u8, m u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    const std::string projected = "WATCH t AREA 1 0 TO 1 0 COLUMNS m CHANNEL ";
+    assert(engine.Execute(first, projected + "'audit', 'orders'\r\n")[0] == '%');
+    assert(engine.Execute(second, projected + "'orders', 'audit', 'audit'\r\n")[0] == '%');
+    assert(engine.Execute(other, projected + "'other'\r\n")[0] == '%');
+    assert(engine.Execute(all, "WATCH t CHANNEL 'orders'\r\n")[0] == '%');
+    assert(engine.Execute(chunks, "WATCH t CHUNKS CHANNEL 'orders'\r\n")[0] == '%');
+
+    (void)VersionReply(engine.Execute(writer, "SET BLOCK 2 0 IN t n = 1, m = 2\r\n"));
+    const auto different = VersionReply(engine.Execute(writer, "SET BLOCK 2 0 IN t m = 3 PUBLISH 'other' 'wrong channel'\r\n"));
+    const auto outside = VersionReply(engine.Execute(writer, "SET BLOCK 0 0 IN t n = 4, m = 4 PUBLISH 'orders' 'outside'\r\n"));
+    ExpectReply(engine.Execute(writer, "BEGIN\r\n"), "+OK\r\n");
+    ExpectReply(engine.Execute(writer, "SET BLOCK 0 0 IN t m = 5\r\n"), "_\r\n");
+    ExpectReply(engine.Execute(writer, "SET BLOCK 2 0 IN t m = 6 PUBLISH 'orders' 'mixed'\r\n"), "_\r\n");
+    const auto mixed = VersionReply(engine.Execute(writer, "COMMIT\r\n"));
+
+    const auto projected_change = Next(*first.watch);
+    assert(projected_change->position.revision == mixed && projected_change->blocks.size() == 1U);
+    assert((projected_change->blocks[0].chunk == ChunkCoord{1, 0}));
+    assert(projected_change->blocks[0].after->size() == 1U && OnlyMessage(*projected_change, "orders", "mixed"));
+    assert(Next(*second.watch) == projected_change && projected_change->protocol_frame);
+    const auto other_change = Next(*other.watch);
+    assert(other_change->position.revision == different && OnlyMessage(*other_change, "other", "wrong channel"));
+    assert(Next(*all.watch)->position.revision == outside);
+    const auto whole = Next(*all.watch);
+    assert(whole->position.revision == mixed && whole->blocks.size() == 2U && whole->blocks[0].after->size() == 2U);
+    assert(OnlyMessage(*whole, "orders", "mixed"));
+    assert(Next(*chunks.watch)->position.revision == outside);
+    const auto forms = Next(*chunks.watch);
+    assert(forms->kind == FeedEntry::Kind::kChunks && forms->position.revision == mixed && forms->chunk_forms.size() == 2U);
+    assert(OnlyMessage(*forms, "orders", "mixed"));
+
+    const auto unchanged = VersionReply(engine.Execute(writer, "SET BLOCK 2 0 IN t m = 6 PUBLISH 'orders' 'same'\r\n"));
+    const auto message_only = Next(*all.watch);
+    assert(message_only->position.revision == unchanged && message_only->blocks.empty());
+    assert(OnlyMessage(*message_only, "orders", "same"));
+    // Replacing AREA keeps the channel filter and joins the new projection.
+    assert(engine.Execute(first, "WATCH AREA 0 0 TO 0 0\r\n")[0] == '%');
+    (void)VersionReply(engine.Execute(writer, "SET BLOCK 0 0 IN t m = 7 PUBLISH 'other' 'skip'\r\n"));
+    const auto replaced = VersionReply(engine.Execute(writer, "SET BLOCK 0 0 IN t m = 8 PUBLISH 'audit' 'kept'\r\n"));
+    assert(Next(*first.watch)->position.revision == replaced);
+}
+
+void ChannelChunksResumeFromRowHistory() {
+    ScopedTempDir dir("chunkdb-feed-channel-chunks-resume");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = CreateDefault(catalog);
+    auto rows = table->SubscribeFeed();
+    const auto start = rows->position();
+    const auto publish = [&](const FeedMessage& message, std::uint32_t value) {
+        auto lease = table->Acquire();
+        ScopedWriteMessage publishing(&message);
+        lease->store().SetBlockBits(0, 0, Bits(value));
+    };
+    publish({"other", "row only"}, 1U);
+    const auto row = Next(*rows);
+    assert(!row->chunk_forms_complete && OnlyMessage(*row, "other", "row only"));
+    auto audit = table->SubscribeFeed({.after = start, .chunks = true, .channels = {"audit"}});
+    auto other = table->SubscribeFeed({.after = start, .chunks = true, .channels = {"other"}});
+    assert(Next(*other)->kind == FeedEntry::Kind::kResync);
+    publish({"audit", "whole chunk"}, 2U);
+    const auto latest = Next(*rows);
+    assert(latest->chunk_forms_complete);
+    const auto kept = Next(*audit);
+    assert(kept->kind == FeedEntry::Kind::kChunks && kept->position == latest->position);
+    assert(kept->chunk_forms.size() == 1U && OnlyMessage(*kept, "audit", "whole chunk"));
+}
+
+// The MESSAGE TLV belongs to the `messages` feature and is bounded.
+void MessageFrames() {
+    ScopedTempDir dir("chunkdb-feed-message-frames");
+    TableCatalog catalog(Config(dir.path()));
+    const auto geometry = CreateDefault(catalog)->geometry();
+    const FeedMessage message{"orders", std::string(kMaxFeedMessageBytes, 'm')};
+    std::vector<std::uint8_t> frame;
+    WalFrameBuilder builder(&frame, 1U, {}, std::nullopt, false, &message);
+    const std::uint8_t presence = 0U;
+    builder.AppendSpan(static_cast<std::uint32_t>(geometry.ChunkPayloadBytes()), &presence, 1U);
+    (void)builder.Finish(3U, 30U);
+    assert(InspectFeedFrame(frame, geometry, {.incompat = kFeatureMessages}).message == message);
+    bool refused = false;
+    try {
+        (void)InspectFeedFrame(frame, geometry, {});
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()).find("tlv_message_without_feature") != std::string_view::npos;
+    }
+    assert(refused);
+    for (const auto& invalid : {FeedMessage{"Orders", ""}, FeedMessage{"", "x"}, FeedMessage{"9th", ""},
+             FeedMessage{std::string(kMaxFeedChannelBytes + 1U, 'c'), ""},
+             FeedMessage{"orders", std::string(kMaxFeedMessageBytes + 1U, 'm')}}) {
+        std::vector<std::uint8_t> bytes;
+        bool threw = false;
+        try {
+            WalFrameBuilder invalid_builder(&bytes, 1U, {}, std::nullopt, false, &invalid);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        assert(threw && bytes.empty());
+    }
 }
 
 void PositionsAndLag() {
@@ -332,6 +525,11 @@ void PositionsAndLag() {
         (void)table->SubscribeFeed({.buffer_bytes = 8192U});
     }));
     assert(FeedTestAccess::BufferedBytes(*table) == buffered);
+    // A rejected channel list leaves the idle ring available for AFTER.
+    assert(txn_test::ThrowsAs<std::invalid_argument>([&] {
+        (void)table->SubscribeFeed({.after = old->position, .channels = {"Audit"}});
+    }));
+    assert(FeedTestAccess::Capturing(*table) && FeedTestAccess::BufferedBytes(*table) == buffered);
     {
         auto lease = table->Acquire();
         lease->store().SetBlockBits(0, 0, Bits(2));
@@ -398,7 +596,9 @@ void ToggleUnderLoad() {
         auto first = Next(*subscription);
         assert(first->kind == FeedEntry::Kind::kChange && first->position.revision > start.revision);
         table->StopFeed();
-        assert(Next(*subscription)->kind == FeedEntry::Kind::kEnd);
+        const auto ended = Next(*subscription);
+        assert(ended->kind == FeedEntry::Kind::kEnd && ended->protocol_frame &&
+            *ended->protocol_frame == "-ERR INTERNAL reason=watch_feed_failed watched feed was stopped; watch it again\r\n");
     }
     stop.store(true);
     for (auto& thread : writers) thread.join();
@@ -530,8 +730,8 @@ void ChunkCoordinatesBeyondAbsoluteBlockDomain() {
     auto table = catalog.Find("default");
     const ChunkCoord coordinate{std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::min()};
     auto feed = table->SubscribeFeed();
-    auto inside = table->SubscribeFeed({.area = FeedArea{coordinate, coordinate}});
-    auto outside = table->SubscribeFeed({.area = FeedArea{{0, 0}, {0, 0}}});
+    auto inside = table->SubscribeFeed({.areas = {FeedArea{coordinate, coordinate}}});
+    auto outside = table->SubscribeFeed({.areas = {FeedArea{{0, 0}, {0, 0}}}});
     {
         auto lease = table->Acquire();
         auto state = lease->store().ReadChunkState(coordinate.x, coordinate.y);
@@ -557,7 +757,7 @@ void AbsentBlockBytesAreCanonicalizedBeforeCommit() {
     (void)feed_test::CreateDefault(catalog);
     auto table = catalog.Find("default");
     auto feed = table->SubscribeFeed();
-    auto area = table->SubscribeFeed({.area = FeedArea{{0, 0}, {0, 0}}});
+    auto area = table->SubscribeFeed({.areas = {FeedArea{{0, 0}, {0, 0}}}});
     {
         auto lease = table->Acquire();
         auto state = lease->store().ReadChunkState(0, 0);
@@ -566,6 +766,343 @@ void AbsentBlockBytesAreCanonicalizedBeforeCommit() {
         assert(lease->store().SetChunkStateBytes(0, 0, state.payload, state.presence_bitmap) == state.version);
     }
     assert(!feed->Next() && !area->Next());
+}
+
+// A chunk in any area is kept; watches with the same filters receive one
+// projected entry and frame, which nothing keeps once all of them read it.
+void SeveralAreasShareOneProjection() {
+    ScopedTempDir dir("chunkdb-feed-areas");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    const auto run = [&](const std::string& statement) { return engine.Execute(session, statement + "\r\n"); };
+    ExpectReply(run("CREATE TABLE t (n u8, m u8) CHUNK 2 x 2"), "+OK\r\n");
+    auto table = catalog->Find("t");
+    const FeedArea low{{0, 0}, {0, 0}}, high{{2, 2}, {2, 2}};
+    const auto m = table->geometry().layout().schema().columns[1].id;
+    auto first = table->SubscribeFeed({.areas = {low, high}});
+    auto second = table->SubscribeFeed({.areas = {high, low, low}});
+    auto projected = table->SubscribeFeed({.areas = {low, high}, .column_ids = std::vector<std::uint32_t>{m}});
+    auto alone = table->SubscribeFeed({.areas = {low}});
+    SessionState watching;
+    (void)engine.Execute(watching, "HELLO 3\r\n");
+    assert(engine.Execute(watching, "WATCH t AREA 2 2 TO 2 2, AREA 0 0 TO 0 0\r\n")[0] == '%');
+    // A second WATCH leaves the open one in place.
+    const auto* open = watching.watch.get();
+    assert(engine.Execute(watching, "WATCH t\r\n").starts_with("-ERR INVALID_ARGUMENT"));
+    assert(watching.watch.get() == open);
+    ExpectReply(run("BEGIN"), "+OK\r\n");
+    ExpectReply(run("SET BLOCK 0 0 IN t n = 1, m = 4"), "_\r\n");
+    ExpectReply(run("SET BLOCK 2 2 IN t n = 2, m = 5"), "_\r\n");
+    ExpectReply(run("SET BLOCK 4 4 IN t n = 3, m = 6"), "_\r\n");
+    const auto committed = VersionReply(run("COMMIT"));
+    auto a = Next(*first);
+    assert(a->position.revision == committed && a->blocks.size() == 2U &&
+        a->protocol_frame && *a->protocol_frame == EncodeFeedEntry(*a));
+    for (const auto& block : a->blocks) assert(block.chunk == low.first || block.chunk == high.first);
+    auto b = Next(*second);
+    assert(b == a);
+    assert(Next(*watching.watch) == a);
+    const auto c = Next(*projected);
+    assert(c != a && c->blocks.size() == 2U && c->blocks[0].after->size() == 1U && *c->protocol_frame == EncodeFeedEntry(*c));
+    const auto d = Next(*alone);
+    assert(d->blocks.size() == 1U && d->blocks[0].chunk == low.first);
+    const std::weak_ptr<const FeedEntry> shared = a;
+    a.reset();
+    b.reset();
+    assert(shared.expired());
+    assert(txn_test::ThrowsAs<std::invalid_argument>([&] {
+        (void)table->SubscribeFeed({.areas = std::vector<FeedArea>(kMaxFeedAreas + 1U, low)});
+    }));
+    assert(txn_test::ThrowsAs<std::invalid_argument>([&] { (void)table->SubscribeFeed({.areas = {low, FeedArea{{0, 0, 0}, {0, 0, 0}, 3U}}}); }));
+}
+
+void FailedChunkProjectionJoinKeepsCaptureMode() {
+    class FailJoin final : public FeedTestHook {
+      public:
+        void Run(Point point, std::uint64_t) override {
+            if (point == Point::kBeforeProjectionJoin) throw std::bad_alloc();
+        }
+    } fail_join;
+    ScopedTempDir dir("chunkdb-feed-failed-projection-join");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = CreateDefault(catalog);
+    auto ordinary = table->SubscribeFeed();
+    FeedTestAccess::SetHook(*table, &fail_join);
+    const bool failed = txn_test::ThrowsAs<std::bad_alloc>([&] { (void)table->SubscribeFeed({.chunks = true}); });
+    FeedTestAccess::SetHook(*table, nullptr);
+    assert(failed);
+
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+    store.SetBlock(0, 0, {{"bits", BitsValue{Bits(1U)}}});
+    const auto entry = Next(*ordinary);
+    assert(entry->kind == FeedEntry::Kind::kChange && !entry->chunk_forms_complete);
+}
+
+// WATCH AREA on a watching session replaces the areas of its watch after the
+// position it answers, and the watch then shares the projection of its new
+// filters; a refused replacement keeps the areas, and a full WATCH stays refused.
+void ReplaceWatchAreas() {
+    ScopedTempDir dir("chunkdb-feed-replace-areas");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    const auto run = [&](const std::string& statement) { return engine.Execute(session, statement + "\r\n"); };
+    ExpectReply(run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    auto table = catalog->Find("t");
+    const FeedArea low{{0, 0}, {0, 0}}, high{{2, 2}, {2, 2}};
+    auto other = table->SubscribeFeed({.areas = {high}});
+    SessionState watching;
+    (void)engine.Execute(watching, "HELLO 3\r\n");
+    const auto none = engine.Execute(watching, "WATCH AREA 0 0 TO 0 0\r\n");
+    assert(none.starts_with("-ERR INVALID_ARGUMENT") && none.find("no watch is open") != std::string::npos);
+    assert(engine.Execute(watching, "WATCH t AREA 0 0 TO 0 0\r\n")[0] == '%');
+    const auto written = VersionReply(run("SET BLOCK 0 0 IN t n = 1"));
+    const auto first = Next(*watching.watch);
+    assert(first->position.revision == written && first->blocks.size() == 1U && first->blocks[0].chunk == low.first);
+    const auto replaced = engine.Execute(watching, "WATCH AREA 2 2 TO 2 2\r\n");
+    assert(replaced[0] == '%' && replaced.ends_with("$8\r\nrevision\r\n:" + std::to_string(first->position.revision) + "\r\n"));
+    const auto* open = watching.watch.get();
+    assert(engine.Execute(watching, "WATCH AREA 0 0 0 TO 0 0 0\r\n").starts_with("-ERR INVALID_ARGUMENT"));
+    assert(engine.Execute(watching, "WATCH t AREA 0 0 TO 0 0\r\n").starts_with("-ERR INVALID_ARGUMENT"));
+    assert(watching.watch.get() == open);
+    ExpectReply(run("BEGIN"), "+OK\r\n");
+    ExpectReply(run("SET BLOCK 0 0 IN t n = 2"), "_\r\n");
+    ExpectReply(run("SET BLOCK 4 4 IN t n = 3"), "_\r\n");
+    // Simulate a stall beyond the production default without waiting.
+    assert(session.transaction);
+    session.transaction->started -= EngineConfig{}.txn_max_duration;
+    const auto committed = VersionReply(run("COMMIT"));
+    const auto second = Next(*watching.watch);
+    assert(second->position.revision == committed && second->blocks.size() == 1U && second->blocks[0].chunk == high.first);
+    assert(Next(*other) == second);
+}
+
+// Areas replaced while writes flow: the watch keeps the old area through the
+// answered revision and the new one after it, and another watch of the old
+// area, its former group, still receives every change of that area.
+void ReplaceWatchAreasWhileWriting() {
+    ScopedTempDir dir("chunkdb-feed-replace-areas-writes");
+    auto catalog = std::make_shared<TableCatalog>(Config(dir.path()));
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    (void)engine.Execute(session, "HELLO 3\r\n");
+    const auto run = [&](SessionState& on, const std::string& statement) {
+        const auto reply = engine.Execute(on, statement + "\r\n");
+        assert(reply[0] != '-');
+        return reply;
+    };
+    const auto revision = [](const std::string& reply) { return std::stoull(reply.substr(reply.rfind(':') + 1U)); };
+    run(session, "CREATE TABLE t (n u8) CHUNK 2 x 2");
+    auto table = catalog->Find("t");
+    const FeedArea low{{0, 0}, {0, 0}}, high{{2, 2}, {2, 2}};
+    auto peer = table->SubscribeFeed({.areas = {low}});
+    SessionState watching;
+    (void)engine.Execute(watching, "HELLO 3\r\n");
+    assert(engine.Execute(watching, "WATCH t AREA 0 0 TO 0 0\r\n")[0] == '%');
+    constexpr int kWrites = 200;
+    std::thread writer([&] {
+        SessionState writes;
+        (void)engine.Execute(writes, "HELLO 3\r\n");
+        // Each area's value changes on every write, so each write is one change.
+        for (int i = 0; i < kWrites; ++i)
+            (void)run(writes, std::string("SET BLOCK ") + (i % 2 == 0 ? "0 0" : "4 4") + " IN t n = " + std::to_string(i / 2 + 1));
+    });
+    std::vector<std::shared_ptr<const FeedEntry>> entries;
+    for (int i = 0; i < 10; ++i) entries.push_back(Next(*watching.watch));
+    const auto replaced = revision(engine.Execute(watching, "WATCH AREA 2 2 TO 2 2\r\n"));
+    writer.join();
+    const auto last_high = revision(run(session, "SET BLOCK 4 4 IN t n = 255"));
+    const auto last_low = revision(run(session, "SET BLOCK 0 0 IN t n = 255"));
+    while (entries.back()->position.revision < last_high) entries.push_back(Next(*watching.watch));
+    assert(entries.back()->position.revision == last_high);
+    for (const auto& entry : entries) {
+        assert(entry->kind == FeedEntry::Kind::kChange && entry->blocks.size() == 1U);
+        assert(entry->blocks[0].chunk == (entry->position.revision <= replaced ? low.first : high.first));
+    }
+    std::size_t low_changes = 0U;
+    for (auto entry = Next(*peer);; entry = Next(*peer)) {
+        assert(entry->kind == FeedEntry::Kind::kChange && entry->blocks.size() == 1U && entry->blocks[0].chunk == low.first);
+        ++low_changes;
+        if (entry->position.revision == last_low) break;
+    }
+    assert(low_changes == static_cast<std::size_t>(kWrites / 2 + 1));
+}
+
+// A projection group keeps an item only while another member must still read
+// it, within its share of the feed budget and above the ring floor; an item
+// that is the ring entry itself does not outlive the ring.
+void ProjectionGroupBounds() {
+    ScopedTempDir dir("chunkdb-feed-group-bounds");
+    TableCatalog catalog(Config(dir.path()));
+    (void)feed_test::CreateDefault(catalog);
+    auto table = catalog.Find("default");
+    // Ungrouped; each read waits until the sender has placed that write in the ring.
+    auto plain = table->SubscribeFeed({.buffer_bytes = 4096U});
+    std::uint32_t value = 0U;
+    const auto write = [&] {
+        { auto lease = table->Acquire(); lease->store().SetBlockBits(0, 0, Bits(++value)); }
+        assert(Next(*plain)->kind == FeedEntry::Kind::kChange);
+    };
+    const auto evict = [&] { for (int i = 0; i < 64; ++i) write(); };
+    // NO BEFORE copies every change, so each read either shares or projects its own.
+    auto fast = table->SubscribeFeed({.no_before = true});
+    auto slow = table->SubscribeFeed({.no_before = true});
+    std::vector<std::unique_ptr<FeedSubscription>> others;
+    for (std::int64_t i = 1; i < 64; ++i) others.push_back(table->SubscribeFeed({.areas = {FeedArea{{i, i}, {i, i}}}}));
+    // 64 groups leave each a share of 64 bytes, less than one projection.
+    write();
+    auto a = Next(*fast);
+    const std::weak_ptr<const FeedEntry> unshared = a;
+    a.reset();
+    assert(unshared.expired());
+    others.clear();
+    // The last member to read a change keeps nothing for the others.
+    auto b = Next(*slow);
+    assert(b->kind == FeedEntry::Kind::kChange && b->position == fast->position());
+    const std::weak_ptr<const FeedEntry> last = b;
+    b.reset();
+    assert(last.expired());
+    write();
+    a = Next(*fast);
+    const std::weak_ptr<const FeedEntry> shared = a;
+    a.reset();
+    assert(Next(*slow) == shared.lock());
+    assert(shared.expired());
+    // The ring floor passes an item that the slow member never read.
+    write();
+    a = Next(*fast);
+    const std::weak_ptr<const FeedEntry> held = a;
+    a.reset();
+    assert(!held.expired());
+    evict();
+    assert(Next(*fast)->kind == FeedEntry::Kind::kResync && !held.expired());
+    write();
+    assert(Next(*fast)->kind == FeedEntry::Kind::kChange && held.expired());
+    assert(Next(*slow)->kind == FeedEntry::Kind::kResync);
+    // An area that holds every change shares the ring entry without holding it.
+    auto reader = table->SubscribeFeed({.areas = {FeedArea{{0, 0}, {0, 0}}}});
+    auto lagging = table->SubscribeFeed({.areas = {FeedArea{{0, 0}, {0, 0}}}});
+    { auto lease = table->Acquire(); lease->store().SetBlockBits(0, 0, Bits(++value)); }
+    auto change = Next(*plain);
+    assert(Next(*reader) == change);
+    const std::weak_ptr<const FeedEntry> ring_entry = change;
+    change.reset();
+    evict();
+    assert(ring_entry.expired());
+    assert(Next(*lagging)->kind == FeedEntry::Kind::kResync);
+}
+
+// A new projection group shrinks every share, so the groups together keep at
+// most the feed budget, and nothing the ring floor passed stays.
+void ProjectionGroupsShareTheBudget() {
+    ScopedTempDir dir("chunkdb-feed-group-budget");
+    TableCatalog catalog(Config(dir.path()));
+    (void)feed_test::CreateDefault(catalog);
+    auto table = catalog.Find("default");
+    auto plain = table->SubscribeFeed({.buffer_bytes = 4096U});
+    std::uint32_t value = 0U;
+    const auto write = [&] {
+        { auto lease = table->Acquire(); lease->store().SetBlockBits(0, 0, Bits(++value)); }
+        assert(Next(*plain)->kind == FeedEntry::Kind::kChange);
+    };
+    auto fast = table->SubscribeFeed({.no_before = true});
+    auto slow = table->SubscribeFeed({.no_before = true});
+    // Alone, the group may keep the whole budget for the slow member.
+    write();
+    auto a = Next(*fast);
+    const std::weak_ptr<const FeedEntry> alone = a;
+    a.reset();
+    assert(!alone.expired());
+    // 63 more groups leave it 64 bytes, less than one projection.
+    std::vector<std::unique_ptr<FeedSubscription>> others;
+    for (std::int64_t i = 1; i < 64; ++i) others.push_back(table->SubscribeFeed({.areas = {FeedArea{{i, i}, {i, i}}}}));
+    assert(alone.expired());
+    assert(Next(*slow)->kind == FeedEntry::Kind::kChange);
+    // A fresh projection that exceeds this share cannot be reused by a peer.
+    write();
+    {
+        const auto first = Next(*fast);
+        const auto second = Next(*slow);
+        assert(first->kind == FeedEntry::Kind::kChange && second->kind == FeedEntry::Kind::kChange);
+        assert(first != second && first->position == second->position);
+        assert(first->protocol_frame && second->protocol_frame && *first->protocol_frame == *second->protocol_frame);
+    }
+    others.clear();
+    // An item that still fits the share goes once the ring floor has passed it.
+    write();
+    a = Next(*fast);
+    const std::weak_ptr<const FeedEntry> passed = a;
+    a.reset();
+    for (int i = 0; i < 64; ++i) write();
+    assert(!passed.expired());
+    auto other = table->SubscribeFeed({.areas = {FeedArea{{1, 1}, {1, 1}}}});
+    assert(passed.expired());
+}
+
+// Records whether `entry` was freed while its feed's ring mutex was held:
+// 0 not yet freed, 1 freed outside it, 2 freed under it.
+std::shared_ptr<std::atomic<int>> ObserveFree(Table& table, const std::shared_ptr<const FeedEntry>& entry) {
+    auto state = std::make_shared<std::atomic<int>>(0);
+    auto& ring = FeedTestAccess::RingMutex(table);
+    // The projection was built mutable; only this test changes it.
+    auto& target = const_cast<FeedEntry&>(*entry);
+    target.protocol_frame = std::shared_ptr<const std::string>(new std::string(*entry->protocol_frame),
+        [&ring, state](const std::string* frame) {
+            delete frame;
+            // The freeing thread may hold the mutex, so another one tests it.
+            const bool unlocked = std::async(std::launch::async, [&ring] {
+                const auto until = std::chrono::steady_clock::now() + 2s;
+                do {
+                    if (ring.try_lock()) { ring.unlock(); return true; }
+                    std::this_thread::yield();
+                } while (std::chrono::steady_clock::now() < until);
+                return false;
+            }).get();
+            state->store(unlocked ? 1 : 2);
+        });
+    return state;
+}
+
+// Readers free the group items they prune after releasing the ring mutex,
+// which writers take at a full ring.
+void ProjectionGroupFreesOutsideRing() {
+    ScopedTempDir dir("chunkdb-feed-group-free");
+    TableCatalog catalog(Config(dir.path()));
+    (void)feed_test::CreateDefault(catalog);
+    auto table = catalog.Find("default");
+    auto plain = table->SubscribeFeed({.buffer_bytes = 4096U});
+    std::uint32_t value = 0U;
+    const auto write = [&] {
+        { auto lease = table->Acquire(); lease->store().SetBlockBits(0, 0, Bits(++value)); }
+        assert(Next(*plain)->kind == FeedEntry::Kind::kChange);
+    };
+    auto fast = table->SubscribeFeed({.no_before = true});
+    auto slow = table->SubscribeFeed({.no_before = true});
+    write();
+    auto a = Next(*fast);
+    const auto floor_pruned = ObserveFree(*table, a);
+    a.reset();
+    for (int i = 0; i < 64; ++i) write();
+    assert(Next(*fast)->kind == FeedEntry::Kind::kResync && floor_pruned->load() == 0);
+    // The next read finds its entry after pruning the item the floor passed.
+    write();
+    a = Next(*fast);
+    assert(a->kind == FeedEntry::Kind::kChange && floor_pruned->load() == 1);
+    const auto read_past = ObserveFree(*table, a);
+    a.reset();
+    // The slow member's resync moves it past the item fast kept for it.
+    assert(Next(*slow)->kind == FeedEntry::Kind::kResync && read_past->load() == 1);
+    // So does an explicit resync.
+    write();
+    a = Next(*fast);
+    const auto skipped = ObserveFree(*table, a);
+    a.reset();
+    (void)slow->Resync();
+    assert(skipped->load() == 1);
 }
 
 void RefuseUnsupported() {
@@ -611,4 +1148,16 @@ int main(int argc, char** argv) {
     FailedSchemaPublicationEndsFeedWithoutBlockingTable(true);
     ChunkCoordinatesBeyondAbsoluteBlockDomain();
     AbsentBlockBytesAreCanonicalizedBeforeCommit();
+    SeveralAreasShareOneProjection();
+    FailedChunkProjectionJoinKeepsCaptureMode();
+    ReplaceWatchAreas();
+    ReplaceWatchAreasWhileWriting();
+    ProjectionGroupBounds();
+    ProjectionGroupsShareTheBudget();
+    ProjectionGroupFreesOutsideRing();
+    MessagesRideTheirCommit();
+    MessagesFollowAreaFilters();
+    ChannelWatchProjection();
+    ChannelChunksResumeFromRowHistory();
+    MessageFrames();
 }

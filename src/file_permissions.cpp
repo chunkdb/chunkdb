@@ -45,7 +45,7 @@ std::vector<unsigned char> OwnerAcl(PSID owner, bool directory) {
     return bytes;
 }
 #else
-void RequireOwnerOnlyMode(const struct stat& status, const std::filesystem::path& path, bool directory) {
+void RequireOwnerOnlyMode(const struct stat& status, NativeFilePath path, bool directory) {
     const bool correct_type = directory ? S_ISDIR(status.st_mode) : S_ISREG(status.st_mode);
     if (!correct_type || (status.st_mode & 07777) != (directory ? 0700 : 0600)) {
         throw std::runtime_error("filesystem did not enforce owner-only permissions: " + path.string());
@@ -55,7 +55,7 @@ void RequireOwnerOnlyMode(const struct stat& status, const std::filesystem::path
 }  // namespace
 
 #ifndef _WIN32
-void RequireOwnerOnlyDescriptor(int fd, const std::filesystem::path& path, bool directory) {
+void RequireOwnerOnlyDescriptor(int fd, NativeFilePath path, bool directory) {
     struct stat status {};
     if (::fstat(fd, &status) != 0) {
         throw std::system_error(errno, std::generic_category(), "inspect owner-only permissions: " + path.string());
@@ -63,7 +63,7 @@ void RequireOwnerOnlyDescriptor(int fd, const std::filesystem::path& path, bool 
     RequireOwnerOnlyMode(status, path, directory);
 }
 
-int OpenOwnerOnlyFile(const std::filesystem::path& path, int flags) {
+int OpenOwnerOnlyFile(NativeFilePath path, int flags) {
     const int fd = ::open(path.c_str(), flags | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         // Preserve existing-file permissions, without a create/follow race.
@@ -84,11 +84,24 @@ int OpenOwnerOnlyFile(const std::filesystem::path& path, int flags) {
 
 #ifdef _WIN32
 OwnerOnlySecurity::OwnerOnlySecurity(const std::filesystem::path& path, bool directory) {
+    InitializeForParent(path.native().starts_with(L"\\\\") ?
+          std::filesystem::path(BackupWindowsParentApiName(path.native())) :
+          std::filesystem::absolute(path).parent_path(), directory);
+}
+
+OwnerOnlySecurity::OwnerOnlySecurity(NativeFilePath path, const std::filesystem::path* known_parent) {
+    if (path.native().starts_with(L"\\\\")) {
+        InitializeForParent(std::filesystem::path(BackupWindowsParentApiName(path.native())), false);
+    } else if (known_parent != nullptr) {
+        InitializeForParent(*known_parent, false);
+    } else {
+        InitializeForParent(std::filesystem::absolute(path.path()).parent_path(), false);
+    }
+}
+
+void OwnerOnlySecurity::InitializeForParent(const std::filesystem::path& parent, bool directory) {
     // Inspect the resolved parent volume before creation: FAT ignores the
     // supplied security descriptor, and a post-create check would be too late.
-    const auto parent = path.native().starts_with(L"\\\\") ?
-        std::filesystem::path(BackupWindowsParentApiName(path.native())) :
-        std::filesystem::absolute(path).parent_path();
     Handle parent_handle(CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));

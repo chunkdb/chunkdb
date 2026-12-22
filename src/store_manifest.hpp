@@ -14,6 +14,8 @@
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/schema.hpp"
 #include "feature_flags.hpp"
+#include "commit_group_owner_format.hpp"
+#include "replication_group.hpp"
 
 namespace chunkdb {
 
@@ -27,7 +29,7 @@ class EarlierDevelopmentFormatError : public std::runtime_error {
 // flags, geometry, a random store id, options and columns. Direct creation
 // publishes its checked empty inventory first; both precede chunk data.
 // The manifest is replaced atomically for option or column changes.
-// Little-endian (docs/STORAGE_FORMAT.md Section 1.2):
+// Little-endian (docs/storage-format/table-manifest.md):
 //   [0, 4)    magic "CKMF"
 //   [4, 6)    u16 manifest version (5)
 //   [6, 8)    u16 reserved, zero
@@ -45,6 +47,7 @@ inline constexpr std::string_view kStoreManifestFileName = "table.manifest";
 inline constexpr std::uint16_t kStoreManifestVersion = 5;
 inline constexpr std::size_t kStoreManifestMinSize = 80;
 inline constexpr std::size_t kStoreManifestMaxSize = 1024U * 1024U;
+inline constexpr std::string_view kNativeWalConversionFileName = "chunkdb.native-wal.pending";
 
 // Option TLV types of a table manifest. Each appears at most once; an absent
 // one takes its TableOptions default.
@@ -58,7 +61,23 @@ inline constexpr std::uint16_t kOptionVarMaxChunkBytes = 6;        // u64, Requi
 inline constexpr std::uint16_t kOptionFeedBufferBytes = 8;         // u64, > 0
 inline constexpr std::uint16_t kOptionSlotMaxBytes = 9;            // u64, > 0
 inline constexpr std::uint16_t kOptionParentEpoch = 10;            // 16-byte store id
-inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, including zero
+inline constexpr std::uint16_t kOptionForkRevision = 11;           // u64, then u8 1 for partial restore only
+inline constexpr std::uint16_t kOptionCommitOwnerScope = 16;        // checked 40-byte immutable scope
+inline constexpr std::uint16_t kOptionFollower = 14;               // u64 base revision, including zero
+inline constexpr std::uint16_t kOptionExpireColumn = 13;           // u32 block column id, > 0
+// The name floor of an ordinary table that took its name by SWAP TABLES, RENAME TO or
+// RESTORE TABLE (ChunkStore::ReportedVersion); absent when zero.
+inline constexpr std::uint16_t kOptionNameFloor = 15;              // u64, > 0
+inline constexpr std::uint16_t kOptionMaxDiskBytes = 12;           // u64, > 0; absent for no limit
+
+inline constexpr std::uint16_t kOptionSecondaryIndexes = 17;
+inline constexpr std::uint16_t kOptionPrefixIndexes = 18;
+
+[[nodiscard]] bool IsValidIndexName(std::string_view name) noexcept;
+[[nodiscard]] std::size_t RequireIndexColumn(const TableSchema& schema, const TableIndexDefinition& index);
+
+void RequireCompatibleIndexColumns(const std::vector<TableIndexDefinition>& indexes,
+    const TableSchema& before, const TableSchema& after);
 
 struct StoreManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
@@ -72,9 +91,17 @@ struct StoreManifest {
     // Owned metadata is separate from mutable options, so option replacements
     // cannot erase the restore relationship. Both TLVs are absent or present.
     std::optional<TableLineage> lineage{};
+    // A follower table (docs/design/REPLICATION_APPLY.md): changed only by
+    // APPLY, with its store id the primary's epoch. The value is the base
+    // revision, below which the follower holds the primary's state.
+    std::optional<std::uint64_t> follower{};
     // Omitted only by block-only construction APIs; the encoded envelope
     // always contains its complete companion domain and shared history.
     std::optional<TableSchema> chunk_schema{};
+    std::optional<CommitOwnerScope> commit_owner{};
+    // Owned like the lineage: option replacements keep it. 0 when absent.
+    std::uint64_t name_floor = 0;
+    std::vector<TableIndexDefinition> indexes{};
 };
 
 // Options area holding every option of `options`.
@@ -86,8 +113,18 @@ void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options);
 // ParseStoreManifest has already checked that the manifest's features allow
 // them.
 [[nodiscard]] TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options);
+class IncompatibleTableOptionsError : public std::invalid_argument {
+  public:
+    using std::invalid_argument::invalid_argument;
+};
+// Checks whether the options can be used with the table's stored features.
+void RequireCompatibleTableOptions(FeatureFlags features, const TableOptions& options);
+// Throws std::invalid_argument unless the expire_column of `options`, when
+// set, is a u64 block column of `schema` that no narrowing changes.
+void RequireValidExpireColumn(const TableOptions& options, const TableSchema& schema);
 
 [[nodiscard]] std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir);
+void RequireNoPendingNativeWalConversion(const std::filesystem::path& data_dir);
 [[nodiscard]] std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest);
 // Advance the unchanged companion of one column-domain change, then validate
 // both complete histories before the caller publishes a replacement manifest.
@@ -102,6 +139,11 @@ void AlignManifestSchemaDomains(
 // Returns std::nullopt only when the manifest does not exist. A manifest that
 // cannot be inspected, read, or parsed is an error.
 [[nodiscard]] std::optional<StoreManifest> ReadStoreManifest(const std::filesystem::path& data_dir);
+struct StoreManifestReadHook {
+    virtual ~StoreManifestReadHook() = default;
+    virtual void AfterOpen(const std::filesystem::path& path) = 0;
+};
+void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 // Whether a top-level entry of a store directory is chunkdb state: chunk
 // directories (`L_<x>_<y>`), the manifest and bookkeeping (`chunkdb.*`,
 // `.chunkdb.*`). The writer lock and unpublished manifest temp files are not,
@@ -118,7 +160,7 @@ void AlignManifestSchemaDomains(
 
 // `chunkdb.manifest` records that a directory is a chunkdb data directory
 // holding tables under `tables/`, with feature flags for the directory
-// itself (docs/STORAGE_FORMAT.md Section 1.1). Little-endian:
+// itself (docs/storage-format/data-directory-manifest.md). Little-endian:
 //   [0, 4)    magic "CKDM"
 //   [4, 6)    u16 version (2)
 //   [6, 8)    u16 reserved, zero
@@ -127,6 +169,8 @@ void AlignManifestSchemaDomains(
 //   [36, 40)  u32 options_size
 //   [40, 40 + options_size)  options: TLV entries (u16 type, u16 length):
 //                            1 version_floor (u64, see below)
+//                            2 commit owner scope
+//                            3 replication membership
 //   then      u32 CRC32 over every preceding byte
 inline constexpr std::string_view kDataDirManifestFileName = "chunkdb.manifest";
 inline constexpr std::uint16_t kDataDirManifestVersion = 2;
@@ -137,13 +181,19 @@ struct DataDirManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
     StoreId data_dir_id{};
     std::vector<std::uint8_t> options;
+    std::optional<CommitOwnerScope> commit_owner{};
+    std::optional<ReplicationMembership> replication_membership{};
+    bool replication_log_required = false;
 };
 
-// Every version token a table of the directory issued is below the
-// version_floor option (raised when a table is dropped); a table's version
-// clock starts there, so a table dropped and created again under the same
-// name never reuses a token. 0 when the option is absent.
+// Every version token a table that gave up its name issued is below the
+// version_floor option (raised by DROP TABLE, RENAME TO and SWAP TABLES
+// before the name changes); every table's version clock opens at or above
+// it, so a table that takes a name never reuses a token of a table that
+// held it. 0 when the option is absent.
 inline constexpr std::uint16_t kDataDirOptionVersionFloor = 1;
+inline constexpr std::uint16_t kDataDirOptionCommitOwnerScope = 2;
+inline constexpr std::uint16_t kDataDirOptionReplicationMembership = 3;
 [[nodiscard]] std::uint64_t DataDirVersionFloor(const DataDirManifest& manifest);
 void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor);
 

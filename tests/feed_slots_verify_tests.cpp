@@ -149,9 +149,15 @@ void ArchiveValidation() {
         .epoch = fixture.manifest.store_id, .coord = {0, 0}, .first = 2U, .base_schema = 1U}, kMaxChunkImageFileBytes));
     const auto bytes = fixture.Archive();
     Save(fixture.Wal(), bytes);
+    const auto foreign = fixture.Wal("notes.1-2.wal");
+    Save(foreign, {1U});
     auto [counts, output] = fixture.Verify();
     assert(counts.errors == 0U && output.find("feed_archive_wal_invalid") == std::string::npos);
+    assert(output.find("foreign_entry") != std::string::npos && LoadFile(foreign) == std::vector<std::uint8_t>{1U});
     assert(LoadFile(fixture.Wal()) == bytes);
+    std::filesystem::rename(fixture.Wal(), fixture.Wal("C_0_0.02-04.wal"));
+    assert(fixture.Verify().second.find("feed_archive_name_invalid") != std::string::npos);
+    std::filesystem::rename(fixture.Wal("C_0_0.02-04.wal"), fixture.Wal());
     std::filesystem::rename(fixture.Wal(), fixture.Wal("C_0_0.2-5.wal"));
     assert(fixture.Verify().second.find("feed_archive_wal_invalid") != std::string::npos);
     std::filesystem::rename(fixture.Wal("C_0_0.2-5.wal"), fixture.Wal());

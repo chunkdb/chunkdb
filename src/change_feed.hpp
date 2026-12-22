@@ -1,12 +1,18 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <span>
+#include <stop_token>
 #include <thread>
 
+#include "chunkdb/byte_budget.hpp"
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/geometry.hpp"
 
@@ -14,20 +20,29 @@ namespace chunkdb {
 
 // The current write scope's identity; an empty view denotes anonymity.
 [[nodiscard]] std::string_view CurrentWriteUser() noexcept;
+[[nodiscard]] const WriteMetadata* CurrentWriteMetadata() noexcept;
 
 // Isolated deterministic hook, like the transaction pause points. Tests must
 // install it before starting writers and retain it until the feed stops.
 struct FeedTestHook {
-    enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume, kBeforeLingerPause };
+    enum class Point { kBeforeSlot, kAfterVersion, kAfterClock, kBeforeMerge, kBeforeMergeDrain, kBeforeResume, kAfterResume,
+        kBeforeLingerPause, kBeforeProjectionJoin, kBeforeMaintenanceVersion, kBeforeNextWait, kBeforeCompletionWait,
+        kBeforeDecode, kBeforeEncode, kAfterEncode, kAfterRingAppend };
     virtual ~FeedTestHook() = default;
     virtual void Run(Point point, std::uint64_t revision) = 0;
 };
 struct FeedTestAccess {
+#ifdef CHUNKDB_FAILPOINTS
+    static void SynchronizeCompletionWait(ChunkStore& store);
+#endif
     static void SetHook(Table& table, FeedTestHook* hook);
     // Quiescent tests only: install before starting writers, remove after joining them.
     static void SetWriteHook(Table& table, FeedTestHook* hook);
+    static void SetWriteHook(ChunkStore& store, FeedTestHook* hook);
     static std::uint64_t Watermark(Table& table);
     static std::size_t BufferedBytes(Table& table);
+    // The ring mutex, for tests that check whether a free happens under it.
+    static std::mutex& RingMutex(Table& table);
     static bool WaitLingerExpired(Table& table, std::chrono::milliseconds timeout);
     static bool Capturing(Table& table);
     static void ExpireLinger(Table& table);
@@ -36,23 +51,96 @@ struct FeedTestAccess {
 };
 
 class FeedProducerRegistry;
+struct ChunkIndexRecord;
+
+// Subscriptions with the same filters share one projected entry, with its
+// frame, per ring entry. Only their readers use it; writers and the sender
+// never do. Items stay until every member has read past them or the ring
+// floor passes them, within the group's share of the feed budget. Items are
+// freed outside the group's mutex, and callers holding the ring mutex free
+// the ones they collect after releasing it.
+class FeedProjectionGroup {
+    struct Item {
+        std::uint64_t revision = 0;
+        std::weak_ptr<const FeedEntry> source;
+        // Null when `source` itself is the projection: the ring holds and charges it.
+        std::shared_ptr<const FeedEntry> result;
+        bool identity = false;
+        std::size_t bytes = 0;
+    };
+
+  public:
+    // Removed items, which the caller destroys once it holds no feed lock.
+    using Released = std::vector<Item>;
+    struct Key {
+        std::vector<FeedArea> areas;
+        std::optional<std::vector<std::uint32_t>> column_ids;
+        bool no_before = false;
+        bool chunks = false;
+        std::vector<std::string> channels{};
+        friend bool operator==(const Key&, const Key&) = default;
+    };
+    explicit FeedProjectionGroup(Key key) : key_(std::move(key)) {}
+    [[nodiscard]] const Key& key() const noexcept { return key_; }
+    // The shared projection of `source`, which may be null for one that keeps nothing.
+    [[nodiscard]] std::optional<std::shared_ptr<const FeedEntry>> Find(
+        const std::shared_ptr<const FeedEntry>& source, std::uint64_t floor, Released& released);
+    // The share is `budget` divided by the current group count, read under the group's mutex.
+    void Add(const std::shared_ptr<const FeedEntry>& source, std::shared_ptr<const FeedEntry> result,
+             std::size_t budget, const std::atomic<std::size_t>& groups);
+    // Drops items through `floor` and the oldest beyond `limit`, after a new group shrank the share.
+    void Trim(std::size_t limit, std::uint64_t floor, Released& released);
+    void Join(std::uint64_t position);
+    void Move(std::uint64_t from, std::uint64_t to);
+    void Leave(std::uint64_t position) noexcept;
+
+  private:
+    // Move the oldest items to `released`; without memory for that, they are freed in place.
+    void Prune(std::uint64_t through, Released& released) noexcept;
+    void Pop(std::size_t count, Released& released) noexcept;
+    const Key key_;
+    std::mutex mutex_;
+    std::deque<Item> items_;                 // Ascending revisions.
+    std::multiset<std::uint64_t> positions_; // Each member's last read revision.
+    std::size_t bytes_ = 0;
+};
 
 class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
   public:
-    ChangeFeed(StoreId epoch, std::size_t budget);
+    // `total`, when given, is the live feed limit shared by every table
+    // (--feed-total-bytes); each byte this feed holds counts toward both.
+    ChangeFeed(StoreId epoch, std::size_t budget, std::shared_ptr<ServerByteBudget> total = nullptr);
     ~ChangeFeed();
-    void Resume(ChunkStore& store);
+    void Resume(ChunkStore& store, bool ordinary = true);
     void Pause();
     // Exclusive table control only, after Pause has drained and joined the sender.
     void ResizeBudget(std::size_t budget);
-    // With `ended`, a static text, watches end with INTERNAL `ended` instead
-    // of NO_TABLE.
-    void End(const char* ended = nullptr);
+    // Record why the feed ended so each watch can report the terminal reply.
+    void End(FeedEndCause cause = FeedEndCause::kStopped);
     [[nodiscard]] bool attached() const noexcept { return clock_ != nullptr; }
     [[nodiscard]] std::size_t budget() const noexcept { return budget_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t CompletedWatermark() const;
     void NotifyDurableWatermark();
-    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options);
+    // A slot watch's live reader (`slot`) receives ring entries unprojected and
+    // joins no projection group: the watch projects each entry itself.
+    [[nodiscard]] std::unique_ptr<FeedSubscription> Subscribe(std::weak_ptr<Table> table, const FeedOptions& options,
+        std::vector<std::string> channels, bool slot);
+    // Control only, with the table closed to writers and checkpoint publication locked.
+    void EnableReplication(ChunkStore& store);
+    void DisableReplication() noexcept { replication_capture_.store(false, std::memory_order_release); }
+    [[nodiscard]] bool capturing_replication() const noexcept { return replication_capture_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool has_replication_watchers() const noexcept {
+        return replication_watchers_.load(std::memory_order_acquire) != 0U;
+    }
+    [[nodiscard]] bool has_ordinary_watchers() const noexcept {
+        return ordinary_watchers_.load(std::memory_order_acquire) != 0U;
+    }
+    [[nodiscard]] bool has_chunk_watchers() const noexcept {
+        return chunk_watchers_.load(std::memory_order_acquire) != 0U;
+    }
+    // Called under checkpoint publication after the index decision is visible.
+    void RecordCollection(ChunkStore& store, const ChunkIndexRecord& record);
+    void RecordCompaction(ChunkStore& store, std::uint64_t before);
 
   private:
     friend class FeedWriteGuard;
@@ -109,34 +197,53 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
         std::shared_ptr<const FeedEntry> entry;
         std::size_t bytes;
     };
-    Producer& ThreadProducer();
+    struct History {
+        std::deque<Retained> entries{};
+        std::uint64_t floor = 0U;
+        std::uint64_t reset = 0U;
+    };
+    struct Decoded {
+        std::shared_ptr<const FeedEntry> entry{};
+        std::shared_ptr<const FeedEntry> replication{};
+    };
     bool Reserve(std::size_t bytes) noexcept;
+    [[nodiscard]] std::size_t EntryBudget() const noexcept;
     // Writers: Reserve, evicting the oldest retained entries before refusing a capture.
     bool ReserveCapture(std::size_t bytes) noexcept;
+    bool ReserveWithEviction(std::size_t bytes) noexcept; // under mutex_
+    bool EvictOldest() noexcept; // under mutex_
     void Release(std::size_t bytes) noexcept;
     void Lost(std::uint64_t revision) noexcept;
     void Wake() noexcept;
-    std::uint64_t Watermark() const;
-    void ResumeImpl(ChunkStore& store);
+    std::uint64_t Watermark(bool include_maintenance = true) const;
+    void ResumeImpl(ChunkStore& store, bool ordinary);
     // Exclusive timer restoration must fail before reopening a table if Resume
     // captured an error for subscribers instead of throwing it.
     void RethrowError() const;
     [[nodiscard]] bool HasError() const;
     void Fail(std::exception_ptr error);
     void Send();
+    // Under mutex_: puts a filtered reader into the projection group of its
+    // filters, at its position; `released` holds what other groups trimmed.
+    void JoinGroup(FeedSubscription& subscription, bool chunks, FeedProjectionGroup::Released& released);
     void Merge(std::uint64_t watermark);
-    void Append(std::shared_ptr<const FeedEntry> entry, std::size_t bytes, RawWrite* consumed = nullptr,
-                bool notify = true);
+    void Append(History& history, std::shared_ptr<const FeedEntry> entry, std::size_t bytes, RawWrite* consumed = nullptr);
+    // Insert queued maintenance at the same ordered cut as writes. Caller holds mutex_.
+    bool DrainMaintenance(std::uint64_t through, bool discard = false);
+    void RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before);
+    void LoseMaintenance(ChunkStore& store);
     bool ReclaimSpare(std::size_t needed) noexcept;
     void DiscardBuffers(RawWrite& write) noexcept;
     void Recycle(Producer& producer, RawWrite* write) noexcept;
     void ClearRing();
-    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout);
-    std::shared_ptr<const FeedEntry> Decode(const RawWrite& write) const;
+    std::shared_ptr<const FeedEntry> Next(FeedSubscription& subscription, std::chrono::milliseconds timeout,
+        std::size_t* scan_budget = nullptr);
+    Decoded Decode(const RawWrite& write, FeedTestHook* hook) const;
     void RunHook(FeedTestHook::Point point, std::uint64_t version) const;
 
     const StoreId epoch_;
     std::atomic<std::size_t> budget_;
+    const std::shared_ptr<ServerByteBudget> total_;
     std::shared_ptr<FeedProducerRegistry> producers_;
     void ClearProducerBuffers();
     // Raw node/buffer capacity (staged, queued and cached) plus typed ring entries.
@@ -145,8 +252,16 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     std::atomic<bool> wake_{false};
     std::atomic<bool> stopping_{false};
     std::atomic<std::size_t> chunk_watchers_{0U};
+    std::atomic<std::size_t> ordinary_watchers_{0U};
+    std::atomic<std::size_t> replication_watchers_{0U};
+    // Set by exclusive table control with checkpoint publication locked.
+    std::atomic<bool> replication_capture_{false};
     std::atomic<FeedTestHook*> hook_{nullptr};
     std::thread sender_;
+    // Set before reserving a maintenance revision, cleared after its event or gap is published.
+    std::atomic<std::uint64_t> maintenance_bound_{0U};
+    // Changed only with the sender stopped.
+    bool ordinary_capture_ = true;
     // Sender sees a stable store/geometry between Resume and Pause. Readers
     // hold mutex_ while using clock_; Pause clears it before the store closes.
     std::atomic<std::uint64_t>* clock_ = nullptr;
@@ -157,17 +272,23 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     FeatureFlags features_{};
     mutable std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<Retained> ring_;
-    std::uint64_t floor_ = 0;
+    History ordinary_, replication_;
+    std::deque<Retained> maintenance_;
+    std::uint64_t replication_start_ = 0U;
+    // A maintenance decision without a feed entry can change the state at this revision.
+    std::optional<std::uint64_t> maintenance_gap_;
+    bool replication_started_empty_ = false;
     std::uint64_t watermark_ = 0;
     std::uint64_t drained_watermark_ = 0;
-    std::uint64_t reset_ = 0;
     bool closed_ = false;
-    const char* ended_ = nullptr;
+    FeedEndCause end_cause_ = FeedEndCause::kStopped;
     std::exception_ptr error_;
     mutable ChunkState before_scratch_, after_scratch_;
     mutable std::vector<std::uint8_t> value_scratch_;
     std::vector<std::weak_ptr<const std::function<void()>>> notifications_;
+    // Under mutex_; the count bounds each group's share of the budget.
+    std::vector<std::weak_ptr<FeedProjectionGroup>> groups_;
+    std::atomic<std::size_t> group_count_{0U};
     void Notify();
 };
 
@@ -179,15 +300,26 @@ class FeedProducerRegistry : public std::enable_shared_from_this<FeedProducerReg
     ~FeedProducerRegistry();
     [[nodiscard]] bool Completed(std::atomic<std::uint64_t>& clock, std::uint64_t through) const;
     [[nodiscard]] std::uint64_t CompletedFrontier(const std::atomic<std::uint64_t>& clock) const;
+    // Waits until Completed(clock, through), the optional deadline passes or
+    // stopped is requested. Returns whether the writes completed. Writers wake
+    // it only while a waiter is counted: one load when there is none.
+    // The test hook runs once with the mutex held on an incomplete predicate.
+    [[nodiscard]] bool WaitCompleted(std::atomic<std::uint64_t>& clock, std::uint64_t through,
+        std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token stopped,
+        const std::function<void()>& on_wait_for_tests = {});
+    // After a producer cleared its bound.
+    void NotifyCompletionWaiters() noexcept;
   private:
     friend class ChangeFeed;
     friend class FeedWriteGuard;
-    friend struct BackupTestAccess;
     friend struct FeedTestAccess;
     ChangeFeed::Producer& ThreadProducer();
     const std::uint64_t id_;
     std::atomic<ChangeFeed::Producer*> head_{nullptr};
     std::atomic<FeedTestHook*> hook_{nullptr};
+    std::atomic<std::uint32_t> completion_waiters_{0U};
+    std::mutex completion_mutex_;
+    std::condition_variable_any completion_cv_;
 };
 
 // Every mutation publishes its own producer bound through postcommit work.
@@ -201,7 +333,7 @@ class FeedWriteGuard {
     void Before(ChunkCoord coord, const std::vector<std::uint8_t>& payload,
                 const std::vector<std::uint8_t>& presence, const ChunkVars& vars,
                 const ChunkColumnState* chunk_columns = nullptr, bool written = false) {
-        if (state_ != nullptr && !state_->dropped) CopyBefore(coord, payload, presence, vars.Encode(), chunk_columns, written);
+        if (state_ != nullptr && !state_->dropped) CopyBefore(coord, payload, presence, vars.EncodedBytes(), chunk_columns, written);
     }
     void BeforeBlock(ChunkCoord coord, const std::vector<std::uint8_t>& payload,
                      const std::vector<std::uint8_t>& presence, const ChunkVars& vars,
@@ -237,7 +369,7 @@ class FeedWriteGuard {
     void Start(ChangeFeed& feed, std::atomic<std::uint64_t>& clock);
     void Finish() noexcept;
     void CopyBefore(ChunkCoord coord, const std::vector<std::uint8_t>& payload,
-                    const std::vector<std::uint8_t>& presence, const std::vector<std::uint8_t>& vars,
+                    const std::vector<std::uint8_t>& presence, std::span<const std::uint8_t> vars,
                     const ChunkColumnState* chunk_columns, bool written);
     void CopyFrame(const std::vector<std::uint8_t>& batch, std::size_t frame_bytes);
     bool Charge(std::size_t bytes) noexcept;
@@ -249,6 +381,7 @@ class FeedWriteGuard {
     bool ResizeBuffer(std::vector<std::uint8_t>& target, std::size_t size);
     bool CopyBuffer(std::vector<std::uint8_t>& target, std::span<const std::uint8_t> source);
     void Publish() noexcept;
+    FeedProducerRegistry* registry_ = nullptr;
     ChangeFeed::Producer* producer_ = nullptr;
     ChangeFeed::Producer::WriteContext* state_ = nullptr;
 };

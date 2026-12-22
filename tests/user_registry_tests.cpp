@@ -8,6 +8,7 @@
 #include <thread>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "process_lock.hpp"
 #include "test_utils.hpp"
 #include "user_registry.hpp"
+#include "chunkdb/crc32.hpp"
 
 namespace {
 
@@ -62,6 +64,19 @@ void TestFirstAdministrator() {
     assert(reopened.Snapshot().secret == kSecret);
 }
 
+// The verifier of an unknown user is shaped like those of the users that
+// exist, and follows them when they change.
+void TestDecoyFollowsUsers() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-user-registry-decoy");
+    const auto strong = chunkdb::scram::MakeVerifier("secret", std::vector<std::uint8_t>(32, 0x22), 5000U);
+    UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), strong), kSecret);
+    const auto decoy = registry.DecoyVerifier("ghost");
+    assert(decoy.iterations == 5000U && decoy.salt.size() == 32U && decoy == registry.DecoyVerifier("ghost"));
+    registry.SetVerifier("admin", VerifierOf("secret"));
+    const auto plain = registry.DecoyVerifier("ghost");
+    assert(plain.iterations == 4096U && plain.salt.size() == 16U);
+}
+
 void TestChanges() {
     chunkdb::test::ScopedTempDir dir("chunkdb-user-registry-changes");
     UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
@@ -89,6 +104,24 @@ void TestChanges() {
     registry.Grant("bot", "world", Right::kAdmin);
     registry.ForgetTable("world");
     assert(!chunkdb::RightOn(*registry.Find("bot"), "world").has_value());
+
+    // Prefix grants and server rights stay through ForgetTable and a reopen.
+    const auto monitor = static_cast<std::uint8_t>(chunkdb::ServerRight::kMonitor);
+    registry.Grant("bot", "wor*", Right::kWrite);
+    registry.Grant("bot", "*", std::nullopt, monitor);
+    ExpectInvalid([&] { registry.Grant("bot", "_wor*", Right::kRead); }, "invalid table prefix");
+    ExpectInvalid([&] { registry.Grant("bot", "world", std::nullopt, monitor); }, "granted ON *");
+    registry.ForgetTable("world");
+    assert(chunkdb::RightOn(*registry.Find("bot"), "world") == Right::kWrite);
+    {
+        UserRegistry reopened(dir.path(), std::nullopt, kSecret);
+        const auto bot = reopened.Find("bot");
+        assert(bot && chunkdb::RightOn(*bot, "worlds") == Right::kWrite && bot->server_rights == monitor);
+        assert(*bot == *registry.Find("bot"));
+    }
+    registry.Revoke("bot", "wor*", Right::kRead);
+    registry.Revoke("bot", "*", std::nullopt, monitor);
+    assert(!chunkdb::RightOn(*registry.Find("bot"), "world").has_value() && registry.Find("bot")->server_rights == 0U);
 
     registry.SetVerifier("bot", VerifierOf("new"));
     assert(registry.Find("bot")->verifier == VerifierOf("new"));
@@ -250,6 +283,119 @@ void TestResetPasswordRecoversMigration() {
     assert(rejected && LoadFile(bad.path()/kUsersFileName) == users_before);
 }
 
+void TestCachedReadRightFollowsGrants() {
+    using namespace chunkdb;
+    using namespace chunkdb::migration_test;
+    test::ScopedTempDir dir("chunkdb-cached-read-right");
+    Engine e(dir.path(), true);
+    Reply(e.Run(kCreate), "+OK\r\n");
+    Reply(e.Run("CREATE TABLE hidden (v u16 REQUIRED) CHUNK 2 x 2 LARGE 1 x 1"), "+OK\r\n");
+    e.users->Create("reader", VerifierOf("secret"), false);
+    e.users->Grant("reader", "rea*", Right::kRead);
+    SessionState reader;
+    assert(test::LoginOnEngine(*e.engine, reader, "reader", "secret").starts_with("%"));
+    const auto read = [&](std::string_view line) { return e.engine->Execute(reader, line); };
+    Reply(read("GET BLOCK 0 0 FROM realm"), "_\r\n");
+    Reply(read("GET CHUNK 0 0 FROM realm"), "_\r\n");
+    Error(read("GET BLOCK 0 0 FROM hidden"), "NO_TABLE");
+    Reply(read("GET BLOCK 0 0 FROM realm"), "_\r\n");
+    e.users->Revoke("reader", "rea*", Right::kRead);
+    Error(read("GET BLOCK 0 0 FROM realm"), "NO_TABLE");
+    e.users->Grant("reader", "realm", Right::kRead);
+    Reply(read("GET BLOCK 0 0 FROM realm"), "_\r\n");
+}
+
+void TestFormatRefusalPrecedesBookkeeping() {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-users-admission");
+    { TableCatalog catalog(migration_test::Config(dir.path())); }
+    auto record = EncodeUsers(Users{});
+    const auto seal = [](std::vector<std::uint8_t>& bytes) {
+        const auto crc = Crc32(bytes.data(), bytes.size() - 4U);
+        for (std::size_t i = 0; i < 4U; ++i)
+            bytes[bytes.size() - 4U + i] = static_cast<std::uint8_t>(crc >> (8U * i));
+    };
+    const auto snapshot = [&] {
+        using Entry = std::tuple<std::vector<std::uint8_t>, std::filesystem::perms,
+            std::filesystem::file_time_type>;
+        std::map<std::string, Entry> result;
+        result.emplace("", Entry{{}, std::filesystem::status(dir.path()).permissions(),
+            std::filesystem::last_write_time(dir.path())});
+        for (const auto& item : std::filesystem::recursive_directory_iterator(dir.path())) {
+            result.emplace(item.path().lexically_relative(dir.path()).generic_string(),
+                Entry{item.is_regular_file() ? LoadFile(item.path()) : std::vector<std::uint8_t>{},
+                    item.status().permissions(), std::filesystem::last_write_time(item.path())});
+        }
+        return result;
+    };
+    for (const auto version : {1U, 4U}) {
+        auto unsupported = record;
+        unsupported[4] = static_cast<std::uint8_t>(version);
+        seal(unsupported);
+        AtomicWrite(dir.path() / kUsersFileName, unsupported, true, true);
+        const auto before = snapshot();
+        const auto reason = version == 1U ? "recreate" : "does not read";
+        ExpectInvalid([&] { TableCatalog catalog(migration_test::Config(dir.path())); }, reason);
+        assert(snapshot() == before);
+        ExpectInvalid([&] { ResetPassword(dir.path(), "admin", "new"); }, reason);
+        assert(snapshot() == before);
+    }
+    auto damaged = record;
+    damaged.back() ^= 1U;
+    AtomicWrite(dir.path() / kUsersFileName, damaged, true, true);
+    const auto before = snapshot();
+    ExpectInvalid([&] { TableCatalog catalog(migration_test::Config(dir.path())); }, "checksum");
+    assert(snapshot() == before);
+    ExpectInvalid([&] { ResetPassword(dir.path(), "admin", "new"); }, "checksum");
+    assert(snapshot() == before);
+
+    const auto missing = dir.path() / "not-created";
+    ExpectInvalid([&] { UserRegistry registry(missing, std::nullopt, kSecret); }, "has no users");
+    assert(!std::filesystem::exists(missing));
+    const auto independent = dir.path() / "independent-catalog";
+    { TableCatalog catalog(migration_test::Config(independent)); }
+    assert(std::filesystem::exists(independent) && !ReadUsersFile(independent));
+}
+
+class UserPublicationPause : public chunkdb::MigrationTestHook {
+  public:
+    void Run(Point point, std::string_view) override {
+        if (point != Point::kBeforeUserPublication) return;
+        entered_.set_value();
+        released_.get_future().wait();
+    }
+    void Wait() {
+        assert(entered_.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    }
+    void Release() { released_.set_value(); }
+  private:
+    std::promise<void> entered_, released_;
+};
+
+void TestPublishedReadsDoNotWaitForWriter() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-published-user-view");
+    const auto original = VerifierOf("original");
+    const auto replacement = VerifierOf("replacement");
+    UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), original), kSecret);
+    UserPublicationPause pause;
+    registry.SetMigrationTestHook(&pause);
+    auto update = std::async(std::launch::async, [&] { registry.SetVerifier("admin", replacement); });
+    pause.Wait();
+    auto read = std::async(std::launch::async, [&] {
+        assert(registry.Find("admin")->verifier == original);
+        assert(registry.Secret() == kSecret);
+        assert(registry.Snapshot().users.at("admin").verifier == original);
+    });
+    assert(read.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    read.get();
+    assert(chunkdb::ReadUsersFile(dir.path())->users.at("admin").verifier == replacement);
+    pause.Release();
+    assert(update.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    update.get();
+    assert(registry.Find("admin")->verifier == replacement);
+    registry.SetMigrationTestHook(nullptr);
+}
+
 }  // namespace
 
 // A user keeps its incarnation through changes and gets a new one when
@@ -288,11 +434,15 @@ void TestIncarnations() {
 
 int main() {
     TestFirstAdministrator();
+    TestDecoyFollowsUsers();
     TestIncarnations();
     TestChanges();
     TestConditionalChanges();
     TestConcurrentConditionalCreate();
     TestResetPassword();
     TestResetPasswordRecoversMigration();
+    TestCachedReadRightFollowsGrants();
+    TestFormatRefusalPrecedesBookkeeping();
+    TestPublishedReadsDoNotWaitForWriter();
     return 0;
 }

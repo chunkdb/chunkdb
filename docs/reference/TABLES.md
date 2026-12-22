@@ -1,207 +1,40 @@
-# CREATE TABLE, ALTER TABLE, DROP TABLE, RECOVER TABLE, SHOW TABLES, DESCRIBE
+# Table statements
 
-You define a table's columns, inspect its schema, and change or remove it.
+<a name="create-table-alter-table-drop-table-recover-table-check-table-swap-tables-show-tables-describe-show-status-enable-feature-create-index-drop-index-promote-table"></a>
+
+You define a table's columns, inspect its schema, check its files, and change or remove it.
 A schema defines the names, types, defaults, and nullability of its columns.
 
-## Examples
+## Contents
 
-These examples create `schema_demo`; use a server where that table does not exist.
+- <a name="examples"></a>[Examples](tables/examples.md)
+- [Table statement syntax and replies](tables/table-statements.md) · <a name="syntax"></a>[Syntax](tables/table-statements.md#syntax) · <a name="arguments"></a>[Arguments](tables/table-statements.md#arguments) · <a name="returns"></a>[Returns](tables/table-statements.md#returns) · <a name="limits"></a>[Limits](tables/table-statements.md#limits)
+- <a name="options"></a>[Options](tables/options.md)
+- <a name="secondary-indexes"></a>[Secondary indexes](tables/secondary-indexes.md)
+- <a name="errors"></a>[Errors](tables/errors.md)
+- [Changing columns](tables/alter-columns.md) · <a name="notes"></a>[Notes](tables/alter-columns.md#notes)
+- [Drop, swap, and rename tables](tables/table-names.md)
+- [RECOVER TABLE](tables/recovery.md)
+- <a name="manual-promotion"></a>[Manual promotion](tables/manual-promotion.md)
+- <a name="commit-time"></a>[Commit time](tables/commit-time.md)
+- <a name="expiry"></a>[Expiry](tables/expiry.md)
+- <a name="check-table"></a>[CHECK TABLE](tables/check-table.md)
+- <a name="checks"></a>[Checks](tables/checks.md)
+- <a name="feature-activation"></a>[Feature activation](tables/feature-activation.md)
 
-```cql docs-check session=main
-CREATE TABLE schema_demo (kind u8, name text(16) NULL) CHUNK 2 x 2
-SHOW TABLES
-DESCRIBE schema_demo
-ALTER TABLE schema_demo ADD COLUMN light u4 DEFAULT 15
-ALTER TABLE schema_demo RENAME COLUMN name TO label
-ALTER TABLE schema_demo ALTER COLUMN kind TYPE u16
-ALTER TABLE schema_demo SET var_max_chunk_bytes = 2097152
-ALTER TABLE schema_demo DROP COLUMN light
-DROP TABLE schema_demo
-```
+## Statements
 
-```output
-OK
-1) schema_demo
-table = schema_demo
-version = 1
-chunk = 2 x 2
-large = 8 x 8
-epoch = <epoch>
-revision = 0
-dims = 2
-columns:
-  kind u8
-  name text(16) NULL
-options:
-  durability_mode = relaxed
-  checkpoint_updates = 256
-  checkpoint_wal_bytes = 1048576
-  wal_group_commit_updates = 8
-  checkpoint_compression = none
-  var_max_chunk_bytes = 1048576
-  feed_buffer_bytes = 67108864
-  slot_max_bytes = 1073741824
-OK
-OK
-OK
-OK
-OK
-OK
-```
-
-SHOW TABLES also lists any other tables you have created.
-
-## Syntax
-
-```text
-CREATE TABLE [IF NOT EXISTS] table (column type [NULL] [REQUIRED] [DEFAULT value], ...)
-  [CHUNK width x height [x depth]] [LARGE width x height [x depth]]
-  [CHUNK COLUMNS (column type [NULL] [REQUIRED] [DEFAULT value], ...)] [WITH option = value, ...]
-ALTER TABLE table ADD COLUMN [IF NOT EXISTS] column type [NULL] [REQUIRED] [DEFAULT value]
-ALTER TABLE table DROP COLUMN [IF EXISTS] column
-ALTER TABLE table RENAME COLUMN column TO name
-ALTER TABLE table ADD CHUNK COLUMN [IF NOT EXISTS] column type [NULL] [REQUIRED] [DEFAULT value]
-ALTER TABLE table DROP CHUNK COLUMN [IF EXISTS] column
-ALTER TABLE table RENAME CHUNK COLUMN column TO name
-ALTER TABLE table ALTER COLUMN column TYPE type [USING CLAMP | DEFAULT | TRUNCATE]
-ALTER TABLE table SET option = value
-DROP TABLE [IF EXISTS] table
-RECOVER TABLE table
-SHOW TABLES
-DESCRIBE table
-SHOW STATUS
-ENABLE FEATURE 'name'
-```
-
-## Arguments
-
-- `table`: `[a-z][a-z0-9_]*`, at most 64 bytes; reserved device names are excluded below.
-- `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
-- `NULL`: the column accepts a missing value, distinct from an absent block.
-- `REQUIRED`: new blocks must provide this column unless it has a default.
-- `DEFAULT`: the value used for an omitted column in a new block.
-- `CHUNK`: blocks per chunk, default `16 x 16`; a third side selects a three-dimensional table, and geometry is fixed after creation.
-- `LARGE`: chunks per disk file group, default 8 on each active axis; its dimensions must match CHUNK.
-- `CHUNK COLUMNS`: one metadata row per chunk, with an independent column namespace and stable IDs.
-- `IF NOT EXISTS` and `IF EXISTS`: skip an existing or absent object without comparing its definition; usual rights still apply.
-- `USING CLAMP`: narrow numeric values to the nearest supported value.
-- `USING DEFAULT`: replace values that do not fit with the column's default.
-- `USING TRUNCATE`: shorten text, bytes, or bits to the new bound.
-
-| Type | Values |
-| --- | --- |
-| `uN` | Unsigned integers, N from 1 through 64 |
-| `iN` | Signed integers, N from 2 through 64 |
-| `bool` | TRUE or FALSE |
-| `f32`, `f64` | Floating-point values, including inf and nan |
-| `bits(N)` | Exactly N binary digits, N from 1 through 65535 |
-| `text(max)` | UTF-8 text with at most max bytes |
-| `bytes(max)` | Uninterpreted bytes with at most max bytes |
-
-Reserved table names are `con`, `prn`, `aux`, `nul`, `com0` through `com9`, and `lpt0` through `lpt9`.
-
-## Options
-
-| Option | Meaning |
-| --- | --- |
-| `durability_mode` | `'relaxed'`, `'fsync-wal'`, or `'fsync-checkpoint'`; see [Durability](../DURABILITY_CONTRACT.md). |
-| `checkpoint_updates`, `checkpoint_wal_bytes` | Updates or WAL bytes that trigger checkpoints. |
-| `wal_group_commit_updates` | Writes per WAL batch. |
-| `checkpoint_compression` | `'none'` or `'zrle'` for new images. |
-| `var_max_chunk_bytes` | Encoded text and bytes per chunk; default 1048576 bytes. |
-| `feed_buffer_bytes` | Live feed history and output; default 67108864 bytes. |
-| `slot_max_bytes` | Retained history per durable slot; default 1073741824 bytes. |
-
-Feed and slot limits must be positive.
-Unset limits inherit server defaults each time the table opens; explicit table values persist across restarts.
-DESCRIBE reports effective limits; changing another option preserves whether a limit inherits.
-See [Server flags](../SERVER_FLAGS.md#persisted-table-options) for option defaults and ranges.
-
-## Returns
-
-- CREATE, ALTER, and DROP: `OK`, including authorized conditional no-ops.
-- RECOVER TABLE: `OK` once the table serves again, or is gone because its directory is.
-- SHOW TABLES: accessible table names, fenced tables included.
-- DESCRIBE: schema version, column definitions, geometry, options, table epoch, completed revision, dimensions, and chunk columns; a fenced table adds `fenced` with its reason.
-
-The `version` field describes the schema; `revision` describes the completed commit frontier within `epoch`.
-The frontier can include terminal gaps from abandoned reservations and recovery.
-Read-only servers return null for revision because they cannot establish the writer's completed frontier.
-A fenced table also returns null for revision.
-The `dims` field is 2 or 3 and determines coordinate and geometry tuple lengths.
-The `chunk_columns` list uses the same column-description maps as `columns`.
-
-## Errors
-
-| Error | When | What to do |
-| --- | --- | --- |
-| TABLE_EXISTS | A table already exists. | Inspect it or use IF NOT EXISTS. |
-| NO_TABLE | A table is absent or inaccessible. | Check its name and rights. |
-| PERMISSION_DENIED | You lack ADMIN on the table, or on all tables for CREATE. | Request access. |
-| INVALID_ARGUMENT | A name, type, default, conversion, or option is invalid, or RECOVER TABLE names a table that is not fenced. | Correct the reported argument. |
-| INTERNAL | The table is fenced: `table 'name' is fenced: reason; run RECOVER TABLE name`. | Run RECOVER TABLE. |
-| INVALID_ARGUMENT | RECOVER TABLE finds stored options that differ from the server's option flags. | Restart the server without those flags, or with the stored values. |
-| INTERNAL | A migration with an unknown outcome fences every table. | Restart the server; see [Migrations](MIGRATIONS.md#errors). |
-| INVALID_ARGUMENT | You run CREATE, ALTER, DROP, RECOVER TABLE or ENABLE FEATURE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
-| CONFLICT | An active transaction sees a schema change. | Retry from BEGIN. |
-
-## Notes
-
-Changing columns immediately publishes a new schema version; older chunks convert when loaded.
-Types can change only within their family: integers, floats, text, bytes, or bits.
-Narrowing without USING checks every stored value and refuses the first value that does not fit.
-You can add REQUIRED without DEFAULT only when no block is present.
-For chunk columns, adding REQUIRED without DEFAULT requires no written chunk identity, including retained tombstones.
-Block and chunk columns share the table's schema version; changing either domain advances it once.
-Chunk metadata uses DEFAULT, otherwise NULL for nullable columns, otherwise zero or empty as its baseline.
-A chunk with metadata differing from that baseline is populated even when it has no blocks.
-
-At least one fixed-width column must remain.
-A text-only application can use `kind u1 DEFAULT 0` alongside its text column.
-DROP TABLE deletes its data, durable slots, and table-specific grants.
-Use [Migrations](MIGRATIONS.md) to record repeatable schema changes.
-
-A failure that leaves a table out of service fences it, while other tables keep serving.
-Statements on that table return INTERNAL with the fenced message and its reason.
-A store that is fail-closed after a durability failure or a failed snapshot generation fences its table too: it still serves reads, and changes return INTERNAL while the server log holds the reason.
-A failed feed cleanup fences its table, whose statements return INTERNAL `feed cleanup failed`.
-A column narrowing whose last manifest change fails before it is written fences its table; a refused narrowing still returns its refusal.
-DESCRIBE of a fenced table shows the definition it served last; the change that fenced it may already be in its files.
-RECOVER TABLE does for one fenced table what a server start does for every table.
-It waits for the table's running statements and running backups, closes it, removes its interrupted creates and drops, drops an interrupted narrowing, and opens it from its files.
-Watches of a table that leaves service end with INTERNAL; watch it again after RECOVER TABLE to resume.
-A table whose recovery fails stays fenced and out of service; a restart also recovers it.
-A migration with an unknown outcome fences every table; RECOVER TABLE refuses it, and only a restart completes it.
-
-## Limits
-
-A table has at most 1024 columns and 65535 fixed-width value bits per block.
-Text and bytes maxima range from 1 through 16777216 bytes.
-The variable-value budget includes 12 bytes of metadata per value.
-The var_max_chunk_bytes option ranges from 13 through 67108864 bytes.
-After reducing this limit, existing oversized chunks can still shrink.
-There is no configured table-count limit; storage and memory still bound the count.
-Each active chunk dimension is 1 through 4096 blocks; their product is at most 1048576 blocks.
-
-Large-chunk dimensions are 1 through 1000000 chunks.
-Fixed chunk payload is at most 67108864 bytes, including nullable-column validity bits.
-See [Server flags](../SERVER_FLAGS.md#table-geometry).
-
-## Feature activation
-
-`SHOW STATUS` requires ADMIN on `*` and reports recorded directory and table features.
-Its protected snapshot refuses unhealthy serving state instead of guessing whether activation completed.
-`ENABLE FEATURE 'name'` requires the same right and returns OK for an already enabled feature.
-
-New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, and `chunk_model`.
-Existing directories retain their recorded bits; enable `feature_activation` before another missing feature.
-Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
-A fenced table refuses activation with its fenced message until RECOVER TABLE.
-An incomplete published activation fences serving until writer startup completes recovery.
-
-| Error | Meaning |
-|---|---|
-| INVALID_ARGUMENT reason=unknown_feature | The feature name is not registered. |
-| INVALID_ARGUMENT reason=feature_required | Enable the prerequisite named by `feature` first. |
-| INVALID_ARGUMENT reason=feature_disabled | The command needs explicit activation of the named feature. |
-| OUTCOME_UNKNOWN stage=feature_activation | Publication may have happened; restart to finish recovery. |
+- [ALTER TABLE](tables/table-statements.md#syntax)
+- [CHECK TABLE](tables/check-table.md)
+- [CREATE INDEX](tables/secondary-indexes.md)
+- [CREATE TABLE](tables/table-statements.md#syntax)
+- [DESCRIBE](tables/table-statements.md#returns)
+- [DROP INDEX](tables/secondary-indexes.md)
+- [DROP TABLE](tables/table-names.md)
+- [ENABLE FEATURE](tables/feature-activation.md)
+- [PROMOTE TABLE](tables/manual-promotion.md)
+- [RECOVER TABLE](tables/recovery.md)
+- [SHOW APPLIED CATALOG](feed/apply.md#apply-catalog)
+- [SHOW STATUS](tables/feature-activation.md)
+- [SHOW TABLES](tables/table-statements.md#returns)
+- [SWAP TABLES](tables/table-names.md)

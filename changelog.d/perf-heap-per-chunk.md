@@ -1,0 +1,1 @@
+- Add opt-in live heap accounting for allocations from the large-world sparse-write workload thread before load, after load, and after checkpoint, including MinGW support (#325)

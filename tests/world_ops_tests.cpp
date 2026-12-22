@@ -8,12 +8,16 @@
 #include <cassert>
 #include <chrono>
 #include <clocale>
+#include <cstdio>
 #include <filesystem>
+#include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -620,12 +624,9 @@ void TestScanExtremeCoordinateLargeChunks() {
     assert(after_min_row.has_more);
 }
 
-// CHUNKRANGE and CHUNKRADIUS probe each coordinate of their shape directly;
-// they never run the scan-candidate walk. Pin that down so the walk stays
-// free to prune: the results must not depend on the cache state, and the two
-// commands must not touch the scan counters at all.
-void TestRangeAndRadiusDoNotUseTheScanWalk() {
-    chunkdb::test::ScopedTempDir dir("chunkdb-world-range-no-scan-walk");
+// The populated range and radius coordinates are the same with a cold or warm cache.
+void TestRangeAndRadiusAgreeWarmAndCold() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-world-range-warm-cold");
 
     std::vector<chunkdb::ChunkCoord> populated;
     for (std::int64_t cx = -4; cx <= 4; ++cx) {
@@ -1016,7 +1017,7 @@ void TestBackgroundMaintenance() {
         assert(std::filesystem::exists(data_path_00));
         assert(store.RuntimeStats().background_checkpoints >= 1);
 
-        // Queue drains on shutdown: write more without waiting.
+        // Close preserves these writes even if their checkpoint is still queued.
         store.SetBlockBits(4, 0, "11111");
         store.SetBlockBits(4, 0, "11110");
     }
@@ -1049,6 +1050,7 @@ void TestZrleCodec() {
     };
     for (const auto& original : cases) {
         const auto compressed = chunkdb::ZrleCompress(original);
+        assert(chunkdb::ZrleCompressBytes(original) == compressed);
         const auto restored = chunkdb::ZrleDecompress(compressed, original.size());
         assert(restored == original);
     }
@@ -1146,9 +1148,8 @@ void TestMetricsRegistry() {
     // Concurrent observation and rendering must not crash or lose counts.
     std::atomic<bool> stop{false};
     std::thread renderer([&]() {
-        chunkdb::StoreRuntimeStats stats{};
         while (!stop.load()) {
-            (void)registry.RenderPrometheus(stats, 0);
+            (void)registry.RenderPrometheus({}, 0);
         }
     });
     std::vector<std::thread> writers;
@@ -1168,8 +1169,7 @@ void TestMetricsRegistry() {
     stop.store(true);
     renderer.join();
 
-    chunkdb::StoreRuntimeStats stats{};
-    const auto text = registry.RenderPrometheus(stats, 3);
+    const auto text = registry.RenderPrometheus({}, 3);
     const std::string expected_count =
         "chunkdb_commands_total{class=\"point_write\",outcome=\"ok\"} " +
         std::to_string(kThreads * kPerThread);
@@ -1177,6 +1177,134 @@ void TestMetricsRegistry() {
     assert(text.find("chunkdb_command_duration_seconds_bucket") != std::string::npos);
     assert(text.find("chunkdb_loaded_chunks 3") != std::string::npos);
     assert(text.find("# TYPE chunkdb_command_duration_seconds histogram") != std::string::npos);
+}
+
+// Checks `text` against the Prometheus text exposition format 0.0.4: each
+// family has one TYPE before its samples, names and label names are valid,
+// label values use only the \\, \" and \n escapes, every value is a number,
+// and no series repeats.
+void AssertPrometheusText(const std::string& text) {
+    const auto name_char = [](char c, bool first) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' || (!first && c >= '0' && c <= '9');
+    };
+    const auto valid_name = [&](std::string_view name) {
+        if (name.empty() || !name_char(name[0], true)) return false;
+        return std::all_of(name.begin() + 1, name.end(), [&](char c) { return name_char(c, false); });
+    };
+    std::map<std::string, std::string> types;
+    std::set<std::string> series;
+    std::string current_family;
+    assert(!text.empty() && text.back() == '\n');
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const auto end = text.find('\n', begin);
+        const std::string_view line(text.data() + begin, end - begin);
+        begin = end + 1U;
+        assert(!line.empty());
+        if (line.rfind("# HELP ", 0) == 0) continue;
+        if (line.rfind("# TYPE ", 0) == 0) {
+            const auto rest = line.substr(7);
+            const auto space = rest.find(' ');
+            const std::string name(rest.substr(0, space));
+            const auto type = rest.substr(space + 1U);
+            assert(valid_name(name) && (type == "counter" || type == "gauge" || type == "histogram"));
+            assert(types.emplace(name, std::string(type)).second);
+            current_family = name;
+            continue;
+        }
+        assert(line[0] != '#');
+        std::size_t at = 0;
+        while (at < line.size() && line[at] != '{' && line[at] != ' ') ++at;
+        const std::string name(line.substr(0, at));
+        assert(valid_name(name));
+        std::string family = name;
+        for (const char* suffix : {"_bucket", "_sum", "_count"}) {
+            const std::string_view s(suffix);
+            if (!types.contains(family) && family.size() > s.size() && family.ends_with(s)) {
+                family.resize(family.size() - s.size());
+            }
+        }
+        // A sample follows the TYPE of its own family.
+        assert(types.contains(family) && family == current_family);
+        if (line[at] == '{') {
+            ++at;
+            for (;;) {
+                const auto label_start = at;
+                while (at < line.size() && line[at] != '=') ++at;
+                assert(at + 1U < line.size() && line[at + 1U] == '"');
+                assert(valid_name(line.substr(label_start, at - label_start)) && line[label_start] != ':');
+                at += 2U;
+                while (line.at(at) != '"') {
+                    if (line[at] == '\\') {
+                        const char escaped = line.at(at + 1U);
+                        assert(escaped == '\\' || escaped == '"' || escaped == 'n');
+                        ++at;
+                    }
+                    ++at;
+                }
+                ++at;
+                if (line.at(at) == '}') break;
+                assert(line[at] == ',');
+                ++at;
+            }
+            ++at;
+        }
+        assert(series.insert(std::string(line.substr(0, at))).second);
+        assert(at < line.size() && line[at] == ' ');
+        const std::string value(line.substr(at + 1U));
+        assert(!value.empty());
+        if (value != "+Inf" && value != "-Inf" && value != "NaN") {
+            char* parsed_end = nullptr;
+            (void)std::strtod(value.c_str(), &parsed_end);
+            assert(parsed_end == value.c_str() + value.size());
+        }
+    }
+}
+
+// Store counters come once per table, labelled with its escaped name.
+void TestMetricsTableLabels() {
+    assert(chunkdb::MetricsRegistry::EscapeLabelValue("plain_name-1") == "plain_name-1");
+    assert(chunkdb::MetricsRegistry::EscapeLabelValue("a\\b\"c\nd") == "a\\\\b\\\"c\\nd");
+
+    chunkdb::MetricsRegistry registry;
+    registry.ObserveCommand(chunkdb::MetricsRegistry::CommandClass::kPointRead, 0.002, true);
+    std::vector<chunkdb::TableRuntimeStats> tables(2);
+    tables[0].table = "terrain";
+    tables[0].stats.checkpoints = 7;
+    tables[0].stats.open_wal_streams = 2;
+    tables[1].table = "odd\"name\\x\n";
+    tables[1].stats.checkpoints = 9;
+    const auto text = registry.RenderPrometheus(tables, 0);
+    assert(text.find("# HELP chunkdb_connections_rejected_total Connections rejected for an invalid "
+                     "PROXY header or exceeding the per-address handshake limit.\n") != std::string::npos);
+    assert(text.find("# HELP chunkdb_background_checkpoints_total Checkpoints completed by background maintenance.\n")
+           != std::string::npos);
+    assert(text.find("chunkdb_checkpoints_total{table=\"terrain\"} 7\n") != std::string::npos);
+    assert(text.find("chunkdb_checkpoints_total{table=\"odd\\\"name\\\\x\\n\"} 9\n") != std::string::npos);
+    assert(text.find("chunkdb_open_wal_streams{table=\"terrain\"} 2\n") != std::string::npos);
+    assert(text.find("# TYPE chunkdb_open_wal_streams gauge\n") != std::string::npos);
+    // One HELP and TYPE per family, before its samples; shared counters carry no label.
+    const auto type = text.find("# TYPE chunkdb_checkpoints_total counter\n");
+    assert(type != std::string::npos && type == text.rfind("# TYPE chunkdb_checkpoints_total counter\n"));
+    assert(type < text.find("chunkdb_checkpoints_total{"));
+    assert(text.find("chunkdb_loaded_chunks 0\n") != std::string::npos);
+    assert(text.find("\nchunkdb_checkpoints_total ") == std::string::npos);
+    AssertPrometheusText(text);
+
+    // Expiry metrics take the same escaped label.
+    const std::vector<chunkdb::MetricsRegistry::TableExpiryMetrics> expiry{
+        {.table = "odd\"name\\x\n", .lag_ms = 1500U, .expired_blocks = 4U, .failed_passes = 1U}};
+    const auto expiring = registry.RenderPrometheus(tables, 0, nullptr, expiry);
+    assert(expiring.find("chunkdb_expiry_lag_seconds{table=\"odd\\\"name\\\\x\\n\"} 1.500000\n") != std::string::npos);
+    assert(expiring.find("chunkdb_expired_blocks_total{table=\"odd\\\"name\\\\x\\n\"} 4\n") != std::string::npos);
+    assert(expiring.find("chunkdb_expiry_failed_passes_total{table=\"odd\\\"name\\\\x\\n\"} 1\n") != std::string::npos);
+    AssertPrometheusText(expiring);
+
+    // Without tables a store family has no samples.
+    const auto empty = registry.RenderPrometheus({}, 0);
+    assert(empty.find("# TYPE chunkdb_checkpoints_total counter\n") != std::string::npos);
+    assert(empty.find("chunkdb_checkpoints_total{") == std::string::npos);
+    AssertPrometheusText(empty);
 }
 
 // Bucket bounds and sums use '.' whatever the process locale.
@@ -1190,13 +1318,157 @@ void TestMetricsNumberFormat() {
     chunkdb::MetricsRegistry registry;
     registry.ObserveCommand(chunkdb::MetricsRegistry::CommandClass::kPointRead, 1.5, true);
     registry.ObserveCommand(chunkdb::MetricsRegistry::CommandClass::kPointRead, 0.000125, true);
-    const auto text = registry.RenderPrometheus(chunkdb::StoreRuntimeStats{}, 0);
+    const auto text = registry.RenderPrometheus({}, 0);
     std::setlocale(LC_NUMERIC, saved.c_str());
     assert(text.find("chunkdb_command_duration_seconds_bucket{class=\"point_read\",le=\"0.0001\"} 0") != std::string::npos);
     assert(text.find("chunkdb_command_duration_seconds_bucket{class=\"point_read\",le=\"0.00025\"} 1") != std::string::npos);
     assert(text.find("chunkdb_command_duration_seconds_bucket{class=\"point_read\",le=\"2.5\"} 2") != std::string::npos);
     assert(text.find("chunkdb_command_duration_seconds_sum{class=\"point_read\"} 1.500125") != std::string::npos);
     assert(text.find("le=\"0,") == std::string::npos);
+}
+
+// Every listed table has chunkdb_table_fenced; one with a known frontier has
+// chunkdb_slot_frontier_frozen, both labelled with its escaped name.
+void TestMetricsTableStates() {
+    using State = chunkdb::MetricsRegistry::TableState;
+    const std::vector<State> states = {
+        {.table = "busy", .fenced = false, .slot_frontier_frozen = std::nullopt},
+        {.table = "failed\"x", .fenced = true, .slot_frontier_frozen = true},
+        {.table = "retired", .fenced = true, .slot_frontier_frozen = std::nullopt},
+        {.table = "terrain", .fenced = false, .slot_frontier_frozen = false},
+    };
+    const auto text = chunkdb::MetricsRegistry::RenderTableStates(states);
+    assert(text.find("# TYPE chunkdb_table_fenced gauge\n") != std::string::npos);
+    assert(text.find("# TYPE chunkdb_slot_frontier_frozen gauge\n") != std::string::npos);
+    assert(text.find("\nchunkdb_table_fenced{table=\"busy\"} 0\n") != std::string::npos);
+    assert(text.find("\nchunkdb_table_fenced{table=\"failed\\\"x\"} 1\n") != std::string::npos);
+    assert(text.find("\nchunkdb_table_fenced{table=\"retired\"} 1\n") != std::string::npos);
+    assert(text.find("\nchunkdb_table_fenced{table=\"terrain\"} 0\n") != std::string::npos);
+    assert(text.find("\nchunkdb_slot_frontier_frozen{table=\"failed\\\"x\"} 1\n") != std::string::npos);
+    assert(text.find("\nchunkdb_slot_frontier_frozen{table=\"terrain\"} 0\n") != std::string::npos);
+    assert(text.find("chunkdb_slot_frontier_frozen{table=\"busy\"}") == std::string::npos);
+    assert(text.find("chunkdb_slot_frontier_frozen{table=\"retired\"}") == std::string::npos);
+    AssertPrometheusText(chunkdb::MetricsRegistry().RenderPrometheus({}, 0) + text);
+
+    // Without tables the families have no samples.
+    const auto empty = chunkdb::MetricsRegistry::RenderTableStates({});
+    assert(empty.find('{') == std::string::npos);
+    AssertPrometheusText(empty);
+}
+
+// Metric names, types and label names are fixed for 2.x (docs/EXPORTER.md):
+// a release may add a metric, but renames or removes none.
+void TestMetricNamesFixed() {
+    std::vector<chunkdb::TableRuntimeStats> tables(1);
+    tables[0].table = "t";
+    tables[0].present_blocks = 0U;
+    tables[0].image_bytes = 0U;
+    tables[0].wal_bytes = 0U;
+    tables[0].archive_bytes = 0U;
+    tables[0].index_bytes = 0U;
+    tables[0].wal_archive_bytes = 0U;
+    tables[0].cache_bytes = 0U;
+    tables[0].feed_bytes = 0U;
+    tables[0].open_transactions = 0U;
+    const std::vector<chunkdb::MetricsRegistry::TableState> states = {
+        {.table = "t", .fenced = false, .slot_frontier_frozen = false}};
+    // The expiry metrics appear for a table with an expire_column.
+    const std::vector<chunkdb::MetricsRegistry::TableExpiryMetrics> expiry = {
+        {.table = "t", .lag_ms = 0U, .expired_blocks = 0U, .failed_passes = 0U}};
+    const auto text = chunkdb::MetricsRegistry().RenderPrometheus(tables, 0, nullptr, expiry) +
+        chunkdb::MetricsRegistry::RenderTableStates(states);
+    // Each family: its type and its label names, `le` of histogram buckets aside.
+    std::map<std::string, std::pair<std::string, std::set<std::string>>> actual;
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const auto end = text.find('\n', begin);
+        const std::string line = text.substr(begin, end - begin);
+        begin = end + 1U;
+        if (line.rfind("# HELP ", 0) == 0) continue;
+        if (line.rfind("# TYPE ", 0) == 0) {
+            const auto space = line.find(' ', 7U);
+            actual[line.substr(7U, space - 7U)].first = line.substr(space + 1U);
+            continue;
+        }
+        auto name = line.substr(0, line.find_first_of("{ "));
+        for (const char* suffix : {"_bucket", "_sum", "_count"}) {
+            const std::string_view s(suffix);
+            if (!actual.contains(name) && name.ends_with(s)) name.resize(name.size() - s.size());
+        }
+        auto& labels = actual.at(name).second;
+        auto at = line.find('{');
+        if (at == std::string::npos) continue;
+        // These label values hold no escaped quote.
+        while (line[at] != '}') {
+            const auto equals = line.find('=', at + 1U);
+            const auto label = line.substr(at + 1U, equals - at - 1U);
+            if (label != "le") labels.insert(label);
+            at = line.find('"', equals + 2U) + 1U;
+        }
+    }
+    const std::map<std::string, std::pair<std::string, std::set<std::string>>> expected = {
+        {"chunkdb_commands_total", {"counter", {"class", "outcome"}}},
+        {"chunkdb_errors_total", {"counter", {"code"}}},
+        {"chunkdb_auth_failures_total", {"counter", {}}},
+        {"chunkdb_command_duration_seconds", {"histogram", {"class"}}},
+        {"chunkdb_loaded_chunks", {"gauge", {}}},
+        {"chunkdb_large_chunk_containers", {"gauge", {}}},
+        {"chunkdb_large_chunk_container_limit", {"gauge", {}}},
+        {"chunkdb_large_chunk_refusals_total", {"counter", {}}},
+        {"chunkdb_active_connections", {"gauge", {}}},
+        {"chunkdb_pending_connections", {"gauge", {}}},
+        {"chunkdb_connections_rejected_total", {"counter", {}}},
+        {"chunkdb_malformed_requests_total", {"counter", {}}},
+        {"chunkdb_open_wal_streams", {"gauge", {"table"}}},
+        {"chunkdb_background_queue_depth", {"gauge", {"table"}}},
+        {"chunkdb_wal_barrier_full_syncs_total", {"counter", {"table"}}},
+        {"chunkdb_compressed_checkpoint_images_total", {"counter", {"table"}}},
+        {"chunkdb_evictions_total", {"counter", {"table"}}},
+        {"chunkdb_eviction_recency_skips_total", {"counter", {"table"}}},
+        {"chunkdb_eviction_snapshot_builds_total", {"counter", {"table"}}},
+        {"chunkdb_eviction_probes_total", {"counter", {"table"}}},
+        {"chunkdb_eviction_no_progress_cycles_total", {"counter", {"table"}}},
+        {"chunkdb_eviction_forced_wal_flushes_with_data_total", {"counter", {"table"}}},
+        {"chunkdb_eviction_forced_wal_flushes_empty_batch_total", {"counter", {"table"}}},
+        {"chunkdb_checkpoints_total", {"counter", {"table"}}},
+        {"chunkdb_background_checkpoints_total", {"counter", {"table"}}},
+        {"chunkdb_background_checkpoint_failures_total", {"counter", {"table"}}},
+        {"chunkdb_background_queue_full_inline_total", {"counter", {"table"}}},
+        {"chunkdb_wal_batch_flushes_total", {"counter", {"table"}}},
+        {"chunkdb_wal_barriers_total", {"counter", {"table"}}},
+        {"chunkdb_empty_chunk_gcs_total", {"counter", {"table"}}},
+        {"chunkdb_unique_loaded_chunks_total", {"counter", {"table"}}},
+        {"chunkdb_txn_history_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_present_blocks", {"gauge", {"table"}}},
+        {"chunkdb_table_image_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_wal_archive_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_index_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_cache_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_feed_bytes", {"gauge", {"table"}}},
+        {"chunkdb_table_open_transactions", {"gauge", {"table"}}},
+        {"chunkdb_txn_history_copies_total", {"counter", {"table"}}},
+        {"chunkdb_txn_history_copied_bytes_total", {"counter", {"table"}}},
+        {"chunkdb_table_fenced", {"gauge", {"table"}}},
+        {"chunkdb_slot_frontier_frozen", {"gauge", {"table"}}},
+        {"chunkdb_expiry_lag_seconds", {"gauge", {"table"}}},
+        {"chunkdb_expired_blocks_total", {"counter", {"table"}}},
+        {"chunkdb_expiry_failed_passes_total", {"counter", {"table"}}},
+    };
+    for (const auto& [name, family] : expected) {
+        const auto found = actual.find(name);
+        if (found == actual.end() || found->second != family) {
+            std::fprintf(stderr, "metric %s changed its name, type or labels\n", name.c_str());
+            std::abort();
+        }
+    }
+    for (const auto& [name, family] : actual) {
+        if (!expected.contains(name)) {
+            std::fprintf(stderr, "metric %s is not in the fixed list of docs/EXPORTER.md\n", name.c_str());
+            std::abort();
+        }
+    }
 }
 
 using Parameters = std::vector<std::optional<std::string>>;
@@ -1278,7 +1550,7 @@ void TestEngineAreaReadsMatchChunkGet() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     // Full, sparse and dense chunks; (1, 1) stays absent and is omitted.
     (void)VersionOf(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'10101'\n"));
@@ -1334,7 +1606,7 @@ void TestEngineChunkPutIfRequiresZeroPadding() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     assert(engine.Execute(session, "GET CHUNK 0 0 FROM default\n") == "_\r\n");
     // NULL has no CAS token. Populate one block to read the initial version.
@@ -1419,7 +1691,7 @@ void TestEngineAreaStaysWithinResponseCap() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
     const auto reply = engine.Execute(session, "GET AREA 0 0 TO 15 14 FROM default\n");
     assert(reply.rfind("*227\r\n", 0) == 0);
     assert(reply.size() <= chunkdb::kMaxChunkRangeResponseBytes);
@@ -1436,7 +1708,7 @@ void TestEngineCommands() {
     engine_config.require_auth = false;
     chunkdb::CommandEngine engine(engine_config, catalog);
     chunkdb::SessionState session;
-    assert(engine.Execute(session, "HELLO 3\n").rfind("%14\r\n", 0) == 0);
+    assert(engine.Execute(session, "HELLO 3\n").rfind("%15\r\n", 0) == 0);
 
     const auto first = VersionOf(engine.Execute(session, "SET BLOCK 0 0 IN default bits = b'10101'\n"));
     const auto second = VersionOf(engine.Execute(session, "SET BLOCK -1 -1 IN default bits = b'11111'\n"));
@@ -1470,8 +1742,9 @@ void TestEngineCommands() {
 
     const auto metrics = BulkBody(engine.Execute(session, "SHOW METRICS\n"));
     assert(metrics.find("chunkdb_commands_total") != std::string::npos);
-    assert(metrics.find("chunkdb_wal_barriers_total 1") != std::string::npos);
+    assert(metrics.find("chunkdb_wal_barriers_total{table=\"default\"} 1") != std::string::npos);
     assert(metrics.find("chunkdb_empty_chunk_gcs_total") != std::string::npos);
+    AssertPrometheusText(metrics);
 }
 
 }  // namespace
@@ -1487,7 +1760,7 @@ int main() {
     TestScanMergesCacheEvenWhereADirectoryExists();
     TestScanCursorSweepAgreesWarmAndCold();
     TestScanExtremeCoordinateLargeChunks();
-    TestRangeAndRadiusDoNotUseTheScanWalk();
+    TestRangeAndRadiusAgreeWarmAndCold();
     TestScanAndRange();
     TestScanDuplicateArtifactsStayEnumerable();
     TestScanSeesUnloadedCheckpoints();
@@ -1501,7 +1774,10 @@ int main() {
     TestZrleCodec();
     TestCheckpointCompression();
     TestMetricsRegistry();
+    TestMetricsTableLabels();
     TestMetricsNumberFormat();
+    TestMetricsTableStates();
+    TestMetricNamesFixed();
     TestEngineCommands();
     TestEngineAreaReadsMatchChunkGet();
     TestEngineChunkPutIfRequiresZeroPadding();

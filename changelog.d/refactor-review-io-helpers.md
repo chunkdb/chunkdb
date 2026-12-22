@@ -1,0 +1,4 @@
+- BACKUP TO and RESTORE TABLE report DISK_FULL and log the path when copied-file I/O or backup staging-file replacement runs out of space (#353)
+- Migration recovery rejects junctions and accepts users images up to the regular 64 MiB users file limit (#353)
+- Index publication retries transient file replacement errors, and storage readers reject short or overlong reads of immutable records (#353)
+- RESTORE TABLE pins source directories while copying, slot startup refuses dangling metadata links, and feed catch-up streams live WALs and reuses a bounded set of archive handles (#353)

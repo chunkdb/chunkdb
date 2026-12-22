@@ -1,7 +1,7 @@
 # Historical portability investigation
 
 The notes below record a past fix and its evidence, not a current support matrix.
-Use [compatibility](../COMPATIBILITY.md) for the 2.0 platform boundary.
+Use [compatibility](../compatibility/stable-boundaries.md) for the 2.0 platform boundary.
 
 # CI & Test Portability Notes
 

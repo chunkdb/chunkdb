@@ -1,6 +1,8 @@
 #include "scram.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cstddef>
 #include <stdexcept>
 
 namespace chunkdb::scram {
@@ -51,14 +53,28 @@ Verifier MakeVerifier(std::string_view password, std::span<const std::uint8_t> s
     };
 }
 
-Verifier DecoyVerifier(std::span<const std::uint8_t> secret, std::string_view name) {
+Verifier DecoyVerifier(std::span<const std::uint8_t> secret, std::string_view name, std::span<const VerifierShape> shapes) {
     const auto derive = [&](std::string_view purpose) {
         return crypto::HmacSha256(secret, crypto::Bytes(std::string(purpose) + std::string(name)));
     };
-    const auto salt = derive("salt:");
+    VerifierShape shape;
+    if (!shapes.empty()) {
+        const auto pick = derive("shape:");
+        std::uint64_t index = 0U;
+        for (std::size_t i = 0U; i < 8U; ++i) index = (index << 8U) | pick[i];
+        shape = shapes[static_cast<std::size_t>(index % shapes.size())];
+    }
+    // Each 32 bytes of salt have a derivation of their own.
+    std::vector<std::uint8_t> salt;
+    salt.reserve(shape.salt_bytes);
+    for (std::size_t block = 0U; salt.size() < shape.salt_bytes; ++block) {
+        const auto bytes = derive(block == 0U ? std::string("salt:") : "salt" + std::to_string(block) + ":");
+        const auto take = std::min(bytes.size(), shape.salt_bytes - salt.size());
+        salt.insert(salt.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(take));
+    }
     return Verifier{
-        .iterations = kMinIterations,
-        .salt = std::vector<std::uint8_t>(salt.begin(), salt.begin() + kMinSaltBytes),
+        .iterations = shape.iterations,
+        .salt = std::move(salt),
         .stored_key = derive("stored:"),
         .server_key = derive("server:"),
     };
@@ -164,8 +180,15 @@ ServerExchange::ServerExchange(
     Verifier verifier,
     std::string_view server_nonce,
     std::span<const std::uint8_t> binding_data)
+    : ServerExchange(std::move(first), std::vector<Verifier>{std::move(verifier)}, server_nonce, binding_data) {}
+
+ServerExchange::ServerExchange(
+    ClientFirst first,
+    std::vector<Verifier> verifiers,
+    std::string_view server_nonce,
+    std::span<const std::uint8_t> binding_data)
     : first_(std::move(first)),
-      verifier_(std::move(verifier)),
+      verifiers_(std::move(verifiers)),
       nonce_(first_.nonce + std::string(server_nonce)),
       channel_binding_(ChannelBindingAttribute(first_.gs2_header, binding_data)) {
     if ((first_.binding == BindingFlag::kBound) == binding_data.empty()) {
@@ -174,11 +197,20 @@ ServerExchange::ServerExchange(
     if (!ValidNonce(server_nonce)) {
         throw std::invalid_argument("a SCRAM nonce is printable ASCII without commas");
     }
-    server_first_ = "r=" + nonce_ + ",s=" + crypto::Base64Encode(verifier_.salt) + ",i=" +
-                    std::to_string(verifier_.iterations);
+    if (verifiers_.empty()) {
+        throw std::invalid_argument("a SCRAM exchange needs a verifier");
+    }
+    const Verifier& first_verifier = verifiers_.front();
+    for (const Verifier& other : verifiers_) {
+        if (other.salt != first_verifier.salt || other.iterations != first_verifier.iterations) {
+            throw std::invalid_argument("the verifiers of one SCRAM exchange share one salt and iteration count");
+        }
+    }
+    server_first_ = "r=" + nonce_ + ",s=" + crypto::Base64Encode(first_verifier.salt) + ",i=" +
+                    std::to_string(first_verifier.iterations);
 }
 
-std::optional<std::string> ServerExchange::Finish(std::string_view client_final) const {
+std::optional<std::string> ServerExchange::Finish(std::string_view client_final, std::size_t* verifier) const {
     const std::string expected_start = channel_binding_ + ",r=" + nonce_ + ",p=";
     if (client_final.substr(0, expected_start.size()) != expected_start) {
         // A bound login that continues this exchange with other binding
@@ -197,15 +229,23 @@ std::optional<std::string> ServerExchange::Finish(std::string_view client_final)
     }
     const std::string without_proof(client_final.substr(0, expected_start.size() - 3));
     const std::string auth_message = first_.bare + "," + server_first_ + "," + without_proof;
-    const auto client_signature = crypto::HmacSha256(verifier_.stored_key, crypto::Bytes(auth_message));
-    crypto::Sha256Digest client_key{};
-    for (std::size_t i = 0; i < client_key.size(); ++i) {
-        client_key[i] = static_cast<std::uint8_t>((*proof)[i] ^ client_signature[i]);
+    // Every verifier is checked, so the time taken does not tell which matched.
+    std::optional<std::size_t> matched;
+    for (std::size_t index = 0; index < verifiers_.size(); ++index) {
+        const auto client_signature = crypto::HmacSha256(verifiers_[index].stored_key, crypto::Bytes(auth_message));
+        crypto::Sha256Digest client_key{};
+        for (std::size_t i = 0; i < client_key.size(); ++i) {
+            client_key[i] = static_cast<std::uint8_t>((*proof)[i] ^ client_signature[i]);
+        }
+        if (crypto::ConstantTimeEqual(crypto::Sha256Of(client_key), verifiers_[index].stored_key) && !matched) {
+            matched = index;
+        }
     }
-    if (!crypto::ConstantTimeEqual(crypto::Sha256Of(client_key), verifier_.stored_key)) {
+    if (!matched) {
         return std::nullopt;
     }
-    return "v=" + crypto::Base64Encode(crypto::HmacSha256(verifier_.server_key, crypto::Bytes(auth_message)));
+    if (verifier != nullptr) *verifier = *matched;
+    return "v=" + crypto::Base64Encode(crypto::HmacSha256(verifiers_[*matched].server_key, crypto::Bytes(auth_message)));
 }
 
 ClientLogin StartClientLogin(std::string_view user, std::string_view nonce, std::string_view binding_type) {
@@ -236,6 +276,12 @@ ClientFinal FinishClientLogin(
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), iterations);
     if (!salt.has_value() || parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || iterations == 0U) {
         throw std::invalid_argument("not a SCRAM server-first message");
+    }
+    // As ParseVerifier: a server must not make a login spend unbounded work.
+    if (iterations < kMinIterations || iterations > kMaxIterations) {
+        throw std::invalid_argument("the server asks for " + std::to_string(iterations) +
+                                    " SCRAM iterations, outside " + std::to_string(kMinIterations) + ".." +
+                                    std::to_string(kMaxIterations));
     }
     const auto salted = crypto::Pbkdf2Sha256(crypto::Bytes(password), *salt, iterations);
     const auto client_key = crypto::HmacSha256(salted, crypto::Bytes("Client Key"));

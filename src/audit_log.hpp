@@ -3,12 +3,15 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "chunkdb/wal_append_stream.hpp"
+#include "bounded_output_queue.hpp"
 
 namespace chunkdb {
 
@@ -37,9 +40,21 @@ class AuditLog {
         std::string_view target_user{};
         std::string_view slot{};
         std::string_view migration{};
+        // The ALTER USER form, e.g. "add_verifier", or BACKUP's "stream".
+        std::string_view change{};
+        std::optional<std::uint64_t> target_connection{};
     };
     // Appends one line; a failure is logged, never thrown.
     void Write(const Event& event) noexcept;
+    // Transport events are copied to a bounded queue. New events are
+    // dropped on overflow and the output thread reports the number dropped.
+    void Enqueue(const Event& event) noexcept;
+    void DrainPendingForTests() { pending_.Drain(); }
+#if defined(CHUNKDB_FAILPOINTS)
+    void SetBeforeWriteHookForTests(const std::function<void()>* hook) noexcept {
+        before_write_hook_.store(hook, std::memory_order_release);
+    }
+#endif
 
     // Closes the file and opens `path` again, so a renamed file stops
     // growing (log rotation). Throws when the file cannot be opened; the
@@ -49,13 +64,17 @@ class AuditLog {
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
   private:
+    void WriteLine(std::string_view line);
     const std::filesystem::path path_;
     std::mutex mutex_;
     std::unique_ptr<WalAppendStream> stream_;
-    std::string line_;
     bool write_failed_ = false;
     // Whether an event dropped because its line could not be built was logged.
     std::atomic<bool> drop_logged_{false};
+#if defined(CHUNKDB_FAILPOINTS)
+    std::atomic<const std::function<void()>*> before_write_hook_{nullptr};
+#endif
+    BoundedOutputQueue<std::string, 256U> pending_;
 };
 
 // Appends `text` to `out` as a JSON string, quotes included.

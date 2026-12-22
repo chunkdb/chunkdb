@@ -1,0 +1,1 @@
+- A backup waiting for writes at or below its cut sleeps until they complete or cancellation or shutdown wakes it (#149).

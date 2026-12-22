@@ -4,16 +4,35 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "chunkdb/chunk_store.hpp"
 
 namespace chunkdb {
 
+// The store counters of one table, rendered with its name as the `table`
+// label.
+struct TableRuntimeStats {
+    std::string table;
+    StoreRuntimeStats stats{};
+    std::optional<std::uint64_t> present_blocks{};
+    std::optional<std::uint64_t> image_bytes{};
+    std::optional<std::uint64_t> wal_bytes{};
+    std::optional<std::uint64_t> archive_bytes{};
+    std::optional<std::uint64_t> index_bytes{};
+    std::optional<std::uint64_t> wal_archive_bytes{};
+    std::optional<std::uint64_t> cache_bytes{};
+    std::optional<std::uint64_t> feed_bytes{};
+    std::optional<std::uint64_t> open_transactions{};
+};
+
 // Thread-safe runtime metrics with bounded label cardinality: every label
-// value comes from the fixed enums below. Rendered in the Prometheus text
-// exposition format; durations are reported in seconds.
+// value comes from the fixed enums below or names a table. Rendered in the
+// Prometheus text exposition format; durations are reported in seconds.
 class MetricsRegistry {
   public:
     enum class CommandClass : std::size_t {
@@ -65,9 +84,38 @@ class MetricsRegistry {
 
     [[nodiscard]] static ErrorClass ClassifyErrorCode(std::string_view error_code) noexcept;
 
+    // A table as the table state gauges report it.
+    struct TableState {
+        std::string table;
+        // Fenced (TableCatalog::Fences), also when out of service.
+        bool fenced = false;
+        // Table::SlotFrontierFrozen; std::nullopt for a table that is not
+        // serving at that moment.
+        std::optional<bool> slot_frontier_frozen;
+    };
+
+    // chunkdb_table_fenced for each of `tables` and chunkdb_slot_frontier_frozen
+    // for each with a known frontier, labelled `table`, in the order of `tables`.
+    [[nodiscard]] static std::string RenderTableStates(std::span<const TableState> tables);
+
+    // `value` as a label value: backslash, double quote and line feed escaped.
+    [[nodiscard]] static std::string EscapeLabelValue(std::string_view value);
+
+    // Expiry of one table with an expire_column (Table::Expiry), labelled
+    // `table` as the store counters are.
+    struct TableExpiryMetrics {
+        std::string table;
+        std::uint64_t lag_ms = 0U;
+        std::uint64_t expired_blocks = 0U;
+        std::uint64_t failed_passes = 0U;
+    };
+
+    // Store counters come as one sample per table, labelled `table`, in the
+    // order of `tables`; expiry metrics likewise for each table in `expiry`.
     [[nodiscard]] std::string RenderPrometheus(
-        const StoreRuntimeStats& store_stats,
-        std::size_t loaded_chunks, const StoreResources* resources = nullptr) const;
+        std::span<const TableRuntimeStats> tables,
+        std::size_t loaded_chunks, const StoreResources* resources = nullptr,
+        std::span<const TableExpiryMetrics> expiry = {}) const;
 
   private:
     struct Histogram {

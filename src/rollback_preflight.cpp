@@ -1,28 +1,61 @@
 #include "chunk_store_internal.hpp"
 
 #include <stdexcept>
+#include <limits>
 
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "feed_slot_records.hpp"
 #include "shared_file_input.hpp"
+#include "txn_intent_format.hpp"
 #include "wal_replay.hpp"
 
 namespace chunkdb {
 
-std::vector<std::uint8_t> LoadRecoveryTxnIntent(const std::filesystem::path& path) {
+std::vector<std::uint8_t> LoadRecoveryTxnIntent(const std::filesystem::path& path,
+    std::uint8_t expected_dims, const StoreId& expected_table_id) {
     SharedFileInput input(path);
     input.seekg(0, std::ios::end);
     const auto extent = input.tellg();
-    constexpr auto maximum = 40U + kMaxTxnWrittenChunks * 32U;
-    if (extent < 0 || static_cast<std::uint64_t>(extent) > maximum)
-        throw std::runtime_error("transaction intent exceeds its bounded record size: " + path.string());
+    if (extent < 0 || static_cast<std::uint64_t>(extent) > std::numeric_limits<std::size_t>::max() ||
+        static_cast<std::uint64_t>(extent) > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+        throw std::runtime_error("transaction intent extent is not representable: " + path.string());
+    input.seekg(0);
+    if (!input) throw std::runtime_error("failed to rewind transaction intent: " + path.string());
+    // The checks name the defect; recovery reports it with the file it is in.
+    const auto checked = [&](auto&& validate) {
+        try { validate(); }
+        catch (const std::invalid_argument& error) {
+            throw std::invalid_argument("invalid transaction intent: " + path.string() + ": " + error.what());
+        }
+    };
+    checked([&] { ValidateCheckedTxnIntentStream(input, static_cast<std::uint64_t>(extent), expected_dims, expected_table_id); });
+    input.clear();
     input.seekg(0);
     if (!input) throw std::runtime_error("failed to rewind transaction intent: " + path.string());
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(extent));
     input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (input.gcount() != static_cast<std::streamsize>(bytes.size()) || input.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("transaction intent changed while being read: " + path.string());
+    checked([&] { ValidateCheckedTxnIntent(bytes, expected_dims, expected_table_id); });
     return bytes;
+}
+
+void ValidateRollbackArchiveAliases(const std::filesystem::path& data_dir, const Geometry& geometry,
+    const std::map<ChunkCoord, std::uint64_t>& cuts) {
+    if (cuts.empty()) return;
+    const auto directory = data_dir / kFeedArchiveDirName;
+    if (!std::filesystem::exists(directory)) return;
+    for (const auto& item : std::filesystem::directory_iterator(directory)) {
+        const auto name = ParseFeedArchiveWalName(item.path().filename().string(), geometry.dims());
+        if (!name) continue;
+        const auto cut = cuts.find(name->coord);
+        if (cut == cuts.end()) continue;
+        const auto live = ChunkWalPath(data_dir, geometry, name->coord);
+        if (std::filesystem::exists(live) && std::filesystem::equivalent(live, item.path()) &&
+            std::filesystem::file_size(item.path()) > cut->second)
+            throw std::runtime_error("aliased archived WAL extends past its rollback cut: " + item.path().string());
+    }
 }
 
 void ValidateRollbackWalBoundary(const std::filesystem::path& data_dir, const Geometry& geometry,

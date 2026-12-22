@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -15,7 +16,7 @@
 namespace chunkdb {
 
 // Where the fixed-width values of a schema live in a chunk's PAYLOAD
-// (docs/STORAGE_FORMAT.md Section 3): for each fixed-width column in schema
+// (docs/storage-format/packed-chunk-state.md): for each fixed-width column in schema
 // order, its values (block_count values of `width` bits, the lowest bit
 // first) padded to a byte, then, for a NULL column, its validity bits (one
 // per block, 1 = has a value) padded to a byte.
@@ -60,6 +61,17 @@ class ChunkLayout {
     [[nodiscard]] bool bit_string_blocks() const noexcept { return bit_string_blocks_; }
     // The schema has text or bytes columns.
     [[nodiscard]] bool has_var_columns() const noexcept { return !var_by_id_.empty(); }
+    // Indexes in fixed_columns() of the DEFAULT COMMIT_TIME columns.
+    [[nodiscard]] const std::vector<std::size_t>& commit_time_columns() const noexcept { return commit_time_columns_; }
+    // Within each block present in `presence`, sets every DEFAULT
+    // COMMIT_TIME column to `commit_time_ms` (with its validity bit) when the
+    // block is new or another value of it differs from `before`, and the
+    // column itself is unchanged. `var_changed[i]` says that a text or bytes
+    // value of block i changed. `before_payload` and `before_presence` may be
+    // empty for a chunk that had no state.
+    void StampCommitTime(std::span<const std::uint8_t> before_payload,
+        std::span<const std::uint8_t> before_presence, std::span<const std::uint8_t> presence,
+        const std::vector<bool>& var_changed, std::uint64_t commit_time_ms, std::vector<std::uint8_t>* payload) const;
 
     // Throws std::invalid_argument naming the first entry of `vars` that is
     // not a value of a text or bytes column of a block present in
@@ -67,6 +79,8 @@ class ChunkLayout {
     // column, or is empty in a column that cannot be NULL (an empty value
     // there is stored as no entry).
     void RequireValidVars(const ChunkVars& vars, const std::vector<std::uint8_t>& presence) const;
+    // The same admission over allocator-aware or retained read-only storage.
+    void RequireValidVarsView(const ChunkVars& vars, std::span<const std::uint8_t> presence) const;
     // Zeroes the bits between and after the arrays.
     void MaskPadding(std::vector<std::uint8_t>* payload) const;
     // Zeroes every value and validity bit of a block absent in `presence`,
@@ -90,6 +104,7 @@ class ChunkLayout {
     std::unordered_map<std::uint32_t, std::size_t> var_by_id_;
     // Every column by id.
     std::unordered_map<std::uint32_t, std::size_t> by_id_;
+    std::vector<std::size_t> commit_time_columns_;
     bool bit_string_blocks_ = false;
 };
 

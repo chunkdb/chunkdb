@@ -43,7 +43,7 @@ struct ConnectionTermination {
 using PhaseDeadline = std::optional<std::chrono::steady_clock::time_point>;
 
 extern std::atomic<std::size_t> g_test_send_timeout_config_failures;
-extern std::atomic<std::size_t> g_test_recv_timeout_config_failures;
+extern std::atomic<std::size_t> g_test_nonblocking_config_failures;
 extern std::atomic<std::uint64_t> g_test_recv_timeout_config_calls;
 
 enum class SocketWaitResult {
@@ -58,22 +58,18 @@ int CurrentSocketErrorCode();
 
 std::string FormatSocketError(int code);
 
-bool IsSocketTimeoutError(int code);
-
 bool IsSocketInterruptedError(int code);
 
 bool IsSocketPeerCloseError(int code);
 
-ConnectionTermination MakeSocketTermination(
-    std::string_view phase,
-    int socket_error_code,
-    bool log_peer_close);
-
-void LogConnectionTermination(const ConnectionTermination& termination);
+void DeferWriteDeadlineTermination(std::size_t written, std::size_t size) noexcept;
 
 ConnectionTermination MakePhaseDeadlineTermination(
     std::string_view phase,
     std::string_view detail);
+
+// A streamed reply may have more buffers after this one.
+ConnectionTermination MakeWriteDeadlineTermination(std::size_t written, std::size_t size);
 
 void CloseSocket(SocketHandle socket_fd);
 
@@ -84,11 +80,6 @@ std::string PeerAddressForSocket(SocketHandle socket_fd);
 std::string PeerEndpointForSocket(SocketHandle socket_fd);
 // A configuration error alone is not evidence that the client has closed.
 bool SocketTimeoutFailureIsPeerClose(SocketHandle socket_fd, int socket_error_code);
-
-bool PendingClientExpired(
-    std::chrono::steady_clock::time_point accepted_at,
-    std::chrono::steady_clock::time_point now,
-    std::size_t timeout_ms);
 
 bool SetSocketNonBlocking(
     SocketHandle socket_fd,
@@ -123,6 +114,24 @@ bool ConfigureSocketSendTimeout(
     std::string* error);
 
 SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port);
+// The local port a bound socket listens on; throws when the system cannot say.
+std::uint16_t ListenSocketPort(SocketHandle socket_fd);
+
+// A listening socket can stay readable after accept fails (for example,
+// when the process is out of descriptors). Wait outside the socket poll
+// until the deadline. A successful accept ends the failure episode.
+class AcceptBackoff {
+  public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kDelay = std::chrono::milliseconds(250);
+
+    [[nodiscard]] bool OnError(int code, std::string_view message);
+    void OnAccepted() noexcept { until_ = Clock::time_point::min(); }
+    [[nodiscard]] Clock::time_point until() const noexcept { return until_; }
+
+  private:
+    Clock::time_point until_ = Clock::time_point::min();
+};
 
 }  // namespace server_detail
 }  // namespace chunkdb

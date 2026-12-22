@@ -3,6 +3,7 @@
 // repair failure, the commit record, recovery of intents and how read-only
 // processes and chunkdb_verify see them.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -26,8 +28,12 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "catalog_test_utils.hpp"
+#include "checkpoint.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "txn_history.hpp"
 #include "store_manifest.hpp"
+#include "txn_snapshot_test_access.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
 
@@ -56,6 +62,54 @@ constexpr ChunkCoord kA{0, 0};
 constexpr ChunkCoord kB{1, 0};
 constexpr ChunkCoord kC{2, 0};
 constexpr ChunkCoord kD{3, 0};
+
+void TestTransactionPublishesBlockTotalTogether() {
+    ScopedTempDir dir("chunkdb-txn-present-block-total");
+    ChunkStore store(Config(dir.path(), chunkdb::DurabilityMode::kFsyncWal));
+    WriteCounter(store, kA, 1);
+    WriteCounter(store, kB, 2);
+    const auto before = store.CoordinateStats();
+    assert(before.chunks == 2U && before.present_blocks == 2U);
+
+    struct Pause final : chunkdb::CoordinatePublicationTestHook {
+        std::promise<void> reached;
+        std::shared_future<void> resume;
+        void AfterPopulationChange(const ChunkCoord& coord) noexcept override {
+            assert(coord == kA);
+            reached.set_value();
+            resume.wait();
+        }
+    } pause;
+    std::promise<void> resume;
+    pause.resume = resume.get_future().share();
+    auto reached = pause.reached.get_future();
+    chunkdb::SetCoordinatePublicationTestHook(&pause);
+    auto commit = std::async(std::launch::async, [&] {
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        auto first = store.ReadChunkStateAt(*snapshot, kA.x, kA.y);
+        std::fill(first.payload.begin(), first.payload.end(), 0U);
+        chunkdb::SetBlockPresent(&first.presence_bitmap, 0U, false);
+        auto second = store.ReadChunkStateAt(*snapshot, kB.x, kB.y);
+        chunkdb::SetBlockPresent(&second.presence_bitmap, 1U, true);
+        return store.CommitTransaction(*snapshot, {}, {{.coord = kA, .state = std::move(first)},
+            {.coord = kB, .state = std::move(second)}});
+    });
+    assert(reached.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    const auto during = store.CoordinateStats();
+    resume.set_value();
+    assert(commit.get() != 0U);
+    chunkdb::SetCoordinatePublicationTestHook(nullptr);
+    assert(during.chunks == 2U && during.present_blocks == 2U);
+    const auto after = store.CoordinateStats();
+    assert(after.chunks == 1U && after.present_blocks == 2U);
+
+    auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+    auto third = store.ReadChunkStateAt(*snapshot, kC.x, kC.y);
+    SetCounter(&third, 3);
+    assert(store.CommitTransaction(*snapshot, {}, {{.coord = kC, .state = std::move(third)}}) != 0U);
+    const auto inserted = store.CoordinateStats();
+    assert(inserted.chunks == 2U && inserted.present_blocks == 3U);
+}
 
 std::uintmax_t FileSizeOr(const std::filesystem::path& path, std::uintmax_t absent) {
     std::error_code ec;
@@ -292,9 +346,9 @@ void TestConflicts() {
     }
     // A snapshot past its duration limit cannot commit.
     {
-        auto snapshot = store.BeginTxnSnapshot(std::chrono::milliseconds(1));
-        auto writes = Writes(store, *snapshot, {{kA, 50}});
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto live = store.BeginTxnSnapshot(kTxnDuration);
+        auto writes = Writes(store, *live, {{kA, 50}});
+        auto snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
         assert(ConflictReasonOf([&] { (void)store.CommitTransaction(*snapshot, {}, std::move(writes)); }) ==
                TxnConflictReason::kDuration);
         assert(ReadCounter(store, kA) == 10U);
@@ -341,12 +395,13 @@ void TestWriteSkewRefused() {
 void TestLimits() {
     ScopedTempDir dir("chunkdb-txn-commit-limits");
     auto config = Config(dir.path());
+    config.query_limits.txn_max_written_chunks = chunkdb::kMaxTxnWrittenChunks + 1U;
     // The full-limit commit pins both disjoint sets before locking them.
-    config.max_loaded_chunks = chunkdb::kMaxTxnWrittenChunks + chunkdb::kMaxTxnReadChunks;
+    config.max_loaded_chunks = config.query_limits.txn_max_read_chunks + config.query_limits.txn_max_written_chunks + 1U;
     ChunkStore store(config);
     auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
     std::vector<std::pair<ChunkCoord, std::uint32_t>> many;
-    for (std::int64_t x = 0; x <= static_cast<std::int64_t>(chunkdb::kMaxTxnWrittenChunks); ++x) {
+    for (std::int64_t x = 0; x <= static_cast<std::int64_t>(config.query_limits.txn_max_written_chunks); ++x) {
         many.emplace_back(ChunkCoord{x, 5}, 1);
     }
     assert(ThrowsAs<std::invalid_argument>(
@@ -539,6 +594,32 @@ void TestRepairFailureFailsClosed() {
     assert(ReadCounter(again, kA) == 0U && ReadCounter(again, kB) == 3U);
 }
 
+void TestFrameSyncFailureLeavesRollbackIntent() {
+    ScopedTempDir dir("chunkdb-txn-frame-sync");
+    const auto config = Config(dir.path());
+    {
+        ChunkStore store(config);
+        WriteCounter(store, kA, 1);
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        auto writes = Writes(store, *snapshot, {{kA, 2}, {kB, 4}});
+        std::optional<ScopedEnv> fault;
+        chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+            if (path.filename() == ".chunkdb.intents" && !fault)
+                fault.emplace("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE", "1");
+        });
+        assert(Throws([&] { (void)store.CommitTransaction(*snapshot, {}, std::move(writes)); }));
+        chunkdb::SetDirectorySyncObserverForTests({});
+        assert(fault);
+        fault.reset();
+        assert(HasTxnIntent(dir.path()));
+        assert(ReadCounter(store, kA) == 1U && ReadCounter(store, kB) == 0U);
+        assert(Throws([&] { store.WalBarrier(); }));
+    }
+    ChunkStore reopened(config);
+    assert(!HasTxnIntent(dir.path()));
+    assert(ReadCounter(reopened, kA) == 1U && ReadCounter(reopened, kB) == 0U);
+}
+
 // A commit record that is visible but cannot be made durable: the outcome
 // is unknown and the store fail-closed; once visible it is never undone.
 void TestCommitRecordNotDurable() {
@@ -547,30 +628,23 @@ void TestCommitRecordNotDurable() {
     {
         ChunkStore store(config);
         WriteCounter(store, kA, 1);
-        // A failed directory sync that the retry completes is a commit.
-        {
-            auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
-            ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-            assert(store.CommitTransaction(*snapshot, {}, Writes(store, *snapshot, {{kA, 2}})) > 0U);
-            assert(!HasTxnIntent(dir.path()));
-        }
         auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
         ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        ScopedEnv retry_fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
         assert(ThrowsAs<chunkdb::WriteOutcomeUnknownError>(
             [&] { (void)store.CommitTransaction(*snapshot, {}, Writes(store, *snapshot, {{kA, 3}, {kB, 4}})); }));
         assert(ReadCounter(store, kA) == 3U && ReadCounter(store, kB) == 4U);
+        assert(HasTxnIntent(dir.path()));
         assert(Throws([&] { WriteCounter(store, kC, 1); }));
+        assert(Throws([&] { store.WalBarrier(); }));
     }
     ChunkStore reopened(config);
     assert(ReadCounter(reopened, kA) == 3U && ReadCounter(reopened, kB) == 4U);
     assert(!HasTxnIntent(dir.path()));
 }
 
-// Relaxed mode before any FLUSH WAL: a checkpoint writes the image without a
-// sync and removes the WAL without one. A rollback boundary (a transaction
-// or a conditional write) makes the image, the WAL and their directories
-// durable first, so the frame never lands on an image a power loss can lose.
+// Relaxed mode before any FLUSH WAL: a checkpoint with the same block count
+// replaces the image and removes the WAL without a sync. A rollback boundary
+// makes the image, WAL and directories durable before appending a frame.
 void TestRelaxedBoundaryMakesImageDurable() {
     ScopedTempDir dir("chunkdb-txn-commit-relaxed-image");
     auto config = Config(dir.path(), chunkdb::DurabilityMode::kRelaxed);
@@ -579,6 +653,8 @@ void TestRelaxedBoundaryMakesImageDurable() {
     config.wal_group_commit_updates = 1;
     {
         ChunkStore store(config);
+        WriteCounter(store, kA, 7);
+        store.CheckpointForTests(kA.x, kA.y);  // publish the live count
         WriteCounter(store, kA, 1);
         store.CheckpointForTests(kA.x, kA.y);  // unsynced image, WAL removed
         WriteCounter(store, kA, 2);            // a new WAL, unsynced
@@ -586,8 +662,16 @@ void TestRelaxedBoundaryMakesImageDurable() {
         auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
         assert(store.CommitTransaction(*snapshot, {kA}, Writes(store, *snapshot, {{kA, 3}})) > 0U);
         assert(store.UnsyncedTrackedCountForTests() == 0U);
-
-        // The conditional write path, on another chunk.
+    }
+    // The conditional write path, in a new store: the commit above makes
+    // every later checkpoint of its store sync, as does reopening it.
+    ScopedTempDir conditional_dir("chunkdb-txn-commit-relaxed-image-cas");
+    auto conditional_config = config;
+    conditional_config.data_dir = conditional_dir.path();
+    {
+        ChunkStore store(conditional_config);
+        WriteCounter(store, kB, 7);
+        store.CheckpointForTests(kB.x, kB.y);
         WriteCounter(store, kB, 1);
         store.CheckpointForTests(kB.x, kB.y);
         WriteCounter(store, kB, 2);
@@ -601,7 +685,67 @@ void TestRelaxedBoundaryMakesImageDurable() {
         assert(store.UnsyncedTrackedCountForTests() == 1U);
     }
     ChunkStore reopened(config);
-    assert(ReadCounter(reopened, kA) == 3U && ReadCounter(reopened, kB) == 3U);
+    assert(ReadCounter(reopened, kA) == 3U);
+    ChunkStore conditional_reopened(conditional_config);
+    assert(ReadCounter(conditional_reopened, kB) == 3U);
+}
+
+// A table created in this process, in relaxed mode, has seen no barrier.
+// A committed transaction is durable in every mode, and a conditional write
+// syncs its WAL for its rollback, so a later checkpoint of the chunk syncs
+// the image and its directory before it removes the WAL that holds the
+// commit, as after a barrier or a reopen.
+void TestRelaxedCommitSetsDurabilityFloor() {
+    const auto run = [](const char* name, const std::function<void(ChunkStore&)>& commit) {
+        ScopedTempDir dir(name);
+        auto config = Config(dir.path(), chunkdb::DurabilityMode::kRelaxed);
+        config.checkpoint_update_interval = 1000;
+        config.checkpoint_wal_bytes = 1U << 20U;
+        config.wal_group_commit_updates = 1;
+        {
+            ChunkStore store(config);
+            // Directory syncs of a chunk's large-chunk directory while it is
+            // checkpointed.
+            const auto checkpoint_dir_syncs = [&](const ChunkCoord& coord) {
+                const auto large_dir = chunkdb::ChunkDataPath(store.data_dir(), store.geometry(), coord).parent_path();
+                std::mutex mutex;
+                std::size_t syncs = 0;
+                chunkdb::SetDirectorySyncObserverForTests([&](const std::filesystem::path& path) {
+                    std::error_code ec;
+                    if (std::filesystem::equivalent(path, large_dir, ec) && !ec) {
+                        std::lock_guard lock(mutex);
+                        ++syncs;
+                    }
+                });
+                store.CheckpointForTests(coord.x, coord.y);
+                chunkdb::SetDirectorySyncObserverForTests({});
+                assert(std::filesystem::exists(chunkdb::ChunkDataPath(store.data_dir(), store.geometry(), coord)));
+                assert(!std::filesystem::exists(WalOf(store, coord)));
+                return syncs;
+            };
+            WriteCounter(store, kA, 2);
+            WriteCounter(store, kC, 2);
+            store.CheckpointForTests(kA.x, kA.y);
+            store.CheckpointForTests(kC.x, kC.y);
+            // Both measured checkpoints keep their already saved counts.
+            WriteCounter(store, kC, 1);
+            assert(checkpoint_dir_syncs(kC) == 0U);
+
+            commit(store);
+            assert(checkpoint_dir_syncs(kA) > 0U);
+        }
+        ChunkStore reopened(config);
+        assert(ReadCounter(reopened, kA) == 7U && ReadCounter(reopened, kC) == 1U);
+    };
+    run("chunkdb-txn-commit-relaxed-floor", [](ChunkStore& store) {
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        assert(store.CommitTransaction(*snapshot, {}, Writes(store, *snapshot, {{kA, 7}})) > 0U);
+    });
+    run("chunkdb-txn-commit-relaxed-floor-cas", [](ChunkStore& store) {
+        auto state = store.ReadChunkState(kA.x, kA.y);
+        SetCounter(&state, 7);
+        assert(store.CasChunkStateBytes(kA.x, kA.y, state.version, state.payload, state.presence_bitmap).ok);
+    });
 }
 
 // Few WAL streams, all held by chunks the commit only reads: the commit
@@ -723,16 +867,19 @@ void TestIntentsOnDisk() {
     auto config = Config(table_dir);
     config.checkpoint_update_interval = 1000;
     config.checkpoint_wal_bytes = 1U << 20U;
+    // The catalog creates the table and owns every later open of it.
+    auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
+    catalog_config.data_dir = root.path();
     {
-        auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
-        catalog_config.data_dir = root.path();
         chunkdb::TableCatalog catalog(catalog_config);
+        (void)chunkdb::test::CreateBitsTable(catalog, config.geometry);
     }
     std::uintmax_t boundary_a = 0;
     std::filesystem::path wal_a;
     std::filesystem::path wal_c;
     {
-        ChunkStore store(config);
+        chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        auto& store = owner.store();
         WriteCounter(store, kA, 1);
         wal_a = WalOf(store, kA);
         wal_c = WalOf(store, kC);
@@ -740,7 +887,8 @@ void TestIntentsOnDisk() {
     }
     {
         // What a commit that crashed before its commit point leaves.
-        ChunkStore store(config);
+        chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        auto& store = owner.store();
         WriteCounter(store, kA, 10);
         WriteCounter(store, kC, 30);
     }
@@ -755,7 +903,7 @@ void TestIntentsOnDisk() {
         },
     };
     const auto read_only = [&] {
-        auto read_config = config;
+        auto read_config = catalog_config;
         read_config.access_mode = chunkdb::AccessMode::kReadOnly;
         return read_config;
     };
@@ -765,7 +913,8 @@ void TestIntentsOnDisk() {
     intent.entries.push_back({.coord = kD, .wal_boundary = 77});
     WriteFile(intent_path, chunkdb::SerializeTxnIntent(intent, config.geometry.dims, table_id));
     {
-        ChunkStore reader(read_only());
+        chunkdb::test::OwnedTableStore owner(read_only(), "default");
+        auto& reader = owner.store();
         assert(ReadCounter(reader, kA) == 10U && ReadCounter(reader, kC) == 30U);
         const auto area = reader.ReadChunkRange(0, 0, 3, 0);
         assert(area.size() == 2U);
@@ -777,7 +926,8 @@ void TestIntentsOnDisk() {
     WriteFile(intent_path, chunkdb::SerializeTxnIntent(intent, config.geometry.dims, table_id));
     const auto wal_bytes = FileSizeOr(wal_a, 0);
     {
-        ChunkStore reader(read_only());
+        chunkdb::test::OwnedTableStore owner(read_only(), "default");
+        auto& reader = owner.store();
         assert(ReadCounter(reader, kA) == 1U && ReadCounter(reader, kC) == 0U);
         assert(reader.ReadChunkRange(0, 0, 3, 0).size() == 1U);
     }
@@ -792,7 +942,7 @@ void TestIntentsOnDisk() {
         if (defect == 1U) invalid.entries.back().wal_boundary = FileSizeOr(wal_c, 0) + 1U;
         if (defect == 2U) invalid.entries.back().wal_boundary = 1U;
         WriteFile(intent_path, chunkdb::SerializeTxnIntent(invalid, config.geometry.dims, table_id));
-        assert(Throws([&] { ChunkStore writer(config); }));
+        assert(Throws([&] { chunkdb::test::OwnedTableStore writer(catalog_config, "default"); }));
         assert(FileSizeOr(wal_a, 0) == wal_bytes);
         assert(std::filesystem::exists(wal_c) && std::filesystem::exists(intent_path));
     }
@@ -803,8 +953,19 @@ void TestIntentsOnDisk() {
         damaged[10] ^= 1U;
         const auto damaged_path = chunkdb::TxnIntentPath(table_dir, 1000);
         WriteFile(damaged_path, damaged);
-        assert(VerifyOutput(root.path()).find("txn_intent_invalid") != std::string::npos);
-        assert(Throws([&] { ChunkStore writer(config); }));
+        const auto report = VerifyOutput(root.path());
+        assert(report.find("txn_intent_invalid") != std::string::npos);
+        // The txn_intent_invalid line names the file once.
+        const auto line_start = report.find("txn_intent_invalid");
+        const auto line = report.substr(line_start, report.find('\n', line_start) - line_start);
+        const auto file_name = damaged_path.filename().string();
+        assert(line.find(file_name) != std::string::npos && line.find(file_name, line.find(file_name) + 1) == std::string::npos);
+        // Startup names the damaged file and the defect.
+        std::string refused;
+        try { chunkdb::test::OwnedTableStore writer(catalog_config, "default"); } catch (const std::exception& error) { refused = error.what(); }
+        const auto named = (damaged_path.parent_path().filename() / damaged_path.filename()).string();
+        assert(refused.find("invalid transaction intent: ") != std::string::npos && refused.find(named) != std::string::npos);
+        assert(refused.find("belongs to another table") != std::string::npos);
         std::filesystem::remove(damaged_path);
     }
     // A writer's open truncates, removes the intent and the temporary files
@@ -812,7 +973,8 @@ void TestIntentsOnDisk() {
     const auto stale = table_dir / ".chunkdb.intents" / "txn-1001.rollback.tmp.2147483000.1.2.3";
     WriteFile(stale, {1, 2, 3});
     {
-        ChunkStore writer(config);
+        chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        auto& writer = owner.store();
         assert(!std::filesystem::exists(intent_path));
         assert(!std::filesystem::exists(stale));
         assert(ReadCounter(writer, kA) == 1U && ReadCounter(writer, kC) == 0U);
@@ -820,7 +982,8 @@ void TestIntentsOnDisk() {
         assert(FileSizeOr(wal_a, 0) == boundary_a);
         (void)Transfer(writer, kA, kB, 1);
     }
-    ChunkStore again(config);
+    chunkdb::test::OwnedTableStore again_owner(catalog_config, "default");
+    auto& again = again_owner.store();
     assert(ReadCounter(again, kA) == 0U && ReadCounter(again, kB) == 1U);
     const auto output = VerifyOutput(root.path());
     assert(output.find("txn_") == std::string::npos);
@@ -833,7 +996,9 @@ void TestPauseSlots() {
     constexpr std::array points{
         chunkdb::TxnPausePoint::kRegisterBeforePublish,
         chunkdb::TxnPausePoint::kWriteAfterOpenCount,
-        chunkdb::TxnPausePoint::kBeforePostCommitOutcome};
+        chunkdb::TxnPausePoint::kWriteAfterMembership,
+        chunkdb::TxnPausePoint::kBeforePostCommitOutcome,
+        chunkdb::TxnPausePoint::kBeforePostCommitCheckpoints};
     static_assert(points.size() + 1U == static_cast<std::size_t>(chunkdb::TxnPausePoint::kCount));
     for (unsigned round = 0; round < 2U; ++round) {
         std::array<std::atomic<bool>, points.size()> completed{};
@@ -888,11 +1053,40 @@ void TestPostCommitPause() {
     assert(ReadCounter(reopened, kA) == 4U && ReadCounter(reopened, kB) == 3U);
 }
 
+// A settled commit ends its producer bound before its intent removal and inline
+// checkpoints, so a scan at a snapshot that includes it does not wait for them.
+void TestScanDoesNotWaitForPostCommitWork() {
+    ScopedTempDir dir("chunkdb-txn-commit-bound");
+    const auto config = Config(dir.path());
+    ChunkStore store(config);
+    WriteCounter(store, kA, 1U);
+    auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+    auto writes = Writes(store, *snapshot, {{kA, 2U}, {kB, 3U}});
+    constexpr auto point = chunkdb::TxnPausePoint::kBeforePostCommitCheckpoints;
+    store.ArmTxnPauseForTests(point);
+    auto commit = std::async(std::launch::async, [&] {
+        return store.CommitTransaction(*snapshot, {}, std::move(writes));
+    });
+    assert(store.WaitForTxnPauseForTests(point));
+    assert(commit.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    const auto committed = store.GetChunkVersion(kA.x, kA.y);
+    // A short duration: a scan still waiting for the paused commit would end
+    // with CONFLICT reason=duration instead of returning.
+    auto reader = store.BeginTxnSnapshot(std::chrono::milliseconds(2000));
+    const auto page = store.ScanChunkIdentitiesAt(*reader, false, ChunkCoord{}, 16U);
+    assert(page.entries.size() == 2U && page.position.has_value() && *page.position >= committed);
+    store.EndTxnSnapshot(*reader);
+    store.ResumeTxnForTests(point);
+    assert(commit.get() == committed);
+    assert(ReadCounter(store, kA) == 2U && ReadCounter(store, kB) == 3U);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     TestPauseSlots();
     TestPostCommitPause();
+    TestScanDoesNotWaitForPostCommitWork();
     if (argc == 2 && std::string_view(argv[1]) == "--pause-regressions") return 0;
     assert(argc == 1);
     for (const auto mode : {chunkdb::DurabilityMode::kRelaxed, chunkdb::DurabilityMode::kFsyncWal,
@@ -908,9 +1102,12 @@ int main(int argc, char** argv) {
     TestBoundaryFailureChangesNothing();
     TestAppendFailureChangesNothing();
     TestRepairFailureFailsClosed();
+    TestFrameSyncFailureLeavesRollbackIntent();
     TestCommitRecordNotDurable();
     TestIntentsOnDisk();
     TestRelaxedBoundaryMakesImageDurable();
+    TestRelaxedCommitSetsDurabilityFloor();
+    TestTransactionPublishesBlockTotalTogether();
     TestFewWalStreams();
     TestFailureAfterCommitPoint();
     return 0;

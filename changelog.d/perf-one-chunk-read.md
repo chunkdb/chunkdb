@@ -1,0 +1,2 @@
+- Reduce point-operation overhead in resident reads, coordinate conversion and packed-bit encoding and decoding (#324)
+- Let operations on unrelated cache containers proceed during point-read waiter notification (#324)

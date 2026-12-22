@@ -1,4 +1,4 @@
-// The 2.0 WAL (docs/STORAGE_FORMAT.md Section 4): a checksummed file header
+// The 2.0 WAL (docs/storage-format/delta-logs.md): a checksummed file header
 // and frames with a commit time, optional TLV fields (TAG) and typed records.
 // Covers the frame guards byte by byte, and the loader rules that keep a
 // writer from appending where replay never reaches.
@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -30,6 +31,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "feature_flags.hpp"
 #include "test_utils.hpp"
+#include "catalog_test_utils.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
@@ -609,25 +611,50 @@ int RunVerify(const std::string& verify, const std::filesystem::path& data_dir, 
 
 // A damaged frame with an acknowledged frame after it: every read path
 // refuses the chunk and the file is left exactly as it was.
-void TestDamageBeforeTheEndFailsClosed(const std::string& verify) {
+void TestDamageBeforeTheEndFailsClosed(const std::string& verify, bool damaged_tlv_length) {
     // A data directory, so chunkdb_verify can check it; the store is its
     // default table.
     ScopedTempDir dir("chunkdb-wal-damage-before-end");
     const auto table_dir = dir.path() / "tables" / "default";
     const auto config = StoreConfig(table_dir, chunkdb::DurabilityMode::kFsyncWal);
+    auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
+    catalog_config.data_dir = dir.path();
+    // Exercise damage in a native WAL with no surviving shared redo.
+    catalog_config.shared_durability_log_for_new_tables = false;
     {
-        auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(config);
-        catalog_config.data_dir = dir.path();
         chunkdb::TableCatalog catalog(catalog_config);
+        (void)chunkdb::test::CreateBitsTable(catalog, kGeometryConfig);
     }
     const auto wal_path = chunkdb::ChunkWalPath(table_dir, kGeometry, {0, 0});
+    std::size_t second = 0U;
+    chunkdb::StoreId epoch{};
+    chunkdb::FeatureFlags features{};
     {
-        chunkdb::ChunkStore store(config);
-        store.SetBlockBits(0, 0, "11110000");
-        store.SetBlockBits(1, 0, "00001111");
+        chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        epoch = owner.store().store_id();
+        features = owner.store().features();
+        owner.store().SetBlockBits(0, 0, "11110000");
+        second = static_cast<std::size_t>(std::filesystem::file_size(wal_path));
+        owner.store().SetBlockBits(1, 0, "00001111");
+        if (damaged_tlv_length) owner.store().SetBlockBits(2, 0, "10101010");
     }
     auto wal = ReadFile(wal_path);
-    wal[chunkdb::kWalHeaderSize + kFrameHeader + 9] ^= 0x01U;  // first frame's payload byte
+    if (damaged_tlv_length) {
+        wal[second + 23U] ^= 0x80U;  // B's unchecked TLV length now spans C and goes past EOF.
+        for (const bool stream : {false, true}) {
+            Bytes payload, presence(kPresenceBytes, 0U);
+            std::istringstream input(std::string(wal.begin(), wal.end()), std::ios::binary);
+            const auto result = stream
+                ? chunkdb::ReplayWalStream(input, wal.size(), kGeometry, kCoord, epoch, features,
+                    0U, 0U, &payload, &presence, nullptr)
+                : chunkdb::ReplayWal(wal, kGeometry, kCoord, epoch, features,
+                    0U, 0U, &payload, &presence, nullptr);
+            assert(result.applied_frames == 1U && result.valid_end == second);
+            assert(result.stop_reason == "partial_frame_header" && !result.stopped_at_crash_tail);
+        }
+    } else {
+        wal[chunkdb::kWalHeaderSize + kFrameHeader + 9] ^= 0x01U;  // first frame's payload byte
+    }
     WriteFile(wal_path, wal);
 
     const auto expect_refused = [&](const std::function<void()>& read, const char* text) {
@@ -644,18 +671,18 @@ void TestDamageBeforeTheEndFailsClosed(const std::string& verify) {
     // Exercise read-only replay before a failed writer admission leaves the
     // snapshot generation fenced for recovery.
     expect_refused([&] {
-        auto read_only = config;
+        auto read_only = catalog_config;
         read_only.access_mode = chunkdb::AccessMode::kReadOnly;
-        chunkdb::ChunkStore store(read_only);
-        (void)store.GetBlockBits(1, 0);
+        chunkdb::test::OwnedTableStore owner(read_only, "default");
+        (void)owner.store().GetBlockBits(1, 0);
     }, "rejected WAL");
     expect_refused([&] {
-        chunkdb::ChunkStore store(config);
-        (void)store.GetBlockBits(1, 0);
+        chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        (void)owner.store().GetBlockBits(1, 0);
     }, "damaged before its end");
     expect_refused([&] {
-        chunkdb::ChunkStore store(config);
-        (void)store.ScanPopulatedChunks(false, {}, 10);
+        chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        (void)owner.store().ScanPopulatedChunks(false, {}, 10);
     }, "damaged before its end");
 
     std::string output;
@@ -917,6 +944,130 @@ void TestSlotFrameGuards() {
     assert(largest_info.user == valid_user);
 }
 
+void TestGroupFrameAdmission() {
+    const chunkdb::FeatureFlags groups{.incompat = chunkdb::kFeatureChunkModel | chunkdb::kFeatureCommitGroups};
+    const chunkdb::WalGroupRef reference{kStoreId, UINT64_MAX, UINT64_MAX - 1U};
+    const auto encoded = chunkdb::SerializeWalGroupRef(reference);
+    const auto group_tlv = Tlv(chunkdb::kWalTlvGroup, Bytes(encoded.begin(), encoded.end()));
+    const auto frame = BuildFrame(7U, 99U, group_tlv, {Span(0U, {0xAA})});
+    assert(chunkdb::ParseWalGroupRef(encoded) == reference);
+    // Inspection refuses the frame: no caller admits group members yet.
+    std::string inspected;
+    try { (void)chunkdb::InspectFeedFrame(frame, kGeometry, groups); }
+    catch (const std::runtime_error& error) { inspected = error.what(); }
+    assert(inspected == "WAL group frame requires directory admission");
+    Bytes built;
+    chunkdb::WalFrameBuilder builder(&built, 1U, {}, {}, false, reference);
+    const std::uint8_t value = 0xAA;
+    builder.AppendSpan(0U, &value, 1U);
+    (void)builder.Finish(7U, 99U);
+    assert(built == frame);
+
+    const auto refuse_replay = [&](const Bytes& candidate, chunkdb::FeatureFlags features, std::string_view reason) {
+        // A group appended to an older WAL is admitted by its owning table's
+        // current feature mask rather than silently skipped as an extension.
+        auto wal = Header();
+        Append(&wal, candidate);
+        Bytes payload;
+        Bytes presence;
+        const auto result = Replay(wal, &payload, &presence, features);
+        assert(result.applied_frames == 0U && result.skipped_frames == 0U && result.stop_reason == reason);
+        assert(result.valid_end == chunkdb::kWalHeaderSize && !result.stopped_at_crash_tail);
+        assert(payload == Bytes(kPayloadBytes, 0U) && presence == Bytes(kPresenceBytes, 0U));
+    };
+    refuse_replay(frame, groups, "frame_group_unresolved");
+    refuse_replay(frame, kBaseFeatures, "tlv_group_without_feature");
+    auto unknown_owner = kBaseFeatures;
+    unknown_owner.compat = 1U << 31U;
+    refuse_replay(frame, unknown_owner, "tlv_group_without_feature");
+
+    auto duplicate = group_tlv;
+    Append(&duplicate, group_tlv);
+    refuse_replay(BuildFrame(7U, 99U, duplicate, {Span(0U, {0xAA})}), groups, "tlv_duplicate_group");
+    for (const auto length : {0U, 31U, 33U}) {
+        refuse_replay(BuildFrame(7U, 99U, Tlv(chunkdb::kWalTlvGroup, Bytes(length, 1U)),
+            {Span(0U, {0xAA})}), groups, "tlv_group_invalid");
+    }
+    for (const auto& invalid : {chunkdb::WalGroupRef{}, chunkdb::WalGroupRef{kStoreId, 0U, 0U},
+            chunkdb::WalGroupRef{kStoreId, 2U, 2U}}) {
+        Bytes batch{1U, 2U};
+        const auto before = batch;
+        bool rejected = false;
+        try { chunkdb::WalFrameBuilder bad(&batch, 1U, {}, {}, false, invalid); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected && batch == before);
+    }
+    Bytes batch{1U, 2U};
+    const auto before = batch;
+    bool rejected = false;
+    try {
+        // The user alone fits, but adding the group must fail before changing
+        // the caller's already staged bytes.
+        const std::string user(65531U, 'a');
+        chunkdb::WalFrameBuilder too_long(&batch, 1U, {}, user, false, reference);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected && batch == before);
+
+    chunkdb::ChunkState state;
+    state.payload.assign(kPayloadBytes, 0U);
+    state.presence_bitmap.assign(kPresenceBytes, 0U);
+    const auto state_before = state.payload;
+    rejected = false;
+    try { (void)chunkdb::ReplayFeedFrame(frame, kGeometry, &state, groups); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected && state.payload == state_before && !state.written && state.version == 0U);
+}
+
+void TestWriteTagFrames() {
+    const chunkdb::FeatureFlags enabled{.incompat = kBaseFeatures.incompat |
+        chunkdb::kFeatureWriteTags | chunkdb::kFeatureFeedSlots};
+    const std::uint8_t value = 0xAAU;
+    const std::vector<Record> records{Span(0U, {value})};
+    {
+        Bytes frame;
+        chunkdb::WalFrameBuilder builder(&frame, 1U);
+        builder.AppendSpan(0U, &value, 1U);
+        (void)builder.Finish(7U, 99U);
+        assert(frame == BuildFrame(7U, 99U, {}, records));
+        assert(!chunkdb::InspectFeedFrame(frame, kGeometry, enabled).tag);
+    }
+    for (const auto& tag : {std::string{}, std::string("\0\xff", 2U), std::string(chunkdb::kMaxWriteTagBytes, 't')}) {
+        Bytes frame;
+        chunkdb::WalFrameBuilder builder(&frame, 1U, {}, {}, false, nullptr, &tag);
+        builder.AppendSpan(0U, &value, 1U);
+        (void)builder.Finish(7U, 99U);
+        assert(frame == BuildFrame(7U, 99U, Tlv(chunkdb::kWalTlvWriteTag, Bytes(tag.begin(), tag.end())), records));
+        assert(chunkdb::InspectFeedFrame(frame, kGeometry, enabled).tag == tag);
+        auto wal = Header();  // A WAL that predates activation keeps its header.
+        Append(&wal, frame);
+        Bytes payload, presence;
+        assert(Replay(wal, &payload, &presence, enabled).applied_frames == 1U && payload[0] == value);
+        const auto disabled = Replay(wal, &payload, &presence);
+        assert(disabled.stop_reason == "tlv_write_tag_without_feature" && disabled.applied_frames == 0U);
+        assert(!disabled.stopped_at_crash_tail && payload[0] == 0U);
+    }
+    const auto reject = [&](const Bytes& metadata, std::uint16_t flags, std::string_view reason) {
+        auto wal = Header();
+        Append(&wal, BuildFrame(7U, 99U, metadata, records, flags));
+        Bytes payload, presence;
+        const auto result = Replay(wal, &payload, &presence, enabled);
+        assert(result.stop_reason == reason && result.applied_frames == 0U && !result.stopped_at_crash_tail);
+        assert(payload[0] == 0U);
+    };
+    auto duplicate = Tlv(chunkdb::kWalTlvWriteTag, {});
+    Append(&duplicate, Tlv(chunkdb::kWalTlvWriteTag, {'t'}));
+    reject(duplicate, 0U, "tlv_duplicate_write_tag");
+    reject(Tlv(chunkdb::kWalTlvWriteTag, Bytes(chunkdb::kMaxWriteTagBytes + 1U, 0U)), 0U, "tlv_write_tag_invalid");
+    reject(Tlv(chunkdb::kWalTlvWriteTag, {}), chunkdb::kWalFrameGc, "tlv_write_tag_invalid");
+    const std::string oversized(chunkdb::kMaxWriteTagBytes + 1U, 't');
+    Bytes batch{1U, 2U};
+    const auto before = batch;
+    bool refused = false;
+    try { chunkdb::WalFrameBuilder builder(&batch, 1U, {}, {}, false, nullptr, &oversized); }
+    catch (const std::invalid_argument&) { refused = true; }
+    assert(refused && batch == before);
+}
+
 void TestCommitTimeSurvivesReload() {
     ScopedTempDir dir("chunkdb-wal-commit-time");
     const auto config = StoreConfig(dir.path(), chunkdb::DurabilityMode::kFsyncWal);
@@ -938,8 +1089,10 @@ void TestCommitTimeSurvivesReload() {
 }  // namespace
 
 void TestWalIoErrorCauses() {
-    struct PreviousStreamLayout { void* handle; bool good; };
-    static_assert(sizeof(chunkdb::WalAppendStream) == sizeof(PreviousStreamLayout));
+    // The error cause fits where the good flag was; the stream also keeps its
+    // file size and its unflushed bytes so relaxed flushes need no stat.
+    struct ExpectedStreamLayout { void* handle; int error; std::optional<std::uint64_t> size; std::uint64_t unflushed; };
+    static_assert(sizeof(chunkdb::WalAppendStream) == sizeof(ExpectedStreamLayout));
     chunkdb::test::ScopedTempDir temp("chunkdb-wal-io-cause");
     chunkdb::WalAppendStream missing(temp.path() / "missing" / "wal", std::ios::binary | std::ios::app);
     assert(!missing.is_open() && missing.error() == ENOENT);
@@ -987,11 +1140,14 @@ int main(int argc, char** argv) {
     TestInterruptedWalCreationIsReplaced();
     TestHeaderWithoutCommitHasNoReadVersion();
     TestDamagedWalFailsTheLoad();
-    TestDamageBeforeTheEndFailsClosed(argv[1]);
+    TestDamageBeforeTheEndFailsClosed(argv[1], false);
+    TestDamageBeforeTheEndFailsClosed(argv[1], true);
     TestCrashShapedTailsAreTrimmed();
     TestCommitTimeSurvivesReload();
     TestSlotFrameMetadata();
     TestSlotCollectionCannotDeletePresentState();
     TestSlotFrameGuards();
+    TestGroupFrameAdmission();
+    TestWriteTagFrames();
     return 0;
 }

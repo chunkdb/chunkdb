@@ -17,7 +17,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <random>
@@ -87,7 +86,7 @@ void MaskUnusedPresenceBits(const Geometry& geometry, std::vector<std::uint8_t>*
 }
 
 [[nodiscard]] bool BlockPresent(
-    const std::vector<std::uint8_t>& presence_bitmap,
+    std::span<const std::uint8_t> presence_bitmap,
     std::size_t block_index) {
     const std::size_t byte_index = block_index / 8U;
     const std::uint8_t bit_mask = static_cast<std::uint8_t>(1U << (block_index % 8U));
@@ -114,7 +113,7 @@ void SetBlockPresent(
         [](std::uint8_t byte) { return byte != 0U; });
 }
 
-std::size_t PresentBlockCount(const std::vector<std::uint8_t>& presence_bitmap) noexcept {
+std::size_t PresentBlockCount(std::span<const std::uint8_t> presence_bitmap) noexcept {
     std::size_t count = 0U;
     for (const auto byte : presence_bitmap) count += std::popcount(byte);
     return count;
@@ -128,6 +127,14 @@ bool ChunkPopulated(const Geometry& geometry, const std::vector<std::uint8_t>& p
 bool ChunkColumnsPopulated(const Geometry& geometry, const ChunkColumnState* chunk_columns) noexcept {
     const auto& baseline = geometry.default_chunk_columns();
     return chunk_columns != nullptr && (baseline == nullptr || chunk_columns->bytes != baseline->bytes);
+}
+
+bool ChunkPopulated(const Geometry& geometry, std::span<const std::uint8_t> presence_bitmap,
+    bool metadata_present, std::span<const std::uint8_t> metadata_bytes) noexcept {
+    if (std::any_of(presence_bitmap.begin(), presence_bitmap.end(), [](std::uint8_t byte) { return byte != 0U; }))
+        return true;
+    const auto& baseline = geometry.default_chunk_columns();
+    return metadata_present && (baseline == nullptr || !std::ranges::equal(metadata_bytes, baseline->bytes));
 }
 
 [[nodiscard]] std::string PresenceBitsText(
@@ -271,12 +278,12 @@ void AppendSection(
     std::vector<std::uint8_t>* directory,
     std::vector<ImageSection>* sections,
     std::uint16_t type,
-    const std::vector<std::uint8_t>& raw,
+    std::span<const std::uint8_t> raw,
     CheckpointCompression compression) {
     const bool compressed = compression == CheckpointCompression::kZrle;
     auto& section = sections->emplace_back();
     if (compressed) {
-        section.compressed = ZrleCompress(raw);
+        section.compressed = ZrleCompressBytes(raw);
         section.body = section.compressed;
     } else {
         section.body = raw;
@@ -285,7 +292,7 @@ void AppendSection(
     WriteLe16(*directory, compressed ? kImageSectionFlagZrle : 0U);
     WriteLe32(*directory, static_cast<std::uint32_t>(section.body.size()));
     WriteLe32(*directory, static_cast<std::uint32_t>(raw.size()));
-    WriteLe32(*directory, Crc32(raw));
+    WriteLe32(*directory, Crc32(raw.data(), raw.size()));
 }
 
 }  // namespace
@@ -330,7 +337,7 @@ std::vector<std::uint8_t> SerializeChunkImage(
     AppendSection(&directory, &bodies, kImageSectionPayload, payload, compression);
     AppendSection(&directory, &bodies, kImageSectionPresence, presence_bitmap, compression);
     if (has_vars) {
-        AppendSection(&directory, &bodies, kImageSectionVars, vars->Encode(), compression);
+        AppendSection(&directory, &bodies, kImageSectionVars, vars->EncodedBytes(), compression);
     }
     // Images of a table that never changed its columns stay as they were.
     const std::uint64_t schema_version = geometry.layout().schema().version;
@@ -566,36 +573,47 @@ std::vector<std::uint8_t> LoadChunkImageFile(
     input.seekg(0, std::ios::end);
     const auto end = input.tellg();
     if (end < 0) throw std::runtime_error("failed to measure chunk image: " + path.string());
-    const auto file_size = static_cast<std::uint64_t>(end);
-    if (file_size < 12U) throw std::runtime_error("chunk image too small: " + path.string());
+    return ReadChunkImageStream(input, static_cast<std::uint64_t>(end), path, geometry, coord, store_id, store_features);
+}
+
+std::vector<std::uint8_t> ReadChunkImageStream(
+    std::istream& input, std::uint64_t file_size, const std::filesystem::path& label,
+    const Geometry& geometry, ChunkCoord coord, const StoreId& store_id, FeatureFlags store_features) {
+    if (file_size < 12U) throw std::runtime_error("chunk image too small: " + label.string());
     input.seekg(0, std::ios::beg);
     const auto read_exact = [&](std::uint8_t* bytes, std::size_t count) {
         input.read(reinterpret_cast<char*>(bytes), static_cast<std::streamsize>(count));
         if (input.gcount() != static_cast<std::streamsize>(count))
-            throw std::runtime_error("short read of chunk image: " + path.string());
+            throw std::runtime_error("short read of chunk image: " + label.string());
     };
     std::vector<std::uint8_t> bytes(12U);
     read_exact(bytes.data(), bytes.size());
     if (std::memcmp(bytes.data(), kImageMagic, kImageMagicSize) != 0)
-        throw std::runtime_error("chunk image magic mismatch: " + path.string());
+        throw std::runtime_error("chunk image magic mismatch: " + label.string());
     if (ReadLe16(bytes, 8U) == 1U) throw EarlierDevelopmentFormatError();
     if (ReadLe16(bytes, 8U) != kImageFormatVersion)
-        throw std::runtime_error("unsupported chunk image version: " + path.string());
+        throw std::runtime_error("unsupported chunk image version: " + label.string());
     if (file_size > kMaxChunkImageFileBytes)
-        throw std::runtime_error("chunk image exceeds file byte limit: " + path.string());
+        throw std::runtime_error("chunk image exceeds file byte limit: " + label.string());
     const auto count = ReadLe16(bytes, 10U);
     if (count > kImageMaxSections) throw std::runtime_error("chunk image has too many sections");
     const auto header_size = ChunkImageHeaderBytes(geometry.dims(), count);
     if (file_size < header_size) throw std::runtime_error("chunk image directory is truncated");
     bytes.resize(header_size);
     read_exact(bytes.data() + 12U, header_size - 12U);
+    std::size_t scratch = 0U;
     try {
-        (void)ParseChunkImageHeader(bytes, file_size,
+        const auto header = ParseChunkImageHeader(bytes, file_size,
             {.dims = geometry.dims(), .epoch = store_id, .coord = coord, .admitted_features = store_features},
             ImageHeaderLimits());
+        if (ScopedChunkReadCapture::Active()) {
+            scratch = static_cast<std::size_t>(file_size);
+            for (const auto& section : header.sections) scratch += section.raw_size;
+        }
     } catch (const std::invalid_argument& error) {
         throw std::runtime_error(error.what());
     }
+    if (scratch != 0U) ScopedChunkReadCapture::Grow(scratch);
     bytes.resize(static_cast<std::size_t>(file_size));
     read_exact(bytes.data() + header_size, bytes.size() - header_size);
     return bytes;
@@ -677,30 +695,6 @@ void BringToCurrentSchema(
     for (std::uint64_t step = version + 1U; step <= current.schema().version; ++step) {
         TranslateChunk(geometry.LayoutAt(step - 1U), geometry.LayoutAt(step), presence, payload, vars);
     }
-}
-
-std::vector<std::uint8_t> LoadFile(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw std::runtime_error("failed to open file: " + path.string());
-    }
-
-    input.seekg(0, std::ios::end);
-    const std::streamoff size = input.tellg();
-    if (size < 0) {
-        throw std::runtime_error("failed to read file size: " + path.string());
-    }
-
-    input.seekg(0, std::ios::beg);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    if (!bytes.empty()) {
-        input.read(reinterpret_cast<char*>(bytes.data()), size);
-    }
-    if (!input.good() && !input.eof()) {
-        throw std::runtime_error("failed to read file: " + path.string());
-    }
-
-    return bytes;
 }
 
 }  // namespace chunkdb

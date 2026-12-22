@@ -3,36 +3,47 @@
 #include "server_slots_test_utils.hpp"
 #ifndef _WIN32
 #include <csignal>
+#include <fcntl.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 using namespace chunkdb::slot_socket_test;
 class Process {
   public:
-    std::uint16_t port = FreePort();
-    Process(const std::string& binary, const std::filesystem::path& directory, const std::string& mode) {
-        const std::string port_string = std::to_string(port);
-        const std::string path = directory.string();
-        pid_ = fork(); assert(pid_ >= 0);
+    std::uint16_t port = 0; // The port the server picked, from its ready line.
+    // The data directory is `root`/data; each start writes its output to a new
+    // log file in `root`.
+    Process(const std::string& binary, const std::filesystem::path& root, const std::string& mode) {
+        static int starts = 0;
+        const auto log = root / ("server-" + std::to_string(++starts) + ".log");
+        const std::string path = (root / "data").string();
+        std::filesystem::create_directories(root / "data");
+        const int output = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (output < 0) throw std::runtime_error("cannot create server log " + log.string());
+        pid_ = fork();
+        if (pid_ < 0) { close(output); throw std::runtime_error("cannot fork the server"); }
         if (pid_ == 0) {
             signal(SIGPIPE, SIG_DFL);
-            execl(binary.c_str(), binary.c_str(), "--host", "127.0.0.1", "--port", port_string.c_str(),
-                "--auth", "none", "--data-dir", path.c_str(), "--log-level", "error", "--workers", "4",
+            if (dup2(output, STDOUT_FILENO) < 0 || dup2(output, STDERR_FILENO) < 0) _exit(126);
+            execl(binary.c_str(), binary.c_str(), "--host", "127.0.0.1", "--port", "0",
+                "--auth", "none", "--data-dir", path.c_str(), "--log-level", "info", "--workers", "4",
                 "--durability", mode.c_str(), "--checkpoint-updates", "2", "--checkpoint-wal-bytes", "1048576",
-                "--wal-group-commit-updates", "1000", "--slot-sync-ms", "100", static_cast<char*>(nullptr));
+                "--wal-group-commit-updates", "1000", "--slot-sync-ms", "100",
+                // Every read expects a change; an idle watch would receive progress.
+                "--feed-progress-ms", "60000", static_cast<char*>(nullptr));
             _exit(127);
         }
+        close(output);
         const auto deadline = Clock::now() + 20s;
         for (;;) {
             int status = 0;
             if (waitpid(pid_, &status, WNOHANG) == pid_) {
                 pid_ = -1; throw std::runtime_error("server exited before listening: " + std::to_string(status));
             }
-            try { Client probe(port); probe.Hello(); break; }
-            catch (const std::runtime_error&) {
-                if (Clock::now() >= deadline) { Kill(); throw; }
-                std::this_thread::sleep_for(10ms); // Listener startup only.
-            }
+            if (const auto ready = chunkdb::test::ReadyLinePort(log)) { port = *ready; break; }
+            if (Clock::now() >= deadline) { Kill(); throw std::runtime_error("server did not report listening in 20 s"); }
+            std::this_thread::sleep_for(10ms); // Server startup only.
         }
     }
     ~Process() { if (pid_ > 0) Kill(); }
@@ -107,12 +118,48 @@ void CrashResume(const std::string& binary, const std::string& mode) {
     }
     std::cout << mode << ": SIGKILL/written ACK/AFTER/live restart passed\n";
 }
+
+void ChannelCrashResume(const std::string& binary) {
+    chunkdb::test::ScopedTempDir directory("chunkdb-channel-slot-sigkill");
+    std::pair<std::string, std::uint64_t> start;
+    Reply published;
+    {
+        Process process(binary, directory.path(), "relaxed");
+        Client writer(process.port); writer.Hello();
+        writer.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
+        writer.Ok("CREATE SLOT 'consumer' ON t CHANNEL 'audit'");
+        Client watch(process.port); watch.Hello();
+        start = Start(watch.Command("WATCH t SLOT 'consumer'"));
+        (void)Number(writer.Command("SET BLOCK 0 0 IN t n = 1"));
+        (void)Number(writer.Command("SET BLOCK 0 0 IN t n = 2 PUBLISH 'other' 'skip'"));
+        const auto revision = Number(writer.Command("SET BLOCK 0 0 IN t n = 2 PUBLISH 'audit' 'kept'"));
+        // Delivery proves the commit reached the durable frontier.
+        published = NextMessageChange(watch);
+        assert(Number(published.items[2]) == revision && published.items[6].items.empty());
+        process.Kill(); // Leave the matching revision unacknowledged.
+    }
+    {
+        Process restarted(binary, directory.path(), "relaxed");
+        Client watch(restarted.port); watch.Hello();
+        const auto shown = watch.Command("SHOW SLOTS ON t");
+        const auto& channels = Field(Field(Slot(shown, "t", "consumer"), "filters"), "channels");
+        assert(channels.items.size() == 1U && channels.items[0].value == "audit");
+        assert(Start(watch.Command("WATCH t SLOT 'consumer'")) == start);
+        assert(NextMessageChange(watch) == published);
+        Unwatch(watch);
+    }
+}
 } // namespace
 #endif
 int main(int argc, char** argv) {
 #ifndef _WIN32
     assert(argc == 2);
-    CrashResume(argv[1], "relaxed"); CrashResume(argv[1], "fsync-wal");
+    // A caught failure unwinds, so each Process destructor kills its server.
+    try { CrashResume(argv[1], "relaxed"); CrashResume(argv[1], "fsync-wal"); ChannelCrashResume(argv[1]); }
+    catch (const std::exception& error) {
+        std::cerr << "FAIL feed_slots_process: " << error.what() << "\n";
+        return 1;
+    }
 #else
     (void)argc; (void)argv;
     std::cout << "SIGKILL slot restart requires POSIX\n";

@@ -17,6 +17,7 @@
 #include "feed_slot_records.hpp"
 #include "txn_intent_format.hpp"
 #include "directory_alias_test_utils.hpp"
+#include "catalog_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -44,7 +45,8 @@ struct Fixture {
     explicit Fixture(std::uint8_t dims = 2U, bool required = false)
         : config(Shape(dims)), manifest(Manifest(config, required)),
           geometry(config, manifest.schema, *manifest.chunk_schema) {
-        Save(DataDirManifestPath(directory.path()), SerializeDataDirManifest({.data_dir_id = StoreId{9U}, .options = {}}));
+        Save(DataDirManifestPath(directory.path()), SerializeDataDirManifest({.features = {.incompat = kFeatureChunkModel},
+            .data_dir_id = StoreId{9U}, .options = {}}));
         Save(StoreManifestPath(root), SerializeStoreManifest(manifest));
         Save(root / "chunkdb.version", SerializeVersionClockRecord(1000U));
         Inventory({});
@@ -57,7 +59,7 @@ struct Fixture {
         return shape;
     }
     static StoreManifest Manifest(const GeometryConfig& shape, bool required) {
-        StoreManifest value{.geometry = shape, .store_id = StoreId{1U},
+        StoreManifest value{.features = {.incompat = kFeatureChunkModel}, .geometry = shape, .store_id = StoreId{1U},
             .options = EncodeTableOptions(TableOptions{}), .schema = SingleBitsColumnSchema(8U),
             .chunk_schema = TableSchema{}};
         if (required) {
@@ -72,13 +74,15 @@ struct Fixture {
         return LargeChunkDirectory(root, geometry.ChunkToLarge(coord), geometry.dims()) / kChunkIndexFileName;
     }
     Bytes LogBytes(ChunkCoord coord, ChunkIndexKind kind = ChunkIndexKind::kDeleted,
-        std::uint64_t revision = 10U, std::uint64_t schema = 1U) const {
+        std::uint64_t revision = 10U, std::uint64_t schema = 1U,
+        std::optional<std::uint32_t> present_blocks = std::nullopt) const {
         auto bytes = SerializeChunkIndexHeader({manifest.store_id, geometry.dims(), geometry.ChunkToLarge(coord)});
         if (kind == ChunkIndexKind::kForget) {
             const auto deleted = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, revision, revision * 10U, schema}, geometry, geometry.ChunkToLarge(coord));
             bytes.insert(bytes.end(), deleted.begin(), deleted.end());
         }
-        const auto record = SerializeChunkIndexRecord({kind, coord, revision, revision * 10U, schema}, geometry, geometry.ChunkToLarge(coord));
+        const auto record = SerializeChunkIndexRecord({kind, coord, revision, revision * 10U, schema, present_blocks},
+            geometry, geometry.ChunkToLarge(coord));
         bytes.insert(bytes.end(), record.begin(), record.end());
         return bytes;
     }
@@ -288,6 +292,33 @@ void RollbackVisibility() {
         fixture.Check(true, "rollback_visibility_invalid");
     }
 }
+void NoncanonicalConditionalIntentIsInvalid() {
+    Fixture fixture;
+    const auto invalid = ConditionalIntentDirectory(fixture.root) / "L_0_0__C_00_0.wal.rollback";
+    Bytes marker{'C', 'K', 'R', 'C'};
+    WriteLe64(marker, 0U);
+    WriteLe32(marker, Crc32(marker));
+    Save(invalid, marker);
+    const auto findings = fixture.Check(true, "VERIFY error conditional_rollback_invalid");
+    assert(findings.find("conditional_commit_cleanup_pending") == std::string::npos);
+}
+
+void MissingClockUsesStartupInventory() {
+    for (const bool checkpoint : {false, true}) {
+        Fixture fixture;
+        const auto coord = fixture.Coord();
+        assert(std::filesystem::remove(fixture.root / "chunkdb.version"));
+        std::filesystem::create_directories(ChunkWalPath(fixture.root, fixture.geometry, coord).parent_path());
+        const auto empty = fixture.Check();
+        assert(empty.find("version_bookkeeping_missing") == std::string::npos);
+
+        if (checkpoint) fixture.Image(coord, 10U, true);
+        else fixture.Wal(coord, 10U, true);
+        const auto findings = fixture.Check(true, "VERIFY error version_bookkeeping_missing");
+        assert(findings.find("chunkdb_admin rebuild-version-clock") != std::string::npos);
+    }
+}
+
 void UnlistedAndForgetBindings() {
     Fixture fixture;
     const auto coord = fixture.Coord();
@@ -326,6 +357,70 @@ void CompactionDecisions() {
         .replacement_bytes = retained_live.size(), .replacement_sha256 = crypto::Sha256Of(retained_live)}}, true, 10U);
     fixture.Check(false, "index_compaction_pending");
     Save(stage, fixture.LogBytes(coord, ChunkIndexKind::kLive, 12U));
+    fixture.Check(true, "coordinate_index_invalid");
+}
+
+void PresentBlockCountMatchesArtifact() {
+    for (const auto dims : {std::uint8_t{2}, std::uint8_t{3}}) {
+        Fixture fixture(dims);
+        const auto coord = fixture.Coord();
+        const auto count = [&](std::uint64_t revision, std::uint32_t blocks) {
+            const auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, revision, 1U, blocks);
+            Save(fixture.Log(coord), bytes);
+            fixture.Inventory({{.coord = fixture.geometry.ChunkToLarge(coord), .committed_bytes = bytes.size()}});
+        };
+        fixture.Image(coord, 10U, true);
+        fixture.Wal(coord, 11U, false);
+        count(10U, 1U); fixture.Check();
+        count(10U, 2U); fixture.Check(true, "index_present_blocks_mismatch");
+        count(11U, 0U); fixture.Check();
+        count(11U, 1U); fixture.Check(true, "index_present_blocks_mismatch");
+        count(9U, 1U); fixture.Check();
+
+        // Collection can publish the tombstone before removing the older image.
+        const auto large = fixture.geometry.ChunkToLarge(coord);
+        const auto deleted = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, 11U, 110U, 1U},
+            fixture.geometry, large);
+        for (const auto blocks : {1U, 2U}) {
+            auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, blocks);
+            bytes.insert(bytes.end(), deleted.begin(), deleted.end());
+            Save(fixture.Log(coord), bytes);
+            fixture.Inventory({{.coord = large, .committed_bytes = bytes.size()}});
+            if (blocks == 1U) fixture.Check();
+            else fixture.Check(true, "index_present_blocks_mismatch");
+        }
+
+        // The old first-shard crash left a complete log outside the inventory.
+        count(10U, 1U);
+        fixture.Inventory({});
+        fixture.Check(false, "index_log_unlisted");
+        const auto orphan = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 2U);
+        Save(fixture.Log(coord), orphan);
+        fixture.Check(true, "index_present_blocks_mismatch");
+
+        std::filesystem::remove(fixture.Log(coord));
+        const auto sidecar = ChunkCountPath(fixture.root, fixture.geometry, coord);
+        Save(sidecar, fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 1U));
+        fixture.Check();
+        Save(sidecar, orphan);
+        fixture.Check(true, "index_present_blocks_mismatch");
+    }
+}
+
+void CountFileNamespace() {
+    Fixture fixture(2U);
+    const auto coord = fixture.Coord();
+    const auto sidecar = ChunkCountPath(fixture.root, fixture.geometry, coord);
+    fixture.Image(coord, 10U, true);
+    Save(sidecar.parent_path() / "notes.count", Bytes{'n'});
+    fixture.Check();
+
+    const auto bytes = fixture.LogBytes(coord, ChunkIndexKind::kLive, 10U, 1U, 1U);
+    const auto malformed = sidecar.parent_path() / "C_not_a_coordinate.count";
+    Save(malformed, bytes);
+    fixture.Check(true, "coordinate_index_invalid");
+    std::filesystem::remove(malformed);
+    Save(fixture.root / "L_0_0" / sidecar.filename(), bytes);
     fixture.Check(true, "coordinate_index_invalid");
 }
 
@@ -393,6 +488,60 @@ void ArchiveDescriptors() {
         fixture.Check(true, "digest mismatch");
     }
 }
+void HistoricalIntentCounts() {
+    constexpr std::size_t count = 16385U;
+    for (const auto dims : {std::uint8_t{2U}, std::uint8_t{3U}}) {
+        for (const auto state : {TxnIntentState::kRollback, TxnIntentState::kCommitted}) {
+            test::ScopedTempDir directory("chunkdb-historical-intent-count");
+            StoreConfig config;
+            config.data_dir = directory.path() / "tables/t";
+            config.geometry = {1U, 1U, 1U, 1U, 8U};
+            config.geometry.dims = dims;
+            config.max_loaded_chunks = 1U;
+            config.background_maintenance = false;
+            auto catalog_config = CatalogConfigFromStoreConfig(config);
+            catalog_config.data_dir = directory.path();
+            StoreId id{};
+            {
+                TableCatalog initialized(catalog_config);
+                id = initialized.Create("t", config.geometry, initialized.default_options())->store_id();
+            }
+            TxnIntent intent{.state = state, .version = 100U, .entries = {}};
+            for (std::size_t i = 0U; i < count; ++i)
+                intent.entries.push_back({{static_cast<std::int64_t>(i), 0, dims == 3U ? -1 : 0}, 0U});
+            const auto bytes = SerializeTxnIntent(intent, dims, id, count);
+            bool lower_write_limit_refused = false;
+            try { (void)SerializeTxnIntent(intent, dims, id, 1U); }
+            catch (const std::invalid_argument&) { lower_write_limit_refused = true; }
+            assert(lower_write_limit_refused);
+            const auto path = TxnIntentPath(config.data_dir, intent.version);
+            Save(path, bytes);
+            assert(LoadRecoveryTxnIntent(path, dims, id) == bytes);
+            TxnIntent decoded;
+            assert(TryParseTxnIntent(bytes, &decoded, dims, id));
+            assert(decoded.entries.size() == count && decoded.state == state);
+            {
+                auto read_only = catalog_config; read_only.access_mode = AccessMode::kReadOnly;
+                test::OwnedTableStore reader(read_only, "t");
+                const auto unwritten = reader.store().ReadChunkState(intent.entries.back().coord);
+                assert(!unwritten.written && unwritten.version == 0U);
+                assert(LoadFile(path) == bytes);
+            }
+            const auto before = Snapshot(directory.path());
+            std::ostringstream findings;
+            const auto checked = VerifyDataDirectory(directory.path(), findings);
+            if (checked.errors != 0U) std::cerr << findings.str();
+            assert(checked.errors == 0U);
+            assert(Snapshot(directory.path()) == before);
+            {
+                test::OwnedTableStore recovered(catalog_config, "t");
+                assert(!std::filesystem::exists(path));
+                const auto unwritten = recovered.store().ReadChunkState(intent.entries.back().coord);
+                assert(!unwritten.written && unwritten.version == 0U);
+            }
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -403,7 +552,12 @@ int main(int argc, char** argv) {
     run("header-only", HeaderOnlyWalMetadata);
     run("retained", RetainedOverlapAndResurrection); run("unlisted", UnlistedAndForgetBindings);
     run("compaction", CompactionDecisions); run("bindings", CheckedBindings); run("archive", ArchiveDescriptors);
+    run("present-blocks", PresentBlockCountMatchesArtifact);
+    run("count-namespace", CountFileNamespace);
     run("rollback", RollbackVisibility);
+    run("conditional-names", NoncanonicalConditionalIntentIsInvalid);
+    run("clock", MissingClockUsesStartupInventory);
     run("aliases", ManagedAliases);
     run("identity-cuts", ImageBaseTimeAndConflictingVisibilityCuts);
+    run("intent-counts", HistoricalIntentCounts);
 }

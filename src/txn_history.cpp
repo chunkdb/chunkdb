@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <cassert>
 
 #include "chunk_store_internal.hpp"
 
@@ -25,9 +26,11 @@ thread_local std::vector<const void*> g_thread_chunk_locks;
         case TxnConflictReason::kDuration:
             return "the transaction was open longer than its duration limit";
         case TxnConflictReason::kHistoryLimit:
-            return "the table's kept states for open transactions reached their byte limit";
+            return "the kept states for open transactions reached the table's or the server's byte limit";
         case TxnConflictReason::kTableChanged:
             return "the table was altered or dropped during the transaction";
+        case TxnConflictReason::kSnapshotBusy:
+            return "the table was busy during transaction snapshot capture";
     }
     return "transaction conflict";
 }
@@ -44,6 +47,8 @@ const char* TxnConflictReasonName(TxnConflictReason reason) noexcept {
             return "history_limit";
         case TxnConflictReason::kTableChanged:
             return "table_changed";
+        case TxnConflictReason::kSnapshotBusy:
+            return "snapshot_busy";
     }
     return "unknown";
 }
@@ -54,7 +59,20 @@ TxnSnapshot::~TxnSnapshot() {
     }
 }
 
-TxnHistory::TxnHistory(std::size_t limit_bytes) : limit_bytes_(limit_bytes) {}
+void TxnHistoryAccounting::Reserve(std::size_t) {
+    throw std::logic_error("published transaction history cannot allocate through its retained account");
+}
+void TxnHistoryAccounting::Release(std::size_t amount) noexcept {
+    const auto previous = bytes.fetch_sub(amount, std::memory_order_acq_rel);
+    assert(amount <= previous);
+    (void)previous;
+    if (total) total->Release(amount);
+}
+
+TxnHistory::TxnHistory(std::size_t limit_bytes, std::shared_ptr<ServerByteBudget> total)
+    : limit_bytes_(limit_bytes), accounting_(std::make_shared<TxnHistoryAccounting>()) {
+    accounting_->total = std::move(total);
+}
 
 TxnHistory::~TxnHistory() {
     // Snapshots hold the history, so none is registered any more.
@@ -73,11 +91,26 @@ TxnHistory::Reservation TxnHistory::Reserve(const ChunkCoord& coord, std::uint64
             .tag = tag,
             .coord = coord,
             .state = std::move(state),
+            .physical = {},
             .bytes = bytes,
             .older = nullptr,
             .newer = nullptr,
         });
     return staging.extract(it);
+}
+
+TxnHistory::Reservation TxnHistory::ReservePhysical(const ChunkCoord& coord,
+    const TxnRetainedStateView& state, ChunkVars& original_vars,
+    const std::shared_ptr<detail::ChunkStorageAccount>& account) {
+    auto policy = detail::ChunkStoragePolicy::Create(account, kept_.get_allocator().upstream());
+    KeptByChunk staging(TxnCoordLess{}, KeptByChunk::allocator_type(policy));
+    const auto inserted = staging.emplace(coord, TxnKeptState{});
+    auto& kept = inserted->second;
+    kept.coord = coord;
+    kept.physical.emplace(policy, state);
+    kept.physical->originals.emplace(TxnOriginalVariables::Prepare(original_vars, account, policy->upstream()));
+    kept.bytes = kept.physical->allocation_bytes();
+    return staging.extract(inserted);
 }
 
 void TxnHistory::Fill(Reservation& reservation, ChunkState&& state) noexcept {
@@ -100,9 +133,11 @@ void TxnHistory::Publish(Reservation& reservation) noexcept {
     if (reservation.empty()) {
         return;
     }
-    std::lock_guard lock(mutex_);
-    ExpireLocked(std::chrono::steady_clock::now());
     TxnKeptState& state = reservation.mapped();
+    std::lock_guard lock(mutex_);
+    copied_states_.store(copied_states_.load(std::memory_order_relaxed) + 1U, std::memory_order_relaxed);
+    copied_bytes_.store(copied_bytes_.load(std::memory_order_relaxed) + state.bytes, std::memory_order_relaxed);
+    ExpireLocked(std::chrono::steady_clock::now());
     const auto needed = [&]() {
         // Some registered snapshot is older than the write, and no kept
         // state of the chunk is already tagged above the newest snapshot
@@ -121,13 +156,33 @@ void TxnHistory::Publish(Reservation& reservation) noexcept {
         return;
     }
     // Plain writes never fail for the limit: the oldest snapshots go first,
-    // and only while one of them still needs the state.
-    while (needed() && kept_bytes_ + state.bytes > limit_bytes_) {
+    // and only while one of them still needs the state. Past the server-wide
+    // total they are this table's oldest snapshots too, whichever tables hold
+    // the bytes.
+    const auto& total = accounting_->total;
+    const auto fits = [&] {
+        if (state.bytes > limit_bytes_ ||
+            accounting_->bytes.load(std::memory_order_acquire) > limit_bytes_ - state.bytes) return false;
+        return !total || total->TryReserve(state.bytes);
+    };
+    bool admitted = false;
+    while (needed()) {
+        if (fits()) {
+            admitted = true;
+            break;
+        }
         UnregisterLocked(*by_version_.begin()->second, TxnConflictReason::kHistoryLimit);
         PruneLocked();
     }
-    if (!needed()) {
+    if (!admitted) {
         return;
+    }
+    // Admit the complete retained extent before changing any policy target.
+    // The subtraction bound above makes this increment representable.
+    accounting_->bytes.fetch_add(state.bytes, std::memory_order_acq_rel);
+    if (state.physical) {
+        state.physical->ConsumeHistoryAdmission(accounting_);
+        state.physical_published = true;
     }
     const auto inserted = kept_.insert(std::move(reservation));
     TxnKeptState* kept = &inserted->second;
@@ -149,7 +204,6 @@ void TxnHistory::Publish(Reservation& reservation) noexcept {
     } else {
         oldest_ = kept;
     }
-    kept_bytes_ += kept->bytes;
 }
 
 std::unique_ptr<TxnSnapshot> TxnHistory::Register(
@@ -165,6 +219,7 @@ std::unique_ptr<TxnSnapshot> TxnHistory::Register(
     try {
         const std::uint64_t next = clock.load(std::memory_order_seq_cst);
         snapshot->version_ = next == 0U ? 0U : next - 1U;
+        snapshot->deadline_ = deadline;
         PauseForTests(TxnPausePoint::kRegisterBeforePublish);
         snapshot->by_version_ = by_version_.emplace(snapshot->version_, snapshot.get());
         try {
@@ -197,6 +252,12 @@ bool TxnHistory::ChangedSince(const TxnSnapshot& snapshot, const ChunkCoord& coo
     return OldestAboveLocked(coord, snapshot.version_) != nullptr;
 }
 
+void TxnHistory::RequireRegistered(const TxnSnapshot& snapshot) {
+    std::lock_guard lock(mutex_);
+    ExpireLocked(std::chrono::steady_clock::now());
+    RequireRegisteredLocked(snapshot);
+}
+
 void TxnHistory::ValidateAndEnd(TxnSnapshot& snapshot, const std::vector<ChunkCoord>& coords) {
     std::lock_guard lock(mutex_);
     ExpireLocked(std::chrono::steady_clock::now());
@@ -219,7 +280,7 @@ std::size_t TxnHistory::KeptCount() const {
 
 std::size_t TxnHistory::KeptBytes() const {
     std::lock_guard lock(mutex_);
-    return kept_bytes_;
+    return accounting_->bytes.load(std::memory_order_acquire);
 }
 
 std::size_t TxnHistory::RegisteredCount() const {
@@ -285,7 +346,7 @@ void TxnHistory::EraseLocked(TxnKeptState* kept) noexcept {
     } else {
         newest_ = kept->older;
     }
-    kept_bytes_ -= kept->bytes;
+    if (!kept->physical_published) accounting_->Release(kept->bytes);
     const auto range = kept_.equal_range(kept->coord);
     for (auto it = range.first; it != range.second; ++it) {
         if (&it->second == kept) {

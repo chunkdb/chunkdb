@@ -1,0 +1,9 @@
+# Names, values, and options
+
+Use lowercase names. In an expression, double-quote a column that reads as a keyword, such as `"exists"`. The object-existence clause starts at `IF NOT EXISTS` or `IF EXISTS`, so `if` itself can be an object name. See [Table and column names](../reference/tables/table-statements.md#arguments).
+
+Values include integers such as `-12`, floats such as `1.5`, `2e-3`, `inf`, `-inf`, and `nan`, booleans, and `NULL`. A float literal rounds to the nearest f64, including subnormals such as `1e-310`. An out-of-range literal such as `1e999` gives SYNTAX. Use single quotes for text and double any embedded quote, as in `'it''s'`. Use `x'0a0bff'` for bytes or `b'1010'` for bits, with the first digit representing the lowest bit.
+
+GET BLOCK metadata clauses and the trailing options of GET AREA, GET BLOCKS, AGGREGATE, CREATE SLOT, SHOW SLOTS, and ordinary table watches may appear in any order, once each. A repeat gives SYNTAX. Place `IF NOT EXISTS` immediately after `CREATE SLOT`, before the slot name. Block writes take the clauses in the order IF, RETURNING, PUBLISH, TAG. RETURNING includes block values in the reply. PUBLISH attaches a message to the commit's change. [TAG](../protocol/write-tags.md#write-tags) on a write or BEGIN labels its commit in the change feed. See [Block replies](../reference/blocks/block-statements.md#returns) and [Publish](../reference/blocks/publish.md#publish).
+
+Clients can send binary `$n` parameters for SET BLOCK values and expressions, block-write IF conditions and IF VERSION, WHERE in GET AREA, either WHERE form of GET BLOCKS, AGGREGATE, and SCAN CHUNKS, SET CHUNK forms and META or BLOCKS values, PUBLISH messages, APPLY pushes, CREATE USER and ALTER USER verifiers including ADD VERIFIER, and TAG on writes and BEGIN. HELLO WITH options and the SCRAM exchanges `HELLO 3 USER <name> $1` and `AUTH $1` also accept parameters. See [Protocol](../protocol/parameters.md#parameters).

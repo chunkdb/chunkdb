@@ -15,4 +15,9 @@ std::uint64_t CoordinateHashSeed() {
     return seed;
 }
 
+const CoordinateHashSalts& DefaultCoordinateHashSalts() {
+    static const auto salts = MakeCoordinateHashSalts(CoordinateHashSeed());
+    return salts;
+}
+
 }  // namespace chunkdb::detail

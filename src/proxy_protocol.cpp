@@ -1,11 +1,11 @@
 #include "proxy_protocol.hpp"
 
+#include "server_socket.hpp"
+
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstring>
 #include <stdexcept>
-#include <vector>
 
 namespace chunkdb::proxy_protocol {
 
@@ -96,61 +96,6 @@ Source Parse(std::span<const std::uint8_t> header) {
         default:
             throw std::invalid_argument("the PROXY header carries no TCP over IPv4 or IPv6 connection");
     }
-}
-
-bool Read(
-    server_detail::SocketHandle socket,
-    std::size_t timeout_ms,
-    Source* source,
-    server_detail::ConnectionTermination* termination) {
-    using namespace server_detail;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    const auto fail = [&](std::string reason, std::string error) {
-        termination->should_log = true;
-        termination->phase = "proxy_header";
-        termination->reason = std::move(reason);
-        termination->error = std::move(error);
-        return false;
-    };
-    std::vector<std::uint8_t> header(kPrefixBytes);
-    // Exactly `size` bytes into header[at...], waiting for each until the
-    // deadline, so nothing after the header is consumed.
-    const auto read_exact = [&](std::size_t at, std::size_t size) -> bool {
-        while (size > 0U) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return fail("timeout", "the PROXY header did not arrive in time");
-            int wait_error = 0;
-            const auto ready = WaitForSocketReady(
-                socket, true, false, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now) +
-                    std::chrono::milliseconds(1), &wait_error);
-            if (ready == SocketWaitResult::kTimeout) return fail("timeout", "the PROXY header did not arrive in time");
-            if (ready == SocketWaitResult::kError) return fail("socket_error", FormatSocketError(wait_error));
-#ifdef _WIN32
-            const int received = recv(socket, reinterpret_cast<char*>(header.data() + at), static_cast<int>(size), 0);
-#else
-            const auto received = recv(socket, header.data() + at, size, 0);
-#endif
-            if (received == 0) return fail("peer_closed", "the connection closed inside the PROXY header");
-            if (received < 0) {
-                const int code = CurrentSocketErrorCode();
-                if (IsSocketInterruptedError(code) || IsSocketTimeoutError(code)) continue;
-                return fail("socket_error", FormatSocketError(code));
-            }
-            at += static_cast<std::size_t>(received);
-            size -= static_cast<std::size_t>(received);
-        }
-        return true;
-    };
-    if (!read_exact(0U, kPrefixBytes)) return false;
-    try {
-        const std::size_t length = PayloadLength(header);
-        header.resize(kPrefixBytes + length);
-        if (!read_exact(kPrefixBytes, length)) return false;
-        *source = Parse(header);
-    } catch (const std::invalid_argument& error) {
-        return fail("invalid_proxy_header", error.what());
-    }
-    return true;
 }
 
 }  // namespace chunkdb::proxy_protocol

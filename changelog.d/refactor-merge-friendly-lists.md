@@ -1,0 +1,1 @@
+- Keep HELLO capabilities, feature flags and CMake test lists in sorted source tables while preserving reply order and opt-in feature defaults, and generate crash CI build targets from the crash test registrations. (#353)

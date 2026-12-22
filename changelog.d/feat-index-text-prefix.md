@@ -1,0 +1,1 @@
+- Support bytewise text and bytes secondary indexes with `PREFIX` for `GET BLOCKS WHERE` equality and range lookups. (#147)

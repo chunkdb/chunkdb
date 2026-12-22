@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "decimal.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -26,22 +27,22 @@ namespace chunkdb {
 
 namespace {
 
-void CrashAtRecoveryFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        std::_Exit(86);
-    }
-}
 
 }  // namespace
 
 std::vector<std::uint8_t> SerializeTxnIntent(const TxnIntent& intent, std::uint8_t dims, const StoreId& table_id) {
-    return SerializeCheckedTxnIntent(intent, dims, table_id, kMaxTxnWrittenChunks);
+    return SerializeTxnIntent(intent, dims, table_id, kMaxTxnWrittenChunks);
+}
+
+std::vector<std::uint8_t> SerializeTxnIntent(const TxnIntent& intent, std::uint8_t dims, const StoreId& table_id,
+    std::size_t written_chunk_limit) {
+    return SerializeCheckedTxnIntent(intent, dims, table_id, written_chunk_limit);
 }
 
 bool TryParseTxnIntent(const std::vector<std::uint8_t>& bytes, TxnIntent* out,
     std::uint8_t dims, const StoreId& table_id) {
     if (out == nullptr) return false;
-    try { *out = ParseCheckedTxnIntent(bytes, dims, table_id, kMaxTxnWrittenChunks); }
+    try { *out = ParseCheckedTxnIntent(bytes, dims, table_id); }
     catch (const std::invalid_argument&) { return false; }
     return true;
 }
@@ -140,12 +141,13 @@ void ChunkStore::RecoverTransactionIntents(bool validate_only) {
         if (!IsTxnIntentFileName(name)) {
             throw std::runtime_error("unexpected transaction intent file " + path.string());
         }
-        std::uint64_t version = 0;
-        const auto digits = name.substr(kTxnIntentPrefix.size(), name.size() - kTxnIntentPrefix.size() - kTxnIntentSuffix.size());
-        if (!TryParseUint64(digits, &version)) {
+        const auto digits = std::string_view(name).substr(
+            kTxnIntentPrefix.size(), name.size() - kTxnIntentPrefix.size() - kTxnIntentSuffix.size());
+        const auto version = ParseDecimal<std::uint64_t>(digits);
+        if (!version) {
             throw std::runtime_error("unexpected transaction intent file " + path.string());
         }
-        intents.emplace_back(version, path);
+        intents.emplace_back(*version, path);
     }
     std::sort(intents.begin(), intents.end());
 
@@ -153,7 +155,7 @@ void ChunkStore::RecoverTransactionIntents(bool validate_only) {
     std::vector<TxnIntent> parsed(intents.size());
     for (std::size_t i = 0; i < intents.size(); ++i) {
         const auto& [version, path] = intents[i];
-        if (!TryParseTxnIntent(LoadRecoveryTxnIntent(path), &parsed[i], geometry_.dims(), store_id_) || parsed[i].version != version) {
+        if (!TryParseTxnIntent(LoadRecoveryTxnIntent(path, geometry_.dims(), store_id_), &parsed[i], geometry_.dims(), store_id_) || parsed[i].version != version) {
             throw std::runtime_error("invalid transaction intent: " + path.string());
         }
     }
@@ -230,7 +232,7 @@ void ChunkStore::RecoverTransactionIntents(bool validate_only) {
                     }
                 }
                 SyncFilePath(wal_path);
-                CrashAtRecoveryFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_RECOVERY_AFTER_TRUNCATE_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_RECOVERY_AFTER_TRUNCATE_ONCE");
             }
         }
         // Committed frames remain valid if a checkpoint has removed their WAL.

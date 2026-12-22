@@ -1,4 +1,5 @@
 #include "checkpoint.hpp"
+#include "request_storage_timing.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -7,13 +8,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <ios>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/crc32.hpp"
@@ -24,9 +30,13 @@
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
 #include "feed_prefix.hpp"
+#include "shared_durability_log.hpp"
 #include "wal_stream_pool.hpp"
 #include "wal_writer.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "change_feed.hpp"
+#include "secondary_index.hpp"
+#include "statement_control.hpp"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -38,6 +48,122 @@
 #endif
 
 namespace chunkdb {
+
+namespace {
+
+// I/O exception constructors format their own messages. Keep the original
+// diagnostic and give each throw fresh storage while preserving typed catches.
+template <typename Error>
+class CheckpointIoError final : public Error {
+  public:
+    template <typename... Args>
+    CheckpointIoError(const char* message, Args&&... args)
+        : Error(std::forward<Args>(args)...), message_(message) {}
+
+    const char* what() const noexcept override { return message_.c_str(); }
+
+  private:
+    std::string message_;
+};
+
+}  // namespace
+
+void ChunkStore::CheckpointError::Capture(const std::exception* error) noexcept {
+    *this = {};
+    if (!error) {
+        kind = Kind::kUnknown;
+        return;
+    }
+    if (dynamic_cast<const std::bad_alloc*>(error)) {
+        kind = dynamic_cast<const std::bad_array_new_length*>(error) ? Kind::kBadArrayNewLength : Kind::kBadAlloc;
+        return;
+    }
+
+    const auto* file = dynamic_cast<const std::filesystem::filesystem_error*>(error);
+    std::string_view table;
+    if (const auto* io = dynamic_cast<const std::system_error*>(error)) {
+        code = io->code();
+        if (const auto* sync = dynamic_cast<const SyncFailedError*>(io)) {
+            kind = Kind::kSync;
+            fenced_table = sync->fenced_table();
+        } else if (file) {
+            kind = Kind::kFilesystem;
+        } else if (dynamic_cast<const std::ios_base::failure*>(io)) {
+            kind = Kind::kStream;
+        } else {
+            kind = Kind::kSystem;
+        }
+    } else if (const auto* unknown = dynamic_cast<const WriteOutcomeUnknownError*>(error)) {
+        kind = Kind::kWriteOutcomeUnknown;
+        outcome_stage = unknown->stage_;
+        table = unknown->table();
+    } else if (dynamic_cast<const IndexRunReadError*>(error)) {
+        kind = Kind::kIndexRunRead;
+    } else if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(error)) {
+        kind = Kind::kIndexRecoveryRequired;
+    } else if (dynamic_cast<const std::invalid_argument*>(error)) {
+        kind = Kind::kInvalidArgument;
+    } else if (dynamic_cast<const std::out_of_range*>(error)) {
+        kind = Kind::kOutOfRange;
+    } else if (dynamic_cast<const std::length_error*>(error)) {
+        kind = Kind::kLength;
+    } else if (dynamic_cast<const std::logic_error*>(error)) {
+        kind = Kind::kLogic;
+    } else if (dynamic_cast<const std::overflow_error*>(error)) {
+        kind = Kind::kOverflow;
+    } else {
+        kind = Kind::kRuntime;
+    }
+
+    try {
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_ERROR_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
+        auto captured = std::make_unique<Details>();
+        captured->message = error->what();
+        if (file) {
+            captured->path1 = file->path1();
+            captured->path2 = file->path2();
+        }
+        if (!table.empty()) captured->table = table;
+        details = std::move(captured);
+    } catch (const std::bad_alloc&) {
+        // Raise can still report the original failure with a generic message.
+    }
+}
+
+[[noreturn]] void ChunkStore::CheckpointError::Raise() const {
+    const char* message = details ? details->message.c_str() : "checkpoint failed";
+    switch (kind) {
+        case Kind::kRuntime: throw std::runtime_error(message);
+        case Kind::kLogic: throw std::logic_error(message);
+        case Kind::kInvalidArgument: throw std::invalid_argument(message);
+        case Kind::kLength: throw std::length_error(message);
+        case Kind::kOutOfRange: throw std::out_of_range(message);
+        case Kind::kOverflow: throw std::overflow_error(message);
+        case Kind::kSystem:
+            throw CheckpointIoError<std::system_error>(message, code);
+        case Kind::kFilesystem:
+            if (!details) throw CheckpointIoError<std::filesystem::filesystem_error>(message, "", code);
+            throw CheckpointIoError<std::filesystem::filesystem_error>(message, "",
+                std::filesystem::path(details->path1.native().c_str()),
+                std::filesystem::path(details->path2.native().c_str()), code);
+        case Kind::kSync:
+            throw CheckpointIoError<SyncFailedError>(message, std::system_error(code), fenced_table);
+        case Kind::kStream:
+            throw CheckpointIoError<std::ios_base::failure>(message, "", code);
+        case Kind::kIndexRunRead: throw IndexRunReadError(message);
+        case Kind::kIndexRecoveryRequired: throw SecondaryIndexRecoveryRequiredError();
+        case Kind::kWriteOutcomeUnknown: {
+            WriteOutcomeUnknownError outcome(message, outcome_stage);
+            if (!details || details->table.empty()) throw outcome;
+            throw WriteOutcomeUnknownError(outcome, std::make_shared<const std::string>(details->table.c_str()));
+        }
+        case Kind::kBadArrayNewLength: throw std::bad_array_new_length();
+        case Kind::kBadAlloc: throw std::bad_alloc();
+        case Kind::kUnknown: throw std::runtime_error("unknown checkpoint failure");
+        case Kind::kNone: break;
+    }
+    throw std::logic_error("no checkpoint error to report");
+}
 
 [[nodiscard]] std::size_t CheckpointHysteresisTarget(std::size_t lower_bound) noexcept {
     if (lower_bound <= 1) {
@@ -82,32 +208,138 @@ bool ChunkStore::IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noe
 }
 
 bool ChunkStore::CheckpointHardBoundReached(std::size_t updates, std::size_t wal_bytes) const noexcept {
-    return updates >= checkpoint_update_interval_ * 4U || wal_bytes >= checkpoint_wal_bytes_ * 4U;
+    return updates / 4U >= checkpoint_update_interval_ || wal_bytes / 4U >= checkpoint_wal_bytes_;
 }
 
 void ChunkStore::AwaitChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
     checkpoint_io_cv_.wait(lock, [&] { return !chunk.checkpoint_io; });
 }
 
-void ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
+template <typename Ready>
+void ChunkStore::AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    if (ready()) return;
+    const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointOwnershipWait);
+    const auto stop = StatementStopToken();
+    if (!stop.stop_possible() && !deadline) {
+        checkpoint_io_cv_.wait(lock, ready);
+        return;
+    }
+    // The wait retakes the chunk lock through this, so a stop also ends that
+    // admission; the predicate then ends the wait without the lock.
+    struct StoppableRelock {
+        RegularChunkMutex& mutex;
+        std::stop_token stop;
+        std::optional<std::chrono::steady_clock::time_point> deadline{};
+        bool owned = true;
+        void unlock() { owned = false; mutex.unlock(); }
+        void lock() { owned = deadline ? mutex.lock_until(*deadline, stop) : mutex.lock(stop); }
+    } relock{*lock.release(), stop, deadline};
+    const auto done = [&] { return !relock.owned || ready(); };
+    const bool ready_now = deadline ? checkpoint_io_cv_.wait_until(relock, stop, *deadline, done)
+                                    : checkpoint_io_cv_.wait(relock, stop, done);
+    if (relock.owned) lock = std::unique_lock<RegularChunkMutex>(relock.mutex, std::adopt_lock);
+    if (relock.owned && ready_now) return;
+    CheckStatementCancellation();
+    if (deadline) throw TransactionConflictError(TxnConflictReason::kDuration,
+        "the transaction's duration limit passed while waiting for checkpoint I/O");
+    throw std::logic_error("a statement left a checkpoint wait without a stop");
+}
+
+void ChunkStore::AwaitStatementChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    AwaitStatementCheckpointIoLocked(lock, [&] { return !chunk.checkpoint_io; }, deadline);
+}
+
+bool ChunkStore::QueuedCheckpointBlocksLocked(const RegularChunk& chunk) {
+    return BackgroundRelaxedCheckpoints() && !chunk.checkpoint_io && !chunk.checkpoint_error &&
+        CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes) &&
+        backup_maintenance_mutex_.SharedAdmissionOpen();
+}
+
+void ChunkStore::AwaitQueuedCheckpointLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    RegularChunk& chunk, std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // A large WAL can already be at the bound on its first load. Ensure it
+    // has a worker job before waiting, even if this request has yet to write.
+    QueueRelaxedCheckpointLocked(coord, chunk);
+    if (!chunk.ordinary_checkpoint_queued)
+        throw std::runtime_error("checkpoint maintenance is unavailable");
+    const auto generation = chunk.checkpoint_start_generation;
+    const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointOwnershipWait);
+    const auto stop = StatementStopToken();
+    lock.unlock();
+    if (backup_maintenance_mutex_.WaitForSharedWork(chunk.checkpoint_start_generation, generation, stop, deadline)) {
+        if (!deadline) {
+            lock = LockStatementChunk(chunk.mutex);
+            return;
+        }
+        if (chunk.mutex.lock_until(*deadline, stop)) {
+            lock = std::unique_lock<RegularChunkMutex>(chunk.mutex, std::adopt_lock);
+            return;
+        }
+    }
+    CheckStatementCancellation();
+    if (deadline) throw TransactionConflictError(TxnConflictReason::kDuration,
+        "the transaction's duration limit passed while waiting for a queued checkpoint");
+    throw std::logic_error("a statement left a queued checkpoint wait without a stop");
+}
+
+bool ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    const std::shared_ptr<RegularChunk>& owner, bool wait_for_queue) {
+    auto& chunk = *owner;
     // What the running checkpoint absorbs is not backlog; the writes since
     // are, and they wait once they reach the bound an inline checkpoint
     // would enforce.
-    checkpoint_io_cv_.wait(lock, [&] {
-        return !chunk.checkpoint_io ||
-               !CheckpointHardBoundReached(
-                   chunk.pending_updates - chunk.checkpoint_io_updates,
-                   chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
-    });
+    for (;;) {
+        AwaitStatementCheckpointIoLocked(lock, [&] {
+            return !chunk.checkpoint_io ||
+                   !CheckpointHardBoundReached(
+                       chunk.pending_updates - chunk.checkpoint_io_updates,
+                       chunk.wal_bytes - chunk.checkpoint_io_wal_bytes);
+        });
+        if (!QueuedCheckpointBlocksLocked(chunk)) break;
+        if (!wait_for_queue) {
+            QueueRelaxedCheckpointLocked(coord, chunk);
+            return false;
+        }
+        AwaitQueuedCheckpointLocked(lock, coord, chunk);
+    }
+    CheckChunkCheckpointFailureLocked(coord, owner);
+    return true;
+}
+
+void ChunkStore::AwaitIntentChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+    RegularChunk& chunk) {
+    for (;;) {
+        AwaitStatementChunkFilesLocked(lock, chunk);
+        if (!QueuedCheckpointBlocksLocked(chunk)) return;
+        AwaitQueuedCheckpointLocked(lock, coord, chunk);
+    }
+}
+
+void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,
+    const std::shared_ptr<RegularChunk>& owner) {
+    auto& chunk = *owner;
+    if (chunk.checkpoint_error && durability_mode_ == DurabilityMode::kRelaxed && !chunk.checkpoint_io &&
+        CheckpointHardBoundReached(chunk.pending_updates, chunk.wal_bytes)) {
+        if (BackgroundRelaxedCheckpoints()) {
+            // Backup needs the replayable WAL. After it releases admission,
+            // report the real failure and queue another worker attempt.
+            std::shared_lock admission(backup_maintenance_mutex_, std::try_to_lock);
+            if (admission.owns_lock()) {
+                QueueRelaxedCheckpointLocked(coord, chunk);
+                chunk.checkpoint_error.Raise();
+            }
+        } else {
+            (void)CheckpointChunk(coord, owner);
+        }
+    }
 }
 
 void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    bool* out_image_committed) {
-    if (out_image_committed != nullptr) {
-        *out_image_committed = false;
-    }
+    IndexCheckpoint flush_indexes) {
     // A background checkpoint owns the files; it schedules the next one for
     // the writes made meanwhile when it ends (RunBackgroundCheckpoint).
     if (chunk->checkpoint_io) {
@@ -117,20 +349,28 @@ void ChunkStore::MaybeCheckpointChunk(
         return;
     }
 
-    if (background_maintenance_ && !chunk->background_checkpoint_failed) {
+    if (BackgroundRelaxedCheckpoints()) {
+        QueueRelaxedCheckpointLocked(chunk_coord, *chunk);
+        return;
+    }
+    if (durability_mode_ != DurabilityMode::kRelaxed && background_maintenance_ && !chunk->checkpoint_error) {
         // Bounded deferral: while checkpoints run in the background the WAL
         // may keep growing, but only up to a hard multiple of the configured
         // thresholds. Past that the writer checkpoints inline (backpressure).
         const bool hard_bound_exceeded = CheckpointHardBoundReached(chunk->pending_updates, chunk->wal_bytes);
-        if (!hard_bound_exceeded && EnqueueBackgroundCheckpoint(chunk_coord)) {
+        if (!hard_bound_exceeded && EnqueueBackgroundCheckpoint(chunk_coord, CheckpointQueuePolicy::kInlineOnFull)) {
             return;
         }
     }
 
-    // A failed background checkpoint is retried inline on the next eligible
-    // write so the error reaches a caller instead of only the log.
-    if (CheckpointChunk(chunk_coord, chunk, out_image_committed))
-        chunk->background_checkpoint_failed = false;
+    // Foreground policy and legacy maintenance backpressure run in the caller.
+    try {
+        (void)CheckpointChunk(chunk_coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes);
+    } catch (const std::exception& error) {
+        if (durability_mode_ == DurabilityMode::kRelaxed)
+            chunk->checkpoint_error.Capture(&error);
+        throw;
+    }
 }
 
 void ChunkStore::CheckpointForTests(std::int64_t chunk_x, std::int64_t chunk_y) {
@@ -160,15 +400,34 @@ bool ChunkStore::CheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
     bool* out_image_committed,
-    std::unique_lock<RegularChunkMutex>* release) {
+    std::unique_lock<RegularChunkMutex>* release,
+    CheckpointFailureLog failure_log,
+    IndexCheckpoint flush_indexes) {
+    if (measure_io_phases_ && release != nullptr)
+        stats_background_checkpoint_attempts_.fetch_add(1, std::memory_order_relaxed);
+    const ScopedIoPhaseTimer timing(measure_io_phases_
+        ? (release ? &stats_background_checkpoint_us_ : &stats_inline_checkpoint_us_) : nullptr);
     if (out_image_committed != nullptr) {
         *out_image_committed = false;
     }
     if (chunk->checkpoint_io) {
         throw std::logic_error("chunk files are owned by a running background checkpoint");
     }
-    std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::try_to_lock);
-    if (!maintenance_lock.owns_lock()) {
+    // Writes change a chunk's memory without measuring it; each checkpoint
+    // measures it again for the cache byte limit.
+    const auto previous_charge = chunk->cache_charge;
+    RechargeCacheLocked(*chunk);
+    struct RequestEvictionOnExit {
+        ChunkStore& store;
+        bool needed = false;
+        ~RequestEvictionOnExit() {
+            // Submit after releasing the checkpoint's publication locks. A
+            // worker runs the same bounded pass as on a miss.
+            if (needed) (void)store.EnqueueBackgroundEviction(/*defer_while_stopped=*/true);
+        }
+    } eviction{*this, chunk->cache_charge > previous_charge && CacheBytesOverLimit()};
+    std::shared_lock maintenance_lock(backup_maintenance_mutex_, std::defer_lock);
+    if (release == nullptr && !maintenance_lock.try_lock()) {
         chunk->checkpoint_due_armed = true;
         return false;
     }
@@ -176,24 +435,36 @@ bool ChunkStore::CheckpointChunk(
     // rollback intent still needs at the next start; replacing that WAL with
     // an image would make the store unopenable.
     ThrowIfDurabilityPoisoned();
+    // Runs can lead the image (or another chunk's WAL). Recovery compares
+    // revisions before it trusts them. Flush before replacing the replay
+    // base, so failure keeps the checkpoint eligible for retry.
+    flush_indexes(*this);
+    const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
+    const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
+    const NativeFilePath wal_name(wal_path);
+    // WAL offsets may be reused after removal. Persist coverage before any
+    // checkpoint publication can make this WAL generation obsolete.
+    if (shared_durability_log_ && chunk->wal_header_written) {
+        MakeWalBoundaryDurableLocked(chunk_coord, chunk, /*own_stream=*/false, wal_name);
+        shared_durability_log_->Cover(chunk_coord);
+    }
     // The image and the WAL change, in relaxed mode without a sync.
     chunk->wal_boundary_durable = false;
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {
         // The retained producing boundary replaces the image as replay base.
         // Make the producing WAL durable before publishing that authority.
-        FlushWalBatch(chunk_coord, chunk, true);
+        FlushWalBatch(chunk_coord, chunk, true, /*allow_pool=*/true, WalFlushMode::kLive, &wal_name);
     }
     if (feed_slots_->ArchiveRequired()) {
         // Nonempty checkpoints must not publish an image ahead of staged
         // history. The archive keeps each individual frame, including relaxed
         // group-commit frames that ordinary checkpoints absorb into the image.
-        FlushWalBatch(chunk_coord, chunk, false);
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_FLUSH_ONCE")) std::_Exit(86);
+        FlushWalBatch(chunk_coord, chunk, false, /*allow_pool=*/true, WalFlushMode::kLive, &wal_name);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_FLUSH_ONCE");
     }
-    SnapshotGenerationWriteGuard snapshot_write(this);
+    SnapshotGenerationWriteGuard snapshot_write(this, chunk_coord);
     bool image_committed = false;
     const auto data_path = ChunkDataPath(data_dir_, geometry_, chunk_coord);
-    const auto wal_path = ChunkWalPath(data_dir_, geometry_, chunk_coord);
 
     // Serialize the entire publish step (image replace + WAL removal + unsynced
     // bookkeeping) against WalBarrier's drain, which sets the durability floor.
@@ -206,7 +477,13 @@ bool ChunkStore::CheckpointChunk(
     // (already held) -> checkpoint_publish_mutex_; WalBarrier's drain takes
     // only checkpoint_publish_mutex_, so there is no cycle.
     NoteCheckpointPublishAttemptForTests();
-    std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_);
+    std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_, std::defer_lock);
+    {
+        const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointPublishWait);
+        const ScopedIoPhaseTimer wait(measure_io_phases_ ? &stats_checkpoint_publish_wait_us_ : nullptr);
+        publish_lock.lock();
+    }
+    const RequestStorageTimer publish(RequestStoragePhase::kCheckpointPublish);
     if (barrier_syncing_.load(std::memory_order_acquire)) {
         checkpoint_publishes_during_barrier_syncs_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -238,6 +515,7 @@ bool ChunkStore::CheckpointChunk(
     std::size_t absorbed_batch_bytes = 0;
     std::size_t absorbed_flush_updates = 0;
     bool wal_removed_unlocked = false;
+    bool shared_wal_removal_pending = false;
 
     try {
         const bool archive_enabled = feed_slots_->ArchiveRequired();
@@ -251,14 +529,19 @@ bool ChunkStore::CheckpointChunk(
             durability_mode_ != DurabilityMode::kRelaxed ||
             barrier_durability_floor_.load(std::memory_order_acquire) || archive_enabled;
         const bool chunk_populated = ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get());
-        if (!chunk_populated) {
+        // A follower never collects on its own: its empty chunks keep an
+        // image until the primary's collection arrives through APPLY.
+        if (!chunk_populated && !follower_base_) {
             if (chunk->version != 0U) {
                 if (std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
-                coordinate_index_->PublishTombstone({.kind = ChunkIndexKind::kDeleted, .coord = chunk_coord,
+                const ChunkIndexRecord record{.kind = ChunkIndexKind::kDeleted, .coord = chunk_coord,
                     .revision = chunk->version, .commit_time_ms = chunk->commit_time_ms,
-                    .schema_version = geometry_.chunk_schema().version});
+                    .schema_version = geometry_.chunk_schema().version};
+                if (coordinate_index_->PublishTombstone(record) && replication_checkpoint_feed_)
+                    replication_checkpoint_feed_->RecordCollection(*this, record);
+                coordinate_index_->RemoveCheckpointCount(chunk_coord, chunk->coordinate_node);
                 // The tombstone is durable; the image and WAL still hold the same empty state.
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE")) std::_Exit(86);
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE");
             }
             // Empty-chunk garbage collection: a chunk with no present blocks
             // is observably identical to an absent chunk, so its storage
@@ -306,6 +589,20 @@ bool ChunkStore::CheckpointChunk(
                 store_id_,
                 &chunk->vars,
                 chunk->chunk_columns.get());
+            if (!chunk->coordinate_node && chunk->written) {
+                chunk->coordinate_node = coordinate_index_->Find(chunk_coord);
+                if (!chunk->coordinate_node) throw std::logic_error("written chunk is missing from the coordinate index");
+            }
+            auto* const coordinate = chunk->coordinate_node;
+            std::optional<ChunkIndexRecord> count_record;
+            if (coordinate && coordinate->NeedsCheckpointCount(chunk->version, chunk->present_blocks)) {
+                count_record.emplace(ChunkIndexRecord{.kind = ChunkIndexKind::kLive, .coord = chunk_coord,
+                    .revision = chunk->version, .commit_time_ms = chunk->commit_time_ms,
+                    .schema_version = geometry_.chunk_schema().version,
+                    .present_blocks = static_cast<std::uint32_t>(chunk->present_blocks)});
+            }
+            // A durable hint must have a durable image even in relaxed mode.
+            const bool sync_image = strict || count_record.has_value();
             if (ConsumeFailpointEnv(
                     "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE")) {
                 throw std::runtime_error(
@@ -325,16 +622,21 @@ bool ChunkStore::CheckpointChunk(
                 files.active = true;
                 release->unlock();
             }
-            if (strict) {
+            if (sync_image) {
                 EnsureImageDirectoryPrepared(data_path.parent_path());
             }
-            AtomicWrite(data_path, image, strict, strict, &image_committed);
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE")) {
+                throw std::system_error(ENOSPC, std::generic_category(),
+                    "injected ENOSPC while writing checkpoint image " + data_path.string());
+            }
+            AtomicWrite(data_path, image, sync_image, sync_image, &image_committed);
             if (checkpoint_compression_ == CheckpointCompression::kZrle) {
                 stats_compressed_checkpoint_images_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (!strict) {
+            if (!sync_image) {
                 NoteUnsyncedFile(data_path);
             }
+            if (count_record) coordinate_index_->PublishCheckpointCount(*coordinate, *count_record);
         }
 
         if (ConsumeFailpointEnv(
@@ -343,7 +645,8 @@ bool ChunkStore::CheckpointChunk(
                 "injected checkpoint failure after image replacement");
         }
         PauseCheckpointBeforeWalRemovalForTests();
-        if (archive_enabled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_IMAGE_PUBLISH_ONCE")) std::_Exit(86);
+        ThrowIfDurabilityPoisoned();
+        if (archive_enabled) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_IMAGE_PUBLISH_ONCE");
         if (!files.active) CloseWalAppendStream(chunk);
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_WAL_REMOVE_FAIL_ONCE")) {
             throw std::runtime_error(
@@ -368,6 +671,10 @@ bool ChunkStore::CheckpointChunk(
                 " (ec=" + std::to_string(ec.value()) +
                 ", msg='" + ec.message() + "')");
         }
+        // A new shared append can reuse offset zero without syncing the
+        // native directory. Fence on any failure until the unlink is durable,
+        // including a failure to open the directory for sync.
+        shared_wal_removal_pending = shared_durability_log_ != nullptr;
         // The WAL is gone even if a later step fails: the next append must
         // start a new WAL with its header (and sync its directory entry), and
         // the WAL size that schedules checkpoints starts again from zero.
@@ -382,7 +689,7 @@ bool ChunkStore::CheckpointChunk(
         if (!archive_path.empty()) {
             SyncDirectoryPath(archive_path.parent_path());
             SyncDirectoryPath(wal_path.parent_path());
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_RENAME_ONCE")) std::_Exit(86);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_RENAME_ONCE");
         }
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_EMPTY_GC_AFTER_WAL_REMOVE_ONCE")) {
             throw std::runtime_error(
@@ -391,6 +698,7 @@ bool ChunkStore::CheckpointChunk(
         // The image and the WAL share the chunk's large-chunk directory.
         if (strict) {
             SyncDirectoryPath(data_path.parent_path());
+            shared_wal_removal_pending = false;
         } else {
             NoteUnsyncedDir(data_path.parent_path());
         }
@@ -456,8 +764,10 @@ bool ChunkStore::CheckpointChunk(
             *out_image_committed = image_committed;
         }
         snapshot_write.Finish();
+        chunk->checkpoint_error = {};
         return true;
     } catch (const std::exception& e) {
+        if (shared_wal_removal_pending) ScopedDurabilitySync::Fail();
         if (files.active) {
             files.Retake();
             if (wal_removed_unlocked) {
@@ -472,20 +782,26 @@ bool ChunkStore::CheckpointChunk(
         // Every checkpoint failure boundary leaves a reader-safe old/new
         // combination: the prior WAL remains until image publication is
         // complete, and a published image may coexist with that WAL. Close
-        // this generation so the existing same-process retry path remains
-        // available; a failure publishing the even generation still leaves
-        // the store odd and fail-closed.
+        // this generation so readers can still use the old/new pair. An
+        // unpublished temporary file can be rewritten in a later checkpoint,
+        // while a failed sync of a live artifact has already fenced the store.
         snapshot_write.Finish();
-        LogMessage(
-            LogLevel::kError,
-            LogComponent::kRecovery,
-            "checkpoint failed",
-            {
-                {"chunk_x", std::to_string(chunk_coord.x)},
-                {"chunk_y", std::to_string(chunk_coord.y)},
-                {"image_committed", image_committed ? "true" : "false"},
-                {"error", e.what()},
-            });
+        if (failure_log == CheckpointFailureLog::kCheckpoint) {
+            try {
+                LogMessage(
+                    LogLevel::kError,
+                    LogComponent::kRecovery,
+                    "checkpoint failed",
+                    {
+                        {"chunk_x", std::to_string(chunk_coord.x)},
+                        {"chunk_y", std::to_string(chunk_coord.y)},
+                        {"image_committed", image_committed ? "true" : "false"},
+                        {"error", e.what()},
+                    });
+            } catch (const std::bad_alloc&) {
+                // Losing the log line must not replace the checkpoint failure.
+            }
+        }
         throw;
     }
 }

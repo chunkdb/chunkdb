@@ -1,14 +1,18 @@
 #include "store_manifest.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <system_error>
 
 #include "chunk_store_internal.hpp"
+#include "decimal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "secondary_index.hpp"
+#include "shared_file_input.hpp"
 
 namespace chunkdb {
 
@@ -30,12 +34,78 @@ constexpr std::size_t kDataDirOptionsOffset = 40U;
 
 [[nodiscard]] bool IsKnownTableOptionType(std::uint16_t type) noexcept {
     return (type >= kOptionDurabilityMode && type <= kOptionVarMaxChunkBytes) ||
-           type == kOptionFeedBufferBytes || type == kOptionSlotMaxBytes;
+           type == kOptionFeedBufferBytes || type == kOptionSlotMaxBytes || type == kOptionExpireColumn || type == kOptionMaxDiskBytes;
+}
+
+// The value of the first well-formed expire_column entry, or 0.
+[[nodiscard]] std::uint32_t ExpireColumnEntry(const std::vector<std::uint8_t>& options) {
+    for (std::size_t at = 0; options.size() - at >= kOptionEntryHeaderSize;) {
+        const auto type = ReadLe16(options, at);
+        const auto length = ReadLe16(options, at + 2U);
+        const auto value_at = at + kOptionEntryHeaderSize;
+        if (options.size() - value_at < length) break;
+        if (type == kOptionExpireColumn && length == 4U) return ReadLe32(options, value_at);
+        at = value_at + length;
+    }
+    return 0U;
 }
 
 [[nodiscard]] bool IsKnownTableManifestType(std::uint16_t type) noexcept {
     return IsKnownTableOptionType(type) || type == kOptionParentEpoch ||
-           type == kOptionForkRevision;
+           type == kOptionForkRevision || type == kOptionCommitOwnerScope || type == kOptionFollower ||
+           type == kOptionNameFloor || type == kOptionSecondaryIndexes || type == kOptionPrefixIndexes;
+}
+
+void RequireOwnerScope(const FeatureFlags& features, const std::optional<CommitOwnerScope>& scope,
+    const StoreId& identity, bool directory) {
+    if (!directory && (features.incompat & kFeatureQuorumFailover) != 0U)
+        throw std::invalid_argument("quorum_failover belongs only to the data directory");
+    if (((features.incompat & kFeatureCommitGroups) != 0U) != scope.has_value())
+        throw std::invalid_argument("commit_groups feature and owner scope must both be present or absent");
+    if (!scope) return;
+    (void)SerializeCommitOwnerScope(*scope);
+    if ((directory && (scope->role != CommitOwnerRole::kCatalog || scope->directory_id != identity)) ||
+        (!directory && scope->role == CommitOwnerRole::kStandalone && scope->directory_id != identity))
+        throw std::invalid_argument("commit owner scope does not match its manifest identity or role");
+}
+
+void RequireNoRawOption(const std::vector<std::uint8_t>& options, std::uint16_t owned_type) {
+    for (std::size_t at = 0U; at < options.size();) {
+        if (options.size() - at < 4U) throw std::invalid_argument("truncated manifest option");
+        const auto type = ReadLe16(options, at), length = ReadLe16(options, at + 2U);
+        if (length > options.size() - at - 4U) throw std::invalid_argument("manifest option overruns its area");
+        if (type == owned_type) throw std::invalid_argument("option " + std::to_string(type) + " must use its owned manifest field");
+        at += 4U + length;
+    }
+}
+
+std::optional<CommitOwnerScope> ExtractOwnerScope(std::vector<std::uint8_t>& options, std::uint16_t owned_type) {
+    std::optional<CommitOwnerScope> scope;
+    std::vector<std::uint8_t> retained;
+    retained.reserve(options.size());
+    for (std::size_t at = 0U; at < options.size();) {
+        const auto type = ReadLe16(options, at), length = ReadLe16(options, at + 2U);
+        const auto next = at + 4U + length;
+        if (type == owned_type) {
+            if (scope) throw std::runtime_error("commit owner scope appears twice");
+            if (length != kCommitOwnerScopeBytes) throw std::runtime_error("commit owner scope has invalid length");
+            scope = ParseCommitOwnerScope(std::span(options).subspan(at + 4U, length));
+        } else {
+            retained.insert(retained.end(), options.begin() + static_cast<std::ptrdiff_t>(at),
+                options.begin() + static_cast<std::ptrdiff_t>(next));
+        }
+        at = next;
+    }
+    options = std::move(retained);
+    return scope;
+}
+
+void AppendOwnerScope(std::vector<std::uint8_t>& bytes, std::uint16_t type,
+    const std::optional<CommitOwnerScope>& scope) {
+    if (!scope) return;
+    const auto encoded = SerializeCommitOwnerScope(*scope);
+    WriteLe16(bytes, type); WriteLe16(bytes, static_cast<std::uint16_t>(encoded.size()));
+    bytes.insert(bytes.end(), encoded.begin(), encoded.end());
 }
 
 void RequireValidLineage(const StoreManifest& manifest) {
@@ -52,6 +122,7 @@ void RequireValidLineage(const StoreManifest& manifest) {
 void DecodeLineage(StoreManifest* manifest) {
     std::optional<StoreId> parent;
     std::optional<std::uint64_t> fork;
+    bool partial_restore = false;
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto length = ReadLe16(manifest->options, at + 2U);
@@ -64,7 +135,10 @@ void DecodeLineage(StoreManifest* manifest) {
                 parent->size(), parent->begin());
         } else if (type == kOptionForkRevision) {
             if (fork) throw std::runtime_error("lineage fork revision appears twice");
-            if (length != 8U) throw std::runtime_error("lineage fork revision has invalid length");
+            partial_restore = length == 9U;
+            if (length != 8U && !partial_restore) throw std::runtime_error("lineage fork revision has invalid length");
+            if (partial_restore && manifest->options[next - 1U] != 1U)
+                throw std::runtime_error("lineage partial restore marker is invalid");
             fork = ReadLe64(manifest->options, at + 4U);
         }
         at = next;
@@ -72,17 +146,123 @@ void DecodeLineage(StoreManifest* manifest) {
     if (parent.has_value() != fork.has_value())
         throw std::runtime_error("lineage parent epoch and fork revision must both be present");
     if (!parent) return;
-    manifest->lineage = TableLineage{*parent, *fork};
+    manifest->lineage = TableLineage{*parent, *fork, partial_restore};
     try { RequireValidLineage(*manifest); }
     catch (const std::invalid_argument& e) { throw std::runtime_error(e.what()); }
     std::vector<std::uint8_t> options;
-    options.reserve(manifest->options.size() - 32U);
+    options.reserve(manifest->options.size() - (partial_restore ? 33U : 32U));
     for (std::size_t at = 0; at < manifest->options.size();) {
         const auto type = ReadLe16(manifest->options, at);
         const auto next = at + kOptionEntryHeaderSize + ReadLe16(manifest->options, at + 2U);
         if (type != kOptionParentEpoch && type != kOptionForkRevision)
             options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
                 manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
+        at = next;
+    }
+    manifest->options = std::move(options);
+}
+
+// Moves the owned follower and name floor TLVs out of the options area.
+void DecodeFollowerAndNameFloor(StoreManifest* manifest) {
+    std::vector<std::uint8_t> options;
+    options.reserve(manifest->options.size());
+    for (std::size_t at = 0; at < manifest->options.size();) {
+        const auto type = ReadLe16(manifest->options, at);
+        const auto length = ReadLe16(manifest->options, at + 2U);
+        const auto next = at + kOptionEntryHeaderSize + length;
+        if (type == kOptionFollower) {
+            if (manifest->follower) throw std::runtime_error("follower option appears twice");
+            if (length != 8U) throw std::runtime_error("follower option has invalid length");
+            manifest->follower = ReadLe64(manifest->options, at + 4U);
+        } else if (type == kOptionNameFloor) {
+            if (manifest->name_floor != 0U) throw std::runtime_error("name floor appears twice");
+            if (length != 8U) throw std::runtime_error("name floor has invalid length");
+            manifest->name_floor = ReadLe64(manifest->options, at + 4U);
+            if (manifest->name_floor == 0U) throw std::runtime_error("name floor is zero");
+        } else {
+            options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
+        }
+        at = next;
+    }
+    manifest->options = std::move(options);
+}
+
+void ValidateIndexDefinitions(const StoreManifest& manifest) {
+    if (((manifest.features.incompat & kFeatureSecondaryIndexes) != 0U) != !manifest.indexes.empty())
+        throw std::invalid_argument("secondary_indexes feature and index definitions must both be present or absent");
+    if (manifest.indexes.size() > kMaxTableIndexes)
+        throw std::invalid_argument("table has too many indexes");
+    for (auto at = manifest.indexes.begin(); at != manifest.indexes.end(); ++at) {
+        if (!IsValidIndexName(at->name) || at->id == 0U || at->id > kMaxTableIndexes)
+            throw std::invalid_argument("invalid index name or id");
+        if (std::any_of(manifest.indexes.begin(), at, [&](const auto& other) {
+                return other.id == at->id || other.name == at->name;
+            }))
+            throw std::invalid_argument("duplicate index name or id");
+        const auto& column = manifest.schema.columns[RequireIndexColumn(manifest.schema, *at)];
+        if (manifest.schema.pending && manifest.schema.pending->column_id == column.id &&
+            manifest.schema.pending->type != column.type)
+            throw std::invalid_argument("indexed column has a pending type change");
+    }
+}
+
+std::vector<std::uint8_t> EncodeIndexDefinitions(const StoreManifest& manifest, bool with_prefix) {
+    ValidateIndexDefinitions(manifest);
+    std::vector<std::uint8_t> value;
+    if (manifest.indexes.empty()) return value;
+    value.push_back(static_cast<std::uint8_t>(manifest.indexes.size()));
+    for (const auto& index : manifest.indexes) {
+        WriteLe32(value, index.id);
+        WriteLe32(value, index.column_id);
+        if (with_prefix) WriteLe32(value, index.prefix);
+        value.push_back(static_cast<std::uint8_t>(index.name.size()));
+        value.insert(value.end(), index.name.begin(), index.name.end());
+    }
+    return value;
+}
+
+void DecodeIndexDefinitions(StoreManifest* manifest, const std::vector<std::uint8_t>& value, bool with_prefix) {
+    if (!manifest->indexes.empty() || value.empty() || value.front() == 0U ||
+        value.front() > kMaxTableIndexes)
+        throw std::runtime_error("invalid or duplicate secondary index option");
+    std::size_t at = 1U;
+    const std::size_t header_bytes = with_prefix ? 13U : 9U;
+    bool has_prefix = false;
+    for (std::size_t i = 0; i < value.front(); ++i) {
+        if (value.size() - at < header_bytes || value[at + header_bytes - 1U] > value.size() - at - header_bytes)
+            throw std::runtime_error("truncated secondary index definition");
+        const auto name_size = value[at + header_bytes - 1U];
+        const auto prefix = with_prefix ? ReadLe32(value, at + 8U) : 0U;
+        has_prefix |= prefix != 0U;
+        const auto name = std::span(value).subspan(at + header_bytes, name_size);
+        manifest->indexes.push_back(TableIndexDefinition{
+            .name = std::string(name.begin(), name.end()),
+            .id = ReadLe32(value, at),
+            .column_id = ReadLe32(value, at + 4U),
+            .prefix = prefix,
+        });
+        at += header_bytes + name_size;
+    }
+    if (at != value.size()) throw std::runtime_error("trailing bytes in secondary index option");
+    if (with_prefix && !has_prefix) throw std::runtime_error("prefix index option requires a prefix definition");
+}
+
+void ExtractIndexDefinitions(StoreManifest* manifest) {
+    std::vector<std::uint8_t> options;
+    options.reserve(manifest->options.size());
+    for (std::size_t at = 0; at < manifest->options.size();) {
+        const auto type = ReadLe16(manifest->options, at);
+        const auto length = ReadLe16(manifest->options, at + 2U);
+        const auto next = at + kOptionEntryHeaderSize + length;
+        if (type == kOptionSecondaryIndexes || type == kOptionPrefixIndexes) {
+            DecodeIndexDefinitions(manifest, std::vector<std::uint8_t>(
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(at + kOptionEntryHeaderSize),
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(next)), type == kOptionPrefixIndexes);
+        } else {
+            options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
+        }
         at = next;
     }
     manifest->options = std::move(options);
@@ -125,43 +305,22 @@ void AppendOption(std::vector<std::uint8_t>& out, std::uint16_t type, std::uint6
     WriteLe64(out, value);
 }
 
-// Returns the file's bytes, or std::nullopt when the file does not exist.
+#ifdef CHUNKDB_FAILPOINTS
+std::atomic<StoreManifestReadHook*> manifest_read_hook{nullptr};
+#endif
+
 std::optional<std::vector<std::uint8_t>> ReadManifestFile(
-    const std::filesystem::path& path,
-    std::size_t max_size,
-    const char* what) {
-    std::error_code status_ec;
-    const auto status = std::filesystem::symlink_status(path, status_ec);
-    if (status_ec == std::errc::no_such_file_or_directory ||
-        (!status_ec && status.type() == std::filesystem::file_type::not_found)) {
-        return std::nullopt;
-    }
-    if (status_ec) {
-        throw std::runtime_error(
-            std::string("cannot inspect ") + what + " " + path.string() + ": " +
-            status_ec.message());
-    }
-    if (status.type() != std::filesystem::file_type::regular) {
-        throw std::runtime_error(std::string(what) + " " + path.string() + " is not a regular file");
-    }
-    std::error_code size_ec;
-    const auto size = std::filesystem::file_size(path, size_ec);
-    if (size_ec) {
-        throw std::runtime_error(
-            std::string("cannot inspect ") + what + " " + path.string() + ": " +
-            size_ec.message());
-    }
-    if (size > max_size) {
-        throw std::runtime_error(
-            std::string(what) + " " + path.string() + " is damaged (size is " +
-            std::to_string(size) + " bytes, more than " + std::to_string(max_size) +
-            "); restore it from a backup of this data directory");
-    }
+    const std::filesystem::path& path, std::size_t max_size, const char* what) {
     try {
-        return LoadFile(path);
-    } catch (const std::exception& e) {
-        throw std::runtime_error(
-            std::string("cannot read ") + what + " " + path.string() + ": " + e.what());
+#ifdef CHUNKDB_FAILPOINTS
+        return ReadOptionalRegularFile(path, max_size, what, [](const std::filesystem::path& opened) {
+            if (auto* hook = manifest_read_hook.load(std::memory_order_acquire)) hook->AfterOpen(opened);
+        });
+#else
+        return ReadOptionalRegularFile(path, max_size, what);
+#endif
+    } catch (const FileSizeLimitError& error) {
+        throw std::runtime_error(std::string(error.what()) + "; restore it from a backup of this data directory");
     }
 }
 
@@ -170,6 +329,45 @@ std::optional<std::vector<std::uint8_t>> ReadManifestFile(
 }
 
 }  // namespace
+
+bool IsValidIndexName(std::string_view name) noexcept {
+    const auto letter = [](char ch) { return (ch >= 'a' && ch <= 'z') || ch == '_'; };
+    return !name.empty() && name.size() <= 63U && letter(name.front()) &&
+        std::all_of(name.begin() + 1, name.end(), [&](char ch) {
+            return letter(ch) || (ch >= '0' && ch <= '9');
+        });
+}
+
+std::size_t RequireIndexColumn(const TableSchema& schema, const TableIndexDefinition& index) {
+    const auto at = std::find_if(schema.columns.begin(), schema.columns.end(),
+        [&](const Column& column) { return column.id == index.column_id; });
+    if (at == schema.columns.end()) throw std::invalid_argument("secondary index column does not exist");
+    if (!IsFixedWidth(at->type.kind) && index.prefix == 0U)
+        throw std::invalid_argument("text and bytes indexes require PREFIX n");
+    RequireIndexableColumn(*at, index.prefix);
+    return static_cast<std::size_t>(at - schema.columns.begin());
+}
+
+void RequireCompatibleIndexColumns(const std::vector<TableIndexDefinition>& indexes,
+    const TableSchema& before, const TableSchema& after) {
+    for (const auto& index : indexes) {
+        const auto& old_column = before.columns[RequireIndexColumn(before, index)];
+        const auto next = std::find_if(after.columns.begin(), after.columns.end(),
+            [&](const Column& column) { return column.id == index.column_id; });
+        if (next == after.columns.end() || next->name != old_column.name ||
+            next->type != old_column.type || (after.pending && after.pending->column_id == index.column_id &&
+                after.pending->type != old_column.type))
+            throw std::invalid_argument("drop index '" + index.name + "' before changing column '" + old_column.name + "'");
+    }
+}
+
+void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept {
+#ifdef CHUNKDB_FAILPOINTS
+    manifest_read_hook.store(hook, std::memory_order_release);
+#else
+    (void)hook;
+#endif
+}
 
 bool IsStoreEntryName(const std::string& name) {
     if (StartsWith(name, ".chunkdb.lock") ||
@@ -186,17 +384,21 @@ bool IsStoreEntryName(const std::string& name) {
     if (!StartsWith(name, "L_")) {
         return false;
     }
-    const std::string rest = name.substr(2);
-    const std::size_t separator = rest.find('_');
-    std::int64_t x = 0;
-    std::int64_t y = 0;
-    return separator != std::string::npos &&
-           TryParseInt64(rest.substr(0, separator), &x) &&
-           TryParseInt64(rest.substr(separator + 1), &y);
+    const auto rest = std::string_view(name).substr(2);
+    const auto separator = rest.find('_');
+    return separator != std::string_view::npos &&
+           ParseStoredInt64(rest.substr(0, separator)).has_value() &&
+           ParseStoredInt64(rest.substr(separator + 1)).has_value();
 }
 
 std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir) {
     return data_dir / std::string(kStoreManifestFileName);
+}
+
+void RequireNoPendingNativeWalConversion(const std::filesystem::path& data_dir) {
+    if (std::filesystem::symlink_status(data_dir / kNativeWalConversionFileName).type() != std::filesystem::file_type::not_found)
+        throw std::runtime_error("native WAL conversion is pending for " + data_dir.string() +
+            "; resume it with --print-replication-genesis --convert-shared-durability-log");
 }
 
 void AlignManifestSchemaDomains(
@@ -218,6 +420,10 @@ void AlignManifestSchemaDomains(
 
 std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) {
     RequireValidLineage(manifest);
+    RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.store_id, false);
+    RequireNoRawOption(manifest.options, kOptionCommitOwnerScope);
+    RequireNoRawOption(manifest.options, kOptionSecondaryIndexes);
+    RequireNoRawOption(manifest.options, kOptionPrefixIndexes);
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
         throw std::invalid_argument("table manifest lacks chunk_model feature");
     const auto chunk_schema = manifest.chunk_schema ? *manifest.chunk_schema : EmptyChunkSchemaFor(manifest.schema);
@@ -229,12 +435,21 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
             " fixed bits per block");
     }
     (void)Geometry(manifest.geometry, manifest.schema, chunk_schema);
+    // Malformed options are ParseStoreManifest's to refuse; a well-formed
+    // expire_column must name a column the schema keeps.
+    RequireValidExpireColumn(TableOptions{.expire_column = ExpireColumnEntry(manifest.options)}, manifest.schema);
     const auto schema = EncodeTableSchema(manifest.schema);
     const auto encoded_chunk_schema = EncodeChunkSchema(chunk_schema);
-    const auto lineage_bytes = manifest.lineage ? 32U : 0U;
-    if (manifest.options.size() > kStoreManifestMaxSize - lineage_bytes)
+    const bool with_prefix = std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
+        [](const auto& index) { return index.prefix != 0U; });
+    const auto indexes = EncodeIndexDefinitions(manifest, with_prefix);
+    const auto owned_bytes = (manifest.lineage ? (manifest.lineage->partial_restore ? 33U : 32U) : 0U)
+        + (manifest.commit_owner ? 44U : 0U)
+        + (manifest.follower ? 12U : 0U) + (manifest.name_floor != 0U ? 12U : 0U)
+        + (indexes.empty() ? 0U : kOptionEntryHeaderSize + indexes.size());
+    if (manifest.options.size() > kStoreManifestMaxSize - owned_bytes)
         throw std::invalid_argument("store manifest options and schema are too large");
-    const auto options_size = manifest.options.size() + lineage_bytes;
+    const auto options_size = manifest.options.size() + owned_bytes;
     if (options_size > kStoreManifestMaxSize - kStoreManifestMinSize ||
         schema.size() > kStoreManifestMaxSize - kStoreManifestMinSize - options_size ||
         encoded_chunk_schema.size() > kStoreManifestMaxSize - kStoreManifestMinSize - options_size - schema.size()) {
@@ -264,7 +479,23 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
         WriteLe16(bytes, kOptionParentEpoch);
         WriteLe16(bytes, static_cast<std::uint16_t>(manifest.lineage->parent_epoch.size()));
         bytes.insert(bytes.end(), manifest.lineage->parent_epoch.begin(), manifest.lineage->parent_epoch.end());
-        AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
+        if (manifest.lineage->partial_restore) {
+            // Older readers reject this length before they can resume at the fork.
+            WriteLe16(bytes, kOptionForkRevision);
+            WriteLe16(bytes, 9U);
+            WriteLe64(bytes, manifest.lineage->fork_revision);
+            bytes.push_back(1U);
+        } else {
+            AppendOption(bytes, kOptionForkRevision, manifest.lineage->fork_revision);
+        }
+    }
+    AppendOwnerScope(bytes, kOptionCommitOwnerScope, manifest.commit_owner);
+    if (manifest.follower) AppendOption(bytes, kOptionFollower, *manifest.follower);
+    if (manifest.name_floor != 0U) AppendOption(bytes, kOptionNameFloor, manifest.name_floor);
+    if (!indexes.empty()) {
+        WriteLe16(bytes, with_prefix ? kOptionPrefixIndexes : kOptionSecondaryIndexes);
+        WriteLe16(bytes, static_cast<std::uint16_t>(indexes.size()));
+        bytes.insert(bytes.end(), indexes.begin(), indexes.end());
     }
     WriteLe32(bytes, static_cast<std::uint32_t>(schema.size()));
     bytes.insert(bytes.end(), schema.begin(), schema.end());
@@ -364,8 +595,17 @@ StoreManifest ParseStoreManifest(const std::vector<std::uint8_t>& bytes) {
         bytes.begin() + static_cast<std::ptrdiff_t>(kOptionsOffset),
         bytes.begin() + static_cast<std::ptrdiff_t>(schema_size_offset));
     ValidateOptions(manifest.options, manifest.features, IsKnownTableManifestType);
+    manifest.commit_owner = ExtractOwnerScope(manifest.options, kOptionCommitOwnerScope);
+    RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.store_id, false);
     DecodeLineage(&manifest);
-    (void)DecodeTableOptions(manifest.options);
+    DecodeFollowerAndNameFloor(&manifest);
+    ExtractIndexDefinitions(&manifest);
+    try {
+        ValidateIndexDefinitions(manifest);
+        RequireValidExpireColumn(DecodeTableOptions(manifest.options), manifest.schema);
+    } catch (const std::invalid_argument& e) {
+        throw std::runtime_error(std::string("invalid options: ") + e.what());
+    }
     return manifest;
 }
 
@@ -403,7 +643,33 @@ std::vector<std::uint8_t> EncodeTableOptions(const TableOptions& options) {
     AppendOption(out, kOptionVarMaxChunkBytes, static_cast<std::uint64_t>(options.var_max_chunk_bytes));
     if (options.feed_buffer_bytes) AppendOption(out, kOptionFeedBufferBytes, static_cast<std::uint64_t>(*options.feed_buffer_bytes));
     if (options.slot_max_bytes) AppendOption(out, kOptionSlotMaxBytes, static_cast<std::uint64_t>(*options.slot_max_bytes));
+    if (options.expire_column != 0U) {
+        WriteLe16(out, kOptionExpireColumn);
+        WriteLe16(out, 4U);
+        WriteLe32(out, options.expire_column);
+    }
+    if (options.max_disk_bytes) AppendOption(out, kOptionMaxDiskBytes, static_cast<std::uint64_t>(*options.max_disk_bytes));
     return out;
+}
+
+void RequireValidExpireColumn(const TableOptions& options, const TableSchema& schema) {
+    if (options.expire_column == 0U) return;
+    const auto at = std::find_if(schema.columns.begin(), schema.columns.end(),
+        [&](const Column& column) { return column.id == options.expire_column; });
+    if (at == schema.columns.end()) {
+        throw std::invalid_argument("the expire_column is not a column of the table; set expire_column = NULL first");
+    }
+    if (at->type != ColumnType{.kind = ColumnKind::kUnsigned, .size = 64U}) {
+        throw std::invalid_argument("expire_column " + at->name + " must be u64; set expire_column = NULL first");
+    }
+    if (schema.pending && schema.pending->column_id == at->id && !schema.pending->not_null) {
+        throw std::invalid_argument("expire_column " + at->name + " must stay u64; set expire_column = NULL first");
+    }
+}
+
+void RequireCompatibleTableOptions(FeatureFlags features, const TableOptions& options) {
+    if ((features.incompat & kFeatureSharedDurabilityLog) != 0U && options.durability_mode == DurabilityMode::kRelaxed)
+        throw IncompatibleTableOptionsError("shared_durability_log requires synced table durability");
 }
 
 void ReplaceTableOptions(StoreManifest* manifest, const TableOptions& options) {
@@ -443,6 +709,12 @@ TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options) {
             throw std::runtime_error("option " + std::to_string(type) + " appears twice");
         }
         seen |= bit;
+        if (type == kOptionExpireColumn) {
+            if (length != 4U) throw std::runtime_error("option " + std::to_string(type) + " has length " + std::to_string(length));
+            decoded.expire_column = ReadLe32(options, value_at);
+            if (decoded.expire_column == 0U) throw std::runtime_error("option " + std::to_string(type) + " has value 0");
+            continue;
+        }
         const bool is_u8 =
             type == kOptionDurabilityMode || type == kOptionCheckpointCompression;
         if (length != (is_u8 ? 1U : 8U)) {
@@ -481,6 +753,8 @@ TableOptions DecodeTableOptions(const std::vector<std::uint8_t>& options) {
             decoded.feed_buffer_bytes = size_value;
         } else if (type == kOptionSlotMaxBytes) {
             decoded.slot_max_bytes = size_value;
+        } else if (type == kOptionMaxDiskBytes) {
+            decoded.max_disk_bytes = size_value;
         } else {
             try {
                 RequireValidVarLimit(size_value);
@@ -498,12 +772,28 @@ std::filesystem::path DataDirManifestPath(const std::filesystem::path& data_dir)
 }
 
 std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manifest) {
+    RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
+    RequireNoRawOption(manifest.options, kDataDirOptionCommitOwnerScope);
+    std::vector<std::uint8_t> membership;
+    if (manifest.replication_log_required && !manifest.replication_membership)
+        throw std::invalid_argument("replication directory log requires membership");
+    if ((manifest.features.incompat & kFeatureQuorumFailover) != 0U || manifest.replication_membership) {
+        RequireNoRawOption(manifest.options, kDataDirOptionReplicationMembership);
+        if (manifest.replication_membership) {
+            if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U)
+                throw std::invalid_argument("replication membership requires quorum_failover");
+            membership = EncodeReplicationMembership(*manifest.replication_membership, manifest.replication_log_required);
+        }
+    }
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
         throw std::invalid_argument("data directory manifest lacks chunk_model feature");
-    if (manifest.options.size() > kDataDirManifestMaxSize - kDataDirManifestMinSize) {
+    const auto owned_bytes = (manifest.commit_owner ? 44U : 0U) +
+        (membership.empty() ? 0U : kOptionEntryHeaderSize + membership.size());
+    if (manifest.options.size() > kDataDirManifestMaxSize - kDataDirManifestMinSize - owned_bytes) {
         throw std::invalid_argument("data directory manifest options are too large");
     }
-    const std::size_t size = kDataDirManifestMinSize + manifest.options.size();
+    const auto options_size = manifest.options.size() + owned_bytes;
+    const std::size_t size = kDataDirManifestMinSize + options_size;
     std::vector<std::uint8_t> bytes;
     bytes.reserve(size);
     bytes.insert(bytes.end(), kDataDirManifestMagic.begin(), kDataDirManifestMagic.end());
@@ -513,8 +803,14 @@ std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manife
     WriteLe32(bytes, manifest.features.ro_compat);
     WriteLe32(bytes, manifest.features.compat);
     bytes.insert(bytes.end(), manifest.data_dir_id.begin(), manifest.data_dir_id.end());
-    WriteLe32(bytes, static_cast<std::uint32_t>(manifest.options.size()));
+    WriteLe32(bytes, static_cast<std::uint32_t>(options_size));
     bytes.insert(bytes.end(), manifest.options.begin(), manifest.options.end());
+    AppendOwnerScope(bytes, kDataDirOptionCommitOwnerScope, manifest.commit_owner);
+    if (!membership.empty()) {
+        WriteLe16(bytes, kDataDirOptionReplicationMembership);
+        WriteLe16(bytes, static_cast<std::uint16_t>(membership.size()));
+        bytes.insert(bytes.end(), membership.begin(), membership.end());
+    }
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
     return bytes;
 }
@@ -573,8 +869,26 @@ DataDirManifest ParseDataDirManifest(const std::vector<std::uint8_t>& bytes) {
         bytes.begin() + static_cast<std::ptrdiff_t>(kDataDirOptionsOffset),
         bytes.begin() + static_cast<std::ptrdiff_t>(crc_offset));
     ValidateOptions(manifest.options, manifest.features, [](std::uint16_t type) {
-        return type == kDataDirOptionVersionFloor;
+        return type == kDataDirOptionVersionFloor || type == kDataDirOptionCommitOwnerScope ||
+            type == kDataDirOptionReplicationMembership;
     });
+    manifest.commit_owner = ExtractOwnerScope(manifest.options, kDataDirOptionCommitOwnerScope);
+    for (std::size_t at = 0; at < manifest.options.size();) {
+        const auto type = ReadLe16(manifest.options, at);
+        const auto length = ReadLe16(manifest.options, at + 2U);
+        const auto next = at + kOptionEntryHeaderSize + length;
+        if (type != kDataDirOptionReplicationMembership) {
+            at = next;
+            continue;
+        }
+        if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U || manifest.replication_membership)
+            throw std::runtime_error("unowned or repeated replication membership");
+        manifest.replication_membership = DecodeReplicationMembership(
+            std::span(manifest.options).subspan(at + kOptionEntryHeaderSize, length), &manifest.replication_log_required);
+        manifest.options.erase(manifest.options.begin() + static_cast<std::ptrdiff_t>(at),
+            manifest.options.begin() + static_cast<std::ptrdiff_t>(next));
+    }
+    RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
     (void)DataDirVersionFloor(manifest);  // checks its length and that it appears once
     return manifest;
 }

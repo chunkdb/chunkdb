@@ -6,11 +6,13 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -75,13 +77,6 @@ std::string ReadBytes(const std::filesystem::path& path) {
     }
     return out;
 }
-
-// ---- v4 frame builders -----------------------------------------------------
-//
-// The production writer only ever emits well-formed frames, so the format-v2
-// replay guards (frame header CRC, record CRC over byte_offset || data_size ||
-// body, frame trailer CRC, torn-frame handling, and the legacy record stream)
-// are exercised against hand-built byte streams.
 
 void SetEnvVar(const char* key, const char* value) {
 #ifdef _WIN32
@@ -545,6 +540,77 @@ void TestFailedFlushBeforeConditionalWrite() {
     std::filesystem::remove_all(dir);
 }
 
+// A rejected conditional write in relaxed mode cuts its frame off the WAL
+// and syncs the cut before it removes its rollback intent, as a rolled-back
+// transaction does: once the intent is gone, nothing would cut the rejected
+// frame off after a crash.
+void TestRejectedRelaxedConditionalSyncsTruncation() {
+    const auto dir = TempDataDir("relaxed-cas-reject");
+    auto config = BuildConfig(dir);
+    config.wal_group_commit_updates = 1;  // the rejected frame reaches the WAL
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto wal = chunkdb::ChunkWalPath(dir, geometry, {0, 0});
+    const auto intent_dir = chunkdb::ConditionalIntentDirectory(dir);
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "00000001");
+        const std::vector<std::uint8_t> payload(16, 0x07);
+        const std::vector<std::uint8_t> presence(2, 0xFF);
+        // File (true) and directory (false) syncs, in order.
+        std::mutex mutex;
+        std::vector<std::pair<bool, std::filesystem::path>> syncs;
+        const auto note = [&](bool file) {
+            return [&, file](const std::filesystem::path& path) {
+                std::lock_guard lock(mutex);
+                syncs.emplace_back(file, path);
+            };
+        };
+        chunkdb::SetFileSyncObserverForTests(note(true));
+        chunkdb::SetDirectorySyncObserverForTests(note(false));
+        SetEnvVar("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "1");
+        bool rejected = false;
+        try {
+            (void)store.CasChunkStateBytes(0, 0, store.GetChunkVersion(0, 0), payload, presence);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        UnsetEnvVar("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE");
+        chunkdb::SetFileSyncObserverForTests({});
+        chunkdb::SetDirectorySyncObserverForTests({});
+        assert(rejected);
+        const auto same = [](const std::filesystem::path& lhs, const std::filesystem::path& rhs) {
+            std::error_code ec;
+            return std::filesystem::equivalent(lhs, rhs, ec) && !ec;
+        };
+        // The last two syncs of the intent directory publish the intent and
+        // remove it; the WAL is synced between them.
+        constexpr auto kNone = static_cast<std::size_t>(-1);
+        std::size_t published = kNone;
+        std::size_t removed = kNone;
+        for (std::size_t i = 0; i < syncs.size(); ++i) {
+            if (!syncs[i].first && same(syncs[i].second, intent_dir)) {
+                published = removed;
+                removed = i;
+            }
+        }
+        assert(published != kNone && removed != kNone);
+        bool wal_synced = false;
+        for (std::size_t i = published + 1U; i < removed; ++i) {
+            wal_synced = wal_synced || (syncs[i].first && same(syncs[i].second, wal));
+        }
+        assert(wal_synced);
+        assert(store.GetBlockBits(0, 0) == "00000001");
+        store.SetBlockBits(1, 0, "00000011");
+    }
+    {
+        chunkdb::ChunkStore reopened(config);
+        assert(reopened.GetBlockBits(0, 0) == "00000001");
+        assert(reopened.GetBlockBits(1, 0) == "00000011");
+        assert(!reopened.BlockExists(2, 0));
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // A write whose WAL append fails and cannot be repaired leaves its frame in
 // the WAL while memory is rolled back. Eviction must not drop that memory:
 // a reload would serve the write that failed.
@@ -584,27 +650,17 @@ void TestUndurableCommitReportsUnknownOutcome() {
     config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     const std::vector<std::uint8_t> payload(16, 0x07);
     const std::vector<std::uint8_t> presence(2, 0xFF);
-    const std::vector<const char*> failpoints = {
-        "CHUNKDB_FAILPOINT_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE",
-        "CHUNKDB_FAILPOINT_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE",
-        "CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE",
-        "CHUNKDB_FAILPOINT_CONDITIONAL_COMMIT_RETRY_SYNC_FAIL_ONCE",
-    };
     {
         chunkdb::ChunkStore store(config);
         store.SetBlockBits(0, 0, "00000001");
-        for (const auto* name : failpoints) {
-            SetEnvVar(name, "1");
-        }
+        SetEnvVar("CHUNKDB_FAILPOINT_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
         std::string error;
         try {
             (void)store.CasChunkStateBytes(0, 0, store.GetChunkVersion(0, 0), payload, presence);
         } catch (const std::exception& e) {
             error = e.what();
         }
-        for (const auto* name : failpoints) {
-            UnsetEnvVar(name);
-        }
+        UnsetEnvVar("CHUNKDB_FAILPOINT_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
         assert(error.find("may or may not be applied") != std::string::npos);
         assert(store.BlockExists(1, 0));  // applied in memory
     }
@@ -655,22 +711,39 @@ void TestMacosDurabilityUsesFullSync() {
         UnsetEnvVar(failpoint);
         return failed;
     };
+    const auto fenced = [](chunkdb::ChunkStore& store) {
+        try { store.WalBarrier(); }
+        catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("fail-closed") != std::string::npos;
+        }
+        return false;
+    };
     {
         chunkdb::ChunkStore store(config);
         store.SetBlockBits(0, 0, "00000001");  // the WAL exists from here on
         assert(fails("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE", [&] { store.SetBlockBits(1, 0, "00000001"); }));
         assert(!store.BlockExists(1, 0));
+        assert(fenced(store));
+    }
+    {
+        chunkdb::ChunkStore store(config);
         store.SetBlockBits(1, 0, "00000001");
-        // Another large chunk: its directory is created and synced first. A
-        // failure there leaves the store fail-closed, so it comes last.
+        // A different large chunk requires syncing its directory entry.
         assert(fails("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE", [&] { store.SetBlockBits(100, 100, "00000001"); }));
+        assert(fenced(store));
     }
     auto relaxed = BuildConfig(relaxed_dir);
     {
         chunkdb::ChunkStore store(relaxed);
         store.SetBlockBits(0, 0, "00000011");
         assert(fails("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE", [&] { store.WalBarrier(); }));
-        store.WalBarrier();
+        assert(fenced(store));
+    }
+    {
+        // Recovery reads what the files hold.
+        chunkdb::ChunkStore reopened(relaxed);
+        reopened.SetBlockBits(1, 0, "00000001");
+        reopened.WalBarrier();
     }
     std::filesystem::remove_all(strict_dir);
     std::filesystem::remove_all(relaxed_dir);
@@ -689,6 +762,7 @@ int main() {
     TestCollectionAfterGappedWal();
     TestRollbackBoundaryCoversTheBatch();
     TestFailedFlushBeforeConditionalWrite();
+    TestRejectedRelaxedConditionalSyncsTruncation();
     TestFailedOrdinaryRepairKeepsChunkCached();
     TestUndurableCommitReportsUnknownOutcome();
     TestCleanCloseSyncsUnsyncedWrites();
@@ -848,6 +922,17 @@ int main() {
         assert(replay.tail_truncated_or_corrupt);
         assert(replay.stop_reason == "frame_magic_mismatch");
         assert(replay.applied_frames == 0U);
+        assert(!replay.stopped_at_crash_tail);
+        WriteBytes(wal_path, duplicated);
+        bool refused = false;
+        try {
+            chunkdb::ChunkStore store(config);
+            (void)store.GetBlockBits(0, 0);
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("damaged before its end (frame_magic_mismatch") !=
+                std::string_view::npos;
+        }
+        assert(refused && ReadBytes(wal_path) == duplicated);
 
         std::filesystem::remove_all(data_dir);
     }

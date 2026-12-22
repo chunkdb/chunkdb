@@ -20,8 +20,8 @@ std::string DescribeFeatures(const FeatureFlags& flags) {
            " compat=" + Hex(flags.compat);
 }
 
-void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode) {
-    const auto unknown = UnknownFeatures(flags);
+void RequireOpenableFeatures(const FeatureFlags& flags, AccessMode access_mode, const FeatureFlags& supported) {
+    const auto unknown = UnknownFeatures(flags, supported);
     if (unknown.incompat != 0U) {
         throw std::runtime_error(
             "store uses features this build does not support (unknown " +

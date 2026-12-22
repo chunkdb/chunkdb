@@ -1,0 +1,2 @@
+- Align the server guides, CQL examples, and protocol and storage references with current query, administration, and recovery behavior. (#151)
+- Clarify area reply sizing, sampled disk limits, worker idle waits, guarded quarantine recovery, and supported WAL archive restore formats and retention. Add a checked expiry filter example. (#151)

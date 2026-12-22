@@ -3,7 +3,7 @@
 //   examples      compare marked Markdown examples with output from the
 //                 current server and CLI
 //   walkthrough   run the tutorial-to-reference copy path against one server
-//   links         check local Markdown targets and heading anchors
+//   links         check local Markdown targets and anchors
 //   image-tags    exercise the release workflow's image tag calculation
 //   docker-quickstart-commands
 //                 extract and rewrite the Docker quick-start page commands
@@ -127,7 +127,7 @@ int DockerQuickStartCommands(Arguments& args) {
     if (args.Flag("--check-blocks")) {
         args.NoPositionals();
         (void)ExtractQuickStart(ReadQuickStartPages(page, reset_page));
-        std::cout << "PASS: all nine named shell fences present exactly once\n";
+        std::cout << "PASS: all ten named shell fences present exactly once\n";
         return 0;
     }
     const std::string container = args.Required("--container");

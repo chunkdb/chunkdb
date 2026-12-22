@@ -1,12 +1,18 @@
 #pragma once
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <stdexcept>
 #include <vector>
 
 namespace chunkdb {
+
+#ifdef _WIN32
+// Resolve a native path and add the extended namespace when it needs one.
+std::filesystem::path AbsoluteWindowsBackupPath(const std::filesystem::path& path);
+#endif
 
 // Namespace prefixes do not change containment; API names retain long-path access.
 inline std::wstring BackupWindowsComparisonName(std::wstring_view name) {

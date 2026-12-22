@@ -6,11 +6,13 @@ Stop the server before running the offline administration tool.
 ## Docker
 
 These commands use the container and volume from [Quick start](QUICK_START.md).
+The reset container uses the stopped server's hostname so it can acquire the writer lock for that volume.
 
 <!-- docker-quickstart:reset -->
 ```sh
 docker stop chunkdb-quickstart
-printf 'choose-a-new-private-password\n' | docker run --rm -i --entrypoint chunkdb_admin \
+server_hostname=$(docker inspect --format '{{.Config.Hostname}}' chunkdb-quickstart)
+printf 'choose-a-new-private-password\n' | docker run --rm -i --hostname "$server_hostname" --entrypoint chunkdb_admin \
   -v chunkdb-quickstart-data:/var/lib/chunkdb ghcr.io/chunkdb/chunkdb:2 \
   --data-dir /var/lib/chunkdb/data reset-password admin --password-file /dev/stdin
 docker start chunkdb-quickstart
@@ -36,6 +38,7 @@ printf 'choose-a-new-private-password\n' > ./new.password
 ```
 
 Restart your server and connect with the new password.
+The reset leaves the user one password: a verifier added with ADD VERIFIER is removed.
 The tool must have permission to write the data directory.
 It refuses a backup directory; restore the backup with `chunkdb_restore` first.
 The reset keeps the user's [channel binding](USERS.md#channel-binding) requirement, so such a user still needs a `chunks://` connection.

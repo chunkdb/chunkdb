@@ -1,0 +1,2 @@
+- Report a missing backup named by RESTORE TABLE as INVALID_ARGUMENT and include the requested backup name. (#353)
+- Tighten recovery, authentication, and protocol tests to check crash artifacts, WAL checksums, timeouts, and specific wire errors. (#353)

@@ -8,35 +8,55 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
+#include <stop_token>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/change_feed.hpp"
+#include "chunkdb/checked_shared_mutex.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/geometry.hpp"
+#include "chunkdb/statement_mutex.hpp"
+#include "chunkdb/wal_archive.hpp"
 
 namespace chunkdb {
 
+class WalArchiver;
+
 struct StoreManifest;
+class ReplicationGroup;
+class ReplicationDirectoryLog;
+struct ReplicationMembership;
+struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
 struct BackupTestHook;
+struct BackupStreamRequest;
+class BackupStreamSource;
 struct MigrationRequest;
 struct MigrationRecord;
 class UserRegistry;
+struct Users;
 
 class ProcessLock;
+class CommitOwnerDirectoryContext;
+class CommitOwnerContext;
 class SlotWatch;
 struct FeedSlotClaim;
+struct FeedSlotStatus;
+class FeedSlotGroup;
 struct FeedExcessPool;
 struct FeedSlotAckState;
 
@@ -49,6 +69,12 @@ inline constexpr std::size_t kMaxTableNameLength = 64;
 [[nodiscard]] bool IsValidTableName(std::string_view name) noexcept;
 // Throws std::invalid_argument stating the rule when `name` breaks it.
 void RequireValidTableName(std::string_view name);
+// A name a new table cannot take: WATCH CATALOG reserves it. A table of this
+// name made before keeps working, but cannot be watched.
+inline constexpr std::string_view kReservedTableName = "catalog";
+// RequireValidTableName, and refuses kReservedTableName: for CREATE TABLE,
+// RENAME TO and RESTORE TABLE.
+void RequireNewTableName(std::string_view name);
 // Throws std::invalid_argument for an option a table cannot use.
 void RequireValidTableOptions(const TableOptions& options);
 
@@ -69,6 +95,12 @@ class TableExistsError : public std::runtime_error {
 class TableFencedError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
+};
+
+class IndexDdlCommittedError : public std::runtime_error {
+  public:
+    IndexDdlCommittedError()
+        : std::runtime_error("index definition committed; run RECOVER TABLE before using the table") {}
 };
 
 // Bits naming TableOptions fields, for CatalogConfig::default_option_fields.
@@ -103,6 +135,36 @@ struct CatalogConfig {
     std::chrono::milliseconds slot_sync_interval = kDefaultSlotSyncInterval;
     std::size_t feed_buffer_bytes = kDefaultFeedBufferBytes;
     std::chrono::milliseconds feed_linger{30000};
+    QueryLimits query_limits{};
+    // How often primary tables with an expire_column start an expiry sweep; zero
+    // starts none (tests run them through ExpiryTestAccess).
+    std::chrono::milliseconds expiry_interval{1000};
+    // Shared by all tables (StoreResources); zero turns a limit off.
+    ServerByteLimits byte_limits{};
+    // A writer refuses data writes with DISK_FULL while the file system of
+    // the data directory has fewer bytes available; zero turns it off.
+    std::uint64_t min_free_disk_bytes = 0U;
+    // How often a writer samples the free space and the files of tables
+    // with a max_disk_bytes option.
+    std::chrono::milliseconds disk_check_interval{1000};
+    // Continuous WAL archiving; a writer only.
+    WalArchiveConfig wal_archive{};
+    std::filesystem::path replication_bootstrap{};
+    std::string replication_member{};
+    // Server startup uses this under the directory lock, before activation
+    // recovery or publication can change managed state.
+    std::function<void()> replication_transport_check{};
+    // Fetches a checked committed suffix under exclusive startup admission.
+    std::function<std::vector<DirectoryLogEntry>(
+        const ReplicationMembership&, const ReplicationDirectoryLog&)> replication_startup_fetch{};
+    bool slot_sync_interval_explicit = false;
+    // Creation default for eligible fsync-wal primary tables.
+    bool shared_durability_log_for_new_tables = true;
+    bool measure_wal_durability = false;
+    bool prime_relaxed_clock = false;
+    bool measure_io_phases = false;
+    std::optional<bool> background_relaxed_checkpoints{};
+    std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -122,10 +184,18 @@ struct TableOptionsUpdate {
     std::optional<std::size_t> var_max_chunk_bytes;
     std::optional<std::size_t> feed_buffer_bytes;
     std::optional<std::size_t> slot_max_bytes;
+    // The expire_column by id (0 for none), or by name (empty for none),
+    // which ApplyTo looks up in its schema.
+    std::optional<std::uint32_t> expire_column;
+    std::optional<std::string> expire_column_name;
+    // Zero removes the limit.
+    std::optional<std::size_t> max_disk_bytes{};
 
     // Every field set from `options`.
     [[nodiscard]] static TableOptionsUpdate From(const TableOptions& options);
-    [[nodiscard]] TableOptions ApplyTo(TableOptions options) const;
+    // Throws std::invalid_argument for an expire_column name that is not a
+    // u64 column of `schema`, or with no schema.
+    [[nodiscard]] TableOptions ApplyTo(TableOptions options, const TableSchema* schema = nullptr) const;
     [[nodiscard]] bool empty() const noexcept;
 };
 
@@ -139,11 +209,32 @@ struct TableInfo {
     std::size_t feed_buffer_bytes = kDefaultFeedBufferBytes;
     std::size_t slot_max_bytes = kDefaultSlotMaxBytes;
     TableSchema chunk_schema{};
+    // A follower table (docs/design/REPLICATION_APPLY.md).
+    bool follower = false;
+    std::vector<TableIndexDefinition> indexes{};
+    std::optional<TableIndexDefinition> building_index{};
+    std::uint64_t index_chunks_done = 0U;
+    std::uint64_t index_chunks_total = 0U;
+};
+
+struct CatalogTableStatus {
+    std::string name;
+    // std::nullopt for a fenced table that refuses leases: its store is not
+    // open or its feed cleanup failed.
+    std::optional<FeatureFlags> features;
+    // Why the table is fenced; std::nullopt while it serves.
+    std::optional<std::string> fence;
+    // Table::SlotFrontierFrozen: fenced, and its slots' durable frontier
+    // stopped advancing.
+    bool frontier_frozen = false;
+    std::optional<StoreId> epoch{};
+    bool follower = false;
 };
 
 struct CatalogFeatureStatus {
     FeatureFlags directory;
-    std::vector<std::pair<std::string, FeatureFlags>> tables;
+    // Every table, fenced ones included, by name.
+    std::vector<CatalogTableStatus> tables;
     bool activation_pending = false;
 };
 
@@ -152,17 +243,54 @@ struct TableDefinition {
     TableOptions options;
     std::optional<TableSchema> schema;
     std::optional<TableSchema> chunk_schema{};
+    // A follower of this epoch at revision 0 (docs/design/REPLICATION_APPLY.md).
+    std::optional<StoreId> follower_epoch{};
 };
 
-// A table that refuses its commands until TableCatalog::RecoverTable or a
-// restart recovers it: after a failure that left it out of service, or while
-// its store is fail-closed after a durability failure or its feed cleanup
-// failed.
-struct TableFence {
+// A table refused for a reason a client can test: INVALID_ARGUMENT reason=...
+class TableArgumentError : public std::invalid_argument {
+  public:
+    TableArgumentError(std::string reason, const std::string& message)
+        : std::invalid_argument(message), reason_(std::move(reason)) {}
+    [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+  private:
+    std::string reason_;
+};
+
+// RESTORE TABLE (docs/design/RESTORE_TABLE.md).
+struct TableRestoreRequest {
+    // A completed backup, already resolved under --backup-dir.
+    std::filesystem::path backup;
+    // The table cut in the backup, and the name it is restored under.
     std::string table;
-    std::string reason;
-    // What it served last; std::nullopt when it never served.
-    std::optional<TableInfo> info;
+    std::string name;
+    // Ends the restore before publication; nothing is published then.
+    std::stop_token cancelled{};
+    // Called before the first and after each copied file: files and bytes
+    // copied, and their totals.
+    std::function<void(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)> progress{};
+    // Only the chunks this area selects (chunkdb_restore --area).
+    std::optional<ChunkAreaSelector> area{};
+    // Restore an area that splits commits (SelectRestoredArea).
+    bool allow_split = false;
+};
+struct TableRestoreResult {
+    std::string name;
+    StoreId epoch{};
+    // The lineage: the backed-up epoch and the backup cut.
+    StoreId parent_epoch{};
+    std::uint64_t fork_revision = 0;
+    std::uint64_t files = 0;
+    std::uint64_t bytes = 0;
+    // With an area: its chunks, and the revisions of the commits it splits.
+    std::uint64_t chunks = 0;
+    std::vector<std::uint64_t> split_revisions{};
+};
+
+struct TablePromotionResult {
+    StoreId epoch{};
+    StoreId parent_epoch{};
+    std::uint64_t fork_revision = 0U;
 };
 
 // One table of a catalog. A connection keeps a shared_ptr<Table> for the
@@ -196,13 +324,23 @@ class Table : public std::enable_shared_from_this<Table> {
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] const StoreId& store_id() const noexcept { return store_id_; }
+    // A follower table (docs/design/REPLICATION_APPLY.md), fixed when the
+    // table opens: APPLY alone changes its data, schema, tombstones and slots.
+    [[nodiscard]] bool follower() const noexcept { return follower_; }
+    // Throws TableArgumentError reason=follower for a follower; DDL calls it
+    // under ddl_mutex_.
+    void RequireLocalDdl(std::string_view verb) const;
     [[nodiscard]] const std::optional<TableLineage>& lineage() const noexcept { return lineage_; }
     // Changes when the table's columns change.
     [[nodiscard]] Geometry geometry() const;
-    [[nodiscard]] TableInfo Info() const;
+    [[nodiscard]] TableInfo Info(bool include_build = false) const;
     // Waits while the table is being reopened. std::nullopt once it was
     // dropped: a table of the same name created later is another table.
     [[nodiscard]] std::optional<Lease> Acquire();
+    // Never waits: std::nullopt while the table is not open, as while an
+    // exclusive statement holds or waits for it, after a failure (its feed
+    // cleanup included), or once it was dropped.
+    [[nodiscard]] std::optional<Lease> TryAcquire();
 
     [[nodiscard]] std::unique_ptr<FeedSubscription> SubscribeFeed(const FeedOptions& options = {});
     [[nodiscard]] std::size_t FeedBufferBytes() const noexcept { return effective_feed_buffer_bytes_.load(std::memory_order_acquire); }
@@ -213,35 +351,90 @@ class Table : public std::enable_shared_from_this<Table> {
     // access; callers must not hold a Lease. Listing may hold a Lease.
     // Positions are persisted atomically and synced.
     // `owner` is recorded with a new slot. With `owner_given`, an existing
-    // slot that IF NOT EXISTS keeps must have that owner too.
+    // slot that IF NOT EXISTS keeps must have that owner too. `partitions`
+    // is 1 for a slot without partitions, or 2 to 256; an existing slot that
+    // IF NOT EXISTS keeps must have as many.
     [[nodiscard]] FeedSlot CreateFeedSlot(std::string_view name, bool if_not_exists = false, const FeedSlotFilters& filters = {},
-        std::optional<std::string> owner = std::nullopt, bool owner_given = false);
+        std::optional<std::string> owner = std::nullopt, bool owner_given = false, std::uint32_t partitions = 1U);
     void DropFeedSlot(std::string_view name, bool if_exists = false);
-    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(bool include_lost = false);
+    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(bool include_lost = false, std::string_view prefix = {},
+        const std::function<void(std::size_t)>& reserve = {});
+    // ListFeedSlots on a TryAcquire lease: std::nullopt when TryAcquire gives none.
+    [[nodiscard]] std::optional<std::vector<FeedSlot>> TryListFeedSlots(bool include_lost = false);
+    struct FeedCounts {
+        std::size_t slots = 0U;
+        std::size_t watches = 0U;
+        std::size_t feed_bytes = 0U;
+    };
+    // Durable slots, lost ones included, open watches, slot watches included,
+    // and the bytes the live feed buffers, under `lease`, a lease of this
+    // table.
+    [[nodiscard]] FeedCounts CountFeeds(const Lease& lease) const;
+    [[nodiscard]] std::size_t FeedBytes(const Lease& lease) const;
+    struct FileStats {
+        std::optional<std::uint64_t> image_bytes{};
+        std::optional<std::uint64_t> wal_bytes{};
+        std::optional<std::uint64_t> archive_bytes{};
+        std::optional<std::uint64_t> index_bytes{};
+    };
+    [[nodiscard]] FileStats SampledFileStats() const;
+    // Whether the durable frontier of this table's slots stopped advancing,
+    // under `lease`, a lease of this table: it has a slot that is not lost
+    // and its store is fail-closed after a durability failure, which stops
+    // slot passes until RECOVER TABLE or a restart.
+    [[nodiscard]] bool SlotFrontierFrozen(const Lease& lease) const;
     [[nodiscard]] std::vector<std::uint32_t> ResolveFeedColumns(const std::vector<std::string>& names);
     // Monotonic, in this epoch, and no higher than the durable frontier. The
     // streaming layer must additionally check its last revision sent.
     void AdvanceFeedSlot(std::string_view name, FeedPosition position);
     [[nodiscard]] FeedArchiveReader ReadFeedArchive(FeedPosition after);
 
+    // Local expiry status for a primary table with an expire_column.
+    struct ExpiryStatus {
+        // Time since the start of the last completed sweep, or since expiry
+        // started on the table before one completed.
+        std::uint64_t lag_ms = 0U;
+        std::uint64_t expired_blocks = 0U;
+        std::uint64_t failed_passes = 0U;
+    };
+    [[nodiscard]] std::optional<ExpiryStatus> Expiry(std::uint64_t now_ms) const;
+
   private:
+    friend struct CatalogFeedTestAccess;
+    friend struct ExpiryTestAccess;
     friend class SlotWatch;
     friend class TableCatalog;
     friend struct FeedSlotTestAccess;
+    friend class WalArchiver;
     friend class FeedSubscription;
     friend struct FeedTestAccess;
     friend struct BackupTestAccess;
     friend struct FeatureActivationTestAccess;
+    friend struct CatalogTxnTestAccess;
+    // With `slot`, a slot watch's live reader: ring entries unprojected, in no projection group.
+    [[nodiscard]] std::unique_ptr<FeedSubscription> SubscribeFeed(const FeedOptions& options, bool slot);
     void ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed);
+    void SetReplicationCapture(ChunkStore& store, bool enabled);
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
-        bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner);
-    [[nodiscard]] FeedSlot ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
-    // Records `owner` for the claimed slot when it has none.
-    void BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim, const std::string& owner);
+        bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
+    [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim,
+        SlotWatch* ready_slot = nullptr);
+    [[nodiscard]] FeedSlot ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim);
+    // Under exclusive admission, after the slot has been dropped.
+    void InvalidateFeedSlotClaims(const std::string& name);
+    [[nodiscard]] std::vector<FeedSlot> ListFeedSlots(const Lease& lease, bool include_lost, std::string_view prefix = {},
+        const std::function<void(std::size_t)>& reserve = {});
+    // Binds an unowned slot or authorizes the claim against its recorded owner.
+    [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
+        const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
+    bool TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
+    // Updates written as soon as the final ACK is published, before retention.
+    void PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written);
     void FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force);
     void SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim);
-    [[nodiscard]] FeedArchiveReader ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after);
+    // An empty name captures a table range for watches that validate their own claims.
+    [[nodiscard]] FeedArchiveReader ReadFeedArchiveForSlot(std::string_view name, FeedPosition after);
     enum class State { kOpen, kBusy, kFailed, kGone };
 
     Table(
@@ -260,6 +453,25 @@ class Table : public std::enable_shared_from_this<Table> {
     void EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& options,
                       bool check_feed_error = false);
     void ReleaseLease() noexcept;
+    [[nodiscard]] std::optional<Lease> TryAcquireForArchive(const char** fence_reason);
+    // Backup drains ordinary admission without detaching the feed, closing
+    // the store or changing its maintenance owner.
+    class AdmissionPause {
+      public:
+        AdmissionPause(AdmissionPause&&) noexcept = default;
+        AdmissionPause(const AdmissionPause&) = delete;
+        AdmissionPause& operator=(const AdmissionPause&) = delete;
+        ~AdmissionPause();
+      private:
+        friend class Table;
+        explicit AdmissionPause(std::shared_ptr<Table> table) noexcept : table_(std::move(table)) {}
+        std::shared_ptr<Table> table_;
+    };
+    [[nodiscard]] AdmissionPause PauseAdmission(std::stop_token cancelled);
+    [[nodiscard]] std::optional<Lease> TryAcquireForTransaction();
+    [[nodiscard]] std::optional<Lease> AcquireUntil(
+        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);
+    void ResumeAdmission() noexcept;
     void FailFeed(std::exception_ptr error);
     class BackupPin {
       public:
@@ -282,6 +494,16 @@ class Table : public std::enable_shared_from_this<Table> {
     void StopFeedLingerTimer();
     void StartFeedLingerTimer();
     [[nodiscard]] bool ExpireFeedLinger(std::stop_token cancelled);
+    // Expiry passes run on `pool` (table_expiry.cpp). RequestExpiry starts a
+    // sweep unless one runs or, without `now`, the last one ended less than
+    // `interval` ago. Only a primary table with an expire_column can start a
+    // sweep; StopExpiry returns once no pass runs or can run.
+    struct ExpiryJob;
+    [[nodiscard]] bool ExpiryEnabled() const;
+    void RequestExpiry(const std::shared_ptr<MaintenancePool>& pool, std::chrono::milliseconds interval, bool now = false);
+    void StopExpiry() noexcept;
+    // Publishes the reopened table's options under mutex_ after leases drain.
+    void SetOptionsLocked(const TableOptions& options);
     void QuarantineFeedLinger(const std::exception& error, std::shared_ptr<ChunkStore> store, bool admitted) noexcept;
     // Why a table in its catalog refuses commands; nullptr when it does not.
     [[nodiscard]] const char* FenceReason() const;
@@ -293,7 +515,10 @@ class Table : public std::enable_shared_from_this<Table> {
     const std::string name_;
     const std::filesystem::path dir_;
     const StoreId store_id_;
+    mutable std::mutex file_stats_mutex_;
+    FileStats file_stats_{};
     const std::optional<TableLineage> lineage_;
+    const bool follower_;
     const std::size_t feed_buffer_bytes_;
     std::atomic<std::size_t> effective_feed_buffer_bytes_;
     const std::chrono::milliseconds feed_linger_;
@@ -304,10 +529,15 @@ class Table : public std::enable_shared_from_this<Table> {
     std::optional<std::chrono::steady_clock::time_point> feed_linger_deadline_;
     std::jthread feed_linger_timer_;
     std::atomic<bool> feed_timer_finished_{true};
+    // Guards the expiry members; never held while a pass runs.
+    std::mutex expiry_mutex_;
+    bool expiry_stopped_ = false;
+    std::shared_ptr<ExpiryJob> expiry_;
+    std::shared_ptr<MaintenancePool> expiry_pool_;
+    std::shared_ptr<MaintenanceTask> expiry_task_;
     std::atomic<bool> feed_cleanup_failed_{false};
-    // Why watches of a table that left service end, when not dropped: a static
-    // text, set before the exclusive section that ends them.
-    std::atomic<const char*> ended_{nullptr};
+    // Published before the exclusive section ends watches on this table.
+    std::atomic<FeedEndCause> watch_end_cause_{FeedEndCause::kStopped};
     const std::shared_ptr<MigrationHealth> migration_health_;
     Geometry geometry_;
 
@@ -321,31 +551,96 @@ class Table : public std::enable_shared_from_this<Table> {
     // a reopen to finish. Also guards options_.
     mutable std::mutex mutex_;
     std::condition_variable_any cv_;
-    std::mutex ddl_mutex_;
+    using DdlMutex = StatementMutex;
+    DdlMutex ddl_mutex_;
     std::size_t backup_pins_ = 0;
     std::size_t backup_pin_waiters_ = 0;
     // Written only while state_ is kBusy and no lease is active.
     std::shared_ptr<ChunkStore> store_;
     TableOptions options_;
+    std::shared_ptr<const std::vector<TableIndexDefinition>> indexes_{};
+    // Index DDL changes this under both ddl_mutex_ and mutex_.
+    std::shared_ptr<TableIndexBuild> index_build_{};
+    // Changes to expire_column reset these under mutex_ with no leases active.
+    // A sweep updates its counters and frontier while holding a lease.
+    std::uint64_t expiry_generation_ = 0U;
+    std::atomic<std::uint64_t> expiry_frontier_ms_{0U};
+    std::atomic<std::uint64_t> expired_blocks_{0U};
+    std::atomic<std::uint64_t> expiry_failed_passes_{0U};
     // Protected with options_ by mutex_.
     std::size_t slot_max_bytes_ = kDefaultSlotMaxBytes;
     std::shared_ptr<ChangeFeed> feed_;
     std::size_t feed_subscriptions_ = 0;
-    std::map<std::string, std::weak_ptr<FeedSlotClaim>> slot_claims_;
+    // Per slot, the claims of its watches: one, or one per set of partitions.
+    std::map<std::string, std::vector<std::weak_ptr<FeedSlotClaim>>> slot_claims_;
+    std::map<std::string, std::shared_ptr<FeedSlotGroup>, std::less<>> slot_groups_;
+    // Created on the first group attach of this table writer. Generations
+    // from an earlier writer cannot qualify an ACK against this one.
+    std::optional<StoreId> slot_member_incarnation_{};
+    std::uint64_t next_slot_member_generation_ = 1U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
+    std::shared_ptr<std::atomic<std::size_t>> slot_continuation_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<FeedExcessPool> slot_excess_;
+    // What the catalog's last disk sample found for the max_disk_bytes
+    // option (TableCatalog::SampleDisk).
+    std::atomic<bool> disk_limit_reached_{false};
+    std::atomic<std::uint64_t> disk_used_bytes_{0U};
+    std::atomic<std::uint64_t> disk_limit_bytes_{0U};
 };
 
-// The tables of one data directory (docs/STORAGE_FORMAT.md Section 1):
+// A table that refuses its commands until TableCatalog::RecoverTable or a
+// restart recovers it: after a failure that left it out of service, or while
+// its store is fail-closed after a durability failure or its feed cleanup
+// failed.
+struct TableFence {
+    std::string table;
+    std::string reason;
+    // What it served last; std::nullopt when it never served.
+    std::optional<TableInfo> info;
+    // Requested only by metrics, for a table outside the serving catalog.
+    std::optional<Table::ExpiryStatus> expiry{};
+    bool catalog_uncertain = false;
+};
+
+struct CatalogTableView {
+    std::string name{};
+    // Pins the table's metadata and epoch even if its catalog name is retired.
+    std::shared_ptr<Table> table{};
+    bool fenced = false;
+    bool catalog_uncertain = false;
+};
+
+struct CatalogTxnSnapshot {
+    std::string name{};
+    std::shared_ptr<Table> table{};
+    std::unique_ptr<TxnSnapshot> snapshot{};
+    std::exception_ptr unavailable{};
+};
+
+struct CatalogTxnParticipant {
+    std::shared_ptr<Table> table;
+    const TxnSnapshot* snapshot = nullptr;
+};
+
+struct CatalogTxnLease {
+    // The lease releases before its table owner is destroyed.
+    std::shared_ptr<Table> table;
+    Table::Lease lease;
+};
+
+// The tables of one data directory (docs/storage-format/directory-layout.md):
 // `chunkdb.manifest`, the writer lock, and one store per `tables/<name>/`.
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
 // all of them.
 class TableCatalog {
+    friend struct CatalogTxnTestAccess;
+    friend struct ExpiryTestAccess;
   public:
-    // Opens (a writer creates when new) the data directory and every table
-    // in it; a writer that finds no table creates `default`.
+    // Opens the data directory and its existing tables. A writer initializes
+    // a new directory with an empty catalog.
     explicit TableCatalog(CatalogConfig config);
+    TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook);
     ~TableCatalog();
 
     TableCatalog(const TableCatalog&) = delete;
@@ -355,6 +650,11 @@ class TableCatalog {
         return config_.data_dir;
     }
     [[nodiscard]] AccessMode access_mode() const noexcept { return config_.access_mode; }
+    [[nodiscard]] bool allow_multiple_processes() const noexcept { return config_.allow_multiple_processes; }
+    // --feed-buffer-bytes: the default feed budget of tables, and the catalog feed's.
+    [[nodiscard]] std::size_t feed_buffer_bytes() const noexcept { return config_.feed_buffer_bytes; }
+    [[nodiscard]] std::size_t slot_max_bytes() const noexcept { return config_.slot_max_bytes; }
+    [[nodiscard]] const QueryLimits& query_limits() const noexcept { return config_.query_limits; }
     [[nodiscard]] const TableOptions& default_options() const noexcept {
         return config_.default_options;
     }
@@ -364,16 +664,44 @@ class TableCatalog {
 
     // nullptr when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Find(std::string_view name) const;
+    // The serving table whose epoch (store id) is `epoch`, or null.
+    [[nodiscard]] std::shared_ptr<Table> FindByEpoch(const StoreId& epoch) const;
+    // Captures one common directory boundary before the first transaction
+    // statement. Callers hold no table lease. A table without a certified
+    // snapshot contributes its captured error for later authorized use.
+    // An optional callback filters names and reserves their credit before
+    // any snapshot is registered. It runs under the shared directory mutex.
+    [[nodiscard]] std::vector<CatalogTxnSnapshot> CaptureTxnSnapshots(
+        std::chrono::milliseconds max_duration, std::stop_token cancelled = {},
+        const std::function<bool(const std::string&)>& reserve_entry = {});
+    // Admits a statement on its original table. The participant owns the
+    // table for the lifetime of the returned lease.
+    [[nodiscard]] Table::Lease AcquireTxnTable(const CatalogTxnParticipant& participant,
+        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);
+    // Admits a complete original table cohort in epoch order. Callers hold
+    // no table lease and must not re-enter cohort admission while it lives.
+    // An optional snapshot must belong to that exact store owner.
+    [[nodiscard]] std::vector<CatalogTxnLease> AcquireTxnTables(
+        std::span<const CatalogTxnParticipant> participants,
+        std::chrono::milliseconds max_duration, std::stop_token cancelled = {});
     // Sorted by name.
     [[nodiscard]] std::vector<TableInfo> List() const;
+    // Capture the requested name-to-table mapping and fences under one lock.
+    [[nodiscard]] std::vector<CatalogTableView> CatalogTables(std::span<const std::string> names, bool all) const;
     [[nodiscard]] std::size_t TableCount() const;
+    // Local role summary for HELLO, without inspecting individual stores.
+    [[nodiscard]] std::string_view ReplicationRole() const;
+    [[nodiscard]] const ReplicationGroup* replication_group() const noexcept { return replication_group_.get(); }
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
     // Fenced tables, sorted by name: those out of service, which Find does
-    // not return, and those it returns that refuse changes.
-    [[nodiscard]] std::vector<TableFence> Fences() const;
+    // not return, and those it returns that refuse changes. With a time,
+    // include expiry status for tables out of service that had expiry.
+    [[nodiscard]] std::vector<TableFence> Fences(std::optional<std::uint64_t> expiry_now_ms = std::nullopt) const;
     [[nodiscard]] std::optional<TableFence> Fence(std::string_view name) const;
+    // Catalog watches must wait for recovery of any unresolved name change.
+    [[nodiscard]] bool CatalogTopologyUnresolved() const;
     // Runs for one fenced table what opening the catalog runs for each table,
     // while other tables keep serving: waits for the commands running on it
     // and closes its store, removes its interrupted creation and drop
@@ -408,6 +736,8 @@ class TableCatalog {
     void Drop(std::string_view name);
     void Drop(std::string_view name, bool if_exists);
     void Drop(std::string_view name, UserRegistry* users, bool if_exists = false);
+    [[nodiscard]] FeedPosition ApplyCatalog(std::string_view frame);
+    [[nodiscard]] std::optional<FeedPosition> AppliedCatalog();
     // Applies `update` to the table's current options (under the same lock
     // as other table operations, so concurrent changes do not undo each
     // other), persists them and reopens the table; its chunks leave the
@@ -415,6 +745,10 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
+    void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
+        const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+    void DropIndex(std::string_view table, std::string_view name, bool if_exists,
+        const std::function<void(bool)>& refresh = {});
     // Changes the table's columns (docs/design/COLUMNS_DESIGN.md): writes the next
     // schema version, which `change` makes from the current one
     // (AddColumn, DropColumn, RenameColumn of chunkdb/schema.hpp), into the
@@ -444,52 +778,174 @@ class TableCatalog {
     // end leaves the schema as it was: the next open drops the narrowing.
     // Holds the catalog's table operations for the whole check.
     void NarrowColumn(std::string_view name, std::string_view column, ColumnType type);
+    // ALTER COLUMN DROP NULL: makes NULL column `column` refuse NULL after
+    // checking every stored value as NarrowColumn does; writes that would
+    // leave the column NULL are refused while the check lasts, and a NULL
+    // found makes std::invalid_argument name its block.
+    void DropColumnNull(std::string_view name, std::string_view column);
+    // ALTER TABLE ... ADD CHECK: adds the check `check` makes from the
+    // current schema after evaluating it for every stored block as
+    // NarrowColumn checks values; writes that fail it are refused while the
+    // scan lasts, and a block that fails it makes CheckFailedError name it.
+    void AddCheck(std::string_view name, const std::function<CheckConstraint(const TableSchema&)>& check);
+    // ALTER TABLE ... RENAME TO (docs/design/RESTORE_TABLE.md): waits for
+    // running commands and backup pins, makes acknowledged writes durable,
+    // closes the table, renames its directory without replacing anything and
+    // opens it under `new_name` as a new Table; epoch, slots and data stay.
+    // With `users`, the grants on `name` move to `new_name`, a user's
+    // higher right kept where both names have one. After a crash the table
+    // has one of the two names. A failure to make the rename durable fences
+    // both names, a failure to open the renamed table fences `new_name`,
+    // until RecoverTable or a restart. `cancelled` ends the waits.
+    void RenameTable(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled = {});
+    // Runs `change`, a GRANT or REVOKE, inside catalog admission, as DROP
+    // TABLE, RENAME TO and MIGRATE change grants: it sees their grant
+    // changes whole, before or after.
+    void ChangeGrants(const std::function<void()>& change);
 
     void SetMigrationTestHook(MigrationTestHook* hook) noexcept { migration_health_->hook.store(hook, std::memory_order_release); }
     [[nodiscard]] bool Migrate(const MigrationRequest& request, UserRegistry* users);
-    [[nodiscard]] std::vector<MigrationRecord> Migrations() const;
+    // Snapshot listing authorization under the same catalog lock as the ledger.
+    // If can_list returns false, the ledger is not read.
+    [[nodiscard]] std::vector<MigrationRecord> Migrations(const std::function<bool()>& can_list = {}) const;
     [[nodiscard]] const std::shared_ptr<MigrationHealth>& migration_health() const noexcept { return migration_health_; }
 
     // WalBarrier on every table. Every table is attempted; the first
     // failure is rethrown afterwards.
     [[nodiscard]] bool EnableFeature(std::string_view name);
     [[nodiscard]] CatalogFeatureStatus FeatureStatus();
+    [[nodiscard]] bool WriteTagsEnabled() const noexcept { return write_tags_enabled_.load(std::memory_order_acquire); }
     void WalBarrier();
+    // Callers hold no table leases. A multi-table backup drains admitted
+    // leases to capture its common cut before linking the pinned files.
     [[nodiscard]] BackupResult BackupTo(const std::filesystem::path& target, const BackupOptions& options);
+    // The caller holds the catalog until the prepared stream is destroyed.
+    [[nodiscard]] std::unique_ptr<BackupStreamSource> BackupStream(const BackupStreamRequest& request);
+    // Copies one table of a completed backup into a private directory, gives
+    // it a new epoch whose lineage is the backup cut, and publishes it under
+    // request.name with one rename. Crash-atomic like Create: afterwards the
+    // table exists completely or not at all. Throws TableExistsError,
+    // TableFencedError, std::invalid_argument (bad name, no such backed-up
+    // table, features or options the catalog cannot serve, read-only catalog)
+    // or std::runtime_error (damaged or changed backup, I/O, cancellation).
+    TableRestoreResult RestoreTable(const TableRestoreRequest& request);
+    // Publishes a writable successor of a follower at its completed cut.
+    TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled = {});
+    // Allows the caller to prepare its reply before the durable decision.
+    TablePromotionResult PromoteTable(std::string_view name, std::stop_token cancelled,
+        const std::function<void(const TablePromotionResult&)>& before_publish);
+    // Exchanges the names of two served tables with one atomic directory
+    // exchange (docs/design/RESTORE_TABLE.md). Waits for running commands and
+    // backup pins on both, makes their acknowledged writes durable, closes
+    // them, exchanges the directories and opens each under its new name as a
+    // new Table; epochs, slots and data move with the directories. After a
+    // crash both names are exchanged or neither is. Where no atomic exchange
+    // exists the tables serve again unchanged and std::runtime_error is
+    // thrown. A failure after the exchange fences the affected names until
+    // RecoverTable or a restart. `cancelled` ends the waits.
+    void SwapTables(std::string_view first, std::string_view second, std::stop_token cancelled = {});
     void SetBackupHookForTests(BackupTestHook* hook) noexcept { backup_hook_.store(hook, std::memory_order_release); }
+    // std::nullopt without WAL archiving.
+    [[nodiscard]] std::optional<WalArchiveStatus> ArchiveStatus() const;
+    [[nodiscard]] WalArchiveUsage SampledWalArchiveUsage(const StoreId& epoch) const;
+    // Runs one archive pass now, as the archiver does every interval, and
+    // rethrows its failure.
+    void RunArchivePass();
+
+    // Throws DiskFullError while the data directory's file system has fewer
+    // than min_free_disk_bytes available, or while `table`, when given, has
+    // reached its max_disk_bytes option, as the last disk sample found. A
+    // single atomic load while neither holds for any table.
+    void RequireDiskRoom(const Table* table = nullptr) const {
+        if (disk_refusals_.load(std::memory_order_relaxed) != 0U) [[unlikely]] RefuseDiskWrite(table);
+    }
+    // Samples free space and the files of tables with max_disk_bytes now; a
+    // writer also does so every disk_check_interval.
+    void SampleDisk();
+    // Starts file gauge collection on the first metrics request.
+    void StartTableStatsSampler();
+    // Replaces the free-space query of later samples; std::nullopt reads as
+    // a failed query.
+    void SetDiskSpaceProbeForTests(
+        std::function<std::optional<std::uint64_t>(const std::filesystem::path&)> probe);
 
   private:
+    // RequireDiskRoom once some refusal holds.
+    void RefuseDiskWrite(const Table* table) const;
+    // Asks the sampler for a sample now, after a change of max_disk_bytes.
+    void WakeDiskSampler();
+    void RunDiskSampler(std::stop_token stop);
+    void RunTableStatsSampler(std::stop_token stop);
+    void SampleTableFiles(std::stop_token stop, const std::function<void()>& between_batches = {});
+    friend struct TableStatsTestAccess;
+    friend class WalArchiver;
     [[nodiscard]] std::filesystem::path TablesDir() const;
+    struct StreamPreparation;
+    [[nodiscard]] BackupResult CreateBackup(const std::filesystem::path& target, const BackupOptions& options,
+        StreamPreparation* stream);
+    friend struct WalArchiveTestAccess;
     friend struct BackupTestAccess;
+    friend struct CatalogApplyTestAccess;
     friend struct FeatureActivationTestAccess;
     [[nodiscard]] std::filesystem::path StagingDir() const;
     [[nodiscard]] std::filesystem::path DroppedDir() const;
     void OpenDataDirManifest();
+    std::unique_ptr<ReplicationGroup> replication_group_{};
     // Raises the data directory's version floor (chunkdb.manifest) durably.
     void RaiseVersionFloor(std::uint64_t floor);
-    // Every interrupted operation, or only those of `table`.
+    // Records the version floor as the name floor of the ordinary table in `dir`
+    // (ChunkStore::ReportedVersion) durably, when it is higher, before the
+    // table takes a name another table may have held. On failure, uncertain
+    // records whether the replacement became visible without a confirmed sync.
+    void RecordNameFloor(const std::filesystem::path& dir, bool* uncertain = nullptr);
+    // Cleans interrupted operations, optionally for one table, and preserves
+    // staging directories registered by running restores and migrations.
     void RemoveInterruptedOperations(std::string_view table = {});
     void OpenExistingTables();
     struct FoundTable;
-    // Reads a table directory to open; a writer drops an interrupted narrowing.
+    // Reads a table directory to open without changing it; a writer drops an
+    // interrupted narrowing or ADD CHECK from the manifest it returns.
     [[nodiscard]] FoundTable ReadTableToOpen(const std::string& name, const std::filesystem::path& dir);
+    // Publishes the manifest without the dropped narrowing or ADD CHECK, once
+    // every check that could refuse the open has passed.
+    void PublishDroppedPending(const FoundTable& table);
     [[nodiscard]] std::shared_ptr<Table> OpenFoundTable(FoundTable& table);
     // Throws as opening does for a table directory without its manifest.
     [[nodiscard]] StoreManifest ReadOpenableManifest(const std::filesystem::path& dir) const;
+    [[nodiscard]] FeatureFlags NewTableFeatures(FeatureFlags directory_features,
+        const TableOptions& options, bool follower = false) const;
     // Throws std::invalid_argument when opening would refuse the stored options.
     void RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const;
+    void RequireRecoverableOptions(const std::string& name, const TableOptions& options) const;
     [[nodiscard]] std::shared_ptr<ChunkStore> OpenStore(
         const std::string& name,
         const std::filesystem::path& dir,
         const GeometryConfig& geometry,
         std::uint32_t geometry_fields,
-        const TableOptions& options);
+        const TableOptions& options,
+        std::shared_ptr<const CommitOwnerContext> owner_admission = {},
+        std::optional<std::uint64_t> admitted_version_floor = {});
     // " --flag value (table 'name' stores value)" for every option named in
     // default_option_fields that differs from `stored`; empty when none.
     [[nodiscard]] std::string OptionFlagMismatches(
         const std::string& name,
         const TableOptions& stored) const;
     void RequireWritable(const char* operation) const;
+    void LoadAppliedCatalog();  // Under catalog_apply_mutex_.
+    [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockTopologyShared(std::stop_token cancelled);
+    // Inner entry points hold either shared topology admission or APPLY's
+    // exclusive admission, before feature, backup, table and catalog locks.
+    std::shared_ptr<Table> CreateAdmitted(std::string_view name, const std::function<TableDefinition()>& definition,
+        bool if_not_exists);
+    void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch);
+    void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
+        std::optional<StoreId> follower_epoch);
+    void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
+        std::optional<std::pair<StoreId, StoreId>> follower_epochs);
+    void SyncCatalogNamespace() const;
+    // Migrate for a request with steps after it: every step of one table is
+    // applied under one migration decision, or none is.
+    [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
     // reopens it with `options`. Before the manifest is replaced a failure
@@ -502,33 +958,71 @@ class TableCatalog {
         const TableOptions& options,
         const std::function<void(StoreManifest*)>& change,
         const char* dir_sync_failpoint,
-        const std::optional<TableSchema>& chunk_schema = std::nullopt);
+        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr);
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps
     // writes from adding values that do not fit meanwhile. Returns the first
     // value that does not fit the narrower type.
     [[nodiscard]] std::optional<std::string> ScanNarrowing(Table& table);
+    // Records the check `start` makes, scans with ScanNarrowing and ends it
+    // with `finish`, or drops it and throws std::invalid_argument with
+    // `refusal` of the first value that fails (NarrowColumn, DropColumnNull).
+    void CheckColumnValues(std::string_view name, const std::function<TableSchema(const TableSchema&)>& start,
+        const std::function<TableSchema(const TableSchema&)>& finish,
+        const std::function<std::string(const std::string&)>& refusal);
     // Ends a narrowing check with `change` under the table's DDL lock. When
     // the manifest cannot be rewritten and the table still serves the
     // narrowing, the failure is logged and the table is fenced, so that
     // RecoverTable or a restart drops the narrowing; the failure is rethrown.
     void EndNarrowing(Table& table, const TableOptions& options, const std::function<void(StoreManifest*)>& change);
     // Moves `dir` out of `tables/` into `.chunkdb.dropped/` and syncs both.
-    void MoveToDropped(const std::filesystem::path& dir, const std::string& name);
+    // `operation` names the moved directory (a new name when empty); with
+    // `remove_tree` false the caller removes it.
+    void MoveToDropped(const std::filesystem::path& dir, const std::string& name, const std::string& operation = {},
+        bool remove_tree = true);
+    // The grant change of a DROP TABLE or RENAME TO, journaled before the
+    // directory move that commits it (docs/storage-format/named-migrations.md, pending
+    // migration decision version 2).
+    struct GrantJournal;
+    // Under operations_mutex_: locks `users` when present and returns the journal
+    // of the change `change` makes to the grants in their file for moving `table`
+    // to `.chunkdb.dropped/<operation>`, or with `rename` to
+    // `tables/<operation>`; nullptr, and nothing locked, when there is no
+    // users file or change returns false after leaving the grants unchanged.
+    [[nodiscard]] std::shared_ptr<GrantJournal> PrepareGrantJournal(UserRegistry* users, const Table& table, bool rename,
+        const std::string& operation, const std::function<bool(Users&)>& change);
+    // Writes the journal before the move; a failure removes it and rethrows.
+    void WriteGrantJournal(GrantJournal& journal);
+    // After a move that did not happen: removes the journal. A failure
+    // fences the catalog until a restart removes it.
+    void DiscardGrantJournal(GrantJournal& journal) noexcept;
+    // After the move is durable: publishes the users when present and writes their file.
+    // A failure fences the catalog until a restart completes the journal.
+    void CompleteGrantJournal(GrantJournal& journal);
     void RemoveDroppedTree(const std::filesystem::path& dropped) noexcept;
     // Ends an exclusive section with the table out of service: removed from
     // the catalog and gone for every connection holding it.
-    void RetireTable(Table& table, const TableOptions& options);
+    void RetireTable(Table& table, const TableOptions& options, FeedEndCause cause);
     struct Fenced {
         // nullptr for a table that never served.
         std::shared_ptr<Table> table;
         const char* reason = nullptr;
+        // The epoch on disk under this name, which can differ from table
+        // after a swap. A rename can leave a fence with no directory.
+        std::optional<StoreId> epoch{};
+        // A guarded promotion can still publish this successor.
+        std::optional<StoreId> pending_epoch{};
+        bool topology_unresolved = false;
     };
     using FenceNode = std::map<std::string, Fenced, std::less<>>::node_type;
     // Made before the step that may fail, so that fencing does not allocate.
-    [[nodiscard]] static FenceNode PrepareFence(std::shared_ptr<Table> table, const std::string& name, const char* reason);
+    [[nodiscard]] static FenceNode PrepareFence(std::shared_ptr<Table> table, const std::string& name, const char* reason,
+        std::optional<StoreId> epoch = std::nullopt);
+    // Called under catalog operations admission, before publishing a table.
+    void RequireUnusedEpoch(const StoreId& epoch, std::string_view except = {}) const;
     // RetireTable, with the table's name fenced until RecoverTable.
     void FenceTable(Table& table, const TableOptions& options, FenceNode fence);
+    [[nodiscard]] static std::string FencedMessage(std::string_view table, std::string_view reason);
     void ThrowIfFenced(std::string_view name) const;
     using ServedNode = std::map<std::string, std::shared_ptr<Table>, std::less<>>::node_type;
     [[nodiscard]] static ServedNode PrepareServed(const std::string& name);
@@ -536,11 +1030,25 @@ class TableCatalog {
     CatalogConfig config_;
     std::shared_ptr<StoreResources> resources_;
     std::unique_ptr<ProcessLock> process_lock_;
+    // Shared writer admission excludes exclusive recovery without authorizing it.
+    std::unique_ptr<ProcessLock> shared_process_lock_;
+    std::unique_ptr<ProcessLock> replication_serving_lease_;
+    std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
     // Serializes Create, Drop and SetOptions.
-    mutable std::mutex operations_mutex_;
-    std::mutex backup_mutex_;
+    mutable Table::DdlMutex operations_mutex_;
+    // Topology operations otherwise retain their existing admission order.
+    BackupMaintenanceGate topology_gate_;
+    // Only APPLY CATALOG and position queries use the upstream position.
+    Table::DdlMutex catalog_apply_mutex_;
+    bool applied_catalog_loaded_ = false;
+    std::optional<FeedPosition> applied_catalog_{};
+    [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
+    [[nodiscard]] std::unique_lock<BackupMaintenanceGate> LockFeatureMetadata();
+    // The stream's staging lease can finish on a different thread from the cut.
+    std::atomic_flag backup_active_{};
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
+    std::atomic<bool> write_tags_enabled_{false};
     // Named schema operations cannot straddle backup metadata capture.
     // Ordinary table DDL retains its per-table admission. Copying holds no gate.
     BackupMaintenanceGate backup_metadata_gate_;
@@ -549,11 +1057,46 @@ class TableCatalog {
     // The data directory's version floor (see DataDirVersionFloor); changed
     // under operations_mutex_.
     std::uint64_t version_floor_ = 0;
-    mutable std::shared_mutex tables_mutex_;
+    // Seed reopened stores before any lease can issue a commit time.
+    std::atomic<std::uint64_t> archive_time_floor_ms_{0U};
+    // Staging directory names of running restores and migration creates, which
+    // RECOVER TABLE leaves alone; changed under operations_mutex_.
+    std::set<std::string, std::less<>> active_staging_;
+    // Successor epochs reserved through promotion replay under operations_mutex_.
+    std::set<StoreId> opening_promotion_epochs_;
+    mutable detail::CheckedSharedMutex tables_mutex_ = detail::MakeCheckedSharedMutex("TableCatalog::tables_mutex_");
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables_;
     // Out of service until RecoverTable; disjoint from tables_, which
     // tables_mutex_ guards with it.
     std::map<std::string, Fenced, std::less<>> fenced_;
+
+    // Every expiry_interval, requests an expiry sweep of each served table
+    // (table_expiry.cpp).
+    void StartExpiryTicker();
+    void StopExpiryTicker() noexcept;
+    std::mutex expiry_ticker_mutex_;
+    std::condition_variable_any expiry_ticker_cv_;
+    std::jthread expiry_ticker_;
+
+    // The free-disk floor and max_disk_bytes, as SampleDisk last found them.
+    // disk_refusals_ counts what refuses writes: the floor and each table at
+    // its limit. Written by SampleDisk under disk_sample_mutex_.
+    std::atomic<std::uint32_t> disk_refusals_{0U};
+    std::atomic<bool> disk_floor_reached_{false};
+    std::atomic<std::uint64_t> disk_available_bytes_{0U};
+    std::mutex disk_sample_mutex_;
+    std::function<std::optional<std::uint64_t>(const std::filesystem::path&)> disk_space_probe_;
+    bool disk_probe_failure_logged_ = false;
+    std::mutex disk_sampler_mutex_;
+    std::condition_variable_any disk_sampler_cv_;
+    bool disk_sample_requested_ = false;
+    // Stops before the catalog closes any store.
+    std::jthread disk_sampler_;
+    // The final pass runs after expiry has stopped and before stores close.
+    std::unique_ptr<WalArchiver> archiver_;
+    std::mutex table_stats_sampler_mutex_;
+    bool table_stats_sampler_started_ = false;
+    std::jthread table_stats_sampler_;
 };
 
 }  // namespace chunkdb

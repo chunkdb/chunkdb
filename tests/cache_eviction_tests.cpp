@@ -75,6 +75,41 @@ std::size_t EvictionLowerWatermark(std::size_t max_loaded_chunks) {
     return max_loaded_chunks - hysteresis;
 }
 
+void TestWarmPointReadTouchesEvictionCandidate() {
+    const auto data_dir = TempDataDir();
+    chunkdb::StoreConfig config;
+    config.data_dir = data_dir;
+    config.geometry = {.large_chunk_width_chunks = 1, .large_chunk_height_chunks = 1,
+        .chunk_width_blocks = 1, .chunk_height_blocks = 1, .block_bits = 4};
+    config.max_loaded_chunks = 2;
+    config.checkpoint_update_interval = 10'000;
+    config.checkpoint_wal_bytes = 10'000'000;
+    config.wal_group_commit_updates = 10'000;
+
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1010");
+        store.SetBlockBits(1, 0, "0101");
+        const auto before = store.RuntimeStats();
+        constexpr auto pause = chunkdb::CachePausePoint::kEvictionBeforeRemoval;
+        store.ArmCachePauseForTests(pause, {0, 0});
+        auto evictor = std::async(std::launch::async, [&] { store.SetBlockBits(2, 0, "1110"); });
+        assert(store.WaitForCachePauseForTests(pause));
+        assert(store.GetBlockBits(0, 0) == "1010");
+        assert(store.RuntimeStats().unique_loaded_chunks == before.unique_loaded_chunks + 1U);
+        store.ResumeCachePauseForTests(pause);
+        evictor.get();
+
+        // The warm read invalidated the victim's recorded tick. A refill
+        // may offer it again with its new tick before the pass ends.
+        assert(store.RuntimeStats().eviction_recency_skips > before.eviction_recency_skips);
+        assert(!store.IsChunkLoadedForTests(1, 0));
+        assert(store.GetBlockBits(1, 0) == "0101");
+        assert(store.DuplicateChunkInstancesForTests() == 0U);
+    }
+    assert(RemoveAllWithRetry(data_dir));
+}
+
 // A transient failure in an eviction-driven WAL flush must remain a survivable
 // per-operation error: the store must keep serving reads and writes afterward,
 // not permanently fail-close (the audit found an eviction flush error could
@@ -95,6 +130,7 @@ void TestEvictionFlushFailureKeepsStoreServing() {
         .durability_mode = chunkdb::DurabilityMode::kRelaxed,
         .checkpoint_update_interval = 10'000,
         .checkpoint_wal_bytes = 10'000'000,
+        .wal_group_commit_updates = 10'000,
         .max_loaded_chunks = 2,
         .allow_multiple_processes = false,
     };
@@ -117,17 +153,13 @@ void TestEvictionFlushFailureKeepsStoreServing() {
             for (int i = 2; i < 8; ++i) {
                 store.SetBlockBits(i * 4, 0, "1010");
             }
-        } catch (const std::exception&) {
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()).starts_with("injected WAL open failure: "));
             observed_failure = true;
         }
-#ifdef _WIN32
-        _putenv_s("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE", "");
-#else
-        unsetenv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
-#endif
-        // The failpoint is one-shot; whether or not it surfaced on this exact
-        // write, the store must still accept new writes and reads.
-        (void)observed_failure;
+        const char* left = std::getenv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
+        assert(left == nullptr || left[0] == '\0');
+        assert(observed_failure);
         store.SetBlockBits(100, 0, "1010");
         assert(store.GetBlockBits(100, 0) == "1010");
         store.SetBlockBits(0, 0, "0101");
@@ -563,7 +595,49 @@ void TestRetainedIdentitiesWithInstanceRegistry() {
 
 }  // namespace
 
+// A chunk load looks up the directory its image and WAL share, and the two
+// files only when that directory exists: the first load of a chunk in a
+// large chunk nothing was written to costs one lookup.
+void TestChunkLoadLooksUpFilesOnlyInAnExistingDirectory() {
+    const auto data_dir = TempDataDir();
+    const chunkdb::StoreConfig config{
+        .geometry = {
+            .large_chunk_width_chunks = 2,
+            .large_chunk_height_chunks = 2,
+            .chunk_width_blocks = 4,
+            .chunk_height_blocks = 4,
+            .block_bits = 4,
+        },
+        .data_dir = data_dir,
+        .durability_mode = chunkdb::DurabilityMode::kRelaxed,
+        .checkpoint_update_interval = 10'000,
+        .checkpoint_wal_bytes = 10'000'000,
+        .wal_group_commit_updates = 1,
+        .allow_multiple_processes = false,
+    };
+    {
+        chunkdb::ChunkStore store(config);
+        auto probes = store.ChunkFileProbeCountForTests();
+        // Chunk (0,0) of large chunk (0,0), which has no directory yet.
+        assert(store.GetBlockBits(0, 0) == "0000");
+        assert(store.ChunkFileProbeCountForTests() == probes + 1U);
+        // Its WAL creates the directory; a sibling's load then looks up the
+        // directory, its image and its WAL.
+        store.SetBlockBits(0, 0, "1010");
+        probes = store.ChunkFileProbeCountForTests();
+        assert(store.GetBlockBits(4, 0) == "0000");
+        assert(store.ChunkFileProbeCountForTests() == probes + 3U);
+    }
+    {
+        chunkdb::ChunkStore reopened(config);
+        assert(reopened.GetBlockBits(0, 0) == "1010");
+    }
+    assert(RemoveAllWithRetry(data_dir));
+}
+
 int main() {
+    TestWarmPointReadTouchesEvictionCandidate();
+    TestChunkLoadLooksUpFilesOnlyInAnExistingDirectory();
     TestChunkInstanceRegistryHoldsOnlyLiveInstances();
     TestRetainedIdentitiesWithInstanceRegistry();
     TestNoCacheReadAfterEvictionWithConcurrentCheckpoint();

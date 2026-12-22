@@ -4,13 +4,18 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <string_view>
 #include <vector>
 
 #include "chunk_store_internal.hpp"
+#include "commit_group_identity.hpp"
+#include "native_file_path.hpp"
 
 namespace chunkdb {
+
+struct FeedMessage;
 
 // Destructive trims preserve hard-linked snapshot readers by replacing the
 // live inode. The replacement file is synced before rename in every mode;
@@ -18,7 +23,7 @@ namespace chunkdb {
 [[nodiscard]] bool ResizeWalPreservingLinks(const std::filesystem::path& path, std::uint64_t size, bool durable);
 
 [[nodiscard]] std::system_error BuildWalOpenError(
-    const std::filesystem::path& path,
+    NativeFilePath path,
     int err);
 // Stages one mutation as a WAL frame at the end of `batch`. Construct (with
 // the mutation's tag, if any), append every changed span, then Finish() with
@@ -28,13 +33,21 @@ namespace chunkdb {
 class WalFrameBuilder {
   public:
     // `schema_version` is the version the records are laid out by; above 1
-    // it is written as the frame's SCHEMA TLV.
+    // it is written as the frame's SCHEMA TLV. A non-null `message` is
+    // written as its MESSAGE TLV; the caller has checked the table's
+    // `messages` feature. A non-null `write_tag` is written as WRITE_TAG;
+    // the caller has checked the table's `write_tags` feature.
     WalFrameBuilder(
         std::vector<std::uint8_t>* batch,
         std::uint64_t schema_version,
         const std::vector<std::uint8_t>& tag = {},
         std::optional<std::string_view> user = std::nullopt,
-        bool gc = false);
+        bool gc = false,
+        const FeedMessage* message = nullptr,
+        const std::string* write_tag = nullptr);
+    WalFrameBuilder(std::vector<std::uint8_t>* batch, std::uint64_t schema_version,
+        const std::vector<std::uint8_t>& tag, std::optional<std::string_view> user,
+        bool gc, const WalGroupRef& group);
 
     // Makes room for records of `record_bytes` together and the frame
     // trailer, so a frame whose size is known is staged without growing

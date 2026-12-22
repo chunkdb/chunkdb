@@ -1,0 +1,3 @@
+- Preserve final feed controls sent before a plain TCP half-close. (#130)
+- Keep live Windows processes from being mistaken for stale writer sessions. (#130)
+- Let later metrics scrapes start the table file sampler after a failed startup. (#130)

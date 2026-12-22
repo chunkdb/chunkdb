@@ -1,0 +1,3 @@
+- Verify live commit-group observation dependencies against certified journal decisions and the selected owner tree with one forward dependency replay per required coordinate. (#136)
+- Admit the selected transaction counter and verify live changed peers across managed tables when every nonzero transaction ID is within its reservation. (#136)
+- Verify each selected checkpoint artifact and require an exact checkpoint link for every nonzero member of a complete-coverage group. (#136)

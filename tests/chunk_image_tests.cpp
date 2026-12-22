@@ -1,4 +1,4 @@
-// The 2.0 chunk image (docs/STORAGE_FORMAT.md Section 3): a header with a
+// The 2.0 chunk image (docs/storage-format/checkpoint-images.md): a header with a
 // section directory, sections that may be zrle-compressed, and strict
 // validation of everything a reader relies on.
 

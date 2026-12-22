@@ -1,12 +1,15 @@
 #include <array>
-#include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
-#include <stdexcept>
+#include <utility>
 
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -14,12 +17,12 @@
 
 #ifndef _WIN32
 #include <csignal>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
-// Everything here serves the fork/SIGKILL scenario, which has no Windows
-// equivalent; main() returns early there.
+// Everything here serves the fork/SIGKILL scenario, which is skipped on Windows.
 #ifndef _WIN32
 namespace {
 
@@ -71,35 +74,52 @@ chunkdb::StoreConfig BuildConfig(
     };
 }
 
-#ifndef _WIN32
+constexpr std::size_t kAcknowledgedWrites = 64U;
+constexpr std::array<const char*, 4> kBlockValues{{
+    "11110000", "00001111", "10101010", "01010101",
+}};
+
+// Fill one 4x4 chunk before moving to the next. No later write can replace
+// an acknowledged block while the parent is preparing to kill the child.
+std::pair<std::int64_t, std::int64_t> BlockForWrite(std::size_t i) {
+    return {static_cast<std::int64_t>(i / 16U * 4U + i % 4U), static_cast<std::int64_t>(i / 4U % 4U)};
+}
+
 [[noreturn]] void ChildLoop(
     const std::filesystem::path& data_dir,
-    chunkdb::DurabilityMode mode) {
+    chunkdb::DurabilityMode mode,
+    int acknowledgements) {
     chunkdb::ChunkStore store(BuildConfig(data_dir, mode));
 
-    constexpr std::array<std::pair<int, int>, 4> coords{{
-        {0, 0},
-        {1, 0},
-        {0, 1},
-        {1, 1},
-    }};
-    constexpr std::array<const char*, 4> bits{{
-        "11110000",
-        "00001111",
-        "10101010",
-        "01010101",
-    }};
-
-    std::uint64_t i = 0;
-    while (true) {
-        const auto coord = coords[static_cast<std::size_t>(i % coords.size())];
-        const auto value = bits[static_cast<std::size_t>(i % bits.size())];
-        store.SetBlockBits(coord.first, coord.second, value);
-        ++i;
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    for (std::size_t i = 0;; ++i) {
+        const auto [x, y] = BlockForWrite(i);
+        store.SetBlockBits(x, y, kBlockValues[i % kBlockValues.size()]);
+        if (i < kAcknowledgedWrites) {
+            constexpr char ack = '1';
+            if (::write(acknowledgements, &ack, 1) != 1) _exit(126);
+            if (i + 1U == kAcknowledgedWrites) ::close(acknowledgements);
+        }
     }
 }
-#endif
+
+bool ReadAcknowledgements(int fd) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::array<char, kAcknowledgedWrites> acks{};
+    std::size_t received = 0;
+    while (received < acks.size()) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) return false;
+        pollfd source{.fd = fd, .events = POLLIN, .revents = 0};
+        const int ready = ::poll(&source, 1, static_cast<int>(remaining.count()));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return false;
+        const auto bytes = ::read(fd, acks.data() + received, acks.size() - received);
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes <= 0) return false;
+        received += static_cast<std::size_t>(bytes);
+    }
+    return true;
+}
 
 // Two tables with different geometry share a cache budget far below what
 // the writes touch, so chunks of both are evicted for each other, while a
@@ -213,29 +233,9 @@ void ValidateRecoveredWritable(
     chunkdb::DurabilityMode mode) {
     chunkdb::ChunkStore recovered(BuildConfig(data_dir, mode));
 
-    constexpr std::array<const char*, 5> allowed{{
-        "00000000",
-        "11110000",
-        "00001111",
-        "10101010",
-        "01010101",
-    }};
-
-    for (const auto& [x, y] : std::array<std::pair<int, int>, 4>{{
-             {0, 0},
-             {1, 0},
-             {0, 1},
-             {1, 1},
-         }}) {
-        const std::string observed = recovered.GetBlockBits(x, y);
-        bool accepted = false;
-        for (const auto* bits : allowed) {
-            if (observed == bits) {
-                accepted = true;
-                break;
-            }
-        }
-        assert(accepted);
+    for (std::size_t i = 0; i < kAcknowledgedWrites; ++i) {
+        const auto [x, y] = BlockForWrite(i);
+        assert(recovered.GetBlockBits(x, y) == kBlockValues[i % kBlockValues.size()]);
     }
 
     recovered.SetBlockBits(0, 0, "11001100");
@@ -251,10 +251,10 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     (void)argc;
     (void)argv;
-    return 0;
+    return 77;
 #else
-    if (argc == 4 && std::string(argv[1]) == "--child") {
-        ChildLoop(argv[2], ParseModeArg(argv[3]));
+    if (argc == 5 && std::string(argv[1]) == "--child") {
+        ChildLoop(argv[2], ParseModeArg(argv[3]), std::stoi(argv[4]));
     }
     if (argc == 3 && std::string(argv[1]) == "--tables-child") {
         ChildTablesLoop(argv[2]);
@@ -262,21 +262,32 @@ int main(int argc, char** argv) {
 
     for (const auto mode : {chunkdb::DurabilityMode::kFsyncWal, chunkdb::DurabilityMode::kFsyncCheckpoint}) {
         const auto data_dir = TempDataDir(ModeName(mode));
+        int acks[2];
+        assert(::pipe(acks) == 0);
+        const auto write_fd = std::to_string(acks[1]);
 
         const pid_t child = fork();
         assert(child >= 0);
 
         if (child == 0) {
-            execl(argv[0], argv[0], "--child", data_dir.c_str(), ModeName(mode), nullptr);
+            ::close(acks[0]);
+            execl(argv[0], argv[0], "--child", data_dir.c_str(), ModeName(mode), write_fd.c_str(), nullptr);
             _exit(127);
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        kill(child, SIGKILL);
+        ::close(acks[1]);
+        const bool acknowledged = ReadAcknowledgements(acks[0]);
+        const int killed = ::kill(child, SIGKILL);
+        assert(killed == 0 || errno == ESRCH);
+        ::close(acks[0]);
 
         int status = 0;
-        waitpid(child, &status, 0);
-        assert(WIFSIGNALED(status));
+        pid_t waited;
+        do {
+            waited = ::waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        assert(acknowledged);
+        assert(waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 
         ValidateRecoveredWritable(data_dir, mode);
         std::filesystem::remove_all(data_dir);

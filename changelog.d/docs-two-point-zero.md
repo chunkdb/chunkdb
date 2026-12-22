@@ -1,0 +1,1 @@
+- Document chunkdb 2.0, including wide-block upgrades, protocol and storage compatibility, replication limits and release benchmark methods. (#68)

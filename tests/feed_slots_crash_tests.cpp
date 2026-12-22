@@ -3,17 +3,24 @@
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <iostream>
 #include <map>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -21,10 +28,12 @@
 #include <unistd.h>
 #endif
 
+#include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
+#include "wal_replay.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -38,6 +47,13 @@ constexpr std::array<const char*, 4U> kPoints{
     "CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_RENAME_ONCE"};
 constexpr std::array<DurabilityMode, 3U> kModes{
     DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint};
+const FeedMessage kTransactionMessage{"orders.paid", std::string("\0\xff", 2U)};
+const std::string kTransactionTag("txn\0tag", 7U);
+
+// A crash before or after a slot record replace (docs/design/SLOT_PARTITIONS.md).
+constexpr std::array<const char*, 2U> kRecordPoints{
+    "CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_BEFORE_REPLACE_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_SLOT_RECORDS_AFTER_REPLACE_ONCE"};
 
 CatalogConfig CrashConfig(const std::filesystem::path& path, DurabilityMode mode) {
     auto config = Config(path);
@@ -59,6 +75,31 @@ std::wstring QuoteArgument(const std::wstring& argument) {
     }
     quoted.append(slashes * 2U, L'\\');
     return quoted + L'"';
+}
+
+// What a child that missed its deadline was doing: its live threads and the
+// CPU time it used, so a log tells a waiting child from a busy one.
+std::string ChildState(const PROCESS_INFORMATION& child) {
+    std::string state = " threads=";
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0U);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        state += "unknown";
+    } else {
+        std::size_t threads = 0U;
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        for (auto more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry))
+            if (entry.th32OwnerProcessID == child.dwProcessId) ++threads;
+        (void)CloseHandle(snapshot);
+        state += std::to_string(threads);
+    }
+    FILETIME created{}, exited{}, kernel{}, user{};
+    const auto ms = [](const FILETIME& time) {
+        return ((static_cast<std::uint64_t>(time.dwHighDateTime) << 32U) | time.dwLowDateTime) / 10000U;
+    };
+    if (GetProcessTimes(child.hProcess, &created, &exited, &kernel, &user))
+        state += " user_ms=" + std::to_string(ms(user)) + " kernel_ms=" + std::to_string(ms(kernel));
+    return state;
 }
 #endif
 
@@ -88,13 +129,14 @@ int RunChild(const std::string& executable, const std::vector<std::string>& argu
     const auto result = WaitForSingleObject(child.hProcess, static_cast<DWORD>(timeout.count()));
     if (result != WAIT_OBJECT_0) {
         const auto error = GetLastError();
+        const auto state = ChildState(child);
         if (!TerminateProcess(child.hProcess, 124U))
             throw std::runtime_error("cannot terminate child pid=" + std::to_string(child.dwProcessId) + " " + context);
         if (WaitForSingleObject(child.hProcess, 5000U) != WAIT_OBJECT_0)
             throw std::runtime_error("child termination did not complete pid=" + std::to_string(child.dwProcessId) + " " + context);
         throw std::runtime_error("child " + std::string(result == WAIT_TIMEOUT ? "deadline exceeded" : "wait failed") +
             " pid=" + std::to_string(child.dwProcessId) + " timeout_ms=" + std::to_string(timeout.count()) +
-            " " + context + " error=" + std::to_string(error));
+            " " + context + " error=" + std::to_string(error) + state);
     }
     DWORD exit_code = 0U;
     if (!GetExitCodeProcess(child.hProcess, &exit_code))
@@ -145,6 +187,60 @@ void ChildDeadline(const std::string& executable) {
     std::cout << "child deadline and cleanup passed\n" << std::flush;
 }
 
+// A crash point is often reached while other threads run, as the feed sender
+// and slot worker do after a WAL flush. The exit must not wait for a lock one
+// of them holds: these threads keep taking a mutex, a condition variable, the
+// C runtime file and stdout locks and the heap until the process ends.
+[[noreturn]] void ExitWhileBusy(const std::filesystem::path& file) {
+    std::mutex mutex;
+    std::condition_variable changed, ready;
+    std::size_t started = 0U;
+    const auto running = [&](bool& counted) {
+        if (counted) return;
+        counted = true;
+        { std::lock_guard lock(mutex); ++started; }
+        ready.notify_all();
+    };
+    std::vector<std::thread> threads;
+    threads.emplace_back([&] {
+        for (bool counted = false;; running(counted)) { { std::lock_guard lock(mutex); } changed.notify_all(); }
+    });
+    threads.emplace_back([&] {
+        for (bool counted = false;; running(counted)) {
+            std::unique_lock lock(mutex);
+            (void)changed.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    });
+    threads.emplace_back([&] {
+        for (bool counted = false;; running(counted))
+            std::ofstream(file, std::ios::binary | std::ios::trunc) << std::string(4096U, 'x');
+    });
+    threads.emplace_back([&] {
+        for (bool counted = false;; running(counted)) {
+            (void)std::fflush(stdout);
+            std::vector<std::uint8_t> bytes(65536U, 1U);
+            (void)bytes;
+        }
+    });
+    {
+        std::unique_lock lock(mutex);
+        ready.wait(lock, [&] { return started == threads.size(); });
+    }
+    std::cout << "busy child exits" << '\n';  // Left in the stdout buffer an orderly exit would flush.
+    ExitAbruptly(kCrashExit);
+}
+
+void ExitWhileBusyEnds(const std::string& executable) {
+    test::ScopedTempDir directory("chunkdb-feed-slot-busy-exit");
+    for (int run = 0; run < 20; ++run) {
+        const auto code = RunChild(executable, {"--exit-busy", (directory.path() / "busy").string()},
+                                   std::chrono::seconds(10));
+        if (code != kCrashExit)
+            throw std::runtime_error("busy crash exit returned " + std::to_string(code) + " run=" + std::to_string(run));
+    }
+    std::cout << "abrupt exit with busy threads passed\n" << std::flush;
+}
+
 int Crash(const std::filesystem::path& path, DurabilityMode mode, const char* point, bool empty) {
     TableCatalog catalog(CrashConfig(path, mode));
     auto table = catalog.Find("default");
@@ -160,11 +256,132 @@ int Crash(const std::filesystem::path& path, DurabilityMode mode, const char* po
     return 3;  // Reaching here means the claimed crash point was not reached.
 }
 
+int CrashPublishingTransaction(const std::filesystem::path& path, DurabilityMode mode, const char* point) {
+    TableCatalog catalog(CrashConfig(path, mode));
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    auto snapshot = store.BeginTxnSnapshot(txn_test::kTxnDuration);
+    auto first = store.ReadChunkStateAt(*snapshot, 0, 0);
+    auto second = store.ReadChunkStateAt(*snapshot, 1, 0);
+    txn_test::SetCounter(&first, 11U);
+    txn_test::SetCounter(&second, 22U);
+    ScopedWriteMetadata publishing(WriteMetadata{.message = &kTransactionMessage, .tag = &kTransactionTag});
+    txn_test::ScopedEnv armed(point, "1");
+    (void)store.CommitTransaction(*snapshot, {}, {{{0, 0}, std::move(first)}, {{1, 0}, std::move(second)}});
+    return 3;
+}
+
+// The child's step that replaces the records: creating a partitioned slot,
+// or flushing an ACK of partitions 1 and 3.
+int PartitionCrash(const std::filesystem::path& path, const char* point, std::string_view step) {
+    TableCatalog catalog(CrashConfig(path, DurabilityMode::kFsyncWal));
+    auto table = catalog.Find("default");
+    if (step == "create") {
+        txn_test::ScopedEnv armed(point, "1");
+        (void)table->CreateFeedSlot("parts", false, {}, std::nullopt, false, 4U);
+        return 3;
+    }
+    const auto slot = table->ListFeedSlots().front();
+    txn_test::ScopedEnv armed(point, "1");
+    (void)FeedSlotTestAccess::StageAndFlushAck(*table, "parts", {slot.position.epoch, slot.durable_watermark}, {1U, 3U});
+    return 3;
+}
+
+int CrashPublishingFastFrontier(const std::filesystem::path& path, const char* point) {
+    struct NoBatchSweep final : FeedSlotTestHook {
+        void Run(Point phase, std::uint64_t) override {
+            assert(phase != Point::kBeforeFlush && "periodic fsync-wal pass swept resident chunks");
+        }
+    } hook;
+    auto config = Config(path);
+    config.shared_durability_log_for_new_tables = false;
+    config.default_options.durability_mode = DurabilityMode::kFsyncWal;
+    TableCatalog catalog(config);
+    auto table = CreateDefault(catalog);
+    (void)table->CreateFeedSlot("consumer");
+    FeedSlotTestAccess::SetHook(*table, &hook);
+    txn_test::ScopedEnv armed(point, "1");
+    {
+        ScopedWriteUser identity("alice");
+        auto lease = table->Acquire();
+        lease->store().SetBlockBits(0, 0, Bits(11U));
+    }
+    // Only the periodic worker can publish the next frontier and exit.
+    std::promise<void> pending;
+    (void)pending.get_future().wait_for(10s);
+    return 3;
+}
+
+// After the crash the records hold the change for every partition or for none.
+void PartitionCase(const std::string& executable, const char* point, std::string_view step) {
+    test::ScopedTempDir directory("chunkdb-feed-slot-partition-crash");
+    std::cout << "partitions " << step << ' ' << point << '\n' << std::flush;
+    const auto config = CrashConfig(directory.path(), DurabilityMode::kFsyncWal);
+    std::uint64_t start = 0U, frontier = 0U;
+    {
+        TableCatalog catalog(config);
+        auto table = feed_test::CreateDefault(catalog);
+        if (step == "ack") {
+            start = table->CreateFeedSlot("parts", false, {}, std::nullopt, false, 4U).position.revision;
+            {
+                auto lease = table->Acquire();
+                lease->store().SetBlockBits(0, 0, Bits(5U));
+            }
+            FeedSlotTestAccess::Sync(*table);
+            frontier = table->ListFeedSlots().front().durable_watermark;
+            assert(frontier > start);
+        }
+    }
+    const auto exit_code = RunChild(executable, {"--partition-crash", directory.path().string(), point, std::string(step)});
+    if (exit_code != kCrashExit)
+        throw std::runtime_error("partition crash child did not reach " + std::string(point) + " exit=" + std::to_string(exit_code));
+    TableCatalog catalog(config);
+    auto table = catalog.Find("default");
+    const auto slots = table->ListFeedSlots();
+    const bool after = std::string_view(point).find("AFTER") != std::string_view::npos;
+    if (step == "create") {
+        assert(slots.size() == (after ? 1U : 0U));
+        if (after) {
+            assert(slots[0].partitions.size() == 4U);
+            for (const auto& partition : slots[0].partitions) assert(partition.written == slots[0].position.revision);
+        }
+        return;
+    }
+    assert(slots.size() == 1U && slots[0].partitions.size() == 4U && slots[0].position.revision == start);
+    for (std::size_t i = 0U; i < 4U; ++i)
+        assert(slots[0].partitions[i].written == (after && (i == 1U || i == 3U) ? frontier : start));
+}
+
+CatalogConfig BlockBatchCrashConfig(const std::filesystem::path& path, DurabilityMode mode) {
+    auto config = CrashConfig(path, mode);
+    // Put the whole frame on disk even in relaxed mode before the decision hook.
+    config.default_options.wal_group_commit_updates = 1U;
+    return config;
+}
+
+int CrashPublishingBlockBatch(const std::filesystem::path& path, DurabilityMode mode, const char* point) {
+    auto catalog = std::make_shared<TableCatalog>(BlockBatchCrashConfig(path, mode));
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    std::uint64_t version = 0U;
+    {
+        const auto lease = catalog->Require("edits")->Acquire();
+        version = lease->store().GetChunkVersion(0, 0);
+    }
+    txn_test::ScopedEnv armed(point, "1");
+    const auto reply = engine.Execute(session, "SET CHUNK 0 0 IN edits BLOCKS "
+        "(SET 0 0 n=11, note='new'), (DELETE 1 0) IF VERSION " + std::to_string(version) +
+        " PUBLISH 'orders.paid' x'00ff'\r\n");
+    std::fprintf(stderr, "batch returned before %s: %s", point, reply.c_str());
+    return 3;
+}
+
 using Row = std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>;
 
 void Value(const std::optional<std::vector<ColumnValue>>& actual, std::optional<std::uint32_t> value) {
     assert(actual.has_value() == value.has_value());
-    if (value) assert(*actual == std::vector<ColumnValue>{BitsValue{Bits(*value)}});
+    if (value) assert(MatchesBitsRow(actual, *value));
 }
 
 std::vector<FeedPosition> Rows(Table& table, FeedPosition start, const std::vector<Row>& expected) {
@@ -186,6 +403,34 @@ std::vector<FeedPosition> Rows(Table& table, FeedPosition start, const std::vect
     }
     assert(!reader.Next());  // No extra event for the collection maintenance frame.
     return positions;
+}
+
+void FastFrontierRecordCrash(const std::string& executable, const char* point, bool replaced) {
+    test::ScopedTempDir directory("chunkdb-fast-frontier-crash");
+    const auto exit_code = RunChild(executable, {"--crash-fast-frontier", directory.path().string(), point});
+    if (exit_code != kCrashExit)
+        throw std::runtime_error("fast frontier child did not reach " + std::string(point) + " exit=" + std::to_string(exit_code));
+    // Leave the recovered frontier untouched while checking its replay.
+    TableCatalog catalog(CrashConfig(directory.path(), DurabilityMode::kFsyncWal));
+    auto table = catalog.Require("default");
+    const auto slots = table->ListFeedSlots();
+    assert(slots.size() == 1U && slots.front().name == "consumer");
+    const auto start = slots.front().position;
+    std::uint64_t revision;
+    {
+        const auto lease = table->Acquire();
+        const auto state = lease->store().ReadChunkState(0, 0);
+        assert(txn_test::CounterOf(state) == 11U);
+        revision = state.version;
+    }
+    assert(revision > start.revision);
+    assert(slots.front().durable_watermark == (replaced ? revision : start.revision));
+    const std::vector<Row> expected{{std::nullopt, 11U}};
+    if (!replaced) {
+        assert(Rows(*table, start, {}).empty());
+        FeedSlotTestAccess::Sync(*table);
+    }
+    assert(Rows(*table, start, expected).front().revision == revision);
 }
 
 std::map<std::filesystem::path, std::vector<std::uint8_t>> Bases(const std::filesystem::path& root) {
@@ -263,6 +508,141 @@ void Case(const std::string& executable, DurabilityMode mode, bool base, bool em
         assert(txn_test::CounterOf(lease->store().ReadChunkState(0, 0)) == 33U);
     }
 }
+
+void TransactionMetadataFollowsCommitPoint(const std::string& executable) {
+    constexpr const char* after_first_frame = "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES";
+    constexpr std::pair<const char*, bool> points[]{
+        {after_first_frame, false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", true},
+    };
+    for (const auto mode : kModes) for (const auto& [point, committed] : points) {
+        test::ScopedTempDir directory("chunkdb-feed-commit-metadata-crash");
+        const auto config = CrashConfig(directory.path(), mode);
+        FeedPosition start;
+        const auto [geometry, features] = [&] {
+            TableCatalog catalog(config);
+            const auto table = CreateDefault(catalog);
+            start = table->CreateFeedSlot("consumer").position;
+            const auto lease = table->Acquire();
+            return std::pair{lease->store().geometry(), lease->store().features()};
+        }();
+        const auto exit_code = RunChild(executable, {"--crash-publish", directory.path().string(), DurabilityModeName(mode), point});
+        if (exit_code != kCrashExit)
+            throw std::runtime_error("metadata crash child did not reach " + std::string(point) + " mode=" +
+                DurabilityModeName(mode) + " exit=" + std::to_string(exit_code));
+        if (std::string_view(point) == after_first_frame) {
+            const auto root = directory.path() / "tables/default";
+            const auto wal = LoadFile(ChunkWalPath(root, geometry, {0, 0}));
+            const auto header = ChunkWalHeaderBytes(geometry.dims());
+            assert(wal.size() > header && !std::filesystem::exists(ChunkWalPath(root, geometry, {1, 0})));
+            const std::vector<std::uint8_t> frame(wal.begin() + static_cast<std::ptrdiff_t>(header), wal.end());
+            assert(InspectFeedFrame(frame, geometry, features).tag == kTransactionTag);
+        }
+
+        TableCatalog catalog(config);
+        const auto table = catalog.Find("default");
+        std::uint64_t revision = 0U, following_revision = 0U;
+        {
+            const auto lease = table->Acquire();
+            auto& store = lease->store();
+            const auto first = store.ReadChunkState(0, 0);
+            const auto second = store.ReadChunkState(1, 0);
+            assert(BlockPresent(first.presence_bitmap, 0U) == committed);
+            assert(BlockPresent(second.presence_bitmap, 0U) == committed);
+            assert(txn_test::CounterOf(first) == (committed ? 11U : 0U));
+            assert(txn_test::CounterOf(second) == (committed ? 22U : 0U));
+            assert(first.version == second.version);
+            revision = first.version;
+            // Advance the durable frontier beyond the crashed transaction
+            // so replay would expose any frames that escaped rollback.
+            store.SetBlockBits(8, 0, Bits(33U));
+            following_revision = store.GetChunkVersion(2, 0);
+        }
+        FeedSlotTestAccess::Sync(*table);
+        auto reader = table->ReadFeedArchive(start);
+        if (committed) {
+            const auto entry = reader.Next();
+            assert(entry && entry->position.revision == revision && revision > start.revision);
+            assert(entry->blocks.size() == 2U && entry->messages.size() == 1U);
+            assert(entry->messages.front() == kTransactionMessage);
+            assert(entry->tag && *entry->tag == kTransactionTag);
+            assert(entry->protocol_frame && entry->protocol_frame->find("$7\r\n" + kTransactionTag + "\r\n") != std::string::npos);
+        }
+        const auto following = reader.Next();
+        assert(following && following->position.revision == following_revision);
+        assert(following->blocks.size() == 1U && following->messages.empty() && !following->tag);
+        assert(!reader.Next());
+    }
+}
+
+void BlockBatchMessageFollowsCommitPoint(const std::string& executable) {
+    const auto expect_row = [](const std::optional<std::vector<ColumnValue>>& row,
+                              std::uint64_t n, std::string_view note) {
+        assert(row && row->size() == 2U);
+        assert(std::get<std::uint64_t>((*row)[0]) == n);
+        assert(std::get<std::string>((*row)[1]) == note);
+    };
+    for (const auto mode : kModes) for (const bool committed : {false, true}) {
+        const auto* point = committed ? "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE" :
+            "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE";
+        test::ScopedTempDir directory("chunkdb-feed-block-batch-crash");
+        const auto config = BlockBatchCrashConfig(directory.path(), mode);
+        FeedPosition start;
+        {
+            auto catalog = std::make_shared<TableCatalog>(config);
+            CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+            SessionState session;
+            assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+            assert(engine.Execute(session,
+                "CREATE TABLE edits (n u8, note text(8) NULL) CHUNK 2 x 2\r\n") == "+OK\r\n");
+            assert(engine.Execute(session, "SET BLOCK 0 0 IN edits n=1, note='old'\r\n").starts_with(":"));
+            assert(engine.Execute(session, "SET BLOCK 1 0 IN edits n=2, note='delete'\r\n").starts_with(":"));
+            start = catalog->Require("edits")->CreateFeedSlot("consumer").position;
+        }
+        const auto exit_code = RunChild(executable,
+            {"--crash-block-batch", directory.path().string(), DurabilityModeName(mode), point});
+        if (exit_code != kCrashExit)
+            throw std::runtime_error("block batch crash child did not reach " + std::string(point) +
+                " mode=" + DurabilityModeName(mode) + " exit=" + std::to_string(exit_code));
+
+        TableCatalog catalog(config);
+        const auto table = catalog.Require("edits");
+        std::uint64_t revision = 0U, following_revision = 0U;
+        {
+            const auto lease = table->Acquire();
+            auto& store = lease->store();
+            expect_row(store.GetBlock(0, 0), committed ? 11U : 1U, committed ? "new" : "old");
+            const auto second = store.GetBlock(1, 0);
+            if (committed) assert(!second);
+            else expect_row(second, 2U, "delete");
+            revision = store.GetChunkVersion(0, 0);
+            // Flush a later commit so an escaped batch frame would be visible.
+            std::vector<ColumnAssignment> values(1U);
+            values.front().column = "n";
+            values.front().value.emplace<std::uint64_t>(33U);
+            store.SetBlock(2, 0, values);
+            following_revision = store.GetChunkVersion(1, 0);
+        }
+        FeedSlotTestAccess::Sync(*table);
+        auto reader = table->ReadFeedArchive(start);
+        if (committed) {
+            const auto entry = reader.Next();
+            assert(entry && entry->position.revision == revision && revision > start.revision);
+            assert(entry->blocks.size() == 2U && entry->messages.size() == 1U);
+            assert(entry->messages.front() == kTransactionMessage);
+            const auto& updated = entry->blocks[0];
+            const auto& deleted = entry->blocks[1];
+            assert(updated.x == 0 && deleted.x == 1 && !deleted.after);
+            expect_row(updated.before, 1U, "old");
+            expect_row(updated.after, 11U, "new");
+            expect_row(deleted.before, 2U, "delete");
+        }
+        const auto following = reader.Next();
+        assert(following && following->position.revision == following_revision && following->messages.empty());
+        assert(!reader.Next());
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -275,11 +655,20 @@ int main(int argc, char** argv) {
         never.get_future().wait();
         return 3;
     }
+    if (argc == 3 && std::string_view(argv[1]) == "--exit-busy") ExitWhileBusy(argv[2]);
     try {
         if (argc == 6 && std::string_view(argv[1]) == "--crash")
             return Crash(argv[2], ParseDurabilityMode(argv[3]), argv[4], std::string_view(argv[5]) == "empty");
+        if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
+            return CrashPublishingTransaction(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
+        if (argc == 5 && std::string_view(argv[1]) == "--partition-crash") return PartitionCrash(argv[2], argv[3], argv[4]);
+        if (argc == 4 && std::string_view(argv[1]) == "--crash-fast-frontier")
+            return CrashPublishingFastFrontier(argv[2], argv[3]);
+        if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
+            return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
         ChildDeadline(std::filesystem::absolute(argv[0]).string());
+        ExitWhileBusyEnds(std::filesystem::absolute(argv[0]).string());
         std::size_t count = 0U;
         for (const auto mode : kModes) for (const bool base : {false, true}) for (const bool empty : {false, true})
             for (const auto* point : kPoints) {
@@ -287,6 +676,13 @@ int main(int argc, char** argv) {
                 ++count;
             }
         std::cout << count << " archive crash scenarios passed\n";
+        TransactionMetadataFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
+        for (const auto* point : kRecordPoints)
+            for (const std::string_view step : {"create", "ack"}) PartitionCase(std::filesystem::absolute(argv[0]).string(), point, step);
+        std::cout << "partition record crash scenarios passed\n";
+        FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[0], false);
+        FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[1], true);
+        BlockBatchMessageFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
     } catch (const std::exception& error) {
         std::cerr << "FAIL feed_slots_crash: " << error.what() << '\n';
         return 1;

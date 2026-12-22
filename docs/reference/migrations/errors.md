@@ -1,0 +1,16 @@
+# Errors
+
+| Error | When | What to do |
+| --- | --- | --- |
+| INTERNAL | SHOW MIGRATIONS requires migration recovery. | Restart the writer. |
+| INTERNAL | The inner statement names a fenced table. | Run [RECOVER TABLE](../tables/recovery.md), then retry the same name and text. |
+| INVALID_ARGUMENT | The steps name different tables or grant targets, include DROP TABLE, put CREATE TABLE, ADD CHECK, DROP NULL or a narrowing ALTER COLUMN ... TYPE without USING after the first step, or change slots of a table the same migration creates. | Give those steps migrations of their own. |
+| INVALID_ARGUMENT | You run MIGRATE inside a transaction. | End the transaction first. |
+| INVALID_ARGUMENT | You run MIGRATE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
+| MIGRATION_MISMATCH | A recorded name has different statement text. | Use a new name for the new change. |
+| OUTCOME_UNKNOWN stage=migration_completion | Publishing or completing the migration decision failed, so the outcome is unknown. | Restart the writer to recover, then retry the same name and text. |
+| OUT_OF_RANGE | The ledger exceeds 16384 records or 16777216 bytes. | Stop adding new migration names. |
+| PERMISSION_DENIED | You lack the inner statement's rights, or the name is recorded for a change outside your rights. | Request access, or use another name. |
+| SYNTAX | A recognized inner statement is disallowed, uses parameters or ALTER TABLE ... RENAME TO, or the step list has a trailing semicolon or more than 64 steps. | Use an allowed statement and put semicolons only between steps. |
+
+[Migration reference index](../MIGRATIONS.md)

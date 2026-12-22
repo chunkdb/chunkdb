@@ -2,10 +2,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -16,6 +19,7 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
+#include "../src/checkpoint.hpp"
 
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -154,6 +158,9 @@ void TestRelaxedGroupCommitThreshold() {
         store.SetBlockBits(0, 0, MakeBits(4));
         assert(std::filesystem::exists(wal_path));
         assert(std::filesystem::file_size(wal_path) > 0);
+        const auto stats = store.RuntimeStats();
+        assert(stats.wal_batch_flushes == 1U);
+        assert(stats.wal_batch_syncs == 0U && stats.wal_batch_synced_updates == 0U);
     }
 
     RemoveAllWithRetry(data_dir);
@@ -269,6 +276,8 @@ void TestWalStreamPoolClosesLeastRecentlyUsed() {
         store.SetBlockBits(chunk_x(0), 0, MakeBits(1));  // A
         store.SetBlockBits(chunk_x(1), 0, MakeBits(2));  // B
         store.SetBlockBits(chunk_x(2), 0, MakeBits(3));  // C
+        const auto wal_b = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {1, 0});
+        const auto first_size = std::filesystem::file_size(wal_b);
         assert(store.OpenWalStreamCountForTests() == 3);
         const auto opens = store.WalOpenCountForTests();
         store.SetBlockBits(chunk_x(0), 0, MakeBits(4));  // A again: no open
@@ -280,9 +289,24 @@ void TestWalStreamPoolClosesLeastRecentlyUsed() {
         store.SetBlockBits(chunk_x(0), 0, MakeBits(6));  // A is still open
         store.SetBlockBits(chunk_x(2), 0, MakeBits(7));  // and C
         assert(store.WalOpenCountForTests() == opens + 1U);
-        store.SetBlockBits(chunk_x(1), 0, MakeBits(8));  // B reopens
+        store.SetBlockBits(chunk_x(1) + 1, 0, MakeBits(8));  // B reopens
         assert(store.WalOpenCountForTests() == opens + 2U);
         assert(store.OpenWalStreamCountForTests() == 3);
+
+        assert(std::filesystem::file_size(wal_b) > first_size);
+        store.CheckpointForTests(1, 0);
+        assert(!std::filesystem::exists(wal_b));
+        assert(store.OpenWalStreamCountForTests() == 2);
+        store.SetBlockBits(chunk_x(1) + 2, 0, MakeBits(9));
+        assert(store.WalOpenCountForTests() == opens + 3U);
+        assert(std::filesystem::exists(wal_b));
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        const auto x = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+        assert(recovered.GetBlockBits(x, 0) == MakeBits(2));
+        assert(recovered.GetBlockBits(x + 1, 0) == MakeBits(8));
+        assert(recovered.GetBlockBits(x + 2, 0) == MakeBits(9));
     }
 
     RemoveAllWithRetry(data_dir);
@@ -350,8 +374,7 @@ void SetFailpoint(const char* name) {
 #endif
 }
 
-// Runs `write`; true when it threw a capacity timeout, which no test here
-// expects.
+// Runs `write` and reports whether it threw the capacity timeout.
 template <typename Write>
 bool TimedOutOnCapacity(Write&& write) {
     try {
@@ -363,6 +386,89 @@ bool TimedOutOnCapacity(Write&& write) {
         throw;
     }
     return false;
+}
+
+// A relaxed flush takes the WAL's size, its rollback boundary, from the
+// chunk's open append stream: only the flush that opens the stream looks the
+// WAL up by path. A failed flush still cuts the WAL back to that size.
+void TestRelaxedFlushesTakeTheWalSizeFromTheStream() {
+    const auto data_dir = TempDataDir("flush-size-from-stream");
+    auto config = BaseConfig(data_dir);
+    config.wal_group_commit_updates = 1;
+
+    {
+        chunkdb::ChunkStore store(config);
+        const auto wal_path =
+            chunkdb::ChunkWalPath(data_dir, store.geometry(), store.geometry().BlockToChunk(0, 0));
+        store.SetBlockBits(0, 0, MakeBits(1));
+        const auto probes = store.ChunkFileProbeCountForTests();
+        const auto opens = store.WalOpenCountForTests();
+        for (std::uint32_t i = 2; i <= 16; ++i) {
+            store.SetBlockBits(0, 0, MakeBits(i));
+        }
+        assert(store.WalOpenCountForTests() == opens);
+        assert(store.ChunkFileProbeCountForTests() == probes);
+
+        const auto size_before = std::filesystem::file_size(wal_path);
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE");
+        bool failed = false;
+        try {
+            store.SetBlockBits(0, 0, MakeBits(99));
+        } catch (const std::runtime_error& e) {
+            failed = std::string(e.what()).find("injected WAL batch sync failure") != std::string::npos;
+        }
+        assert(failed);
+        assert(std::filesystem::file_size(wal_path) == size_before);
+        assert(store.GetBlockBits(0, 0) == MakeBits(16));
+        store.SetBlockBits(0, 0, MakeBits(17));
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(0, 0) == MakeBits(17));
+    }
+
+    RemoveAllWithRetry(data_dir);
+}
+
+void TestFailedWalReopenPreservesAcknowledgedPrefix() {
+    const auto data_dir = TempDataDir("failed-reopen-prefix");
+    auto config = BaseConfig(data_dir);
+    config.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
+    config.max_open_wal_streams = 1;
+    const auto other_chunk = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+
+    {
+        chunkdb::ChunkStore store(config);
+        const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {-1, 0});
+        const auto read_wal = [&] {
+            std::ifstream input(wal, std::ios::binary);
+            assert(input.is_open());
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        };
+        store.SetBlockBits(-1, 0, MakeBits(1));
+        const auto prefix = read_wal();
+        assert(!prefix.empty());
+        store.SetBlockBits(other_chunk, 0, MakeBits(2));  // Retires the negative chunk's stream.
+        const auto opens = store.WalOpenCountForTests();
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_APPEND_ENOSPC_ONCE");
+        bool rejected = false;
+        try {
+            store.SetBlockBits(-2, 0, MakeBits(3));
+        } catch (const std::system_error& error) {
+            rejected = error.code() == std::errc::no_space_on_device;
+        }
+        assert(rejected);
+        assert(store.WalOpenCountForTests() == opens + 1U);
+        assert(read_wal() == prefix);
+    }
+    {
+        chunkdb::ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(-1, 0) == MakeBits(1));
+        assert(!recovered.GetBlock(-2, 0).has_value());
+        assert(recovered.GetBlockBits(other_chunk, 0) == MakeBits(2));
+    }
+
+    RemoveAllWithRetry(data_dir);
 }
 
 // A stream that fails before the file is opened, after it is opened, or
@@ -662,56 +768,42 @@ void TestWalOpenHandleCapTimesOutUnderContention() {
     config.checkpoint_update_interval = 10'000;
     config.checkpoint_wal_bytes = 10'000'000;
 
-#ifdef _WIN32
-    _putenv_s("CHUNKDB_FAILPOINT_WAL_APPEND_HOLD_MS_ONCE", "1500");
-#else
-    setenv("CHUNKDB_FAILPOINT_WAL_APPEND_HOLD_MS_ONCE", "1500", 1);
-#endif
-
     {
         chunkdb::ChunkStore store(config);
-        std::atomic<bool> first_done{false};
-        std::atomic<bool> second_done{false};
-        std::atomic<bool> timed_out{false};
-        std::string second_error;
-
-        std::thread first([&]() {
-            store.SetBlockBits(0, 0, MakeBits(1));
-            first_done.store(true);
+        const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool synced = false, release = false;
+        struct ResetObserver {
+            ~ResetObserver() { chunkdb::SetFileSyncObserverForTests({}); }
+        } reset;
+        chunkdb::SetFileSyncObserverForTests([&](const std::filesystem::path& path) {
+            if (path != wal) return;
+            std::unique_lock lock(mutex);
+            synced = true;
+            changed.notify_all();
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return release; }));
         });
-
-        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (store.OpenWalStreamCountForTests() == 0 &&
-               std::chrono::steady_clock::now() < wait_deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto first = std::async(std::launch::async, [&] { store.SetBlockBits(0, 0, MakeBits(1)); });
+        {
+            std::unique_lock lock(mutex);
+            assert(changed.wait_for(lock, std::chrono::seconds(10), [&] { return synced; }));
         }
         assert(store.OpenWalStreamCountForTests() == 1);
-
-        std::thread second([&]() {
-            try {
-                store.SetBlockBits(
-                    static_cast<std::int64_t>(config.geometry.chunk_width_blocks),
-                    0,
-                    MakeBits(2));
-            } catch (const std::runtime_error& e) {
-                second_error = e.what();
-                if (second_error.find("timed out waiting for WAL stream capacity") != std::string::npos) {
-                    timed_out.store(true);
-                }
-            }
-            second_done.store(true);
+        const auto second_x = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+        auto second = std::async(std::launch::async, [&] {
+            return TimedOutOnCapacity([&] { store.SetBlockBits(second_x, 0, MakeBits(2)); });
         });
-
-        second.join();
-        first.join();
-
-        assert(first_done.load());
-        assert(second_done.load());
-        assert(timed_out.load());
+        assert(second.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        {
+            std::lock_guard lock(mutex);
+            release = true;
+            changed.notify_all();
+        }
+        first.get();
+        assert(second.get());
         assert(store.GetBlockBits(0, 0) == MakeBits(1));
-        assert(store.GetBlockBits(
-                   static_cast<std::int64_t>(config.geometry.chunk_width_blocks),
-                   0) == MakeBits(0));
+        assert(store.GetBlockBits(second_x, 0) == MakeBits(0));
     }
 
     RemoveAllWithRetry(data_dir);
@@ -742,6 +834,25 @@ void TestShutdownWalFlushFailureIsLogged() {
     assert(logs.Contains("durability_mode=relaxed"));
     assert(logs.Contains("error=\"injected WAL open failure:"));
 
+    // A one-shot open failure is recoverable by the final WAL barrier.
+    {
+        chunkdb::ChunkStore store(config);
+        assert(store.GetBlockBits(0, 0) == "10101010");
+    }
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(8, 0, "11001100");
+#ifdef _WIN32
+        _putenv_s("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE", "1");
+        _putenv_s("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE", "1");
+#else
+        setenv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE", "1", 1);
+        setenv("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE", "1", 1);
+#endif
+    }
+    std::uint64_t generation = 0U;
+    assert(chunkdb::TryParseSnapshotGenerationRecord(chunkdb::LoadFile(data_dir / "chunkdb.snapshot"), &generation));
+    assert((generation & 1U) != 0U);
     RemoveAllWithRetry(data_dir);
 }
 
@@ -755,6 +866,8 @@ int main() {
     TestWalOpenHandleCap();
     TestWalStreamPoolClosesLeastRecentlyUsed();
     TestWalOpenDoesNotBlockOtherChunks();
+    TestRelaxedFlushesTakeTheWalSizeFromTheStream();
+    TestFailedWalReopenPreservesAcknowledgedPrefix();
     TestFailedWalOpenReleasesItsPlace();
     TestConcurrentWalOpensKeepTheCap(chunkdb::DurabilityMode::kRelaxed, 128);
     TestConcurrentWalOpensKeepTheCap(chunkdb::DurabilityMode::kFsyncWal, 32);

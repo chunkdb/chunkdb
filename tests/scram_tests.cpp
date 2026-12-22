@@ -1,11 +1,13 @@
 // The server side of SCRAM-SHA-256 login (docs/design/USERS_DESIGN.md): the
 // exchange of RFC 7677, wrong passwords, malformed messages and verifiers.
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "scram.hpp"
 #include "login_helpers.hpp"
@@ -59,6 +61,13 @@ void TestClientSide() {
     assert(final_message.server_signature == "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
     ExpectInvalid([&] { (void)scram::FinishClientLogin(login, "pencil", "r=other,s=AAAA,i=4096"); }, "does not continue");
     ExpectInvalid([&] { (void)scram::FinishClientLogin(login, "pencil", "nonsense"); }, "not a SCRAM server-first");
+    // An iteration count outside what a verifier may hold is refused before
+    // any PBKDF2 round runs.
+    const std::string server_nonce = std::string("r=") + kClientNonce + "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=";
+    for (const char* count : {"1", "4095", "1000001", "4294967295"}) {
+        ExpectInvalid([&] { (void)scram::FinishClientLogin(login, "pencil", server_nonce + count); }, "SCRAM iterations, outside");
+    }
+    (void)scram::FinishClientLogin(login, "pencil", server_nonce + "1000000");
 }
 
 void TestWrongPassword() {
@@ -70,6 +79,32 @@ void TestWrongPassword() {
     const auto login = scram::StartClientLogin("user", kClientNonce);
     const auto wrong_client = scram::FinishClientLogin(login, "pencils", correct.ServerFirst());
     assert(!correct.Finish(wrong_client.message));
+}
+
+// A user with two verifiers: the proof of either password matches its own
+// verifier, and both share the salt and iteration count the server sends.
+void TestTwoVerifiers() {
+    const auto first = scram::ParseClientFirst(std::string("n,,n=user,r=") + kClientNonce);
+    const auto salt = *crypto::Base64Decode("W22ZaJ0SNY7soEsUEjb6gQ==");
+    const auto other = scram::MakeVerifier("pencils", salt, 4096);
+    const scram::ServerExchange exchange(first, std::vector<scram::Verifier>{other, PencilVerifier()}, kServerNonce);
+    assert(exchange.ServerFirst() == "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+    std::size_t matched = 7;
+    assert(exchange.Finish(kClientFinal, &matched) == std::string("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="));
+    assert(matched == 1U);
+    const auto login = scram::StartClientLogin("user", kClientNonce);
+    const auto with_other = scram::FinishClientLogin(login, "pencils", exchange.ServerFirst());
+    assert(exchange.Finish(with_other.message, &matched) == with_other.server_signature && matched == 0U);
+    const auto wrong = scram::FinishClientLogin(login, "pen", exchange.ServerFirst());
+    matched = 7;
+    assert(!exchange.Finish(wrong.message, &matched) && matched == 7U);
+    ExpectInvalid([&] { (void)scram::ServerExchange(first, std::vector<scram::Verifier>{}, kServerNonce); }, "needs a verifier");
+    const auto other_salt = scram::MakeVerifier("pencils", std::vector<std::uint8_t>(16U, 1U), 4096);
+    const auto other_count = scram::MakeVerifier("pencils", salt, 8192);
+    for (const auto& mismatch : {other_salt, other_count}) {
+        ExpectInvalid([&] { (void)scram::ServerExchange(first, std::vector<scram::Verifier>{PencilVerifier(), mismatch}, kServerNonce); },
+            "share one salt and iteration count");
+    }
 }
 
 void TestPreparedSocketLogin() {
@@ -206,6 +241,20 @@ void TestDecoyAndNonce() {
     assert(!(ghost == scram::DecoyVerifier(secret, "phantom")));
     assert(!(ghost == scram::DecoyVerifier(std::vector<std::uint8_t>(32, 0x43), "ghost")));
     assert(ghost.salt.size() == 16 && ghost.iterations == scram::kMinIterations);
+    // A decoy takes the shape of one of the users' verifiers, the same one for the same name.
+    const std::vector<scram::VerifierShape> strong{{.iterations = 100000U, .salt_bytes = 40U}};
+    const auto shaped = scram::DecoyVerifier(secret, "ghost", strong);
+    assert(shaped.iterations == 100000U && shaped.salt.size() == 40U && shaped == scram::DecoyVerifier(secret, "ghost", strong));
+    assert(std::equal(ghost.salt.begin(), ghost.salt.end(), shaped.salt.begin()));
+    const std::vector<scram::VerifierShape> mixed{{.iterations = 4096U, .salt_bytes = 16U}, {.iterations = 200000U, .salt_bytes = 256U}};
+    std::vector<bool> seen(mixed.size(), false);
+    for (int i = 0; i < 64; ++i) {
+        const auto decoy = scram::DecoyVerifier(secret, "user" + std::to_string(i), mixed);
+        const auto found = std::find(mixed.begin(), mixed.end(), scram::VerifierShape{decoy.iterations, decoy.salt.size()});
+        assert(found != mixed.end());
+        seen[static_cast<std::size_t>(found - mixed.begin())] = true;
+    }
+    assert(seen[0] && seen[1]);
     // The client cannot know the decoy's keys: the proof never matches.
     const auto first = scram::ParseClientFirst(std::string("n,,n=ghost,r=") + kClientNonce);
     const scram::ServerExchange exchange(first, ghost, kServerNonce);
@@ -253,6 +302,7 @@ int main() {
     TestRfcExchange();
     TestClientSide();
     TestWrongPassword();
+    TestTwoVerifiers();
     TestPreparedSocketLogin();
     TestPrepareExistingFixtureUser();
     TestMalformedMessages();

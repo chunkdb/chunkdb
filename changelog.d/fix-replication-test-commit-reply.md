@@ -1,0 +1,2 @@
+- Report failed transaction replies in the replication, archive, lifecycle and watch smoke tests and give their transactions more time under load (#130)
+- Verify that expired transactions publish no feed changes and that the archive contains both writes of a successful two-chunk commit (#130)

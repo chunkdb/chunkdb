@@ -2,12 +2,14 @@
 #include <cassert>
 #include <condition_variable>
 #include <exception>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <sstream>
 #include <variant>
 
 #include "migrations_test_utils.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "catalog_test_utils.hpp"
 #include "../src/backup.hpp"
 #include "../src/checkpoint.hpp"
@@ -15,24 +17,6 @@
 #include "../src/store_manifest.hpp"
 #include "../src/verify.hpp"
 
-namespace chunkdb {
-struct BackupTestAccess {
-    static void WaitMetadata(TableCatalog& catalog, bool shared, const std::exception_ptr* failure = nullptr) {
-        auto& gate = catalog.backup_metadata_gate_;
-        std::unique_lock lock(gate.mutex_);
-        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] {
-            return (failure && *failure) || (shared ? gate.shared_waiters_ != 0U : gate.exclusive_waiters_ != 0U);
-        }));
-        if (failure && *failure) std::rethrow_exception(*failure);
-    }
-    static void NoteMetadataFailure(TableCatalog& catalog, std::exception_ptr& failure) {
-        auto& gate = catalog.backup_metadata_gate_;
-        std::lock_guard lock(gate.mutex_);
-        failure = std::current_exception();
-        gate.cv_.notify_all();
-    }
-};
-}
 namespace {
 using namespace chunkdb;
 using namespace chunkdb::migration_test;
@@ -136,7 +120,7 @@ void MetadataCutAndCopyProgress() {
     assert(ReadStoreManifest(target.path()/"tables/realm")->schema.version == 1U);
 
     test::ScopedTempDir second("chunkdb-backup-migrations-copy-progress");
-    BackupPause copy(BackupTestHook::Point::kBeforeCopy); e.catalog->SetBackupHookForTests(&copy);
+    BackupPause copy(BackupTestHook::Point::kBeforeCopyCreate); e.catalog->SetBackupHookForTests(&copy);
     auto copying = std::async(std::launch::async, [&] { return e.catalog->BackupTo(std::filesystem::canonical(second.path()), {}); }); copy.Wait();
     auto during_copy = std::async(std::launch::async, [&] { return e.catalog->Migrate(Add("during_copy", "more"), nullptr); });
     Ready(during_copy); assert(during_copy.get()); copy.Release(); Ready(copying); (void)copying.get();
@@ -144,6 +128,48 @@ void MetadataCutAndCopyProgress() {
     Validate(second.path());
     assert(ReadMigrationRecords(second.path()).size() == 2U);
     assert(ReadStoreManifest(second.path()/"tables/realm")->schema.version == 2U);
+}
+
+void CleanupWhileMigrationHoldsAdmission(bool stream) {
+    test::ScopedTempDir source("chunkdb-backup-cleanup-migration"), target("chunkdb-backup-cleanup-target");
+    Engine e(source.path()); Reply(e.Run(kCreate), "+OK\r\n");
+    BackupPause paused(stream ? BackupTestHook::Point::kBeforePublish : BackupTestHook::Point::kBeforeCopy);
+    MigrationPause prepared(MigrationTestHook::Point::kPrepared, "during_cleanup");
+    e.catalog->SetBackupHookForTests(&paused);
+    e.catalog->SetMigrationTestHook(&prepared);
+    std::stop_source cancelled;
+    std::promise<void> trailer;
+    auto trailer_sent = trailer.get_future();
+    const auto destination = std::filesystem::canonical(target.path());
+    auto backup = std::async(std::launch::async, [&] {
+        if (stream) {
+            auto staged = e.catalog->BackupStream({});
+            while (!staged->Next().last) {}
+            assert(!std::filesystem::is_empty(source.path() / kBackupStagingName));
+            trailer.set_value();
+            staged.reset();
+            return;
+        }
+        try {
+            (void)e.catalog->BackupTo(destination, {.cancelled = cancelled.get_token()});
+        } catch (const std::runtime_error& error) {
+            assert(std::string_view(error.what()) == "backup cancelled");
+            return;
+        }
+        assert(false && "cancelled backup succeeded");
+    });
+    paused.Wait();
+    auto migration = std::async(std::launch::async, [&] { return e.catalog->Migrate(Add("during_cleanup", "extra"), nullptr); });
+    prepared.Wait();
+    if (!stream) cancelled.request_stop();
+    paused.Release();
+    // Keep the migration in shared metadata admission until the backup has returned.
+    if (stream) { Ready(trailer_sent); trailer_sent.get(); }
+    Ready(backup); backup.get();
+    assert(std::filesystem::is_empty(source.path() / kBackupStagingName));
+    if (!stream) assert(std::filesystem::exists(destination / kBackupIncompleteName));
+    prepared.Release(); Ready(migration); assert(migration.get());
+    e.catalog->SetMigrationTestHook(nullptr); e.catalog->SetBackupHookForTests(nullptr);
 }
 
 void GrantCoherence() {
@@ -159,6 +185,26 @@ void GrantCoherence() {
     e.catalog->SetMigrationTestHook(nullptr); Validate(target.path());
     assert(ReadMigrationRecords(target.path()).size() == 1U);
     assert(ReadUsersFile(target.path())->users.at("admin").grants.at("realm") == Right::kRead);
+}
+
+// DROP TABLE waits for a backup that has pinned the table and has not yet
+// saved the users: the backup holds the table with its grants, and the drop
+// then removes both.
+void DropWaitsForBackupMetadata() {
+    test::ScopedTempDir source("chunkdb-backup-migrations-drop"), target("chunkdb-backup-migrations-drop-copy");
+    Engine e(source.path(), true); Reply(e.Run(kCreate), "+OK\r\n");
+    Reply(e.Run("GRANT READ ON realm TO admin"), "+OK\r\n");
+    BackupPause pin(BackupTestHook::Point::kAfterPin, "realm"); e.catalog->SetBackupHookForTests(&pin);
+    auto backup = std::async(std::launch::async, [&] { return e.catalog->BackupTo(std::filesystem::canonical(target.path()), {}); }); pin.Wait();
+    auto drop = std::async(std::launch::async, [&] { e.catalog->Drop("realm", e.users.get(), false); });
+    BackupTestAccess::WaitMetadata(*e.catalog, true);
+    assert(e.catalog->Find("realm") != nullptr);
+    pin.Release(); Ready(backup); (void)backup.get(); Ready(drop); drop.get();
+    e.catalog->SetBackupHookForTests(nullptr); Validate(target.path());
+    assert(ReadStoreManifest(target.path() / "tables/realm"));
+    assert(ReadUsersFile(target.path())->users.at("admin").grants.at("realm") == Right::kRead);
+    assert(e.catalog->Find("realm") == nullptr);
+    assert(!ReadUsersFile(source.path())->users.at("admin").grants.contains("realm"));
 }
 
 void CancelAdmission() {
@@ -208,7 +254,6 @@ void PendingDecisionWhileBackupWaits() {
         restored("chunkdb-backup-pending-migration-restored");
     StoreId source_id;
     std::vector<MigrationRecord> records;
-    std::string recovered_block;
     {
         MigrationPause prepared(MigrationTestHook::Point::kPrepared, "pending");
         struct CaptureCount final : BackupTestHook {
@@ -287,7 +332,7 @@ void PendingDecisionWhileBackupWaits() {
         assert(records.size() == 2U && records.back().name == "pending");
         const auto table = reopened.catalog->Find("realm");
         assert(table->Info().schema.version == 2U && table->Info().schema.columns.back().name == "extra");
-        recovered_block = reopened.Run("GET BLOCK 0 0 IN realm");
+        Reply(reopened.Run("GET BLOCK 0 0 FROM realm"), "*2\r\n:300\r\n_\r\n");
         {
             auto lease = table->Acquire();
             const auto row = lease->store().GetBlock(0, 0);
@@ -307,7 +352,7 @@ void PendingDecisionWhileBackupWaits() {
     Reply(copy.Run("MIGRATE 'pending' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
     assert(copy.catalog->Find("realm")->Info().schema.version == 2U);
     assert(copy.catalog->Migrations() == records);
-    assert(copy.Run("GET BLOCK 0 0 IN realm") == recovered_block);
+    Reply(copy.Run("GET BLOCK 0 0 FROM realm"), "*2\r\n:300\r\n_\r\n");
 }
 
 class PoisonAdmission final : public MigrationTestHook {
@@ -362,6 +407,49 @@ void PoisonWhileOrdinaryDdlWaits() {
     assert(reopened.catalog->Migrations().size() == 1U);
 }
 
+// A released backup pin or admission pause holds the store no longer: the
+// exclusive section the release admits may close it and open the table again,
+// which a second open writer of the same table refuses.
+void ReleaseDropsStore() {
+    struct Released final : MigrationTestHook {
+        Point point = Point::kAfterBackupPinRelease;
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool checked = false;
+        void Run(Point at, std::string_view name) override {
+            if (at != point || name != "realm") return;
+            std::unique_lock lock(mutex);
+            assert(cv.wait_for(lock, 10s, [&] { return checked; }));
+        }
+        void Check() { std::lock_guard lock(mutex); checked = true; cv.notify_all(); }
+    };
+    test::ScopedTempDir source("chunkdb-backup-migrations-release");
+    Engine e(source.path()); Reply(e.Run(kCreate), "+OK\r\n");
+    const auto table = e.catalog->Find("realm");
+    const auto options = table->Info().options;
+    using Hold = void (*)(Table&, const std::function<void()>&);
+    for (const auto& [point, hold] : {std::pair<MigrationTestHook::Point, Hold>{MigrationTestHook::Point::kAfterBackupPinRelease, &BackupTestAccess::WhilePinned},
+             std::pair<MigrationTestHook::Point, Hold>{MigrationTestHook::Point::kAfterAdmissionResume, &BackupTestAccess::WhilePaused}}) {
+        Released released; released.point = point;
+        e.catalog->SetMigrationTestHook(&released);
+        std::future<long> holders;
+        // The hook keeps the releasing thread just past the release while the
+        // exclusive section counts the store's holders.
+        hold(*table, [&] {
+            holders = std::async(std::launch::async, [&] {
+                auto store = BackupTestAccess::BeginExclusive(*table);
+                const long count = store.use_count();
+                released.Check();
+                BackupTestAccess::EndExclusive(*table, std::move(store), options);
+                return count;
+            });
+        });
+        Ready(holders); assert(holders.get() == 1);
+        e.catalog->SetMigrationTestHook(nullptr);
+    }
+    assert(e.Run("SET BLOCK 0 0 IN realm v=1").front() == ':');
+}
+
 void OrdinaryDdlAndMigration() {
     test::ScopedTempDir source("chunkdb-backup-migrations-ddl"), target("chunkdb-backup-migrations-ddl-copy");
     Engine e(source.path()); Reply(e.Run(kCreate), "+OK\r\n");
@@ -387,6 +475,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     assert(argc == 1);
-    RestoreHistory(); MetadataCutAndCopyProgress(); GrantCoherence(); CancelAdmission(); InvalidLedgerAndFencedBackup(); PoisonWhileOrdinaryDdlWaits(); OrdinaryDdlAndMigration();
-    std::puts("backup migrations: 8 groups passed");
+    RestoreHistory(); MetadataCutAndCopyProgress(); GrantCoherence(); DropWaitsForBackupMetadata(); CancelAdmission(); InvalidLedgerAndFencedBackup(); PoisonWhileOrdinaryDdlWaits(); OrdinaryDdlAndMigration(); ReleaseDropsStore();
+    CleanupWhileMigrationHoldsAdmission(false); CleanupWhileMigrationHoldsAdmission(true);
+    std::puts("backup migrations: 12 groups passed");
 }

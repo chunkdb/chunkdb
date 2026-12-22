@@ -8,6 +8,9 @@
 #include <vector>
 
 #include "chunk_store_internal.hpp"
+#include "chunkdb/change_feed.hpp"
+#include "commit_group_wal.hpp"
+#include "crypto.hpp"
 
 namespace chunkdb {
 
@@ -30,11 +33,9 @@ struct WalReplayResult {
     bool torn_creation = false;
     // Replay stopped before the end of the file (torn or invalid frame).
     bool tail_truncated_or_corrupt = false;
-    // The stop has a shape a crash can leave: the failing frame reaches the
-    // end of the file (cut short, or failing a checksum as the last bytes),
-    // or no frame header with a valid checksum follows the stop. A frame that
-    // is complete with both checksums valid was written whole, so its failure
-    // is damage even as the last frame, like bytes after a failing frame.
+    // A checked frame extent reaches EOF or there is no evidence of a later
+    // frame. An incomplete header's TLV length cannot establish the extent.
+    // A complete frame with both checksums valid is damage if parsing fails.
     bool stopped_at_crash_tail = false;
     // Bytes from the start of the file through the last applied frame (the
     // header alone when none applied); what a writer keeps before appending.
@@ -57,8 +58,12 @@ struct FeedFrameInfo {
     std::uint64_t schema_version;
     std::optional<std::string> user{};
     bool gc = false;
+    // The frame's MESSAGE TLV.
+    std::optional<FeedMessage> message{};
+    std::optional<std::string> tag{};
 };
 // Validates the whole frame's framing and records without applying state.
+// A GROUP frame is refused: no caller admits group members yet.
 [[nodiscard]] FeedFrameInfo InspectFeedFrame(
     const std::vector<std::uint8_t>& frame, const Geometry& geometry, FeatureFlags features = {});
 // One captured, headerless frame; validated with the same parser as recovery.
@@ -87,6 +92,22 @@ void ValidateWalPrefix(std::istream& input, std::uint64_t prefix_bytes, const Ge
 void ValidateWalPrefix(std::istream& input, std::uint64_t prefix_bytes, const Geometry& geometry,
     const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
     ChunkState state, std::uint64_t schema_version, const ChunkIndexRecord* retained);
+
+struct WalPrefixEvidence {
+    std::uint64_t revision = 0U, commit_time_ms = 0U, schema_version = 0U;
+    crypto::Sha256Digest sha256{};
+};
+
+// Replay an exact prefix over a checked base in private scratch.
+// Reports its producing identity before any upgrade to the current schema and
+// hashes exactly the bytes consumed. The callback checks each GROUP frame
+// before it is applied or skipped. In a multi-coordinate proof all replay
+// stays private until the whole dependency closure is verified. An absent
+// callback refuses GROUP frames. A certificate must match at a complete cut.
+[[nodiscard]] WalPrefixEvidence ReplayWalPrefixForEvidence(std::istream& input, std::uint64_t prefix_bytes,
+    const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
+    ChunkState state, std::uint64_t schema_version, const CommitGroupWalFrameVisitor& require_group = {},
+    const CommitWalPrefixCertificate& certified = {}, const CommitGroupWalBoundaryVisitor& visit_boundary = {});
 
 // Replays the frames of a WAL onto `payload`, `presence_bitmap` and `vars`
 // (the chunk's state from its image, whose revision is `base_revision`; 0
@@ -159,8 +180,14 @@ struct WalStreamInfo {
 
 // Validate every whole frame in a measured WAL without retaining the file
 // or constructing chunk state. Empty WALs have zero first/last revisions.
+// checked_bytes receives the validated header and whole frames in file order.
 [[nodiscard]] WalStreamInfo InspectWalStream(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void()>& read_checkpoint = {});
+    const std::function<void()>& read_checkpoint = {},
+    const std::function<void(std::span<const std::uint8_t>)>& checked_bytes = {});
+// Same validation, with a borrowed frame for each validated revision.
+[[nodiscard]] WalStreamInfo VisitWalStream(std::istream& input, std::uint64_t measured_bytes,
+    const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
+    const std::function<void(const FeedFrameInfo&, std::span<const std::uint8_t>)>& visit);
 
 }  // namespace chunkdb

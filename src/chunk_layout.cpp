@@ -1,6 +1,7 @@
 #include "chunkdb/chunk_layout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <variant>
 #include <cstring>
@@ -82,11 +83,60 @@ ChunkLayout::ChunkLayout(
             throw std::invalid_argument("chunk payload must be <= " + std::to_string(max_payload_bytes) + " bytes");
         }
         fixed_index_[i] = fixed_.size();
+        if (column.default_commit_time) commit_time_columns_.push_back(fixed_.size());
         fixed_.push_back(fixed);
     }
     payload_bytes_ = offset;
     bit_string_blocks_ = schema_.columns.size() == 1U && schema_.columns.front().type.kind == ColumnKind::kBits &&
                          !schema_.columns.front().nullable;
+}
+
+namespace {
+
+// Bit `bit` of `bytes`; bits past the end are zero (a chunk without state).
+[[nodiscard]] bool BitOrZero(std::span<const std::uint8_t> bytes, std::size_t bit) noexcept {
+    return bit / 8U < bytes.size() && GetBit(bytes.data(), bit);
+}
+
+}  // namespace
+
+void ChunkLayout::StampCommitTime(std::span<const std::uint8_t> before_payload,
+    std::span<const std::uint8_t> before_presence, std::span<const std::uint8_t> presence,
+    const std::vector<bool>& var_changed, std::uint64_t commit_time_ms, std::vector<std::uint8_t>* payload) const {
+    if (commit_time_columns_.empty()) return;
+    std::array<std::uint8_t, 8> time{};
+    for (std::size_t i = 0; i < time.size(); ++i) time[i] = static_cast<std::uint8_t>(commit_time_ms >> (8U * i));
+    // A chunk without state reads as zero bytes.
+    std::vector<std::uint8_t> zero;
+    if (before_payload.size() < payload_bytes_) {
+        zero.assign(payload_bytes_, 0U);
+        before_payload = zero;
+    }
+    std::vector<std::uint8_t> was;
+    std::vector<std::uint8_t> now;
+    for (std::size_t block = 0; block < block_count_; ++block) {
+        if (!BitOrZero(presence, block)) continue;
+        // Compares the value's bytes, as ReadValueBits gives them.
+        const auto differs = [&](const FixedColumn& column) {
+            if (column.validity != kNoValidity &&
+                BitOrZero(before_payload, column.validity * 8U + block) != BitOrZero(*payload, column.validity * 8U + block))
+                return true;
+            const std::size_t first = column.values * 8U + block * column.width;
+            was.resize((column.width + 7U) / 8U);
+            now.resize(was.size());
+            ReadValueBits(before_payload.data(), first, was.data(), column.width);
+            ReadValueBits(payload->data(), first, now.data(), column.width);
+            return was != now;
+        };
+        const bool block_changed = !BitOrZero(before_presence, block) || (block < var_changed.size() && var_changed[block]) ||
+            std::any_of(fixed_.begin(), fixed_.end(), differs);
+        if (!block_changed) continue;
+        for (const auto fixed : commit_time_columns_) {
+            // A value the commit gives the column itself stays.
+            if (differs(fixed_[fixed])) continue;
+            WriteValueBits(payload->data(), fixed_[fixed].values * 8U + block * fixed_[fixed].width, time.data(), 64U);
+        }
+    }
 }
 
 const ChunkLayout::FixedColumn* ChunkLayout::FixedColumnAt(std::size_t index) const noexcept {
@@ -102,24 +152,32 @@ const Column* ChunkLayout::VarColumn(std::uint32_t column_id) const noexcept {
 }
 
 void ChunkLayout::RequireValidVars(const ChunkVars& vars, const std::vector<std::uint8_t>& presence) const {
+    RequireValidVarsView(vars, presence);
+}
+
+void ChunkLayout::RequireValidVarsView(const ChunkVars& vars, std::span<const std::uint8_t> presence) const {
+    if (presence.size() != (block_count_ + 7U) / 8U)
+        throw std::invalid_argument("variable values require the complete presence bitmap");
     for (const auto entry : vars) {
-        const auto where = "column " + std::to_string(entry.key.column_id) + " block " +
-                           std::to_string(entry.key.block_index);
+        const auto fail = [&](std::string reason) {
+            throw std::invalid_argument("column " + std::to_string(entry.key.column_id) + " block " +
+                std::to_string(entry.key.block_index) + ": " + reason);
+        };
         const Column* column = VarColumn(entry.key.column_id);
         if (column == nullptr) {
-            throw std::invalid_argument(where + ": no text or bytes column has this id");
+            fail("no text or bytes column has this id");
         }
         if (entry.key.block_index >= block_count_ || !GetBit(presence.data(), entry.key.block_index)) {
-            throw std::invalid_argument(where + ": a value of an absent block");
+            fail("a value of an absent block");
         }
         if (entry.value.size() > column->type.size) {
-            throw std::invalid_argument(where + ": longer than " + ColumnTypeName(column->type));
+            fail("longer than " + ColumnTypeName(column->type));
         }
         if (entry.value.empty() && !column->nullable) {
-            throw std::invalid_argument(where + ": an empty value stored in a column that cannot be NULL");
+            fail("an empty value stored in a column that cannot be NULL");
         }
         if (column->type.kind == ColumnKind::kText && !IsUtf8(entry.value)) {
-            throw std::invalid_argument(where + ": text that is not UTF-8");
+            fail("text that is not UTF-8");
         }
     }
 }
@@ -291,8 +349,29 @@ void TranslateChunk(
                     next.data() + fixed->values, payload->data() + old->values,
                     BytesForBits(block_count * fixed->width));
                 if (fixed->validity != ChunkLayout::kNoValidity) {
+                    // SET NULL: every present block has a value. A NULL that
+                    // DROP NULL found none of keeps its zero value bits.
                     std::memcpy(
-                        next.data() + fixed->validity, payload->data() + old->validity, BytesForBits(block_count));
+                        next.data() + fixed->validity,
+                        old->validity != ChunkLayout::kNoValidity ? payload->data() + old->validity : presence.data(),
+                        BytesForBits(block_count));
+                }
+            } else if (before.nullable != column.nullable) {
+                // No entry is NULL of a NULL column and the empty value of
+                // another: SET NULL keeps empty values as entries, DROP NULL
+                // drops them.
+                std::vector<bool> stored(column.nullable ? block_count : 0U, false);
+                for (const auto entry : *vars) {
+                    if (entry.key.column_id != column.id) continue;
+                    if (column.nullable) stored[entry.key.block_index] = true;
+                    else if (entry.value.empty()) var_changes.push_back(VarChange{.key = entry.key, .value = std::nullopt});
+                }
+                for (std::size_t block = 0; block < stored.size(); ++block) {
+                    if (stored[block] || !GetBit(presence.data(), block)) continue;
+                    var_changes.push_back(VarChange{
+                        .key = VarKey{.column_id = column.id, .block_index = static_cast<std::uint32_t>(block)},
+                        .value = std::vector<std::uint8_t>{},
+                    });
                 }
             }
             continue;

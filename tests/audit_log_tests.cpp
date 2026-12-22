@@ -4,10 +4,13 @@
 
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -157,6 +160,17 @@ void TestLoginEvents() {
     assert(!Contains(ReadAll(e.audit_path), "SCRAM"));
 }
 
+void TestRejectedHelloWithOptionsNamesUser() {
+    Engine e;
+    auto session = e.Session(11);
+    const auto response = e.Run(session, "HELLO 3 USER admin $1 WITH statement_timeout_ms = -1");
+    assert(response.starts_with("-ERR INVALID_ARGUMENT reason=option_value"));
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 1U);
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":11", "\"ok\":false",
+                     "\"user\":\"admin\"", "\"reason\":\"invalid_login\""});
+}
+
 // Logins that channel binding refuses: one bound to another connection, one
 // not bound on a server that requires it, and one not bound for a user that
 // requires it.
@@ -196,6 +210,15 @@ void TestChannelBindingEvents() {
         LineWith(lines, {"\"event\":\"login\"", "\"connection\":24", "\"user\":\"admin\"", "\"ok\":false",
                          "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"channel_binding_required\""});
     }
+    {
+        Engine e(chunkdb::EngineConfig{.max_auth_failures = 1U});
+        auto relayed = tls(e, 25);
+        assert(bound_login(e, relayed, relay).starts_with(
+            "-ERR AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding "));
+        assert(relayed.close_after_reply);
+        LineWith(Lines(e.audit_path), {"\"connection\":25", "\"user\":\"admin\"", "\"error_code\":\"AUTH_FAILED\"",
+                                      "\"reason\":\"channel_binding\""});
+    }
     chunkdb::EngineConfig config;
     config.require_channel_binding = true;
     Engine strict(config);
@@ -203,6 +226,70 @@ void TestChannelBindingEvents() {
     assert(strict.Login(unbound, kAdmin, std::string(kPassword)).rfind("-ERR AUTH_REQUIRED reason=channel_binding ", 0) == 0);
     LineWith(Lines(strict.audit_path), {"\"connection\":31", "\"user\":\"admin\"", "\"ok\":false",
                                         "\"error_code\":\"AUTH_REQUIRED\"", "\"reason\":\"channel_binding\""});
+}
+
+// Logins that user admission refuses: one with a right proof whose user's
+// verifier changed and changed back between HELLO and AUTH, and one past
+// the user's connection limit.
+void TestAdmissionLoginEvents() {
+    Engine e;
+    auto admin = e.Admin(40);
+    const std::string verifier = Verifier("pw");
+    assert(e.Run(admin, "CREATE USER bot VERIFIER $1", Parameters{verifier}) == "+OK\r\n");
+    auto stale = e.Session(41);
+    const auto login = chunkdb::scram::StartClientLogin("bot", chunkdb::scram::NewNonce());
+    const auto first = e.Run(stale, chunkdb::test::HelloUserLine("bot"), Parameters{login.first});
+    assert(first.rfind("+SCRAM ", 0) == 0);
+    const auto final = chunkdb::scram::FinishClientLogin(login, "pw", first.substr(7, first.size() - 9));
+    assert(e.Run(admin, "ALTER USER bot VERIFIER $1", Parameters{Verifier("other")}) == "+OK\r\n");
+    assert(e.Run(admin, "ALTER USER bot VERIFIER $1", Parameters{verifier}) == "+OK\r\n");
+    assert(e.Run(stale, "AUTH $1", Parameters{final.message}).rfind("-ERR AUTH_FAILED reason=stale_login ", 0) == 0);
+    assert(e.Run(admin, "ALTER USER bot LIMIT max_connections = 1") == "+OK\r\n");
+    auto holding = e.Session(42);
+    assert(e.Login(holding, "bot", std::string("pw")).rfind("%", 0) == 0);
+    auto limited = e.Session(43);
+    assert(e.Login(limited, "bot", std::string("pw")).rfind("-ERR RATE_LIMITED reason=max_connections ", 0) == 0);
+
+    const auto lines = Lines(e.audit_path);
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":41", "\"user\":\"bot\"", "\"ok\":false",
+                     "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"stale_login\""});
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":43", "\"user\":\"bot\"", "\"ok\":false",
+                     "\"error_code\":\"RATE_LIMITED\"", "\"reason\":\"max_connections\""});
+}
+
+// Logins whose user changes between HELLO and AUTH: the reason is the one the
+// user gives as of AUTH.
+void TestCredentialsChangedDuringLoginEvents() {
+    Engine e;
+    auto admin = e.Admin(40);
+    const std::string password = "bot-private-password";
+    const std::string verifier = Verifier(password);
+    assert(e.Run(admin, "CREATE USER bot VERIFIER $1", {verifier}) == "+OK\r\n");
+    // HELLO on connection `id`, then `change` from the admin, then AUTH with
+    // the password that was right at HELLO.
+    const auto login_around = [&](std::uint64_t id, const std::string& change, const Parameters& parameters) {
+        auto session = e.Session(id);
+        const auto login = chunkdb::scram::StartClientLogin("bot", chunkdb::scram::NewNonce());
+        const auto first = e.Run(session, chunkdb::test::HelloUserLine("bot"), Parameters{login.first});
+        assert(first.rfind("+SCRAM ", 0) == 0);
+        assert(e.Run(admin, change, parameters) == "+OK\r\n");
+        const auto final_message =
+            chunkdb::scram::FinishClientLogin(login, password, chunkdb::test::ServerFirstOf(first));
+        assert(e.Run(session, "AUTH $1", Parameters{final_message.message}).rfind("-ERR AUTH_FAILED", 0) == 0);
+    };
+    login_around(41, "ALTER USER bot REQUIRE CHANNEL BINDING", {});
+    assert(e.Run(admin, "ALTER USER bot NO REQUIRE CHANNEL BINDING") == "+OK\r\n");
+    login_around(42, "ALTER USER bot VERIFIER $1", {Verifier("bot-other-password")});
+    assert(e.Run(admin, "ALTER USER bot VERIFIER $1", {verifier}) == "+OK\r\n");
+    login_around(43, "DROP USER bot", {});
+
+    const auto lines = Lines(e.audit_path);
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":41", "\"user\":\"bot\"", "\"ok\":false",
+                     "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"channel_binding_required\""});
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":42", "\"user\":\"bot\"", "\"ok\":false",
+                     "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"wrong_password\""});
+    LineWith(lines, {"\"event\":\"login\"", "\"connection\":43", "\"user\":\"bot\"", "\"ok\":false",
+                     "\"error_code\":\"AUTH_FAILED\"", "\"reason\":\"unknown_user\""});
 }
 
 // Every audited statement, with the names it acts on, and a failure with its
@@ -221,6 +308,8 @@ void TestStatementEvents() {
     assert(e.Run(admin, "ALTER USER bot MANAGES USERS") == "+OK\r\n");
     assert(e.Run(admin, "GRANT READ ON t TO bot") == "+OK\r\n");
     assert(e.Run(admin, "REVOKE READ ON t FROM bot") == "+OK\r\n");
+    assert(e.Run(admin, "GRANT ADMIN ON t_* TO bot") == "+OK\r\n");
+    assert(e.Run(admin, "GRANT MONITOR, BACKUP ON * TO bot") == "+OK\r\n");
     assert(e.Run(admin, "DROP USER bot") == "+OK\r\n");
     assert(e.Run(admin, "BACKUP TO 'backup-sentinel'").rfind("-", 0) != 0);
     assert(e.Run(admin, "MIGRATE 'add_note' ALTER TABLE t ADD COLUMN note text(4) NULL").rfind("-", 0) != 0);
@@ -244,14 +333,16 @@ void TestStatementEvents() {
     statement({"\"event\":\"alter_user\"", "\"target_user\":\"bot\""});
     statement({"\"event\":\"grant\"", "\"table\":\"t\"", "\"target_user\":\"bot\""});
     statement({"\"event\":\"revoke\"", "\"table\":\"t\"", "\"target_user\":\"bot\""});
+    statement({"\"event\":\"grant\"", "\"table\":\"t_*\"", "\"target_user\":\"bot\""});
+    statement({"\"event\":\"grant\"", "\"table\":\"*\"", "\"target_user\":\"bot\""});
     statement({"\"event\":\"drop_user\"", "\"target_user\":\"bot\""});
     statement({"\"event\":\"backup\"", "\"ok\":true"});
     statement({"\"event\":\"migrate\"", "\"table\":\"t\"", "\"migration\":\"add_note\""});
     statement({"\"event\":\"drop_table\"", "\"table\":\"t\"", "\"ok\":true"});
     statement({"\"event\":\"drop_table\"", "\"table\":\"missing\"", "\"ok\":false", "\"error_code\":\"NO_TABLE\""});
     statement({"\"event\":\"reload_tls\"", "\"ok\":false", "\"error_code\":\"INVALID_ARGUMENT\""});
-    // One login and the fourteen statements above, nothing else.
-    assert(lines.size() == 15U);
+    // One login and the sixteen statements above, nothing else.
+    assert(lines.size() == 17U);
 
     // No password, verifier, value or parameter reaches the file.
     const auto text = ReadAll(e.audit_path);
@@ -260,6 +351,48 @@ void TestStatementEvents() {
     // Text sentinels: digits could appear in times and ids.
     assert(!Contains(text, "hidden") && !Contains(text, "backup-sentinel"));
     assert(!Contains(text, "SET BLOCK") && !Contains(text, "GET BLOCK"));
+}
+
+// ADD VERIFIER and DROP OLD VERIFIER are audited as alter_user with the form
+// that ran, a refused one with its code, and no verifier reaches the file.
+void TestVerifierRotationEvents() {
+    Engine e;
+    auto admin = e.Admin(3);
+    const std::vector<std::uint8_t> salt(16U, 9U);
+    const auto verifier = [&salt](const std::string& password) {
+        return chunkdb::scram::FormatVerifier(chunkdb::scram::MakeVerifier(password, salt, chunkdb::scram::kMinIterations));
+    };
+    assert(e.Run(admin, "CREATE USER bot VERIFIER $1", {verifier("bot-old-password")}) == "+OK\r\n");
+    assert(e.Run(admin, "ALTER USER bot ADD VERIFIER $1", {verifier("bot-new-password")}) == "+OK\r\n");
+    assert(e.Run(admin, "ALTER USER bot ADD VERIFIER $1", {Verifier("bot-third-password")}).rfind("-ERR INVALID_ARGUMENT", 0) == 0);
+    assert(e.Run(admin, "ALTER USER bot DROP OLD VERIFIER") == "+OK\r\n");
+    const auto lines = Lines(e.audit_path);
+    std::size_t done = 0, refused = 0;
+    for (const auto& line : lines) {
+        if (!Contains(line, "\"event\":\"alter_user\"") || !Contains(line, "\"target_user\":\"bot\"")) continue;
+        if (Contains(line, "\"ok\":true")) ++done;
+        if (Contains(line, "\"ok\":false") && Contains(line, "\"error_code\":\"INVALID_ARGUMENT\"")) ++refused;
+    }
+    assert(done == 2U && refused == 1U);
+    const std::vector<std::string> event{"\"event\":\"alter_user\"", "\"target_user\":\"bot\""};
+    const auto with = [&event](std::vector<std::string> parts) {
+        parts.insert(parts.end(), event.begin(), event.end());
+        return parts;
+    };
+    LineWith(lines, with({"\"ok\":true", "\"change\":\"add_verifier\""}));
+    LineWith(lines, with({"\"ok\":false", "\"change\":\"add_verifier\""}));
+    LineWith(lines, with({"\"ok\":true", "\"change\":\"drop_old_verifier\""}));
+    assert(e.Run(admin, "ALTER USER bot VERIFIER $1", {verifier("bot-reset-password")}) == "+OK\r\n");
+    assert(e.Run(admin, "ALTER USER bot MANAGES USERS") == "+OK\r\n");
+    assert(e.Run(admin, "ALTER USER bot LIMIT max_connections = 4") == "+OK\r\n");
+    assert(e.Run(admin, "ALTER USER bot REQUIRE CHANNEL BINDING") == "+OK\r\n");
+    const auto all = Lines(e.audit_path);
+    LineWith(all, with({"\"change\":\"verifier\""}));
+    LineWith(all, with({"\"change\":\"manages_users\""}));
+    LineWith(all, with({"\"change\":\"limit\""}));
+    LineWith(all, with({"\"change\":\"requires_channel_binding\""}));
+    const auto text = ReadAll(e.audit_path);
+    assert(!Contains(text, "SCRAM-SHA-256") && !Contains(text, "password\""));
 }
 
 // A statement of a connection whose user was dropped is audited as refused.
@@ -274,6 +407,26 @@ void TestDroppedUserEvents() {
     assert(bot.close_after_reply);
     LineWith(Lines(e.audit_path), {"\"event\":\"create_table\"", "\"connection\":4", "\"user\":\"bot\"",
                                    "\"ok\":false", "\"error_code\":\"AUTH_REQUIRED\""});
+}
+
+// ENABLE FEATURE is audited when it succeeds (here a feature a new directory
+// already records) and when it is refused, without the right or with an
+// unknown name.
+void TestEnableFeatureEvents() {
+    Engine e;
+    auto admin = e.Admin(5);
+    assert(e.Run(admin, "CREATE USER bot VERIFIER $1", {Verifier("bot-password")}) == "+OK\r\n");
+    assert(e.Run(admin, "ENABLE FEATURE 'feed_slots'") == "+OK\r\n");
+    assert(e.Run(admin, "ENABLE FEATURE 'no_such_feature'").rfind("-ERR INVALID_ARGUMENT", 0) == 0);
+    auto bot = e.Session(6);
+    assert(e.Login(bot, "bot", std::string("bot-password")).rfind("%", 0) == 0);
+    assert(e.Run(bot, "ENABLE FEATURE 'feed_slots'").rfind("-ERR PERMISSION_DENIED", 0) == 0);
+    const auto lines = Lines(e.audit_path);
+    LineWith(lines, {"\"event\":\"enable_feature\"", "\"connection\":5", "\"user\":\"admin\"", "\"ok\":true"});
+    LineWith(lines, {"\"event\":\"enable_feature\"", "\"connection\":5", "\"user\":\"admin\"", "\"ok\":false",
+                     "\"error_code\":\"INVALID_ARGUMENT\""});
+    LineWith(lines, {"\"event\":\"enable_feature\"", "\"connection\":6", "\"user\":\"bot\"", "\"ok\":false",
+                     "\"error_code\":\"PERMISSION_DENIED\""});
 }
 
 // The file is private, and Reopen (SIGHUP) moves later lines to a new file
@@ -334,20 +487,68 @@ void TestJsonEscaping() {
 // name, so a client cannot put arbitrary or oversized bytes into the log.
 void TestInvalidUserNames() {
     Engine e;
-    const std::string names[] = {"Admin", std::string(200, 'a'), "\xff\xfe"};
+    const std::string names[] = {"Admin", std::string(200, 'a'), "\xff\xfe", "admin!", "admin\r!"};
     std::uint64_t id = 20;
     for (const auto& name : names) {
         auto session = e.Session(id++);
         assert(e.Login(session, name, std::nullopt).rfind("-ERR", 0) == 0);
     }
     const auto lines = Lines(e.audit_path);
-    assert(lines.size() == 3U);
+    assert(lines.size() == std::size(names));
     for (const auto& line : lines) {
         assert(Contains(line, "\"user\":\"\"") && Contains(line, "\"reason\":\"invalid_user_name\""));
         assert(line.size() < 300U);
     }
     const auto all = ReadAll(e.audit_path);
     assert(!Contains(all, "Admin") && !Contains(all, std::string(200, 'a')) && !Contains(all, "\xff"));
+}
+
+void TestHelloRequiresASeparatedUserField() {
+    Engine e;
+    const auto login = chunkdb::scram::StartClientLogin(kAdmin, chunkdb::scram::NewNonce());
+    auto session = e.Session(30);
+    assert(e.Run(session, "HELLO 3 USER admin$1", {login.first}).starts_with("-ERR SYNTAX "));
+    assert(session.pending_login == nullptr);
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 1U);
+    LineWith(lines, {"\"connection\":30", "\"user\":\"\"", "\"reason\":\"invalid_user_name\""});
+}
+
+void TestAuditQueueDropsNewest() {
+    Engine e;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool blocked = false;
+    bool released = false;
+    const std::function<void()> hook = [&] {
+        std::unique_lock lock(mutex);
+        blocked = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    };
+    e.audit->SetBeforeWriteHookForTests(&hook);
+    chunkdb::AuditLog::Event event{.event = "login", .user = kAdmin, .peer = kPeer};
+    event.connection = 1U;
+    e.audit->Enqueue(event);
+    {
+        std::unique_lock lock(mutex);
+        assert(changed.wait_for(lock, std::chrono::seconds(5), [&] { return blocked; }));
+    }
+    for (std::uint64_t id = 2U; id <= 258U; ++id) {
+        event.connection = id;
+        e.audit->Enqueue(event);
+    }
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
+    changed.notify_all();
+    e.audit->DrainPendingForTests();
+    e.audit->SetBeforeWriteHookForTests(nullptr);
+    const auto lines = Lines(e.audit_path);
+    assert(lines.size() == 257U);
+    assert(Contains(lines.front(), "\"connection\":1,"));
+    assert(Contains(lines.back(), "\"connection\":257,"));
 }
 
 class LogCapture {
@@ -458,13 +659,34 @@ void TestLoginLimits() {
 }  // namespace
 
 int main() {
+    {
+        Engine e;
+        auto session = e.Admin(42U);
+        auto callbacks = std::make_shared<chunkdb::SessionControlCallbacks>();
+        callbacks->cancel = [](const auto&, auto) { return true; };
+        callbacks->kill = [](const auto&, auto) { return false; };
+        session.connection_controls = callbacks;
+        assert(e.Run(session, "CANCEL 18446744073709551615").find("#t") != std::string::npos);
+        assert(e.Run(session, "KILL CONNECTION 10").find("#f") != std::string::npos);
+        const auto lines = Lines(e.audit_path);
+        (void)LineWith(lines, {"\"event\":\"cancel\"", "\"target_connection\":18446744073709551615", "\"connection\":42", "\"ok\":true"});
+        (void)LineWith(lines, {"\"event\":\"kill_connection\"", "\"target_connection\":10", "\"ok\":true"});
+        assert(!Contains(ReadAll(e.audit_path), kPassword));
+    }
     TestLoginEvents();
+    TestRejectedHelloWithOptionsNamesUser();
     TestChannelBindingEvents();
+    TestAdmissionLoginEvents();
+    TestCredentialsChangedDuringLoginEvents();
     TestStatementEvents();
+    TestVerifierRotationEvents();
     TestDroppedUserEvents();
+    TestEnableFeatureEvents();
     TestFileAndReopen();
     TestJsonEscaping();
     TestInvalidUserNames();
+    TestHelloRequiresASeparatedUserField();
+    TestAuditQueueDropsNewest();
     TestSlowStatements();
     TestLoginLimits();
     std::printf("audit log tests passed\n");

@@ -6,6 +6,10 @@ For end-user installation and running instructions, use:
 - [README.md](README.md)
 - [docs/WINDOWS_NATIVE.md](docs/WINDOWS_NATIVE.md)
 
+## Changelog
+
+Add your CHANGELOG entry as a file `changelog.d/<branch>.md`, not by editing `CHANGELOG.md`; see [changelog.d/README.md](changelog.d/README.md).
+
 ## Local Test Policy
 
 Before opening a PR:
@@ -26,6 +30,10 @@ Each checkout and configuration keeps its build in a named volume and mounts sou
 The script uses `chunkdb:stand`, optional ccache already in that image, and
 `PARALLEL_JOBS` (default 6). Each cache admits one run at a time; explicit CTest
 arguments replace the default CI smoke selection.
+
+From the build directory, rerun every secondary index smoke group with
+`ctest -L '^smoke$' -R '^secondary_index_' --no-tests=error`. Add `--verbose`
+to see the case names and timings that the TSan shards log.
 
 Run the quick gate with `CHUNKDB_WERROR=ON`. `quick.sh` defaults it to `OFF`,
 but every `Build and Test` CI job (Linux, macOS, Windows, and both TLS jobs)
@@ -124,8 +132,12 @@ not an aggregate deadline for a complete reply or DNS/connect.
 
 Build both benchmarks with the reporting changes before comparing them. The
 tool records each binary's build-stamped source commit, clean/modified state,
-Release/Debug configuration and benchmark-source fingerprint. The JSON includes
-raw samples, exact commands and binary hashes; save it with the Markdown.
+Release/Debug configuration, benchmark-source fingerprint, chunk lock mode,
+compiled-in failpoint status and commit-time mode. Ordinary comparisons require
+matching geometry, build type, chunk lock mode, failpoint settings and commit-time
+mode. Noise controls require complete raw samples with the same current build
+metadata. The JSON includes raw samples, exact commands and binary hashes.
+Save it with the Markdown.
 Each benchmark process's stdout, stderr, exit status and UTC start/end are
 saved before parsing, in `FILE.runs/` next to `--json FILE` (otherwise in a new
 directory under the temporary directory, printed at start).
@@ -148,15 +160,21 @@ Format excerpt (synthetic values illustrating columns, not a measurement):
 
 The tool runs the scenarios from both builds in spawn mode, alternating which build goes first, 15 times each. Paired statistics match run identity and seed, independently of execution order. They resample whole after/before req/s ratios100000 times, with the Mersenne Twister draws of Python's random.Random, seed20261011, reset per row, and report median, sample SD and95% percentile intervals using Type7 linear quantiles. Pairs are treated as exchangeable; cross-pair drift is not modeled. The ordinary ratio-of-medians change is retained as a diagnostic, with absolute rate/latency distributions. `--runs 1` remains a smoke check with unavailable CI/SD and no PASS or regression claim; inference needs at least two pairs and small samples remain limited. Exit0 means no gated criterion met, not proof of equivalence.
 
-The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The fsync-wal configuration and reported-only exit policy remain unchanged:
+The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The default profiles are `relaxed,fsync-wal`.
 
 
 | Profile | Durability | Requests | Clients / server workers | Region | Gates |
 | --- | --- | --- | --- | --- | --- |
 | `relaxed` | `relaxed` | 200 000 | 4 / 4 | 2048x2048 blocks | yes, 5% |
 | `fsync-wal` | `fsync-wal` | 5 000 | 16 / 16 | 256x256 blocks | no, reported only |
+| `fsync-wal-world` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | 5% paired budget and shared durability targets |
+| `fsync-wal-world-shared` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | 5% paired budget with shared durability on both sides |
 
 Calibrate the same binary at the start of each window and retain every raw sample, absolute metric and paired interval. An inconclusive interval is not evidence of equivalent speed. Verify that durable measurements use the intended persistent storage rather than a temporary-memory filesystem.
+
+Select `--profiles fsync-wal-world-shared` on both commands to check shared durability regressions. The comparator opts into shared durability for the control and both compared builds and checks the reported path. Use `fsync-wal-world` to measure the improvement over native WAL. That profile uses native WAL for the control and before runs and opts into shared durability after. It requires at least four changed writes per sync, twice the median paired throughput and p99 at or below the baseline median. The achievable improvement depends on the storage device's flush cost. [Calibration and paired commands](docs/design/WAL_FLUSH_SHARING.md#remeasurement)
+
+Run the [relaxed world latency budget](bench/README.md#relaxed-world-latency-budget) on the paired benchmark machine for changes to storage on the request path. It checks each candidate run's maximum so rare stalls also fail the gate.
 
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 
@@ -175,11 +193,11 @@ The variant is for benchmark comparisons on fresh data only: its commit times ar
 cmake -S . -B build-constant-time -DCMAKE_BUILD_TYPE=Release -DCHUNKDB_BENCH_CONSTANT_COMMIT_TIME=ON
 cmake --build build-constant-time --target chunkdb_server_bench
 build/chunkdb_budget_compare build-constant-time build \
-  --window-id WINDOW --noise-reference noise.json \
-  --markdown commit-time.md --json commit-time.json
+  --commit-time-experiment --window-id WINDOW --noise-reference build/noise.json \
+  --markdown build/commit-time.md --json build/commit-time.json
 ```
 
-The constant build is the before side, so the reported change is the cost of commit-time bookkeeping.
+The experiment requires the constant build on the before side and the wall-clock build on the after side. Build both from the same clean source commit and keep measurement output in the build directory. Both binaries must report the same benchmark source fingerprint and other build settings. If either side uses WATCH, use `--watch-both` so both sides run the same workload.
 
 ### Feed subscribers
 
@@ -213,6 +231,18 @@ The noise reference must match those settings; an unwatched control is refused.
 The watches run in the benchmark process, so their reading of every push shares the machine with the clients.
 Watches beyond 64 raise the spawned server's watch limit; an external server needs `--max-watches`.
 
+### Single-subscriber lag
+
+Run `world` with 16 clients and workers and pipeline depth 1. The relaxed profile uses one ordinary watch with a 5 ms p50 and 20 ms p99 budget from request send to push receipt. The fsync-wal profile uses one durable slot watch with a p50 budget under 10 ms. The lag check saves the tagged watched and unwatched JSON reports. Both profiles require an absolute requests/s floor, at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. The reports include end lag in revisions and watch CPU time. The ordinary watch also reports commit-to-receipt diagnostics.
+
+Pass the benchmark binary, durability profile, minimum requests/s, and output prefix in that order. Calibrate the minimum rate per machine and profile from repeated baseline runs, then keep it fixed for the paired comparison. The lag targets in milliseconds apply independently of the machine's rate floor.
+
+```bash
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" relaxed "$RELAXED_MIN_REQ_S" watch-relaxed
+bash scripts/bench/check_watch_lag.sh "$AFTER_BUILD_DIR/chunkdb_server_bench" fsync-wal "$FSYNC_WAL_MIN_REQ_S" watch-fsync-wal
+```
+
+Use Release builds and `jq`. The [watch delivery investigation](docs/design/WATCH_DELIVERY_RATE.md) gives the baseline commands and explains the stage report.
 
 ## Issue triage
 
@@ -228,13 +258,21 @@ Use a compiler with those runtimes (Linux Clang if the macOS toolchain lacks lib
 | --- | --- |
 | `request` | Request line buffer, parameter frames with their total byte bound, SCRAM messages. |
 | `cql` | CQL lexer and parser. |
-| `wal` | WAL header and frame replay. |
+| `wal` | WAL header and frame replay with the TAG, SCHEMA, USER, GROUP, MESSAGE and WRITE_TAG fields, and the commit group frame scan. |
 | `image` | Chunk image parser. |
 | `chunk_form` | Chunk form decoder (`SET CHUNK`). |
-| `manifest` | Store (table) manifest and data directory manifest. |
+| `manifest` | Store (table) manifest, data directory manifest and catalog revision record. |
 | `slots` | Change feed slot records. |
-| `migrations` | Migration ledger and journal. |
+| `migrations` | Migration ledger, pending migration journal and pending feature activation decision. |
 | `backup` | Backup marker record. |
+| `users` | Users file, validated and decoded. |
+| `index_manifest` | Secondary index manifest. |
+| `txn_intent` | Transaction intent record, from bytes and from a stream. |
+| `wal_archive` | WAL archive seal record and chain file. |
+| `coordinate_index` | Coordinate index shard log, inventory and count file, with two and three axes. |
+| `commit_group` | Commit group decision, receipt and seal records, journal header, journal inventory and ID inventory. |
+| `commit_owner` | Commit owner scope, root, pages, tree keys, member, coverage, group, observation and edge values, counter record. |
+| `replication` | Replication push decoder and reader (`APPLY`). |
 
 ```bash
 scripts/ci/fuzz.sh 60 [TARGET...]
@@ -244,13 +282,18 @@ The script builds `build/fuzz` and runs each target for the given seconds.
 It starts from seeds written by `chunkdb_fuzz_seeds` with the production serializers, the corpus kept in `build/fuzz/fuzz/corpus`, and `fuzz/regression`.
 Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
-The request harness runs the server's own `ReadParameterFrames`.
+The archive, coordinate index and commit harnesses repair the inner checksums, digests and stated extents of their formats the same way.
+The commit harnesses parse a copy with only checksums repaired, so a changed length reaches its extent check, and then a copy with the extents set from the input.
+The WAL harness replays with every known feature and with only the features the WAL header states.
+The first byte of a coordinate index input selects its model and the committed extent of its shard log.
+The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
 CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
 A failing run uploads the crash inputs as an artifact.
 
 To keep a crash as a regression, fix the bug and copy the input to `fuzz/regression/NAME/`.
 Every normal test build replays those files and the generated seeds through the same entry points without libFuzzer (`ctest -R fuzz_replay`).
+The same build requires the positive seeds to decode to their fields and the refusal seeds to reach their refusal (`ctest -R fuzz_seed_check`), so they keep reaching the decoders behind the checksums.
 Reproduce a finding with `build/fuzz/fuzz/bin/chunkdb_fuzz_NAME PATH_TO_INPUT`.
 
 ## Checked documentation examples
@@ -264,9 +307,21 @@ build/chunkdb_docs_check walkthrough --server build/chunkdb_server --cli /path/t
 build/chunkdb_docs_check links
 ```
 
+Put feature details in the relevant topic under `docs/protocol/`, `docs/storage-format/`,
+`docs/durability/`, `docs/compatibility/`, `docs/cql/`, or the statement family under
+`docs/reference/`. Give a new subject its own page and link it from the nearest related
+topic. Keep index entries for topic navigation in their existing order. Link directly to
+the topic in new references and preserve the named anchors on the indexes for old links.
+
+Keep shared registries to one entry per line. Insert HELLO capability names, error codes
+and connection-closing reasons in alphabetical order. Insert format numbers in numeric
+order. Put feature-specific explanations and errors on the feature's topic page. Keep
+fields whose order describes the wire or disk layout in format order.
+
 Mark CLI shell input with `cql docs-check`, followed immediately by an `output` fence.
 The checker runs each page against a fresh authenticated data directory.
-Examples on the same page share its tables and named shell connections.
+Examples on the same page share its tables and named shell connections. Keep examples
+that depend on each other's setup on one page.
 Use `session=first` and `session=second` on input fences for two-connection scenarios.
 
 ~~~markdown
@@ -284,6 +339,7 @@ A checked watch must be followed by one checked SET BLOCK, which provides its co
 Use `sh docs-check-replay` when a slot already retains one change; the checker consumes it and stops the watcher.
 The walkthrough check then reuses one server for Quick start, README, blocks, migrations, and feed examples.
 Shell examples receive CHUNKDB_URI, CHUNKDB_PASSWORD, and a writable EXAMPLE_DIR.
+EXAMPLE_SERVER is the path to the built server used for the checks.
 The checker strips shell prompts while retaining all reply and error text.
 
 Only named volatile fields are normalized: generated passwords, server versions, epochs, and event or migration timestamps.

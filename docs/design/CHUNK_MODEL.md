@@ -68,10 +68,20 @@ A never-written chunk remains NULL instead of receiving a version on load.
 ## Index, tombstones and recovery
 
 One ordered coordinate index per table serves bounded scan pages without walking directories on each page.
-A writer answers scans and area reads from that index and reads no cell it does not list; area reads at a transaction snapshot probe every cell of the area instead.
-Ordinary writes update membership only on population transitions, with no index I/O for updates to an already populated chunk.
+A writer answers ordinary scans and area reads from that index and reads no cell it does not list.
+An area read at a transaction snapshot uses the index once the completed revision covers the snapshot's version; before that an unfinished included write may populate an unlisted cell, so every cell takes the snapshot read path.
+An unlisted cell can then hold a populated snapshot state only when a later write emptied it, and that write keeps the replaced state in the transaction history.
+The writer publishes membership and then the kept state under its exclusive chunk lock, and eviction cannot remove a chunk a writer holds, so the reader takes the shared lock of a cached chunk before it checks the history.
+A cell with no populated state at the snapshot is skipped without reading its files; the transaction's own writes are checked first, and every covered cell stays in its conflict set.
+A scan at a READ ONLY snapshot first waits for the completed revision to cover the snapshot; it lists the coordinates populated now or written after the snapshot and reads each at the snapshot.
+Ordinary writes update membership only on population transitions and adjust the table's present-block total only when it changes. A transaction publishes the net changes to the populated-chunk and present-block totals together after publishing its member identities. A checkpoint with a changed saved count syncs its image and atomically replaces the chunk's count file. Count publication leaves the retained inventory and its read-only cache identity intact.
 A new coordinate reserves its in-memory map node before the write can commit, and ordinary writes publish no persistent live hint before their commit decision.
-Each stable coordinate node carries atomic producing identity and population state; writes to an existing node publish those fields before completing their producer bound without taking the ordered-map mutex.
+Each stable coordinate node carries atomic producing identity and population state; writes to an existing node publish those fields and raise their run's revision bound before completing their producer bound without taking the ordered-map mutex.
+The index groups consecutive coordinates into runs of up to 64, each with an upper bound of its revisions; a write raises its run's bound after storing its revision, with one compare-and-swap and no lock.
+The run bound is a prefilter for pages of changes SINCE a revision and for pages at a READ ONLY snapshot: they skip each run whose bound is not above that revision and still check the revision of every coordinate in the other runs.
+Such a page takes one step per unchanged run and visits every coordinate of each changed run it crosses, under one hold of the ordered-map mutex for SINCE and one hold per batch of 256 steps at a snapshot.
+Runs are not merged when they shrink; an emptied run other than the first is removed and reused by a later split.
+A split that moves a coordinate to a new run stores the move before it reads the revision, and a write stores its revision before it reads its run, both sequentially consistent, so the new run's bound covers every completed write.
 These atomics are candidate hints, not a coherent returned chunk image; forms, producing revision and time are revalidated together under the chunk lock or obtained from a checked retained tombstone.
 `SCAN SINCE` uses only the node's acquire-loaded producing revision for its lower-bound prefilter and never excludes an entry because of its population flag or a revision above the captured completed frontier.
 The completed-frontier capture acquires the publication ordering of every producer it covers, so a node revision at or below the promised position cannot remain unpublished to that scan.
@@ -82,7 +92,7 @@ A committed empty identity remains an in-memory scan deletion while its image or
 A scan captures a coordinate page before acquiring any chunk locks.
 Publication takes the chunk lock before its short membership lock and releases membership before I/O.
 Checkpoint, backup and compaction retain the existing maintenance admission order.
-A relaxed background checkpoint may write a populated chunk's image and remove its WAL without the chunk lock ([maintenance pool](MAINTENANCE_POOL.md#checkpoint-file-work)); collection never does, and compaction's checkpoints and every SET CHUNK form wait for it.
+A relaxed background checkpoint may write a populated chunk's image and remove its WAL without the chunk lock. A full replacement without IF and SET CHUNK BLOCKS without IF can proceed within the backlog limit. Collection holds the chunk lock, and compaction and intent-backed chunk writes wait for the files. [Maintenance pool](MAINTENANCE_POOL.md#checkpoint-file-work)
 
 Each large directory with retained index decisions has a checked streaming `CKIX` log of live hints, deleted tombstones and explicit forget records.
 The inventory lists these logs rather than every directory containing a live image or WAL; recovery discovers live artifacts once and builds the ordered in-memory candidate index.
@@ -91,9 +101,15 @@ The checked `CKII` inventory lists sorted unique large coordinates, each log's c
 Its independently checksummed fixed header includes a nonzero monotonic inventory generation, advanced by each inventory publication and never reused within a table identity.
 Read-only point reads may reuse a completely admitted retained-boundary index only when that header's identity and generation still match inside the same stable snapshot bracket as their image and WAL.
 An ordinary block write changes the table snapshot generation without changing the inventory generation, so refreshing a point does not rebuild every retained shard after unrelated writes.
-Read-only scans and area reads rebuild their complete live-coordinate candidate index from a walk of the large-chunk directories, loading every image and WAL found, when the table snapshot generation changes after a writer publication, and publish it only after one unchanged equal-even whole-index observation.
-That private candidate index also includes producing revision and population copied under the locks of point-cache entries admitted at the same generation, preserving their existing cache authority until the generation changes.
-Cache ownership is pinned before taking individual chunk locks, and the published candidate contains scalar hints rather than borrowed cache pointers.
+Read-only scans and area reads admit all artifacts once, then refresh only coordinates recorded by the writer's volatile change ring inside its snapshot publication bracket.
+WAL flushes and repairs, full-chunk writes, transactions and checkpoints record their coordinates before changing artifacts, including new coordinates and empty states; repeated coordinates are loaded only once per refresh.
+The ring is bounded to 4096 entries and belongs to one writer session; a reader without a complete retained interval, after a restart, or across table-wide compaction performs full artifact admission instead.
+Older writers without a change ring remain readable through full admission; the ring supplies candidates, never data, commit decisions or retained deletion authority.
+Changed artifacts pass the same path and header validation as initial admission.
+When the inventory generation changes, changed coordinates take their retained boundaries from a newly admitted inventory; a tombstone is published inside its checkpoint's recorded bracket, and compaction records a table-wide invalidation.
+Producing revision and population copied under the locks of point-cache entries admitted at the same generation preserve their existing cache authority until the generation changes.
+Cache ownership is pinned before taking individual chunk locks; every allocation and artifact read finishes before an unchanged equal-even observation permits one allocation-free index update under its membership lock.
+An interrupted writer publication or a raced refresh publishes no partial index and advances no reader cursor.
 Every listed boundary covers a complete header and whole records; a listed log shorter than that boundary is damage.
 Recovery validates complete inventory and logs before mutating artifacts, resolves rollback intents, then reconciles committed image and WAL state.
 Conditional intent names encode exactly the table's dimensions and canonical shard placement.
@@ -115,7 +131,7 @@ Initial table staging contains a synced empty inventory before its catalog entry
 Direct store initialization also publishes the empty inventory before its manifest.
 Without a manifest, only a checked empty inventory with zero deletion floors and no other owned storage state may be adopted under exclusive admission, preserving its table identity and requiring matching dimensions.
 Owned temporary files from that unpublished initialization may then be removed; an inventory retaining any coordinate or compaction decision is never treated as a new store.
-Read-only readers rebuild on a changed equal-even snapshot generation and publish no partial index.
+Read-only readers refresh on a changed equal-even snapshot generation and publish no partial index.
 
 Collection durably publishes the emptying commit's tombstone and any new inventory entry before removing image or WAL files.
 The tombstone preserves the producing revision and time and records the schema of the retained empty baseline; collection allocates no user revision.
@@ -183,8 +199,8 @@ Different epochs, positions below retained history, unissued future positions an
 
 ## Durable slot filters
 
-The checked `CKSL` record uses format tag 4, a table dimensionality byte of 2 or 3 at offset 6, and a flags byte at offset 7 whose only defined bit preserves the filtered-record capability.
-Each slot may also carry an owner, selected by slot flag `0x40`.
+The checked `CKSL` record uses format tag 4, a table dimensionality byte of 2 or 3 at offset 6, and header flags at offset 7. Header flag `0x1` enables the filtered record format. Header flag `0x2` requires `0x1` and adds a one-byte area count (1 through 64) to each slot with areas. Without `0x2`, an area filter stores one area. Header flag `0x4` adds the partition count and, for multiple partitions, their positions and flags after the owner field.
+Slot flag `0x40` records an owner. Slot flag `0x80` marks a slot that needs resync after restore, SWAP TABLES or quarantine. A partitioned slot sets it whenever any partition needs resync. A lost slot cannot carry `0x80`.
 The epoch, durable watermark, slot count, per-slot flags and projection IDs retain their checked meanings, and an AREA stores signed little-endian first coordinates followed by last coordinates for every active axis.
 Every AREA must match the record dimensionality, have ordered endpoints on all active axes, and have zero inactive coordinates; decoding with a known table dimensionality refuses a mismatch before returning records.
 The complete CRC, slot and byte limits are checked before publication, truncated or malformed records are refused without mutation, and earlier record tags require explicit recreation rather than a dimensionality fallback.
@@ -197,3 +213,9 @@ Crash tests interrupt index publication, tombstone sync, image removal, archive-
 Concurrency tests pin collection against writes, scans, schema changes and backup with deterministic hooks.
 Clients and CLI gain matching dimension-aware forms, metadata, version and unknown-section fixtures before the server switches the public format.
 Separate server-side budget windows measure timestamp bookkeeping, coordinate width, membership transitions, sectioned encoding and metadata against ordinary requests.
+
+## Measurements
+
+The cost of `commit_time_ms` was measured on its own: main d900641 against the same source built with `CHUNKDB_BENCH_CONSTANT_COMMIT_TIME`, 15 paired runs per profile on Linux (AMD Ryzen 5 4600H, ext4).
+Recording the commit time costs 0.8-1.3% in the relaxed profile (world 57,366 -> 56,643 req/s, canvas 49,891 -> 49,384, simulation 50,804 -> 50,265) and is within noise under fsync-wal; no scenario comes near the 5% budget.
+Raw report and setup: [comparison](../../bench/artifacts/manual-runs/commit-time-20261118-linux-comparison.md), [conditions](../../bench/artifacts/manual-runs/commit-time-20261118-linux-metadata.txt).

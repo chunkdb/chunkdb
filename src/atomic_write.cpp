@@ -21,18 +21,35 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/zrle.hpp"
 #include "durability_io.hpp"
+#include "decimal.hpp"
 #include "wal_stream_pool.hpp"
 
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include "backup_windows_path.hpp"
 #else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
 namespace chunkdb {
+
+#ifdef _WIN32
+namespace {
+bool NeedsExtendedTemporaryPath(const std::filesystem::path& temporary) {
+    return temporary.native().size() >= static_cast<std::size_t>(MAX_PATH) &&
+        !temporary.native().starts_with(L"\\\\?\\");
+}
+
+std::filesystem::path ExtendedTemporaryPath(const std::filesystem::path& temporary) {
+    const auto parent = temporary.parent_path();
+    const auto absolute = AbsoluteWindowsBackupPath(parent.empty() ? std::filesystem::path(".") : parent);
+    return std::filesystem::path(BackupWindowsApiName((absolute / temporary.filename()).native(), true));
+}
+}  // namespace
+#endif
 
 bool IsAtomicWriteTransientError(const std::error_code& ec) {
     if (!ec) {
@@ -64,10 +81,13 @@ std::filesystem::path BuildAtomicTmpPath(const std::filesystem::path& path) {
     const auto tid = static_cast<std::uint64_t>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
     const auto id = seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    return path.string() + ".tmp." + std::to_string(CurrentProcessIdValue()) +
-           "." + std::to_string(tid) +
-           "." + std::to_string(now) +
-           "." + std::to_string(id);
+    std::filesystem::path temporary = path.string() + ".tmp." + std::to_string(CurrentProcessIdValue()) +
+        "." + std::to_string(tid) + "." + std::to_string(now) + "." + std::to_string(id);
+#ifdef _WIN32
+    // The target can be below MAX_PATH while its temporary name exceeds it.
+    if (NeedsExtendedTemporaryPath(temporary)) return ExtendedTemporaryPath(temporary);
+#endif
+    return temporary;
 }
 std::uint64_t TmpArtifactAgeMs(const std::filesystem::path& tmp_path) {
     std::error_code ts_ec;
@@ -98,19 +118,19 @@ bool ShouldCleanupTmpArtifactForCurrentProcess(
         return true;
     }
 
-    std::int64_t pid = -1;
-    if (!TryParseInt64(suffix.substr(0, dot), &pid) || pid <= 0) {
+    const auto pid = ParseStoredInt64(std::string_view(suffix).substr(0, dot));
+    if (!pid || *pid <= 0) {
         return true;
     }
 
     const auto current_pid = static_cast<std::int64_t>(CurrentProcessIdValue());
-    if (pid != current_pid) {
-        return !IsProcessAlive(pid);
+    if (*pid != current_pid) {
+        return !IsProcessAlive(*pid);
     }
     return TmpArtifactAgeMs(tmp_path) >= kAtomicTmpCurrentPidCleanupMinAgeMs;
 }
 
-void CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
+bool CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path, bool exclusively_owned) {
     const auto parent = target_path.parent_path();
     std::error_code exists_ec;
     if (!std::filesystem::exists(parent, exists_ec)) {
@@ -120,15 +140,26 @@ void CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
                 " (ec=" + std::to_string(exists_ec.value()) +
                 ", msg='" + exists_ec.message() + "')");
         }
-        return;
+        return false;
     }
 
+    const auto exclusive_prefix = exclusively_owned ? target_path.filename().string() + ".tmp." : std::string{};
     for (const auto& entry : std::filesystem::directory_iterator(parent)) {
+#ifdef _WIN32
+        std::filesystem::path extended;
+        if (NeedsExtendedTemporaryPath(entry.path())) extended = ExtendedTemporaryPath(entry.path());
+        const auto& tmp_path = extended.empty() ? entry.path() : extended;
+        const bool regular = extended.empty() ? entry.is_regular_file() : std::filesystem::is_regular_file(extended);
+#else
         const auto& tmp_path = entry.path();
-        if (!entry.is_regular_file()) {
+        const bool regular = entry.is_regular_file();
+#endif
+        if (!regular) {
             continue;
         }
-        if (!ShouldCleanupTmpArtifactForCurrentProcess(target_path, tmp_path)) {
+        const bool abandoned = exclusively_owned ? tmp_path.filename().string().starts_with(exclusive_prefix)
+            : ShouldCleanupTmpArtifactForCurrentProcess(target_path, tmp_path);
+        if (!abandoned) {
             continue;
         }
         std::error_code remove_ec;
@@ -140,40 +171,31 @@ void CleanupAtomicTmpArtifacts(const std::filesystem::path& target_path) {
                 ", msg='" + remove_ec.message() + "')");
         }
     }
+    return true;
 }
-namespace {
-template <typename Data>
-void AtomicWriteImpl(
-    const std::filesystem::path& path,
-    const Data& bytes,
-    bool fsync_file,
-    bool fsync_directory,
-    bool* out_replaced,
-    const char* after_rename_failpoint,
-    bool enable_generic_failpoints) {
-    if (out_replaced != nullptr) {
-        *out_replaced = false;
-    }
-    const auto parent = path.parent_path();
-    EnsureDirectoryPathExists(parent, fsync_directory);
 
-    const std::filesystem::path tmp_path = BuildAtomicTmpPath(path);
-
-    WriteAtomicTempFile(
-        tmp_path, bytes, fsync_file, enable_generic_failpoints);
-
-    if (enable_generic_failpoints &&
-        ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE")) {
-        // Simulates a crash after the temp file is durable but before the
-        // rename: the temp artifact is intentionally left behind for a later
-        // load to clean up, exactly as a real crash would.
-        throw std::runtime_error(
-            "injected atomic write failure after temp flush and close before replace: " + tmp_path.string());
-    }
-
+std::error_code ReplaceAtomicFile(
+    const std::filesystem::path& prepared, const std::filesystem::path& target,
+    bool enable_replace_failpoints) {
     std::error_code rename_ec;
     for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
-        rename_ec = ReplacePathAtomically(tmp_path, path);
+        if (kFailpointsCompiled && enable_replace_failpoints &&
+            ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_TRANSIENT_ONCE")) {
+#ifdef _WIN32
+            rename_ec = {ERROR_SHARING_VIOLATION, std::system_category()};
+#else
+            rename_ec = std::make_error_code(std::errc::device_or_resource_busy);
+#endif
+        } else if (kFailpointsCompiled && enable_replace_failpoints &&
+            ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMIC_REPLACE_DISK_FULL_ONCE")) {
+#ifdef _WIN32
+            rename_ec = {ERROR_DISK_FULL, std::system_category()};
+#else
+            rename_ec = std::make_error_code(std::errc::no_space_on_device);
+#endif
+        } else {
+            rename_ec = ReplacePathAtomically(prepared, target);
+        }
         if (!rename_ec) {
             break;
         }
@@ -186,14 +208,65 @@ void AtomicWriteImpl(
         break;
     }
 
+    return rename_ec;
+}
+
+namespace {
+template <typename Data>
+void AtomicWriteImpl(
+    const std::filesystem::path& path,
+    const Data& bytes,
+    bool fsync_file,
+    bool fsync_directory,
+    bool* out_replaced,
+    const char* after_rename_failpoint,
+    bool enable_generic_failpoints,
+    const std::function<void()>& before_replace,
+    const char* after_replace_crash_failpoint,
+    bool enable_replace_failpoints,
+    std::string_view temporary_stem,
+    const char* directory_sync_failpoint,
+    const char* temp_sync_failpoint = nullptr) {
+    if (out_replaced != nullptr) {
+        *out_replaced = false;
+    }
+    const auto parent = path.parent_path();
+    if (fsync_directory) ScopedDurabilitySync::Check();
+    EnsureDirectoryPathExists(parent, fsync_directory);
+
+    const auto tmp_path = BuildAtomicTmpPath(temporary_stem.empty() ? path : parent / temporary_stem);
+
+    WriteAtomicTempFile(
+        tmp_path, bytes, fsync_file, enable_generic_failpoints, temp_sync_failpoint);
+
+    if (enable_generic_failpoints &&
+        ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE")) {
+        // Simulates a crash after the temp file is durable but before the
+        // rename: the temp artifact is intentionally left behind for a later
+        // load to clean up, exactly as a real crash would.
+        throw std::runtime_error(
+            "injected atomic write failure after temp flush and close before replace: " + tmp_path.string());
+    }
+
+    std::error_code rename_ec;
+    try {
+        if (fsync_directory) ScopedDurabilitySync::Check();
+        if (before_replace) before_replace();
+        rename_ec = ReplaceAtomicFile(tmp_path, path, enable_replace_failpoints);
+    } catch (const std::exception&) {
+        std::error_code cleanup_ec;
+        std::filesystem::remove(tmp_path, cleanup_ec);
+        throw;
+    }
     if (rename_ec) {
         std::error_code cleanup_ec;
         std::filesystem::remove(tmp_path, cleanup_ec);
-        throw std::runtime_error(
-            "failed to move temporary file into place: " + path.string() +
-            " (tmp=" + tmp_path.string() +
-            ", ec=" + std::to_string(rename_ec.value()) +
-            ", msg='" + rename_ec.message() + "')");
+#ifdef _WIN32
+        if (rename_ec.category() == std::system_category())
+            throw BuildWin32Error("failed to move temporary file " + tmp_path.string() + " into place",
+                path, static_cast<unsigned long>(rename_ec.value()));
+#endif
+        throw std::filesystem::filesystem_error("failed to move temporary file into place", tmp_path, path, rename_ec);
     }
 
     // The target now holds the new bytes. Any later failure is a durability
@@ -201,20 +274,30 @@ void AtomicWriteImpl(
     if (out_replaced != nullptr) {
         *out_replaced = true;
     }
+    CrashAtFailpoint(after_replace_crash_failpoint);
 
     if (fsync_directory) {
+#ifdef CHUNKDB_FAILPOINTS
         const bool generic_failure =
             enable_generic_failpoints &&
             ConsumeFailpointEnv(
                 "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
+        const bool sync_failure = directory_sync_failpoint != nullptr && ConsumeFailpointEnv(directory_sync_failpoint);
         const bool targeted_failure =
             after_rename_failpoint != nullptr &&
             ConsumeFailpointEnv(after_rename_failpoint);
-        if (generic_failure || targeted_failure) {
+        // Targeted hooks can interrupt publication before the first sync.
+        // The sync hooks inject a native failure at the sync itself.
+        if (targeted_failure && !generic_failure && !sync_failure) {
             throw std::runtime_error(
                 "injected atomic write failure after replace before directory sync: " + path.string());
         }
+        SyncDirectoryPath(parent, generic_failure || sync_failure);
+#else
+        (void)after_rename_failpoint;
+        (void)directory_sync_failpoint;
         SyncDirectoryPath(parent);
+#endif
     }
 }
 
@@ -222,16 +305,22 @@ void AtomicWriteImpl(
 
 void AtomicWrite(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
-    bool enable_generic_failpoints) {
+    bool enable_generic_failpoints, const std::function<void()>& before_replace,
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints,
+    std::string_view temporary_stem, const char* directory_sync_failpoint) {
     AtomicWriteImpl(path, bytes, fsync_file, fsync_directory, out_replaced,
-        after_rename_failpoint, enable_generic_failpoints);
+        after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
+        enable_replace_failpoints, temporary_stem, directory_sync_failpoint);
 }
 
 void AtomicWriteStream(const std::filesystem::path& path, const AtomicFileProducer& produce,
     bool fsync_file, bool fsync_directory, bool* out_replaced, const char* after_rename_failpoint,
-    bool enable_generic_failpoints) {
+    bool enable_generic_failpoints, const std::function<void()>& before_replace,
+    const char* after_replace_crash_failpoint, bool enable_replace_failpoints, const char* directory_sync_failpoint,
+    const char* temp_sync_failpoint) {
     AtomicWriteImpl(path, produce, fsync_file, fsync_directory, out_replaced,
-        after_rename_failpoint, enable_generic_failpoints);
+        after_rename_failpoint, enable_generic_failpoints, before_replace, after_replace_crash_failpoint,
+        enable_replace_failpoints, {}, directory_sync_failpoint, temp_sync_failpoint);
 }
 
 bool PublishNewFile(
@@ -239,21 +328,33 @@ bool PublishNewFile(
     const std::vector<std::uint8_t>& bytes,
     const char* before_publish_crash_failpoint,
     const char* after_publish_crash_failpoint) {
+    return PublishNewFileStream(path, [&](const AtomicFileSink& sink) { sink(bytes); },
+        before_publish_crash_failpoint, after_publish_crash_failpoint);
+}
+
+bool PublishNewFileStream(
+    const std::filesystem::path& path,
+    const AtomicFileProducer& produce,
+    const char* before_publish_crash_failpoint,
+    const char* after_publish_crash_failpoint) {
     const auto parent = path.parent_path();
     EnsureDirectoryPathExists(parent, /*durable_sync=*/true);
 
     const std::filesystem::path tmp_path = BuildAtomicTmpPath(path);
     WriteAtomicTempFile(
-        tmp_path, bytes, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
+        tmp_path, produce, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
 
-    if (before_publish_crash_failpoint != nullptr &&
-        ConsumeFailpointEnv(before_publish_crash_failpoint)) {
-        std::_Exit(86);
-    }
+    CrashAtFailpoint(before_publish_crash_failpoint);
 
     std::error_code publish_ec;
     for (int attempt = 0; attempt < kAtomicWriteRetryCount; ++attempt) {
-        publish_ec = MovePathNoReplace(tmp_path, path);
+        try {
+            publish_ec = MovePathNoReplace(tmp_path, path);
+        } catch (const std::exception&) {
+            std::error_code cleanup_ec;
+            std::filesystem::remove(tmp_path, cleanup_ec);
+            throw;
+        }
         if (!publish_ec || publish_ec == std::errc::file_exists) {
             break;
         }
@@ -297,10 +398,7 @@ bool PublishNewFile(
             ", msg='" + publish_ec.message() + "')");
     }
 
-    if (after_publish_crash_failpoint != nullptr &&
-        ConsumeFailpointEnv(after_publish_crash_failpoint)) {
-        std::_Exit(86);
-    }
+    CrashAtFailpoint(after_publish_crash_failpoint);
     SyncDirectoryPath(parent);
     return true;
 }

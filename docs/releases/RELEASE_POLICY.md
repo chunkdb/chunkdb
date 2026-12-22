@@ -1,7 +1,6 @@
 # Release policy
 
 Release operators must validate the [compatibility promise](../COMPATIBILITY.md), [durability contract](../DURABILITY_CONTRACT.md) and documented platform boundary before publishing.
-Within 2.x, protocol and storage changes are additive; breaking changes require 3.0.
 Clients version independently and must be validated against protocol 3.
 
 Use the [release checklist](RELEASE_CHECKLIST.md) for tests, archives and artifact checks.

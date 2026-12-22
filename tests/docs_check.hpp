@@ -77,7 +77,7 @@ std::string Normalize(std::string text);
 std::vector<std::string> UnifiedDiff(const std::vector<std::string>& a, const std::vector<std::string>& b,
                                      const std::string& fromfile, const std::string& tofile);
 
-// Local Markdown links and heading anchors.
+// Local Markdown links, heading anchors, and explicit named anchors.
 struct Link {
     std::string url;
     std::size_t start = 0;

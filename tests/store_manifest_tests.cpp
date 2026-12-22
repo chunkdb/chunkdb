@@ -134,6 +134,18 @@ std::vector<std::uint8_t> WithCrc(std::vector<std::uint8_t> bytes) {
     return bytes;
 }
 
+// Keep owned fields valid while bypassing writer checks for damaged-reader fixtures.
+std::vector<std::uint8_t> WithRawOptions(chunkdb::StoreManifest manifest,
+                                       const std::vector<std::uint8_t>& raw) {
+    manifest.options.clear();
+    auto bytes = chunkdb::SerializeStoreManifest(manifest);
+    const auto size = chunkdb::ReadLe32(bytes, 64U) + raw.size();
+    bytes.insert(bytes.begin() + 68U, raw.begin(), raw.end());
+    for (unsigned i = 0U; i < 4U; ++i)
+        bytes[64U + i] = static_cast<std::uint8_t>(size >> (8U * i));
+    return WithCrc(std::move(bytes));
+}
+
 int ExitCode(int status) {
 #ifdef _WIN32
     return status;
@@ -184,7 +196,9 @@ void TestNewStoreRecordsGeometryAndId() {
     std::vector<std::string_view> enabled;
     for (const auto& feature : chunkdb::kFeatureRegistry)
         if ((manifest.features.incompat & feature.incompat) != 0U) enabled.push_back(feature.name);
-    assert(enabled == (std::vector<std::string_view>{"feed_slots", "table_lineage", "slot_filters", "chunk_model"}));
+    assert(enabled == (std::vector<std::string_view>{
+        "feed_slots", "table_lineage", "slot_filters", "chunk_model", "commit_groups",
+        "messages", "slot_partitions", "write_tags"}));
     // Every option is recorded, as the store was opened with it.
     const auto config = Config(data_dir, geometry);
     assert(manifest.options == chunkdb::EncodeTableOptions(chunkdb::TableOptions{
@@ -197,9 +211,10 @@ void TestNewStoreRecordsGeometryAndId() {
     assert(manifest.options.size() == 58U);
     // A table created with a block width is one column bits(block_bits).
     assert(manifest.schema == chunkdb::SingleBitsColumnSchema(7));
+    assert(manifest.commit_owner && manifest.commit_owner->role == chunkdb::CommitOwnerRole::kStandalone);
     assert(bytes.size() == chunkdb::kStoreManifestMinSize + manifest.options.size() +
                                chunkdb::EncodeTableSchema(manifest.schema).size() +
-                               chunkdb::EncodeChunkSchema(*manifest.chunk_schema).size());
+                               chunkdb::EncodeChunkSchema(*manifest.chunk_schema).size() + 44U);
     const auto options = chunkdb::DecodeTableOptions(manifest.options);
     assert(options.durability_mode == chunkdb::DurabilityMode::kFsyncWal);
     assert(options.checkpoint_update_interval == config.checkpoint_update_interval);
@@ -399,20 +414,17 @@ void TestDamagedManifestRefused() {
     }
     {
         // An option entry of a type no feature in the flags explains.
-        auto manifest = chunkdb::ParseStoreManifest(good);
-        manifest.options = {99, 0, 1, 0, 0xAB};
-        damages.push_back({"option", chunkdb::SerializeStoreManifest(manifest), "unknown option type 99"});
+        damages.push_back({"option", WithRawOptions(chunkdb::ParseStoreManifest(good), {99, 0, 1, 0, 0xAB}),
+            "unknown option type 99"});
     }
     {
-        auto manifest = chunkdb::ParseStoreManifest(good);
-        manifest.options = {99, 0, 9, 0, 0xAB};  // length 9, one byte present
-        damages.push_back({"option length", chunkdb::SerializeStoreManifest(manifest), "overruns"});
+        // Its declared length also exceeds the immutable owner-scope options.
+        damages.push_back({"option length", WithRawOptions(chunkdb::ParseStoreManifest(good),
+            {99, 0, 0xFF, 0xFF, 0xAB}), "overruns"});
     }
     // Malformed known options.
     const auto with_options = [&](std::vector<std::uint8_t> options) {
-        auto manifest = chunkdb::ParseStoreManifest(good);
-        manifest.options = std::move(options);
-        return chunkdb::SerializeStoreManifest(manifest);
+        return WithRawOptions(chunkdb::ParseStoreManifest(good), options);
     };
     damages.push_back({"durability", with_options({1, 0, 1, 0, 9}), "unknown durability mode 9"});
     damages.push_back(
@@ -435,7 +447,7 @@ void TestDamagedManifestRefused() {
         // the options and its size, with version (8) and next id (4) first.
         auto bytes = good;
         const auto manifest = chunkdb::ParseStoreManifest(good);
-        const std::size_t schema_at = 68U + manifest.options.size() + 4U;
+        const std::size_t schema_at = 68U + chunkdb::ReadLe32(good, 64U) + 4U;
         for (std::size_t i = schema_at + 12U; i < schema_at + 16U; ++i) {
             bytes[i] = 0;
         }
@@ -496,7 +508,7 @@ void RewriteManifest(
 // An unknown incompat bit refuses every open, an unknown ro_compat bit
 // refuses writing but allows reading, an unknown compat bit is ignored.
 void TestUnknownFeatureFlags(const std::string& server, const std::string& verify) {
-    const chunkdb::FeatureFlags incompat{.incompat = 1U << 6U, .ro_compat = 0, .compat = 0};
+    const chunkdb::FeatureFlags incompat{.incompat = 1U << 30U, .ro_compat = 0, .compat = 0};
     const chunkdb::FeatureFlags ro_compat{.incompat = 0, .ro_compat = 1U << 3U, .compat = 0};
     const chunkdb::FeatureFlags compat{.incompat = 0, .ro_compat = 0, .compat = 1U << 9U};
     // An option owned by the unknown feature: skipped, not corruption.
@@ -507,63 +519,78 @@ void TestUnknownFeatureFlags(const std::string& server, const std::string& verif
     const auto table_dir = CreateDataDir(data_dir, kDefaultGeometry, [](chunkdb::ChunkStore& store) {
         store.SetBlockBits(5, 5, "1100110011001100");
     });
-    const auto baseline = chunkdb::ParseStoreManifest(ReadBytes(chunkdb::StoreManifestPath(table_dir))).features;
+    const auto baseline = chunkdb::ParseStoreManifest(ReadBytes(chunkdb::StoreManifestPath(table_dir)));
+    auto extended_options = baseline.options;
+    extended_options.insert(extended_options.end(), foreign_option.begin(), foreign_option.end());
+    const auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(Config(data_dir));
     const auto log = dir.path() / "child.log";
     std::string output;
 
-    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, incompat), foreign_option);
+    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline.features, incompat), extended_options);
     auto before = Tree(data_dir);
-    for (const bool read_only : {false, true}) {
-        auto config = Config(table_dir);
-        if (read_only) {
-            config = ReadOnly(config);
+    const auto expect_unchanged = [&](bool writable) {
+        auto after = Tree(data_dir);
+        // A writer acquires the lock before checking table features. It can
+        // replace the retained diagnostic record even when the open is refused.
+        if (writable) {
+            constexpr auto kWriterMetadata = ".chunkdb.lock/writer.meta";
+            before.at(kWriterMetadata) = after.at(kWriterMetadata);
         }
-        const auto message = ExpectRefused([&] { chunkdb::ChunkStore store(config); });
-        assert(Contains(message, "does not support (unknown incompat=0x40"));
-        assert(Tree(data_dir) == before);
+        assert(after == before);
+    };
+    for (const bool read_only : {false, true}) {
+        auto config = catalog_config;
+        if (read_only) {
+            config.access_mode = chunkdb::AccessMode::kReadOnly;
+        }
+        const auto message = ExpectRefused([&] { chunkdb::test::OwnedTableStore store(config, "default"); });
+        assert(Contains(message, "does not support (unknown incompat=0x40000000"));
+        expect_unchanged(!read_only);
     }
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY error manifest_unknown_features"));
 
-    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, ro_compat), foreign_option);
+    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline.features, ro_compat), extended_options);
     before = Tree(data_dir);
     {
         const auto message =
-            ExpectRefused([&] { chunkdb::ChunkStore store(Config(table_dir)); });
+            ExpectRefused([&] { chunkdb::test::OwnedTableStore store(catalog_config, "default"); });
         assert(Contains(message, "can only be opened read-only"));
         assert(Contains(message, "ro_compat=0x8"));
-        assert(Tree(data_dir) == before);
+        expect_unchanged(true);
     }
     {
-        chunkdb::ChunkStore reader(ReadOnly(Config(table_dir)));
-        assert(reader.features().ro_compat == ro_compat.ro_compat);
+        auto read_only = catalog_config; read_only.access_mode = chunkdb::AccessMode::kReadOnly;
+        chunkdb::test::OwnedTableStore reader(read_only, "default");
+        assert(reader.store().features().ro_compat == ro_compat.ro_compat);
         try {
-            assert(reader.GetBlockBits(5, 5) == "1100110011001100");
+            assert(reader.store().GetBlockBits(5, 5) == "1100110011001100");
         } catch (const std::exception& error) {
             std::fprintf(stderr, "unknown-feature read rejected: %s\n", error.what());
             throw;
         }
     }
+    expect_unchanged(false);
     // The server always opens read-write.
     assert(Run(server, ServerArgs(data_dir), log, &output) != 0);
     assert(Contains(output, "table 'default'"));
     assert(Contains(output, "can only be opened read-only"));
     assert(!Contains(output, "store initialized"));
-    assert(Tree(data_dir) == before);
+    expect_unchanged(true);
     assert(Run(verify, "--data-dir \"" + data_dir.string() + "\"", log, &output) == 1);
     assert(Contains(output, "VERIFY warning manifest_unknown_features"));
     assert(Contains(output, " errors=0"));
 
-    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline, compat), foreign_option);
+    RewriteManifest(table_dir, chunkdb::UnionFeatures(baseline.features, compat), extended_options);
     {
-        chunkdb::ChunkStore store(Config(table_dir));
-        assert(store.features().compat == compat.compat);
-        assert(store.GetBlockBits(5, 5) == "1100110011001100");
-        store.SetBlockBits(6, 6, "0011001100110011");
+        chunkdb::test::OwnedTableStore store(catalog_config, "default");
+        assert(store.store().features().compat == compat.compat);
+        assert(store.store().GetBlockBits(5, 5) == "1100110011001100");
+        store.store().SetBlockBits(6, 6, "0011001100110011");
     }
     {
-        chunkdb::ChunkStore reopened(Config(table_dir));
-        assert(reopened.GetBlockBits(6, 6) == "0011001100110011");
+        chunkdb::test::OwnedTableStore reopened(catalog_config, "default");
+        assert(reopened.store().GetBlockBits(6, 6) == "0011001100110011");
     }
 }
 
@@ -585,7 +612,7 @@ void TestDirectoryWithoutManifestRefused() {
             }
             const auto message = ExpectRefused([&] { chunkdb::ChunkStore store(config); });
             assert(Contains(message, read_only ? "has no table.manifest" :
-                "unpublished inventory has other owned storage: "));
+                "fresh owner namespace contains other owned state"));
             assert(Tree(dir.path()) == before);
         }
     }
@@ -641,9 +668,10 @@ void TestDirectoryWithoutManifestRefused() {
     }
 }
 
-void TestInterruptedInitializationStartsOver() {
-    // What a crash during initialization can leave: the writer lock and a
-    // manifest that was written but never published.
+void TestUndecidedCreationTemporaryRefused() {
+    // A manifest temporary that no checked creation decision owns, as an
+    // initialization without one can leave: opening refuses, and neither
+    // a writer nor a reader removes it to start over.
     ScopedTempDir dir("chunkdb-manifest-interrupted");
     std::filesystem::create_directories(dir.path() / ".chunkdb.lock");
     const auto stale_tmp = dir.path() / "table.manifest.tmp.2147483000.1.2.3";
@@ -655,14 +683,29 @@ void TestInterruptedInitializationStartsOver() {
 
     auto geometry = kDefaultGeometry;
     geometry.block_bits = 9;
-    {
-        chunkdb::ChunkStore store(Config(dir.path(), geometry));
-        store.SetBlockBits(1, 1, "101010101");
-    }
-    assert(!std::filesystem::exists(stale_tmp));
-    const auto manifest = chunkdb::ReadStoreManifest(dir.path());
-    assert(manifest.has_value());
-    assert(chunkdb::SameGeometry(manifest->geometry, geometry));
+    // Only the writer lock may add its own artifacts.
+    const auto owned = [&] {
+        auto tree = Tree(dir.path());
+        std::erase_if(tree, [](const auto& entry) { return entry.first.starts_with(".chunkdb.lock"); });
+        return tree;
+    };
+    const auto before = owned();
+    const auto message = ExpectRefused([&] { chunkdb::ChunkStore store(Config(dir.path(), geometry)); });
+    assert(Contains(message, "creation temporary has no checked decision"));
+    assert(owned() == before);
+    (void)ExpectRefused([&] { chunkdb::ChunkStore store(ReadOnly(Config(dir.path(), geometry))); });
+    assert(owned() == before);
+    assert(!chunkdb::ReadStoreManifest(dir.path()));
+
+    ScopedTempDir catalog_dir("chunkdb-catalog-manifest-interrupted");
+    const auto catalog_temp = catalog_dir.path() / "chunkdb.manifest.tmp.2147483000.1.2.3";
+    WriteBytes(catalog_temp, {1U, 2U, 3U});
+    chunkdb::CatalogConfig catalog_config;
+    catalog_config.data_dir = catalog_dir.path();
+    const auto catalog_error = ExpectRefused([&] { chunkdb::TableCatalog catalog(catalog_config); });
+    assert(Contains(catalog_error, "creation temporary has no checked decision"));
+    assert(ReadBytes(catalog_temp) == (std::vector<std::uint8_t>{1U, 2U, 3U}));
+    assert(!chunkdb::ReadDataDirManifest(catalog_dir.path()));
 }
 
 // A store at a volume root shares it with `lost+found`, which ext4 creates
@@ -885,6 +928,43 @@ void TestVerifyUsesManifestGeometry(const std::string& verify) {
     assert(Contains(output, " errors=0"));
 }
 
+void TestVerifyStandaloneOwner(const std::string& verify) {
+    ScopedTempDir dir("chunkdb-manifest-verify-standalone");
+    const auto data_dir = dir.path() / "store";
+    auto config = Config(data_dir);
+    config.background_maintenance = false;
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "1010101010101010");
+        store.CheckpointForTests(0, 0);
+    }
+    const auto log = dir.path() / "verify.log";
+    const auto args = "--data-dir \"" + data_dir.string() + "\" --features";
+    std::string output;
+    assert(Run(verify, args, log, &output) == 0);
+    assert(Contains(output, "commit_groups") && Contains(output, " errors=0"));
+    assert(Contains(output, "messages,slot_partitions,write_tags]"));
+
+    const auto index_path = data_dir / "chunkdb.index";
+    auto index = ReadBytes(index_path);
+    index.front() ^= 1U;
+    WriteBytes(index_path, index);
+    assert(Run(verify, args, log, &output) == 1);
+    assert(Contains(output, "coordinate_index_invalid"));
+
+    const auto owner_path = data_dir / "chunkdb.groups.owner";
+    assert(std::filesystem::remove(owner_path));
+    assert(Run(verify, args, log, &output) == 1);
+    assert(Contains(output, "VERIFY error group_owner_missing") && !Contains(output, "coordinate_index_invalid"));
+    chunkdb::CommitOwnerRoot owner;
+    owner.scope = *chunkdb::ReadStoreManifest(data_dir)->commit_owner;
+    owner.generation = 2U;
+    const auto bytes = chunkdb::SerializeCommitOwnerRoot(owner);
+    WriteBytes(owner_path, {bytes.begin(), bytes.end()});
+    assert(Run(verify, args, log, &output) == 1);
+    assert(Contains(output, "VERIFY error group_owner_invalid") && !Contains(output, "coordinate_index_invalid"));
+}
+
 }  // namespace
 
 // A table with columns: verify sizes its chunks from the recorded schema.
@@ -939,11 +1019,14 @@ void TestLineageManifestCodec() {
     const auto original_options = manifest.options;
     for (const auto revision : {std::uint64_t{0}, UINT64_MAX}) {
         manifest.lineage->fork_revision = revision;
-        const auto bytes = chunkdb::SerializeStoreManifest(manifest);
-        const auto decoded = chunkdb::ParseStoreManifest(bytes);
-        assert(decoded.lineage == manifest.lineage);
-        assert(decoded.options == original_options);
-        assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+        for (const bool partial : {false, true}) {
+            manifest.lineage->partial_restore = partial;
+            const auto bytes = chunkdb::SerializeStoreManifest(manifest);
+            const auto decoded = chunkdb::ParseStoreManifest(bytes);
+            assert(decoded.lineage == manifest.lineage);
+            assert(decoded.options == original_options);
+            assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+        }
     }
     auto decoded = chunkdb::ParseStoreManifest(chunkdb::SerializeStoreManifest(manifest));
     decoded.features.compat = 1U << 9U;
@@ -972,8 +1055,7 @@ void TestLineageManifestCodec() {
         auto damaged = manifest;
         damaged.lineage.reset();
         damaged.features.incompat = features | chunkdb::kFeatureChunkModel;
-        damaged.options = std::move(raw);
-        const auto bytes = chunkdb::SerializeStoreManifest(damaged);
+        const auto bytes = WithRawOptions(damaged, raw);
         assert(Contains(ExpectRefused([&] { (void)chunkdb::ParseStoreManifest(bytes); }), reason));
     };
     refuse(raw_pair, "requires table_lineage", 0U);
@@ -989,6 +1071,10 @@ void TestLineageManifestCodec() {
     refuse(bad, "parent epoch has invalid length");
     bad = raw_pair; bad[22] = 7; bad.pop_back();
     refuse(bad, "fork revision has invalid length");
+    bad = raw_pair; bad[22] = 9; bad.push_back(0U);
+    refuse(bad, "partial restore marker is invalid");
+    bad.back() = 2U;
+    refuse(bad, "partial restore marker is invalid");
     bad = raw_pair; std::fill(bad.begin() + 4, bad.begin() + 20, 0U);
     refuse(bad, "parent epoch is zero");
     bad = raw_pair; std::copy(epoch.begin(), epoch.end(), bad.begin() + 4);
@@ -1008,7 +1094,104 @@ void TestLineageManifestCodec() {
     assert(Contains(ExpectRefused([&] { (void)chunkdb::SerializeStoreManifest(disabled); }), "requires table_lineage"));
 }
 
+// Option 15, the name floor, round-trips alongside lineage, owner scope and
+// follower metadata, survives option replacement, and refuses invalid entries.
+void TestNameFloorManifestCodec() {
+    chunkdb::StoreManifest manifest{
+        .features = {.incompat = chunkdb::kFeatureTableLineage | chunkdb::kFeatureChunkModel},
+        .geometry = kDefaultGeometry, .store_id = chunkdb::NewStoreId(),
+        .options = chunkdb::EncodeTableOptions({}),
+        .schema = chunkdb::SingleBitsColumnSchema(kDefaultGeometry.block_bits)};
+    const auto original_options = manifest.options;
+    assert(chunkdb::ParseStoreManifest(chunkdb::SerializeStoreManifest(manifest)).name_floor == 0U);
+    manifest.name_floor = 32769U;
+    for (const bool lineage : {false, true}) {
+        if (lineage) manifest.lineage = chunkdb::TableLineage{chunkdb::NewStoreId(), 7U};
+        const auto bytes = chunkdb::SerializeStoreManifest(manifest);
+        const auto decoded = chunkdb::ParseStoreManifest(bytes);
+        assert(decoded.name_floor == 32769U && decoded.lineage == manifest.lineage);
+        assert(decoded.options == original_options);
+        assert(chunkdb::SerializeStoreManifest(decoded) == bytes);
+    }
+    manifest.features.incompat |= chunkdb::kFeatureCommitGroups;
+    manifest.commit_owner = chunkdb::CommitOwnerScope{manifest.store_id, chunkdb::NewStoreId(),
+        chunkdb::CommitOwnerRole::kStandalone};
+    manifest.follower = 0U;
+    const auto combined = chunkdb::SerializeStoreManifest(manifest);
+    auto decoded = chunkdb::ParseStoreManifest(combined);
+    assert(decoded.name_floor == manifest.name_floor && decoded.commit_owner == manifest.commit_owner &&
+        decoded.lineage == manifest.lineage && decoded.follower == manifest.follower && decoded.options == original_options);
+    assert(chunkdb::SerializeStoreManifest(decoded) == combined);
+    chunkdb::TableOptions replacement;
+    replacement.checkpoint_update_interval = 17U;
+    chunkdb::ReplaceTableOptions(&decoded, replacement);
+    decoded = chunkdb::ParseStoreManifest(chunkdb::SerializeStoreManifest(decoded));
+    assert(decoded.name_floor == manifest.name_floor && decoded.commit_owner == manifest.commit_owner &&
+        decoded.follower == manifest.follower);
+
+    const auto raw = [](std::uint64_t value, std::uint16_t length = 8U) {
+        std::vector<std::uint8_t> bytes;
+        chunkdb::WriteLe16(bytes, chunkdb::kOptionNameFloor);
+        chunkdb::WriteLe16(bytes, length);
+        for (std::uint16_t i = 0; i < length; ++i) bytes.push_back(static_cast<std::uint8_t>(value >> (8U * (i % 8U))));
+        return bytes;
+    };
+    const auto refuse = [&](std::vector<std::uint8_t> options, const char* reason) {
+        auto damaged = manifest;
+        damaged.lineage.reset();
+        damaged.name_floor = 0U;
+        damaged.options = std::move(options);
+        const auto bytes = chunkdb::SerializeStoreManifest(damaged);
+        assert(Contains(ExpectRefused([&] { (void)chunkdb::ParseStoreManifest(bytes); }), reason));
+    };
+    refuse(raw(0U), "name floor is zero");
+    refuse(raw(5U, 4U), "name floor has invalid length");
+    auto twice = raw(5U);
+    const auto again = raw(6U);
+    twice.insert(twice.end(), again.begin(), again.end());
+    refuse(twice, "name floor appears twice");
+}
+
+void TestSecondaryIndexesRequireTheirFeature() {
+    using namespace chunkdb;
+    const StoreManifest indexed{
+        .features = {.incompat = kFeatureChunkModel | kFeatureSecondaryIndexes, .compat = 1U << 29U},
+        .geometry = kDefaultGeometry, .store_id = NewStoreId(),
+        .options = EncodeTableOptions({}), .schema = SingleBitsColumnSchema(kDefaultGeometry.block_bits),
+        .indexes = {{.name = "by_bits", .id = 1U, .column_id = 1U}},
+    };
+    const auto decoded = ParseStoreManifest(SerializeStoreManifest(indexed));
+    assert(decoded.indexes == indexed.indexes);
+    auto older = kKnownFeatures;
+    older.incompat &= ~kFeatureSecondaryIndexes;
+    assert(UnknownFeatures(decoded.features, older).compat != 0U);
+    assert(Contains(ExpectRefused([&] {
+        RequireOpenableFeatures(decoded.features, AccessMode::kReadWrite, older);
+    }), "incompat=0x1000"));
+
+    auto unbound = decoded;
+    unbound.features.incompat &= ~kFeatureSecondaryIndexes;
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(unbound); }),
+        "feature and index definitions must both be present or absent"));
+    unbound.indexes.clear();
+    RequireOpenableFeatures(ParseStoreManifest(SerializeStoreManifest(unbound)).features, AccessMode::kReadWrite, older);
+}
+
 void TestNamedFeatureRegistry() {
+    constexpr auto shared_log = chunkdb::kFeatureSharedDurabilityLog;
+    constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes |
+        chunkdb::kFeatureWalArchiveTime | chunkdb::kFeatureQuorumFailover | shared_log;
+    const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
+    assert(catalog_apply == 0x2000U);
+    const auto without_catalog_apply = chunkdb::RegisteredFeatures([](const auto& feature) {
+        return feature.name != "catalog_apply";
+    });
+    assert(chunkdb::UnknownFeatures(chunkdb::kDefaultFeatures, without_catalog_apply).incompat == catalog_apply);
+    for (const auto mode : {chunkdb::AccessMode::kReadOnly, chunkdb::AccessMode::kReadWrite}) {
+        assert(Contains(ExpectRefused([&] {
+            chunkdb::RequireOpenableFeatures(chunkdb::kDefaultFeatures, mode, without_catalog_apply);
+        }), "unknown incompat=0x2000"));
+    }
     std::uint32_t bits = 0U;
     for (const auto& feature : chunkdb::kFeatureRegistry) {
         assert(!feature.name.empty() && !feature.ownership.empty());
@@ -1016,15 +1199,32 @@ void TestNamedFeatureRegistry() {
         assert(feature.incompat != 0U && (feature.incompat & (feature.incompat - 1U)) == 0U);
         assert((bits & feature.incompat) == 0U);
         bits |= feature.incompat;
-        assert(feature.table_scoped == (feature.incompat != chunkdb::kFeatureActivation &&
-            feature.incompat != chunkdb::kFeatureMigrations));
+        assert(feature.table_scoped == (feature.incompat == shared_log || (feature.incompat != chunkdb::kFeatureActivation &&
+            feature.incompat != chunkdb::kFeatureMigrations && feature.incompat != chunkdb::kFeatureCatalogRevision &&
+            feature.incompat != chunkdb::kFeatureCatalogApply &&
+            (feature.incompat & opt_in) == 0U)));
+        assert(feature.enabled_by_default == ((feature.incompat & opt_in) == 0U));
     }
     assert(!chunkdb::FindFeature("unknown"));
+    const auto* archive = chunkdb::FindFeature("wal_archive");
+    assert(archive && archive->incompat == chunkdb::kFeatureWalArchive);
+    const auto* indexes = chunkdb::FindFeature("secondary_indexes");
+    assert(indexes && indexes->incompat == chunkdb::kFeatureSecondaryIndexes);
+    const auto* archive_time = chunkdb::FindFeature("wal_archive_time");
+    assert(archive_time && archive_time->incompat == chunkdb::kFeatureWalArchiveTime && !archive_time->enabled_by_default);
+    const auto* quorum_failover = chunkdb::FindFeature("quorum_failover");
+    assert(quorum_failover && quorum_failover->incompat == 0x8000U &&
+        !quorum_failover->table_scoped && !quorum_failover->enabled_by_default);
+    const auto* shared_durability_log = chunkdb::FindFeature("shared_durability_log");
+    assert(shared_durability_log && shared_durability_log->incompat == 0x10000U &&
+        shared_durability_log->table_scoped && !shared_durability_log->enabled_by_default);
     assert(bits == chunkdb::kKnownFeatures.incompat);
+    assert(chunkdb::kCommonOpenFeatures.incompat == (bits & ~shared_log));
+    assert(chunkdb::kDefaultFeatures.incompat == (bits & ~opt_in));
     const chunkdb::FeatureFlags future{.incompat = bits | (1U << 30U), .ro_compat = 3, .compat = 7};
     const auto table = chunkdb::TableScopedFeatures(future);
-    assert(table.incompat == chunkdb::kTableBaselineFeatures.incompat);
-    assert(table.incompat == 45U);
+    assert(table.incompat == (chunkdb::kTableBaselineFeatures.incompat | shared_log));
+    assert(table.incompat == (1901U | 0x10000U));
     assert(table.ro_compat == 0U && table.compat == 0U);
     assert(chunkdb::UnknownFeatures(future).incompat == (1U << 30U));
 }
@@ -1069,12 +1269,13 @@ int main(int argc, char** argv) {
     TestNewStoreRecordsGeometryAndId();
     TestLineageManifestCodec();
     TestNamedFeatureRegistry();
+    TestSecondaryIndexesRequireTheirFeature();
     TestLineageSurvivesTableMetadataChanges();
     TestGeometryMismatchRefusedWithoutChanges();
     TestOmittedFieldsUseStoredGeometry();
     TestDamagedManifestRefused();
     TestDirectoryWithoutManifestRefused();
-    TestInterruptedInitializationStartsOver();
+    TestUndecidedCreationTemporaryRefused();
     TestInterruptedRecordReplacementsAreRemoved();
     TestDataDirVersionFloorOption();
     TestPublishNewFileNeverReplaces();
@@ -1082,6 +1283,8 @@ int main(int argc, char** argv) {
     TestServerUsesStoredTableGeometry(argv[1]);
     TestUnknownFeatureFlags(argv[1], argv[2]);
     TestVerifyUsesManifestGeometry(argv[2]);
+    TestVerifyStandaloneOwner(argv[2]);
     TestVerifyTypedTable(argv[2]);
+    TestNameFloorManifestCodec();
     return 0;
 }

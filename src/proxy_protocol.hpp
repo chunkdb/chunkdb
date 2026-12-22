@@ -5,8 +5,6 @@
 #include <span>
 #include <string>
 
-#include "server_socket.hpp"
-
 // PROXY protocol version 2 (haproxy.org/download/2.9/doc/proxy-protocol.txt):
 // the binary header a proxy sends before the client's bytes, carrying the
 // client's address. Read only when --proxy-protocol v2 is set.
@@ -34,14 +32,5 @@ struct Source {
 // The source of a complete header (prefix and payload). Throws
 // std::invalid_argument when it is malformed.
 [[nodiscard]] Source Parse(std::span<const std::uint8_t> header);
-
-// Reads one header from `socket` within `timeout_ms`, reading no byte past
-// it. False, with `termination` describing why, when the header is absent,
-// malformed, truncated or late.
-[[nodiscard]] bool Read(
-    server_detail::SocketHandle socket,
-    std::size_t timeout_ms,
-    Source* source,
-    server_detail::ConnectionTermination* termination);
 
 }  // namespace chunkdb::proxy_protocol

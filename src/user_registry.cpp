@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "file_permissions.hpp"
 #include "chunkdb/logging.hpp"
+#include "checkpoint.hpp"
 
 namespace chunkdb {
 
@@ -39,6 +41,33 @@ void RequireName(const std::string& name) {
     return found->second;
 }
 
+// The user logs in with `verifier` alone.
+void ReplaceVerifiers(User& user, scram::Verifier verifier) {
+    user.verifier = std::move(verifier);
+    user.added_verifier.reset();
+}
+
+// Adds `verifier` as the second verifier of `user`; false, changing nothing,
+// for a verifier the user already has, so a retry succeeds.
+[[nodiscard]] bool AddTo(User& user, const std::string& name, scram::Verifier verifier) {
+    if (HoldsVerifier(user, verifier)) return false;
+    if (user.added_verifier.has_value()) {
+        throw std::invalid_argument("user " + name + " already has two verifiers; DROP OLD VERIFIER first");
+    }
+    RequireAddableVerifier(user.verifier, verifier);
+    user.added_verifier = std::move(verifier);
+    return true;
+}
+
+// Makes the added verifier of `user` its only one; false, changing nothing,
+// for a user with one verifier, so a retry succeeds.
+[[nodiscard]] bool DropOld(User& user) {
+    if (!user.added_verifier.has_value()) return false;
+    user.verifier = std::move(*user.added_verifier);
+    user.added_verifier.reset();
+    return true;
+}
+
 void RequireUserManager(const Users& users) {
     if (std::none_of(users.users.begin(), users.users.end(), [](const auto& entry) { return entry.second.manages_users; })) {
         throw std::invalid_argument("the last user who manages users cannot be dropped or lose that right");
@@ -51,9 +80,13 @@ UserRegistry::UserRegistry(
     std::filesystem::path data_dir,
     std::optional<std::pair<std::string, scram::Verifier>> first_admin,
     const std::array<std::uint8_t, 32>& secret,
-    bool read_only)
-    : data_dir_(std::filesystem::weakly_canonical(data_dir)), read_only_(read_only) {
+    bool read_only,
+    UserAdmissionClock admission_clock)
+    : data_dir_(std::filesystem::weakly_canonical(data_dir)), read_only_(read_only),
+      admission_clock_(std::move(admission_clock)) {
     const auto users_path = data_dir_ / kUsersFileName;
+    // Refuse unsupported records before changing permissions or bookkeeping.
+    auto existing = ReadUsersFile(data_dir_);
     if (read_only_) {
         if (std::filesystem::exists(users_path) && !FileIsOwnerOnly(users_path)) {
             LogMessage(LogLevel::kWarn, LogComponent::kStore,
@@ -64,9 +97,10 @@ UserRegistry::UserRegistry(
         LogMessage(LogLevel::kInfo, LogComponent::kStore, "restricted users file to owner-only access",
             {{"path", users_path.string()}});
     }
-    if (auto existing = ReadUsersFile(data_dir_); existing.has_value()) {
+    if (existing.has_value()) {
+        if (!read_only_) SyncDirectoryPath(data_dir_);
         users_ = std::move(*existing);
-        InstallLocked(PrepareLocked(users_));
+        Publish(PreparePublication(std::make_shared<const Users>(users_)));
         return;
     }
     if (read_only_) {
@@ -85,43 +119,10 @@ UserRegistry::UserRegistry(
         .manages_users = true,
         .grants = {{kEveryTable, Right::kAdmin}},
     };
-    auto publication = PrepareLocked(created);
+    auto published = PreparePublication(std::make_shared<const Users>(created));
     WriteUsersFile(data_dir_, created);
     users_ = std::move(created);
-    InstallLocked(std::move(publication));
-}
-
-UserRegistry::Publication UserRegistry::PrepareLocked(const Users& next) const {
-    Publication publication{.incarnations = {}, .next_incarnation = next_incarnation_, .rights = nullptr};
-    auto rights = std::make_shared<RightsView>();
-    for (const auto& [name, user] : next.users) {
-        const auto kept = incarnations_.find(name);
-        const std::uint64_t incarnation = kept != incarnations_.end() ? kept->second : publication.next_incarnation++;
-        publication.incarnations.emplace(name, incarnation);
-        rights->users.emplace(name, RightsView::Entry{.incarnation = incarnation, .grants = user.grants});
-    }
-    publication.rights = std::move(rights);
-    return publication;
-}
-
-void UserRegistry::InstallLocked(Publication publication) noexcept {
-    incarnations_ = std::move(publication.incarnations);
-    next_incarnation_ = publication.next_incarnation;
-    // The previous view is freed after the lock, never while a reader waits.
-    std::shared_ptr<const RightsView> previous;
-    {
-        std::lock_guard lock(rights_mutex_);
-        previous = std::exchange(rights_, std::move(publication.rights));
-    }
-}
-
-void UserRegistry::CommitLocked(Users next, Publication publication, Wakes& wakes) noexcept {
-    users_ = std::move(next);
-    InstallLocked(std::move(publication));
-    // The view is published before the generation moves: a reader that sees
-    // the new generation reads a view at least that new.
-    generation_.fetch_add(1, std::memory_order_acq_rel);
-    wakes.changed_ = true;
+    Publish(std::move(published));
 }
 
 UserRegistry::Wakes::~Wakes() {
@@ -152,41 +153,82 @@ void UserRegistry::SetMigrationHealth(std::shared_ptr<MigrationHealth> health) {
     Wakes wakes(this);
     std::lock_guard lock(mutex_);
     health->Check();
+    ConfirmPublication();
     const auto stored = ReadUsersFile(data_dir_);
     if (!stored) throw std::runtime_error("users file disappeared while binding the catalog");
     if (users_ != *stored) {
-        auto publication = PrepareLocked(*stored);
-        CommitLocked(*stored, std::move(publication), wakes);
+        CommitPublication(*stored, PreparePublication(std::make_shared<const Users>(*stored)), wakes);
     }
     migration_health_ = std::move(health);
 }
 
+// Moving what was prepared allocates nothing and cannot throw.
+static_assert(std::is_nothrow_move_assignable_v<Users>);
+static_assert(std::is_nothrow_move_constructible_v<Users>);
+static_assert(std::is_nothrow_move_constructible_v<UserPublication>);
+
+void UserRegistry::CommitPublication(Users next, UserPublication publication, Wakes& wakes) noexcept {
+    users_ = std::move(next);
+    Publish(std::move(publication));
+    // The view is published before the generation moves: a reader that sees
+    // the new generation reads a view at least that new.
+    generation_.fetch_add(1, std::memory_order_acq_rel);
+    wakes.changed_ = true;
+}
+
 std::optional<User> UserRegistry::Find(const std::string& name) const {
-    std::lock_guard lock(mutex_);
-    const auto found = users_.users.find(name);
-    if (found == users_.users.end()) {
+    const auto published = Published();
+    const auto found = published->users.find(name);
+    if (found == published->users.end()) {
         return std::nullopt;
     }
     return found->second;
 }
 
 std::optional<UserRegistry::Incarnated> UserRegistry::FindIncarnation(const std::string& name) const {
-    std::lock_guard lock(mutex_);
-    const auto found = users_.users.find(name);
-    if (found == users_.users.end()) {
-        return std::nullopt;
+    std::shared_ptr<const Users> users;
+    std::uint64_t incarnation = 0U;
+    {
+        std::lock_guard lock(published_mutex_);
+        const auto found = admissions_->find(name);
+        if (found == admissions_->end()) return std::nullopt;
+        incarnation = found->second.state->incarnation;
+        users = published_;
     }
-    return Incarnated{.user = found->second, .incarnation = incarnations_.at(name)};
+    return Incarnated{.user = users->users.at(name), .incarnation = incarnation};
 }
 
 Users UserRegistry::Snapshot() const {
-    std::lock_guard lock(mutex_);
-    return users_;
+    return *Published();
 }
 
 std::array<std::uint8_t, 32> UserRegistry::Secret() const {
-    std::lock_guard lock(mutex_);
-    return users_.secret;
+    return Published()->secret;
+}
+
+scram::Verifier UserRegistry::DecoyVerifier(std::string_view name) const {
+    std::shared_ptr<const Users> users;
+    std::shared_ptr<const std::vector<scram::VerifierShape>> shapes;
+    {
+        std::lock_guard lock(published_mutex_);
+        users = published_;
+        shapes = shapes_;
+    }
+    return scram::DecoyVerifier(users->secret, name, *shapes);
+}
+
+std::shared_ptr<const Users> UserRegistry::Published() const {
+    std::lock_guard lock(published_mutex_);
+    return published_;
+}
+
+void UserRegistry::ConfirmPublication() {
+    if (!publication_unknown_) return;
+    // Republish the visible bytes from memory so the directory sync
+    // covers a fresh replacement.
+    try { WriteUsersFile(data_dir_, users_); }
+    catch (const std::exception&) { std::rethrow_exception(publication_unknown_); }
+    publication_unknown_ = nullptr;
 }
 
 template <typename Change>
@@ -199,11 +241,25 @@ void UserRegistry::UpdateIf(Change&& change) {
     Wakes wakes(this);
     std::lock_guard lock(mutex_);
     if (migration_health_) migration_health_->Check();
+    ConfirmPublication();
     Users next = users_;
     if (!change(next)) return;
-    auto publication = PrepareLocked(next);
-    WriteUsersFile(data_dir_, next);
-    CommitLocked(std::move(next), std::move(publication), wakes);
+    auto published = PreparePublication(std::make_shared<const Users>(next));
+    // Allocate an exact outcome error before replacement can become visible.
+    std::exception_ptr unknown;
+    try { throw UsersOutcomeUnknownError("users record replacement is visible, but its durability could not be confirmed"); }
+    catch (const UsersOutcomeUnknownError&) { unknown = std::current_exception(); }
+    bool replaced = false;
+    try { WriteUsersFile(data_dir_, next, &replaced); }
+    catch (const std::exception&) {
+        if (!replaced) throw;
+        CommitPublication(std::move(next), std::move(published), wakes);
+        publication_unknown_ = unknown;
+        std::rethrow_exception(unknown);
+    }
+    if (auto* hook = test_hook_.load(std::memory_order_acquire))
+        hook->Run(MigrationTestHook::Point::kBeforeUserPublication, {});
+    CommitPublication(std::move(next), std::move(published), wakes);
 }
 
 template <typename Change>
@@ -233,19 +289,62 @@ void UserRegistry::Create(const std::string& name, const std::function<scram::Ve
     });
 }
 
+template <typename Change>
+bool UserRegistry::UpdateOwn(const std::string& name, std::uint64_t incarnation, Change&& change) {
+    bool current = false;
+    UpdateIf([&](Users& users) {
+        {
+            // admissions_ changes only under mutex_, which UpdateIf holds.
+            std::lock_guard lock(published_mutex_);
+            const auto found = admissions_->find(name);
+            current = found != admissions_->end() && found->second.state->incarnation == incarnation;
+        }
+        return current && change(Existing(users, name));
+    });
+    return current;
+}
+
 void UserRegistry::SetVerifier(const std::string& name, scram::Verifier verifier) {
-    Update([&](Users& users) { Existing(users, name).verifier = std::move(verifier); });
+    Update([&](Users& users) { ReplaceVerifiers(Existing(users, name), std::move(verifier)); });
 }
 
 bool UserRegistry::SetOwnVerifier(const std::string& name, std::uint64_t incarnation, scram::Verifier verifier) {
-    bool current = false;
-    UpdateIf([&](Users& users) {
-        const auto found = incarnations_.find(name);
-        current = found != incarnations_.end() && found->second == incarnation;
-        if (current) Existing(users, name).verifier = std::move(verifier);
-        return current;
+    return UpdateOwn(name, incarnation, [&](User& user) {
+        ReplaceVerifiers(user, std::move(verifier));
+        return true;
     });
-    return current;
+}
+
+void UserRegistry::AddVerifier(const std::string& name, scram::Verifier verifier) {
+    UpdateIf([&](Users& users) { return AddTo(Existing(users, name), name, std::move(verifier)); });
+}
+
+bool UserRegistry::AddOwnVerifier(const std::string& name, std::uint64_t incarnation, scram::Verifier verifier) {
+    return UpdateOwn(name, incarnation, [&](User& user) { return AddTo(user, name, std::move(verifier)); });
+}
+
+void UserRegistry::DropOldVerifier(const std::string& name) {
+    UpdateIf([&](Users& users) { return DropOld(Existing(users, name)); });
+}
+
+bool UserRegistry::DropOwnOldVerifier(const std::string& name, std::uint64_t incarnation) {
+    return UpdateOwn(name, incarnation, [](User& user) { return DropOld(user); });
+}
+
+void UserRegistry::SetLimits(const std::string& name, std::optional<std::uint64_t> max_connections,
+    std::optional<std::uint64_t> statements_per_sec) {
+    if (!max_connections && !statements_per_sec) throw std::invalid_argument("LIMIT needs at least one setting");
+    if (statements_per_sec && *statements_per_sec > kMaxUserStatementsPerSecond)
+        throw std::invalid_argument("statements_per_sec must be between 0 and 65536");
+    UpdateIf([&](Users& users) {
+        auto& user = Existing(users, name);
+        const auto connections = max_connections.value_or(user.max_connections);
+        const auto rate = statements_per_sec.value_or(user.statements_per_sec);
+        if (user.max_connections == connections && user.statements_per_sec == rate) return false;
+        user.max_connections = connections;
+        user.statements_per_sec = rate;
+        return true;
+    });
 }
 
 void UserRegistry::SetManagesUsers(const std::string& name, bool manages_users) {
@@ -273,30 +372,13 @@ void UserRegistry::Drop(const std::string& name, bool if_exists) {
     });
 }
 
-void UserRegistry::Grant(const std::string& name, const std::string& table, Right right) {
+void UserRegistry::Grant(const std::string& name, const std::string& table, std::optional<Right> right, std::uint8_t server_rights) {
     RequireValidGrantTable(table);
-    Update([&](Users& users) {
-        auto& grants = Existing(users, name).grants;
-        const auto found = grants.find(table);
-        if (found == grants.end() || found->second < right) {
-            grants[table] = right;
-        }
-    });
+    Update([&](Users& users) { ApplyGrant(Existing(users, name), table, right, server_rights, false); });
 }
 
-void UserRegistry::Revoke(const std::string& name, const std::string& table, Right right) {
-    Update([&](Users& users) {
-        auto& grants = Existing(users, name).grants;
-        const auto found = grants.find(table);
-        if (found == grants.end() || found->second < right) {
-            return;
-        }
-        if (right == Right::kRead) {
-            grants.erase(found);
-        } else {
-            found->second = static_cast<Right>(static_cast<std::uint8_t>(right) - 1U);
-        }
-    });
+void UserRegistry::Revoke(const std::string& name, const std::string& table, std::optional<Right> right, std::uint8_t server_rights) {
+    Update([&](Users& users) { ApplyGrant(Existing(users, name), table, right, server_rights, true); });
 }
 
 void UserRegistry::ForgetTable(const std::string& table) {
@@ -315,7 +397,25 @@ ReadRightCheck::State ReadRightCheck::Recheck(std::uint64_t generation) {
     const auto rights = users_->Rights();
     const auto found = rights->users.find(user_);
     if (found == rights->users.end() || found->second.incarnation != incarnation_) state_ = State::kNoUser;
-    else if (!RightOn(found->second.grants, table_).has_value()) state_ = State::kNoRight;
+    else if (replication_) {
+        if ((found->second.server_rights & static_cast<std::uint8_t>(ServerRight::kReplication)) == 0U)
+            state_ = State::kNoRight;
+    }
+    else if (catalog_) {
+        const auto& user = found->second;
+        const auto every = user.grants.find(kEveryTable);
+        const bool admin_all = every != user.grants.end() && every->second >= Right::kAdmin;
+        const bool monitor = (user.server_rights & static_cast<std::uint8_t>(ServerRight::kMonitor)) != 0U;
+        const bool no_monitor = !monitor && !admin_all;
+        const bool no_users = catalog_users_ && !user.manages_users;
+        if (no_monitor || no_users) {
+            state_ = State::kNoRight;
+            missing_catalog_right_ = no_monitor
+                ? (no_users ? "(MONITOR or ADMIN) and MANAGES USERS" : "MONITOR or ADMIN")
+                : "MANAGES USERS";
+        }
+    }
+    else if (!RightOn(found->second.grants, found->second.prefix_grants, table_).has_value()) state_ = State::kNoRight;
     else if (every_table_admin_) {
         const auto every = found->second.grants.find(kEveryTable);
         if (every == found->second.grants.end() || every->second < Right::kAdmin) state_ = State::kNoRight;

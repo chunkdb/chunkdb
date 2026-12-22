@@ -1,0 +1,18 @@
+# Checkpoint and verification boundaries
+
+A checkpoint publishes a complete image through atomic temporary-file replacement before removing or archiving its WAL.
+Synced modes, retained history, or the established durability floor require file/directory syncs.
+A fresh relaxed store before its first barrier can omit them. Replay validates/skips frames already represented by the image.
+Empty-chunk collection records the empty state when needed, removes the image before the live WAL, and retains the durable revision floor.
+
+Explicit present-zero blocks are not collected.
+Temporary files use `<target>.tmp.<pid>.<thread>.<clock>.<sequence>` names; writer recovery cleans recognized unpublished artifacts, while read-only opening and verification do not modify them.
+`chunkdb_verify --data-dir <path>` checks a catalog or standalone store without repairing it, including its manifest, claimed INACTIVE owner root, bookkeeping and chunk artifacts.
+It checks the owner scopes of a `commit_groups` catalog and its tables before replaying chunks.
+For `chunkdb.replication.pending`, it checks the decision's checksum, directory identity, owning feature bit, agreement with any published membership, and the sealed genesis cut. A valid decision and matching cut yield `replication_recovery_pending`. Invalid evidence yields `replication_pending_invalid`.
+For a quiescent marked standalone table, it checks the [shared durability log](shared-durability-log.md) and replays the merged native WAL and redo view in memory without repairing either file.
+For a managed directory, it checks the [directory log, genesis inventory, and applied position](replication-membership.md#managed-directory-log). Valid committed catalog entries awaiting replay or an outstanding apply decision yield `replication_apply_pending`. Failure to verify the log or its associated records yields `replication_log_invalid`.
+Its exit status is 0 without warnings/errors, 1 with warnings/errors, and 2 for invalid arguments or an unreadable target.
+
+Findings carry stable codes and relative paths.
+See [durability](../DURABILITY_CONTRACT.md) for acknowledgement, FLUSH, filesystem sync, and recovery guarantees.

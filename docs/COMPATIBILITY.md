@@ -1,84 +1,29 @@
-# Compatibility
+# Compatibility within 2.x
 
-This policy covers chunkdb 2.0's [protocol 3](PROTOCOL.md), [CQL](CQL.md), [on-disk format](STORAGE_FORMAT.md) and [durability contract](DURABILITY_CONTRACT.md).
-Within 2.x, protocol and storage changes are additive.
-Clients that use the 2.0 surface and data written by 2.0 work with every later 2.x server.
-Removing or incompatibly changing that surface requires 3.0.
+Within 2.x, later servers keep the existing protocol 3 and CQL behavior and read valid data written by earlier 2.x releases. The protocol and on-disk formats grow by addition. Breaking changes wait for 3.0.
 
-## Protocol and clients
+## Protocol
 
-Existing statements, parameters, response types and meanings remain compatible.
-Later 2.x servers may add commands, optional clauses and map keys; clients must ignore unfamiliar map keys.
-A connection begins with `HELLO 3`; another version is refused without executing statements.
-Committed chunk versions are producing commit revisions, ordered only within the same table epoch.
-DESCRIBE exposes that epoch and a completed revision frontier; read-only mode returns null for an unknown frontier.
-GET BLOCK WITH VERSION returns null when no committed version remains retained, including identities forgotten by tombstone compaction.
-Collection retains an empty chunk's producing version and time across eviction and restart.
-Versions retain their meaning across eviction and restart while their committed state remains retained.
+A release can add HELLO capabilities and options, statements and clauses, map keys, trailing array elements, push kinds, and error codes or fields. Existing statements, types, array positions and meanings stay valid. Selecting a different reply form requires an explicit clause or an applied session option.
 
-The Go, JavaScript and CLI packages version independently.
-Use a package that supports protocol 3 and the APIs your application needs; package version numbers need not equal the server's version.
-This promise does not make new 2.x commands available on a 2.0 server.
+Check HELLO `features` before using an optional capability and `options` to confirm a requested setting. The server reports unrecognized options in `not_applied` with `reason=unknown_option`. A recognized option can also be unapplied, such as `default_tag` when the directory feature is disabled. The server returns UNKNOWN_COMMAND or SYNTAX for syntax it does not recognize when it can drain the request's parameter frames. Clients skip unfamiliar map keys, trailing array elements and push kinds, and classify unknown error codes as fatal. See [Connect a client](compatibility/connect-a-client.md).
 
-## Stored data
+### Unknown column types
 
-Every later 2.x server reads valid data written by 2.0, preserving existing fields and their meanings.
-Manifests record feature flags; sections, options and WAL records can grow behind those flags.
+If DESCRIBE reports an unfamiliar column type, retain its type name and read that column's non-null values as raw bytes. Continue decoding the rest of the schema and the known columns normally.
 
-Unknown incompatible features prevent opening.
-Unknown read-only-compatible features permit only read-only opening.
-Compatible features may be ignored.
+## On-disk formats
 
-An older binary is not required to open data that uses a newer feature it does not implement.
+A release can add optional fields, sections and records using feature masks. An unknown `incompat` bit prevents opening the affected data, even if the feature has written no records. An unknown `ro_compat` bit permits read-only opening. An unknown `compat` bit permits opening, and a writer that lacks the extension may discard it. Use `incompat` for data that requires the feature to be read correctly and `ro_compat` when only writing requires it. Readers skip unknown types only where the format permits it and still check bounds and checksums. See [Open stored data](compatibility/open-stored-data.md) and [Feature flags and manifests](storage-format/feature-flags.md).
 
-Upgrade the binary before enabling such a feature.
-Use `ENABLE FEATURE '<name>'` with ADMIN on `*`; activation never clears existing bits.
-Existing directories require `feature_activation` before enabling another missing feature.
-A durable activation decision finishes during writer startup; read-only opening refuses a pending decision.
-An uncertain activation publication returns OUTCOME_UNKNOWN and fences serving until recovery.
-`SHOW STATUS` reports recorded directory and table masks, known enabled names, and protected activation state.
-Later 2.x servers still open valid 2.0 data.
+## Contents
 
-| Feature | Scope and owned metadata | Rollback backup |
-|---|---|---|
-| `feed_slots` | Tables: slots, archive, writer identity and collection records. | Before bit `0x1` was enabled. |
-| `migrations` | Directory: migration ledger and redo decisions. | Before bit `0x2` was enabled. |
-| `table_lineage` | Tables: parent epoch and fork revision. | Before bit `0x4` was enabled. |
-| `slot_filters` | Tables: stable projection IDs and persisted filters. | Before bit `0x8` was enabled. |
-| `feature_activation` | Directory: checked activation decisions. | Before bit `0x10` was enabled. |
-| `chunk_model` | Directory and tables: dimensional geometry, both column domains, sectioned forms, and retained coordinate decisions. | No conversion to an earlier development layout. |
-
-A reader or writer must support every recorded incompatibility bit, even when its owned records are absent.
-To use a binary lacking a feature, restore the whole consistent backup identified above.
-Use a restore tool that supports that backup's recorded features; current restore requires `table_lineage` in its source tables.
-Dropping records or manually clearing masks does not establish a supported rollback.
-New directories already enable these initial features; an older binary must support their masks to open them.
-
-Restore records the immediate parent epoch and completed backup cut, preserving committed revision values within a new epoch.
-A parent position continues only when its required prefix survives or a proven exact-fork boundary needs no missing changes.
-Backups contain state at their cuts, without archived catch-up history.
-After later crashes or restarts, absent chunks cannot prove no history was lost; requests without durable proof receive lineage-bearing resync.
-
-
-Table geometry is immutable and validated against its manifest.
-Keep manifests, revision clocks, initialized markers and all other required artifacts together in a consistent backup.
-2.0 accepts only its documented directory and file layouts.
-It does not import superseded development layouts.
-Development directories using earlier manifest, image, WAL, slot, or index envelopes must be recreated; opening refuses them before changing artifacts.
-Slot records use format 4, which holds the table dimensionality, persisted filters and slot owners; formats 1 to 3 are earlier development layouts.
-
-An unsupported layout is refused, rather than converted in place.
-
-## Boundaries
-
-The durability modes and `FLUSH WAL` preserve their documented guarantees throughout 2.x.
-
-Supported native platforms are Linux, macOS, and Windows 10 or later.
-Native Windows TLS uses MSYS2 UCRT64 and its OpenSSL package.
-MSVC and other Windows TLS distributions are outside the validated toolchain boundary.
-Filesystem and device sync semantics remain prerequisites for durability.
-
-Internal C++ symbols, diagnostic log text, metric names and benchmark results are not protocol or storage compatibility guarantees.
-Only one server writes a data directory.
-Replication and shared multi-writer operation are unavailable.
-See [known limitations](KNOWN_LIMITATIONS.md) before selecting runtime options.
+- <a name="connect-a-client"></a>[Connect a client](compatibility/connect-a-client.md)
+- <a name="open-stored-data"></a>[Open stored data](compatibility/open-stored-data.md)
+- <a name="enable-a-feature"></a>[Enable a feature](compatibility/enable-a-feature.md)
+- [Incompatibility bits and rollback backups](compatibility/incompatibility-bits.md)
+- [Secondary index compatibility](compatibility/secondary-indexes.md)
+- [Slot and migration compatibility](compatibility/slots-and-migrations.md)
+- <a name="restore-and-resume"></a>[Restore and resume](compatibility/restore-and-resume.md)
+- [WAL archive compatibility](compatibility/wal-archive.md)
+- <a name="stable-boundaries"></a>[Stable boundaries](compatibility/stable-boundaries.md)

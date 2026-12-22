@@ -2,12 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <istream>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -29,7 +31,20 @@ struct ChunkIndexRecord {
     std::uint64_t revision = 0;
     std::uint64_t commit_time_ms = 0;
     std::uint64_t schema_version = 0;
+    // Legacy live records omit the count. Deleted and forget records imply zero.
+    std::optional<std::uint32_t> present_blocks = std::nullopt;
 };
+
+inline constexpr std::string_view kChunkCountExtension = ".count";
+[[nodiscard]] bool IsChunkCountFileName(const std::filesystem::path& path);
+[[nodiscard]] std::filesystem::path ChunkCountPath(const std::filesystem::path& root,
+    const Geometry& geometry, const ChunkCoord& coord);
+[[nodiscard]] bool ParseChunkCountPath(const std::filesystem::path& relative, const Geometry& geometry, ChunkCoord* coord);
+[[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(const std::filesystem::path& path,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
+// The same record from a stream at its first byte; the stream must end after it.
+[[nodiscard]] ChunkIndexRecord ReadChunkCountRecord(std::istream& input,
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeChunkIndexHeader(const ChunkIndexHeader& header);
 [[nodiscard]] ChunkIndexHeader ParseChunkIndexHeader(
@@ -39,6 +54,8 @@ struct ChunkIndexRecord {
     const ChunkIndexRecord& record, const Geometry& geometry, const LargeChunkCoord& large_coord);
 [[nodiscard]] ChunkIndexRecord ParseChunkIndexRecord(
     std::span<const std::uint8_t> bytes, const Geometry& geometry, const LargeChunkCoord& large_coord);
+// A collected boundary also needs committed-empty state from its caller.
+void ValidateChunkIndexTransition(const ChunkIndexRecord& record, const ChunkIndexRecord* previous);
 
 struct CheckedChunkIndexLog {
     // Includes forgotten decisions so later records cannot reuse an older identity.
@@ -53,10 +70,13 @@ struct CheckedChunkIndexLog {
 // No file is changed here. A writer may trim only an interrupted final append
 // at valid_bytes, after the remaining recovery structures have passed admission.
 // Equal live/deleted boundaries still need committed-empty artifact reconciliation.
+// The optional callback receives counted records in the admitted extent,
+// including superseded records. Stage its results until the whole log passes.
 [[nodiscard]] CheckedChunkIndexLog ReadChunkIndexLog(
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry,
     const StoreId& table_id, const LargeChunkCoord& large_coord,
-    std::optional<std::uint64_t> committed_bytes = std::nullopt);
+    std::optional<std::uint64_t> committed_bytes = std::nullopt,
+    const std::function<void(const ChunkIndexRecord&)>& counted = {});
 
 struct IndexInventoryHeader {
     StoreId table_id{};
@@ -76,9 +96,17 @@ struct IndexInventoryEntry {
     crypto::Sha256Digest replacement_sha256{};
 };
 
+// Read a stream bounded to the committed cut. Checks every record's encoding
+// and the selected coordinate's transitions while retaining only that history's
+// latest record and empty boundary. A forget record remains a distinct boundary.
+[[nodiscard]] std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(
+    std::istream& input, std::uint64_t committed_bytes, const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord);
+
 // Hash exact borrowed bytes with fixed storage; structure/context admission is
 // separate. The stream starts at zero and must end at the measured extent.
 [[nodiscard]] crypto::Sha256Digest IndexFileDigest(std::istream& input, std::uint64_t file_bytes);
+
+inline constexpr std::size_t kEmptyIndexInventoryBytes = 64U;
 
 // Count is a u64, with no fixed shard-count ceiling. Reject length overflow
 // before reading/allocating coordinate entries.
@@ -94,8 +122,10 @@ struct IndexInventoryEntry {
 // coordinate list. The stream must start at its header. Callers retain their
 // existing stable-generation/immutable-file ownership while rereading entries;
 // no recovery mutation or candidate publication is authorized before success.
-// The optional callback may populate only private candidate state; its entries
-// remain untrusted until this function returns after checking the final CRC.
+// With the optional callback the stream must be seekable: a first pass checks
+// every entry, the final CRC and the end of the file, and a second hands the
+// entries to the callback, so memory stays constant and no entry of a damaged
+// inventory reaches it.
 [[nodiscard]] IndexInventoryHeader ReadIndexInventory(
     std::istream& input, std::uint64_t file_bytes, const Geometry& geometry, const StoreId& table_id,
     const std::function<void(const IndexInventoryEntry&)>& candidate = {});

@@ -1,0 +1,1 @@
+- Gather small ordered replies to buffered block requests and let ready replies drain during a slow statement, while honoring output deadlines and transaction boundaries (#138)

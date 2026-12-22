@@ -13,20 +13,30 @@
 #include "wal_writer.hpp"
 #include "txn_history.hpp"
 #include <thread>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "change_feed.hpp"
 #include "checkpoint.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/engine.hpp"
 #include "chunkdb/logging.hpp"
+#include "durability_io.hpp"
+#include "feed_completion_test_access.hpp"
 #include "feed_test_utils.hpp"
 #include "feed_slot_records.hpp"
+#include "shared_file_input.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
 #include "wal_replay.hpp"
@@ -34,40 +44,6 @@
 #include "directory_alias_test_utils.hpp"
 #include "backup_windows_path.hpp"
 
-namespace chunkdb {
-struct BackupTestAccess {
-    static auto Operations(TableCatalog& catalog) { return std::unique_lock(catalog.operations_mutex_); }
-    static auto Maintenance(ChunkStore& store) { return std::unique_lock(store.backup_maintenance_mutex_); }
-    static auto SharedMaintenance(ChunkStore& store) { return std::shared_lock(store.backup_maintenance_mutex_); }
-    static bool TrySharedMaintenance(ChunkStore& store) {
-        std::shared_lock lock(store.backup_maintenance_mutex_, std::try_to_lock);
-        return lock.owns_lock();
-    }
-    static std::size_t LargeRegistrySize(ChunkStore& store) {
-        std::lock_guard lock(store.large_chunks_mutex_);
-        return store.large_chunks_.size();
-    }
-    static void Evict(ChunkStore& store, ChunkCoord coord) {
-        std::size_t removed = 0;
-        std::vector<LargeChunkCoord> empty;
-        assert(store.TryEvictCandidate({store.geometry_.ChunkToLarge(coord), coord, 0}, false, &removed, &empty));
-        store.FinishEvictedChunks(removed, std::move(empty));
-    }
-    static auto Exclusive(Table& table) { return table.BeginExclusive(); }
-    static void EndExclusive(Table& table, std::shared_ptr<ChunkStore> store) { table.EndExclusive(std::move(store), table.options_); }
-    static auto Pin(Table& table) { return table.PinForBackup({}); }
-    static auto FeedOwner(Table& table) { return table.feed_; }
-    static void WaitForPinWaiter(Table& table) {
-        std::unique_lock lock(table.mutex_);
-        assert(table.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return table.backup_pin_waiters_ != 0U; }));
-    }
-    static void WaitForGateWaiter(ChunkStore& store) {
-        auto& gate = store.backup_maintenance_mutex_;
-        std::unique_lock lock(gate.mutex_);
-        assert(gate.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return gate.exclusive_waiters_ != 0U; }));
-    }
-};
-}
 namespace {
 using namespace chunkdb;
 using namespace std::chrono_literals;
@@ -89,9 +65,9 @@ template <typename F> std::string Error(F&& f) {
 }
 class Pause final : public BackupTestHook {
   public:
-    explicit Pause(Point point) : point_(point) {}
-    void Run(Point point, std::string_view, std::uint64_t revision) override {
-        if (point != point_) return;
+    explicit Pause(Point point, std::string_view table = {}) : point_(point), table_(table) {}
+    void Run(Point point, std::string_view table, std::uint64_t revision) override {
+        if (point != point_ || (!table_.empty() && table != table_)) return;
         std::unique_lock lock(mutex_);
         if (entered_) return;
         entered_ = true; revision_ = revision; cv_.notify_all();
@@ -105,6 +81,7 @@ class Pause final : public BackupTestHook {
     void Release() { std::lock_guard lock(mutex_); released_ = true; cv_.notify_all(); }
   private:
     Point point_;
+    std::string_view table_;
     std::mutex mutex_;
     std::condition_variable cv_;
     bool entered_ = false, released_ = false;
@@ -371,10 +348,11 @@ void AcknowledgedLoad(DurabilityMode mode) {
     for (std::size_t i = 0; i < writers.size(); ++i) {
         auto& writer = writers[i]; writer.name = names[i];
         writer.done = std::async(std::launch::async, [&writer, &catalog, &hook] {
-            auto lease = catalog.Find(writer.name)->Acquire(); auto& store = lease->store();
-            const auto note = [&](ChunkCoord coord) { writer.acknowledged.push_back({coord, store.ReadChunkState(coord.x, coord.y)}); };
+            const auto table = catalog.Find(writer.name);
             for (std::uint32_t value = 1; value <= 20; ++value) {
                 if (value == 6) { writer.started.set_value(); hook.AwaitCut(writer.name); }
+                auto lease = table->Acquire(); auto& store = lease->store();
+                const auto note = [&](ChunkCoord coord) { writer.acknowledged.push_back({coord, store.ReadChunkState(coord.x, coord.y)}); };
                 WriteCounter(store, {0, 0}, value); note({0, 0});
                 const auto column = store.geometry().layout().schema().columns[0].name;
                 const auto conditional = store.SetBlock(4, 0, {{column, BitsValue{CounterBits(value + 100)}}}, store.GetChunkVersion(1, 0));
@@ -393,6 +371,7 @@ void AcknowledgedLoad(DurabilityMode mode) {
                 store.UnsetBlock(12, 0); note({3, 0}); store.CheckpointForTests(3, 0);
                 if (value >= 6) { WriteCounter(store, {4, 0}, value + 400); note({4, 0}); }
             }
+            auto lease = table->Acquire(); auto& store = lease->store();
             assert(store.RuntimeStats().checkpoints > 0U);
             assert(store.RuntimeStats().empty_chunk_gcs > 0U);
         });
@@ -478,6 +457,65 @@ void TargetAndCancellation() {
     assert(!std::filesystem::exists(root / "cancelled" / kBackupMarkerName));
     (void)catalog.BackupTo(root / "later", {});
 }
+class CompletionWaitNotice final : public BackupTestHook {
+  public:
+    void Run(Point point, std::string_view, std::uint64_t revision) override {
+        if (point == Point::kWaitingForCompletion) entered_.set_value(revision);
+    }
+    std::uint64_t Wait(ChunkStore& store) {
+        auto cut = entered_.get_future();
+        assert(cut.wait_for(10s) == std::future_status::ready);
+        FeedTestAccess::SynchronizeCompletionWait(store);
+        return cut.get();
+    }
+  private:
+    std::promise<std::uint64_t> entered_;
+};
+void CompletionWaitSleepsUntilCancelOrWrite() {
+    ScopedTempDir temp("chunkdb-backup-completion-wait");
+    const auto root = std::filesystem::canonical(temp.path());
+    TableCatalog catalog(Config(root / "source", DurabilityMode::kFsyncWal));
+    (void)feed_test::CreateDefault(catalog);
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    WriteCounter(store, {0, 0}, 1);
+    auto snapshot = store.BeginTxnSnapshot(txn_test::kTxnDuration);
+    auto state = store.ReadChunkStateAt(*snapshot, 0, 0);
+    txn_test::SetCounter(&state, 2);
+    std::vector<TxnChunkWrite> writes{{.coord = {0, 0}, .state = std::move(state)}};
+    constexpr auto point = TxnPausePoint::kBeforePostCommitOutcome;
+    store.ArmTxnPauseForTests(point);
+    auto transaction = std::async(std::launch::async, [&] {
+        return store.CommitTransaction(*snapshot, {}, std::move(writes));
+    });
+    assert(store.WaitForTxnPauseForTests(point));
+
+    CompletionWaitNotice cancelled_wait;
+    catalog.SetBackupHookForTests(&cancelled_wait);
+    std::stop_source cancel;
+    auto cancelled = std::async(std::launch::async, [&] {
+        return Error([&] { (void)catalog.BackupTo(root / "cancelled", {.cancelled = cancel.get_token()}); });
+    });
+    const auto cancelled_cut = cancelled_wait.Wait(store);
+    cancel.request_stop();
+    assert(cancelled.wait_for(10s) == std::future_status::ready);
+    assert(cancelled.get() == "backup cancelled");
+    assert(std::filesystem::exists(root / "cancelled" / kBackupIncompleteName));
+    assert(!std::filesystem::exists(root / "cancelled" / kBackupMarkerName));
+
+    CompletionWaitNotice completed_wait;
+    catalog.SetBackupHookForTests(&completed_wait);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "later", {}); });
+    const auto completed_cut = completed_wait.Wait(store);
+    store.ResumeTxnForTests(point);
+    assert(backup.wait_for(10s) == std::future_status::ready);
+    const auto result = backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+    const auto committed = transaction.get();
+    assert(cancelled_cut >= committed && completed_cut >= committed);
+    assert(result.tables.size() == 1U && result.tables[0].revision == completed_cut);
+    assert(txn_test::CounterOf(ReadBackup(root / "later", "default", {0, 0})) == 2U);
+}
 void CompletionAndPoison() {
     ScopedTempDir temp("chunkdb-backup-completion");
     const auto root = std::filesystem::canonical(temp.path());
@@ -489,31 +527,61 @@ void CompletionAndPoison() {
     auto state = store.ReadChunkStateAt(*snapshot, 0, 0); txn_test::SetCounter(&state, 2);
     std::vector<TxnChunkWrite> writes{{.coord = {0, 0}, .state = std::move(state)}};
     store.ArmTxnPauseForTests(TxnPausePoint::kBeforePostCommitOutcome);
-    ScopedEnv rename_failure("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-    ScopedEnv failure("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_COMPLETION_SYNC_FAIL_ONCE", "1");
+    ScopedEnv failure("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
     auto transaction = std::async(std::launch::async, [&] { return Error([&] { (void)store.CommitTransaction(*snapshot, {}, std::move(writes)); }); });
     assert(store.WaitForTxnPauseForTests(TxnPausePoint::kBeforePostCommitOutcome));
-    // Chunk locks are released, but completion (and poisoning) has not happened.
+    // The sync failure fences the table before the transaction returns its
+    // unknown outcome and before a backup can wait for or copy that cut.
     assert(ReadCounter(store, {0, 0}) == 2U);
-    Pause pause(BackupTestHook::Point::kWaitingForCompletion); catalog.SetBackupHookForTests(&pause);
-    std::stop_source cancel;
-    auto backup = std::async(std::launch::async, [&] { return Error([&] { (void)catalog.BackupTo(root / "cancelled", {.cancelled = cancel.get_token()}); }); });
-    pause.Wait(); pause.Release(); cancel.request_stop();
-    assert(backup.wait_for(10s) == std::future_status::ready);
-    assert(backup.get().find("cancelled") != std::string::npos);
-    catalog.SetBackupHookForTests(nullptr);
-    Pause waited(BackupTestHook::Point::kWaitingForCompletion); catalog.SetBackupHookForTests(&waited);
-    auto refused = std::async(std::launch::async, [&] { return Error([&] { (void)catalog.BackupTo(root / "poisoned", {}); }); });
-    const auto cut = waited.Wait();
-    auto later = std::async(std::launch::async, [&] { WriteCounter(store, {1, 0}, 99); });
-    assert(later.wait_for(10s) == std::future_status::ready); later.get();
-    assert(store.GetChunkVersion(1, 0) > cut);
-    waited.Release();
+    assert(Error([&] { WriteCounter(store, {1, 0}, 99); }).find("fail-closed") != std::string::npos);
+    assert(Error([&] { (void)catalog.BackupTo(root / "poisoned", {}); }).find("fail-closed") != std::string::npos);
+    assert(std::filesystem::exists(root / "poisoned" / kBackupIncompleteName));
     store.ResumeTxnForTests(TxnPausePoint::kBeforePostCommitOutcome);
-    assert(!transaction.get().empty());
-    assert(refused.get().find("fail-closed") != std::string::npos);
-    catalog.SetBackupHookForTests(nullptr);
+    assert(transaction.get().find("may or may not be applied") != std::string::npos);
     assert(!std::filesystem::exists(root / "poisoned" / kBackupMarkerName));
+}
+// A commit held after its outcome is settled, with its committed intent still on
+// disk, does not hold a backup: the backup carries the commit's frames without the
+// intent, and the restored table holds the committed state at the commit's version.
+void CommitBeforeIntentRemoval() {
+    ScopedTempDir temp("chunkdb-backup-commit-intent");
+    const auto root = std::filesystem::canonical(temp.path());
+    TableCatalog catalog(Config(root / "source", DurabilityMode::kFsyncWal));
+    (void)feed_test::CreateDefault(catalog);
+    std::uint64_t version = 0U;
+    {
+        auto lease = catalog.Find("default")->Acquire(); auto& store = lease->store();
+        WriteCounter(store, {0, 0}, 1);
+        auto snapshot = store.BeginTxnSnapshot(txn_test::kTxnDuration);
+        auto first = store.ReadChunkStateAt(*snapshot, 0, 0); txn_test::SetCounter(&first, 2);
+        auto second = store.ReadChunkStateAt(*snapshot, 1, 0); txn_test::SetCounter(&second, 3);
+        std::vector<TxnChunkWrite> writes{{.coord = {0, 0}, .state = std::move(first)}, {.coord = {1, 0}, .state = std::move(second)}};
+        constexpr auto point = TxnPausePoint::kBeforePostCommitCheckpoints;
+        store.ArmTxnPauseForTests(point);
+        auto transaction = std::async(std::launch::async, [&] { return store.CommitTransaction(*snapshot, {}, std::move(writes)); });
+        assert(store.WaitForTxnPauseForTests(point));
+        version = store.GetChunkVersion(0, 0);
+        assert(version > 0U && store.GetChunkVersion(1, 0) == version);
+        assert(std::filesystem::exists(TxnIntentPath(store.data_dir(), version)));
+        auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+        const bool finished = backup.wait_for(30s) == std::future_status::ready;
+        store.ResumeTxnForTests(point);
+        assert(finished);
+        const auto result = backup.get();
+        assert(result.tables.size() == 1U && result.tables[0].revision >= version);
+        assert(transaction.get() == version);
+        assert(!std::filesystem::exists(TxnIntentPath(store.data_dir(), version)));
+    }
+    assert(!std::filesystem::exists(TxnIntentPath(root / "backup" / "tables" / "default", version)));
+    RestoreBackup(root / "backup", root / "restored");
+    std::ostringstream report;
+    assert(VerifyDataDirectory(root / "restored", report).errors == 0U);
+    assert(report.str().find("txn_") == std::string::npos);
+    TableCatalog restored(Config(root / "restored", DurabilityMode::kFsyncWal));
+    auto restored_lease = restored.Find("default")->Acquire();
+    auto& restored_store = restored_lease->store();
+    assert(ReadCounter(restored_store, {0, 0}) == 2U && ReadCounter(restored_store, {1, 0}) == 3U);
+    assert(restored_store.GetChunkVersion(0, 0) == version && restored_store.GetChunkVersion(1, 0) == version);
 }
 void FailedGenerationAndEmptyCatalog() {
     ScopedTempDir temp("chunkdb-backup-generation");
@@ -543,10 +611,12 @@ void ColdRecovery(unsigned defect) {
     ScopedTempDir temp("chunkdb-backup-cold");
     const auto root = std::filesystem::canonical(temp.path());
     const auto source = root / "source";
+    auto config = Config(source, DurabilityMode::kFsyncWal);
+    config.shared_durability_log_for_new_tables = false;
     std::filesystem::path wal;
     std::uint64_t boundary = 0, version = 0;
     {
-        TableCatalog catalog(Config(source, DurabilityMode::kFsyncWal));
+        TableCatalog catalog(config);
         (void)feed_test::CreateDefault(catalog);
         auto lease = catalog.Find("default")->Acquire(); auto& store = lease->store();
         WriteCounter(store, {0, 0}, 11); store.WalBarrier();
@@ -567,12 +637,12 @@ void ColdRecovery(unsigned defect) {
     if (defect == 4) std::filesystem::rename(wal, wal.parent_path() / "C_00_0.wal");
     if (defect == 2 || defect == 4) {
         assert(!Error([&] {
-            TableCatalog catalog(Config(source, DurabilityMode::kFsyncWal));
+            TableCatalog catalog(config);
             (void)catalog.BackupTo(root / "backup", {});
         }).empty());
         assert(!std::filesystem::exists(root / "backup" / kBackupMarkerName));
     } else {
-        TableCatalog catalog(Config(source, DurabilityMode::kFsyncWal));
+        TableCatalog catalog(config);
         auto lease = catalog.Find("default")->Acquire();
         assert(!lease->store().IsChunkLoadedForTests(0, 0));
         (void)catalog.BackupTo(root / "backup", {});
@@ -602,9 +672,12 @@ void PlainWriterBounds(bool before_slot) {
     const auto cut = backup_pause.Wait();
     if (before_slot) assert(cut < revision);
     else assert(cut >= revision);
+    // An included writer may need the wait mutex to finish its scope.
+    if (!before_slot) backup_pause.Release();
     writer_pause.Release(); writer.get();
     FeedTestAccess::SetWriteHook(*table, nullptr);
-    backup_pause.Release(); (void)backup.get(); catalog.SetBackupHookForTests(nullptr);
+    if (before_slot) backup_pause.Release();
+    (void)backup.get(); catalog.SetBackupHookForTests(nullptr);
     assert(txn_test::CounterOf(ReadBackup(root / "backup", "default", {0, 0})) == (before_slot ? 11U : 22U));
 }
 void EndedFeedDoesNotClearNewProducers() {
@@ -644,14 +717,15 @@ void PerTableDdlProgress() {
     (void)feed_test::CreateDefault(catalog);
     (void)catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
     (void)catalog.Create("b", txn_test::Config({}).geometry, config.default_options);
-    Pause pause(BackupTestHook::Point::kAfterCut); catalog.SetBackupHookForTests(&pause);
+    // The backup linked a already. Its pin can drop while b's links are pending.
+    Pause pause(BackupTestHook::Point::kAfterCut, "b"); catalog.SetBackupHookForTests(&pause);
     auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
     pause.Wait();
     auto changed = config.default_options; changed.wal_group_commit_updates = 32;
-    auto pinned = std::async(std::launch::async, [&] { catalog.SetOptions("a", changed); });
+    auto pinned = std::async(std::launch::async, [&] { catalog.SetOptions("b", changed); });
     assert(pinned.wait_for(100ms) == std::future_status::timeout);
     auto other = std::async(std::launch::async, [&] {
-        catalog.SetOptions("b", changed);
+        catalog.SetOptions("a", changed);
         (void)catalog.Create("c", txn_test::Config({}).geometry, config.default_options);
     });
     assert(other.wait_for(10s) == std::future_status::ready); other.get();
@@ -659,6 +733,163 @@ void PerTableDdlProgress() {
     assert(catalog.Find("a")->Info().options.wal_group_commit_updates == 32);
     assert(catalog.Find("b")->Info().options.wal_group_commit_updates == 32);
     assert(catalog.Find("c") != nullptr);
+}
+
+void MultiTableCommonCut(DurabilityMode mode) {
+    ScopedTempDir temp("chunkdb-backup-common-cut");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto config = Config(root / "source", mode);
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    const auto a = catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
+    const auto b = catalog.Find("default");
+    const auto write = [](const std::shared_ptr<Table>& table, std::uint32_t value) {
+        const auto lease = table->Acquire();
+        auto& store = lease->store();
+        WriteCounter(store, {0, 0}, value);
+        store.CheckpointForTests(0, 0);
+        return store.GetChunkVersion(0, 0);
+    };
+    const auto before_a = write(a, 1U);
+    const auto before_b = write(b, 1U);
+    Pause cut(BackupTestHook::Point::kAfterCut, "a");
+    catalog.SetBackupHookForTests(&cut);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    assert(cut.Wait() == before_a);
+    // These dependent writes are both after the common cut even though b's
+    // files have not been linked. Including only b would be an impossible state.
+    assert(write(a, 2U) > before_a);
+    assert(write(b, 2U) > before_b);
+    cut.Release();
+    const auto result = backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+    assert(result.tables.size() == 2U);
+    assert(result.tables[0].name == "a" && result.tables[0].revision == before_a);
+    assert(result.tables[1].name == "default" && result.tables[1].revision == before_b);
+    ValidateBackupInventory(root / "backup", ReadBackupRecord(root / "backup"));
+    RestoreBackup(root / "backup", root / "restored");
+    TableCatalog restored(Config(root / "restored", mode));
+    assert(ReadCounter(restored.Find("a")->Acquire()->store(), {0, 0}) == 1U);
+    assert(ReadCounter(restored.Find("default")->Acquire()->store(), {0, 0}) == 1U);
+}
+
+void CancelMultiTableCapture() {
+    ScopedTempDir temp("chunkdb-backup-cancel-common-cut");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto config = Config(root / "source");
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto a = catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
+    auto b = catalog.Find("default");
+    if (b->store_id() < a->store_id()) std::swap(a, b);
+    auto held = b->Acquire();
+    std::stop_source cancel;
+    auto backup = std::async(std::launch::async, [&] {
+        return Error([&] { (void)catalog.BackupTo(root / "cancelled", {.cancelled = cancel.get_token()}); });
+    });
+    BackupTestAccess::WaitForAdmissionPause(*b);
+    assert(!a->TryAcquire());
+    auto competing = std::async(std::launch::async, [&] {
+        try { (void)catalog.BackupTo(root / "busy", {}); }
+        catch (const BackupBusyError&) { return true; }
+        return false;
+    });
+    assert(competing.wait_for(10s) == std::future_status::ready && competing.get());
+    assert(!std::filesystem::exists(root / "busy"));
+    cancel.request_stop();
+    assert(backup.wait_for(10s) == std::future_status::ready);
+    assert(backup.get().find("cancelled") != std::string::npos);
+    held.reset();
+    for (const auto& table : {a, b}) {
+        const auto lease = table->TryAcquire();
+        assert(lease && BackupTestAccess::TrySharedMaintenance(lease->store()));
+    }
+    assert(std::filesystem::exists(root / "cancelled" / kBackupIncompleteName));
+    assert(!std::filesystem::exists(root / "cancelled" / kBackupMarkerName));
+    assert(catalog.BackupTo(root / "next", {}).tables.size() == 2U);
+}
+
+void CommitDuringBackup(BackupTestHook::Point point) {
+    ScopedTempDir temp("chunkdb-backup-commit");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto catalog = std::make_shared<TableCatalog>(Config(root / "source"));
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    assert(run("CREATE TABLE src (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE dst (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("GET BLOCK 0 0 FROM src") == "_\r\n");
+    assert(run("SET BLOCK 0 0 IN dst n = 1") == "_\r\n");
+    Pause paused(point);
+    catalog->SetBackupHookForTests(&paused);
+    auto backup = std::async(std::launch::async, [&] { return catalog->BackupTo(root / "backup", {}); });
+    paused.Wait();
+    auto commit = std::async(std::launch::async, [&] { return run("COMMIT"); });
+    const bool committed_while_paused = commit.wait_for(10s) == std::future_status::ready;
+    paused.Release();
+    assert(committed_while_paused);
+    const auto reply = commit.get();
+    assert(reply.starts_with(':'));
+    const auto committed = std::stoull(reply.substr(1U));
+    const auto result = backup.get();
+    assert(result.tables.size() == 2U && result.tables[0].name == "dst");
+    if (point == BackupTestHook::Point::kBeforeStagingCreate) assert(result.tables[0].revision == committed);
+    else assert(result.tables[0].revision < committed);
+    catalog->SetBackupHookForTests(nullptr);
+    assert(run("GET BLOCK 0 0 FROM dst") == "*1\r\n:1\r\n");
+}
+
+void CommitWhileDdlWaitsForBackup(bool waits_for_pin) {
+    ScopedTempDir temp("chunkdb-backup-ddl-and-commit");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto catalog = std::make_shared<TableCatalog>(Config(root / "source"));
+    CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
+    SessionState txn;
+    const auto run = [&](std::string_view line) { return engine.Execute(txn, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with('%'));
+    assert(run("CREATE TABLE src (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE dst (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE spare (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("GET BLOCK 0 0 FROM src") == "_\r\n");
+    assert(run("SET BLOCK 0 0 IN dst n = 1") == "_\r\n");
+    Pause linking(BackupTestHook::Point::kAfterCut, "spare");
+    catalog->SetBackupHookForTests(&linking);
+    auto backup = std::async(std::launch::async, [&] { return catalog->BackupTo(root / "backup", {}); });
+    linking.Wait();
+    struct DdlArrival final : MigrationTestHook {
+        std::promise<void> arrived;
+        void Run(Point at, std::string_view table) override {
+            if (at == Point::kBeforeTableExclusive && table == "spare") arrived.set_value();
+        }
+    } ddl_arrival;
+    if (waits_for_pin) catalog->SetMigrationTestHook(&ddl_arrival);
+    auto ddl = std::async(std::launch::async, [&] {
+        if (waits_for_pin) {
+            auto options = catalog->default_options();
+            options.wal_group_commit_updates = 32U;
+            catalog->SetOptions("spare", options);
+        } else catalog->Drop("spare");
+    });
+    if (waits_for_pin) assert(ddl_arrival.arrived.get_future().wait_for(10s) == std::future_status::ready);
+    else BackupTestAccess::WaitMetadata(*catalog, true);
+    auto commit = std::async(std::launch::async, [&] {
+        const auto reply = run("COMMIT");
+        assert(reply.starts_with(':'));
+        assert(run("BEGIN READ ONLY") == "+OK\r\n");
+        assert(run("GET BLOCK 0 0 FROM dst") == "*1\r\n:1\r\n");
+        return run("COMMIT");
+    });
+    const bool finished = commit.wait_for(10s) == std::future_status::ready;
+    const bool ddl_still_waiting = ddl.wait_for(0s) == std::future_status::timeout;
+    linking.Release();
+    assert(finished && ddl_still_waiting && commit.get() == "_\r\n");
+    assert(backup.get().tables.size() == 3U);
+    ddl.get();
+    catalog->SetMigrationTestHook(nullptr);
+    catalog->SetBackupHookForTests(nullptr);
 }
 void ColdPinAndStagingAlias() {
     ScopedTempDir temp("chunkdb-backup-cold-pin");
@@ -845,7 +1076,13 @@ void OrphanedStagingCleanup() {
     struct Log {
         std::mutex mutex;
         std::string text;
-        Log() { SetLogSinkForTests([this](const std::string& line) { std::lock_guard lock(mutex); text += line + "\n"; }); }
+        explicit Log(const std::function<void()>& on_remove = {}) {
+            SetLogSinkForTests([this, on_remove](const std::string& line) {
+                if (on_remove && line.find("removing interrupted backup staging") != std::string::npos) on_remove();
+                std::lock_guard lock(mutex);
+                text += line + "\n";
+            });
+        }
         ~Log() { ResetLogSinkForTests(); }
         bool Has(std::string_view needle) { std::lock_guard lock(mutex); return text.find(needle) != std::string::npos; }
     };
@@ -876,7 +1113,7 @@ void OrphanedStagingCleanup() {
             }
         } interrupt;
         // On the heap: freeing it ends its mutex for ThreadSanitizer, which a stack slot reused by a later object does not.
-        const auto log = std::make_unique<Log>();
+        const auto log = std::make_unique<Log>([&] { catalog.Drop("absent", /*if_exists=*/true); });
         // An interrupted backup whose own cleanup fails leaves its staging behind.
         catalog.SetBackupHookForTests(&interrupt);
         {
@@ -887,7 +1124,10 @@ void OrphanedStagingCleanup() {
         assert(log->Has("backup staging cleanup failed") && entries().size() == kept.size() + 1U);
         assert(std::filesystem::exists(root / "interrupted" / kBackupIncompleteName));
         // The next backup removes it before staging its own files.
-        (void)catalog.BackupTo(root / "next", {});
+        auto next = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "next", {}); });
+        assert(next.wait_for(10s) == std::future_status::ready);
+        (void)next.get();
+        assert(log->Has("removing interrupted backup staging"));
         ValidateBackupInventory(root / "next", ReadBackupRecord(root / "next"));
         assert(entries() == kept);
         assert(log->Has("unowned backup staging entry retained") && log->Has("backup destination in backup staging retained"));
@@ -1198,7 +1438,10 @@ void WaitingBackupDefersCheckpoints() {
     store.CheckpointForTests(0, 0);
     assert(std::filesystem::exists(ChunkDataPath(store.data_dir(), store.geometry(), {0, 0})));
 }
-void DroppedSnapshotTableSkipped() {
+// A DROP TABLE issued while a backup lists and pins its tables waits for the
+// backup's metadata capture: the backup holds the table, and the drop then
+// removes it.
+void DropWaitsForSnapshotPins() {
     ScopedTempDir temp("chunkdb-backup-dropped-table");
     const auto root = std::filesystem::canonical(temp.path());
     const auto config = Config(root / "source"); TableCatalog catalog(config);
@@ -1206,15 +1449,128 @@ void DroppedSnapshotTableSkipped() {
     (void)catalog.Create("a", txn_test::Config({}).geometry, config.default_options);
     Pause pause(BackupTestHook::Point::kBeforeTablePin); catalog.SetBackupHookForTests(&pause);
     auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
-    pause.Wait(); catalog.Drop("a"); pause.Release();
+    pause.Wait();
+    auto drop = std::async(std::launch::async, [&] { catalog.Drop("a"); });
+    // Before the common cut, backup still owns exclusive feature admission.
+    BackupTestAccess::WaitFeatureMetadataReader(catalog);
+    pause.Release();
     const auto result = backup.get(); catalog.SetBackupHookForTests(nullptr);
+    drop.get();
+    assert(!catalog.Find("a"));
     const auto record = ReadBackupRecord(root / "backup"); ValidateBackupInventory(root / "backup", record);
-    assert(result.tables.size() == 1U && record.tables.size() == 1U);
-    assert(result.tables[0].name == "default" && record.tables[0].name == "default");
-    assert(!std::filesystem::exists(root / "backup/tables/a"));
+    assert(result.tables.size() == 2U && record.tables.size() == 2U);
+    assert(std::filesystem::exists(root / "backup/tables/a"));
     RestoreBackup(root / "backup", root / "restored");
-    TableCatalog restored(Config(root / "restored")); assert(!restored.Find("a") && restored.Find("default"));
+    TableCatalog restored(Config(root / "restored")); assert(restored.Find("a") && restored.Find("default"));
 }
+
+#ifdef _WIN32
+void DirectoryMoveWithOpenIndexLinks() {
+    ScopedTempDir temp("chunkdb-open-index-links");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto source = root / "source";
+    TableCatalog catalog(Config(source));
+    const auto table = catalog.Create("a", txn_test::Config({}).geometry, catalog.default_options());
+    const auto table_dir = source / "tables" / "a";
+    const auto live = table_dir / kChunkIndexFileName;
+    const auto parked = source / ".chunkdb.dropped" / "a";
+    std::filesystem::create_directories(parked.parent_path());
+    const auto index = (std::filesystem::path("tables/a") / kChunkIndexFileName).generic_string();
+    Pause pause(BackupTestHook::Point::kAfterCopySourceOpen, index);
+    catalog.SetBackupHookForTests(&pause);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    pause.Wait();
+    std::filesystem::path staged;
+    {
+        const auto staging = std::filesystem::directory_iterator(source / kBackupStagingName);
+        assert(staging != std::filesystem::directory_iterator{});
+        staged = staging->path() / index;
+    }
+    assert(std::filesystem::equivalent(live, staged));
+
+    // Match DROP's close-before-move order. The writer's snapshot mappings
+    // would otherwise be open through names inside the directory being moved.
+    auto store = BackupTestAccess::BeginExclusive(*table);
+    assert(store && store.use_count() == 1);
+    store.reset();
+    BackupTestAccess::EndExclusive(*table, nullptr);
+    {
+        SharedFileHandle input(live, /*sequential=*/true);
+        const auto error = MoveDirectoryNoReplace(table_dir, parked);
+        const auto denied = std::error_code(ERROR_ACCESS_DENIED, std::system_category());
+        if (error != denied) std::fprintf(stderr, "directory move with live link open: %s\n", error.message().c_str());
+        assert(error == denied);
+        assert(std::filesystem::exists(live) && !std::filesystem::exists(parked));
+    }
+    // The same backup handle is still open. Only the live-name handle closed.
+    const auto error = MoveDirectoryNoReplace(table_dir, parked);
+    if (error) std::fprintf(stderr, "directory move with only the backup's staged link open: %s\n", error.message().c_str());
+    assert(!error && !std::filesystem::exists(table_dir));
+    assert(std::filesystem::equivalent(parked / kChunkIndexFileName, staged));
+    pause.Release();
+    assert(backup.get().tables.size() == 1U);
+    catalog.SetBackupHookForTests(nullptr);
+    ValidateBackupInventory(root / "backup", ReadBackupRecord(root / "backup"));
+}
+#endif
+
+void DropDuringStagedIndexRead() {
+    ScopedTempDir temp("chunkdb-backup-open-staged-index");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto source = root / "source";
+    TableCatalog catalog(Config(source));
+    (void)catalog.Create("a", txn_test::Config({}).geometry, catalog.default_options());
+    const auto index = std::filesystem::path("tables/a") / kChunkIndexFileName;
+    const auto relative = index.generic_string();
+    Pause pause(BackupTestHook::Point::kAfterCopySourceOpen, relative);
+    catalog.SetBackupHookForTests(&pause);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    pause.Wait();
+    // Backup opened the actual coordinate index through its staging link.
+    {
+        const auto staging = std::filesystem::directory_iterator(source / kBackupStagingName);
+        assert(staging != std::filesystem::directory_iterator{});
+        assert(std::filesystem::equivalent(staging->path() / index, source / index));
+    }
+    auto drop = std::async(std::launch::async, [&] { catalog.Drop("a"); });
+    assert(drop.wait_for(10s) == std::future_status::ready);
+    drop.get();
+    assert(!catalog.Find("a") && !std::filesystem::exists((source / index).parent_path()));
+    pause.Release();
+    assert(backup.get().tables.size() == 1U);
+    catalog.SetBackupHookForTests(nullptr);
+    ValidateBackupInventory(root / "backup", ReadBackupRecord(root / "backup"));
+    assert(std::filesystem::exists(root / "backup" / index));
+}
+
+void DropMoveFailureReturnsError() {
+    ScopedTempDir temp("chunkdb-drop-move-error");
+    const auto source = std::filesystem::canonical(temp.path()) / "source";
+    auto catalog = std::make_shared<TableCatalog>(Config(source));
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with('%'));
+    assert(run("CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    {
+#ifdef _WIN32
+        const auto dir = source / "tables" / "a";
+        // Deny delete sharing on the source directory, forcing a real move failure.
+        const auto handle = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        assert(handle != INVALID_HANDLE_VALUE);
+        const std::unique_ptr<void, decltype(&CloseHandle)> pinned(handle, &CloseHandle);
+#else
+        const ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE", "1");
+#endif
+        assert(run("DROP TABLE a") == "-ERR INTERNAL reason=internal internal error\r\n");
+        assert(catalog->Find("a") && run("GET BLOCK 0 0 FROM a") == "_\r\n");
+        assert(run("PING") == "+PONG\r\n");
+    }
+    assert(run("DROP TABLE a") == "+OK\r\n");
+    assert(!catalog->Find("a"));
+}
+
 void CancelCatalogWaitAndRestrictions() {
     ScopedTempDir temp("chunkdb-backup-waits");
     const auto root = std::filesystem::canonical(temp.path());
@@ -1242,7 +1598,7 @@ void CancelCatalogWaitAndRestrictions() {
             (void)catalog.BackupTo(root / "operations", {});
         }
         {
-            auto exclusive = BackupTestAccess::Exclusive(*table);
+            auto exclusive = BackupTestAccess::BeginExclusive(*table);
             run_wait("pin", [&] { BackupTestAccess::WaitForPinWaiter(*table); });
             BackupTestAccess::EndExclusive(*table, std::move(exclusive));
         }
@@ -1255,7 +1611,7 @@ void CancelCatalogWaitAndRestrictions() {
         {
             auto pin = BackupTestAccess::Pin(*table);
             exclusive = std::async(std::launch::async, [&] {
-                auto store = BackupTestAccess::Exclusive(*table);
+                auto store = BackupTestAccess::BeginExclusive(*table);
                 BackupTestAccess::EndExclusive(*table, std::move(store));
             });
             auto lease = table->Acquire(); // pins prevent the transition to Busy
@@ -1300,6 +1656,109 @@ void BackupWaitsForBackgroundCheckpointFiles() {
     auto lease = restored.Find("default")->Acquire();
     assert(ReadCounter(lease->store(), {0, 0}) == 8U);
 }
+
+void DeferredCheckpointResumesAfterBackup() {
+    ScopedTempDir temp("chunkdb-backup-resume-checkpoint");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto config = Config(root / "source");
+    config.background_relaxed_checkpoints = true;
+    config.default_options.checkpoint_update_interval = 2U;
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    WriteCounter(store, {0, 0}, 7U);
+    WriteCounter(store, {0, 0}, 8U);
+    const auto image = ChunkDataPath(store.data_dir(), store.geometry(), {0, 0});
+
+    Pause pause(BackupTestHook::Point::kAfterCut);
+    catalog.SetBackupHookForTests(&pause);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    pause.Wait();
+    store.ArmCheckpointBeforeWalRemovalPauseForTests();
+    WriteCounter(store, {0, 0}, 9U);
+    BackupTestAccess::WaitForDeferredCheckpoint(store);
+    for (std::uint64_t value = 10U; value <= 17U; ++value) WriteCounter(store, {0, 0}, value);
+    BackupTestAccess::CheckEvictionRunsWhileCheckpointDeferred(store);
+    assert(!std::filesystem::exists(image));
+    pause.Release();
+    (void)backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+
+    assert(store.WaitForCheckpointBeforeWalRemovalForTests());
+    store.ResumeCheckpointBeforeWalRemovalForTests();
+    store.WalBarrier();
+    assert(std::filesystem::exists(image));
+    assert(store.RuntimeStats().background_checkpoints == 1U);
+    assert(ReadCounter(store, {0, 0}) == 17U);
+}
+
+void BackupAdmissionReleasesQueuedWriter() {
+    ScopedTempDir temp("chunkdb-backup-wakes-queued-writer");
+    const auto root = std::filesystem::canonical(temp.path());
+    auto config = Config(root / "source");
+    config.background_relaxed_checkpoints = true;
+    config.default_options.checkpoint_update_interval = 1U;
+    config.maintenance_workers = 1U;
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto lease = catalog.Find("default")->Acquire();
+    auto& store = lease->store();
+    const auto pool = BackupTestAccess::MaintenanceWorkers(store);
+    std::promise<void> entered, release;
+    const auto released = release.get_future();
+    const auto blocker = pool->MakeTask([&] { entered.set_value(); released.wait(); return false; });
+    assert(pool->Notify(blocker));
+    assert(entered.get_future().wait_for(10s) == std::future_status::ready);
+    for (std::uint32_t value = 1U; value <= 4U; ++value) WriteCounter(store, {0, 0}, value);
+    auto writer = std::async(std::launch::async, [&] { WriteCounter(store, {0, 0}, 5U); });
+    BackupTestAccess::WaitForQueuedWriters(store, 1U);
+
+    Pause cut(BackupTestHook::Point::kAfterCut);
+    catalog.SetBackupHookForTests(&cut);
+    auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
+    cut.Wait();
+    const bool writer_returned = writer.wait_for(10s) == std::future_status::ready;
+    cut.Release();
+    release.set_value();
+    (void)backup.get();
+    catalog.SetBackupHookForTests(nullptr);
+    writer.get();
+    assert(writer_returned);
+    BackupTestAccess::WaitForMaintenance(store);
+    assert(ReadCounter(store, {0, 0}) == 5U);
+}
+
+void DropDiscardsQueuedCheckpoints() {
+    ScopedTempDir temp("chunkdb-drop-queued-checkpoints");
+    auto config = Config(temp.path());
+    config.background_relaxed_checkpoints = true;
+    config.default_options.checkpoint_update_interval = 1U;
+    config.maintenance_workers = 1U;
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    std::promise<void> entered, release;
+    const auto released = release.get_future();
+    std::shared_ptr<MaintenancePool> pool;
+    std::shared_ptr<MaintenanceTask> blocker;
+    {
+        auto lease = catalog.Find("default")->Acquire();
+        auto& store = lease->store();
+        pool = BackupTestAccess::MaintenanceWorkers(store);
+        blocker = pool->MakeTask([&] { entered.set_value(); released.wait(); return false; });
+        assert(pool->Notify(blocker));
+        assert(entered.get_future().wait_for(10s) == std::future_status::ready);
+        for (std::int64_t x = 0; x < 8; ++x) WriteCounter(store, {x, 0}, 7U);
+        assert(store.RuntimeStats().background_queue_depth == 8U);
+    }
+    auto drop = std::async(std::launch::async, [&] { catalog.Drop("default"); });
+    const bool dropped_while_queued = drop.wait_for(10s) == std::future_status::ready;
+    release.set_value();
+    drop.get();
+    assert(!pool->Wait(blocker));
+    assert(dropped_while_queued && catalog.Find("default") == nullptr);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -1308,11 +1767,19 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--retained-index") { RetainedIdentityCutAndRestore(); FailedIndexRefusesBackup(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--cancel-wal-replay") { CancelBetweenBoundedWalReplayReads(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--batched-eviction") { BatchedEvictionDuringPin(); return 0; }
-    if (argc == 2 && std::string_view(argv[1]) == "--waiting-maintenance") { WaitingBackupDefersCheckpoints(); return 0; }
-    if (argc == 2 && std::string_view(argv[1]) == "--dropped-table") { DroppedSnapshotTableSkipped(); return 0; }
+    if (argc == 2 && std::string_view(argv[1]) == "--waiting-maintenance") {
+        WaitingBackupDefersCheckpoints(); DeferredCheckpointResumesAfterBackup(); BackupAdmissionReleasesQueuedWriter(); return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--dropped-table") {
+#ifdef _WIN32
+        DirectoryMoveWithOpenIndexLinks();
+#endif
+        DropDuringStagedIndexRead(); DropWaitsForSnapshotPins(); DropMoveFailureReturnsError();
+        DropDiscardsQueuedCheckpoints(); return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--cold-registry") { ColdPinAndStagingAlias(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--review-pin-regressions") {
-        BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); DroppedSnapshotTableSkipped(); ColdPinAndStagingAlias(); return 0;
+        BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); DropWaitsForSnapshotPins(); ColdPinAndStagingAlias(); return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--staging-collision-regression") { StagingCollisionRetainsExistingEntry(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--staging-owner-regression") { StagingOwnerValidation(); return 0; }
@@ -1321,7 +1788,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--orphaned-staging") { OrphanedStagingCleanup(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--path-regressions") { TargetComponentReplacement(); StagingOwnerValidation(); StagingCollisionRetainsExistingEntry(); PathDurabilityFailuresRemainGuarded(); SharedTargetDirectories(); return 0; }
     TargetComponentReplacement(); StagingCollisionRetainsExistingEntry(); PathDurabilityFailuresRemainGuarded(); SharedTargetDirectories();
-    if (argc == 2 && std::string_view(argv[1]) == "--completion") { CompletionAndPoison(); return 0; }
+    if (argc == 2 && std::string_view(argv[1]) == "--completion") {
+        CompletionWaitSleepsUntilCancelOrWrite(); CompletionAndPoison(); CommitBeforeIntentRemoval(); return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--generation") { FailedGenerationAndEmptyCatalog(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--pin-regressions") {
         PlainWriterBounds(true); PlainWriterBounds(false); EndedFeedDoesNotClearNewProducers();
@@ -1329,15 +1798,33 @@ int main(int argc, char** argv) {
         ConditionalRollbackPreservesPinnedPrefix(); CleanupWarningAndAliasRestart(); StagingOwnerValidation(); return 0;
     }
     PlainWriterBounds(true); PlainWriterBounds(false); EndedFeedDoesNotClearNewProducers();
-    BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); BackupWaitsForBackgroundCheckpointFiles(); DroppedSnapshotTableSkipped();
+    BatchedEvictionDuringPin(); WaitingBackupDefersCheckpoints(); BackupWaitsForBackgroundCheckpointFiles();
+#ifdef _WIN32
+    DirectoryMoveWithOpenIndexLinks();
+#endif
+    DropDuringStagedIndexRead(); DropWaitsForSnapshotPins(); DropMoveFailureReturnsError();
+    DeferredCheckpointResumesAfterBackup();
+    BackupAdmissionReleasesQueuedWriter();
+    DropDiscardsQueuedCheckpoints();
     PerTableDdlProgress(); ColdPinAndStagingAlias(); ColdTailRepairPreservesPinnedInode();
     ConditionalRollbackPreservesPinnedPrefix(); CleanupWarningAndAliasRestart(); OrphanedStagingCleanup(); StagingOwnerValidation(); StagingCleanupAliasReplacement(); StagingCleanupRootReplacement();
     CrcChunks();
     RetainedIdentityCutAndRestore();
     FailedIndexRefusesBackup();
     CancelBetweenBoundedWalReplayReads();
-    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) { CutAndProgress(mode); AcknowledgedLoad(mode); }
-    CopyReleasesHoldsAndBusy(); TargetAndCancellation(); CompletionAndPoison(); FailedGenerationAndEmptyCatalog(); CancelCatalogWaitAndRestrictions();
+    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) {
+        CutAndProgress(mode); AcknowledgedLoad(mode);
+    }
+    CopyReleasesHoldsAndBusy(); TargetAndCancellation(); CompletionWaitSleepsUntilCancelOrWrite();
+    CompletionAndPoison(); CommitBeforeIntentRemoval(); FailedGenerationAndEmptyCatalog(); CancelCatalogWaitAndRestrictions();
     for (unsigned defect = 0; defect < 5U; ++defect) ColdRecovery(defect);
-    std::puts("backup core passed: 3 cut modes, 3 load modes x3 tables x155 acknowledgements, 5 cold cases, 18 focused groups");
+    CancelMultiTableCapture();
+    CommitDuringBackup(BackupTestHook::Point::kBeforeStagingCreate);
+    CommitDuringBackup(BackupTestHook::Point::kAfterCut);
+    CommitDuringBackup(BackupTestHook::Point::kBeforeCopy);
+    CommitWhileDdlWaitsForBackup(false);
+    CommitWhileDdlWaitsForBackup(true);
+    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint})
+        MultiTableCommonCut(mode);
+    std::puts("backup core passed: single-table and common cuts in 3 modes, concurrent load, cold recovery and focused regressions");
 }

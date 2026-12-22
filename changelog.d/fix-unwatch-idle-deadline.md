@@ -1,0 +1,1 @@
+- Pipeline HELLO and WATCH in the idle deadline tests, cover a WATCH sent after idle expiry, and verify the returned watch's own idle timeout (#130)

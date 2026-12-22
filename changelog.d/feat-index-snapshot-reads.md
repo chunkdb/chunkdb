@@ -1,0 +1,2 @@
+- Use secondary indexes for transactional GET BLOCKS WHERE and refresh persisted indexes on read-only servers after writer checkpoints (#147)
+- Require confirmed index manifests for read-only lookups, bound their cache, and enforce transactional candidate limits (#147)

@@ -26,7 +26,7 @@ class Protocol {
         std::initializer_list<std::pair<std::string_view, std::string_view>> fields);
     [[nodiscard]] static std::string Bulk(std::string_view payload);
 
-    // RESP3 value types (docs/PROTOCOL.md), appended to `out`.
+    // RESP3 value types (docs/protocol/reply-encoding.md), appended to `out`.
     static void AppendBulk(std::string& out, std::string_view bytes);
     // `:<n>` in the int64 range, RESP3 `(<n>` above it.
     static void AppendInteger(std::string& out, std::int64_t value);

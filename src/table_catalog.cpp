@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "checkpoint.hpp"
+#include "statement_control.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "file_permissions.hpp"
 #include "change_feed.hpp"
@@ -22,15 +23,25 @@
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
 #include "feature_activation_records.hpp"
+#include "feed_slot_partitions.hpp"
 #include "feed_slots.hpp"
+#include "feed_protocol.hpp"
 #include "backup.hpp"
 #include "slot_watch.hpp"
+#include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
+#include "replication_group.hpp"
+#include "catalog_revision.hpp"
+#include "catalog_apply.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
+#include "commit_owner_bootstrap.hpp"
+#include "table_swap_guard.hpp"
 #include "migrations_records.hpp"
 #include "user_registry.hpp"
 #include "maintenance_pool.hpp"
+#include "wal_archive.hpp"
 
 namespace chunkdb {
 
@@ -45,8 +56,11 @@ constexpr std::array<std::string_view, 4> kWindowsDeviceNames = {"con", "prn", "
 // Why a table is fenced, as DESCRIBE reports it. The failure itself goes to
 // the server log.
 constexpr const char* kFenceReopen = "a change could not reopen it";
+constexpr const char* kFenceIndexManifest = "index definition publication could not be made durable";
+constexpr const char* kFenceIndexLayers = "secondary index layers need recovery";
+constexpr const char* kFenceTableOptions = "its stored options conflict with its enabled features";
 constexpr const char* kFenceDropReopen = "a failed drop could not reopen it";
-constexpr const char* kFenceDropUnknown = "a failed drop could not tell whether it moved";
+constexpr const char* kFenceDropUnknown = "a failed drop could not confirm its directory state";
 constexpr const char* kFenceCreate = "a failed create could not remove it";
 constexpr const char* kFenceDurability = "its store is fail-closed after a durability failure";
 constexpr const char* kFenceFeed = "its feed cleanup failed";
@@ -55,13 +69,6 @@ constexpr const char* kFenceRecovery = "a recovery could not reopen it";
 constexpr const char* kFenceNarrowing = "a column narrowing could not be ended";
 
 // How watches of a table that left service end.
-constexpr const char* kWatchFenced = "watched table is fenced; watch it again after RECOVER TABLE";
-constexpr const char* kWatchRecovered = "watched table was recovered; watch it again to resume";
-
-[[nodiscard]] std::string FencedMessage(std::string_view table, std::string_view reason) {
-    return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
-           "; run RECOVER TABLE " + std::string(table);
-}
 
 [[nodiscard]] std::string OptionMismatchMessage(const std::string& mismatches) {
     return "server option flags differ from the options tables store:" + mismatches +
@@ -82,7 +89,8 @@ constexpr const char* kWatchRecovered = "watched table was recovered; watch it a
         name.rfind(std::string(kDataDirManifestFileName) + ".tmp.", 0) == 0) {
         return false;
     }
-    return name == kTablesDirName || name == kMigrationsFileName || name == kMigrationPendingFileName || name == kFeaturePendingFileName || IsStoreEntryName(name);
+    return name == kTablesDirName || name == kMigrationsFileName || name == kMigrationPendingFileName || name == kFeaturePendingFileName ||
+        name == kCatalogRevisionFileName || name == kAppliedCatalogFileName || IsStoreEntryName(name);
 }
 
 [[nodiscard]] std::optional<std::string> FindDataDirEntry(const std::filesystem::path& data_dir) {
@@ -145,11 +153,6 @@ class ScopeExit {
     bool active_ = true;
 };
 
-void CrashAtFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        std::_Exit(86);
-    }
-}
 
 }  // namespace
 
@@ -188,6 +191,14 @@ void RequireValidTableName(std::string_view name) {
     }
 }
 
+void RequireNewTableName(std::string_view name) {
+    RequireValidTableName(name);
+    if (name == kReservedTableName) {
+        throw std::invalid_argument(
+            "the table name '" + std::string(kReservedTableName) + "' is reserved: WATCH CATALOG watches the catalog; choose another name");
+    }
+}
+
 void RequireValidTableOptions(const TableOptions& options) {
     if (options.checkpoint_update_interval == 0) {
         throw std::invalid_argument("checkpoint_updates must be > 0");
@@ -201,6 +212,7 @@ void RequireValidTableOptions(const TableOptions& options) {
     RequireValidVarLimit(options.var_max_chunk_bytes);
     if (options.feed_buffer_bytes == 0U) throw std::invalid_argument("feed_buffer_bytes must be > 0");
     if (options.slot_max_bytes == 0U) throw std::invalid_argument("slot_max_bytes must be > 0");
+    if (options.max_disk_bytes == 0U) throw std::invalid_argument("max_disk_bytes must be > 0");
 }
 
 CatalogConfig CatalogConfigFromStoreConfig(
@@ -224,9 +236,17 @@ CatalogConfig CatalogConfigFromStoreConfig(
     catalog.background_maintenance = config.background_maintenance;
     catalog.background_checkpoint_queue_limit = config.background_checkpoint_queue_limit;
     catalog.maintenance_workers = config.maintenance_workers;
+    catalog.prime_relaxed_clock = config.prime_relaxed_clock;
+    catalog.measure_io_phases = config.measure_io_phases;
+    catalog.background_relaxed_checkpoints = config.background_relaxed_checkpoints;
     catalog.txn_history_bytes = config.txn_history_bytes;
     catalog.slot_max_bytes = config.slot_max_bytes;
     catalog.slot_sync_interval = config.slot_sync_interval;
+    catalog.slot_sync_interval_explicit = config.slot_sync_interval_explicit;
+    catalog.byte_limits = config.byte_limits;
+    catalog.query_limits = config.query_limits;
+    catalog.measure_wal_durability = config.measure_wal_durability;
+    catalog.shared_durability_segment_bytes = config.shared_durability_segment_bytes;
     return catalog;
 }
 
@@ -258,19 +278,23 @@ Table::Table(
       dir_(std::move(dir)),
       store_id_(store_id),
       lineage_(store->lineage()),
+      follower_(store->follower()),
       feed_buffer_bytes_(feed_buffer_bytes),
       effective_feed_buffer_bytes_(options.feed_buffer_bytes.value_or(feed_buffer_bytes)),
       feed_linger_(feed_linger),
       migration_health_(std::move(migration_health)),
       geometry_(std::move(geometry)),
       store_(std::move(store)),
-      options_(options) {
+      options_(options),
+      indexes_(store_->index_definitions_),
+      expiry_frontier_ms_(!follower_ && options.expire_column != 0U &&
+          store_->access_mode_ == AccessMode::kReadWrite ? UnixMillisNow() : 0U) {
     slot_excess_ = std::make_shared<FeedExcessPool>();
     slot_max_bytes_ = store_->feed_slots_->max_bytes();
     slot_ack_state_ = std::make_shared<FeedSlotAckState>();
     store_->feed_slots_->UseAckState(slot_ack_state_);
     if (store_->feed_slots_->active() && store_->access_mode_ == AccessMode::kReadWrite) {
-        feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes());
+        feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes(), store_->resources_->feed_budget());
         feed_->Resume(*store_);
         store_->feed_slots_->Start(feed_);
     }
@@ -278,6 +302,7 @@ Table::Table(
 }
 
 Table::~Table() {
+    StopExpiry();
     StopFeedLingerTimer();
     if (store_) store_->feed_slots_->Stop();
     if (feed_) {
@@ -375,7 +400,10 @@ bool Table::ExpireFeedLinger(std::stop_token cancelled) {
             }
         }
         // Keep the store alive if Resume or geometry publication throws.
-        if (migration_health_->failed.load(std::memory_order_acquire)) EndExclusive(nullptr, options_);
+        if (migration_health_->failed.load(std::memory_order_acquire)) {
+            watch_end_cause_.store(FeedEndCause::kMigrationRecovery, std::memory_order_release);
+            EndExclusive(nullptr, options_);
+        }
         else EndExclusive(store, options_, /*check_feed_error=*/true);
         return expires;
     } catch (const std::exception& error) {
@@ -394,8 +422,13 @@ void Table::QuarantineFeedLinger(const std::exception& error, std::shared_ptr<Ch
                 name_.c_str(), failure.what(), log_error.what());
         }
     };
-    feed_cleanup_failed_.store(true, std::memory_order_release);
-    ended_.store(kWatchFenced, std::memory_order_release);
+    if (store) store->maintenance_stop_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(mutex_);
+        if (store_) store_->maintenance_stop_.store(true, std::memory_order_release);
+        feed_cleanup_failed_.store(true, std::memory_order_release);
+    }
+    watch_end_cause_.store(FeedEndCause::kFenced, std::memory_order_release);
     cv_.notify_all();
     if (admitted) {
         if (!store) { std::lock_guard lock(mutex_); store = store_; }
@@ -406,7 +439,7 @@ void Table::QuarantineFeedLinger(const std::exception& error, std::shared_ptr<Ch
             catch (const std::exception& cleanup_error) { report(cleanup_error); }
         }
         if (feed_) {
-            try { feed_->End(kWatchFenced); }
+            try { feed_->End(FeedEndCause::kFenced); }
             catch (const std::exception& cleanup_error) { report(cleanup_error); }
         }
     }
@@ -423,21 +456,29 @@ void Table::QuarantineFeedLinger(const std::exception& error, std::shared_ptr<Ch
     report(error);
 }
 
-std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& options) {
+std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& options) { return SubscribeFeed(options, false); }
+std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& options, bool slot) {
     if (options.ack_timeout_ms) throw std::invalid_argument("ACK TIMEOUT requires a slot watch");
-    if (options.area && (options.area->first.x > options.area->last.x || options.area->first.y > options.area->last.y))
-        throw std::invalid_argument("feed area bounds are reversed");
+    if (options.replication && (slot || !options.areas.empty() || options.column_ids || options.no_before ||
+            options.chunks || !options.partitions.empty() || !options.channels.empty()))
+        throw std::invalid_argument("WATCH REPLICATION takes only AFTER");
+    if (options.member) throw std::invalid_argument("MEMBER requires a slot watch");
+    if (options.areas.size() > kMaxFeedAreas) throw std::invalid_argument("a watch takes at most 64 areas");
+    for (const auto& area : options.areas)
+        if (area.first.x > area.last.x || area.first.y > area.last.y) throw std::invalid_argument("feed area bounds are reversed");
+    auto channels = options.channels;
+    NormalizeFeedChannels(channels);
     std::lock_guard timer_control(feed_timer_control_mutex_);
     if (feed_timer_finished_.load(std::memory_order_acquire)) StopFeedLingerTimer();
     auto store = BeginExclusive();
     if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
-    if (options.area) {
-        if (options.area->dims != store->geometry_.dims())
+    for (const auto& area : options.areas) {
+        if (area.dims != store->geometry_.dims())
             throw std::invalid_argument("feed area dimensionality differs from table");
-        (void)store->geometry_.ChunkToLarge(options.area->first);
-        (void)store->geometry_.ChunkToLarge(options.area->last);
-        if (options.area->dims == 3U && options.area->first.z > options.area->last.z)
+        (void)store->geometry_.ChunkToLarge(area.first);
+        (void)store->geometry_.ChunkToLarge(area.last);
+        if (area.dims == 3U && area.first.z > area.last.z)
             throw std::invalid_argument("feed area bounds are reversed");
     }
     if (store->access_mode_ == AccessMode::kReadOnly || store->allow_multiple_processes_)
@@ -461,7 +502,8 @@ std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& option
         feed_->End();
         feed_.reset();
     }
-    if (!feed_) feed_ = std::make_shared<ChangeFeed>(store_id_, options.buffer_bytes.value_or(FeedBufferBytes()));
+    if (!feed_) feed_ = std::make_shared<ChangeFeed>(store_id_, options.buffer_bytes.value_or(FeedBufferBytes()),
+        store->resources_->feed_budget());
     ScopeExit unused_feed([&] {
         if (feed_subscriptions_ == 0U && !store->feed_slots_->active()) {
             { std::lock_guard timer_lock(feed_timer_mutex_); feed_linger_deadline_.reset(); }
@@ -474,12 +516,27 @@ std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& option
     { std::lock_guard timer_lock(feed_timer_mutex_); feed_linger_deadline_.reset(); }
     feed_timer_cv_.notify_all();
     if (feed_linger_.count() > 0 && !feed_linger_timer_.joinable()) StartFeedLingerTimer();
-    feed_->Resume(*store);
-    auto subscription = feed_->Subscribe(weak_from_this(), options);
+    SetReplicationCapture(*store, options.replication || feed_->has_replication_watchers());
+    feed_->Resume(*store, !options.replication || feed_->has_ordinary_watchers());
+    auto subscription = feed_->Subscribe(weak_from_this(), options, std::move(channels), slot);
     ++feed_subscriptions_;
     store->feed_watchers_active_.store(true, std::memory_order_release);
     unused_feed.Dismiss();
     return subscription;
+}
+
+void Table::SetReplicationCapture(ChunkStore& store, bool enabled) {
+    // Ordinary table controls and watches do not take the checkpoint lock here.
+    if (!enabled && !store.replication_checkpoint_feed_ && !(feed_ && feed_->capturing_replication())) return;
+    if (enabled && store.replication_checkpoint_feed_ == feed_) return;
+    std::lock_guard publication(store.checkpoint_publish_mutex_);
+    if (enabled) {
+        feed_->EnableReplication(store);
+        store.replication_checkpoint_feed_ = feed_;
+    } else {
+        if (feed_) feed_->DisableReplication();
+        store.replication_checkpoint_feed_.reset();
+    }
 }
 
 void Table::ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed) {
@@ -491,6 +548,7 @@ void Table::ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed) {
     ScopeExit serving([&] {
         if (migration_health_->failed.load(std::memory_order_acquire)) {
             store.reset();
+            watch_end_cause_.store(FeedEndCause::kMigrationRecovery, std::memory_order_release);
             EndExclusive(nullptr, options_);
         } else EndExclusive(std::move(store), options_);
     });
@@ -515,6 +573,20 @@ void Table::ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed) {
     }
 }
 
+std::shared_lock<BackupMaintenanceGate> TableCatalog::LockFeatureMetadataShared() {
+    if (!feature_metadata_gate_.lock_shared(StatementStopToken())) CheckStatementCancellation();
+    std::shared_lock lock(feature_metadata_gate_, std::adopt_lock);
+    CheckStatementCancellation();
+    return lock;
+}
+
+std::unique_lock<BackupMaintenanceGate> TableCatalog::LockFeatureMetadata() {
+    if (!feature_metadata_gate_.lock(StatementStopToken())) CheckStatementCancellation();
+    std::unique_lock lock(feature_metadata_gate_, std::adopt_lock);
+    CheckStatementCancellation();
+    return lock;
+}
+
 void Table::StopFeed() {
     std::lock_guard timer_control(feed_timer_control_mutex_);
     StopFeedLingerTimer();
@@ -527,14 +599,21 @@ void Table::StopFeed() {
     feed_subscriptions_ = 0U;
     store->feed_watchers_active_.store(false, std::memory_order_release);
     if (store->feed_slots_->active())
-        feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes());
+        feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes(), store->resources_->feed_budget());
 }
 
-FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const FeedSlotFilters& filters,
-    std::optional<std::string> owner, bool owner_given) {
+FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const FeedSlotFilters& given,
+    std::optional<std::string> owner, bool owner_given, std::uint32_t partitions) {
     RequireValidFeedSlotName(name);
+    // A slot records each area and channel set in one order.
+    auto filters = given;
+    SortFeedAreas(filters.areas);
+    NormalizeFeedChannels(filters.channels);
+    if (filters.areas.size() > kMaxFeedAreas) throw std::invalid_argument("a slot takes at most 64 areas");
     if (owner) RequireValidFeedSlotOwner(*owner);
+    if (partitions == 0U || partitions > kMaxFeedSlotPartitions) throw std::invalid_argument("PARTITIONS must be between 1 and 256");
     std::lock_guard ddl(ddl_mutex_);
+    RequireLocalDdl("CREATE SLOT");
     if (if_not_exists) {
         auto lease = Acquire();
         if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
@@ -546,6 +625,8 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
         const auto existing = std::find_if(slots.begin(), slots.end(), [&](const auto& slot) { return slot.name == name; });
         if (existing != slots.end()) {
             if (existing->filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
+            if (FeedSlotPartitionCount(existing->partitions) != partitions)
+                throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
             if (owner_given && existing->owner != owner) throw FeedSlotFiltersError("feed slot owner differs from existing slot");
             return *existing;
         }
@@ -555,6 +636,7 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
         if (!lease) throw TableNotFoundError("table was dropped");
         RequireFeature(lease->store().features(), *FindFeature("feed_slots"));
         if (!filters.empty()) RequireFeature(lease->store().features(), *FindFeature("slot_filters"));
+        if (partitions > 1U) RequireFeature(lease->store().features(), *FindFeature("slot_partitions"));
     }
     auto store = BeginExclusive();
     if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
@@ -564,6 +646,7 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
     store->ThrowIfDurabilityPoisoned();
     RequireFeature(store->features(), *FindFeature("feed_slots"));
     if (!filters.empty()) RequireFeature(store->features(), *FindFeature("slot_filters"));
+    if (partitions > 1U) RequireFeature(store->features(), *FindFeature("slot_partitions"));
     // Validate the complete filter before baseline, feature or record publication.
     (void)SerializeFeedSlotRecords(FeedSlotRecords{store_id_, 0U, {{std::string(name), 0U, false, filters, false, owner}},
         false, store->geometry_.dims()});
@@ -576,18 +659,24 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
     const auto slots = store->feed_slots_->List();
     if (std::any_of(slots.begin(), slots.end(), [&](const auto& slot) { return slot.name == name; }))
         throw std::invalid_argument("feed slot already exists: " + std::string(name));
+    // Refuse a slot the records cannot hold before any baseline work.
+    {
+        FeedSlotRecord created{std::string(name), 0U, false, filters, false, owner};
+        if (partitions > 1U) created.partitions.assign(partitions, FeedSlotPartition{0U, false});
+        store->feed_slots_->RequireRoom(created);
+    }
     // Allocate before publishing a slot. Maintenance and cross-table eviction
     // do not take Table leases, so quiesce both before changing cached flags.
-    if (!feed_) feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes());
+    if (!feed_) feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes(), store->resources_->feed_budget());
     store->StopMaintenanceThread();
     ScopeExit maintenance([&] {
-        if (!store->background_maintenance_) return;
         try { store->StartMaintenanceThread(); }
         catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
     });
     std::unique_lock eviction_lock(store->resources_->stores_mutex_);
     PrepareFeedSlotBaseline(*store);
-    return store->feed_slots_->Create(name, store->version_clock_.load(std::memory_order_seq_cst) - 1U, false, filters, std::move(owner));
+    return store->feed_slots_->Create(name, store->version_clock_.load(std::memory_order_seq_cst) - 1U, false, filters, std::move(owner),
+        partitions);
 }
 
 void Table::PrepareFeedSlotBaseline(ChunkStore& store) {
@@ -633,7 +722,7 @@ void Table::PrepareFeedSlotBaseline(ChunkStore& store) {
                 chunk->commit_time_ms = loaded.commit_time_ms;
                 chunk->wal_bytes = loaded.wal_bytes;
                 chunk->wal_header_written = loaded.wal_header_written;
-                chunk->wal_path = loaded.wal_path;
+                chunk->wal_size_needs_probe = loaded.wal_header_written;
                 if (loaded.revision != 0U) store.RaiseVersionClockAbove(loaded.revision);
             }
             std::unique_lock chunk_lock(chunk->mutex);
@@ -664,12 +753,9 @@ void Table::DropFeedSlot(std::string_view name, bool if_exists) {
     if (store->access_mode_ != AccessMode::kReadWrite || store->allow_multiple_processes_)
         throw std::invalid_argument("feed slots require a single-process read-write table");
     store->ThrowIfDurabilityPoisoned();
-    const auto claimed = slot_claims_.find(std::string(name));
+    const std::string key(name);
     store->feed_slots_->Drop(name);
-    if (claimed != slot_claims_.end()) {
-        if (auto claim = claimed->second.lock()) claim->valid.store(false, std::memory_order_release);
-        slot_claims_.erase(claimed);
-    }
+    InvalidateFeedSlotClaims(key);
     store->feed_slots_->Retain();
     if (!store->feed_slots_->active() && feed_subscriptions_ == 0U && feed_ && !RetainIdleFeed()) {
         feed_->End();
@@ -677,18 +763,98 @@ void Table::DropFeedSlot(std::string_view name, bool if_exists) {
     }
 }
 
-std::vector<FeedSlot> Table::ListFeedSlots(bool include_lost) {
+void Table::InvalidateFeedSlotClaims(const std::string& name) {
+    if (const auto claimed = slot_claims_.find(name); claimed != slot_claims_.end()) {
+        for (const auto& held : claimed->second)
+            if (const auto claim = held.lock()) claim->valid.store(false, std::memory_order_release);
+        slot_claims_.erase(claimed);
+    }
+    if (const auto group = slot_groups_.find(name); group != slot_groups_.end()) {
+        group->second->Invalidate();
+        slot_groups_.erase(group);
+    }
+}
+
+std::vector<FeedSlot> Table::ListFeedSlots(bool include_lost, std::string_view prefix,
+    const std::function<void(std::size_t)>& reserve) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    auto slots = lease->store().feed_slots_->List(include_lost);
-    const auto& columns = lease->store().geometry().layout().schema().columns;
-    for (auto& slot : slots) if (slot.filters.column_ids) {
+    return ListFeedSlots(*lease, include_lost, prefix, reserve);
+}
+
+std::optional<std::vector<FeedSlot>> Table::TryListFeedSlots(bool include_lost) {
+    migration_health_->Check();
+    const auto lease = TryAcquire();
+    if (!lease) return std::nullopt;
+    return ListFeedSlots(*lease, include_lost);
+}
+
+std::vector<FeedSlot> Table::ListFeedSlots(const Lease& lease, bool include_lost, std::string_view prefix,
+    const std::function<void(std::size_t)>& reserve) {
+    auto slots = lease.store().feed_slots_->List(include_lost, prefix, reserve);
+    const auto& columns = lease.store().geometry().layout().schema().columns;
+    for (auto& slot : slots) {
+        slot.partition_holders.resize(FeedSlotPartitionCount(slot.partitions));
+        auto latest_ack = FeedSlotClaim::kNoAck;
+        const auto attach = [&](const FeedSlotClaim& claim) {
+            const auto ack = claim.last_ack.load(std::memory_order_acquire);
+            const auto holder = std::make_shared<const FeedSlotHolder>(FeedSlotHolder{
+                .user = claim.user, .peer = claim.peer,
+                .last_ack = ack == FeedSlotClaim::kNoAck ? std::nullopt :
+                    std::optional{std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ack))}});
+            if (!slot.attached) {
+                slot.watch_user = claim.user;
+                slot.peer = claim.peer;
+            } else {
+                // A slot-level peer can name only a single connection.
+                slot.watch_user.clear();
+                slot.peer.clear();
+            }
+            slot.attached = true;
+            latest_ack = std::max(latest_ack, ack);
+            if (claim.partitions.empty()) std::fill(slot.partition_holders.begin(), slot.partition_holders.end(), holder);
+            else for (const auto partition : claim.partitions) slot.partition_holders.at(partition) = holder;
+        };
+        if (const auto group = slot_groups_.find(slot.name); group != slot_groups_.end()) {
+            for (const auto& claim : group->second->ReadyClaims()) {
+                attach(*claim);
+                if (auto* hook = lease.store().feed_slots_->hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedSlotTestHook::Point::kAfterMemberHolder, 0U);
+            }
+        } else if (const auto claimed = slot_claims_.find(slot.name); claimed != slot_claims_.end()) {
+            for (const auto& held : claimed->second)
+                if (const auto claim = held.lock(); claim && claim->valid.load(std::memory_order_acquire) &&
+                    !claim->takeover_reserved) attach(*claim);
+        }
+        if (latest_ack != FeedSlotClaim::kNoAck)
+            slot.last_ack = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(latest_ack));
+        if (!slot.filters.column_ids) continue;
         for (const auto id : *slot.filters.column_ids) {
             const auto at = std::find_if(columns.begin(), columns.end(), [&](const auto& column) { return column.id == id; });
             slot.column_names.push_back(at == columns.end() ? std::nullopt : std::optional<std::string>(at->name));
         }
     }
     return slots;
+}
+
+Table::FeedCounts Table::CountFeeds(const Lease& lease) const {
+    const auto bytes = FeedBytes(lease);
+    return FeedCounts{.slots = lease.store().feed_slots_->size(), .watches = feed_subscriptions_, .feed_bytes = bytes};
+}
+
+std::size_t Table::FeedBytes(const Lease& lease) const {
+    if (lease.table_ != this) throw std::logic_error("feed counts need a lease of their table");
+    // Subscriptions and the feed change only in exclusive sections, which wait
+    // for leases.
+    return feed_ ? feed_->bytes_.load(std::memory_order_relaxed) : 0U;
+}
+
+bool Table::SlotFrontierFrozen(const Lease& lease) const {
+    if (lease.table_ != this) throw std::logic_error("slot frontier state needs a lease of its table");
+    // FeedSlots::SyncImpl refuses a fail-closed store, and the slot worker stops.
+    const auto& store = lease.store();
+    return store.feed_slots_active_.load(std::memory_order_acquire) &&
+           store.durability_poisoned_.load(std::memory_order_acquire);
 }
 
 std::vector<std::uint32_t> Table::ResolveFeedColumns(const std::vector<std::string>& names) {
@@ -708,9 +874,13 @@ std::vector<std::uint32_t> Table::ResolveFeedColumns(const std::vector<std::stri
 
 std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::string_view name,
     const FeedOptions& options, bool takeover, std::string user,
-    const std::function<void(std::string_view)>& authorize_owner) {
+    const std::function<void(std::string_view)>& authorize_owner, std::string peer) {
     std::shared_ptr<FeedSlotClaim> old;
+    std::shared_ptr<FeedSlotClaim> replacement;
     std::shared_ptr<SlotWatch> owner;
+    auto channels = options.channels;
+    NormalizeFeedChannels(channels);
+    std::vector<std::uint16_t> partitions;
     const auto validate = [&](ChunkStore& store) {
         if (store.access_mode_ != AccessMode::kReadWrite || store.allow_multiple_processes_)
             throw std::invalid_argument("feed slots require a single-process read-write table");
@@ -718,33 +888,126 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         if (slot.owner && authorize_owner) authorize_owner(*slot.owner);
         if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
             slot.schema_filter_lost ? "schema_filter" : "retention_limit");
-        if ((options.area && options.area != slot.filters.area) ||
+        // The same areas in any order or repeated keep the same chunks, as for
+        // a watch without SLOT.
+        auto areas = options.areas;
+        SortFeedAreas(areas);
+        if ((!areas.empty() && areas != slot.filters.areas) ||
+            (!channels.empty() && channels != slot.filters.channels) ||
             (options.column_ids && options.column_ids != slot.filters.column_ids) ||
             (options.no_before && !slot.filters.no_before) || (options.chunks && !slot.filters.chunks))
             throw FeedSlotFiltersError("feed slot filters differ from WATCH filters");
+        // Naming every partition, or partition 0 of a slot without partitions, holds the whole slot.
+        partitions = NormalizeFeedSlotPartitions(options.partitions, FeedSlotPartitionCount(slot.partitions));
         return slot;
     };
+    // The manual watches holding a partition this one asks for. The group
+    // coordinator arbitrates member claims. A stale claim leaves the list.
+    const auto holders = [&](std::vector<std::weak_ptr<FeedSlotClaim>>& claims) {
+        std::erase_if(claims, [](const auto& held) {
+            const auto claim = held.lock();
+            return !claim || !claim->valid.load(std::memory_order_acquire);
+        });
+        std::vector<std::shared_ptr<FeedSlotClaim>> result;
+        for (const auto& held : claims)
+            if (auto claim = held.lock(); claim && FeedSlotPartitionsOverlap(claim->partitions, partitions))
+                result.push_back(std::move(claim));
+        return result;
+    };
+    const auto make_claim = [&](ChunkStore& store) {
+        auto claim = std::make_shared<FeedSlotClaim>(std::string(name), store.version_clock_.load(std::memory_order_seq_cst) - 1U, slot_output_bytes_, slot_excess_, std::move(user), std::move(peer));
+        claim->partitions = partitions;
+        return claim;
+    };
+    if (options.member) {
+        RequireValidFeedSlotName(*options.member);
+        if (!options.ack_timeout_ms || takeover || options.after || !options.partitions.empty())
+            throw std::invalid_argument("MEMBER requires ACK TIMEOUT and disallows TAKEOVER, AFTER and PARTITION");
+        if (*options.ack_timeout_ms > INT32_MAX)
+            throw std::invalid_argument("member ACK TIMEOUT must be at most 2147483647 milliseconds");
+        std::shared_ptr<FeedSlotGroup> group;
+        std::shared_ptr<FeedSlotClaim> claim;
+        bool reserved = false;
+        ScopeExit abandon([&] {
+            if (!reserved) return;
+            group->Finish(claim, FeedSlotGroup::End::kAbandon, FeedSlotGroup::Clock::now());
+            if (options.notify) options.notify();
+        });
+        {
+            auto store = BeginExclusive();
+            if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+            ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
+            const auto slot = validate(*store);
+            if (slot.partitions.empty()) throw std::invalid_argument("MEMBER requires a partitioned slot");
+            if (const auto claims = slot_claims_.find(std::string(name));
+                claims != slot_claims_.end() && !holders(claims->second).empty())
+                throw FeedSlotBusyError("feed slot already has a manual watch");
+            if (const auto found = slot_groups_.find(name); found != slot_groups_.end()) group = found->second;
+            else {
+                if (auto* hook = store->feed_slots_->hook_.load(std::memory_order_acquire))
+                    hook->Run(FeedSlotTestHook::Point::kBeforeMemberGroupCreate, 0U);
+                group = std::make_shared<FeedSlotGroup>(FeedSlotPartitionCount(slot.partitions));
+                slot_groups_.emplace(name, group);
+            }
+            claim = make_claim(*store);
+            claim->group = group;
+            claim->member = *options.member;
+            if (!slot_member_incarnation_) slot_member_incarnation_ = NewStoreId();
+            if (next_slot_member_generation_ == 0U) throw std::length_error("slot member generations exhausted");
+            claim->generation = StoreIdHex(*slot_member_incarnation_) + "-" + std::to_string(next_slot_member_generation_++);
+            group->Reserve(claim, *options.ack_timeout_ms, authorize_owner, !slot.owner);
+            reserved = true;
+        }
+        // The old generations need both table admission and I/O to finish.
+        // Neither is held while we wait for them.
+        if (options.notify) options.notify();
+        group->Await(claim);
+        auto slot = ReadClaimedMemberSlot(claim);
+        abandon.Dismiss();
+        return {std::move(slot), std::move(claim)};
+    }
     {
         auto store = BeginExclusive();
         if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
         ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
         auto slot = validate(*store);
-        auto& existing = slot_claims_[std::string(name)];
-        old = existing.lock();
-        if (old && old->takeover_pending.load(std::memory_order_acquire))
+        if (!slot.partitions.empty()) {
+            if (const auto group = slot_groups_.find(name); group != slot_groups_.end()) {
+                if (group->second->Refresh(FeedSlotGroup::Clock::now()))
+                    throw FeedSlotBusyError("feed slot has a member group", "group_active");
+                slot_groups_.erase(group);
+            }
+        }
+        auto& claims = slot_claims_[std::string(name)];
+        const auto held = holders(claims);
+        if (std::any_of(held.begin(), held.end(), [](const auto& claim) {
+            return claim->takeover_reserved || claim->takeover_pending.load(std::memory_order_acquire);
+        }))
             throw FeedSlotBusyError("feed slot ownership handoff is pending", "takeover_pending");
-        if (!old || !old->valid.load(std::memory_order_acquire)) {
-            auto claim = std::make_shared<FeedSlotClaim>(std::string(name), store->version_clock_.load(std::memory_order_seq_cst) - 1U, slot_output_bytes_, slot_excess_, std::move(user));
-            existing = claim;
-            return {std::move(slot), std::move(claim)};
+        if (held.empty()) {
+            auto claim = make_claim(*store);
+            claims.push_back(claim);
+            return {FeedSlotPartitionView(std::move(slot), partitions), std::move(claim)};
         }
         if (!takeover) throw FeedSlotBusyError("feed slot already has a watch");
+        // TAKEOVER replaces one watch.
+        if (held.size() != 1U) throw FeedSlotBusyError("feed slot partitions are held by several watches");
+        old = held.front();
         if (authorize_owner) authorize_owner(old->user);
         {
             std::lock_guard lock(old->owner_mutex);
             owner = old->owner.lock();
-            if (!owner || !owner->io_ready_.load(std::memory_order_acquire))
+            if (!owner || !owner->takeover_ready_.load(std::memory_order_acquire))
                 throw FeedSlotBusyError("feed slot owner is attaching or returning", "takeover_pending");
+            if (auto* hook = owner->hook_.load(std::memory_order_acquire))
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeTakeoverReservation, 0U);
+            // Reserve the entire request before the displaced watch is fenced.
+            // If the decision throws, the weak reservation expires in place.
+            auto reserved = make_claim(*store);
+            reserved->takeover_reserved = true;
+            claims.push_back(reserved);
+            EnterStatementDecision();
+            replacement = std::move(reserved);
             old->takeover_pending.store(true, std::memory_order_release);
         }
     }
@@ -760,38 +1023,59 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     std::uint64_t acknowledged;
     { std::lock_guard lock(owner->mutex_); acknowledged = owner->acknowledged_; }
     StageClaimedFeedSlotAck(old, {store_id_, acknowledged});
-    if (ReadClaimedFeedSlot(old).durable_watermark < acknowledged) SyncClaimedFeedSlot(old);
+    if (ReadClaimedFeedSlotStatus(old).durable_watermark < acknowledged) SyncClaimedFeedSlot(old);
     FlushClaimedFeedSlotAcks(old, true);
-    if (ReadClaimedFeedSlot(old).position.revision < acknowledged)
+    if (ReadClaimedFeedSlotStatus(old).position.revision < acknowledged)
         throw std::logic_error("takeover did not persist the accepted ACK");
     auto store = BeginExclusive();
     if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     const auto found = slot_claims_.find(std::string(name));
-    if (!old->valid.load(std::memory_order_acquire) || found == slot_claims_.end() || found->second.lock() != old)
+    if (!replacement->valid.load(std::memory_order_acquire) || !old->valid.load(std::memory_order_acquire) ||
+        found == slot_claims_.end())
         throw FeedSlotLostError("feed slot was removed during takeover");
-    auto slot = validate(*store);
-    auto claim = std::make_shared<FeedSlotClaim>(std::string(name), store->version_clock_.load(std::memory_order_seq_cst) - 1U, slot_output_bytes_, slot_excess_, std::move(user));
+    auto slot = FeedSlotPartitionView(validate(*store), replacement->partitions);
     old->valid.store(false, std::memory_order_release);
-    found->second = claim;
-    return {std::move(slot), std::move(claim)};
+    std::erase_if(found->second, [&](const auto& claim) { return claim.lock() == old; });
+    replacement->completed = store->version_clock_.load(std::memory_order_seq_cst) - 1U;
+    replacement->takeover_reserved = false;
+    return {std::move(slot), std::move(replacement)};
 }
 
-void Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim, const std::string& owner) {
+std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
+    const std::function<void(std::string_view)>& authorize_owner) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    lease->store().feed_slots_->BindOwner(claim->name, owner);
+    return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
-FeedSlot Table::ReadClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
+FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim, SlotWatch* ready_slot) {
+    auto lease = [&]() -> std::optional<Lease> {
+        if (ready_slot) {
+            CheckStatementCancellation();
+            migration_health_->Check();
+            if (auto ready = TryAcquire()) return ready;
+            ready_slot->FlushSocketWake();
+        }
+        return Acquire();
+    }();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    return lease->store().feed_slots_->GetStatus(claim->name, claim->partitions);
+}
+
+FeedSlot Table::ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    const auto slot = lease->store().feed_slots_->Get(claim->name);
+    auto& slots = *lease->store().feed_slots_;
+    if (auto* hook = slots.hook_.load(std::memory_order_acquire))
+        hook->Run(FeedSlotTestHook::Point::kAfterMemberClaim, 0U);
+    const auto slot = slots.Get(claim->name);
     if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
         slot.schema_filter_lost ? "schema_filter" : "retention_limit");
-    return slot;
+    return FeedSlotPartitionView(slot, claim->partitions);
 }
 
 void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
@@ -799,27 +1083,41 @@ void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& store = lease->store();
-    const auto slot = store.feed_slots_->Get(claim->name);
-    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
+    (void)store.feed_slots_->GetStatus(claim->name);
     store.feed_slots_->Sync(feed_->CompletedWatermark());
 }
 
-FeedArchiveReader Table::ReadClaimedFeedArchive(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition after) {
+FeedArchiveReader Table::ReadFeedArchiveForSlot(std::string_view name, FeedPosition after) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    const auto slot = lease->store().feed_slots_->Get(claim->name);
-    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
-    return lease->store().feed_slots_->ReaderCompletedPrefix(claim->name, after);
+    return lease->store().feed_slots_->ReaderCompletedPrefix(name, after);
 }
 
 void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
-    lease->store().feed_slots_->StageAck(claim->name, position);
+    lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions);
+}
+
+bool Table::TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
+    auto lease = Acquire();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    return lease->store().feed_slots_->TryStageAck(claim->name, position, claim->partitions);
+}
+
+void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {
+    auto lease = Acquire();
+    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    auto& slots = *lease->store().feed_slots_;
+    if (slots.PersistMemberAck(claim->name, position, claim->partitions)) {
+        // The records already cover this ACK. A later archive-cleanup
+        // exception must not be reported as a failed ACK to the group.
+        written = position.revision;
+        slots.Retain();
+    }
 }
 
 void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force) {
@@ -827,10 +1125,8 @@ void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
     auto& slots = *lease->store().feed_slots_;
-    const auto slot = slots.Get(claim->name);
-    if (slot.lost) throw FeedSlotLostError(slot.schema_filter_lost ? "feed slot projected column was dropped" : "feed slot exceeded its retention limit",
-        slot.schema_filter_lost ? "schema_filter" : "retention_limit");
-    if (slots.FlushAcks(force)) slots.Retain();
+    (void)slots.GetStatus(claim->name);
+    if (slots.FlushAcks(force) == FeedSlots::AckFlush::kPublished) slots.Retain();
 }
 
 void Table::AdvanceFeedSlot(std::string_view name, FeedPosition position) {
@@ -849,7 +1145,6 @@ FeedArchiveReader Table::ReadFeedArchive(FeedPosition after) {
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     store->StopMaintenanceThread();
     ScopeExit maintenance([&] {
-        if (!store->background_maintenance_ || store->access_mode_ != AccessMode::kReadWrite) return;
         try { store->StartMaintenanceThread(); }
         catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
     });
@@ -862,8 +1157,10 @@ Geometry Table::geometry() const {
     return geometry_;
 }
 
-TableInfo Table::Info() const {
+TableInfo Table::Info(bool include_build) const {
     std::lock_guard lock(mutex_);
+    const auto* build = include_build && index_build_ && index_build_->store_owner.lock() == store_
+        ? index_build_.get() : nullptr;
     return TableInfo{
         .name = name_,
         .store_id = store_id_,
@@ -873,7 +1170,18 @@ TableInfo Table::Info() const {
         .feed_buffer_bytes = FeedBufferBytes(),
         .slot_max_bytes = slot_max_bytes_,
         .chunk_schema = geometry_.chunk_schema(),
+        .follower = follower_,
+        .indexes = indexes_ ? *indexes_ : std::vector<TableIndexDefinition>{},
+        .building_index = build ? std::optional(build->definition) : std::nullopt,
+        .index_chunks_done = build ? build->chunks_done.load(std::memory_order_relaxed) : 0U,
+        .index_chunks_total = build ? build->chunks_total.load(std::memory_order_relaxed) : 0U,
     };
+}
+
+void Table::RequireLocalDdl(std::string_view verb) const {
+    if (follower_)
+        throw TableArgumentError("follower", "table '" + name_ + "' is a follower: " + std::string(verb) +
+            " is refused; it changes only through APPLY");
 }
 
 const char* Table::FenceReason() const {
@@ -885,7 +1193,8 @@ const char* Table::FenceReason() const {
 
 const char* Table::StoreFenceReason(const ChunkStore& store) {
     if (store.durability_poisoned_.load(std::memory_order_acquire)) return kFenceDurability;
-    if (store.snapshot_generation_mapping_ && store.snapshot_generation_mapping_->IsFailed()) return kFenceSnapshot;
+    if (store.SnapshotGenerationFailed()) return kFenceSnapshot;
+    if (store.SecondaryIndexRecoveryRequired()) return kFenceIndexLayers;
     return nullptr;
 }
 
@@ -897,6 +1206,7 @@ bool Table::ServesUnfenced() const {
 
 std::optional<Table::Lease> Table::Acquire() {
     while (true) {
+        CheckStatementCancellation();
         migration_health_->Check();
         active_leases_.fetch_add(1, std::memory_order_seq_cst);
         const State state = state_.load(std::memory_order_seq_cst);
@@ -915,10 +1225,32 @@ std::optional<Table::Lease> Table::Acquire() {
         if (state == State::kFailed || feed_cleanup_failed_.load(std::memory_order_acquire))
             throw FeedRecoveryRequiredError();
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this]() {
+        const bool ready = cv_.wait(lock, StatementStopToken(), [this]() {
             return state_.load(std::memory_order_seq_cst) != State::kBusy || feed_cleanup_failed_.load(std::memory_order_acquire);
         });
+        if (!ready) CheckStatementCancellation();
     }
+}
+
+std::optional<Table::Lease> Table::TryAcquire() {
+    active_leases_.fetch_add(1, std::memory_order_seq_cst);
+    if (state_.load(std::memory_order_seq_cst) == State::kOpen && !feed_cleanup_failed_.load(std::memory_order_acquire))
+        return Lease(this, store_.get());
+    ReleaseLease();
+    return std::nullopt;
+}
+
+std::optional<Table::Lease> Table::TryAcquireForArchive(const char** fence_reason) {
+    // The archiver must make progress on other tables while an exclusive
+    // operation holds this table, including while it is draining its feed.
+    *fence_reason = nullptr;
+    const std::unique_lock lock(mutex_, std::try_to_lock);
+    if (feed_cleanup_failed_.load(std::memory_order_acquire)) *fence_reason = kFenceFeed;
+    if (*fence_reason || !lock || state_.load(std::memory_order_seq_cst) != State::kOpen) return std::nullopt;
+    *fence_reason = StoreFenceReason(*store_);
+    if (*fence_reason) return std::nullopt;
+    active_leases_.fetch_add(1U, std::memory_order_seq_cst);
+    return Lease(this, store_.get());
 }
 
 void Table::ReleaseLease() noexcept {
@@ -933,7 +1265,15 @@ void Table::ReleaseLease() noexcept {
 
 Table::BackupPin::BackupPin(BackupPin&& other) noexcept
     : table_(std::move(other.table_)), store_(std::move(other.store_)) {}
-Table::BackupPin::~BackupPin() { if (table_) table_->ReleaseBackupPin(); }
+Table::BackupPin::~BackupPin() {
+    if (!table_) return;
+    // The store goes first: the exclusive section the release admits may
+    // close the store and open its table again, which needs it closed.
+    store_.reset();
+    table_->ReleaseBackupPin();
+    if (auto* hook = table_->migration_health_->hook.load(std::memory_order_acquire))
+        hook->Run(MigrationTestHook::Point::kAfterBackupPinRelease, table_->name_);
+}
 Table::BackupPin Table::PinForBackup(std::stop_token cancelled) {
     std::unique_lock lock(mutex_);
     ++backup_pin_waiters_;
@@ -956,6 +1296,9 @@ void Table::ReleaseBackupPin() noexcept {
 }
 
 std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token cancelled, bool* admitted) {
+    const bool statement_wait = !closing && !cancelled.stop_possible();
+    if (statement_wait) cancelled = StatementStopToken();
+    if (statement_wait) CheckStatementCancellation();
     if (admitted) *admitted = false;
     if (!closing) {
         migration_health_->Check();
@@ -967,7 +1310,10 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
         return (state_.load(std::memory_order_seq_cst) != State::kBusy && backup_pins_ == 0U) ||
             (!closing && feed_cleanup_failed_.load(std::memory_order_acquire));
     }) ||
-        cancelled.stop_requested()) return nullptr;
+        cancelled.stop_requested()) {
+        if (statement_wait) CheckStatementCancellation();
+        return nullptr;
+    }
     if (!closing) migration_health_->Check();
     if (!closing && feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
     if (state_.load(std::memory_order_seq_cst) == State::kGone) return nullptr;
@@ -984,6 +1330,7 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
     if (!drained) {
         state_.store(feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen, std::memory_order_seq_cst);
         cv_.notify_all();
+        if (statement_wait) CheckStatementCancellation();
         return nullptr;
     }
     if (admitted) *admitted = true;
@@ -996,6 +1343,12 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
             // feed must establish its floor before accepting another resume.
             feed_->End();
             feed_.reset();
+        } else if (feed_->capturing_replication()) {
+            // Finish any in-flight reservation before the sender's final
+            // drain. Otherwise its bound could leave raw writes queued when
+            // the old producer registry is replaced at reopen.
+            std::lock_guard publication(store_->checkpoint_publish_mutex_);
+            feed_->Pause();
         } else {
             feed_->Pause();
         }
@@ -1016,14 +1369,17 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
     }
     if (store && (feed_cleanup_failed_.load(std::memory_order_acquire) ||
         migration_health_->failed.load(std::memory_order_acquire))) {
+        store->maintenance_stop_.store(true, std::memory_order_release);
+        SetReplicationCapture(*store, false);
         store->feed_.store(nullptr, std::memory_order_seq_cst);
         store->feed_watchers_active_.store(false, std::memory_order_release);
         store->feed_slots_->Stop();
-        if (feed_) feed_->End(kWatchFenced);
+        watch_end_cause_.store(FeedEndCause::kFenced, std::memory_order_release);
+        if (feed_) feed_->End(FeedEndCause::kFenced);
         {
             std::lock_guard lock(mutex_);
             store_ = std::move(store);
-            options_ = options;
+            SetOptionsLocked(options);
             slot_max_bytes_ = store_->feed_slots_->max_bytes();
             state_.store(State::kFailed, std::memory_order_seq_cst);
         }
@@ -1035,11 +1391,19 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
         feed_.reset();
     }
     if (store && store->feed_slots_->active() && store->access_mode_ == AccessMode::kReadWrite && !feed_)
-        feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes());
+        feed_ = std::make_shared<ChangeFeed>(store_id_, FeedBufferBytes(), store->resources_->feed_budget());
+    if (store) SetReplicationCapture(*store, feed_ && (feed_->has_replication_watchers() ||
+        (feed_->capturing_replication() && feed_subscriptions_ == 0U && RetainIdleFeed())));
     if (feed_) {
-        if (store == nullptr) feed_->End(ended_.load(std::memory_order_acquire));
-        else if (!feed_->attached()) feed_->Resume(*store);
+        if (store == nullptr) feed_->End(watch_end_cause_.load(std::memory_order_acquire));
+        // A slot without a live watcher catches up from the archive. Its
+        // worker needs the completed watermark even when only replication is live.
+        else if (!feed_->attached()) feed_->Resume(*store, feed_->has_ordinary_watchers() || !feed_->capturing_replication());
         if (store && check_feed_error) feed_->RethrowError();
+    }
+    if (!store) {
+        for (const auto& item : slot_groups_) item.second->Invalidate();
+        slot_groups_.clear();
     }
     if (store) {
         store->feed_slots_->UseAckState(slot_ack_state_);
@@ -1052,33 +1416,80 @@ void Table::EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& 
         if (store != nullptr) {
             // A reopened store may have other columns.
             geometry_ = store->geometry();
+            indexes_ = store->index_definitions_;
             slot_max_bytes_ = store->feed_slots_->max_bytes();
         }
         store_ = std::move(store);
-        options_ = options;
+        SetOptionsLocked(options);
         state_.store(next, std::memory_order_seq_cst);
     }
     cv_.notify_all();
 }
 
-TableCatalog::TableCatalog(CatalogConfig config)
+#ifdef CHUNKDB_FAILPOINTS
+namespace {
+thread_local BackupTestHook* catalog_startup_backup_hook = nullptr;
+}
+void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept { catalog_startup_backup_hook = hook; }
+void RunCatalogStartupBackupHookForTests() {
+    if (catalog_startup_backup_hook)
+        catalog_startup_backup_hook->Run(BackupTestHook::Point::kAfterStartupGuardCheck, {}, 0U);
+}
+#endif
+
+TableCatalog::TableCatalog(CatalogConfig config) : TableCatalog(std::move(config), nullptr) {}
+
+TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook)
     : config_(std::move(config)) {
+    RequireValidQueryLimits(config_.query_limits);
+    RequireValidSharedDurabilitySegmentBytes(config_.shared_durability_segment_bytes);
     if (config_.data_dir.empty()) {
         throw std::invalid_argument("data_dir must not be empty");
     }
     config_.data_dir = std::filesystem::weakly_canonical(config_.data_dir);
+    // Validate existing users before a writer creates lock or recovery records.
+    if (config_.access_mode == AccessMode::kReadWrite) {
+        if (const auto users = ReadUsersFileImage(config_.data_dir)) ValidateUsersImage(*users);
+    }
     if (config_.feed_buffer_bytes == 0U) throw std::invalid_argument("feed_buffer_bytes must be positive");
     if (config_.slot_max_bytes == 0U) throw std::invalid_argument("slot_max_bytes must be positive");
+    if (config_.disk_check_interval.count() <= 0)
+        throw std::invalid_argument("disk_check_interval must be positive");
     if (config_.feed_linger.count() < 0 || config_.feed_linger.count() > std::numeric_limits<std::int32_t>::max())
         throw std::invalid_argument("feed_linger must be 0..2147483647 milliseconds");
     RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
+#ifdef CHUNKDB_FAILPOINTS
+    RunCatalogStartupBackupHookForTests();
+#endif
     RequireValidTableOptions(config_.default_options);
+    if (config_.wal_archive.enabled()) {
+        RequireWalArchiveOutside(config_.wal_archive, config_.data_dir);
+        if (config_.access_mode != AccessMode::kReadWrite)
+            throw std::invalid_argument("WAL archiving needs a writer; a read-only server archives nothing");
+        if (config_.allow_multiple_processes)
+            throw std::invalid_argument("WAL archiving requires a single-process data directory");
+    }
     resources_ = std::make_shared<StoreResources>(
-        config_.max_loaded_chunks, config_.max_open_wal_streams, config_.maintenance_workers);
+        config_.max_loaded_chunks, config_.max_open_wal_streams, config_.maintenance_workers, config_.byte_limits);
+    resources_->catalog_fenced_ = std::shared_ptr<const std::atomic<bool>>(migration_health_, &migration_health_->failed);
 
     const bool writable = config_.access_mode == AccessMode::kReadWrite;
+    const bool bootstrap_group = !config_.replication_bootstrap.empty();
+    if (config_.replication_startup_fetch &&
+            (!writable || config_.allow_multiple_processes || !ReadDataDirManifest(config_.data_dir)))
+        throw std::invalid_argument("replication catch-up requires an initialized directory and exclusive writer lock");
+    if (bootstrap_group != !config_.replication_member.empty())
+        throw std::invalid_argument("--replication-bootstrap and --replication-member must be supplied together");
+    if (bootstrap_group && (!writable || config_.allow_multiple_processes || config_.wal_archive.enabled()))
+        throw std::invalid_argument("replication bootstrap needs the exclusive writer lock with WAL archiving off");
+    std::optional<ReplicationMembership> requested_membership;
+    if (bootstrap_group) {
+        requested_membership = ReadReplicationBootstrap(config_.replication_bootstrap, config_.replication_member);
+        if (!ReadDataDirManifest(config_.data_dir))
+            throw std::invalid_argument("replication bootstrap needs an initialized data directory");
+    }
     if (writable) {
-        EnsureDirectoryPathExists(config_.data_dir, false);
+        EnsureWriterDataDirectory(DataDirManifestPath(config_.data_dir));
     } else if (!IsDirectory(config_.data_dir)) {
         throw std::runtime_error(
             "read-only data directory is unavailable: " + config_.data_dir.string());
@@ -1086,8 +1497,9 @@ TableCatalog::TableCatalog(CatalogConfig config)
     // A completed backup is read as it was published: its inventory names
     // every file, so a missing or changed chunk is refused instead of
     // reading as an absent one.
-    if (!writable && std::filesystem::symlink_status(config_.data_dir / kBackupMarkerName).type() !=
-                         std::filesystem::file_type::not_found) {
+    const bool read_only_backup = !writable && std::filesystem::symlink_status(
+        config_.data_dir / kBackupMarkerName).type() != std::filesystem::file_type::not_found;
+    if (read_only_backup) {
         try {
             ValidateBackupInventory(config_.data_dir, ReadBackupRecord(config_.data_dir));
         } catch (const std::exception& e) {
@@ -1098,30 +1510,143 @@ TableCatalog::TableCatalog(CatalogConfig config)
     }
     // Refuse an unconverted directory before the writer lock touches it.
     // OpenDataDirManifest repeats the check under the lock.
-    if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir))) {
+    if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir)) && !CommitOwnerBootstrap::ReadPending(config_.data_dir)) {
         if (const auto entry = FindDataDirEntry(config_.data_dir)) {
             ThrowUnconvertedDataDir(config_.data_dir, *entry);
         }
     }
-    process_lock_ = AcquireWriterLock(
+    const bool shared_writer = writable && config_.allow_multiple_processes;
+    if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
+    if (process_lock_) RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
+    if (!writable && !read_only_backup) {
+        if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir))) OpenDataDirManifest();
+        replication_serving_lease_ = std::make_unique<ProcessLock>(
+            config_.data_dir, ProcessLock::Mode::kServingReader);
+    }
 
-    if (config_.allow_multiple_processes && std::filesystem::exists(config_.data_dir / kMigrationPendingFileName))
-        throw MigrationRecoveryRequiredError("pending migration recovery requires the exclusive writer lock");
+    const auto publication_generation = writable ? std::optional<StoreId>{}
+        : ReadTablePublicationGeneration(config_.data_dir);
+    const auto require_recovery_lock = [&] {
+        if (!process_lock_ && TableSwapPending(config_.data_dir))
+            throw std::runtime_error("pending swap recovery requires the exclusive writer lock: " +
+                (config_.data_dir / kTableSwapPendingFileName).string());
+        if (config_.allow_multiple_processes && std::filesystem::exists(config_.data_dir / kMigrationPendingFileName))
+            throw MigrationRecoveryRequiredError("pending migration recovery requires the exclusive writer lock");
+    };
+    require_recovery_lock();
     OpenDataDirManifest();
+    if (shared_writer) {
+        // First open can need a temporary exclusive lock to publish the
+        // manifest. Now exclude exclusive writers for the catalog lifetime.
+        shared_process_lock_ = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kShared);
+        RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
+        require_recovery_lock();
+    }
+    if (!writable) {
+        if (const auto users = ReadUsersFileImage(config_.data_dir)) ValidateUsersImage(*users);
+    }
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
+    if (activation && activation->feature == kFeatureSharedDurabilityLog && config_.wal_archive.enabled())
+        throw std::runtime_error("finish shared_durability_log activation with WAL archiving off");
+    const auto read_directory = [&] {
+        auto manifest = ReadDataDirManifest(config_.data_dir);
+        if (!manifest) throw std::runtime_error("data directory manifest disappeared during startup");
+        return std::move(*manifest);
+    };
+    auto directory = read_directory();
+    const bool needs_managed_lease = bootstrap_group ||
+        (directory.features.incompat & kFeatureQuorumFailover) != 0U ||
+        (activation && activation->feature == kFeatureQuorumFailover);
+    if (config_.replication_startup_fetch && !needs_managed_lease)
+        throw std::invalid_argument("replication catch-up requires bootstrapped membership");
+    if (needs_managed_lease) {
+        if (!process_lock_ || config_.wal_archive.enabled())
+            throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
+        if (config_.replication_transport_check) config_.replication_transport_check();
+        replication_serving_lease_ = std::make_unique<ProcessLock>(
+            config_.data_dir, ProcessLock::Mode::kServingManaged);
+    } else if (writable) {
+        // Provision the lease even if no independent reader has opened yet,
+        // so an initialized directory can later be mounted read-only.
+        const ProcessLock provision(config_.data_dir, ProcessLock::Mode::kServingReader);
+    }
+    config_.replication_transport_check = {};
+    const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
     // Validate conflicting decisions before either recovery can publish files.
     if (activation) ValidateFeatureActivationJournal(config_.data_dir, *activation);
-    RecoverFeatureActivation(config_.data_dir, config_.access_mode);
-    RecoverMigrations(config_.data_dir, config_.access_mode);
-    version_floor_ = DataDirVersionFloor(*ReadDataDirManifest(config_.data_dir));
-    if (writable) {
-        EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
-        RemoveInterruptedOperations();
+    RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get(), config_.shared_durability_segment_bytes);
+    if (activation) directory = read_directory();
+    const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
+    if (managed || bootstrap_group) {
+        // This stage has no group mutation admission. Keep the exclusive
+        // process lock, but open stores and session admission read-only.
+        config_.access_mode = AccessMode::kReadOnly;
     }
+    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, config_.wal_archive.enabled());
+    RecoverMigrations(config_.data_dir, config_.access_mode);
+    if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
+    else RequireNoPendingTableSwap(config_.data_dir);
+    if (config_.wal_archive.enabled()) {
+        // Migration recovery can have just published a staged table.
+        CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, true);
+        auto manifest = read_directory();
+        if ((manifest.features.incompat & kFeatureWalArchiveTime) != 0U)
+            archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir, manifest.data_dir_id, true),
+                std::memory_order_relaxed);
+        if ((manifest.features.incompat & kFeatureWalArchive) == 0U) {
+            manifest.features.incompat |= kFeatureWalArchive;
+            AtomicWrite(DataDirManifestPath(config_.data_dir), SerializeDataDirManifest(manifest), true, true);
+        }
+    }
+    commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
+    if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
+    if (config_.access_mode == AccessMode::kReadWrite && process_lock_)
+        (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);
+    if (config_.access_mode == AccessMode::kReadWrite) directory = read_directory();
+    version_floor_ = DataDirVersionFloor(directory);
+    write_tags_enabled_.store((directory.features.incompat & kFeatureWriteTags) != 0U, std::memory_order_relaxed);
+    if (config_.access_mode == AccessMode::kReadWrite) {
+        EnsureDirectoryPathExists(TablesDir(), /*durable_sync=*/true);
+        // A process crash can leave a visible name move before its sync.
+        // Confirm the namespace before discarding interrupted-operation evidence.
+        if (process_lock_) SyncCatalogNamespace();
+        RemoveInterruptedOperations();
+        // Without archiving, checkpoints may drop frames the archive never
+        // gets: the chain ends before any table opens (docs/design/WAL_ARCHIVE.md).
+        if (!config_.wal_archive.enabled()) RemoveWalArchiveStaging(config_.data_dir);
+    }
+    if (!writable && startup_hook)
+        startup_hook->Run(MigrationTestHook::Point::kBeforeReadOnlyTableInventory, {});
     OpenExistingTables();
+    if (managed || bootstrap_group) {
+        if (!fenced_.empty()) throw std::runtime_error("replication genesis has a fenced table");
+        if (!tables_.empty() && !commit_owner_context_)
+            throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
+        if (!managed) {
+            ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
+            ActivateReplicationGroup(config_.data_dir, directory, *process_lock_);
+            directory = read_directory();
+        } else if (requested_membership && !group_decision && !directory.replication_membership) {
+            ValidateReplicationSeed(config_.data_dir, directory, *requested_membership);
+        }
+        auto admitted = AdmitReplicationMembership(
+            config_.data_dir, directory, requested_membership, group_decision, config_.replication_startup_fetch);
+        config_.replication_startup_fetch = {};
+        resources_->replication_genesis_ = std::move(admitted.inventory);
+        replication_group_ = std::make_unique<ReplicationGroup>(
+            std::move(directory.replication_membership), std::move(admitted.fetch_view));
+    }
+    if (!writable) {
+        RequireNoPendingTableSwap(config_.data_dir);
+        if (ReadTablePublicationGeneration(config_.data_dir) != publication_generation)
+            throw std::runtime_error("table directory publication changed during read-only startup");
+        if (const auto live = ReadDataDirManifest(config_.data_dir);
+            live && (live->features.incompat & kFeatureQuorumFailover) != 0U)
+            throw std::runtime_error("managed replication requires the exclusive writer lock");
+    }
 
     LogMessage(
         LogLevel::kInfo,
@@ -1134,9 +1659,34 @@ TableCatalog::TableCatalog(CatalogConfig config)
             {"max_loaded_chunks", std::to_string(resources_->max_loaded_chunks())},
             {"max_open_wal_streams", std::to_string(resources_->max_open_wal_streams())},
         });
+    StartExpiryTicker();
+    if (config_.access_mode == AccessMode::kReadWrite) {
+        // Refuses writes from the start when the disk is already nearly full.
+        SampleDisk();
+        disk_sampler_ = std::jthread([this](std::stop_token stop) { RunDiskSampler(std::move(stop)); });
+    }
+    if (config_.wal_archive.enabled()) {
+        archiver_ = std::make_unique<WalArchiver>(*this, config_.wal_archive);
+        archiver_->Start();
+    }
 }
 
 TableCatalog::~TableCatalog() {
+    table_stats_sampler_.request_stop();
+    if (table_stats_sampler_.joinable()) table_stats_sampler_.join();
+    // The sampler reads the tables; it stops before they close.
+    disk_sampler_.request_stop();
+    if (disk_sampler_.joinable()) disk_sampler_.join();
+    StopExpiryTicker();
+    if (archiver_) {
+        // An already queued expiry sweep can still publish WAL after the
+        // ticker stops. Drain those jobs before taking the final archive cut.
+        {
+            std::shared_lock lock(tables_mutex_);
+            for (const auto& [_, table] : tables_) table->StopExpiry();
+        }
+        archiver_->Stop(/*final_pass=*/true);
+    }
     // Close every store while the writer lock is still held.
     std::map<std::string, std::shared_ptr<Table>, std::less<>> tables;
     {
@@ -1150,6 +1700,7 @@ TableCatalog::~TableCatalog() {
         table->EndExclusive(nullptr, options);
     }
     process_lock_.reset();
+    shared_process_lock_.reset();
 }
 
 std::filesystem::path TableCatalog::TablesDir() const {
@@ -1164,60 +1715,59 @@ std::filesystem::path TableCatalog::DroppedDir() const {
     return config_.data_dir / std::string(kDroppedDirName);
 }
 
+void TableCatalog::SyncCatalogNamespace() const {
+    SyncDirectoryPath(TablesDir());
+    (void)SyncDirectoryPathIfPresent(StagingDir());
+    (void)SyncDirectoryPathIfPresent(DroppedDir());
+}
+
+std::shared_lock<BackupMaintenanceGate> TableCatalog::LockTopologyShared(std::stop_token cancelled) {
+    if (!topology_gate_.lock_shared(cancelled)) {
+        CheckStatementCancellation();
+        throw std::runtime_error("catalog topology admission cancelled");
+    }
+    return std::shared_lock(topology_gate_, std::adopt_lock);
+}
+
 void TableCatalog::OpenDataDirManifest() {
     const auto& data_dir = config_.data_dir;
-    const auto path = DataDirManifestPath(data_dir);
     auto manifest = ReadDataDirManifest(data_dir);
-    if (!manifest.has_value()) {
-        if (const auto entry = FindDataDirEntry(data_dir)) {
-            ThrowUnconvertedDataDir(data_dir, *entry);
-        }
+    const auto pending = CommitOwnerBootstrap::ReadPending(data_dir);
+    if (!manifest.has_value() || pending) {
         if (config_.access_mode == AccessMode::kReadOnly) {
             throw std::runtime_error(
                 "data directory " + data_dir.string() + " has no " +
                 std::string(kDataDirManifestFileName) +
                 "; read-only mode opens only an initialized data directory");
         }
-        CleanupAtomicTmpArtifacts(path);
-        const DataDirManifest created{
-            .features = kKnownFeatures,
-            .data_dir_id = NewStoreId(),
-            .options = {},
-        };
-        if (PublishNewFile(
-                path,
-                SerializeDataDirManifest(created),
-                "CHUNKDB_FAILPOINT_CRASH_DATA_DIR_MANIFEST_BEFORE_PUBLISH_ONCE",
-                "CHUNKDB_FAILPOINT_CRASH_DATA_DIR_MANIFEST_AFTER_PUBLISH_ONCE")) {
-            LogMessage(
-                LogLevel::kInfo,
-                LogComponent::kStore,
-                "created data directory manifest",
-                {
-                    {"path", path.string()},
-                    {"data_dir_id", StoreIdHex(created.data_dir_id)},
-                });
-            return;
+        std::unique_ptr<ProcessLock> bootstrap;
+        const auto* owner = process_lock_.get();
+        if (!owner) {
+            try {
+                bootstrap = std::make_unique<ProcessLock>(data_dir);
+                owner = bootstrap.get();
+            } catch (const std::runtime_error&) {
+                // Another writer holds the lock while it creates the directory:
+                // open what it published, as an initialization that lost the
+                // race did before owners existed.
+                manifest = ReadDataDirManifest(data_dir);
+                if (!manifest || CommitOwnerBootstrap::ReadPending(data_dir)) throw;
+            }
         }
-        // Published by another process first (only possible without the
-        // writer lock); open what it created.
-        manifest = ReadDataDirManifest(data_dir);
-        if (!manifest.has_value()) {
-            throw std::runtime_error(
-                "data directory manifest " + path.string() +
-                " disappeared while the data directory was being initialized");
+        if (owner) {
+            RequireNotBackupDirectory(data_dir, config_.access_mode);
+            manifest = CommitOwnerBootstrap::InitializeDirectory(data_dir, *owner);
         }
     }
+    // Offline restore publishes the catalog manifest after the other entries.
+    // Read-only and unlocked opens check the guard after observing that manifest.
+    if (!process_lock_) RequireNotBackupDirectory(data_dir, config_.access_mode);
     try {
         RequireOpenableFeatures(manifest->features, config_.access_mode);
     } catch (const std::exception& e) {
         throw std::runtime_error("data directory " + data_dir.string() + ": " + e.what());
     }
     version_floor_ = DataDirVersionFloor(*manifest);
-    if (config_.access_mode != AccessMode::kReadOnly) {
-        // A crash while TABLEDROP raised the version floor leaves a temp file.
-        CleanupAtomicTmpArtifacts(path);
-    }
 }
 
 void TableCatalog::RaiseVersionFloor(std::uint64_t floor) {
@@ -1244,7 +1794,38 @@ void TableCatalog::RaiseVersionFloor(std::uint64_t floor) {
     version_floor_ = floor;
 }
 
+void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, bool* uncertain) {
+    if (uncertain) *uncertain = false;
+    auto manifest = ReadOpenableManifest(dir);
+    // APPLY and follower reads use the primary's revision space.
+    if (manifest.follower) return;
+    ChunkStore::RequireWritableNameFloor(std::max(version_floor_, manifest.name_floor));
+    if (version_floor_ <= manifest.name_floor) {
+        return;
+    }
+    manifest.name_floor = version_floor_;
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_NAME_FLOOR_WRITE_FAIL_ONCE")) {
+        throw std::runtime_error("injected name floor write failure");
+    }
+    bool replaced = false;
+    try {
+        AtomicWrite(
+            StoreManifestPath(dir),
+            SerializeStoreManifest(manifest),
+            /*fsync_file=*/true,
+            /*fsync_directory=*/true,
+            &replaced,
+            /*after_rename_failpoint=*/nullptr,
+            /*enable_generic_failpoints=*/false);
+    } catch (const std::exception&) {
+        if (uncertain) *uncertain = replaced;
+        throw;
+    }
+}
+
 void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
+    // Without exclusive ownership, another process may still be using staging.
+    if (!process_lock_) return;
     // Operation directories are named `<table>.<suffix>`; table names hold no dot.
     const std::string prefix = table.empty() ? std::string{} : std::string(table) + ".";
     for (const auto& dir : {StagingDir(), DroppedDir()}) {
@@ -1254,7 +1835,9 @@ void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
         const std::filesystem::directory_iterator end;
         std::vector<std::filesystem::path> leftovers;
         for (; !ec && it != end; it.increment(ec)) {
-            if (it->path().filename().string().starts_with(prefix)) leftovers.push_back(it->path());
+            const auto name = it->path().filename().string();
+            if (dir == StagingDir() && active_staging_.contains(name)) continue;
+            if (name.starts_with(prefix)) leftovers.push_back(it->path());
         }
         if (ec) {
             throw std::runtime_error("cannot list " + dir.string() + ": " + ec.message());
@@ -1275,9 +1858,7 @@ void TableCatalog::RemoveInterruptedOperations(std::string_view table) {
         }
     }
     // Backups belong to no table, so recovering one table leaves their staging.
-    // Without the writer lock another process may be running a backup of
-    // this data directory, so its staging waits for a single-process start.
-    if (!table.empty() || process_lock_ == nullptr) return;
+    if (!table.empty()) return;
     const auto manifest = ReadDataDirManifest(config_.data_dir);
     if (!manifest) throw std::runtime_error("backup staging catalog manifest disappeared");
     RemoveOrphanedBackupStaging(config_.data_dir, manifest->data_dir_id);
@@ -1288,6 +1869,10 @@ struct TableCatalog::FoundTable {
     std::filesystem::path dir;
     StoreManifest manifest;
     TableOptions options;
+    // A narrowing or ADD CHECK a crash interrupted, dropped from `manifest`
+    // and published by PublishDroppedPending.
+    bool dropped_pending = false;
+    bool dropped_check = false;
 };
 
 void TableCatalog::OpenExistingTables() {
@@ -1317,40 +1902,75 @@ void TableCatalog::OpenExistingTables() {
     }
     std::sort(found.begin(), found.end());
 
-    // Every manifest is read and checked against the option flags before any
-    // table opens, so a refused start changes nothing on disk.
+    // Check the manifests for duplicate epochs and conflicting option flags
+    // before opening any table.
     std::vector<FoundTable> tables;
+    std::set<StoreId> epochs;
     std::string mismatches;
     for (const auto& [name, dir] : found) {
-        tables.push_back(ReadTableToOpen(name, dir));
-        mismatches += OptionFlagMismatches(name, tables.back().options);
+        auto table = ReadTableToOpen(name, dir);
+        const auto& epoch = table.manifest.store_id;
+        if (!epochs.insert(epoch).second)
+            throw std::runtime_error("duplicate table epoch " + StoreIdHex(epoch) + " in tables/ (table '" + name + "')");
+        try {
+            RequireCompatibleTableOptions(table.manifest.features, table.options);
+        } catch (const IncompatibleTableOptionsError& error) {
+            fenced_.emplace(name, Fenced{nullptr, kFenceTableOptions, epoch});
+            LogMessage(LogLevel::kError, LogComponent::kRecovery, "incompatible stored options; table fenced",
+                {{"table", name}, {"error", error.what()}});
+            continue;
+        }
+        mismatches += OptionFlagMismatches(name, table.options);
+        tables.push_back(std::move(table));
     }
     if (!mismatches.empty()) throw std::runtime_error(OptionMismatchMessage(mismatches));
 
-    for (auto& table : tables) tables_.emplace(table.name, OpenFoundTable(table));
+    for (const auto& table : tables) PublishDroppedPending(table);
+    for (auto& table : tables) {
+        try {
+            tables_.emplace(table.name, OpenFoundTable(table));
+        } catch (const IndexRecoveryError& error) {
+            fenced_.emplace(table.name, Fenced{nullptr, kFenceIndexLayers, table.manifest.store_id});
+            LogMessage(LogLevel::kError, LogComponent::kRecovery, "secondary index recovery failed; table fenced",
+                {{"table", table.name}, {"error", error.what()}});
+        }
+    }
 }
 
 TableCatalog::FoundTable TableCatalog::ReadTableToOpen(const std::string& name, const std::filesystem::path& dir) {
+    RequireNoPendingNativeWalConversion(dir);
     auto manifest = ReadOpenableManifest(dir);
     const TableOptions options = DecodeTableOptions(manifest.options);
+    bool dropped_pending = false;
+    bool dropped_check = false;
     if (manifest.schema.pending.has_value() && config_.access_mode == AccessMode::kReadWrite) {
-        // A narrowing a crash interrupted: the schema stays as it was.
+        // A narrowing or ADD CHECK a crash interrupted: the schema stays as
+        // it was.
+        dropped_pending = true;
+        dropped_check = manifest.schema.pending->check.has_value();
         manifest.schema = WithoutPendingNarrowing(manifest.schema);
-        AtomicWrite(
-            StoreManifestPath(dir), SerializeStoreManifest(manifest), /*fsync_file=*/true,
-            /*fsync_directory=*/true, nullptr, nullptr, /*enable_generic_failpoints=*/false);
-        LogMessage(
-            LogLevel::kWarn,
-            LogComponent::kStore,
-            "dropped a column narrowing that did not finish; the table keeps its columns",
-            {{"table", name}});
     }
     return FoundTable{
         .name = name,
         .dir = dir,
         .manifest = std::move(manifest),
         .options = options,
+        .dropped_pending = dropped_pending,
+        .dropped_check = dropped_check,
     };
+}
+
+void TableCatalog::PublishDroppedPending(const FoundTable& table) {
+    if (!table.dropped_pending) return;
+    AtomicWrite(
+        StoreManifestPath(table.dir), SerializeStoreManifest(table.manifest), /*fsync_file=*/true,
+        /*fsync_directory=*/true, nullptr, nullptr, /*enable_generic_failpoints=*/false);
+    LogMessage(
+        LogLevel::kWarn,
+        LogComponent::kStore,
+        table.dropped_check ? "dropped an ADD CHECK that did not finish; the table keeps its checks"
+                            : "dropped a column narrowing that did not finish; the table keeps its columns",
+        {{"table", table.name}});
 }
 
 std::shared_ptr<Table> TableCatalog::OpenFoundTable(FoundTable& table) {
@@ -1373,8 +1993,11 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     const std::filesystem::path& dir,
     const GeometryConfig& geometry,
     std::uint32_t geometry_fields,
-    const TableOptions& options) {
+    const TableOptions& options,
+    std::shared_ptr<const CommitOwnerContext> owner_admission,
+    std::optional<std::uint64_t> admitted_version_floor) {
     StoreConfig store_config;
+    store_config.query_limits = config_.query_limits;
     store_config.geometry = geometry;
     store_config.geometry_fields = geometry_fields;
     store_config.data_dir = dir;
@@ -1388,14 +2011,29 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.access_mode = config_.access_mode;
     store_config.background_maintenance = config_.background_maintenance;
     store_config.background_checkpoint_queue_limit = config_.background_checkpoint_queue_limit;
+    store_config.prime_relaxed_clock = config_.prime_relaxed_clock;
+    store_config.measure_io_phases = config_.measure_io_phases;
+    store_config.background_relaxed_checkpoints = config_.background_relaxed_checkpoints;
     store_config.txn_history_bytes = config_.txn_history_bytes;
     store_config.slot_max_bytes = options.slot_max_bytes.value_or(config_.slot_max_bytes);
     store_config.slot_sync_interval = config_.slot_sync_interval;
+    store_config.slot_sync_interval_explicit = config_.slot_sync_interval_explicit;
+    store_config.wal_archive = config_.wal_archive.enabled();
+    store_config.measure_wal_durability = config_.measure_wal_durability;
+    store_config.shared_durability_segment_bytes = config_.shared_durability_segment_bytes;
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
-    store_config.initial_version_floor = version_floor_;
+    store_config.bootstrap_process_lock = process_lock_.get();
+    store_config.initial_version_floor = admitted_version_floor ? *admitted_version_floor : version_floor_;
+    store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
+        (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);
     try {
-        return std::make_shared<ChunkStore>(std::move(store_config));
+        auto store = std::make_shared<ChunkStore>(std::move(store_config));
+        if (const auto floor = archive_time_floor_ms_.load(std::memory_order_acquire); floor != 0U)
+            store->last_commit_time_ms_.store(floor, std::memory_order_relaxed);
+        return store;
+    } catch (const IndexRecoveryError& error) {
+        throw IndexRecoveryError("table '" + name + "': " + error.what());
     } catch (const std::exception& e) {
         throw std::runtime_error("table '" + name + "': " + e.what());
     }
@@ -1444,6 +2082,30 @@ std::shared_ptr<Table> TableCatalog::Find(std::string_view name) const {
     return it != tables_.end() ? it->second : nullptr;
 }
 
+std::shared_ptr<Table> TableCatalog::FindByEpoch(const StoreId& epoch) const {
+    std::shared_lock lock(tables_mutex_);
+    for (const auto& [_, table] : tables_)
+        if (table->store_id() == epoch) return table;
+    for (const auto& [_, fenced] : fenced_)
+        if (fenced.epoch == epoch) return fenced.table;
+    return nullptr;
+}
+
+void TableCatalog::RequireUnusedEpoch(const StoreId& epoch, std::string_view except) const {
+    std::shared_lock lock(tables_mutex_);
+    const auto matches = [&](const auto& entry, const auto& id) {
+        return entry.first != except && id == epoch;
+    };
+    const bool served = std::any_of(tables_.begin(), tables_.end(), [&](const auto& entry) {
+        return matches(entry, entry.second->store_id());
+    });
+    if (served || opening_promotion_epochs_.contains(epoch) || std::any_of(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
+            return matches(entry, entry.second.epoch) || matches(entry, entry.second.pending_epoch);
+        }))
+        throw TableArgumentError("epoch_in_use", "epoch " + StoreIdHex(epoch) +
+            " is already the epoch of a table of this server; a follower and its primary are on different servers");
+}
+
 std::vector<TableInfo> TableCatalog::List() const {
     std::vector<std::shared_ptr<Table>> tables;
     {
@@ -1461,9 +2123,56 @@ std::vector<TableInfo> TableCatalog::List() const {
     return infos;
 }
 
+std::vector<CatalogTableView> TableCatalog::CatalogTables(std::span<const std::string> names, bool all) const {
+    std::shared_lock lock(tables_mutex_);
+    std::vector<CatalogTableView> view;
+    const auto add_fence = [&](const auto& name, const Fenced& fence) {
+        const bool known = fence.table && fence.epoch == fence.table->store_id();
+        view.push_back({.name = name, .table = known ? fence.table : nullptr, .fenced = true,
+            .catalog_uncertain = fence.reason == kFenceIndexManifest});
+    };
+    if (all) {
+        view.reserve(tables_.size() + fenced_.size());
+        for (const auto& [name, table] : tables_) view.push_back({.name = name, .table = table});
+        for (const auto& [name, fence] : fenced_)
+            if (!tables_.contains(name)) add_fence(name, fence);
+    } else {
+        view.reserve(names.size());
+        for (const auto& name : names) {
+            if (const auto at = tables_.find(name); at != tables_.end()) view.push_back({.name = name, .table = at->second});
+            else if (const auto fence = fenced_.find(name); fence != fenced_.end()) add_fence(name, fence->second);
+        }
+    }
+    lock.unlock();
+    for (auto& entry : view)
+        if (!entry.fenced) entry.fenced = entry.table->FenceReason() != nullptr;
+    return view;
+}
+
 std::size_t TableCatalog::TableCount() const {
     std::shared_lock lock(tables_mutex_);
     return tables_.size();
+}
+
+std::string TableCatalog::FencedMessage(std::string_view table, std::string_view reason) {
+    return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
+           "; run RECOVER TABLE " + std::string(table);
+}
+
+std::string_view TableCatalog::ReplicationRole() const {
+    if (replication_group_) return "unknown";
+    std::shared_lock lock(tables_mutex_);
+    if (!fenced_.empty() || migration_health_->failed.load(std::memory_order_acquire)) return "unknown";
+    bool follower = false, primary = false;
+    for (const auto& [_, table] : tables_) {
+        const auto state = table->state_.load(std::memory_order_seq_cst);
+        if (state == Table::State::kFailed || state == Table::State::kGone ||
+            table->feed_cleanup_failed_.load(std::memory_order_acquire))
+            return "unknown";
+        if (table->follower()) follower = true;
+        else primary = true;
+    }
+    return follower ? (primary ? "mixed" : "follower") : "primary";
 }
 
 std::shared_ptr<Table> TableCatalog::Require(std::string_view name) const {
@@ -1478,7 +2187,7 @@ void TableCatalog::ThrowIfFenced(std::string_view name) const {
     if (const auto it = fenced_.find(name); it != fenced_.end()) throw TableFencedError(FencedMessage(name, it->second.reason));
 }
 
-std::vector<TableFence> TableCatalog::Fences() const {
+std::vector<TableFence> TableCatalog::Fences(std::optional<std::uint64_t> expiry_now_ms) const {
     std::vector<std::pair<std::string, Fenced>> candidates;
     {
         std::shared_lock lock(tables_mutex_);
@@ -1494,6 +2203,9 @@ std::vector<TableFence> TableCatalog::Fences() const {
             .table = name,
             .reason = reason,
             .info = fenced.table ? std::optional<TableInfo>(fenced.table->Info()) : std::nullopt,
+            .expiry = expiry_now_ms && fenced.reason != nullptr && fenced.table
+                ? fenced.table->Expiry(*expiry_now_ms) : std::nullopt,
+            .catalog_uncertain = reason == kFenceIndexManifest,
         });
     }
     return fences;
@@ -1513,12 +2225,24 @@ std::optional<TableFence> TableCatalog::Fence(std::string_view name) const {
         .table = std::string(name),
         .reason = reason,
         .info = fenced.table ? std::optional<TableInfo>(fenced.table->Info()) : std::nullopt,
+        .catalog_uncertain = reason == kFenceIndexManifest,
     };
 }
 
-TableCatalog::FenceNode TableCatalog::PrepareFence(std::shared_ptr<Table> table, const std::string& name, const char* reason) {
+bool TableCatalog::CatalogTopologyUnresolved() const {
+    if (migration_health_->failed.load(std::memory_order_acquire)) return true;
+    std::shared_lock lock(tables_mutex_);
+    return std::any_of(fenced_.begin(), fenced_.end(), [](const auto& entry) {
+        return entry.second.topology_unresolved;
+    });
+}
+
+TableCatalog::FenceNode TableCatalog::PrepareFence(
+    std::shared_ptr<Table> table, const std::string& name, const char* reason, std::optional<StoreId> epoch) {
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_FENCE_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
     std::map<std::string, Fenced, std::less<>> one;
-    one.emplace(name, Fenced{std::move(table), reason});
+    if (table) epoch = table->store_id();
+    one.emplace(name, Fenced{std::move(table), reason, epoch});
     return one.extract(one.begin());
 }
 
@@ -1531,12 +2255,13 @@ void TableCatalog::FenceTable(Table& table, const TableOptions& options, FenceNo
         auto inserted = fenced_.insert(std::move(fence));
         if (!inserted.inserted) inserted.position->second = std::move(inserted.node.mapped());
     }
-    table.ended_.store(kWatchFenced, std::memory_order_release);
+    table.watch_end_cause_.store(FeedEndCause::kFenced, std::memory_order_release);
     table.EndExclusive(nullptr, options);
 }
 
 void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled) {
     RequireWritable("RECOVER TABLE");
+    auto topology = LockTopologyShared(cancelled);
     RequireValidTableName(name);
     const std::string table_name(name);
     const auto not_fenced = [&] { return std::invalid_argument("table '" + table_name + "' is not fenced"); };
@@ -1559,16 +2284,17 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     if (table && table->ServesUnfenced()) throw not_fenced();
     // The admission of table DDL: no command runs on the table from here on.
     // Closing admission, which a table whose feed cleanup failed also gives.
-    std::unique_lock<std::mutex> ddl;
+    std::unique_lock<Table::DdlMutex> ddl;
     std::shared_ptr<ChunkStore> store;
     TableOptions options;
     if (table) {
         ddl = std::unique_lock(table->ddl_mutex_);
         options = table->Info().options;
-        store = table->BeginExclusive(/*closing=*/true);
+        store = table->BeginExclusive(/*closing=*/true, cancelled);
     }
     ScopeExit serving([&] { table->EndExclusive(std::move(store), options); });
     if (!store) serving.Dismiss();
+    CheckStatementCancellation();
     std::lock_guard operations(operations_mutex_);
     if (migration_health_->failed.load(std::memory_order_acquire)) {
         // A pending migration decision fences the whole catalog; only a
@@ -1576,16 +2302,24 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         if (store) {
             serving.Dismiss();
             store.reset();
-            RetireTable(*table, options);
+            RetireTable(*table, options, FeedEndCause::kMigrationRecovery);
         }
         migration_health_->Check();
     }
     const char* reason = nullptr;
+    std::optional<StoreId> fenced_epoch;
+    std::optional<StoreId> pending_epoch;
+    bool topology_unresolved = false;
     {
         std::shared_lock lock(tables_mutex_);
         const auto served = tables_.find(name);
         const auto fenced = fenced_.find(name);
-        if (fenced != fenced_.end() && fenced->second.table == table) reason = fenced->second.reason;
+        if (fenced != fenced_.end() && fenced->second.table == table) {
+            reason = fenced->second.reason;
+            fenced_epoch = fenced->second.epoch;
+            pending_epoch = fenced->second.pending_epoch;
+            topology_unresolved = fenced->second.topology_unresolved;
+        }
         // Another recovery finished first, or the name serves a new table.
         else if (served != tables_.end() && served->second != table) throw not_fenced();
         else if (served == tables_.end() || !store) throw TableNotFoundError("table '" + table_name + "' does not exist");
@@ -1597,12 +2331,26 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         if (reason == nullptr) throw not_fenced();
     }
     const auto dir = TablesDir() / table_name;
+    const bool recovering_swap = reason == kFenceSwapPending;
     // Refuse what opening would refuse while a fail-closed store still
     // serves reads.
-    if (IsDirectory(dir)) RequireRecoverableOptions(table_name, ReadOpenableManifest(dir));
+    if (!recovering_swap) {
+        fenced_epoch.reset();
+        if (IsDirectory(dir)) {
+            const auto manifest = ReadOpenableManifest(dir);
+            RequireRecoverableOptions(table_name, manifest);
+            RequireUnusedEpoch(manifest.store_id, table_name);
+            fenced_epoch = manifest.store_id;
+        }
+    }
     // Made now, so that neither fencing again nor publishing allocates.
-    auto fence = PrepareFence(table, table_name, kFenceRecovery);
+    const auto recovery_reason = recovering_swap || reason == kFenceIndexManifest ? reason : kFenceRecovery;
+    auto fence = PrepareFence(table, table_name, recovery_reason);
+    fence.mapped().epoch = fenced_epoch;
+    fence.mapped().pending_epoch = pending_epoch;
+    fence.mapped().topology_unresolved = topology_unresolved;
     auto entry = PrepareServed(table_name);
+    EnterStatementDecision();
     serving.Dismiss();
     // Closed as a server shutdown closes it.
     store.reset();
@@ -1614,17 +2362,40 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
         // What opening the catalog does, for this table only. A pending
         // migration decision cannot be left at this point: it fences the
         // catalog until the restart that completes it.
+        if (recovering_swap) RecoverFencedTableSwap(config_.data_dir, name);
+        if (topology_unresolved) SyncCatalogNamespace();
+        if (reason == kFenceIndexManifest) SyncDirectoryPath(dir);
         RemoveInterruptedOperations(table_name);
-        if (IsDirectory(dir)) {
+        if (recovering_swap || IsDirectory(dir)) {
             auto found = ReadTableToOpen(table_name, dir);
             RequireRecoverableOptions(table_name, found.manifest);
+            if (recovering_swap && fenced_epoch != found.manifest.store_id) {
+                // The guarded exchange has settled. The two fences reserved
+                // the original epochs until their names could be confirmed.
+                std::unique_lock lock(tables_mutex_);
+                const auto peer = std::find_if(fenced_.begin(), fenced_.end(), [&](const auto& entry) {
+                    return entry.first != name && entry.second.reason == kFenceSwapPending &&
+                        entry.second.epoch == found.manifest.store_id;
+                });
+                if (peer != fenced_.end()) {
+                    auto& current = fenced_.find(name)->second;
+                    std::swap(current.epoch, peer->second.epoch);
+                    fence.mapped().epoch = current.epoch;
+                }
+            }
+            if (recovering_swap) {
+                RequireUnusedEpoch(found.manifest.store_id, table_name);
+                fence.mapped().epoch = found.manifest.store_id;
+                fence.mapped().pending_epoch.reset();
+            }
+            PublishDroppedPending(found);
             recovered = OpenFoundTable(found);
         }
     } catch (const std::exception& error) {
         if (table) FenceTable(*table, options, std::move(fence));
         else {
             std::unique_lock lock(tables_mutex_);
-            if (const auto it = fenced_.find(name); it != fenced_.end()) it->second.reason = kFenceRecovery;
+            if (const auto it = fenced_.find(name); it != fenced_.end()) it->second.reason = recovery_reason;
         }
         LogMessage(
             LogLevel::kError,
@@ -1647,7 +2418,7 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     // Connections holding the old table find the recovered one; its watches
     // end and resume on it.
     if (table) {
-        table->ended_.store(kWatchRecovered, std::memory_order_release);
+        table->watch_end_cause_.store(FeedEndCause::kRecovered, std::memory_order_release);
         table->EndExclusive(nullptr, options);
     }
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "table recovered", {{"table", table_name}});
@@ -1673,8 +2444,23 @@ StoreManifest TableCatalog::ReadOpenableManifest(const std::filesystem::path& di
     return std::move(*manifest);
 }
 
+FeatureFlags TableCatalog::NewTableFeatures(FeatureFlags directory_features, const TableOptions& options,
+    bool follower) const {
+    auto features = TableScopedFeatures(directory_features);
+    if (config_.shared_durability_log_for_new_tables && !follower && !config_.wal_archive.enabled() &&
+        !config_.allow_multiple_processes && options.durability_mode == DurabilityMode::kFsyncWal)
+        features.incompat |= kFeatureSharedDurabilityLog;
+    return features;
+}
+
 void TableCatalog::RequireRecoverableOptions(const std::string& name, const StoreManifest& manifest) const {
-    const auto mismatches = OptionFlagMismatches(name, DecodeTableOptions(manifest.options));
+    const auto options = DecodeTableOptions(manifest.options);
+    RequireCompatibleTableOptions(manifest.features, options);
+    RequireRecoverableOptions(name, options);
+}
+
+void TableCatalog::RequireRecoverableOptions(const std::string& name, const TableOptions& options) const {
+    const auto mismatches = OptionFlagMismatches(name, options);
     if (mismatches.empty()) return;
     // The flags belong to the server process: only a restart changes them.
     throw std::invalid_argument(
@@ -1694,9 +2480,15 @@ std::shared_ptr<Table> TableCatalog::Create(
 std::shared_ptr<Table> TableCatalog::Create(
     std::string_view name, const std::function<TableDefinition()>& definition,
     bool if_not_exists) {
+    auto topology = LockTopologyShared(StatementStopToken());
+    return CreateAdmitted(name, definition, if_not_exists);
+}
+
+std::shared_ptr<Table> TableCatalog::CreateAdmitted(
+    std::string_view name, const std::function<TableDefinition()>& definition, bool if_not_exists) {
     RequireWritable("CREATE TABLE");
-    std::shared_lock metadata(feature_metadata_gate_);
-    RequireValidTableName(name);
+    auto metadata = LockFeatureMetadataShared();
+    RequireNewTableName(name);
     const std::string table_name(name);
     std::lock_guard operations(operations_mutex_);
     migration_health_->Check();
@@ -1716,9 +2508,21 @@ std::shared_ptr<Table> TableCatalog::Create(
                                                            Geometry(geometry, table_schema);
     RequireValidTableOptions(options);
     if (existing != nullptr) {
-        throw TableExistsError("table '" + table_name + "' already exists");
+        throw TableExistsError("table '" + table_name + "' already exists; use another name, CREATE TABLE IF NOT EXISTS, or DROP TABLE " + table_name + " first");
     }
+    // One table of an epoch per data directory: APPLY finds a follower by it.
+    const auto epoch = prepared.follower_epoch ? *prepared.follower_epoch : NewStoreId();
+    RequireUnusedEpoch(epoch);
+    const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
+    if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
+    const auto features = NewTableFeatures(directory_manifest->features, options, prepared.follower_epoch.has_value());
+    if (prepared.follower_epoch) RequireFeature(features, *FindFeature("feed_slots"));
     const auto target = TablesDir() / table_name;
+    // Made now, so that neither serving the table nor fencing it after a
+    // failed undo allocates once it is in tables/.
+    auto entry = PrepareServed(table_name);
+    auto undo_fence = PrepareFence(nullptr, table_name, kFenceCreate, epoch);
+    undo_fence.mapped().topology_unresolved = true;
 
     // Build the complete table under a private name, then publish it with
     // one rename: a crash leaves the staging directory (removed at the next
@@ -1726,23 +2530,29 @@ std::shared_ptr<Table> TableCatalog::Create(
     EnsureDirectoryPathExists(StagingDir(), /*durable_sync=*/true);
     const auto staging = StagingDir() / UniqueOperationName(table_name);
     if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("table staging directory already exists");
-    const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
-    if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
     const StoreManifest manifest{
-        .features = TableScopedFeatures(directory_manifest->features),
+        .features = features,
         .geometry = geometry,
-        .store_id = NewStoreId(),
+        .store_id = epoch,
         .options = EncodeTableOptions(options),
         .schema = table_schema,
+        .follower = prepared.follower_epoch ? std::optional<std::uint64_t>(0U) : std::nullopt,
         .chunk_schema = table_geometry.chunk_schema(),
+        .commit_owner = directory_manifest->commit_owner,
     };
+    std::shared_ptr<const CommitOwnerContext> owner_admission;
     try {
+        if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U)
+            InitializeSharedDurabilityLog(staging, epoch, geometry.dims, !options.max_disk_bytes,
+                config_.shared_durability_segment_bytes);
         if (!ChunkCoordinateIndex::InitializeEmpty(staging, table_geometry, manifest.store_id))
             throw std::runtime_error("coordinate inventory appeared in table staging");
         if (!PublishNewFile(StoreManifestPath(staging), SerializeStoreManifest(manifest))) {
             throw std::runtime_error("table manifest appeared in " + staging.string());
         }
+        if (commit_owner_context_) owner_admission = commit_owner_context_->ForStagedTable(staging.filename().string(), manifest.store_id);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_BEFORE_PUBLISH_ONCE");
+        EnterStatementDecision();
         const auto moved = MoveDirectoryNoReplace(staging, target);
         if (moved == std::errc::file_exists) {
             throw TableExistsError(
@@ -1764,56 +2574,78 @@ std::shared_ptr<Table> TableCatalog::Create(
     // opened, take it back out, so the name is not left with a table this
     // server does not serve; the command then fails.
     std::shared_ptr<ChunkStore> store;
+    std::shared_ptr<Table> table;
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_CREATE_SYNC_FAIL_ONCE")) {
             throw std::runtime_error("injected directory sync failure after publishing a table");
         }
         SyncDirectoryPath(TablesDir());
         SyncDirectoryPath(StagingDir());
-        store = OpenStore(table_name, target, geometry, kAllGeometryFields, options);
+        store = OpenStore(table_name, target, geometry, kAllGeometryFields, options, std::move(owner_admission));
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_CREATE_SERVE_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
+        Geometry opened_geometry = store->geometry();
+        table = std::shared_ptr<Table>(new Table(
+            table_name, target, manifest.store_id, std::move(opened_geometry), options, std::move(store), config_.feed_buffer_bytes, migration_health_, config_.feed_linger));
     } catch (const std::exception& e) {
-        LogMessage(
-            LogLevel::kError,
-            LogComponent::kStore,
-            "created table cannot be made durable or opened; removing it",
-            {{"table", table_name}, {"error", e.what()}});
+        // The store closes before its directory moves.
+        store.reset();
+        // The table leaves tables/, or its name is fenced, before anything is
+        // logged: a log line allocates, and its failure must not leave a
+        // table this server neither serves nor fences.
+        bool removed = false;
         try {
             if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_CREATE_UNDO_FAIL_ONCE"))
                 throw std::runtime_error("injected failure removing a created table");
             MoveToDropped(target, table_name);
+            removed = true;
         } catch (const std::exception& undo_error) {
+            {
+                std::unique_lock lock(tables_mutex_);
+                fenced_.insert(std::move(undo_fence));
+            }
             LogMessage(
                 LogLevel::kError,
                 LogComponent::kStore,
-                "created table could not be removed again; it is fenced until RECOVER TABLE or a restart opens it",
-                {{"table", table_name}, {"error", undo_error.what()}});
-            std::unique_lock lock(tables_mutex_);
-            fenced_.insert(PrepareFence(nullptr, table_name, kFenceCreate));
+                "created table cannot be made durable or opened and could not be removed again; it is fenced until "
+                "RECOVER TABLE or a restart opens it",
+                {{"table", table_name}, {"error", e.what()}, {"undo_error", undo_error.what()}});
+        }
+        if (removed) {
+            LogMessage(
+                LogLevel::kError,
+                LogComponent::kStore,
+                "created table cannot be made durable or opened; it was removed",
+                {{"table", table_name}, {"error", e.what()}});
         }
         throw;
     }
-    Geometry opened_geometry = store->geometry();
-    auto table = std::shared_ptr<Table>(new Table(
-        table_name, target, manifest.store_id, std::move(opened_geometry), options, std::move(store), config_.feed_buffer_bytes, migration_health_, config_.feed_linger));
     {
+        // A node insert does not allocate.
         std::unique_lock lock(tables_mutex_);
-        tables_.emplace(table_name, table);
+        entry.mapped() = table;
+        tables_.insert(std::move(entry));
     }
-    LogMessage(
-        LogLevel::kInfo,
-        LogComponent::kStore,
-        "table created",
-        {
-            {"table", table_name},
-            {"store_id", StoreIdHex(manifest.store_id)},
-            {"geometry", DescribeGeometry(geometry)},
-        });
+    try {
+        LogMessage(
+            LogLevel::kInfo,
+            LogComponent::kStore,
+            "table created",
+            {
+                {"table", table_name},
+                {"store_id", StoreIdHex(manifest.store_id)},
+                {"geometry", DescribeGeometry(geometry)},
+            });
+    } catch (...) {
+        // Logging is best-effort; the table is created and served.
+    }
     return table;
 }
 
-void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::string& name) {
+void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::string& name, const std::string& operation,
+    bool remove_tree) {
     EnsureDirectoryPathExists(DroppedDir(), /*durable_sync=*/true);
-    const auto dropped = DroppedDir() / UniqueOperationName(name);
+    const auto dropped = DroppedDir() / (operation.empty() ? UniqueOperationName(name) : operation);
+    EnterStatementDecision();
     const auto moved = MoveDirectoryNoReplace(dir, dropped);
     if (moved) {
         throw std::runtime_error(
@@ -1822,9 +2654,112 @@ void TableCatalog::MoveToDropped(const std::filesystem::path& dir, const std::st
     }
     // The rename is the commit point of a drop.
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_RENAME_ONCE");
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_SYNC_FAIL_ONCE"))
+        throw std::runtime_error("injected directory sync failure after dropping a table");
     SyncDirectoryPath(TablesDir());
     SyncDirectoryPath(DroppedDir());
-    RemoveDroppedTree(dropped);
+    if (remove_tree) RemoveDroppedTree(dropped);
+}
+
+struct TableCatalog::GrantJournal {
+    explicit GrantJournal(UserRegistry* registry) noexcept : users(registry), wakes(registry) {}
+    UserRegistry* users;
+    // Declared before `lock`: runs the users' OnChange once it is released.
+    UserRegistry::Wakes wakes;
+    std::unique_lock<StatementMutex> lock;
+    MigrationJournal journal;
+    Users next;
+    UserPublication publication;
+};
+
+std::shared_ptr<TableCatalog::GrantJournal> TableCatalog::PrepareGrantJournal(UserRegistry* users, const Table& table,
+    bool rename, const std::string& operation, const std::function<bool(Users&)>& change) {
+    std::shared_ptr<GrantJournal> prepared;
+    if (users) {
+        if (!std::filesystem::equivalent(users->data_dir_, config_.data_dir))
+            throw std::invalid_argument("the users belong to another data directory");
+        prepared = std::make_shared<GrantJournal>(users);
+        // As MIGRATE, keep the registry locked until publication or refusal.
+        prepared->lock = std::unique_lock(users->mutex_);
+        if (users->migration_health_) users->migration_health_->Check();
+        users->ConfirmPublication();
+        users->migration_health_ = migration_health_;
+    }
+    // The on-disk grants still follow their tables while authentication is disabled.
+    auto before = ReadUsersFileImage(config_.data_dir);
+    if (!before) return nullptr;
+    auto next = DecodeUsers(*before);
+    if (users && users->users_ != next)
+        users->CommitPublication(next, users->PreparePublication(std::make_shared<const Users>(next)), prepared->wakes);
+    if (!change(next)) return nullptr;
+    if (config_.allow_multiple_processes)
+        throw std::invalid_argument("changing table grants requires a single-process catalog");
+    if (!prepared) prepared = std::make_shared<GrantJournal>(nullptr);
+    const auto root = ReadDataDirManifest(config_.data_dir);
+    if (!root) throw std::runtime_error("data directory manifest disappeared");
+    auto& journal = prepared->journal;
+    journal.catalog_operation = true;
+    journal.data_dir_id = root->data_dir_id;
+    journal.directory_action = rename ? MigrationDirectoryAction::kRename : MigrationDirectoryAction::kDrop;
+    journal.table = table.name_;
+    journal.table_id = table.store_id_;
+    journal.operation_name = operation;
+    journal.files.push_back({std::string(kUsersFileName), std::move(before), EncodeUsers(next)});
+    if (users) {
+        // Built before the move, so publishing the users cannot fail after it.
+        prepared->publication = users->PreparePublication(std::make_shared<const Users>(next));
+        prepared->next = std::move(next);
+    }
+    return prepared;
+}
+
+void TableCatalog::WriteGrantJournal(GrantJournal& prepared) {
+    ValidateMigrationJournal(config_.data_dir, prepared.journal);
+    bool published = false;
+    try {
+        WriteMigrationJournal(config_.data_dir, prepared.journal, &published);
+        if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
+            hook->Run(MigrationTestHook::Point::kPrepared, prepared.journal.table);
+    } catch (const std::exception&) {
+        if (published) DiscardGrantJournal(prepared);
+        throw;
+    }
+}
+
+void TableCatalog::DiscardGrantJournal(GrantJournal& prepared) noexcept {
+    try {
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CATALOG_JOURNAL_DISCARD_FAIL_ONCE"))
+            throw std::runtime_error("injected failure removing a grant journal");
+        DiscardCatalogOperation(config_.data_dir);
+    } catch (const std::exception& error) {
+        // A journal left behind would be taken for the next decision: the
+        // catalog refuses statements until the restart that removes it.
+        migration_health_->failed.store(true, std::memory_order_release);
+        try {
+            LogMessage(LogLevel::kError, LogComponent::kStore,
+                "the grant journal of a table that kept its name could not be removed; the catalog refuses statements "
+                "until a restart removes it",
+                {{"table", prepared.journal.table}, {"error", error.what()}});
+        } catch (...) {
+        }
+    }
+}
+
+void TableCatalog::CompleteGrantJournal(GrantJournal& prepared) {
+    // The move is durable and the journal holds the change: memory follows
+    // it now, so no statement sees the grants of the old name again.
+    if (prepared.users)
+        prepared.users->CommitPublication(std::move(prepared.next), std::move(prepared.publication), prepared.wakes);
+    try {
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CATALOG_GRANTS_WRITE_FAIL_ONCE"))
+            throw std::runtime_error("injected failure writing the grants of a dropped or renamed table");
+        CompleteMigrationJournal(config_.data_dir, prepared.journal);
+    } catch (...) {
+        // As after a decided migration: until a restart completes the journal,
+        // the catalog refuses statements.
+        migration_health_->failed.store(true, std::memory_order_release);
+        throw;
+    }
 }
 
 void TableCatalog::RemoveDroppedTree(const std::filesystem::path& dropped) noexcept {
@@ -1842,7 +2777,8 @@ void TableCatalog::RemoveDroppedTree(const std::filesystem::path& dropped) noexc
     }
 }
 
-void TableCatalog::RetireTable(Table& table, const TableOptions& options) {
+void TableCatalog::RetireTable(Table& table, const TableOptions& options, FeedEndCause cause) {
+    table.watch_end_cause_.store(cause, std::memory_order_release);
     {
         std::unique_lock lock(tables_mutex_);
         const auto it = tables_.find(table.name_);
@@ -1851,6 +2787,11 @@ void TableCatalog::RetireTable(Table& table, const TableOptions& options) {
         }
     }
     table.EndExclusive(nullptr, options);
+}
+
+void TableCatalog::ChangeGrants(const std::function<void()>& change) {
+    std::lock_guard operations(operations_mutex_);
+    change();
 }
 
 void TableCatalog::Drop(std::string_view name) {
@@ -1862,8 +2803,18 @@ void TableCatalog::Drop(std::string_view name, bool if_exists) {
 }
 
 void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exists) {
+    auto topology = LockTopologyShared(StatementStopToken());
+    DropAdmitted(name, users, if_exists, std::nullopt);
+}
+
+void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch) {
     RequireWritable("DROP TABLE");
-    std::shared_lock metadata(feature_metadata_gate_);
+    auto metadata = LockFeatureMetadataShared();
+    // As RENAME TO: backup metadata capture and pinning exclude a drop, so a
+    // backup holds the table with its grants, or neither.
+    if (!backup_metadata_gate_.lock_shared(StatementStopToken())) CheckStatementCancellation();
+    std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
+    CheckStatementCancellation();
     auto table = Find(name);
     if (!table && if_exists) {
         RequireValidTableName(name);
@@ -1878,6 +2829,7 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     }
     if (table == nullptr) table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
+    if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive();
     if (!store) {
@@ -1895,56 +2847,78 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     if (migration_health_->failed.load(std::memory_order_acquire)) {
         admission.Dismiss();
         store.reset();
-        RetireTable(*table, options);
+        RetireTable(*table, options, FeedEndCause::kMigrationRecovery);
         migration_health_->Check();
     }
-    admission.Dismiss();
-    // If the drop fails below, the table is reopened as a new store, so its
-    // acknowledged batched writes go to the WAL first. A failure here does
-    // not stop the drop (a full disk is a reason to drop a table); it only
-    // matters if the drop then fails too, so it is logged.
-    try {
-        store->FlushWalBatchesForReopen();
-    } catch (const std::exception& e) {
-        LogMessage(
-            LogLevel::kWarn,
-            LogComponent::kStore,
-            "batched writes could not be written before the drop; if the drop fails, the reopened "
-            "table lacks them",
-            {{"table", table->name_}, {"error", e.what()}});
-    }
-    {
-        // A table created later under this name must not issue this table's
-        // tokens again: the data directory keeps a floor above all of them,
-        // durably before the drop. Failing here fails the drop.
-        ScopeExit restore([&] { table->EndExclusive(std::move(store), options); });
-        RaiseVersionFloor(store->version_clock_ceiling_.load(std::memory_order_acquire));
-        restore.Dismiss();
-    }
-    // Whatever goes wrong below, the table must not stay busy: commands on
-    // it would wait forever. Unless it is served again or gone, it is fenced.
-    auto fence = PrepareFence(table, table->name_, kFenceDropUnknown);
-    bool gone = false;
-    ScopeExit retire([&] {
-        if (gone) RetireTable(*table, options);
-        else FenceTable(*table, options, std::move(fence));
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
     });
+    // A failed move can reopen a new store. Abort a failed drain while
+    // the original store still owns the acknowledged batches. A previously
+    // fenced store can be dropped but will stay fenced if the move fails.
+    if (!Table::StoreFenceReason(*store)) {
+        try {
+            store->FlushWalBatchesForReopen();
+        } catch (const WriteOutcomeUnknownError& error) {
+            // The uncertainty concerns earlier writes. The drop has not begun.
+            throw std::runtime_error("table '" + table->name_ + "' was not dropped: " + error.what());
+        }
+    }
+    // Whatever goes wrong after the floor, the table must not stay busy:
+    // commands on it would wait forever. Unless it is served again or gone,
+    // it is fenced, with a fence made now, while a failure still serves it.
+    auto fence = PrepareFence(table, table->name_, kFenceDropUnknown);
+    const char* const store_fence = Table::StoreFenceReason(*store);
     const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
+    fence.mapped().topology_unresolved = true;
+    // A table created later under this name must not issue this table's
+    // tokens again: the data directory keeps a floor above all of them,
+    // durably before the drop. Failing here fails the drop.
+    RaiseVersionFloor(store->version_clock_ceiling_.load(std::memory_order_acquire));
+    // The grant removal is part of the drop: journaled before the move that
+    // commits both, it is completed by this statement or by the next writer
+    // start, and dropped with the journal when the move does not happen.
+    // Inside catalog admission, so a statement creating or granting the same
+    // name follows the whole drop.
+    const auto operation = UniqueOperationName(table->name_);
+    const auto grants = follower_epoch ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/false, operation, [&](Users& next) {
+        bool changed = false;
+        for (auto& [_, user] : next.users) {
+            if (user.grants.erase(table->name_) != 0U) changed = true;
+        }
+        return changed;
+    });
+    if (grants) WriteGrantJournal(*grants);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_JOURNAL_ONCE");
+    maintenance.Dismiss();
+    admission.Dismiss();
+    ScopeExit retire([&] { FenceTable(*table, options, std::move(fence)); });
     store->HandOverUnsyncedOnClose(unsynced);
     store.reset();
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE")) {
             throw std::runtime_error("injected failure before moving a dropped table");
         }
-        MoveToDropped(table->dir_, table->name_);
+        MoveToDropped(table->dir_, table->name_, operation, /*remove_tree=*/grants == nullptr);
     } catch (const std::exception& e) {
         std::error_code status_ec;
         const bool in_place = std::filesystem::exists(table->dir_, status_ec);
         if (status_ec) {
-            throw;  // state unknown: fenced until recovered
+            // State unknown: fenced until recovered. A grant journal waits
+            // for the restart that decides it by the directory.
+            if (grants) migration_health_->failed.store(true, std::memory_order_release);
+            throw;
         }
         if (in_place) {
-            // Still in place: serve it again and report the failure.
+            if (grants) DiscardGrantJournal(*grants);
+            if (store_fence || unsynced->durability_failed_on_close) {
+                fence.mapped().reason = store_fence ? store_fence : kFenceDurability;
+                fence.mapped().topology_unresolved = false;
+                throw;
+            }
+            // Still in place: serve it again with its grants and report the failure.
             try {
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLE_DROP_REOPEN_FAIL_ONCE"))
                     throw std::runtime_error("injected failure reopening a table that was not dropped");
@@ -1960,21 +2934,23 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
                     "table could not be dropped or reopened; it is fenced until RECOVER TABLE or a restart",
                     {{"table", table->name_}, {"error", reopen_error.what()}});
                 fence.mapped().reason = kFenceDropReopen;
+                fence.mapped().topology_unresolved = false;
             }
             throw;
         }
-        // Moved out, but a later step (directory sync) failed: the table is
-        // gone from this server; the failure is still reported.
-        gone = true;
+        // The move is visible but may not survive a crash. Reserve the name
+        // until recovery inspects it. A grant journal requires writer restart.
+        if (grants) migration_health_->failed.store(true, std::memory_order_release);
         throw std::runtime_error(
             "table '" + table->name_ + "' was removed but the change may not be durable: " +
             e.what());
     }
     retire.Dismiss();
-    RetireTable(*table, options);
-    // Keep grant cleanup inside catalog admission: a migration creating or
-    // granting the same name must follow the entire DROP operation.
-    if (users) users->ForgetTable(table->name_);
+    RetireTable(*table, options, FeedEndCause::kDropped);
+    if (grants) {
+        CompleteGrantJournal(*grants);
+        RemoveDroppedTree(DroppedDir() / operation);
+    }
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,
@@ -1988,14 +2964,18 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptions& options
 
 void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& update) {
     RequireWritable("ALTER TABLE ... SET");
-    std::shared_lock metadata(feature_metadata_gate_);
+    auto metadata = LockFeatureMetadataShared();
     const auto table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
-    const TableOptions options = update.ApplyTo(table->Info().options);
+    const auto info = table->Info();
+    const TableOptions options = update.ApplyTo(info.options, &info.schema);
     RequireValidTableOptions(options);
-    RewriteManifest(
-        *table, options, [&](StoreManifest* manifest) { ReplaceTableOptions(manifest, options); },
+    RewriteManifest(*table, options, [&](StoreManifest* manifest) {
+        RequireCompatibleTableOptions(manifest->features, options);
+        ReplaceTableOptions(manifest, options);
+    },
         "CHUNKDB_FAILPOINT_TABLESET_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
+    if (update.max_disk_bytes) WakeDiskSampler();
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,
@@ -2011,6 +2991,278 @@ void TableCatalog::SetOptions(std::string_view name, const TableOptionsUpdate& u
         });
 }
 
+void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
+    const std::function<void(bool)>& refresh, std::uint32_t prefix) {
+    RequireWritable("CREATE INDEX");
+    if (config_.allow_multiple_processes) throw std::invalid_argument("secondary indexes require a single writer");
+    if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
+    auto metadata = LockFeatureMetadataShared();
+    const auto table = Require(table_name);
+    std::unique_lock ddl(table->ddl_mutex_);
+    bool uncertain = false;
+    // Publish while this table's DDL is still serialized. The next table
+    // mutation cannot make this definition disappear before it is read.
+    ScopeExit publish([&] { if (refresh) refresh(uncertain); });
+    if (Find(table_name) != table) throw TableNotFoundError("table was dropped");
+    const auto info = table->Info();
+    if (std::any_of(info.indexes.begin(), info.indexes.end(), [&](const auto& index) { return index.name == name; })) {
+        if (if_not_exists) return;
+        throw TableArgumentError("index_exists", "index '" + name + "' already exists on table '" + info.name + "'");
+    }
+    if (table->index_build_) {
+        if (if_not_exists && table->index_build_->definition.name == name && !table->index_build_->stop.stop_requested())
+            return;
+        throw TableArgumentError("index_build_in_progress", "another index build is active on table '" + info.name + "'");
+    }
+    const auto directory = ReadDataDirManifest(config_.data_dir);
+    if (!directory) throw std::runtime_error("data directory manifest disappeared");
+    RequireFeature(directory->features, *FindFeature("secondary_indexes"));
+    if (info.indexes.size() == kMaxTableIndexes) throw std::invalid_argument("table has too many indexes");
+    const auto col = std::find_if(info.schema.columns.begin(), info.schema.columns.end(),
+        [column](const Column& candidate) { return candidate.name == column; });
+    if (col == info.schema.columns.end()) throw std::invalid_argument("unknown block column '" + std::string(column) + "'");
+    RequireDiskRoom(table.get());
+    TableIndexDefinition definition{.name = std::move(name), .column_id = col->id, .prefix = prefix};
+    (void)RequireIndexColumn(info.schema, definition);
+    if (info.schema.pending && info.schema.pending->column_id == col->id && info.schema.pending->type != col->type)
+        throw std::invalid_argument("cannot index a column with a pending type change");
+
+    std::uint32_t id = 1U;
+    for (; id <= kMaxTableIndexes; ++id) {
+        if (std::any_of(info.indexes.begin(), info.indexes.end(), [id](const auto& index) { return index.id == id; }))
+            continue;
+        if (TableIndexSlotAvailable(table->dir_, table->store_id_, id)) break;
+    }
+    if (id > kMaxTableIndexes) throw std::invalid_argument("no unoccupied index directory is available");
+    definition.id = id;
+    const auto build = std::make_shared<TableIndexBuild>();
+    build->definition = std::move(definition);
+    const std::stop_callback stop_statement(StatementStopToken(), [&] { build->stop.request_stop(); });
+    const auto remove_files = [&] {
+        try {
+            RemoveTableIndexBuildWorkspace(table->dir_, table->store_id_, id);
+            RemoveOwnedTableIndex(table->dir_, table->store_id_, id);
+        } catch (const std::exception& error) {
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "cannot remove an unpublished index",
+                {{"table", table->name_}, {"error", error.what()}});
+        }
+    };
+    const auto resume_maintenance = [](ChunkStore& store) {
+        try { store.StartMaintenanceThread(); }
+        catch (const std::exception& error) { store.PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    };
+    std::exception_ptr scan_failure;
+    SecondaryIndex::BuildBase base;
+    {
+        // A pin prevents reopening or moving the store while the scanner
+        // uses it. Ordinary table leases remain admissible.
+        auto pin = table->PinForBackup(StatementStopToken());
+        auto& store = pin.store();
+        const auto manifest = ReadStoreManifest(table->dir_);
+        if (!manifest) throw std::runtime_error("table manifest disappeared");
+        ScopeExit discard_uninstalled(remove_files);
+        auto overlay = PrepareTableIndexBuild(table->dir_, *manifest, store.geometry_.layout(), *build);
+        const auto destination = overlay.layers->directory();
+        const auto generation = overlay.layers->BeginOnlineBuild();
+        std::optional<ChunkCoord> last;
+        {
+            auto pause = table->PauseAdmission(StatementStopToken());
+            if (store.SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+            last = store.coordinate_index_->LastIdentity();
+            build->chunks_total.store(store.coordinate_index_->populated_count(), std::memory_order_relaxed);
+            store.StopMaintenanceThread();
+            ScopeExit maintenance([&] { resume_maintenance(store); });
+            // Other stores can evict this store's chunks without a table lease.
+            const std::unique_lock eviction(store.resources_->stores_mutex_);
+            if (store.secondary_indexes_) store.secondary_indexes_->indexes.push_back(std::move(overlay));
+            else {
+                auto indexes = std::make_unique<TableSecondaryIndexes>(store.secondary_index_recovery_required_);
+                indexes->indexes.push_back(std::move(overlay));
+                store.secondary_indexes_ = std::move(indexes);
+            }
+            const std::lock_guard lock(table->mutex_);
+            build->store_owner = table->store_;
+            table->index_build_ = build;
+        }
+        discard_uninstalled.Dismiss();
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE");
+        ddl.unlock();
+        metadata.unlock();
+        try { base = build->Scan(store, last, destination, generation); }
+        catch (const std::exception&) {
+            scan_failure = std::current_exception();
+        }
+        // Release the pin before reacquiring DDL. Another table operation
+        // may already hold DDL while it waits for this pin.
+    }
+    ScopeExit complete([&] {
+        {
+            std::lock_guard lock(build->mutex);
+            build->finished = true;
+        }
+        build->completed.notify_all();
+    });
+    {
+        // Cancelled CREATE still has to detach the live capture before its
+        // caller or a DROP waiting for cleanup can return.
+        const ScopedStatementControl detached(nullptr);
+        metadata = LockFeatureMetadataShared();
+        ddl.lock();
+    }
+    const auto clear_build = [&] {
+        const std::lock_guard lock(table->mutex_);
+        table->index_build_.reset();
+    };
+    ScopeExit clear(clear_build);
+    auto store = table->BeginExclusive(/*closing=*/true);
+    const auto options = table->options_;
+    if (!store || build->store_owner.lock() != store) {
+        if (store) table->EndExclusive(std::move(store), options);
+        CheckStatementCancellation();
+        throw TableArgumentError("index_build_cancelled", "table changed during its index build");
+    }
+    // Free a cancelled overlay's coverage map after serving requests again.
+    std::unique_ptr<SecondaryIndex> removed;
+    ScopeExit serving([&] { table->EndExclusive(std::move(store), options); });
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] { resume_maintenance(*store); });
+    auto& indexes = store->secondary_indexes_->indexes;
+    const auto staged = std::find_if(indexes.begin(), indexes.end(), [id](const auto& index) { return index.id == id; });
+    ScopeExit discard([&] {
+        {
+            const std::unique_lock eviction(store->resources_->stores_mutex_);
+            removed = std::move(staged->layers);
+            indexes.erase(staged);
+            if (indexes.empty()) store->secondary_indexes_.reset();
+        }
+        remove_files();
+    });
+    {
+        // Cross-table background eviction holds this registry lock shared
+        // through its checkpoint. Drain passes that had already admitted
+        // this victim. Later passes see that maintenance is stopped.
+        std::unique_lock eviction(store->resources_->stores_mutex_, std::defer_lock);
+#ifdef CHUNKDB_FAILPOINTS
+        if (!eviction.try_lock()) {
+            RunIndexBuildHookForTests(IndexBuildTestPoint::kEvictionDrainContended, build->stop.get_token());
+        }
+#endif
+        if (!eviction.owns_lock()) eviction.lock();
+        assert(eviction.owns_lock());
+    }
+    CheckStatementCancellation();
+    if (build->stop.stop_requested())
+        throw TableArgumentError("index_build_cancelled", "secondary index build cancelled");
+    if (scan_failure) std::rethrow_exception(scan_failure);
+    std::unique_lock operations(operations_mutex_);
+    migration_health_->Check();
+    store->ThrowIfDurabilityPoisoned();
+    if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    auto fence = PrepareFence(table, table->name_, kFenceIndexManifest);
+    const WriteOutcomeUnknownError unknown("cannot confirm the index definition is durable",
+        WriteOutcomeUnknownError::Stage::kIndexManifest);
+    const IndexDdlCommittedError committed_error;
+    auto manifest = ReadStoreManifest(table->dir_);
+    if (!manifest) throw std::runtime_error("table manifest disappeared");
+    manifest->indexes.push_back(build->definition);
+    manifest->features.incompat |= kFeatureSecondaryIndexes;
+    auto definitions = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
+    const auto manifest_bytes = SerializeStoreManifest(*manifest);
+    {
+        const std::lock_guard layers(store->secondary_indexes_->mutex);
+        staged->layers->PublishBuildBase(base);
+        staged->build_stop.reset();
+    }
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_BEFORE_DEFINITION_ONCE");
+    bool replaced = false;
+    try {
+        const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
+        AtomicWrite(StoreManifestPath(table->dir_), manifest_bytes, true, true, &replaced,
+            "CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE", false, EnterStatementDecision,
+            "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE");
+    } catch (const std::exception&) {
+        if (!replaced) throw;
+        try {
+            store->ThrowIfDurabilityPoisoned();
+            const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE"))
+                throw std::runtime_error("injected index manifest completion sync failure");
+            SyncDirectoryPath(table->dir_);
+        } catch (const std::exception&) {
+            uncertain = true;
+            discard.Dismiss();
+            maintenance.Dismiss();
+            serving.Dismiss();
+            store.reset();
+            FenceTable(*table, options, std::move(fence));
+            throw WriteOutcomeUnknownError(unknown, {table, &table->name_});
+        }
+    }
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE");
+    discard.Dismiss();
+    {
+        const std::unique_lock eviction(store->resources_->stores_mutex_);
+        store->features_.incompat |= kFeatureSecondaryIndexes;
+    }
+    store->index_definitions_ = definitions;
+    clear_build();
+    clear.Dismiss();
+    maintenance.Dismiss();
+    serving.Dismiss();
+    try {
+#ifdef CHUNKDB_FAILPOINTS
+        RunIndexBuildHookForTests(IndexBuildTestPoint::kBeforeMaintenanceRestart, build->stop.get_token());
+#endif
+        store->StartMaintenanceThread();
+        table->EndExclusive(std::move(store), options);
+    } catch (const std::exception& error) {
+        store.reset();
+        {
+            const std::lock_guard lock(table->mutex_);
+            table->indexes_ = std::move(definitions);
+        }
+        fence.mapped().reason = kFenceReopen;
+        FenceTable(*table, options, std::move(fence));
+        LogMessage(LogLevel::kError, LogComponent::kStore, "table could not resume after index publication",
+            {{"table", table->name_}, {"error", error.what()}});
+        throw committed_error;
+    }
+}
+
+void TableCatalog::DropIndex(std::string_view table_name, std::string_view name, bool if_exists,
+    const std::function<void(bool)>& refresh) {
+    RequireWritable("DROP INDEX");
+    if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
+    auto metadata = LockFeatureMetadataShared();
+    const auto table = Require(table_name);
+    std::unique_lock ddl(table->ddl_mutex_);
+    bool uncertain = false;
+    // Publish while this table's DDL is still serialized. The next table
+    // mutation cannot make this definition disappear before it is read.
+    ScopeExit publish([&] { if (refresh) refresh(uncertain); });
+    if (Find(table_name) != table) throw TableNotFoundError("table was dropped");
+    if (const auto build = table->index_build_; build && build->definition.name == name) {
+        EnterStatementDecision();
+        build->stop.request_stop();
+        if (refresh) refresh(false);
+        publish.Dismiss();
+        ddl.unlock();
+        metadata.unlock();
+        std::unique_lock wait(build->mutex);
+        build->completed.wait(wait, [&] { return build->finished; });
+        return;
+    }
+    const auto info = table->Info();
+    if (std::none_of(info.indexes.begin(), info.indexes.end(), [&](const auto& index) { return index.name == name; })) {
+        if (if_exists) return;
+        throw TableArgumentError("index_not_found", "index '" + std::string(name) + "' does not exist on table '" + info.name + "'");
+    }
+    RewriteManifest(*table, info.options, [&](StoreManifest* manifest) {
+        std::erase_if(manifest->indexes, [name](const auto& index) { return index.name == name; });
+        if (manifest->indexes.empty()) manifest->features.incompat &= ~kFeatureSecondaryIndexes;
+    }, nullptr, std::nullopt, &uncertain);
+}
+
 void TableCatalog::ChangeColumns(
     std::string_view name,
     const std::function<TableSchema(const TableSchema&)>& change) {
@@ -2021,9 +3273,10 @@ bool TableCatalog::ChangeColumnsIfNeeded(
     std::string_view name,
     const std::function<std::optional<TableSchema>(const TableSchema&)>& change) {
     RequireWritable("ALTER TABLE");
-    std::shared_lock metadata(feature_metadata_gate_);
+    auto metadata = LockFeatureMetadataShared();
     const auto table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
+    table->RequireLocalDdl("ALTER TABLE");
     std::optional<TableSchema> changed;
     {
         // Check the store before catalog admission: another exclusive control
@@ -2069,7 +3322,8 @@ std::optional<std::string> TableCatalog::ScanNarrowing(Table& table) {
     if (!lease.has_value()) {
         throw TableNotFoundError("table '" + table.name_ + "' is unavailable");
     }
-    return lease->store().FindValueNotFitting(pending->column_id, pending->type);
+    if (pending->check.has_value()) return lease->store().FindCheckFailure();
+    return lease->store().FindValueNotFitting(pending->column_id, pending->type, pending->not_null);
 }
 
 void TableCatalog::EndNarrowing(Table& table, const TableOptions& options, const std::function<void(StoreManifest*)>& change) {
@@ -2090,8 +3344,10 @@ void TableCatalog::EndNarrowing(Table& table, const TableOptions& options, const
         bool fenced = false;
         if (!migration_health_->failed.load(std::memory_order_acquire) && Find(table.name_).get() == &table &&
             table.Info().schema.pending.has_value()) {
+            // Made before the table is closed: a failure here leaves it
+            // served instead of busy until a restart.
+            auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceNarrowing);
             if (auto store = table.BeginExclusive(/*closing=*/true)) {
-                auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceNarrowing);
                 std::lock_guard operations(operations_mutex_);
                 store.reset();
                 FenceTable(table, options, std::move(fence));
@@ -2108,17 +3364,22 @@ void TableCatalog::EndNarrowing(Table& table, const TableOptions& options, const
     }
 }
 
-void TableCatalog::NarrowColumn(std::string_view name, std::string_view column, ColumnType type) {
+void TableCatalog::CheckColumnValues(std::string_view name, const std::function<TableSchema(const TableSchema&)>& start,
+    const std::function<TableSchema(const TableSchema&)>& finish, const std::function<std::string(const std::string&)>& refusal) {
     RequireWritable("ALTER TABLE");
-    std::shared_lock metadata(feature_metadata_gate_);
+    auto metadata = LockFeatureMetadataShared();
     const auto table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
+    table->RequireLocalDdl("ALTER TABLE");
     const TableOptions options = table->Info().options;
-    // 1. Every write to the column must fit `type` from here on.
+    // 1. Every write to the column must pass the check from here on.
     RewriteManifest(
         *table, options,
-        [&](StoreManifest* manifest) { manifest->schema = WithPendingNarrowing(manifest->schema, column, type); },
+        [&](StoreManifest* manifest) { manifest->schema = start(manifest->schema); },
         "CHUNKDB_FAILPOINT_NARROW_PENDING_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
+    // An ADD CHECK refuses with CHECK_FAILED.
+    const auto pending = table->Info().schema.pending;
+    const auto* check = pending.has_value() && pending->check.has_value() ? &*pending->check : nullptr;
     // 2. Every value already stored.
     std::optional<std::string> misfit;
     std::exception_ptr scan_failure;
@@ -2128,10 +3389,10 @@ void TableCatalog::NarrowColumn(std::string_view name, std::string_view column, 
         scan_failure = std::current_exception();
     }
     // 3. The new version, or the schema as it was.
-    const bool narrow = scan_failure == nullptr && !misfit.has_value();
-    if (narrow) {
+    const bool change = scan_failure == nullptr && !misfit.has_value();
+    if (change) {
         EndNarrowing(*table, options, [&](StoreManifest* manifest) {
-            manifest->schema = NarrowColumnType(manifest->schema, column, type);
+            manifest->schema = finish(manifest->schema);
             manifest->geometry.block_bits = FixedBitsPerBlock(manifest->schema);
         });
     } else {
@@ -2146,14 +3407,58 @@ void TableCatalog::NarrowColumn(std::string_view name, std::string_view column, 
         std::rethrow_exception(scan_failure);
     }
     if (misfit.has_value()) {
-        throw std::invalid_argument(
-            "column " + std::string(column) + " cannot be narrowed to " + ColumnTypeName(type) + ": " + *misfit + "; " + ColumnTypeRange(type));
+        if (check != nullptr) throw CheckFailedError(check->name, refusal(*misfit));
+        throw std::invalid_argument(refusal(*misfit));
     }
+}
+
+void TableCatalog::NarrowColumn(std::string_view name, std::string_view column, ColumnType type) {
+    CheckColumnValues(
+        name, [&](const TableSchema& schema) { return WithPendingNarrowing(schema, column, type); },
+        [&](const TableSchema& schema) { return NarrowColumnType(schema, column, type); },
+        [&](const std::string& misfit) {
+            return "column " + std::string(column) + " cannot be narrowed to " + ColumnTypeName(type) + ": " + misfit + "; " +
+                   ColumnTypeRange(type);
+        });
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,
         "table column narrowed",
-        {{"table", table->name_}, {"column", std::string(column)}, {"type", ColumnTypeName(type)}});
+        {{"table", std::string(name)}, {"column", std::string(column)}, {"type", ColumnTypeName(type)}});
+}
+
+void TableCatalog::AddCheck(std::string_view name, const std::function<CheckConstraint(const TableSchema&)>& check) {
+    std::string check_name;
+    CheckColumnValues(
+        name,
+        [&](const TableSchema& schema) {
+            auto added = check(schema);
+            check_name = added.name;
+            return WithPendingCheck(schema, std::move(added));
+        },
+        [](const TableSchema& schema) { return AddPendingCheck(schema); },
+        [&](const std::string& failure) {
+            return "cannot add CHECK " + check_name + ": " + failure + "; change or delete that block first";
+        });
+    LogMessage(
+        LogLevel::kInfo,
+        LogComponent::kStore,
+        "table CHECK added",
+        {{"table", std::string(name)}, {"check", check_name}});
+}
+
+void TableCatalog::DropColumnNull(std::string_view name, std::string_view column) {
+    CheckColumnValues(
+        name, [&](const TableSchema& schema) { return WithPendingNotNull(schema, column); },
+        [&](const TableSchema& schema) { return chunkdb::DropColumnNull(schema, column); },
+        [&](const std::string& misfit) {
+            return "column " + std::string(column) + " cannot drop NULL: " + misfit + "; set a value there first";
+        });
+    LogMessage(
+        LogLevel::kInfo,
+        LogComponent::kStore,
+        "table column no longer takes NULL",
+        {{"table", std::string(name)}, {"column", std::string(column)}});
 }
 
 void TableCatalog::RequireCompatibleColumnAdditions(
@@ -2172,7 +3477,7 @@ void TableCatalog::RewriteManifest(
     const TableOptions& options,
     const std::function<void(StoreManifest*)>& change,
     const char* dir_sync_failpoint,
-    const std::optional<TableSchema>& chunk_schema) {
+    const std::optional<TableSchema>& chunk_schema, bool* index_uncertain) {
     const TableOptions previous = table.Info().options;
     auto store = table.BeginExclusive();
     if (!store) throw TableNotFoundError("table was dropped");
@@ -2180,12 +3485,12 @@ void TableCatalog::RewriteManifest(
     ScopeExit restore([&] { table.EndExclusive(std::move(store), previous); });
     if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeCatalogAdmission, table.name_);
-    std::lock_guard operations(operations_mutex_);
+    std::unique_lock operations(operations_mutex_);
 
     if (migration_health_->failed.load(std::memory_order_acquire)) {
         restore.Dismiss();
         store.reset();
-        RetireTable(table, previous);
+        RetireTable(table, previous, FeedEndCause::kMigrationRecovery);
         migration_health_->Check();
     }
     // A fail-closed store keeps state in memory that its files lack (a failed
@@ -2193,21 +3498,41 @@ void TableCatalog::RewriteManifest(
     // those files. It stays as it is until RecoverTable or a restart runs
     // crash recovery.
     store->ThrowIfDurabilityPoisoned();
+    if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    store->StopMaintenanceThread();
+    ScopeExit maintenance([&] {
+        try { store->StartMaintenanceThread(); }
+        catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+    });
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
+    // Made now, while a failure still serves the old store: once the manifest
+    // is replaced, nothing may fail before the table is fenced or served.
+    auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);
+    const bool index_ddl = index_uncertain != nullptr;
+    std::optional<WriteOutcomeUnknownError> unknown;
+    std::optional<IndexDdlCommittedError> committed_error;
+    if (index_ddl) unknown.emplace("cannot confirm the index definition is durable",
+        WriteOutcomeUnknownError::Stage::kIndexManifest);
+    if (index_ddl) committed_error.emplace();
+    const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
+    std::shared_ptr<const std::vector<TableIndexDefinition>> committed_indexes;
     bool replaced = false;
     std::exception_ptr write_failure;
     try {
+        const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
         auto manifest = ReadStoreManifest(table.dir_);
         if (!manifest.has_value()) {
             throw std::runtime_error("table manifest of '" + table.name_ + "' disappeared");
         }
         const auto previous_schema = manifest->schema;
         const auto previous_chunk_schema = *manifest->chunk_schema;
+        const auto previous_indexes = manifest->indexes;
         change(&*manifest);
         if (chunk_schema) manifest->chunk_schema = *chunk_schema;
         AlignManifestSchemaDomains(&*manifest, previous_schema, previous_chunk_schema);
+        RequireCompatibleIndexColumns(previous_indexes, previous_schema, manifest->schema);
         RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
         for (const auto& column : manifest->chunk_schema->columns) {
             if (!column.required || column.has_default ||
@@ -2218,49 +3543,86 @@ void TableCatalog::RewriteManifest(
                     ": a REQUIRED column added to a table needs a DEFAULT for its written chunk identities");
             break;
         }
+        if (index_ddl)
+            committed_indexes = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
         AtomicWrite(
             StoreManifestPath(table.dir_),
             SerializeStoreManifest(*manifest),
             /*fsync_file=*/true,
             /*fsync_directory=*/true,
             &replaced,
-            dir_sync_failpoint,
-            /*enable_generic_failpoints=*/false);
-    } catch (...) {
-        if (!replaced) {
-            throw;
+            index_ddl ? "CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE" : dir_sync_failpoint,
+            /*enable_generic_failpoints=*/false, EnterStatementDecision,
+            index_ddl ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE" : nullptr);
+    } catch (const std::exception&) {
+        if (!replaced) throw;
+        if (index_ddl) {
+            try {
+                store->ThrowIfDurabilityPoisoned();
+                const ScopedDurabilitySync sync_scope(store->durability_sync_state_.get());
+                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_COMPLETION_SYNC_FAIL_ONCE"))
+                    throw std::runtime_error("injected index manifest completion sync failure");
+                SyncDirectoryPath(table.dir_);
+            } catch (const std::exception&) {
+                *index_uncertain = true;
+                maintenance.Dismiss();
+                restore.Dismiss();
+                store.reset();
+                fence.mapped().reason = kFenceIndexManifest;
+                FenceTable(table, previous, std::move(fence));
+                throw WriteOutcomeUnknownError(*unknown, {table.shared_from_this(), &table.name_});
+            }
+        } else {
+            if (store->durability_poisoned_.load(std::memory_order_acquire)) {
+                // Memory still has the old schema. Keep the new manifest for
+                // explicit recovery and stop serving this table in the meantime.
+                maintenance.Dismiss();
+                restore.Dismiss();
+                FenceTable(table, previous, std::move(fence));
+                throw;
+            }
+            // The manifest holds the change; only its directory sync failed.
+            // Serve what the file says, then report the failure.
+            write_failure = std::current_exception();
         }
-        // The manifest holds the change; only its directory sync failed.
-        // Serve what the file says, then report the failure.
-        write_failure = std::current_exception();
     }
+    if (index_ddl) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE");
+    maintenance.Dismiss();
     restore.Dismiss();
 
     // The old store closes; if the new one cannot open, the table is fenced.
     // What it wrote without a sync goes to the new store, so a later
     // WALFLUSH still syncs it.
-    auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);
     ScopeExit retire([&] { FenceTable(table, previous, std::move(fence)); });
-    const auto unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
-    store->HandOverUnsyncedOnClose(unsynced);
-    store.reset();
     std::shared_ptr<ChunkStore> reopened;
     try {
+        store->HandOverUnsyncedOnClose(unsynced);
+        store.reset();
+        if (unsynced->durability_failed_on_close) {
+            fence.mapped().reason = kFenceDurability;
+            throw TableFencedError(FencedMessage(table.name_, kFenceDurability));
+        }
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TABLESET_REOPEN_FAIL_ONCE")) {
             throw std::runtime_error("injected failure reopening a table");
         }
         reopened = OpenStore(table.name_, table.dir_, table.geometry().config(), 0U, options);
         reopened->AdoptUnsynced(*unsynced);
+        table.EndExclusive(std::move(reopened), options);
     } catch (const std::exception& e) {
+        store.reset();
+        if (index_ddl) {
+            std::lock_guard lock(table.mutex_);
+            table.indexes_ = std::move(committed_indexes);
+        }
         LogMessage(
             LogLevel::kError,
             LogComponent::kStore,
             "table could not be reopened after its manifest changed; it is fenced until RECOVER TABLE or a restart",
             {{"table", table.name_}, {"error", e.what()}});
+        if (committed_error) throw *committed_error;
         throw;
     }
     retire.Dismiss();
-    table.EndExclusive(std::move(reopened), options);
     if (write_failure != nullptr) {
         std::rethrow_exception(write_failure);
     }
@@ -2268,14 +3630,17 @@ void TableCatalog::RewriteManifest(
 
 void TableCatalog::WalBarrier() {
     if (config_.access_mode == AccessMode::kReadOnly) return;
+    migration_health_->Check();
     std::vector<std::shared_ptr<Table>> tables;
+    std::string fenced;
     {
         std::shared_lock lock(tables_mutex_);
+        if (!fenced_.empty()) fenced = fenced_.begin()->first;
         for (const auto& [_, table] : tables_) {
             tables.push_back(table);
         }
     }
-    if (tables.empty()) return;
+    if (tables.empty() && fenced.empty()) return;
     const auto pool = resources_->MaintenanceWorkers();
     std::vector<std::shared_ptr<MaintenanceTask>> barriers(tables.size());
     std::vector<std::exception_ptr> failures(tables.size());
@@ -2286,7 +3651,10 @@ void TableCatalog::WalBarrier() {
             // Acquire on the caller, so workers never wait for an exclusive
             // catalog operation that is itself draining maintenance.
             auto lease = table->Acquire();
-            if (!lease) continue;
+            if (!lease) {
+                ThrowIfFenced(table->name());
+                continue;
+            }
             // `tables` keeps each table alive until every barrier ends. The
             // task holds only the lease and releases it within its turn, so a
             // dropped table is never destroyed on a maintenance worker.
@@ -2308,9 +3676,22 @@ void TableCatalog::WalBarrier() {
         auto failure = pool->Wait(barriers[i]);
         if (!failures[i]) failures[i] = failure;
     }
-    for (const auto& failure : failures) {
-        if (failure) std::rethrow_exception(failure);
+    // Clients must see an ambiguous outcome before deciding whether it is
+    // safe to retry. Keep table order for failures of the same priority.
+    std::exception_ptr definite_failure;
+    for (std::size_t i = 0U; i < failures.size(); ++i) {
+        if (!failures[i]) continue;
+        try {
+            std::rethrow_exception(failures[i]);
+        } catch (const WriteOutcomeUnknownError& error) {
+            throw WriteOutcomeUnknownError(error, {tables[i], &tables[i]->name()});
+        } catch (const std::exception&) {
+            if (!definite_failure) definite_failure = failures[i];
+        }
     }
+    if (definite_failure) std::rethrow_exception(definite_failure);
+    if (!fenced.empty()) ThrowIfFenced(fenced);
+    migration_health_->Check();
 }
 
 TableOptionsUpdate TableOptionsUpdate::From(const TableOptions& options) {
@@ -2323,10 +3704,24 @@ TableOptionsUpdate TableOptionsUpdate::From(const TableOptions& options) {
         .var_max_chunk_bytes = options.var_max_chunk_bytes,
         .feed_buffer_bytes = options.feed_buffer_bytes,
         .slot_max_bytes = options.slot_max_bytes,
+        .expire_column = options.expire_column,
+        .expire_column_name = std::nullopt,
+        .max_disk_bytes = options.max_disk_bytes.value_or(0U),
     };
 }
 
-TableOptions TableOptionsUpdate::ApplyTo(TableOptions options) const {
+TableOptions TableOptionsUpdate::ApplyTo(TableOptions options, const TableSchema* schema) const {
+    if (expire_column) options.expire_column = *expire_column;
+    if (expire_column_name && expire_column_name->empty()) {
+        options.expire_column = 0U;
+    } else if (expire_column_name) {
+        if (schema == nullptr) throw std::invalid_argument("expire_column needs the table's columns");
+        const auto at = std::find_if(schema->columns.begin(), schema->columns.end(),
+            [&](const Column& column) { return column.name == *expire_column_name; });
+        if (at == schema->columns.end()) throw std::invalid_argument("the table has no column " + *expire_column_name);
+        options.expire_column = at->id;
+        RequireValidExpireColumn(options, *schema);
+    }
     options.durability_mode = durability_mode.value_or(options.durability_mode);
     options.checkpoint_update_interval =
         checkpoint_update_interval.value_or(options.checkpoint_update_interval);
@@ -2338,13 +3733,14 @@ TableOptions TableOptionsUpdate::ApplyTo(TableOptions options) const {
     options.var_max_chunk_bytes = var_max_chunk_bytes.value_or(options.var_max_chunk_bytes);
     if (feed_buffer_bytes) options.feed_buffer_bytes = feed_buffer_bytes;
     if (slot_max_bytes) options.slot_max_bytes = slot_max_bytes;
+    if (max_disk_bytes) options.max_disk_bytes = *max_disk_bytes == 0U ? std::nullopt : max_disk_bytes;
     return options;
 }
 
 bool TableOptionsUpdate::empty() const noexcept {
     return !durability_mode && !checkpoint_update_interval && !checkpoint_wal_bytes &&
            !wal_group_commit_updates && !checkpoint_compression && !var_max_chunk_bytes &&
-           !feed_buffer_bytes && !slot_max_bytes;
+           !feed_buffer_bytes && !slot_max_bytes && !expire_column && !expire_column_name && !max_disk_bytes;
 }
 
 bool TableCatalog::EnableFeature(std::string_view name) {
@@ -2353,7 +3749,13 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw std::invalid_argument("ENABLE FEATURE requires a single-process catalog");
     const auto* feature = FindFeature(name);
     if (!feature) throw FeatureAdmissionError("unknown_feature", std::string(name), "unknown feature name");
-    std::unique_lock metadata(feature_metadata_gate_);
+    if (feature->incompat == kFeatureQuorumFailover)
+        throw FeatureAdmissionError("startup_required", std::string(name),
+            "quorum_failover is activated by explicit replication bootstrap at startup");
+    const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
+    if (shared_log && config_.wal_archive.enabled())
+        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log requires WAL archiving off");
+    auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
@@ -2369,18 +3771,30 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     }
     std::vector<FeatureActivationTarget> targets;
     targets.reserve(tables.size());
-    bool already_enabled = (directory->features.incompat & feature->incompat) != 0U;
+    const auto eligible = [shared_log](const ChunkStore& store) {
+        return !shared_log || (!store.follower() && store.durability_mode() == DurabilityMode::kFsyncWal);
+    };
+    bool already_enabled = shared_log || (directory->features.incompat & feature->incompat) != 0U;
     for (const auto& table : tables) {
         targets.push_back({table->name(), table->store_id()});
         const auto lease = table->Acquire();
         if (!lease) throw TableNotFoundError("table disappeared during feature activation");
         lease->store().ThrowIfDurabilityPoisoned();
-        if (feature->table_scoped)
+        if (lease->store().SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+        if (feature->table_scoped && eligible(lease->store()))
             already_enabled = already_enabled && (lease->store().features().incompat & feature->incompat) != 0U;
     }
     ValidateFeatureInventory(config_.data_dir, directory->data_dir_id, targets);
     // A no-op never pauses an existing feed or maintenance worker.
-    if (already_enabled) return false;
+    if (already_enabled) {
+        if (feature->incompat == kFeatureCommitGroups)
+            (void)CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
+        return false;
+    }
+    // A running reader has the old feature mask. Keep out independent
+    // readers until new readers can open with the published table manifest.
+    std::unique_ptr<ProcessLock> serving;
+    if (shared_log) serving = std::make_unique<ProcessLock>(config_.data_dir, ProcessLock::Mode::kServingManaged);
     struct Participant { std::shared_ptr<Table> table; TableOptions options; std::shared_ptr<ChunkStore> store; };
     std::vector<Participant> participants;
     participants.reserve(tables.size());
@@ -2388,7 +3802,7 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     // already-admitted slot/DDL operation may need that mutex to finish.
     ScopeExit resume([&] {
         for (auto& participant : participants) {
-            if (participant.store->background_maintenance_ && !migration_health_->failed.load(std::memory_order_acquire)) {
+            if (!migration_health_->failed.load(std::memory_order_acquire)) {
                 try { participant.store->StartMaintenanceThread(); }
                 catch (const std::exception& error) { participant.store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
             }
@@ -2401,16 +3815,20 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         if (!store) throw TableNotFoundError("table disappeared during feature activation");
         participants.push_back({table, options, std::move(store)});
         participants.back().store->ThrowIfDurabilityPoisoned();
+        if (participants.back().store->SecondaryIndexRecoveryRequired())
+            throw SecondaryIndexRecoveryRequiredError();
         participants.back().store->StopMaintenanceThread();
     }
     std::lock_guard operations(operations_mutex_);
     std::unique_lock eviction(resources_->stores_mutex_);
     migration_health_->Check();
     FeatureActivationJournal journal{directory->data_dir_id, feature->incompat, {}};
-    bool enabled = (directory->features.incompat & feature->incompat) != 0U;
+    if (feature->incompat == kFeatureCommitGroups)
+        journal.commit_owner = CommitOwnerScope{directory->data_dir_id, NewStoreId(), CommitOwnerRole::kCatalog};
+    bool enabled = shared_log || (directory->features.incompat & feature->incompat) != 0U;
     for (const auto& participant : participants) {
         journal.tables.push_back({participant.table->name(), participant.table->store_id()});
-        if (feature->table_scoped)
+        if (feature->table_scoped && eligible(*participant.store))
             enabled = enabled && (participant.store->features().incompat & feature->incompat) != 0U;
     }
     ValidateFeatureInventory(config_.data_dir, directory->data_dir_id, journal.tables);
@@ -2421,13 +3839,45 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             directory->features.incompat |= kFeatureActivation;
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_BEFORE_PUBLISH_ONCE");
             AtomicWrite(DataDirManifestPath(config_.data_dir), SerializeDataDirManifest(*directory), true, true, &published,
-                "CHUNKDB_FAILPOINT_FEATURE_ACTIVATION_SYNC_FAIL_ONCE");
+                "CHUNKDB_FAILPOINT_FEATURE_ACTIVATION_SYNC_FAIL_ONCE", true, EnterStatementDecision);
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ACTIVATION_AFTER_PUBLISH_ONCE");
         } else {
-            WriteFeatureActivationJournal(config_.data_dir, journal, &published);
-            CompleteFeatureActivationJournal(config_.data_dir, journal);
-            if (feature->table_scoped)
-                for (auto& participant : participants) participant.store->features_.incompat |= feature->incompat;
+            // Persist the floor before the activation decision. A running
+            // archiver begins certifying time only on the next startup.
+            if (feature->incompat == kFeatureWalArchiveTime && config_.wal_archive.enabled())
+                (void)PrepareWalArchiveTimeFloor(config_.data_dir, directory->data_dir_id, false);
+            WriteFeatureActivationJournal(config_.data_dir, journal, &published, config_.shared_durability_segment_bytes);
+            CompleteFeatureActivationJournal(config_.data_dir, journal, process_lock_.get(), config_.shared_durability_segment_bytes);
+            if (feature->incompat == kFeatureCommitGroups) {
+                commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
+                for (auto& participant : participants) participant.store->commit_owner_context_ = commit_owner_context_;
+            }
+            if (feature->table_scoped) {
+                for (auto& participant : participants) {
+                    auto& store = *participant.store;
+                    if (!eligible(store) || (store.features_.incompat & feature->incompat) != 0U) continue;
+                    auto features = store.features_;
+                    features.incompat |= feature->incompat;
+                    if (shared_log) {
+                        store.shared_durability_log_ = std::make_unique<SharedDurabilityLog>(
+                            store.data_dir_, store.geometry_, store.store_id_, features, store.durability_poisoned_,
+                            store.stats_wal_batch_syncs_, store.stats_wal_batch_synced_updates_, std::nullopt,
+                            [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); },
+                            store.wal_durability_timing_.get(), !participant.options.max_disk_bytes,
+                            config_.shared_durability_segment_bytes);
+                        // Native appends can cache a directory without syncing a
+                        // previous WAL unlink. Require shared preparation on reuse.
+                        {
+                            std::lock_guard lock(store.wal_parent_cache_mutex_);
+                            store.wal_parent_dir_cache_.clear();
+                        }
+                        store.feed_slots_->UseSharedDurability();
+                    }
+                    store.features_ = features;
+                }
+            }
+            if (feature->incompat == kFeatureWriteTags)
+                write_tags_enabled_.store(true, std::memory_order_release);
         }
     } catch (const std::exception& error) {
         if (!published) throw;
@@ -2443,19 +3893,36 @@ bool TableCatalog::EnableFeature(std::string_view name) {
 }
 
 CatalogFeatureStatus TableCatalog::FeatureStatus() {
-    std::unique_lock metadata(feature_metadata_gate_);
+    auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     std::vector<std::shared_ptr<Table>> tables;
+    CatalogFeatureStatus status;
     {
         std::shared_lock lock(tables_mutex_);
         for (const auto& [_, table] : tables_) tables.push_back(table);
+        // Out of the inventory until RecoverTable: no store is open.
+        for (const auto& [name, fenced] : fenced_)
+            status.tables.push_back({.name = name, .features = std::nullopt, .fence = std::string(fenced.reason), .frontier_frozen = false});
     }
-    CatalogFeatureStatus status;
     for (const auto& table : tables) {
-        const auto lease = table->Acquire();
-        if (!lease) throw TableNotFoundError("table disappeared while reading feature status");
-        status.tables.emplace_back(table->name(), lease->store().features());
+        CatalogTableStatus entry{.name = table->name(), .features = std::nullopt, .fence = std::nullopt, .frontier_frozen = false};
+        try {
+            const auto lease = table->Acquire();
+            if (!lease) throw TableNotFoundError("table disappeared while reading feature status");
+            entry.features = lease->store().features();
+            entry.epoch = table->store_id();
+            entry.follower = table->follower();
+            entry.frontier_frozen = table->SlotFrontierFrozen(*lease);
+        } catch (const FeedRecoveryRequiredError&) {
+            // Its feed cleanup failed, which fences it without a lease.
+            entry.fence = kFenceFeed;
+        }
+        if (!entry.fence) {
+            if (const char* reason = table->FenceReason()) entry.fence = reason;
+        }
+        status.tables.push_back(std::move(entry));
     }
+    std::sort(status.tables.begin(), status.tables.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     std::lock_guard operations(operations_mutex_);
     migration_health_->Check();
     const auto directory = ReadDataDirManifest(config_.data_dir);
@@ -2463,6 +3930,20 @@ CatalogFeatureStatus TableCatalog::FeatureStatus() {
     status.directory = directory->features;
     status.activation_pending = ReadFeatureActivationJournal(config_.data_dir).has_value();
     return status;
+}
+
+std::optional<WalArchiveStatus> TableCatalog::ArchiveStatus() const {
+    if (!archiver_) return std::nullopt;
+    return archiver_->Status();
+}
+
+WalArchiveUsage TableCatalog::SampledWalArchiveUsage(const StoreId& epoch) const {
+    return archiver_ ? archiver_->SampledUsage(epoch) : WalArchiveUsage{};
+}
+
+void TableCatalog::RunArchivePass() {
+    if (!archiver_) throw std::invalid_argument("WAL archiving is off: set --archive-dir or --archive-command");
+    archiver_->RunPass();
 }
 
 }  // namespace chunkdb

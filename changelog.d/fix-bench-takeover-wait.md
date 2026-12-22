@@ -1,0 +1,2 @@
+- Accept an authorized slot takeover immediately after the previous watch replies, even before it starts streaming (#130)
+- Release slot claims after WATCH reply encoding fails and let shutdown finish after a socket handoff failure during takeover (#130)

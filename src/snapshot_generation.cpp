@@ -3,6 +3,7 @@
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "eviction.hpp"
+#include "feature_flags.hpp"
 #include "process_lock.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
@@ -16,6 +17,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -34,6 +36,9 @@
 #include "chunkdb/zrle.hpp"
 
 #include "snapshot_generation.hpp"
+#include "replication_genesis.hpp"
+#include "shared_durability_log.hpp"
+#include "shared_file_input.hpp"
 #include "txn_history.hpp"
 #include "file_permissions.hpp"
 
@@ -63,7 +68,6 @@ constexpr std::uint64_t kReadOnlySnapshotBackoffMaxUs = 20'000;
 constexpr std::string_view kSnapshotGenerationFile = "chunkdb.snapshot";
 constexpr std::array<std::uint8_t, 4> kSnapshotGenerationMagic = {
     'C', 'K', 'S', 'G'};
-constexpr std::size_t kSnapshotGenerationRecordSize = 16;
 thread_local std::vector<ChunkStore*> g_snapshot_write_stack;
 
 // A snapshot artifact that exists but cannot be read *right now*. On Windows
@@ -76,10 +80,14 @@ struct SnapshotArtifactUnstable : std::runtime_error {
 };
 
 constexpr std::string_view kSnapshotLiveFile = "chunkdb.snapshot.live";
+constexpr std::string_view kSnapshotChangesFile = "chunkdb.snapshot.changes";
 constexpr std::string_view kSnapshotWriterFile = "snapshot.writer";
 constexpr std::string_view kSnapshotOwnerFile = "snapshot.owner";
 constexpr std::size_t kLiveRecordSize = 32;
 constexpr std::size_t kLiveCounterOffset = 24;
+constexpr std::size_t kCoordinateChangeCapacity = 4096U;
+constexpr std::size_t kCoordinateChangeBytes = 4U * sizeof(std::uint64_t);
+constexpr std::size_t kCoordinateChangesSize = kLiveRecordSize + kCoordinateChangeCapacity * kCoordinateChangeBytes;
 constexpr std::uint64_t kGenerationOdd = 1U;
 constexpr std::uint64_t kGenerationFailed = 2U;
 constexpr std::uint64_t kGenerationCountOne = 4U;
@@ -273,7 +281,8 @@ class SnapshotWriterLease {
 
 class MappedSnapshotCounter {
   public:
-    MappedSnapshotCounter(const std::filesystem::path& path, bool writable) {
+    MappedSnapshotCounter(const std::filesystem::path& path, bool writable, bool changes = false)
+        : mapped_size_(changes ? kCoordinateChangesSize : kLiveRecordSize) {
         RequireMappedAtomics();
         try {
 #ifdef _WIN32
@@ -285,26 +294,26 @@ class MappedSnapshotCounter {
             LARGE_INTEGER size{};
             if (!GetFileInformationByHandle(file_, &info) || !GetFileSizeEx(file_, &size) ||
                 (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0U ||
-                size.QuadPart != static_cast<LONGLONG>(kLiveRecordSize))
+                size.QuadPart != static_cast<LONGLONG>(mapped_size_))
                 throw std::runtime_error("snapshot live metadata is malformed: " + path.string());
             mapping_ = CreateFileMappingW(file_, nullptr, writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, nullptr);
             if (!mapping_) throw SnapshotArtifactUnstable("cannot map snapshot live metadata: " + path.string());
-            bytes_ = static_cast<std::uint8_t*>(MapViewOfFile(mapping_, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, kLiveRecordSize));
+            bytes_ = static_cast<std::uint8_t*>(MapViewOfFile(mapping_, writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, mapped_size_));
             if (!bytes_) throw SnapshotArtifactUnstable("cannot view snapshot live metadata: " + path.string());
 #else
             fd_ = ::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
             if (fd_ < 0) throw SnapshotArtifactUnstable("snapshot live mapping is unavailable: " + path.string());
             struct stat info{};
-            if (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != static_cast<off_t>(kLiveRecordSize))
+            if (::fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != static_cast<off_t>(mapped_size_))
                 throw std::runtime_error("snapshot live metadata is malformed: " + path.string());
-            void* address = ::mmap(nullptr, kLiveRecordSize, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED, fd_, 0);
+            void* address = ::mmap(nullptr, mapped_size_, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED, fd_, 0);
             if (address == MAP_FAILED) throw SnapshotArtifactUnstable("cannot map snapshot live metadata: " + path.string());
             bytes_ = static_cast<std::uint8_t*>(address);
 #endif
             // The immutable header is checked separately from the changing
             // atomic word; applying a CRC to live counter bytes would race it.
             const std::vector<std::uint8_t> header(bytes_, bytes_ + kLiveCounterOffset);
-            if (header[0] != 'C' || header[1] != 'K' || header[2] != 'S' || header[3] != 'L' ||
+            if (header[0] != 'C' || header[1] != 'K' || header[2] != 'S' || header[3] != (changes ? 'C' : 'L') ||
                 ReadLe32(header, 4) != 1U || ReadLe32(header, 16) != Crc32(header.data(), 16) ||
                 ReadLe32(header, 20) != 0U) throw std::runtime_error("snapshot live metadata is malformed: " + path.string());
             session_ = ReadLe64(header, 8);
@@ -329,11 +338,47 @@ class MappedSnapshotCounter {
         // Acquiring preceding CAS updates chains concurrent/nested writers.
         return Counter().compare_exchange_strong(expected, desired, std::memory_order_seq_cst);
     }
+    void RecordCoordinates(std::span<const ChunkCoord> coordinates) {
+        std::lock_guard lock(changes_mutex_);
+        auto cursor = Counter().load(std::memory_order_relaxed);
+        const auto count = std::max<std::size_t>(coordinates.size(), 1U);
+        if (cursor >= std::numeric_limits<std::uint64_t>::max() - count)
+            throw std::overflow_error("snapshot coordinate change cursor exhausted");
+        for (std::size_t i = 0; i != count; ++i) {
+            const auto offset = kLiveRecordSize + (cursor % kCoordinateChangeCapacity) * kCoordinateChangeBytes;
+            const auto coord = coordinates.empty() ? ChunkCoord{} : coordinates[i];
+            Word(offset).store(std::bit_cast<std::uint64_t>(coord.x), std::memory_order_relaxed);
+            Word(offset + 8U).store(std::bit_cast<std::uint64_t>(coord.y), std::memory_order_relaxed);
+            Word(offset + 16U).store(std::bit_cast<std::uint64_t>(coord.z), std::memory_order_relaxed);
+            Word(offset + 24U).store(coordinates.empty() ? 0U : 1U, std::memory_order_relaxed);
+            ++cursor;
+        }
+        Counter().store(cursor, std::memory_order_release);
+    }
+    [[nodiscard]] SnapshotCoordinateChanges Changes(std::optional<std::uint64_t> after) const {
+        SnapshotCoordinateChanges result;
+        result.cursor = Counter().load(std::memory_order_acquire);
+        if (!after || *after > result.cursor || result.cursor - *after > kCoordinateChangeCapacity) return result;
+        result.coordinates.reserve(static_cast<std::size_t>(result.cursor - *after));
+        for (auto cursor = *after; cursor != result.cursor; ++cursor) {
+            const auto offset = kLiveRecordSize + (cursor % kCoordinateChangeCapacity) * kCoordinateChangeBytes;
+            if (Word(offset + 24U).load(std::memory_order_relaxed) != 1U) return result;
+            result.coordinates.push_back({
+                std::bit_cast<std::int64_t>(Word(offset).load(std::memory_order_relaxed)),
+                std::bit_cast<std::int64_t>(Word(offset + 8U).load(std::memory_order_relaxed)),
+                std::bit_cast<std::int64_t>(Word(offset + 16U).load(std::memory_order_relaxed))});
+        }
+        result.complete = true;
+        return result;
+    }
   private:
+    [[nodiscard]] std::atomic_ref<std::uint64_t> Word(std::size_t offset) const {
+        return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(bytes_ + offset));
+    }
     [[nodiscard]] std::atomic_ref<std::uint64_t> Counter() const {
         // mmap/MapViewOfFile returns page-aligned storage; offset 24 is aligned
         // to 8. Read-only instances only call load, never an RMW operation.
-        return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(bytes_ + kLiveCounterOffset));
+        return Word(kLiveCounterOffset);
     }
     void Close() noexcept {
 #ifdef _WIN32
@@ -342,7 +387,7 @@ class MappedSnapshotCounter {
         if (file_ != INVALID_HANDLE_VALUE) (void)CloseHandle(file_);
         mapping_ = nullptr; file_ = INVALID_HANDLE_VALUE;
 #else
-        if (bytes_) (void)::munmap(bytes_, kLiveRecordSize);
+        if (bytes_) (void)::munmap(bytes_, mapped_size_);
         if (fd_ >= 0) (void)::close(fd_);
         fd_ = -1;
 #endif
@@ -356,6 +401,8 @@ class MappedSnapshotCounter {
 #endif
     std::uint8_t* bytes_ = nullptr;
     std::uint64_t session_ = 0;
+    std::size_t mapped_size_;
+    std::mutex changes_mutex_;
 };
 
 [[nodiscard]] SnapshotGenerationObservation ReadLiveSnapshotGeneration(
@@ -373,15 +420,10 @@ class MappedSnapshotCounter {
     return {session, state};
 }
 
-void CrashAtSnapshotFailpoint(const char* key) {
-    if (ConsumeFailpointEnv(key)) {
-        std::_Exit(86);
-    }
-}
 
+template <typename Reader>
 [[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(
-    const std::filesystem::path& path,
-    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>* reader = nullptr) {
+    const std::filesystem::path& path, const Reader& reader) {
     std::error_code status_ec;
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (status_ec == std::errc::no_such_file_or_directory ||
@@ -401,8 +443,11 @@ void CrashAtSnapshotFailpoint(const char* key) {
     try {
         return {
             .present = true,
-            .bytes = reader == nullptr ? LoadFile(path) : (*reader)(path),
+            .bytes = reader(path),
         };
+    } catch (const FileSizeLimitError&) {
+        // A present fixed record with an invalid extent is malformed.
+        return {.present = true, .bytes = {}};
     } catch (const std::exception& load_error) {
         // An atomic replacement/removal between status and open is namespace
         // instability, not proof of damage. If the path is now absent, record
@@ -426,10 +471,19 @@ void CrashAtSnapshotFailpoint(const char* key) {
     }
 }
 
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadArtifactForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, [](const auto& artifact) { return LoadFile(artifact); });
+}
+
+[[nodiscard]] ReadOnlyArtifactSnapshot ReadSnapshotGenerationForSnapshot(const std::filesystem::path& path) {
+    return ReadArtifactForSnapshot(path, [](const auto& artifact) { return LoadFile(artifact, kSnapshotGenerationRecordSize); });
+}
+
 // The table's pending transaction intents, in name order. They are rare
 // and short-lived, so listing them costs little.
 [[nodiscard]] std::vector<ReadOnlyArtifactSnapshot> ReadTxnIntentsForSnapshot(
-    const std::filesystem::path& intent_dir) {
+    const std::filesystem::path& intent_dir,
+    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& read_intent) {
     std::error_code list_ec;
     std::filesystem::directory_iterator iterator(intent_dir, list_ec);
     if (list_ec == std::errc::no_such_file_or_directory) {
@@ -453,9 +507,8 @@ void CrashAtSnapshotFailpoint(const char* key) {
     }
     std::sort(names.begin(), names.end());
     std::vector<ReadOnlyArtifactSnapshot> intents;
-    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)> read_intent = LoadRecoveryTxnIntent;
     for (const auto& name : names) {
-        auto intent = ReadArtifactForSnapshot(intent_dir / name, &read_intent);
+        auto intent = ReadArtifactForSnapshot(intent_dir / name, read_intent);
         if (intent.present) {
             intents.push_back(std::move(intent));
         }
@@ -470,16 +523,22 @@ void CrashAtSnapshotFailpoint(const char* key) {
     const std::filesystem::path& txn_intent_dir,
     std::size_t collection,
     const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& image_reader,
+    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& txn_intent_reader,
     const std::function<void(
         std::size_t,
-        ReadOnlySnapshotArtifact)>& observation) {
+        ReadOnlySnapshotArtifact)>& observation,
+    const ReplicationGenesis* genesis) {
     ReadOnlyChunkDiskSnapshot snapshot;
-    snapshot.image = ReadArtifactForSnapshot(data_path, &image_reader);
+    snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
-    snapshot.wal = ReadArtifactForSnapshot(wal_path);
+    if (genesis) {
+        if (auto wal = genesis->ReadWal(wal_path)) snapshot.wal = {.present = true, .bytes = std::move(*wal)};
+    } else {
+        snapshot.wal = ReadArtifactForSnapshot(wal_path);
+    }
     observation(collection, ReadOnlySnapshotArtifact::kWal);
-    snapshot.intent = ReadArtifactForSnapshot(intent_path);
-    snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir);
+    snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
+    snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
     observation(collection, ReadOnlySnapshotArtifact::kIntent);
     return snapshot;
 }
@@ -487,7 +546,7 @@ void CrashAtSnapshotFailpoint(const char* key) {
 [[nodiscard]] SnapshotGenerationObservation ReadSnapshotGeneration(
     const std::filesystem::path& path,
     bool record_required) {
-    const auto artifact = ReadArtifactForSnapshot(path);
+    const auto artifact = ReadSnapshotGenerationForSnapshot(path);
     if (!artifact.present) {
         // Generation zero is the implicit stable epoch of a store no writer
         // has opened yet. A writer durably creates an odd record before it
@@ -539,6 +598,7 @@ struct SnapshotGenerationMapping::Impl {
     SnapshotWriterLease owner;
     SnapshotWriterLease lease;
     std::unique_ptr<MappedSnapshotCounter> counter;
+    std::unique_ptr<MappedSnapshotCounter> changes;
 };
 
 SnapshotGenerationMapping::SnapshotGenerationMapping(const std::filesystem::path& directory)
@@ -557,6 +617,15 @@ void SnapshotGenerationMapping::Initialize(std::uint64_t session) {
     AtomicWrite(path, record, /*fsync_file=*/false, /*fsync_directory=*/false,
         nullptr, nullptr, /*enable_generic_failpoints=*/false);
     impl_->counter = std::make_unique<MappedSnapshotCounter>(path, true);
+    record[3] = 'C';
+    const auto checksum = Crc32(record.data(), 16U);
+    for (std::size_t i = 0; i != 4U; ++i) record[16U + i] = static_cast<std::uint8_t>(checksum >> (i * 8U));
+    std::fill(record.begin() + kLiveCounterOffset, record.end(), 0U);
+    record.resize(kCoordinateChangesSize, 0U);
+    const auto changes_path = impl_->directory / kSnapshotChangesFile;
+    CleanupAtomicTmpArtifacts(changes_path);
+    AtomicWrite(changes_path, record, false, false, nullptr, nullptr, false);
+    impl_->changes = std::make_unique<MappedSnapshotCounter>(changes_path, true, true);
 }
 
 std::uint64_t SnapshotGenerationMapping::Load() const { return impl_->counter->Load(); }
@@ -568,6 +637,22 @@ bool SnapshotGenerationMapping::IsFailed() const {
 
 bool SnapshotGenerationMapping::CompareExchange(std::uint64_t& expected, std::uint64_t desired) {
     return impl_->counter->CompareExchange(expected, desired);
+}
+
+void SnapshotGenerationMapping::RecordCoordinates(std::span<const ChunkCoord> coordinates) {
+    impl_->changes->RecordCoordinates(coordinates);
+}
+
+SnapshotCoordinateChanges ReadSnapshotCoordinateChanges(const std::filesystem::path& directory,
+    const SnapshotGenerationObservation& generation, std::optional<std::uint64_t> after) {
+    // Closed sessions and older writers have no live change history. A new
+    // writer's atomic replacement is rejected by the enclosing generation.
+    if ((generation.first & 1U) == 0U) return {};
+    const auto path = directory / kSnapshotChangesFile;
+    if (!std::filesystem::exists(path)) return {};
+    MappedSnapshotCounter changes(path, false, true);
+    if (changes.Session() != generation.first) return {};
+    return changes.Changes(after);
 }
 
 SnapshotGenerationObservation ReadSnapshotGenerationForScan(
@@ -597,10 +682,11 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
     bool generation_record_required,
     const ChunkCoord& chunk_coord,
     const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& image_reader,
+    const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& txn_intent_reader,
     const std::function<void(
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation,
-    const std::function<void()>& index_reader) {
+    const std::function<void()>& index_reader, const ReplicationGenesis* genesis) {
     // Bounded backoff, not an unbounded wait: the reader still fails closed,
     // it just stops treating a normal-length writer bracket as damage.
     const auto backoff_budget =
@@ -621,7 +707,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
                 }
             }
             auto snapshot = CollectReadOnlyChunkDiskSnapshot(
-                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, observation);
+                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation, genesis);
             const auto after =
                 ReadSnapshotGeneration(generation_path, generation_record_required);
             if ((before.second & 1U) == 0U && before == after &&
@@ -693,16 +779,25 @@ bool TryParseSnapshotGenerationRecord(
 }
 
 ChunkStore::SnapshotGenerationWriteGuard::SnapshotGenerationWriteGuard(
-    ChunkStore* store)
+    ChunkStore* store, std::span<const ChunkCoord> coordinates, Scope scope)
     : store_(store),
       nested_on_same_thread_(
           std::find(
               g_snapshot_write_stack.begin(),
               g_snapshot_write_stack.end(),
-              store_) != g_snapshot_write_stack.end()) {
+              store_) != g_snapshot_write_stack.end()),
+      scope_(scope) {
     g_snapshot_write_stack.push_back(store_);
     try {
         store_->BeginSnapshotGenerationWrite();
+        try {
+            if (scope_ == Scope::kChunkArtifacts) store_->snapshot_generation_mapping_->RecordCoordinates(coordinates);
+        } catch (...) {
+            // No artifact was touched by this guard. Balance its acquired
+            // writer count without claiming a successful publication.
+            store_->AbandonSnapshotGenerationWrite(true);
+            throw;
+        }
     } catch (...) {
         g_snapshot_write_stack.pop_back();
         throw;
@@ -712,7 +807,7 @@ ChunkStore::SnapshotGenerationWriteGuard::SnapshotGenerationWriteGuard(
 ChunkStore::SnapshotGenerationWriteGuard::~SnapshotGenerationWriteGuard() {
     if (!finished_) {
         store_->AbandonSnapshotGenerationWrite(
-            !nested_on_same_thread_);
+            !nested_on_same_thread_ || scope_ == Scope::kIndexManifest);
         g_snapshot_write_stack.pop_back();
     }
 }
@@ -726,7 +821,7 @@ void ChunkStore::SnapshotGenerationWriteGuard::Finish() {
     store_->FinishSnapshotGenerationWrite();
 }
 
-void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
+std::uint64_t ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     (void)store_preexisting;
     snapshot_generation_path_ =
         data_dir_ / std::string(kSnapshotGenerationFile);
@@ -735,43 +830,63 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
         CleanupAtomicTmpArtifacts(snapshot_generation_path_);
     }
 
-    const auto artifact =
-        ReadArtifactForSnapshot(snapshot_generation_path_);
-    std::uint64_t persisted = 0;
-    if (artifact.present &&
-        !TryParseSnapshotGenerationRecord(
-            artifact.bytes, &persisted)) {
-        throw std::runtime_error(
-            "snapshot generation metadata is malformed: " +
-            snapshot_generation_path_.string());
-    }
-
-    snapshot_generation_ = persisted;
-    snapshot_generation_record_seen_ = artifact.present;
+    const auto read_session = [&]() -> std::optional<std::uint64_t> {
+        const auto artifact = ReadSnapshotGenerationForSnapshot(snapshot_generation_path_);
+        if (!artifact.present) return std::nullopt;
+        std::uint64_t session = 0U;
+        if (!TryParseSnapshotGenerationRecord(artifact.bytes, &session))
+            throw std::runtime_error("snapshot generation metadata is malformed: " + snapshot_generation_path_.string());
+        return session;
+    };
+    auto session = read_session();
     if (access_mode_ == AccessMode::kReadOnly) {
-        // A writer holds its lease from before it publishes an odd session
-        // until after it closes the session even. An odd session that no
-        // writer holds, and that is still there after the lease was seen
-        // free, is a writer that stopped without closing: its recovery has
-        // not run, and only a writer runs it.
-        if ((persisted & 1U) != 0U &&
-            !SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent()) {
-            const auto again = ReadArtifactForSnapshot(snapshot_generation_path_);
-            std::uint64_t current = 0;
-            if (again.present && !TryParseSnapshotGenerationRecord(again.bytes, &current)) {
-                throw std::runtime_error(
-                    "snapshot generation metadata is malformed: " +
-                    snapshot_generation_path_.string());
+        for (;;) {
+            const auto persisted = session.value_or(0U);
+            if ((persisted & 1U) != 0U) {
+                // Only a writer can recover an abandoned odd session.
+                if (SnapshotWriterLease(SnapshotLeasePath(data_dir_, false), SnapshotWriterLease::Role::kReader).WriterPresent())
+                    break;
+                const auto current = read_session();
+                if (current == session) {
+                    throw std::runtime_error(
+                        "table " + data_dir_.string() +
+                        " needs recovery: its last writer stopped without closing it; a writer starting now may "
+                        "be recovering it, so try again, and with no writer running open it read-write once to recover it");
+                }
+                session = current;
+                continue;
             }
-            if (again.present && current == persisted) {
-                throw std::runtime_error(
-                    "table " + data_dir_.string() +
-                    " needs recovery: its last writer stopped without closing it; a writer starting now may "
-                    "be recovering it, so try again, and with no writer running open it read-write once to recover it");
+            if ((features_.incompat & kFeatureSharedDurabilityLog) == 0U) break;
+#ifdef CHUNKDB_FAILPOINTS
+            RunSharedDurabilityReadOnlyCertificateHook();
+#endif
+            // The checked session changes before a writer touches the log.
+            // A length or inventory error across that transition describes
+            // two different sessions, so re-enter read-only admission.
+            std::exception_ptr certificate_error;
+            try {
+                const SharedDurabilityRecovery log(data_dir_, geometry_, store_id_, features_, persisted);
+                if (!log.has_clean_close())
+                    throw std::runtime_error("shared_durability_log needs a read-write open to recover its native WALs");
+            } catch (const std::runtime_error&) {
+                certificate_error = std::current_exception();
+            } catch (const std::invalid_argument&) {
+                certificate_error = std::current_exception();
             }
+            const auto current = read_session();
+            if (current == session) {
+                if (certificate_error) std::rethrow_exception(certificate_error);
+                break;
+            }
+            session = current;
         }
-        return;
+        snapshot_generation_ = session.value_or(0U);
+        snapshot_generation_record_seen_ = session.has_value();
+        return snapshot_generation_;
     }
+    const auto persisted = session.value_or(0U);
+    snapshot_generation_ = persisted;
+    snapshot_generation_record_seen_ = session.has_value();
     if (persisted >
         std::numeric_limits<std::uint64_t>::max() - 2U) {
         throw std::overflow_error(
@@ -812,8 +927,9 @@ void ChunkStore::InitializeSnapshotGeneration(bool store_preexisting) {
     }
     snapshot_generation_ = recovery_generation;
     snapshot_generation_record_seen_ = true;
-    CrashAtSnapshotFailpoint(
+    CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+    return persisted;
 }
 
 void ChunkStore::FinishSnapshotGenerationRecovery() {
@@ -831,7 +947,7 @@ void ChunkStore::FinishSnapshotGenerationRecovery() {
         throw std::runtime_error(
             "injected snapshot generation end failure");
     }
-    CrashAtSnapshotFailpoint(
+    CrashAtFailpoint(
         "CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
     // Recovery has completed all artifact mutations. The durable session
     // remains odd until clean shutdown; live readers use this mapped bracket.
@@ -839,6 +955,10 @@ void ChunkStore::FinishSnapshotGenerationRecovery() {
     if (!snapshot_generation_mapping_->CompareExchange(expected, kGenerationEpochStep)) {
         throw std::logic_error("snapshot recovery counter was modified");
     }
+}
+
+bool ChunkStore::SnapshotGenerationFailed() const {
+    return snapshot_generation_mapping_ && snapshot_generation_mapping_->IsFailed();
 }
 
 void ChunkStore::BeginSnapshotGenerationWrite() {
@@ -863,7 +983,7 @@ void ChunkStore::BeginSnapshotGenerationWrite() {
         if (snapshot_generation_mapping_->CompareExchange(current, desired)) {
             if (first) {
                 stats_snapshot_generation_odd_publications_.fetch_add(1, std::memory_order_relaxed);
-                CrashAtSnapshotFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_AFTER_BEGIN_ONCE");
             }
             break;
         }
@@ -883,7 +1003,7 @@ void ChunkStore::FinishSnapshotGenerationWrite() {
                 AbandonSnapshotGenerationWrite(true);
                 throw std::runtime_error("injected snapshot generation end failure");
             }
-            CrashAtSnapshotFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SNAPSHOT_GENERATION_BEFORE_END_ONCE");
         }
         auto desired = current - kGenerationCountOne;
         if (last && !failed) desired = (desired + kGenerationEpochStep) & ~kGenerationOdd;
@@ -915,6 +1035,10 @@ void ChunkStore::CloseSnapshotGeneration() noexcept {
     if (!snapshot_generation_mapping_ ||
         (snapshot_generation_mapping_->Load() & (kGenerationOdd | kGenerationFailed | kGenerationCountMask)) != 0U) return;
     try {
+        // A coherent session can still be closed after WAL durability
+        // failed. The close record only certifies read-only coherence.
+        const ScopedDurabilitySync sync_scope(
+            durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
         AtomicWrite(snapshot_generation_path_,
             SerializeSnapshotGenerationRecord(snapshot_generation_ + 1U),
             /*fsync_file=*/true, /*fsync_directory=*/true,

@@ -70,6 +70,7 @@ These settings apply only before users exist.
 ## Data and health
 
 The image runs as the chunkdb user, includes TLS support, and listens on port 4242.
+It also contains `chunkdb_exporter`, which serves the server's metrics to Prometheus; see [Export metrics](EXPORTER.md#docker).
 One volume at /var/lib/chunkdb contains data/ and backups/.
 Directories created by the server use owner-only mode 0700; new files use mode 0600.
 Startup tightens existing users-file permissions.
@@ -90,6 +91,7 @@ healthy
 ```
 
 Removing a container retains the named volume; deleting the volume deletes the database and its backups.
+When recreating a container on the same Docker host with the same volume, get its hostname with `docker inspect --format '{{.Config.Hostname}}' chunkdb` before removing it and pass that value to `docker run --hostname`.
 Keep the loopback binding for local use.
 For TLS, mount certificate/key files and use a chunks:// listen URI; see [Server flags](SERVER_FLAGS.md).
 
