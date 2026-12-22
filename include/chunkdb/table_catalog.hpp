@@ -161,11 +161,12 @@ struct CatalogConfig {
     ReplicationFetch replication_transfer{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
-    bool shared_durability_log_for_new_tables = false;
+    bool shared_durability_log_for_new_tables = true;
     bool measure_wal_durability = false;
     bool prime_relaxed_clock = false;
     bool measure_io_phases = false;
     std::optional<bool> background_relaxed_checkpoints{};
+    std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
 };
 
 // A catalog configuration whose new-table options and shared budgets come

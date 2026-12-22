@@ -28,7 +28,14 @@ inline constexpr std::string_view kSharedDurabilitySettled = "settled";
 // Prepare the empty log before publishing a manifest that claims it, under
 // exclusive table ownership. May resume a matching empty segment left by
 // interrupted preparation. A marked table requires its segment at open.
-void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+void InitializeSharedDurabilityLog(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims,
+    bool preallocate, std::uint64_t segment_bytes = kDefaultSharedDurabilitySegmentBytes);
+// An exclusive writer may discard a checked, unclaimed initial preparation
+// after confirming that no feature decision can claim it.
+void RemoveSharedDurabilityPreparation(const std::filesystem::path& table, const StoreId& epoch, std::uint8_t dims);
+// The caller has durably published a native manifest and still owns the table.
+void RetireConvertedSharedDurabilityLog(const std::filesystem::path& table);
+void RequireValidSharedDurabilitySegmentBytes(std::uint64_t segment_bytes);
 
 struct MaterializedDurabilityCut {
     std::string segment_name{};
@@ -60,10 +67,10 @@ class SharedDurabilityRecovery {
     [[nodiscard]] bool has_torn_group() const noexcept;
     [[nodiscard]] const std::filesystem::path& active_path() const noexcept;
     [[nodiscard]] bool has_clean_close() const noexcept;
-    [[nodiscard]] std::uint64_t Recover();
 
   private:
     friend class SharedDurabilityLog;
+    [[nodiscard]] std::uint64_t Recover(bool keep_padding);
     struct State;
     std::unique_ptr<State> state_;
 };
@@ -76,15 +83,16 @@ class SharedDurabilityLog {
         const StoreId& epoch, FeatureFlags features, std::atomic<bool>& fenced,
         std::atomic<std::uint64_t>& syncs, std::atomic<std::uint64_t>& synced_writes,
         std::optional<std::uint64_t> previous_snapshot, std::function<void()> request_reclamation,
-        WalDurabilityTiming* timing);
+        WalDurabilityTiming* timing, bool preallocate, std::uint64_t segment_bytes);
 
     // Called with exclusive table ownership and no active writers.
     void PublishRecovered(std::uint64_t revision);
     void PublishCleanClose(std::uint64_t revision, std::uint64_t snapshot);
 
-    // One maintenance task, or exclusive close, owns reclamation. Between
-    // these calls it completes producers and syncs their WALs in the barrier.
-    [[nodiscard]] bool BeginReclamation(bool under_pressure);
+    // One maintenance task, or exclusive close, owns reclamation. Private
+    // successor preparation drops the barrier lock and reacquires it before
+    // publication. The caller then completes producers and syncs their WALs.
+    [[nodiscard]] bool BeginReclamation(bool under_pressure, std::unique_lock<std::mutex>& barrier_lock);
     void RetirePrefix(std::uint64_t revision);
     void FinishRetiredUnlinks();
 
@@ -119,10 +127,13 @@ class SharedDurabilityLog {
     const std::function<void()> request_reclamation_;
     WalDurabilityTiming* const timing_;
     const std::uint64_t segment_target_;
+    const bool preallocate_;
     // Accessed by the leader, or during rotation with the leader excluded.
     std::filesystem::path path_;
     WalAppendStream stream_;
     std::uint64_t end_ = 0U;
+    // The physical end is the greater of this and the last synced group end.
+    std::uint64_t opened_size_ = 0U;
     std::uint64_t next_notice_ = 0U;
     // Only the serialized barrier and exclusive open and close use these.
     std::uint64_t segment_ = 1U;
@@ -154,6 +165,7 @@ struct SharedDurabilityLogTestHook {
     virtual void RecoveryScan(std::uint64_t) {}
     virtual void BeforeReadOnlyCertificate() {}
     virtual void RecoveryWal(const ChunkCoord&) {}
+    virtual void BeforeSuccessorPadding() {}
     virtual std::uint64_t SegmentTargetBytes(std::uint64_t target) const noexcept { return target; }
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;

@@ -910,6 +910,45 @@ void CanonicalEncodings() {
     }
     Canonical(Encode(CommitCounterRecord{kScope, {6U}, 2U, 128U}), [](std::span<const std::uint8_t> bytes) { return ParseCommitCounter(bytes, kScope); }, false);
 }
+
+void RestoreWitnessPages() {
+    constexpr std::size_t members = 9000U;
+    constexpr std::size_t per_page = 600U;
+    CommitGroupDecision decision;
+    decision.directory_id = {3U};
+    decision.id = {4U};
+    decision.versions.push_back({{5U}, 1U, "alpha"});
+    for (std::size_t i = 0U; i < members; ++i) {
+        CommitGroupMember member;
+        member.table_epoch = decision.versions.front().table_epoch;
+        member.coord.x = static_cast<std::int64_t>(i);
+        member.kind = CommitGroupMemberKind::kObserved;
+        decision.members.push_back(member);
+    }
+    const auto raw = SerializeCommitGroupDecision(decision);
+    assert(ParseCommitGroupDecision(raw, decision.directory_id).members.size() == members);
+    std::vector<Bytes> pages;
+    CommitOwnerObjectRef next;
+    for (std::size_t end = members; end != 0U; end -= per_page) {
+        CommitOwnerRestoreWitnessPage page{kScope, 2U, end - per_page, next};
+        for (std::size_t i = end - per_page; i < end; ++i) page.witnesses.push_back({i, 100U, {6U}, {}});
+        pages.push_back(SerializeCommitOwnerRestoreWitnessPage(page));
+        assert(pages.back().size() <= kMaxCommitOwnerPageBytes);
+        next = Ref(CommitOwnerObjectKind::kRestoreWitnessPage, pages.back());
+    }
+    const auto provenance = SerializeCommitOwnerRestoreProvenance({kScope, 2U, 50U, {7U}, decision.directory_id,
+        decision.id, {8U}, {raw.size() + 108U, {9U}}, {10U}, 0U, 0U, next});
+    next = ParseCommitOwnerRestoreProvenance(provenance, kScope, 2U).witnesses;
+    std::size_t ordinal = 0U;
+    for (auto it = pages.rbegin(); it != pages.rend(); ++it) {
+        assert(next == Ref(CommitOwnerObjectKind::kRestoreWitnessPage, *it));
+        const auto page = ParseCommitOwnerRestoreWitnessPage(*it, kScope, 2U);
+        assert(page.first_source_ordinal == ordinal);
+        for (const auto& member : page.witnesses) assert(member.destination_ordinal == ordinal++);
+        next = page.next;
+    }
+    assert(ordinal == members && next.kind == CommitOwnerObjectKind::kNone);
+}
 }  // namespace
 
 int main() {
@@ -917,5 +956,5 @@ int main() {
     CoverageAndOwnedProofs(); GroupAndObservationBindings(); EdgeSetsAndExactSources();
     IdKeyStreamingAndIncarnation(); CounterOwnershipAndExhaustion(); SparseHeaderRefusal();
     CoverageRefusalsAndBounds(); SetCommitmentBounds(); GroupRefusalsAndBounds(); ObservationRefusalsAndBounds();
-    EdgeRefusalsAndBounds(); IdKeyAndCounterBounds(); ExtremeRoundTrips(); CanonicalEncodings();
+    EdgeRefusalsAndBounds(); IdKeyAndCounterBounds(); ExtremeRoundTrips(); CanonicalEncodings(); RestoreWitnessPages();
 }

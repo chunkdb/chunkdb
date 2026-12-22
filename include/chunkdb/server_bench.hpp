@@ -44,6 +44,7 @@ struct Args {
     bool pipeline_burst = false;
     // Spawned depth-one benchmark: one timing sample per N requests per client.
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     std::size_t requests = 5000;
@@ -95,7 +96,9 @@ struct Args {
     // Report-only: process, machine and engine counters of each measured
     // window (except takeover) and the spawned server's close time.
     bool system_stats = false;
-    bool shared_durability_log_for_new_tables = false;
+    // An explicit spawn-mode override of the catalog's WAL path default.
+    std::optional<bool> shared_durability_log_for_new_tables{};
+    std::optional<std::uint64_t> shared_durability_segment_bytes{};
     bool wal_durability_timing = false;
     // Report-only: process, client and watch CPU time of each timed run.
     bool report_cpu = false;
@@ -238,6 +241,7 @@ struct BenchmarkReport {
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     // The whole spawned-server lifetime, including setup and teardown.

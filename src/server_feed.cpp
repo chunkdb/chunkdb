@@ -59,6 +59,7 @@ void FeedDeliveryTestAccess::SetPendingObserverHook(ChunkServer& server, FeedDel
     {
         std::lock_guard lock(server.pending_clients_mutex_);
         server.delivery_test_hook_.store(hook, std::memory_order_release);
+        for (auto* worker : server.parked_workers_) worker->pending_ready.notify_one();
     }
     server.pending_clients_cv_.notify_all();
 }

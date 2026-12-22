@@ -37,15 +37,20 @@ BufferedRequest LookAhead(const PendingLineBuffer& pending, std::size_t max_line
 }
 }
 
+template <bool Measure, typename Lookup>
+bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection, Lookup lookup) {
+    try {
+        if (const auto& io = lookup(); io && io->template Add<Measure>(connection)) return true;
+    } catch (const std::exception& error) {
+        LogMessage(LogLevel::kError, LogComponent::kServer,
+            "connection transport hand-off failed", {{"error", error.what()}});
+    }
+    return false;
+}
+
 template <bool Measure, bool Spin>
-bool ChunkServer::HandleClient(
-#ifdef _WIN32
-    std::uintptr_t client_socket
-#else
-    int client_socket
-#endif
-    , const std::shared_ptr<ServerConnection>& connection, WorkerState& worker, bool keep_connection) {
-    (void)client_socket;
+bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,
+    bool keep_connection) {
     if (connection->phase != ServerConnection::Phase::kReady)
         throw std::logic_error("statement worker requires a complete request");
     const auto io = IdleIoHandle();
@@ -76,7 +81,7 @@ bool ChunkServer::HandleClient(
             hook && connection->phase == ServerConnection::Phase::kInput && !connection->input_deadline &&
             connection->pending.empty() && connection->request_line.empty() && !session.Watching())
             hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerIdleHandoff, session.connection_id);
-        return ParkClient(connection);
+        return ParkClient<Measure>(connection, [&io]() -> const auto& { return io; });
     };
     std::shared_ptr<PipelineReply> prefix;
     struct ReleasePrefix {
@@ -290,11 +295,10 @@ bool ChunkServer::HandleClient(
                 if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
                 if constexpr (Spin) {
                     if (!connection->tls && !session.transaction && !connection->pending.empty() &&
-                        workers_short_.load(std::memory_order_acquire)) return park();
+                        worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort) return park();
                 }
             }
-            // Take buffered input or make one brief attempt to retain the worker.
-            // If it brings no bytes, the shared I/O owner waits for input.
+            // Take buffered input or make a bounded attempt to keep the worker.
             if (connection->pending.empty()) {
                 int recv_flags = 0;
                 bool readable = false;
@@ -304,7 +308,8 @@ bool ChunkServer::HandleClient(
                     if (!connection->tls && !session.transaction &&
                         connection->idle_deadline - replied > std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) {
                         const auto yield = [&] {
-                            return !running_.load() || workers_short_.load(std::memory_order_acquire) ||
+                            return !running_.load() ||
+                                worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort ||
                                 connection->record->killed.load();
                         };
                         if (!yield()) {
@@ -334,7 +339,17 @@ bool ChunkServer::HandleClient(
                     streak = ReceiveSpinStreak(streak,
                         spin_deadline && connection->received_at && *connection->received_at <= *spin_deadline);
                 }
-                if (connection->pending.empty()) return !connection->record->killed.load() && park();
+                if (connection->pending.empty()) {
+#ifndef _WIN32
+                    // The ordinary fast receive stays ahead of the private poll.
+                    if (!connection->tls && !connection->input_deadline && !connection->waiting_line_credit) {
+                        const auto retained = AwaitWorkerInput(worker, *connection, replied + kPlainWorkerRetention);
+                        if (retained == NextRequest::kClose) return false;
+                        if (retained == NextRequest::kRead && !io->Read(*connection, MSG_DONTWAIT)) return false;
+                    }
+#endif
+                    if (connection->pending.empty()) return !connection->record->killed.load() && park();
+                }
             }
             try { (void)io->Parse<Measure>(*connection, true, record_lock.owns_lock()); }
             catch (const std::runtime_error& error) {
@@ -367,93 +382,108 @@ bool ChunkServer::HandleClient(
     return false;
 }
 
-template bool ChunkServer::HandleClient<false, false>(SocketHandle,
+template bool ChunkServer::HandleClient<false, false>(
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
-template bool ChunkServer::HandleClient<true, false>(SocketHandle,
+template bool ChunkServer::HandleClient<true, false>(
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
 
-template bool ChunkServer::HandleClient<false, true>(SocketHandle,
+template bool ChunkServer::HandleClient<false, true>(
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
-template bool ChunkServer::HandleClient<true, true>(SocketHandle,
+template bool ChunkServer::HandleClient<true, true>(
     const std::shared_ptr<ServerConnection>&, WorkerState&, bool);
 
 bool ChunkServer::ParkClient(const std::shared_ptr<ServerConnection>& connection) {
-    try {
-        if (auto io = IdleIoHandle(); io && io->Add(connection)) return true;
-    } catch (const std::exception& error) {
-        LogMessage(LogLevel::kError, LogComponent::kServer,
-            "connection transport hand-off failed", {{"error", error.what()}});
-    }
-    return false;
+    return ParkClient<false>(connection, [this] { return IdleIoHandle(); });
 }
 
-#ifdef CHUNKDB_WITH_OPENSSL
-ChunkServer::NextRequest ChunkServer::AwaitTlsWorkerInput(WorkerState& worker, const ServerConnection& connection) {
-    if (connection.read_ready) return NextRequest::kRead;
-    if (!worker.tls_poller || !running_.load() || workers_short_.load(std::memory_order_acquire))
+ChunkServer::NextRequest ChunkServer::AwaitWorkerInput(WorkerState& worker, ServerConnection& connection,
+    std::optional<std::chrono::steady_clock::time_point> plain_until) {
+    using Clock = std::chrono::steady_clock;
+    if (!plain_until && connection.read_ready) return NextRequest::kRead;
+    if (worker.input_poll_failed || (plain_until ? config_.worker_threads == 1U : !worker.input_poller))
+        return NextRequest::kReturn;
+    const auto availability = worker_availability_.load(std::memory_order_acquire);
+    if ((plain_until ? availability != WorkerAvailability::kSpare : availability == WorkerAvailability::kShort) ||
+        !running_.load())
         return NextRequest::kReturn;
     if (connection.record->killed.load()) return NextRequest::kClose;
-    if (connection.idle_deadline - std::chrono::steady_clock::now() <=
+    if (!plain_until && connection.idle_deadline - Clock::now() <=
         std::chrono::milliseconds(2 * kWorkerReceiveWaitMs)) return NextRequest::kReturn;
 
     bool yielded = false;
     SocketInterest input{connection.socket, POLLIN, 0};
     try {
-        auto& poller = *worker.tls_poller;
+        if (plain_until && !worker.input_poller) worker.input_poller.emplace(1U);
+        auto& poller = *worker.input_poller;
         // Drain before publishing the waiter. Dispatch and stop publish under
         // the same mutex, so a wake in the gap before poll stays readable.
         poller.DrainWake();
         {
             std::lock_guard lock(pending_clients_mutex_);
-            if (!running_.load() || pending_clients_.size() > free_workers_ + tls_yielding_workers_)
+            if (connection.record->killed.load()) return NextRequest::kClose;
+            if (!running_.load() || (plain_until ? pending_clients_.size() >= free_workers_ :
+                pending_clients_.size() > free_workers_ + yielding_workers_))
                 return NextRequest::kReturn;
-            tls_waiters_.push_back(&worker); // Reserved at worker startup.
-            worker.tls_wait_index = tls_waiters_.size() - 1U;
+            input_waiters_.push_back(&worker); // Reserved at worker startup.
+            worker.input_wait_index = input_waiters_.size() - 1U;
+            connection.input_waiter = &worker;
         }
         struct Registration {
             ChunkServer& server;
             WorkerState& worker;
+            ServerConnection& connection;
             bool& yielded;
             ~Registration() {
                 std::lock_guard lock(server.pending_clients_mutex_);
-                yielded = !worker.tls_wait_index;
-                if (yielded) --server.tls_yielding_workers_;
-                else server.RemoveTlsWaiterLocked(worker);
+                connection.input_waiter = nullptr;
+                yielded = !worker.input_wait_index;
+                if (yielded) --server.yielding_workers_;
+                else server.RemoveInputWaiterLocked(worker);
             }
-        } registration{*this, worker, yielded};
+        } registration{*this, worker, connection, yielded};
         auto timeout_ms = static_cast<int>(kWorkerReceiveWaitMs);
-        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire)) {
-            timeout_ms = hook->TlsWorkerWaitTimeout(connection.session.connection_id, timeout_ms);
-            hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerReceive, connection.session.connection_id);
+        if (plain_until) {
+            const auto until = std::min(*plain_until, connection.idle_deadline);
+            const auto remaining = std::chrono::floor<std::chrono::milliseconds>(until - Clock::now());
+            timeout_ms = static_cast<int>(std::max(remaining, std::chrono::milliseconds::zero()).count());
         }
+        if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire)) {
+            const auto id = connection.session.connection_id;
+            if (plain_until) {
+                timeout_ms = hook->PlainWorkerWaitTimeout(id, timeout_ms);
+                hook->Run(FeedDeliveryTestHook::Point::kBeforePlainWorkerWait, id);
+            } else {
+                timeout_ms = hook->TlsWorkerWaitTimeout(id, timeout_ms);
+                hook->Run(FeedDeliveryTestHook::Point::kBeforeWorkerReceive, id);
+            }
+        }
+        if (timeout_ms == 0) return NextRequest::kReturn;
         (void)poller.Wait(std::span(&input, 1U), timeout_ms);
     } catch (const std::runtime_error& error) {
         // The registration is gone before the wake channel is closed.
-        worker.tls_poller.reset();
+        worker.input_poller.reset();
+        worker.input_poll_failed = true;
         LogMessage(LogLevel::kWarn, LogComponent::kServer,
-            "TLS worker readiness wait failed; returning connections to the I/O owner", {{"error", error.what()}});
+            "worker readiness wait failed; returning connections to the I/O owner", {{"error", error.what()}});
         return NextRequest::kReturn;
     }
-    // SSL_read stays nonblocking. Return to IdleIo on timeout, interruption
-    // or yield. If yield races client readiness, the level-triggered poller
-    // will see the unread bytes after the handoff.
+    // When yielding races readiness, IdleIo will see the unread bytes.
     if (connection.record->killed.load()) return NextRequest::kClose;
-    if (yielded || input.ready == 0 || !running_.load() || workers_short_.load(std::memory_order_acquire))
+    if (yielded || input.ready == 0 || !running_.load() ||
+        worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort ||
+        (plain_until && Clock::now() >= connection.idle_deadline))
         return NextRequest::kReturn;
     return NextRequest::kRead;
 }
-#endif
 
 ChunkServer::NextRequest ChunkServer::PrepareWorkerReceive(
     [[maybe_unused]] WorkerState& worker, ServerConnection& connection, std::chrono::steady_clock::time_point replied) {
 #ifdef CHUNKDB_WITH_OPENSSL
-    if (connection.tls) return AwaitTlsWorkerInput(worker, connection);
+    if (connection.tls) return AwaitWorkerInput(worker, connection);
 #endif
 #ifdef _WIN32
-    // A Windows socket is indeterminate after a receive times out.
-    (void)connection;
-    (void)replied;
-    return NextRequest::kReturn;
+    // A Windows socket remains nonblocking during and after the poll.
+    return AwaitWorkerInput(worker, connection, replied + kPlainWorkerRetention);
 #else
     // Use the same clock reading as the writer. Leave room for the receive
     // and timer rounding before the idle deadline.
@@ -461,7 +491,8 @@ ChunkServer::NextRequest ChunkServer::PrepareWorkerReceive(
         return NextRequest::kReturn;
     // A request queued after this check waits for the receive like one
     // queued during it, so the published shortage needs no mutex here.
-    if (!running_.load() || workers_short_.load(std::memory_order_acquire)) return NextRequest::kReturn;
+    if (!running_.load() || worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort)
+        return NextRequest::kReturn;
     if (connection.record->killed.load()) return NextRequest::kClose;
     std::string error;
     if (!connection.worker_recv_timeout) {
@@ -489,26 +520,42 @@ ChunkServer::NextRequest ChunkServer::PrepareWorkerReceive(
 }
 
 void ChunkServer::FreeWorker(WorkerState& worker) noexcept {
-    std::lock_guard lock(pending_clients_mutex_);
     if (!std::exchange(worker.holding, false)) return;
+    std::lock_guard lock(pending_clients_mutex_);
     ++free_workers_;
-    PublishWorkerShortageLocked();
+    PublishWorkerAvailabilityLocked();
 }
 
-void ChunkServer::PublishWorkerShortageLocked() noexcept {
-    workers_short_.store(pending_clients_.size() > free_workers_, std::memory_order_release);
+void ChunkServer::PublishWorkerAvailabilityLocked() noexcept {
+    const auto queued = pending_clients_.size();
+    const auto availability = queued < free_workers_ ? WorkerAvailability::kSpare :
+        queued == free_workers_ ? WorkerAvailability::kCovered : WorkerAvailability::kShort;
+    worker_availability_.store(availability, std::memory_order_release);
 }
 
-void ChunkServer::RemoveTlsWaiterLocked(WorkerState& worker) noexcept {
-    const auto index = *worker.tls_wait_index;
-    auto* last = tls_waiters_.back();
-    tls_waiters_[index] = last;
-    last->tls_wait_index = index;
-    tls_waiters_.pop_back();
-    worker.tls_wait_index.reset();
+void ChunkServer::RemoveInputWaiterLocked(WorkerState& worker) noexcept {
+    const auto index = *worker.input_wait_index;
+    auto* last = input_waiters_.back();
+    input_waiters_[index] = last;
+    last->input_wait_index = index;
+    input_waiters_.pop_back();
+    worker.input_wait_index.reset();
 }
 
-bool ChunkServer::DispatchClient(const std::shared_ptr<ServerConnection>& connection) {
+void ChunkServer::WakeWorkerInput(const ServerConnection& connection) noexcept {
+    if (!config_.tls_enabled && config_.worker_threads == 1U) return;
+    std::lock_guard lock(pending_clients_mutex_);
+    if (auto* waiter = connection.input_waiter) waiter->input_poller->Wake();
+}
+
+template <bool Measure>
+void ChunkServer::DispatchClient(std::shared_ptr<ServerConnection>& connection) {
+    // IdleIo dispatches and is joined before the worker states are destroyed.
+    // Wake after releasing the mutex the selected worker needs to take its slot.
+    struct DirectWake {
+        WorkerState* worker = nullptr;
+        ~DirectWake() { if (worker) worker->pending_ready.notify_one(); }
+    } wake;
     {
         std::lock_guard lock(pending_clients_mutex_);
         if (running_.load()) {
@@ -516,30 +563,47 @@ bool ChunkServer::DispatchClient(const std::shared_ptr<ServerConnection>& connec
                 dispatch_refused_ = true;
                 if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
                     hook->Run(FeedDeliveryTestHook::Point::kIdleQueueBackpressure, pending_clients_.size());
-                return false;
+                return;
             }
-            if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kBeforeResumedClientQueue, 0U);
-            pending_clients_.push(PendingClient{.resumed = connection,
-                .statement = connection->record->statement,
-                .socket = connection->socket,
-                .accepted_at = std::chrono::steady_clock::now()});
-            connection->worker_queued = true;
-            if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
-                hook->Run(FeedDeliveryTestHook::Point::kAfterStatementQueued, connection->session.connection_id);
-            PublishWorkerShortageLocked();
-            if (!tls_waiters_.empty() && pending_clients_.size() > free_workers_ + tls_yielding_workers_) {
-                auto& waiter = *tls_waiters_.back();
-                RemoveTlsWaiterLocked(waiter);
-                ++tls_yielding_workers_;
-                waiter.tls_poller->Wake();
+            auto* hook = delivery_test_hook_.load(std::memory_order_acquire);
+            if (hook) hook->Run(FeedDeliveryTestHook::Point::kBeforeResumedClientQueue, 0U);
+            PendingClient client{.resumed = connection, .statement = connection->record->statement};
+            // Plain workers park only when the FIFO is empty. Prefer the
+            // last to park so sparse arrivals can reuse a warm worker.
+            if (!parked_workers_.empty()) {
+                wake.worker = parked_workers_.back();
+                parked_workers_.pop_back();
+                wake.worker->assigned = std::move(client);
+                if (--free_workers_ == 0U) PublishWorkerAvailabilityLocked();
+            } else pending_clients_.push(std::move(client));
+            const auto dispatched = std::move(connection);
+            dispatched->worker_queued = true;
+            if constexpr (Measure) {
+                if (const auto& timing = dispatched->request_timing) timing->Dispatched(wake.worker != nullptr);
             }
-            pending_clients_cv_.notify_one();
-            engine_->metrics()->SetPendingConnections(pending_clients_.size());
-            return true;
+            if (!wake.worker) {
+                PublishWorkerAvailabilityLocked();
+                if (!input_waiters_.empty() && pending_clients_.size() > free_workers_ + yielding_workers_) {
+                    auto& waiter = *input_waiters_.back();
+                    RemoveInputWaiterLocked(waiter);
+                    ++yielding_workers_;
+                    waiter.input_poller->Wake();
+                }
+                if (shared_worker_queue_) pending_clients_cv_.notify_one();
+                engine_->metrics()->SetPendingConnections(pending_clients_.size());
+            }
+            if (hook) {
+                hook->Run(FeedDeliveryTestHook::Point::kAfterStatementQueued, dispatched->session.connection_id);
+                if (wake.worker)
+                    hook->Run(FeedDeliveryTestHook::Point::kAfterDirectWorkerDispatch, dispatched->session.connection_id);
+            }
+            return;
         }
     }
     CloseClient(*connection);
-    return true;
+    connection.reset();
 }
+
+template void ChunkServer::DispatchClient<false>(std::shared_ptr<ServerConnection>&);
+template void ChunkServer::DispatchClient<true>(std::shared_ptr<ServerConnection>&);
 }  // namespace chunkdb

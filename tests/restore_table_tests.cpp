@@ -463,14 +463,15 @@ void DropGrantPreparationAllocationFailure() {
     assert(catalog.Fences().empty() && catalog.Require("t")->store_id() == source.epoch);
 }
 
-void RefusedDropDiscardsJournalAndKeepsDurabilityFence() {
-    Source source(DurabilityMode::kFsyncWal);
+void RefusedDropDiscardsJournalAndKeepsDurabilityFence(bool shared_log) {
+    Source source(DurabilityMode::kFsyncWal, true, shared_log);
     TableCatalog catalog(source.Config());
     const auto users = OpenUsers(source.data);
     users->Grant("admin", "t", Right::kWrite);
     {
         auto lease = catalog.Require("t")->Acquire();
-        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
+        txn_test::ScopedEnv fail(shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+            "CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
         Throws([&] { lease->store().SetBlockBits(8, 0, "00000010"); });
     }
     {
@@ -1510,7 +1511,8 @@ int main() {
     RenameGrantJournalOnNameFloorFailure();
     SharedWriterRefusesGrantJournal();
     DropGrantPreparationAllocationFailure();
-    RefusedDropDiscardsJournalAndKeepsDurabilityFence();
+    RefusedDropDiscardsJournalAndKeepsDurabilityFence(false);
+    RefusedDropDiscardsJournalAndKeepsDurabilityFence(true);
     RefusesShardRedirectedAfterInventoryWalk();
     std::cout << "restore table tests passed\n";
 }

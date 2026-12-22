@@ -100,9 +100,10 @@ struct Fixture {
     std::filesystem::path bootstrap = temp.path() / "roster";
     std::string genesis;
 
-    explicit Fixture(bool populated = true, bool grouped = true) {
+    explicit Fixture(bool populated = true, bool grouped = true, bool shared = false) {
         CatalogConfig config;
         config.data_dir = root;
+        if (shared) config.default_options.durability_mode = DurabilityMode::kFsyncWal;
         if (!grouped) {
             { TableCatalog initial(config); }
             auto manifest = *ReadDataDirManifest(root);
@@ -131,7 +132,14 @@ struct Fixture {
                 assert(Run(engine, session, "FLUSH WAL") == "+OK\r\n");
             }
         }
-        genesis = PrintReplicationGenesis(root);
+        if (shared) {
+            auto read_only = config;
+            read_only.access_mode = AccessMode::kReadOnly;
+            TableCatalog reader(read_only);
+            assert((ReadStoreManifest(root / "tables/blocks")->features.incompat & kFeatureSharedDurabilityLog) != 0U);
+            Reject([&] { (void)PrintReplicationGenesis(root, true); }, "replication serving lease");
+        }
+        genesis = PrintReplicationGenesis(root, shared);
         SaveBootstrap(kGroup, genesis, kRoster);
     }
 
@@ -353,6 +361,20 @@ void BootstrapAndPeerAdmission() {
     assert(output.str().find("replication_log_invalid") != std::string::npos);
     AtomicWrite(log_path, saved_log, true, true);
     check_restart(fixture.Config(fixture.root));
+}
+
+void BootstrapConvertedSharedTable() {
+    Fixture fixture(/*populated=*/true, /*grouped=*/true, /*shared=*/true);
+    assert(PrintReplicationGenesis(fixture.root) == fixture.genesis);
+    auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root, "a"));
+    assert(catalog->replication_group()->membership->local_member == "a");
+    const auto table = catalog->Require("blocks");
+    assert(table->Info().options.durability_mode == DurabilityMode::kFsyncWal);
+    assert((table->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(Run(engine, session, "HELLO 3").starts_with('%'));
+    assert(Run(engine, session, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);
 }
 
 std::vector<std::uint8_t> ReadTestFile(const std::filesystem::path& path) {
@@ -997,6 +1019,11 @@ void SnapshotTransferRefusals() {
     std::filesystem::copy(fixture.root, replica, std::filesystem::copy_options::recursive);
     const auto tables = PrepareTableImage(fixture);
     { TableCatalog receiver(fixture.Config(replica, "b")); }
+    // A pending conversion must be refused before an entry reaches the log.
+    const auto conversion = tables / "blocks" / kNativeWalConversionFileName;
+    AtomicWrite(conversion, {0x41U}, true, true);
+    Reject([&] { (void)CaptureReplicationTables(tables); }, "unsafe table artifact path");
+    std::filesystem::remove(conversion);
     auto change = PrepareCatalogHistory(fixture.root).front();
     auto entries = CompactedHistory(fixture, tables, change);
     FakeSource source(fixture);
@@ -1897,6 +1924,7 @@ int main(int argc, char** argv) {
     }
     assert(argc == 1);
     BootstrapAndPeerAdmission();
+    BootstrapConvertedSharedTable();
     BootstrapRefusals();
     BootstrapComments();
     RestartRejectsOlderWal();

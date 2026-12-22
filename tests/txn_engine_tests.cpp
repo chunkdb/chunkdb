@@ -94,7 +94,8 @@ struct Fixture {
     chunkdb::SessionState a;
     chunkdb::SessionState b;
 
-    explicit Fixture(chunkdb::EngineConfig config = {}, chunkdb::QueryLimits limits = {},
+    explicit Fixture(chunkdb::EngineConfig config = {.txn_max_duration = chunkdb::txn_test::kTxnDuration},
+        chunkdb::QueryLimits limits = {},
         std::size_t history_bytes = chunkdb::kDefaultTxnHistoryBytes) {
         chunkdb::CatalogConfig catalog_config;
         catalog_config.data_dir = dir.path();
@@ -361,7 +362,7 @@ void TestChunkPromotion() {
 void TestSparseByteBudgets() {
     for (const bool global : {false, true}) {
         constexpr std::size_t limit = 64U * 1024U;
-        chunkdb::EngineConfig config;
+        chunkdb::EngineConfig config{.txn_max_duration = chunkdb::txn_test::kTxnDuration};
         if (global) config.txn_total_bytes = limit;
         else config.txn_max_bytes = limit;
         Fixture f(config);
@@ -414,7 +415,7 @@ void TestRebaseCombinedVariableBound() {
 void TestPromotionChargesVariableOffsets() {
     for (const bool global : {false, true}) {
         constexpr std::size_t limit = 1U << 20U;
-        chunkdb::EngineConfig config;
+        chunkdb::EngineConfig config{.txn_max_duration = chunkdb::txn_test::kTxnDuration};
         if (global) config.txn_total_bytes = limit;
         else config.txn_max_bytes = limit;
         Fixture f(config);
@@ -463,7 +464,7 @@ void TestPromotionKeepsVariableCapacityCharged() {
 }
 
 void TestCachedBlockChecksSnapshotRegistration() {
-    Fixture f({}, {}, 1U);
+    Fixture f({.txn_max_duration = chunkdb::txn_test::kTxnDuration}, {}, 1U);
     for (const auto* cached_statement : {"GET BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 3"}) {
         (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN t n = 1"));
         ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
@@ -782,7 +783,8 @@ void TestByteAndChunkLimits() {
     // presence: two copies fit in 100 bytes, three do not.
     using chunkdb::SessionTransaction;
     constexpr auto vector_bytes = SessionTransaction::SnapshotTableBytes("t") + SessionTransaction::SnapshotTableBytes("other");
-    Fixture f(chunkdb::EngineConfig{.txn_max_bytes = vector_bytes + 100U});
+    Fixture f(chunkdb::EngineConfig{
+        .txn_max_duration = chunkdb::txn_test::kTxnDuration, .txn_max_bytes = vector_bytes + 100U});
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
@@ -839,7 +841,7 @@ void TestByteAndChunkLimits() {
 }
 
 void TestBlockBatchPreflightsChunkBytes() {
-    Fixture f(chunkdb::EngineConfig{.txn_max_bytes = 1048576U});
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = chunkdb::txn_test::kTxnDuration, .txn_max_bytes = 1048576U});
     ExpectReply(f.Run(f.a, "CREATE TABLE wide (n u64) CHUNK 1024 x 1024"), "+OK\r\n");
     const auto loaded = [&] {
         const auto lease = f.catalog->Require("wide")->Acquire();
@@ -993,7 +995,7 @@ void TestLateReadConflicts() {
 }
 
 void TestCrossTableReadLimit() {
-    Fixture f({}, chunkdb::QueryLimits{.txn_max_read_chunks = 1U});
+    Fixture f({.txn_max_duration = chunkdb::txn_test::kTxnDuration}, chunkdb::QueryLimits{.txn_max_read_chunks = 1U});
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), "_\r\n");
     const auto cold = f.catalog->Require("t")->Acquire();
@@ -1130,7 +1132,7 @@ void TestSnapshotCaptureUsesCurrentGrants() {
     config.data_dir = dir.path();
     auto catalog = std::make_shared<TableCatalog>(config);
     const auto users = test::MakeUsers(dir.path(), "admin", "admin-password");
-    CommandEngine engine(EngineConfig{.users = users}, catalog);
+    CommandEngine engine(EngineConfig{.users = users, .txn_max_duration = txn_test::kTxnDuration}, catalog);
     SessionState admin, bot;
     const auto run = [&](SessionState& session, const std::string& line, const Parameters& parameters = {}) {
         return engine.Execute(session, line + "\r\n", parameters);
@@ -1163,7 +1165,8 @@ void TestSnapshotCaptureReservesBudget() {
     using chunkdb::SessionTransaction;
     constexpr auto vector_bytes = SessionTransaction::SnapshotTableBytes("t") + SessionTransaction::SnapshotTableBytes("other");
     {
-        Fixture f(chunkdb::EngineConfig{.txn_max_bytes = vector_bytes - 1U});
+        Fixture f(chunkdb::EngineConfig{
+            .txn_max_duration = chunkdb::txn_test::kTxnDuration, .txn_max_bytes = vector_bytes - 1U});
         ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
         ExpectError(f.Run(f.a, "PING"), "INVALID_ARGUMENT snapshot would exceed --txn-max-bytes");
         assert(f.RegisteredSnapshots() == 0U && f.RegisteredSnapshots("other") == 0U);
@@ -1171,7 +1174,7 @@ void TestSnapshotCaptureReservesBudget() {
         ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
         assert(f.RegisteredSnapshots() == 1U);
     }
-    Fixture f(chunkdb::EngineConfig{.txn_total_bytes = vector_bytes});
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = chunkdb::txn_test::kTxnDuration, .txn_total_bytes = vector_bytes});
     ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");

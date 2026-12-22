@@ -2,7 +2,7 @@
 
 This pure layout supports the [recovery owner contract](COMMIT_GROUP_RECOVERY.md) for [#136](https://github.com/chunkdb/chunkdb/issues/136).
 It covers manifest scope, selected owner state and immutable tree pages, without publishing files or authorizing group replay.
-Coverage values, observation capsules, replacement plans and restore provenance require their own checked payload codecs before runtime use.
+The [owner value codecs](COMMIT_OWNER_VALUES.md) define the checked payloads selected by these roots and pages.
 All numeric fields are little-endian except the explicitly ordered key bytes.
 Every reserved byte is zero and every complete extent is exact.
 
@@ -16,7 +16,7 @@ The scope codec does not acquire a catalog gate, initialize an owner or grant wr
 
 An object reference is exactly 48 bytes: kind u8, seven zero bytes, complete raw bytes u64 and raw SHA-256 bytes 32.
 The absent reference has every byte zero; a present reference has a known nonzero kind, nonzero length and nonzero digest.
-Kinds are owner root 1, tree page 2, coverage value 3, retained-group value 4, covered-member value 5, observation capsule 6, replacement plan 7, restore provenance 8, certified journal inventory 9 and retained-ID inventory 10.
+Kinds are owner root 1, tree page 2, coverage value 3, retained-group value 4, covered-member value 5, observation capsule 6, replacement plan 7, restore provenance 8, certified journal inventory 9, retained-ID inventory 10, owner edge 11, recovery inventory 12 and restore witness page 13.
 A reference's allowed kind depends on its field and is checked before object admission.
 Owner-root references are exactly 512 bytes, page references are between 92 bytes and 64 KiB, certified journal inventories are exactly 128 bytes, and retained-ID inventories are between 164 bytes and 256 MiB.
 Typed value, observation, plan and provenance root references are between 68 bytes and 64 KiB; larger collections use their checked pages rather than an unbounded root object.
@@ -32,7 +32,7 @@ The header checksum covers its first 60 bytes.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | `CKGO` |
-| 4 | 2 | Tag 1 |
+| 4 | 2 | Tag 1, or tag 2 for a root with a recovery inventory |
 | 6 | 1 | Object kind |
 | 7 | 1 | Standalone or catalog role |
 | 8 | 8 | Complete bytes including checksums |
@@ -50,7 +50,7 @@ A pure codec never treats a failed header or final checksum as an interrupted ap
 
 ## Selected owner root
 
-The root payload occupies bytes 64 through 507, and its final CRC32 is at byte 508.
+The root payload occupies bytes 64 through 507, and its final CRC32 is at byte 508. Tag 1 uses the following layout.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
@@ -72,7 +72,11 @@ Its context and complete-boundary rules match the checked journal and ID formats
 Its directory agrees with the owner scope, and it is a complete prefix of the selected certified journal cut.
 It can be earlier than that cut, and every later admitted decision remains an implicit reference owner until processed.
 
+In a tag-2 root, the replay field omits the repeated directory identity and takes it from the owner header. The counter owner starts at 352, reservation ceiling at 368, replacement plan at 376 and previous root at 424.
+Offset 472 holds the recovery inventory's exact raw length as a u32, followed by its SHA-256 at 476. This field always selects object kind 12, with the ordinary typed-value extent ceiling and a nonzero digest.
+
 INACTIVE requires every payload byte after its state and padding to be zero.
+INACTIVE uses tag 1.
 ACTIVE requires the four selected references with their exact field kinds and a complete nonzero replay context, and has no replacement plan or previous-root reference.
 An empty tree still has a checked empty page reference, rather than an ambiguous absent reference.
 A zero counter owner requires ceiling zero; a present counter owner is checked separately against the native counter and cannot change to another owner or decrease its required ceiling in a successor.
@@ -80,7 +84,7 @@ A present counter owner cannot become absent even when its current required ceil
 
 PENDING carries the complete old selected context plus a replacement-plan reference and exact previous-root reference.
 The immutable plan binds the checked previous root and complete final target root by raw length and SHA-256, and separately admits every replacement participant before installation.
-The plan's complete payload codec is a runtime prerequisite; parsing a PENDING root alone does not authorize any installation.
+The joined pass uses the payload codec to admit completed replacement plans selected by the recovery inventory. Installation of a canonical PENDING continuation is a later step.
 Read-only admission cannot choose one of its candidate states or complete the plan.
 
 Successor validation requires identical scope, nonwrapping generation advancement and a permitted state transition.

@@ -3,7 +3,7 @@
 This foundation supports [#136](https://github.com/chunkdb/chunkdb/issues/136), the [recovery owner](COMMIT_GROUP_RECOVERY.md) and the [checked owner formats](COMMIT_GROUP_OWNER_FORMAT.md).
 It reads and stages exact immutable root, page, journal-inventory and ID-inventory objects, creates and appends journal generations, reads the fixed canonical owner root and can install the fixed generation-one INACTIVE canonical root.
 It does not publish an ACTIVE or PENDING canonical owner root, activate grouping, install a pending plan or authorize a group from an object checksum.
-Complete typed coverage, retained-group, observation, replacement-plan and restore-provenance admission remains a prerequisite for those mutations.
+The joined recovery pass admits typed coverage, retained groups, observations, completed replacement plans, restore provenance and history epochs through this layer. Canonical owner mutation requires its own publication and restart protocol.
 
 ## Scope and native directory ownership
 

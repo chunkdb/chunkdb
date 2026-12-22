@@ -78,6 +78,8 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::shared_ptr<StatementControl> started_statement;
     // Only the POSIX worker receive uses blocking mode. Its timeout is set once.
     bool worker_blocking = false, worker_recv_timeout = false;
+    // The worker polling this socket, protected by pending_clients_mutex_.
+    WorkerState* input_waiter = nullptr;
     // The client's address and "[address]:port": the socket's peer, or the
     // source a PROXY header carried. Set when the connection starts.
     std::string peer_address;

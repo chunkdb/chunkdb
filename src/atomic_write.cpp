@@ -328,12 +328,21 @@ bool PublishNewFile(
     const std::vector<std::uint8_t>& bytes,
     const char* before_publish_crash_failpoint,
     const char* after_publish_crash_failpoint) {
+    return PublishNewFileStream(path, [&](const AtomicFileSink& sink) { sink(bytes); },
+        before_publish_crash_failpoint, after_publish_crash_failpoint);
+}
+
+bool PublishNewFileStream(
+    const std::filesystem::path& path,
+    const AtomicFileProducer& produce,
+    const char* before_publish_crash_failpoint,
+    const char* after_publish_crash_failpoint) {
     const auto parent = path.parent_path();
     EnsureDirectoryPathExists(parent, /*durable_sync=*/true);
 
     const std::filesystem::path tmp_path = BuildAtomicTmpPath(path);
     WriteAtomicTempFile(
-        tmp_path, bytes, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
+        tmp_path, produce, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
 
     CrashAtFailpoint(before_publish_crash_failpoint);
 

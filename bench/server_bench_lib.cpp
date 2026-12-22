@@ -1974,8 +1974,17 @@ struct ClientRequestTiming {
     std::vector<ClientRequestSample> samples{};
 };
 
+double TimingUs(Clock::duration elapsed) {
+    return std::chrono::duration<double, std::micro>(elapsed).count();
+}
+
 double TimingUs(Clock::time_point start, Clock::time_point end) {
-    return std::chrono::duration<double, std::micro>(end - start).count();
+    return TimingUs(end - start);
+}
+
+std::optional<Clock::duration> PollerUnregisterTime(const ServerRequestSample& sample) {
+    if (!sample.input_poller.unregister_time) return sample.handoff_unregister;
+    return *sample.input_poller.unregister_time + sample.handoff_unregister.value_or(Clock::duration::zero());
 }
 
 void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const ClientRequestSample& c,
@@ -1988,11 +1997,29 @@ void WriteIncompleteRequestTiming(std::ostream& out, std::size_t client, const C
     };
     if (s.input) out << " server_input_source=" << (s.polled ? "poll_ready" : "recv_return");
     mark("server_input_us", s.input);
+    mark("server_read_start_us", s.read_started);
+    mark("server_recv_return_us", s.received);
     mark("server_parsed_us", s.parsed);
+    mark("server_unregister_start_us", s.unregistering);
+    mark("server_unregister_return_us", s.unregistered);
+    const auto duration = [&](const char* name, std::optional<Clock::duration> elapsed) {
+        if (elapsed) out << ' ' << name << "=" << TimingUs(*elapsed);
+    };
+    duration("server_framing_us", s.framing);
+    duration("server_payload_credit_wait_us", s.payload_credit_wait);
+    duration("server_poller_register_us", s.input_poller.register_time);
+    duration("server_poller_unregister_us", PollerUnregisterTime(s));
+    if (s.dispatched) out << " server_dispatch_route=" << (s.direct ? "direct" : "fifo");
+    mark("server_dispatch_us", s.dispatched);
+    mark("server_worker_take_us", s.worker_took);
+    mark("server_worker_start_us", s.worker_started);
     mark("server_execution_start_us", s.executing);
     mark("server_reply_built_us", s.built);
     mark("server_send_start_us", s.send_started);
     mark("server_write_return_us", s.written);
+    mark("server_reply_drained_us", s.reply_drained);
+    mark("server_handback_published_us", s.handback_published);
+    mark("server_input_armed_us", s.input_armed);
     mark("client_send_return_us", c.send_return);
     mark("client_first_byte_us", c.first_byte);
 }
@@ -2008,6 +2035,12 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         "server_write_return_to_client_first_byte", "client_first_byte_to_validation", "client_send_to_validation",
         "client_send_syscalls", "client_send_return_to_validation", "server_reply_built_to_first_send",
         "server_successful_send_syscall",
+        "server_poll_ready_to_read_begin", "server_read_begin_to_recv_return", "server_poll_recv_return_to_parsed",
+        "server_parsed_to_unregister_begin", "server_handoff_unregister_call", "server_unregister_to_dispatch",
+        "server_direct_dispatch_to_worker_start", "server_fifo_dispatch_to_worker_start", "server_worker_start_to_execution",
+        "server_framing", "server_payload_credit_wait", "server_poller_register", "server_poller_unregister",
+        "server_dispatch_to_worker_take", "server_worker_take_to_statement_start", "server_first_write_to_reply_drained",
+        "server_reply_drained_to_handback", "server_handback_to_input_armed",
     };
     constexpr std::array<std::string_view, RequestStorageTiming::kPhases> storage_names{
         "file_write", "sync", "checkpoint_publish", "clock_wait", "chunk_lock_wait",
@@ -2018,6 +2051,9 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
     const auto add = [&](std::size_t stage, std::optional<Clock::time_point> start,
         std::optional<Clock::time_point> end) {
         if (start && end) stages[stage].push_back(TimingUs(*start, *end));
+    };
+    const auto add_duration = [&](std::size_t stage, std::optional<Clock::duration> elapsed) {
+        if (elapsed) stages[stage].push_back(TimingUs(*elapsed));
     };
     for (std::size_t id = 0; id < clients.size(); ++id) {
         const auto& client = clients[id];
@@ -2070,6 +2106,23 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
                 }
                 if (row) row->phases.emplace_back("unmeasured_execution_us", std::max(0.0, row->execution_us - measured));
             }
+            add(15, s.input, s.read_started);
+            add(16, s.read_started, s.received);
+            add(17, s.received, s.parsed);
+            add(18, s.parsed, s.unregistering);
+            add(19, s.unregistering, s.unregistered);
+            add(20, s.unregistered, s.dispatched);
+            add(s.direct ? 21 : 22, s.dispatched, s.worker_started);
+            add(23, s.worker_started, s.executing);
+            add_duration(24, s.framing);
+            add_duration(25, s.payload_credit_wait);
+            add_duration(26, s.input_poller.register_time);
+            add_duration(27, PollerUnregisterTime(s));
+            add(28, s.dispatched, s.worker_took);
+            add(29, s.worker_took, s.worker_started);
+            add(30, s.written, s.reply_drained);
+            add(31, s.reply_drained, s.handback_published);
+            add(32, s.handback_published, s.input_armed);
             if (incomplete && !c.validated) WriteIncompleteRequestTiming(*incomplete, id, c, s);
         }
     }
@@ -2773,8 +2826,7 @@ bool TakeoverTerminal(std::string_view line) {
     return result;
 }
 
-void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
-                         std::string_view shared_durability_flag = {}) {
+void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false) {
     if (args.port == 0 && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--port 0 requires --server-mode spawn");
     const bool takeover = std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end();
@@ -2798,6 +2850,8 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
         (args.server_mode != ServerMode::kSpawn || args.pipeline != 1U || args.pipeline_burst ||
          std::find(args.tests.begin(), args.tests.end(), Scenario::kTakeover) != args.tests.end()))
         throw std::invalid_argument("--request-timing requires spawn, pipeline depth 1, no --pipeline-burst and no takeover");
+    if (args.request_timing_fifo && args.request_timing_every == 0U)
+        throw std::invalid_argument("--request-timing-fifo requires --request-timing");
     if (args.server_recv_spin_us > kMaxReceiveSpinUs || args.client_recv_spin_us > kMaxReceiveSpinUs)
         throw std::invalid_argument("receive spin bounds must be between 0 and 200 microseconds");
 #ifdef _WIN32
@@ -2816,9 +2870,16 @@ void ValidateEnabledArgs(const Args& args, bool geometry_flags_supplied = false,
         throw std::invalid_argument("--chunk-blocks and --block-bits require --server-mode spawn");
     if (!args.archive_dir.empty() && args.server_mode != ServerMode::kSpawn)
         throw std::invalid_argument("--archive-dir requires --server-mode spawn");
-    if (args.server_mode != ServerMode::kSpawn && (args.shared_durability_log_for_new_tables || !shared_durability_flag.empty())) {
-        const auto flag = shared_durability_flag.empty() ? "--shared-durability-log" : shared_durability_flag;
+    if (args.server_mode != ServerMode::kSpawn && args.shared_durability_log_for_new_tables.has_value()) {
+        const auto* flag = *args.shared_durability_log_for_new_tables ? "--shared-durability-log" : "--no-shared-durability-log";
         throw std::invalid_argument(std::string(flag) + " requires --server-mode spawn");
+    }
+    if (args.shared_durability_segment_bytes) {
+        if (args.server_mode != ServerMode::kSpawn)
+            throw std::invalid_argument("--shared-durability-segment-bytes requires --server-mode spawn");
+        if (*args.shared_durability_segment_bytes < kMinSharedDurabilitySegmentBytes ||
+            *args.shared_durability_segment_bytes > kMaxSharedDurabilitySegmentBytes)
+            throw std::invalid_argument("--shared-durability-segment-bytes must be 1048576..67108864");
     }
     if (args.wal_durability_timing && (args.server_mode != ServerMode::kSpawn || !args.system_stats))
         throw std::invalid_argument("--wal-durability-timing requires --server-mode spawn and --system-stats");
@@ -2966,6 +3027,7 @@ std::string UsageText() {
         << "  --pipeline <N>                   default: 1\n"
         << "  --request-gap-ms <N>            pause after each depth-one reply before the next request\n"
         << "  --request-timing <N>             sample one in N requests (spawn, depth 1)\n"
+        << "  --request-timing-fifo            use the shared worker queue for the timing control\n"
         << "  --pipeline-burst                 send up to N requests in one batch, then read replies\n"
         << "                                   batches up to 4096 bytes; larger requests are sent alone\n"
         << "  --io-timeout-ms <N>              send/receive wait: 1..86400000 ms (default: 5000);\n"
@@ -3002,8 +3064,9 @@ std::string UsageText() {
         << "  --system-stats                   report-only: process and machine counters of each window\n"
         << "                                   except takeover, plus engine counters, WAL flush and sync ratios,\n"
         << "                                   and close time in spawn mode\n"
-        << "  --shared-durability-log          opt into shared durability for fsync-wal in spawn mode\n"
-        << "  --no-shared-durability-log       use native WAL for fsync-wal in spawn mode (default)\n"
+        << "  --shared-durability-log          use shared durability for eligible spawned fsync-wal tables (server default)\n"
+        << "  --no-shared-durability-log       use native WAL for spawned fsync-wal tables\n"
+        << "  --shared-durability-segment-bytes <N> shared segment target in spawn mode (default 16777216)\n"
         << "  --wal-durability-timing          time WAL syncs and shared-group queueing with --system-stats\n"
         << "  --background-maintenance        enable background maintenance on the spawned server\n"
         << "  --foreground-relaxed-checkpoints run due relaxed checkpoints inline in spawn mode\n"
@@ -3035,7 +3098,6 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     bool port_overridden = false;
     bool user_overridden = false;
     bool geometry_flags_supplied = false;
-    std::string_view shared_durability_flag;
 
     for (std::size_t i = 1; i < argv.size(); ++i) {
         const std::string& arg = argv[i];
@@ -3093,6 +3155,10 @@ Args ParseArgs(const std::vector<std::string>& argv) {
         if (arg == "--request-timing") {
             args.request_timing_every = ParseSize(require_value("--request-timing"), "--request-timing");
             if (args.request_timing_every == 0U) throw std::invalid_argument("--request-timing must be > 0");
+            continue;
+        }
+        if (arg == "--request-timing-fifo") {
+            args.request_timing_fifo = true;
             continue;
         }
         if (arg == "--pipeline-burst") {
@@ -3209,8 +3275,11 @@ Args ParseArgs(const std::vector<std::string>& argv) {
             continue;
         }
         if (arg == "--shared-durability-log" || arg == "--no-shared-durability-log") {
-            shared_durability_flag = arg;
             args.shared_durability_log_for_new_tables = arg == "--shared-durability-log";
+            continue;
+        }
+        if (arg == "--shared-durability-segment-bytes") {
+            args.shared_durability_segment_bytes = ParseSize<std::uint64_t>(require_value(arg.c_str()), arg.c_str());
             continue;
         }
         if (arg == "--wal-durability-timing") {
@@ -3301,7 +3370,7 @@ Args ParseArgs(const std::vector<std::string>& argv) {
     if (args.tests.empty()) {
         throw std::invalid_argument("--tests must not be empty");
     }
-    ValidateEnabledArgs(args, geometry_flags_supplied, shared_durability_flag);
+    ValidateEnabledArgs(args, geometry_flags_supplied);
     if (args.server_mode == ServerMode::kSpawn) (void)SpawnGeometry(args);
     return args;
 }
@@ -3341,6 +3410,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
     report.pipeline_burst = args.pipeline_burst;
     report.request_timing_every = args.request_timing_every;
     report.background_maintenance = args.background_maintenance;
+    report.request_timing_fifo = args.request_timing_fifo;
     report.server_recv_spin_us = args.server_recv_spin_us;
     report.client_recv_spin_us = args.client_recv_spin_us;
     report.io_timeout_ms = args.io_timeout_ms;
@@ -3374,7 +3444,7 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
         if (!lease) return std::nullopt;
         return lease->store().RuntimeStats();
     };
-    const auto timing = args.request_timing_every ? std::make_shared<ServerRequestTiming>() : nullptr;
+    const auto timing = args.request_timing_every ? std::make_shared<ServerRequestTiming>(args.request_timing_fifo) : nullptr;
     const auto server_spin = args.server_recv_spin_us
         ? std::make_shared<server_detail::ReceiveSpinCounter>(ThreadCpuSeconds) : nullptr;
     // Hooks can remain loaded until the spawned transports and feed stop.
@@ -3429,13 +3499,15 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             .max_open_wal_streams = 1024,
             .allow_multiple_processes = false,
             .measure_wal_durability = args.wal_durability_timing,
+            .shared_durability_segment_bytes = args.shared_durability_segment_bytes.value_or(kDefaultSharedDurabilitySegmentBytes),
         };
         auto catalog_config = CatalogConfigFromStoreConfig(store_config);
-        catalog_config.shared_durability_log_for_new_tables = args.shared_durability_log_for_new_tables;
         catalog_config.prime_relaxed_clock = true;
         catalog_config.measure_io_phases = args.system_stats;
         catalog_config.background_maintenance = args.background_maintenance;
         catalog_config.background_relaxed_checkpoints = !args.foreground_relaxed_checkpoints;
+        if (args.shared_durability_log_for_new_tables.has_value())
+            catalog_config.shared_durability_log_for_new_tables = *args.shared_durability_log_for_new_tables;
         if (!args.archive_dir.empty()) {
             catalog_config.wal_archive.directory = args.archive_dir;
             catalog_config.wal_archive.interval = std::chrono::milliseconds(args.archive_interval_ms);
@@ -3623,6 +3695,7 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
     if (report.background_maintenance) out << "background_maintenance=on\n";
     if (report.spawned_server && report.durability_mode == "relaxed")
         out << "background_relaxed_checkpoints=" << (report.background_relaxed_checkpoints ? "on" : "off") << "\n";
+    if (report.request_timing_fifo) out << "request_timing_fifo=true\n";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "server_recv_spin_us=" << report.server_recv_spin_us << " client_recv_spin_us=" << report.client_recv_spin_us << "\n";
     if (report.server_recv_spin) WriteSpinReport(out, "server_recv_spin", *report.server_recv_spin, false);
@@ -3736,6 +3809,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
     if (report.background_maintenance) out << "\"background_maintenance\":true,";
     if (report.spawned_server && report.durability_mode == "relaxed")
         out << "\"background_relaxed_checkpoints\":" << (report.background_relaxed_checkpoints ? "true" : "false") << ",";
+    if (report.request_timing_fifo) out << "\"request_timing_fifo\":true,";
     if (report.server_recv_spin_us || report.client_recv_spin_us)
         out << "\"server_recv_spin_us\":" << report.server_recv_spin_us
             << ",\"client_recv_spin_us\":" << report.client_recv_spin_us << ",";
