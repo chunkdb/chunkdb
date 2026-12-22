@@ -362,7 +362,10 @@ void TestHello() {
         "secondary_indexes",
         "block_value_lookup",
         "failover",
+        "feed_transactions",
         "replication_apply_group",
+        "replication_apply_maintenance",
+        "replication_apply_tables",
         "write_tags",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";

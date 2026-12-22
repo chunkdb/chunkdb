@@ -24,6 +24,9 @@ struct TxnGroupTable {
     TxnBlockMemoryResource* memory = nullptr;
     bool writer = false;
     bool publishes_message = false;
+    // APPLY only: the source's revision and commit time of this table.
+    std::uint64_t source_revision = 0U;
+    std::uint64_t source_time_ms = 0U;
 };
 
 inline constexpr auto kTxnGroupFile = "chunkdb.transactions";

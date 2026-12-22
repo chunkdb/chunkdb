@@ -2,6 +2,7 @@
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/protocol.hpp"
 #include "store_manifest.hpp"
+#include "commit_txn.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "chunk_store_internal.hpp"
 #include "typed_chunk_form.hpp"
@@ -124,16 +125,25 @@ struct CoordinateEncoding {
 };
 }
 namespace {
-// The trailing messages element of a change or chunks push, present only
-// when the commit published one: [[channel, payload], ...].
-void AppendMessages(std::string& out, const std::vector<FeedMessage>& messages) {
-    if (messages.empty()) return;
-    Protocol::AppendArrayHeader(out, messages.size());
-    for (const auto& message : messages) {
+// The trailing elements of a change or chunks push. The messages,
+// [[channel, payload], ...], are present when the commit published one or
+// changed several tables; the tables follow only in the second case.
+void AppendTrailer(std::string& out, const FeedEntry& entry) {
+    if (entry.messages.empty() && !entry.txn) return;
+    Protocol::AppendArrayHeader(out, entry.messages.size());
+    for (const auto& message : entry.messages) {
         Protocol::AppendArrayHeader(out, 2U);
         Protocol::AppendBulk(out, message.channel);
         Protocol::AppendBulk(out, message.payload);
     }
+    if (entry.txn) AppendCommitTxnTables(out, *entry.txn);
+}
+// Elements a push has beyond the fixed ones.
+std::size_t TrailerElements(const FeedEntry& entry) noexcept {
+    return entry.txn ? 2U : entry.messages.empty() ? 0U : 1U;
+}
+void AppendTxnId(std::string& out, const std::shared_ptr<const CommitTxn>& txn) {
+    if (txn) Number(out, ':', txn->id); else Protocol::AppendNull(out);
 }
 [[nodiscard]] std::pair<std::size_t, std::size_t> SectionOf(
     const ChunkLayout& layout,
@@ -207,6 +217,7 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
     result->messages = entry->messages;
     result->message_chunk = entry->message_chunk;
     result->tag = entry->tag;
+    result->txn = entry->txn;
     const auto& layout = geometry.LayoutAt(entry->schema_version);
     std::vector<std::size_t> selected;
     if (ids) selected = FeedProjectionIndexes(layout.schema().columns, *ids);
@@ -404,9 +415,19 @@ void AppendReplicationBlock(std::string& out, const FeedEntry& entry, ChunkCoord
     AppendParameterRow(out, chunk_row);
 }
 
+void EndReplicationCommit(std::string& out, const CommitTxn* txn) {
+    Protocol::AppendNull(out);  // tag
+    if (txn == nullptr) {
+        out += "_\r\n_\r\n";
+        return;
+    }
+    Number(out, ':', txn->id);
+    AppendCommitTxnTables(out, *txn);
+}
+
 std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& blocks, const TableSchema& chunks) {
     std::string out;
-    AppendSchema(out, entry, 2U);
+    AppendSchema(out, entry, 4U);
     Protocol::AppendBulk(out, "checks");
     Protocol::AppendArrayHeader(out, blocks.checks.size());
     for (const auto& check : blocks.checks) AppendCheck(out, check);
@@ -447,6 +468,14 @@ std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& b
     };
     append(block_changes, false);
     append(chunk_changes, true);
+    // The complete histories APPLY continues its own with, as WATCH CATALOG
+    // sends them. A pending narrowing or CHECK is no schema version.
+    const auto binary = [&](std::string_view field, const std::vector<std::uint8_t>& bytes) {
+        Protocol::AppendBulk(out, field);
+        Protocol::AppendBulk(out, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    };
+    binary("block_schema", EncodeTableSchema(blocks.pending ? WithoutPendingNarrowing(blocks) : blocks));
+    binary("chunk_schema", EncodeChunkSchema(chunks));
     return out;
 }
 
@@ -511,7 +540,7 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         return out;
     }
     if (entry.kind == FeedEntry::Kind::kChunks) {
-        out = entry.messages.empty() ? ">9\r\n" : ">10\r\n"; Protocol::AppendBulk(out, "chunks");
+        Number(out, '>', 9U + TrailerElements(entry)); Protocol::AppendBulk(out, "chunks");
         Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch)); Number(out, ':', entry.position.revision);
         Number(out, ':', entry.commit_time_ms);
         if (entry.user) Protocol::AppendBulk(out, *entry.user); else Protocol::AppendNull(out);
@@ -525,12 +554,12 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
             if (chunk.form) Protocol::AppendBulk(out, *chunk.form); else Protocol::AppendNull(out);
         }
         if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
-        Protocol::AppendNull(out);  // Reserved transaction id.
-        AppendMessages(out, entry.messages);
+        AppendTxnId(out, entry.txn);
+        AppendTrailer(out, entry);
         return out;
     }
     if (entry.kind != FeedEntry::Kind::kChange) throw std::logic_error("unknown feed entry kind");
-    out = entry.messages.empty() ? ">10\r\n" : ">11\r\n";
+    Number(out, '>', 10U + TrailerElements(entry));
     Protocol::AppendBulk(out, "change");
     Protocol::AppendBulk(out, StoreIdHex(entry.position.epoch));
     Number(out, ':', entry.position.revision);
@@ -552,7 +581,7 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         after.Append(out, block.after);
     }
     if (entry.tag) Protocol::AppendBulk(out, *entry.tag); else Protocol::AppendNull(out);
-    Protocol::AppendNull(out);  // Reserved transaction id.
+    AppendTxnId(out, entry.txn);
     Number(out, '*', entry.chunk_changes.size());
     for (const auto& change : entry.chunk_changes) {
         ValidateCoord(change.chunk, entry.dims);
@@ -562,7 +591,7 @@ std::string EncodeFeedEntry(const FeedEntry& entry) {
         before.Append(out, change.before);
         after.Append(out, change.after);
     }
-    AppendMessages(out, entry.messages);
+    AppendTrailer(out, entry);
     return out;
 }
 
@@ -669,6 +698,7 @@ std::size_t FeedEntryRetainedBytes(const FeedEntry& entry) {
     if (entry.protocol_frame) { bytes.Add(entry.protocol_frame->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
     if (entry.user) bytes.Add(entry.user->capacity());
     if (entry.tag) { bytes.Add(entry.tag->capacity()); bytes.Add(sizeof(std::string)); bytes.Add(2U * sizeof(void*)); }
+    if (entry.txn) bytes.Add(CommitTxnRetainedBytes(*entry.txn));
     bytes.Storage(entry.blocks.capacity(), sizeof(FeedBlockChange));
     for (const auto& block : entry.blocks) { bytes.Add(FeedRowRetainedBytes(block.before)); bytes.Add(FeedRowRetainedBytes(block.after)); }
     bytes.Storage(entry.chunk_changes.capacity(), sizeof(FeedChunkChange));
@@ -699,20 +729,25 @@ std::size_t ChunkItemBytes(std::uint8_t dims, const FeedChunkForm& chunk) noexce
     return 4U + SignedBytes(chunk.chunk.x) + SignedBytes(chunk.chunk.y) + (dims == 3U ? SignedBytes(chunk.chunk.z) : 0U) +
         NumberBytes(chunk.version) + (chunk.form ? BulkBytes(chunk.form->size()) : 3U);
 }
-// The trailing messages element, as AppendMessages writes it.
-std::size_t MessagesBytes(const std::vector<FeedMessage>& messages) noexcept {
-    if (messages.empty()) return 0U;
-    std::size_t bytes = NumberBytes(messages.size());
-    for (const auto& message : messages) bytes += 4U + BulkBytes(message.channel.size()) + BulkBytes(message.payload.size());
+// The transaction id and the trailing elements, as AppendTrailer writes them.
+std::size_t TxnAndTrailerBytes(const FeedEntry& entry) noexcept {
+    if (entry.messages.empty() && !entry.txn) return 3U;
+    std::size_t bytes = NumberBytes(entry.messages.size());
+    for (const auto& message : entry.messages)
+        bytes += 4U + BulkBytes(message.channel.size()) + BulkBytes(message.payload.size());
+    if (!entry.txn) return bytes + 3U;
+    bytes += NumberBytes(entry.txn->id) + NumberBytes(entry.txn->tables.size());
+    for (const auto& table : entry.txn->tables)
+        bytes += 4U + BulkBytes(table.name.size()) + BulkBytes(2U * table.epoch.size());
     return bytes;
 }
 // Everything but the chunk items, for a push with `count` chunks.
 std::size_t ChunksHeaderBytes(const FeedEntry& entry, std::size_t count) {
-    return (entry.messages.empty() ? 4U : 5U) + BulkBytes(6U) + BulkBytes(StoreIdHex(entry.position.epoch).size()) +
+    return NumberBytes(9U + TrailerElements(entry)) + BulkBytes(6U) + BulkBytes(StoreIdHex(entry.position.epoch).size()) +
         NumberBytes(entry.position.revision) +
         NumberBytes(entry.commit_time_ms) + (entry.user ? BulkBytes(entry.user->size()) : 3U) +
         NumberBytes(entry.schema_version) + NumberBytes(count) + (entry.tag ? BulkBytes(entry.tag->size()) : 3U) +
-        3U + MessagesBytes(entry.messages);
+        TxnAndTrailerBytes(entry);
 }
 }
 std::size_t FeedChunksEncodedBytes(const FeedEntry& entry) {
@@ -739,8 +774,9 @@ bool FeedChunksMerge::Add(const std::shared_ptr<const FeedEntry>& entry, std::si
     if (entry->position.epoch != newest_->position.epoch || entry->position.revision <= newest_->position.revision ||
         entry->dims != newest_->dims) throw std::logic_error("merged chunks pushes are out of order");
     if (entry->schema_version != newest_->schema_version) return false;
-    // Messages and tags belong to their own commits.
-    if (!entry->messages.empty() || !newest_->messages.empty() || entry->tag || newest_->tag) return false;
+    // Messages, tags and transactions belong to their own commits.
+    if (!entry->messages.empty() || !newest_->messages.empty() || entry->tag || newest_->tag || entry->txn || newest_->txn)
+        return false;
     // A push names each chunk once, so each replaced chunk is counted once.
     auto bytes = item_bytes_;
     auto count = items_.size();

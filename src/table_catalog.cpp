@@ -1296,6 +1296,25 @@ void Table::ReleaseBackupPin() noexcept {
     cv_.notify_all();
 }
 
+void Table::AwaitBackupFiles() {
+    const auto stop = StatementStopToken();
+    // The pin keeps the store open without a lease. Like the backup's own
+    // pin, it only delays exclusive work.
+    std::optional<BackupPin> pin;
+    try {
+        pin.emplace(PinForBackup(stop));
+    } catch (const std::runtime_error&) {
+        CheckStatementCancellation();
+        throw;
+    }
+    auto& gate = pin->store().backup_maintenance_mutex_;
+    if (!gate.lock_shared(stop)) {
+        CheckStatementCancellation();
+        throw std::logic_error("a statement left a backup wait without a stop");
+    }
+    gate.unlock_shared();
+}
+
 std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token cancelled, bool* admitted) {
     const bool statement_wait = !closing && !cancelled.stop_possible();
     if (statement_wait) cancelled = StatementStopToken();
@@ -3489,7 +3508,8 @@ void TableCatalog::RewriteManifest(
     const TableOptions& options,
     const std::function<void(StoreManifest*)>& change,
     const char* dir_sync_failpoint,
-    const std::optional<TableSchema>& chunk_schema, bool* index_uncertain) {
+    const std::optional<TableSchema>& chunk_schema, bool* index_uncertain,
+    const std::function<void(ChunkStore&)>& admit) {
     const TableOptions previous = table.Info().options;
     auto store = table.BeginExclusive();
     if (!store) throw TableNotFoundError("table was dropped");
@@ -3511,6 +3531,7 @@ void TableCatalog::RewriteManifest(
     // crash recovery.
     store->ThrowIfDurabilityPoisoned();
     if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    if (admit) admit(*store);
     store->StopMaintenanceThread();
     ScopeExit maintenance([&] {
         try { store->StartMaintenanceThread(); }

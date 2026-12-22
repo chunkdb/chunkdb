@@ -1810,6 +1810,10 @@ class Parser {
                 Fail(path.column, "expected a quoted backup path, got " + Quote(path));
             restore.path = Take().text;
             restore.name = Accept("as") ? Name("a table name") : restore.table;
+            if (Accept("allow")) {
+                Expect("split");
+                restore.allow_split = true;
+            }
             return restore;
         }
         if (Accept("promote")) {

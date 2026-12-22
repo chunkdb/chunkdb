@@ -10,6 +10,7 @@ The HELLO reply advertises the following capabilities.
 - `connection_controls`
 - `failover`
 - `feed_progress`
+- [`feed_transactions`](watch-and-durable-slots.md)
 - `lineage`
 - `messages`
 - `ordered_versions`
@@ -18,6 +19,8 @@ The HELLO reply advertises the following capabilities.
 - `read_only_transactions`
 - `replication_apply`
 - [`replication_apply_group`](../reference/feed/apply.md#apply-group)
+- [`replication_apply_maintenance`](../reference/feed/apply.md#schema-collection-and-compaction)
+- [`replication_apply_tables`](../reference/feed/apply.md#apply-group)
 - `replication_watch`
 - `returning`
 - `scan_area`

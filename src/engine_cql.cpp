@@ -1497,30 +1497,25 @@ void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
         {{"current", std::to_string(current)}, {"actual", std::to_string(actual)}, {"table", table}});
 }
 
-// APPLY and APPLY GROUP share one lease, one apply lock and one durable
-// transaction for the entire source commit, regardless of the frame count.
-[[nodiscard]] std::string ApplyTablePushes(
-    const TableCatalog& catalog, const std::function<std::shared_ptr<Table>(const StoreId&)>& find,
-    std::span<const std::optional<std::string>> frames, bool group) {
-    const auto pushes = DecodeReplicationFrames(frames, catalog.feed_buffer_bytes());
-    const auto header = ReadReplicationPushHeader(pushes.front());
-    const auto table = find(header.epoch);
-    const auto lease = table != nullptr ? table->Acquire() : std::nullopt;
-    if (!lease) throw TableNotFoundError("no table of this server has epoch " + StoreIdHex(header.epoch));
-    ChunkStore& store = lease->store();
-    const std::string& name = table->name();
-    if (!store.follower())
-        throw TableArgumentError("not_follower", "table '" + name + "' has the push's epoch but is not a follower");
-    const Geometry& geometry = store.geometry();
-    const auto push = group ? ReadReplicationGroup(pushes, geometry.dims(), name)
-                            : ReadReplicationPush(pushes.front(), geometry.dims(), name);
-    const auto apply = store.LockReplicationApply();
-    if (const auto fence = catalog.Fence(name)) {
+[[noreturn]] void ThrowNoEpoch(const StoreId& epoch) {
+    throw TableNotFoundError("no table of this server has epoch " + StoreIdHex(epoch));
+}
+
+[[noreturn]] void ThrowNotFollower(const std::string& name) {
+    throw TableArgumentError("not_follower", "table '" + name + "' has the push's epoch but is not a follower");
+}
+
+void RequireUnfencedFollower(const TableCatalog& catalog, const std::string& name) {
+    if (catalog.Fence(name))
         throw TableFencedError("follower '" + name + "' is fenced; run RECOVER TABLE or restart");
-    }
-    if (const auto completed = store.CompletedRevision(); completed && push.revision <= *completed) return ApplyReply(false);
-    catalog.RequireDiskRoom(table.get());
-    if (push.kind == ReplicationPushKind::kProgress) return ApplyReply(store.ApplyReplicatedProgress(push.revision));
+}
+
+// The states one source commit gives the chunks of a follower, whose apply
+// lock the caller holds. Returns the error reply of a push encoded for
+// another schema version; empty when `writes` is filled.
+[[nodiscard]] std::string ReplicatedWrites(ChunkStore& store, const std::string& name, const ReplicationPush& push,
+    std::vector<TxnChunkWrite>& writes) {
+    const Geometry& geometry = store.geometry();
     const auto& schema = geometry.layout().schema();
     if (push.schema_version != schema.version) return ApplySchemaMismatch(schema.version, push.schema_version, name);
     const auto coordinates = [](const ChunkCoord& coord) {
@@ -1536,7 +1531,6 @@ void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
         for (std::size_t i = 0; i < row.size(); ++i) decoded.push_back(ParameterValue(columns[i], i + 1U, row[i]));
         return decoded;
     };
-    std::vector<TxnChunkWrite> writes;
     writes.reserve(push.chunks.size());
     for (const auto& chunk : push.chunks) {
         if (chunk.version != push.revision)
@@ -1589,12 +1583,163 @@ void AppendAppliedPosition(std::string& reply, const FeedPosition& position) {
         state.written = true;
         writes.push_back(TxnChunkWrite{.coord = chunk.coord, .state = std::move(state)});
     }
-    // The primary's user, in the follower's WAL frames and feed.
-    const ScopedWriteUser user(push.user ? std::string_view(*push.user) : std::string_view{});
-    return ApplyReply(store.ApplyReplicatedCommit(push.revision, push.commit_time_ms, std::move(writes)));
+    return {};
 }
 
 }  // namespace
+
+// APPLY and APPLY GROUP commit one source commit: per table one lease and one
+// apply lock, and one durable transaction for all of them, regardless of the
+// frame count.
+std::string CommandEngine::ApplyPushes(std::span<const std::optional<std::string>> frames, bool group) {
+    auto values = DecodeReplicationFrames(frames, catalog_->feed_buffer_bytes());
+    if (!group) {
+        const auto kind = ReadReplicationPushHeader(values.front()).kind;
+        if (kind != ReplicationPushKind::kReplication && kind != ReplicationPushKind::kProgress)
+            return ApplyMaintenance(values.front());
+    }
+    // The epoch order is the order of leases, apply locks and chunk locks.
+    std::map<StoreId, std::vector<ReplicationPushValue>> by_epoch;
+    for (auto& value : values) {
+        const auto header = ReadReplicationPushHeader(value);
+        if (group && header.kind != ReplicationPushKind::kReplication)
+            throw std::invalid_argument("APPLY GROUP takes the replication pushes of one commit");
+        by_epoch[header.epoch].push_back(std::move(value));
+    }
+    struct Member {
+        std::shared_ptr<Table> table;
+        ReplicationPush push{};
+        std::optional<Table::Lease> lease{};
+        std::unique_lock<std::mutex> apply{};
+        std::unique_ptr<TxnSnapshot> snapshot{};
+        std::vector<TxnChunkWrite> writes{};
+        [[nodiscard]] ChunkStore& store() const { return lease->store(); }
+    };
+    std::vector<Member> members;
+    members.reserve(by_epoch.size());
+    for (const auto& [epoch, pushes] : by_epoch) {
+        auto& member = members.emplace_back(Member{.table = TableOfEpoch(epoch)});
+        if (member.table == nullptr) ThrowNoEpoch(epoch);
+        // One table takes its lease first, so a table that leaves the
+        // catalog meanwhile reads as missing. A group takes a whole cohort.
+        if (by_epoch.size() == 1U) {
+            auto lease = member.table->Acquire();
+            if (!lease) ThrowNoEpoch(epoch);
+            member.lease.emplace(std::move(*lease));
+        }
+        const auto& name = member.table->name();
+        if (!member.table->follower()) ThrowNotFollower(name);
+        // The cohort reports a table that left the catalog as changed.
+        if (by_epoch.size() != 1U) RequireUnfencedFollower(*catalog_, name);
+        const auto dims = member.table->geometry().dims();
+        member.push = group ? ReadReplicationGroup(pushes, dims, name) : ReadReplicationPush(pushes.front(), dims, name);
+    }
+    const auto& first = members.front().push;
+    for (const auto& member : members)
+        if (!SameTxn(member.push.txn, first.txn) || member.push.user != first.user || (members.size() > 1U && !first.txn))
+            throw std::invalid_argument("APPLY GROUP needs the pushes of one source transaction by one user");
+    if (first.txn) {
+        for (const auto& declared : first.txn->tables) {
+            if (by_epoch.contains(declared.epoch)) continue;
+            if (!group)
+                throw TableArgumentError("group_required", "transaction " + std::to_string(first.txn->id) + " changed " +
+                    std::to_string(first.txn->tables.size()) + " tables; send their pushes together with APPLY GROUP");
+            // A table this directory does not hold cannot be split here: it
+            // was dropped, or is not mirrored. Any other needs its push.
+            try {
+                catalog_->RequireUnusedEpoch(declared.epoch);
+            } catch (const TableArgumentError&) {
+                throw TableArgumentError("group_incomplete", "the push of source table '" + declared.name + "', epoch " +
+                    StoreIdHex(declared.epoch) + ", is missing from transaction " + std::to_string(first.txn->id));
+            }
+        }
+    }
+    if (members.size() > 1U) {
+        std::vector<CatalogTxnParticipant> participants;
+        participants.reserve(members.size());
+        for (const auto& member : members) participants.push_back({member.table, nullptr});
+        auto leases = catalog_->AcquireTxnTables(participants, kMaxTxnDuration, StatementStopToken());
+        for (std::size_t i = 0; i < members.size(); ++i) members[i].lease.emplace(std::move(leases[i].lease));
+    }
+    std::size_t held = 0U;
+    for (auto& member : members) {
+        member.apply = member.store().LockReplicationApply();
+        RequireUnfencedFollower(*catalog_, member.table->name());
+        if (const auto completed = member.store().CompletedRevision(); completed && member.push.revision <= *completed) ++held;
+    }
+    if (held == members.size()) return ApplyReply(false);
+    if (held != 0U)
+        throw TableArgumentError("group_position", "a follower of transaction " + std::to_string(first.txn->id) +
+            " already passed its revision while another did not");
+    for (auto& member : members) {
+        catalog_->RequireDiskRoom(member.table.get());
+        if (member.push.kind == ReplicationPushKind::kProgress)
+            return ApplyReply(member.store().ApplyReplicatedProgress(member.push.revision));
+        if (auto mismatch = ReplicatedWrites(member.store(), member.table->name(), member.push, member.writes); !mismatch.empty())
+            return mismatch;
+    }
+    // The primary's user, in the followers' WAL frames and feeds.
+    const ScopedWriteUser user(first.user ? std::string_view(*first.user) : std::string_view{});
+    if (members.size() == 1U) {
+        auto& member = members.front();
+        return ApplyReply(member.store().ApplyReplicatedCommit(member.push.revision, member.push.commit_time_ms,
+            std::move(member.writes), first.txn.get()));
+    }
+    std::vector<TxnGroupTable> tables;
+    tables.reserve(members.size());
+    for (auto& member : members) {
+        member.snapshot = member.store().BeginTxnSnapshot(kMaxTxnDuration);
+        tables.push_back(TxnGroupTable{.store = &member.store(), .snapshot = member.snapshot.get(),
+            .name = member.table->name(), .reads = {}, .writes = std::move(member.writes), .writer = true,
+            .source_revision = member.push.revision, .source_time_ms = member.push.commit_time_ms});
+    }
+    (void)catalog_->CommitTxnGroup(std::move(tables), kMaxTxnDuration, first.txn.get());
+    return ApplyReply(true);
+}
+
+// A schema, collect or compact push of a source table, in its stream order.
+std::string CommandEngine::ApplyMaintenance(const ReplicationPushValue& value) {
+    const auto epoch = ReadReplicationPushHeader(value).epoch;
+    const auto table = TableOfEpoch(epoch);
+    ReplicationPush push;
+    for (;;) {
+        {
+            const auto lease = table != nullptr ? table->Acquire() : std::nullopt;
+            if (!lease) ThrowNoEpoch(epoch);
+            auto& store = lease->store();
+            const auto& name = table->name();
+            if (!store.follower()) ThrowNotFollower(name);
+            push = ReadReplicationPush(value, store.geometry().dims(), name);
+            const auto apply = store.LockReplicationApply();
+            RequireUnfencedFollower(*catalog_, name);
+            if (const auto completed = store.CompletedRevision(); completed && push.revision <= *completed) return ApplyReply(false);
+            catalog_->RequireDiskRoom(table.get());
+            if (push.kind == ReplicationPushKind::kCollect &&
+                store.ApplyReplicatedCollection(push.revision, push.collected, push.collected_version, push.commit_time_ms))
+                return ApplyReply(true);
+            if (push.kind == ReplicationPushKind::kSchema) {
+                const auto& blocks = store.geometry().layout().schema();
+                const auto& chunks = store.geometry().chunk_schema();
+                if (push.schema_version > blocks.version + 1U) return ApplySchemaMismatch(blocks.version, push.schema_version, name);
+                if (push.schema_version <= blocks.version) {
+                    // A catalog replay or an earlier attempt brought this version.
+                    if (!ContinuesSchema(blocks, push.blocks) || !ContinuesSchema(chunks, push.chunk_columns))
+                        throw TableArgumentError("apply", "schema version " + std::to_string(push.schema_version) +
+                            " of the push is not the one follower '" + name + "' has");
+                    return ApplyReply(store.ApplyReplicatedProgress(push.revision));
+                }
+            }
+        }
+        if (push.kind != ReplicationPushKind::kCollect) break;
+        // A backup can wait for this table's leases while it owns the
+        // chunk's files, so the wait for it holds no lease and no lock.
+        table->AwaitBackupFiles();
+    }
+    // Both reopen the store, which waits for every lease.
+    return ApplyReply(push.kind == ReplicationPushKind::kSchema
+        ? catalog_->ApplyReplicatedSchema(table, push.blocks, push.chunk_columns, push.revision)
+        : catalog_->ApplyReplicatedCompaction(table, push.before, push.revision));
+}
 
 const User* CommandEngine::CurrentUser(SessionState& session) const {
     if (!config_.require_auth) {
@@ -2443,6 +2588,11 @@ std::string CommandEngine::ExecuteStatement(
             }
         };
         CatalogRefresh catalog_refresh{*catalog_feed_, CatalogScopeOf(parsed.statement), session.user, hook_};
+        // Of the pushes APPLY takes, only a schema push changes the catalog.
+        if (const auto* apply = std::get_if<cql::Apply>(&parsed.statement); apply != nullptr &&
+            apply->kind == cql::Apply::Kind::kTable && !parameters.empty() && parameters.front() &&
+            StartsSchemaPush(*parameters.front()))
+            catalog_refresh.scope = CatalogScope{.tables = {}, .all_tables = true};
         // Mark before admitting the decision. A stop accepted during admission
         // releases the mark without taking a statement revision.
         const auto mark_catalog = [this, &catalog_refresh] {
@@ -4011,8 +4161,7 @@ std::string CommandEngine::ExecuteStatement(
                         AppendAppliedPosition(reply, catalog_->ApplyCatalog(*frame));
                         return reply;
                     }
-                    return ApplyTablePushes(*catalog_, [this](const StoreId& epoch) { return TableOfEpoch(epoch); },
-                        parameters, apply.kind == cql::Apply::Kind::kGroup);
+                    return ApplyPushes(parameters, apply.kind == cql::Apply::Kind::kGroup);
                 },
                 [&](const cql::Backup& backup) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
@@ -4139,6 +4288,7 @@ std::string CommandEngine::ExecuteStatement(
                     request.backup = ResolveBackupSource(config_.backup_dir, restore.path);
                     request.table = restore.table;
                     request.name = restore.name;
+                    request.allow_split = restore.allow_split;
                     std::stop_source cancelled;
                     const auto request_stop = [&] { cancelled.request_stop(); };
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
@@ -4154,7 +4304,7 @@ std::string CommandEngine::ExecuteStatement(
                     };
                     const auto result = catalog_->RestoreTable(request);
                     std::string reply;
-                    Protocol::AppendMapHeader(reply, 6);
+                    Protocol::AppendMapHeader(reply, result.split_transactions.empty() ? 6U : 7U);
                     Protocol::AppendBulk(reply, "table");
                     Protocol::AppendBulk(reply, result.name);
                     Protocol::AppendBulk(reply, "epoch");
@@ -4167,6 +4317,11 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendInteger(reply, result.files);
                     Protocol::AppendBulk(reply, "bytes");
                     Protocol::AppendInteger(reply, result.bytes);
+                    if (!result.split_transactions.empty()) {
+                        Protocol::AppendBulk(reply, "split_transactions");
+                        Protocol::AppendArrayHeader(reply, result.split_transactions.size());
+                        for (const auto txn : result.split_transactions) Protocol::AppendInteger(reply, txn);
+                    }
                     return reply;
                 },
                 [&](const cql::PromoteTable& promote) {

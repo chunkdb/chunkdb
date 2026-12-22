@@ -125,8 +125,9 @@ DROP, SWAP, RENAME and restore admission wait for open groups touching their tab
 They settle durability dependencies and publish lifecycle changes before releasing admission.
 An old transaction's later statement or commit detects the changed identity instead of applying to a replacement table.
 A multi-table backup pins a single directory group boundary and includes its admitted decisions and referenced seals.
-Subset restore checks the backup's current and retained group membership against the selected epochs.
+Subset restore checks the backup's current and retained group membership against the selected epochs. A backup cut includes whole groups, so a whole restore needs no check.
 Without `--allow-split` it refuses an incomplete membership set; with that flag it reports the affected visible transaction IDs.
+The synced cross-table slot keeps no seals: the membership is the TXN TLV of the frames a table's WAL still holds, and a group that checkpoints absorbed into images is not found. Only other tables of the backup count as missing members.
 
 ## Block deltas
 

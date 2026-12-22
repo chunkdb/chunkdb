@@ -400,6 +400,8 @@ struct RestoreTable {
     std::string table;
     std::string path;
     std::string name;
+    // Also when the table holds only its part of a cross-table transaction.
+    bool allow_split = false;
 };
 // Exchanges the names of two tables atomically.
 struct SwapTables {

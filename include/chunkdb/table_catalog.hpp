@@ -273,7 +273,8 @@ struct TableRestoreRequest {
     std::function<void(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)> progress{};
     // Only the chunks this area selects (chunkdb_restore --area).
     std::optional<ChunkAreaSelector> area{};
-    // Restore an area that splits commits (SelectRestoredArea).
+    // Restore an area that splits commits (SelectRestoredArea), or a table
+    // without the other tables its cross-table transactions changed.
     bool allow_split = false;
 };
 struct TableRestoreResult {
@@ -287,6 +288,9 @@ struct TableRestoreResult {
     // With an area: its chunks, and the revisions of the commits it splits.
     std::uint64_t chunks = 0;
     std::vector<std::uint64_t> split_revisions{};
+    // Ascending ids of the transactions, as the restored WAL frames name
+    // them, that also changed another table of the backup.
+    std::vector<std::uint64_t> split_transactions{};
 };
 
 struct TablePromotionResult {
@@ -343,6 +347,9 @@ class Table : public std::enable_shared_from_this<Table> {
     // exclusive statement holds or waits for it, after a failure (its feed
     // cleanup included), or once it was dropped.
     [[nodiscard]] std::optional<Lease> TryAcquire();
+    // Waits until no backup owns the table's files. The caller holds no
+    // lease: the backup may be draining them.
+    void AwaitBackupFiles();
 
     [[nodiscard]] std::unique_ptr<FeedSubscription> SubscribeFeed(const FeedOptions& options = {});
     [[nodiscard]] std::size_t FeedBufferBytes() const noexcept { return effective_feed_buffer_bytes_.load(std::memory_order_acquire); }
@@ -638,7 +645,21 @@ struct CatalogTxnLease {
 class TableCatalog {
     friend class CommandEngine;
     friend class TxnGroupJournal;
-    std::string CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining);
+    // With `source`, APPLY GROUP commits that source transaction's parts on
+    // follower tables. The group still takes an id of this directory.
+    std::string CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
+        const CommitTxn* source = nullptr);
+    // APPLY of a source table's next schema version and of its tombstone
+    // compaction, at the source's revision. Callers hold no lease. Return
+    // false, changing nothing, when another APPLY brought the follower to
+    // `revision` meanwhile.
+    [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
+        const TableSchema& chunks, std::uint64_t revision);
+    [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
+        std::uint64_t revision);
+    // With `replicated`, std::nullopt when the follower is not below it.
+    std::optional<std::uint64_t> CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
+        std::optional<std::uint64_t> replicated);
     std::mutex txn_group_mutex_;
     std::condition_variable_any txn_group_changed_;
     bool txn_group_busy_ = false;
@@ -968,7 +989,8 @@ class TableCatalog {
         const TableOptions& options,
         const std::function<void(StoreManifest*)>& change,
         const char* dir_sync_failpoint,
-        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr);
+        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr,
+        const std::function<void(ChunkStore&)>& admit = {});
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps
     // writes from adding values that do not fit meanwhile. Returns the first

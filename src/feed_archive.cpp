@@ -691,6 +691,10 @@ struct FeedArchiveReader::Impl {
                 if (entry->tag) throw std::runtime_error("an archived feed change carries more than one write tag");
                 entry->tag = std::make_shared<const std::string>(std::move(*info.tag));
             }
+            if (info.txn) {
+                if (entry->txn) throw std::runtime_error("an archived feed change carries more than one transaction");
+                entry->txn = std::move(info.txn);
+            }
             if (info.message) {
                 // One frame of a commit carries its message.
                 if (message) throw std::runtime_error("an archived feed change carries more than one message");

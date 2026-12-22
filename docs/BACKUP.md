@@ -225,7 +225,13 @@ A transaction or a multi-chunk follower APPLY commits all its chunks at one revi
 Restore finds them in the revisions the backed-up images and WAL frames still hold, so a commit an image has since absorbed is not found.
 Standalone block and chunk writes affect one chunk per revision. MIGRATE changes metadata and creates no multi-chunk data commit.
 A tombstone keeps the revision of the commit that emptied its chunk and counts too.
-A commit changes one table, so restoring a whole table splits none.
+
+### Split transactions
+
+A backup cut holds every cross-table transaction whole or not at all, so restoring the whole backup never splits one.
+Restoring one table with `--table` or RESTORE TABLE leaves the other tables' parts out. Restore refuses it and names the transaction IDs when the table's backed-up WAL still names a transaction that also changed another table of the backup.
+`--allow-split`, or `ALLOW SPLIT` in the statement, restores the table anyway and prints or returns those IDs.
+As for areas, a transaction that a checkpoint has absorbed into chunk images is no longer named and is not found. A table that was dropped before the backup does not count. Archive restore of one table with `--until-revision` or `--until-time` does not check for split transactions.
 
 ## Repair damaged chunks
 
@@ -305,6 +311,7 @@ The server logs a warning for anything it cannot remove.
 - RESTORE TABLE `TABLE_EXISTS`: restore under another name with AS.
 - RESTORE TABLE refusing features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
 - `chunkdb_restore --area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
+- `chunkdb_restore --table` or RESTORE TABLE naming split transactions: restore the whole backup, or add `--allow-split` or `ALLOW SPLIT`.
 - RESTORE TABLE `INVALID_ARGUMENT` for a missing backup names the backup. Check its name relative to `--backup-dir`.
 - `DISK_FULL reason=disk_full`: BACKUP TO uses space on both the server data filesystem for staging and the backup destination filesystem. RESTORE TABLE writes to the server data filesystem. The server logs the path for a failed copy or staging-file replacement at error level. Free space on that filesystem before retrying.
 

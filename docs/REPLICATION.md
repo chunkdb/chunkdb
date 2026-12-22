@@ -63,13 +63,13 @@ Have the relay send this statement on a dedicated primary protocol connection wi
 WATCH world REPLICATION
 ```
 
-The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. The [loopback capture example](REPLICATION_CAPTURE.md) saves one complete wire push to `push.resp`. Send the saved frame to the follower with the CLI.
+The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication`, `schema`, `collect` and `compact` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. The [loopback capture example](REPLICATION_CAPTURE.md) saves one complete wire push to `push.resp`. Send the saved frame to the follower with the CLI.
 
 ```sh
 chunk-cli --uri "$FOLLOWER_URI" --in push.resp 'APPLY $1'
 ```
 
-For a transaction that wrote several chunks, the relay can also forward the complete push to [APPLY GROUP $1](reference/feed/apply.md#apply-group). This keeps every chunk at the same source revision. A transaction can read other tables, but all writes must belong to one table. [APPLY CATALOG](reference/feed/apply.md#apply-catalog) handles table creation, moves and drops on a separate stream.
+For a transaction that wrote several tables, each table's stream delivers one push with the same `txn` and `txn_tables`. The relay holds a stream at such a push until it has one for each listed epoch, then sends all of them to [APPLY GROUP $1 $2 ...](reference/feed/apply.md#apply-group). The followers take every part together. [APPLY CATALOG](reference/feed/apply.md#apply-catalog) handles table creation, moves and drops on a separate stream.
 
 For human inspection, use an ordinary watch on the primary. The CLI renders changes as text or JSON. Use the protocol connection for binary replication frames.
 
@@ -77,7 +77,7 @@ For human inspection, use an ordinary watch on the primary. The CLI renders chan
 chunk-cli --uri "$PRIMARY_URI" watch world
 ```
 
-The relay must stop on `resync`, a schema or maintenance push it cannot apply, or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower, then retry the same push. See [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication) and [APPLY](reference/feed/apply.md#apply).
+The relay must stop on `resync` or an APPLY error. Forwarding later data or progress after a gap can advance the follower's position past missing changes. After `OUTCOME_UNKNOWN`, recover the table or restart the follower, then retry the same push. See [WATCH REPLICATION](reference/feed/watch-replication.md#watch-replication) and [APPLY](reference/feed/apply.md#apply).
 
 ## Monitor lag
 

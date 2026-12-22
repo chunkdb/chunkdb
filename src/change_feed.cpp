@@ -11,6 +11,7 @@
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunk_store_internal.hpp"
+#include "commit_txn.hpp"
 #include "populated_index_format.hpp"
 #include "wal_replay.hpp"
 #include "feed_protocol.hpp"
@@ -411,6 +412,8 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
         if (replicate && blocks.version < geometry_->layout().schema().version)
             throw std::logic_error("replication feed schema version went backwards");
         const auto first = replicate ? geometry_->layout().schema().version + 1U : blocks.version;
+        if (store.follower() && first != blocks.version)
+            throw std::logic_error("a follower feed cannot cover several schema versions in one reopen");
         for (auto version = first; version <= blocks.version; ++version) {
             const bool current = version == blocks.version;
             const auto historical_blocks = current ? std::optional<TableSchema>{} : SchemaAtVersion(blocks, version);
@@ -420,7 +423,8 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
             auto schema = std::make_shared<FeedEntry>();
             schema->kind = FeedEntry::Kind::kSchema;
             // Reserve its revision before serving any lease of the reopened store.
-            schema->position = {epoch_, store.NextChunkVersion()};
+            // APPLY stored the source revision of the one version it added.
+            schema->position = {epoch_, store.follower() ? clock - 1U : store.NextChunkVersion()};
             schema->schema_version = version;
             schema->columns = block_schema.columns;
             schema->chunk_columns = chunk_schema.columns;
@@ -544,15 +548,17 @@ void ChangeFeed::EnableReplication(ChunkStore& store) {
     replication_capture_.store(true, std::memory_order_release);
 }
 
-void ChangeFeed::RecordCollection(ChunkStore& store, const ChunkIndexRecord& record) {
-    RecordMaintenance(store, &record, 0U);
+void ChangeFeed::RecordCollection(ChunkStore& store, const ChunkIndexRecord& record,
+    std::optional<std::uint64_t> replicated) {
+    RecordMaintenance(store, &record, 0U, replicated);
 }
 
-void ChangeFeed::RecordCompaction(ChunkStore& store, std::uint64_t before) {
-    RecordMaintenance(store, nullptr, before);
+void ChangeFeed::RecordCompaction(ChunkStore& store, std::uint64_t before, std::optional<std::uint64_t> replicated) {
+    RecordMaintenance(store, nullptr, before, replicated);
 }
 
-void ChangeFeed::RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before) {
+void ChangeFeed::RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before,
+    std::optional<std::uint64_t> replicated) {
     // Assign a separate cursor so AFTER can distinguish a delivered write
     // from the collection that follows it, even if the table goes idle.
     // Checkpoint publication serializes these reservations. Publish a bound
@@ -573,7 +579,14 @@ void ChangeFeed::RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* co
     std::uint64_t revision;
     try {
         RunHook(FeedTestHook::Point::kBeforeMaintenanceVersion, 0U);
-        revision = store.NextChunkVersion();
+        if (replicated) {
+            // APPLY gives a follower the source event's revision.
+            revision = *replicated;
+            store.ReserveReplicatedRevision(revision);
+            store.version_clock_.store(revision + 1U, std::memory_order_seq_cst);
+        } else {
+            revision = store.NextChunkVersion();
+        }
     } catch (const std::runtime_error&) {
         LoseMaintenance(store);
         return;
@@ -661,7 +674,9 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
         decltype(entry->messages){}.swap(entry->messages);
         entry->message_chunk.reset();
         entry->tag.reset();
+        entry->txn.reset();
     };
+    std::shared_ptr<const CommitTxn> txn;
     entry->chunk_forms_complete = ordinary && chunk_watchers_.load(std::memory_order_acquire) != 0U &&
         std::all_of(write.frames.begin(), write.frames.begin() + static_cast<std::ptrdiff_t>(write.used), [](const auto& raw) { return !raw.block; });
     std::size_t value_bytes = 0U;
@@ -718,6 +733,15 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
             entry->tag = std::make_shared<const std::string>(std::move(*frame.tag));
             value_bytes += sizeof(std::string) + 2U * sizeof(void*) + entry->tag->capacity();
             if (EntryBytes(*entry) > entry_budget) discard_ordinary();
+        }
+        if (frame.txn) {
+            if (txn) throw std::logic_error("a feed change carries more than one transaction");
+            txn = std::move(frame.txn);
+            if (ordinary) {
+                entry->txn = txn;
+                value_bytes += CommitTxnRetainedBytes(*txn);
+                if (EntryBytes(*entry) > entry_budget) discard_ordinary();
+            }
         }
         entry->schema_version = frame.schema_version;
         entry->commit_time_ms = frame.commit_time_ms;
@@ -856,7 +880,7 @@ ChangeFeed::Decoded ChangeFeed::Decode(const RawWrite& write, FeedTestHook* hook
     }
     std::shared_ptr<const FeedEntry> replica;
     if (replication) {
-        *replication += "_\r\n_\r\n_\r\n"; // tag, txn and txn_tables
+        EndReplicationCommit(*replication, txn.get());
         replica = ReplicationEntry(*entry, FeedEntry::Kind::kReplication, std::move(*replication));
     }
     if (ordinary) {

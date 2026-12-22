@@ -55,7 +55,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
   `partitions` lists one `{partition, acked, attached, peer, last_ack_ms}` map per partition, including partition 0 for a slot created without PARTITIONS.
 - WATCH: start position, followed by change or chunks, schema, progress, or resync events.
 - WATCH CATALOG: the catalog epoch and the revision it starts at, followed by catalog, progress and resync events; see [WATCH CATALOG](watch-catalog.md#watch-catalog).
-- [APPLY and APPLY GROUP](apply.md) return `applied` or `skipped` for one follower.
+- [APPLY and APPLY GROUP](apply.md) return `applied` or `skipped` for one source commit or event.
 - [APPLY CATALOG](apply.md#apply-catalog) returns the saved upstream catalog position. SHOW APPLIED CATALOG returns that position or null.
 - WATCH AREA: `{epoch, revision}`, after the pushes sent with the old areas, including buffered CHUNKS pushes.
   Later pushes carry changes after that revision in the new areas.

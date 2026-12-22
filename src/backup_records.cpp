@@ -1364,6 +1364,8 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
     }
     BackupTableCopy copy;
     copy.cut = *found;
+    for (const auto& other : record.tables)
+        if (other.epoch != copy.cut.epoch) copy.other_epochs.push_back(other.epoch);
     const auto prefix = std::filesystem::path("tables") / copy.cut.name;
     const auto spelling = "tables/" + copy.cut.name + "/";
     // Inventory files of the table by their spelling relative to it, and the

@@ -840,6 +840,11 @@ void TestBackup() {
     ExpectError("RESTORE TABLE world FROM snap", "expected a quoted backup path");
     ExpectError("RESTORE TABLE world FROM $1", "expected a quoted backup path");
     ExpectError("RESTORE TABLE world FROM 'snap' AS", "expected a table name");
+    assert(!restore.allow_split);
+    assert(Get<cql::RestoreTable>("RESTORE TABLE world FROM 'snap' ALLOW SPLIT").allow_split);
+    const auto part = Get<cql::RestoreTable>("RESTORE TABLE world FROM 'snap' AS other ALLOW SPLIT");
+    assert(part.name == "other" && part.allow_split);
+    ExpectError("RESTORE TABLE world FROM 'snap' ALLOW", "expected SPLIT");
     ExpectError("RESTORE TABLE world FROM 'snap' INTO other", "expected the end of the statement");
     const auto swap = Get<cql::SwapTables>("SWAP TABLES world, world_restored");
     assert(swap.first == "world" && swap.second == "world_restored");

@@ -25,6 +25,7 @@
 #include "../src/feed_slots.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/statement_control.hpp"
+#include "../src/store_manifest.hpp"
 
 namespace {
 
@@ -1077,6 +1078,78 @@ void TestReadersInGroupWindow() {
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(2));
 }
 
+// Every push of a cross-table commit names the transaction and its changed
+// tables, also when a slot reads it back from the WAL after a restart.
+void TestGroupFeedIdentity() {
+    using namespace std::chrono_literals;
+    chunkdb::test::ScopedTempDir dir("chunkdb-txn-group-feed");
+    chunkdb::CatalogConfig config;
+    config.data_dir = dir.path();
+    std::string live;
+    chunkdb::FeedPosition start;
+    chunkdb::CommitTxn expected;
+    {
+        const auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
+        CommandEngine engine(chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = chunkdb::txn_test::kTxnDuration}, catalog);
+        chunkdb::SessionState session;
+        const auto run = [&](const std::string& line) { return engine.Execute(session, line + "\r\n"); };
+        assert(run("HELLO 3").starts_with("%"));
+        for (const auto* statement : {"CREATE TABLE b (n u8) CHUNK 2 x 2", "CREATE TABLE a (n u8) CHUNK 2 x 2",
+                "CREATE TABLE c (n u8) CHUNK 2 x 2", "CREATE SLOT 's' ON a"}) ExpectReply(run(statement), "+OK\r\n");
+        const auto a = catalog->Require("a");
+        const auto b = catalog->Require("b");
+        expected = {.id = 1U, .tables = {{"a", a->store_id()}, {"b", b->store_id()}}};
+        start = chunkdb::FeedSlotTestAccess::GetStatus(*a, "s").position;
+        const auto rows = a->SubscribeFeed();
+        const auto forms = a->SubscribeFeed(chunkdb::FeedOptions{.chunks = true});
+        const auto other = b->SubscribeFeed();
+        const auto replica = b->SubscribeFeed(chunkdb::FeedOptions{.replication = true});
+        ExpectReply(run("BEGIN"), "+OK\r\n");
+        ExpectReply(run("GET BLOCK 0 0 FROM c"), "_\r\n");
+        ExpectReply(run("SET BLOCK 0 0 IN a n = 1"), "_\r\n");
+        ExpectReply(run("SET BLOCK 2 0 IN a n = 2"), "_\r\n");
+        ExpectReply(run("SET BLOCK 0 0 IN b n = 3"), "_\r\n");
+        assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n"));
+        std::string tables = "*2\r\n";
+        for (const auto& table : expected.tables)
+            tables += "*2\r\n$1\r\n" + table.name + "\r\n$32\r\n" + chunkdb::StoreIdHex(table.epoch) + "\r\n";
+        const auto change = rows->Next(10s);
+        assert(change && change->txn && *change->txn == expected && change->protocol_frame);
+        live = *change->protocol_frame;
+        assert(live.starts_with(">12\r\n$6\r\nchange\r\n") && live.ends_with("_\r\n:1\r\n*0\r\n*0\r\n" + tables));
+        const auto chunks = forms->Next(10s);
+        assert(chunks && chunks->protocol_frame->starts_with(">11\r\n$6\r\nchunks\r\n") &&
+            chunks->protocol_frame->ends_with("_\r\n:1\r\n*0\r\n" + tables));
+        const auto partner = other->Next(10s);
+        assert(partner && partner->txn && *partner->txn == expected);
+        const auto replicated = replica->Next(10s);
+        assert(replicated && replicated->protocol_frame->starts_with(">10\r\n$11\r\nreplication\r\n") &&
+            replicated->protocol_frame->ends_with("_\r\n:1\r\n" + tables));
+
+        // A member whose writes change nothing is not waited for.
+        ExpectReply(run("BEGIN"), "+OK\r\n");
+        ExpectReply(run("SET BLOCK 0 0 IN a n = 4"), "_\r\n");
+        ExpectReply(run("SET BLOCK 0 0 IN b n = 3"), "_\r\n");
+        assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:2\r\n"));
+        const auto alone = rows->Next(10s);
+        assert(alone && alone->txn && alone->txn->id == 2U && alone->txn->tables.size() == 1U &&
+            alone->txn->tables.front() == expected.tables.front());
+        (void)VersionOf(run("SET BLOCK 0 0 IN a n = 5"));
+        const auto single = rows->Next(10s);
+        assert(single && !single->txn && single->protocol_frame->starts_with(">10\r\n") &&
+            single->protocol_frame->ends_with("_\r\n_\r\n*0\r\n"));
+        chunkdb::FeedSlotTestAccess::Sync(*a);
+    }
+    const auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
+    auto reader = catalog->Require("a")->ReadFeedArchive(start);
+    const auto replayed = reader.Next();
+    assert(replayed && replayed->txn && *replayed->txn == expected && *replayed->protocol_frame == live);
+    const auto alone = reader.Next();
+    assert(alone && alone->txn && alone->txn->id == 2U);
+    const auto single = reader.Next();
+    assert(single && !single->txn && !reader.Next());
+}
+
 void TestGroupArchiveRefusal() {
     chunkdb::test::ScopedTempDir dir("chunkdb-txn-group-archive");
     chunkdb::CatalogConfig config;
@@ -1426,6 +1499,7 @@ int main() {
     TestGroupConflictsAndRollback();
     TestStagedGroupDdl();
     TestReadersInGroupWindow();
+    TestGroupFeedIdentity();
     TestGroupArchiveRefusal();
     TestCrossTableBlockDependencies();
     TestLateReadConflicts();

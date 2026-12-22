@@ -1,6 +1,7 @@
 // Follower tables and APPLY (docs/design/REPLICATION_APPLY.md): a primary
 // engine and a follower engine in separate data directories. The mirror
 // forwards real catalog and table pushes; focused cases build their own.
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -32,6 +33,7 @@
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "catalog_apply.hpp"
 #include "catalog_feed.hpp"
@@ -349,6 +351,198 @@ void ForwardMirrorCommit(Server& follower, MirrorWatches& source_watch, MirrorWa
     assert(change->kind == FeedEntry::Kind::kChange && replay->kind == change->kind);
     assert(change->position == source->position && replay->position == change->position);
     assert(change->protocol_frame && replay->protocol_frame && *replay->protocol_frame == *change->protocol_frame);
+}
+
+// Forwards the next push of a table, which must be of `kind`, and expects the
+// follower to send the same one.
+void ForwardMirrorEvent(Server& follower, MirrorWatches& source_watch, MirrorWatches& follower_watch, FeedEntry::Kind kind) {
+    const auto source = feed_test::Next(*source_watch.replication->watch);
+    assert(source->kind == kind && source->protocol_frame);
+    const auto applied = follower.Apply(*source->protocol_frame);
+    test::RequireReply(applied == "+applied\r\n", applied, "applied");
+    assert(follower.Apply(*source->protocol_frame) == "+skipped\r\n");
+    const auto mirror = feed_test::Next(*follower_watch.replication->watch);
+    assert(mirror->kind == kind && mirror->position == source->position && *mirror->protocol_frame == *source->protocol_frame);
+    if (kind != FeedEntry::Kind::kSchema) return;
+    const auto change = feed_test::Next(*source_watch.changes);
+    const auto replay = feed_test::Next(*follower_watch.changes);
+    assert(change->kind == kind && replay->kind == kind && *replay->protocol_frame == *change->protocol_frame);
+}
+
+struct MirrorTable {
+    MirrorWatches* source;
+    MirrorWatches* mirror;
+};
+
+// Forwards the next push of each table as one source transaction.
+void ForwardMirrorTransaction(Server& follower, const std::vector<MirrorTable>& tables, const std::vector<std::string>& names) {
+    Parameters frames;
+    std::shared_ptr<const CommitTxn> txn;
+    std::string command = "APPLY GROUP";
+    for (const auto& table : tables) {
+        const auto source = feed_test::Next(*table.source->replication->watch);
+        assert(source->kind == FeedEntry::Kind::kReplication && source->protocol_frame);
+        const auto push = ReadReplicationPush(DecodeReplicationValue(*source->protocol_frame), 2U, {});
+        assert(push.txn && (!txn || *txn == *push.txn));
+        txn = push.txn;
+        frames.emplace_back(*source->protocol_frame);
+        command += " $" + std::to_string(frames.size());
+    }
+    assert(txn->tables.size() == names.size());
+    for (std::size_t i = 0U; i < names.size(); ++i) assert(txn->tables[i].name == names[i]);
+    // Neither part goes in alone.
+    ExpectError(follower.Apply(*frames.front()), "INVALID_ARGUMENT reason=group_required ");
+    ExpectError(follower.Run("APPLY GROUP $1", {frames.back()}), "INVALID_ARGUMENT reason=group_incomplete ");
+    const auto applied = follower.Run(command, frames);
+    test::RequireReply(applied == "+applied\r\n", applied, "applied");
+    assert(follower.Run(command, frames) == "+skipped\r\n");
+    for (std::size_t i = 0U; i < tables.size(); ++i) {
+        const auto mirror = feed_test::Next(*tables[i].mirror->replication->watch);
+        assert(*mirror->protocol_frame == *frames[i]);
+        const auto change = feed_test::Next(*tables[i].source->changes);
+        const auto replay = feed_test::Next(*tables[i].mirror->changes);
+        assert(change->txn && *change->txn == *txn && *replay->protocol_frame == *change->protocol_frame);
+    }
+}
+
+// Two tables under cross-table transactions, ALTER on a populated table,
+// expiry, collection, compaction, rename, DROP and follower restarts.
+void TestCrossTableMirror() {
+    Server primary("chunkdb-group-mirror-primary");
+    Server follower("chunkdb-group-mirror-follower", {}, 1U);
+    assert(primary.Run(std::string("CREATE TABLE cells ") + kColumns) == "+OK\r\n");
+    assert(primary.Run("CREATE TABLE jobs (v u8, until u64 NULL) CHUNK 2 x 2 WITH expire_column = until") == "+OK\r\n");
+    auto catalog_watch = Greeted(*primary.engine);
+    assert(primary.engine->Execute(*catalog_watch, "WATCH CATALOG\r\n").starts_with("%2\r\n"));
+    ForwardCatalogFrame(follower, *catalog_watch);
+    auto source_cells = WatchMirror(primary, "cells");
+    auto mirror_cells = WatchMirror(follower, "cells");
+    auto source_jobs = WatchMirror(primary, "jobs");
+    auto mirror_jobs = WatchMirror(follower, "jobs");
+    const std::vector<MirrorTable> both{{&source_cells, &mirror_cells}, {&source_jobs, &mirror_jobs}};
+    const auto run = [&](const std::string& statement, std::string_view expected) {
+        const auto reply = primary.Run(statement);
+        test::RequireReply(reply.starts_with(expected), reply, std::string(expected));
+    };
+    const auto transaction = [&](const std::vector<std::string>& statements) {
+        run("BEGIN", "+OK");
+        for (const auto& statement : statements) run(statement, "_");
+        run("COMMIT", "%2\r\n$3\r\ntxn\r\n");
+    };
+    const auto expect_same = [&](const std::string& table) {
+        for (const auto& statement : {"SCAN CHUNKS FROM " + table + " SINCE 0 WITH DATA", "SCAN CHUNKS FROM " + table + " WITH DATA"})
+            assert(primary.Run(statement) == follower.Run(statement));
+        const auto describe = "DESCRIBE " + table;
+        assert(DescribeField(primary.Run(describe), "revision") == DescribeField(follower.Run(describe), "revision"));
+        const auto source = primary.catalog->Require(table)->Info();
+        const auto mirror = follower.catalog->Require(table)->Info();
+        assert(mirror.follower && source.store_id == mirror.store_id && source.schema == mirror.schema &&
+            source.chunk_schema == mirror.chunk_schema);
+        const auto stats = "SHOW TABLE STATS " + table;
+        for (const auto* field : {"present_blocks", "tombstones"})
+            assert(DescribeField(primary.Run(stats), field) == DescribeField(follower.Run(stats), field));
+    };
+    const auto restart = [&](const std::string& jobs) {
+        const auto cells_cut = mirror_cells.replication->watch->position();
+        const auto jobs_cut = mirror_jobs.replication->watch->position();
+        mirror_cells = {};
+        mirror_jobs = {};
+        follower.Restart();
+        mirror_cells = WatchMirror(follower, "cells", cells_cut);
+        mirror_jobs = WatchMirror(follower, jobs, jobs_cut);
+    };
+
+    transaction({"SET BLOCK 0 0 IN jobs v = 5, until = 1", "SET BLOCK 0 0 IN cells n = 1, s = 'a'", "SET BLOCK 2 0 IN cells n = 2"});
+    ForwardMirrorTransaction(follower, both, {"cells", "jobs"});
+    expect_same("cells");
+    expect_same("jobs");
+    restart("jobs");
+    expect_same("cells");
+    expect_same("jobs");
+
+    // ALTER on a populated table: old chunks read through the new schema.
+    run("ALTER TABLE cells ADD COLUMN extra u8 DEFAULT 7", "+OK");
+    ForwardMirrorEvent(follower, source_cells, mirror_cells, FeedEntry::Kind::kSchema);
+    ForwardCatalogFrame(follower, *catalog_watch);
+    assert(follower.Run("GET BLOCK 0 0 FROM cells COLUMNS n, extra") == "*2\r\n:1\r\n:7\r\n");
+    expect_same("cells");
+    run("SET BLOCK 1 0 IN cells n = 3, extra = 9", ":");
+    ForwardMirrorCommit(follower, source_cells, mirror_cells, true);
+    run("ALTER TABLE cells RENAME COLUMN s TO label", "+OK");
+    ForwardMirrorEvent(follower, source_cells, mirror_cells, FeedEntry::Kind::kSchema);
+    ForwardCatalogFrame(follower, *catalog_watch);
+    run("ALTER TABLE cells ADD CHECK small (n < 200)", "+OK");
+    ForwardMirrorEvent(follower, source_cells, mirror_cells, FeedEntry::Kind::kSchema);
+    ForwardCatalogFrame(follower, *catalog_watch);
+    {
+        // The schema and its revision are one durable step.
+        const auto cut = DescribeField(follower.Run("DESCRIBE cells"), "revision");
+        const auto position = mirror_jobs.replication->watch->position();
+        const auto cells_position = mirror_cells.replication->watch->position();
+        mirror_cells = {};
+        mirror_jobs = {};
+        follower.Restart();
+        assert(DescribeField(follower.Run("DESCRIBE cells"), "revision") == cut);
+        mirror_cells = WatchMirror(follower, "cells", cells_position);
+        mirror_jobs = WatchMirror(follower, "jobs", position);
+    }
+    expect_same("cells");
+
+    // Expiry empties the jobs chunk, then the primary's checkpoint collects it.
+    ExpiryTestAccess::RunSweep(*primary.catalog, "jobs");
+    ForwardMirrorCommit(follower, source_jobs, mirror_jobs, false, 1U, "@expire");
+    expect_same("jobs");
+    primary.catalog->Require("jobs")->Acquire()->store().CheckpointForTests(0, 0);
+    ForwardMirrorEvent(follower, source_jobs, mirror_jobs, FeedEntry::Kind::kCollect);
+    expect_same("jobs");
+    assert(DescribeField(follower.Run("SHOW TABLE STATS jobs"), "tombstones") == ":1");
+
+    transaction({"SET BLOCK 1 1 IN cells n = 4, label = 'b'", "SET BLOCK 1 0 IN jobs v = 6", "DELETE BLOCK 2 0 FROM cells"});
+    ForwardMirrorTransaction(follower, both, {"cells", "jobs"});
+    restart("jobs");
+    expect_same("cells");
+    expect_same("jobs");
+
+    // Compaction drops the tombstone of the deleted cells chunk.
+    primary.catalog->Require("cells")->Acquire()->store().CheckpointForTests(1, 0);
+    ForwardMirrorEvent(follower, source_cells, mirror_cells, FeedEntry::Kind::kCollect);
+    assert(DescribeField(follower.Run("SHOW TABLE STATS cells"), "tombstones") == ":1");
+    const auto before = std::stoull(DescribeField(primary.Run("DESCRIBE cells"), "revision").substr(1U)) + 1U;
+    run("COMPACT TOMBSTONES cells BEFORE " + std::to_string(before), ":");
+    ForwardMirrorEvent(follower, source_cells, mirror_cells, FeedEntry::Kind::kCompact);
+    expect_same("cells");
+    assert(DescribeField(follower.Run("SHOW TABLE STATS cells"), "tombstones") == ":0");
+
+    // A rename ends the table's watches. A new one starts at a fresh cut,
+    // which progress brings to the follower.
+    run("ALTER TABLE jobs RENAME TO tasks", "+OK");
+    ForwardCatalogFrame(follower, *catalog_watch);
+    source_jobs = WatchMirror(primary, "tasks");
+    const auto cut = source_jobs.replication->watch->position();
+    assert(follower.Apply(ProgressPush(StoreIdHex(cut.epoch), cut.revision)) == "+applied\r\n");
+    mirror_jobs = WatchMirror(follower, "tasks");
+    transaction({"SET BLOCK 0 0 IN tasks v = 8", "SET BLOCK 0 1 IN cells n = 5"});
+    ForwardMirrorTransaction(follower, both, {"cells", "tasks"});
+    expect_same("cells");
+    expect_same("tasks");
+
+    // The primary drops a table before its last part is forwarded. The other
+    // table takes its part once the follower dropped the table too.
+    transaction({"SET BLOCK 0 0 IN tasks v = 9", "SET BLOCK 0 1 IN cells n = 6"});
+    source_jobs = {};
+    run("DROP TABLE tasks", "+OK");
+    const auto last = feed_test::Next(*source_cells.replication->watch);
+    ExpectError(follower.Run("APPLY GROUP $1", {*last->protocol_frame}), "INVALID_ARGUMENT reason=group_incomplete ");
+    mirror_jobs = {};
+    ForwardCatalogFrame(follower, *catalog_watch);
+    assert(!follower.catalog->Find("tasks"));
+    assert(follower.Run("APPLY GROUP $1", {*last->protocol_frame}) == "+applied\r\n");
+    assert(*feed_test::Next(*mirror_cells.replication->watch)->protocol_frame == *last->protocol_frame);
+    assert(*feed_test::Next(*mirror_cells.changes)->protocol_frame == *feed_test::Next(*source_cells.changes)->protocol_frame);
+    expect_same("cells");
+    mirror_cells = {};
+    follower.Restart();
+    expect_same("cells");
 }
 
 void TestTwoTableMirrorAcrossRestart() {
@@ -956,6 +1150,155 @@ struct Pair {
         assert(DescribeField(primary.Run("DESCRIBE t"), "revision") == DescribeField(follower.Run("DESCRIBE f"), "revision"));
     }
 };
+
+void TestApplyMaintenanceRefusals() {
+    Pair pair;
+    auto& follower = pair.follower;
+    auto watch = pair.primary.catalog->Require("t")->SubscribeFeed(
+        FeedOptions{.after = FeedPosition{pair.primary.catalog->Require("t")->store_id(), 0U}, .replication = true});
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    assert(follower.Apply(*feed_test::Next(*watch)->protocol_frame) == "+applied\r\n");
+    assert(pair.primary.Run("ALTER TABLE t ADD COLUMN one u8 NULL") == "+OK\r\n");
+    assert(pair.primary.Run("ALTER TABLE t ADD COLUMN two u8 NULL") == "+OK\r\n");
+    const auto first = *feed_test::Next(*watch)->protocol_frame;
+    const auto second = *feed_test::Next(*watch)->protocol_frame;
+    // A version may not be skipped, and its own history must continue.
+    ExpectError(follower.Apply(second), "SCHEMA_MISMATCH ");
+    auto old_sender = first;
+    old_sender.replace(old_sender.find("block_schema"), 5U, "other");
+    ExpectError(follower.Apply(old_sender), "INVALID_ARGUMENT ");
+    const auto revision = [&] { return std::stoull(DescribeField(follower.Run("DESCRIBE f"), "revision").substr(1U)); };
+    const auto held = revision();
+    const auto collect = [&](std::uint64_t at, std::uint64_t version, std::uint64_t time) {
+        return ">4\r\n" + Bulk("collect") + Bulk(pair.epoch) + UInt(at) + "*1\r\n*4\r\n" + Int(0) + Int(0) + UInt(version) + UInt(time);
+    };
+    const auto compact = [&](std::uint64_t at, std::uint64_t before) {
+        return ">4\r\n" + Bulk("compact") + Bulk(pair.epoch) + UInt(at) + UInt(before);
+    };
+    // Block (0,0) is present, so its chunk is no collected one.
+    ExpectError(follower.Apply(collect(held + 1U, held, 1U)), "INVALID_ARGUMENT ");
+    ExpectError(follower.Apply(compact(held + 1U, held + 2U)), "INVALID_ARGUMENT ");
+    ExpectError(follower.Apply(compact(held + 1U, 0U)), "INVALID_ARGUMENT ");
+    assert(follower.Apply(collect(held, held, 1U)) == "+skipped\r\n");
+    ExpectError(follower.Run("APPLY GROUP $1", {first}), "INVALID_ARGUMENT ");
+    ExpectError(pair.primary.Apply(first), "INVALID_ARGUMENT reason=not_follower ");
+    assert(revision() == held && follower.catalog->Require("f")->Info().schema.version == 1U);
+    assert(follower.Apply(first) == "+applied\r\n");
+    assert(follower.Apply(second) == "+applied\r\n" && follower.Apply(second) == "+skipped\r\n");
+    pair.ExpectSameRevision();
+    follower.Restart();
+    pair.ExpectSameRevision();
+    assert(follower.catalog->Require("f")->Info().schema == pair.primary.catalog->Require("t")->Info().schema);
+    assert(pair.primary.Run("SET BLOCK 1 0 IN t n = 2, two = 5").front() == ':');
+    assert(follower.Apply(*feed_test::Next(*watch)->protocol_frame) == "+applied\r\n");
+    pair.ExpectSameChunk(0, 0);
+}
+
+// Stops a backup that holds the files of a table and has taken its cut.
+struct PausedBackup final : BackupTestHook {
+    std::promise<void> reached;
+    std::promise<void> released;
+    void Run(Point point, std::string_view, std::uint64_t) override {
+        if (point != Point::kAfterCut) return;
+        reached.set_value();
+        released.get_future().wait();
+    }
+};
+
+// A collection that arrives while a backup links the follower's files waits
+// for them: its tombstone is above the backup's cut.
+void TestApplyCollectionDuringBackup() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto source = pair.primary.catalog->Require("t");
+    auto watch = source->SubscribeFeed(FeedOptions{.after = FeedPosition{source->store_id(), 0U}, .replication = true});
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    assert(follower.Apply(*feed_test::Next(*watch)->protocol_frame) == "+applied\r\n");
+    test::ScopedTempDir temp("chunkdb-apply-collect-backup");
+    const auto root = std::filesystem::canonical(temp.path());
+    PausedBackup paused;
+    follower.catalog->SetBackupHookForTests(&paused);
+    auto backup = std::async(std::launch::async, [&] { return follower.catalog->BackupTo(root / "backup", {}); });
+    assert(paused.reached.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+
+    assert(pair.primary.Run("DELETE BLOCK 0 0 FROM t").front() == ':');
+    assert(follower.Apply(*feed_test::Next(*watch)->protocol_frame) == "+applied\r\n");
+    source->Acquire()->store().CheckpointForTests(0, 0);
+    const auto collected = feed_test::Next(*watch);
+    assert(collected->kind == FeedEntry::Kind::kCollect);
+    auto apply = std::async(std::launch::async, [&] { return follower.Apply(*collected->protocol_frame); });
+    BackupTestAccess::WaitForQueuedWriters(follower.catalog->Require("f")->Acquire()->store(), 1U);
+    assert(follower.catalog->Require("f")->Acquire()->store().RetainedTombstoneCount() == 0U);
+    paused.released.set_value();
+    const auto reply = apply.get();
+    test::RequireReply(reply == "+applied\r\n", reply, "applied");
+    const auto result = backup.get();
+    follower.catalog->SetBackupHookForTests(nullptr);
+    assert(result.tables.size() == 1U && result.tables.front().revision < collected->position.revision);
+    assert(follower.catalog->Require("f")->Acquire()->store().RetainedTombstoneCount() == 1U);
+    pair.ExpectSameRevision();
+
+    RestoreBackup(root / "backup", root / "restored");
+    CatalogConfig config;
+    config.data_dir = root / "restored";
+    TableCatalog restored(config);
+    assert(restored.Require("f")->Acquire()->store().GetBlock(0, 0).has_value());
+}
+
+// Collection and compaction revisions are not stored. After a restart both
+// events can arrive again, the collection for a tombstone that is gone.
+void TestApplyMaintenanceAgainAfterRestart() {
+    Pair pair;
+    auto& follower = pair.follower;
+    const auto source = pair.primary.catalog->Require("t");
+    auto watch = source->SubscribeFeed(FeedOptions{.after = FeedPosition{source->store_id(), 0U}, .replication = true});
+    const auto forward = [&] {
+        const auto push = feed_test::Next(*watch);
+        const auto reply = follower.Apply(*push->protocol_frame);
+        test::RequireReply(reply == "+applied\r\n", reply, "applied");
+        return push;
+    };
+    assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
+    (void)forward();
+    const auto deleted = feed_test::VersionReply(pair.primary.Run("DELETE BLOCK 0 0 FROM t"));
+    (void)forward();
+    source->Acquire()->store().CheckpointForTests(0, 0);
+    const auto collected = forward();
+    assert(collected->kind == FeedEntry::Kind::kCollect);
+    // The bound drops the tombstone and stays below the collection's revision.
+    assert(pair.primary.Run("COMPACT TOMBSTONES t BEFORE " + std::to_string(deleted + 1U)).front() == ':');
+    const auto compacted = forward();
+    assert(compacted->kind == FeedEntry::Kind::kCompact);
+    pair.ExpectSameRevision();
+
+    follower.Restart();
+    assert(DescribeField(follower.Run("DESCRIBE f"), "revision") == ":" + std::to_string(deleted));
+    auto mirror = follower.catalog->Require("f")->SubscribeFeed(FeedOptions{.replication = true});
+    for (const auto& push : {collected, compacted}) {
+        const auto reply = follower.Apply(*push->protocol_frame);
+        test::RequireReply(reply == "+applied\r\n", reply, "applied");
+        assert(follower.Apply(*push->protocol_frame) == "+skipped\r\n");
+        assert(*feed_test::Next(*mirror)->protocol_frame == *push->protocol_frame);
+    }
+    pair.ExpectSameRevision();
+    assert(follower.catalog->Require("f")->Acquire()->store().RetainedTombstoneCount() == 0U);
+
+    // Of two connections that send one schema push, one applies it.
+    assert(pair.primary.Run("ALTER TABLE t ADD COLUMN extra u8 NULL") == "+OK\r\n");
+    const auto schema = feed_test::Next(*watch);
+    auto second = Greeted(*follower.engine);
+    std::latch start(2);
+    auto other = std::async(std::launch::async, [&] {
+        start.arrive_and_wait();
+        return follower.engine->Execute(*second, "APPLY $1\r\n", Parameters{*schema->protocol_frame});
+    });
+    start.arrive_and_wait();
+    auto replies = std::vector{follower.Apply(*schema->protocol_frame), other.get()};
+    std::sort(replies.begin(), replies.end());
+    assert((replies == std::vector<std::string>{"+applied\r\n", "+skipped\r\n"}));
+    assert(*feed_test::Next(*mirror)->protocol_frame == *schema->protocol_frame);
+    pair.ExpectSameRevision();
+}
 
 void TestFollowerTable() {
     Pair pair;
@@ -1589,8 +1932,13 @@ void TestApplyGroup() {
     const auto empty = CommitPush(pair.epoch, revision, time, user, 1U, {});
     const auto tables = "*2\r\n*2\r\n" + Bulk("t") + Bulk(pair.epoch) + "*2\r\n" + Bulk("u") + Bulk(other);
     const auto transaction = CommitPush(pair.epoch, revision, time, user, 1U, {chunk}, tables, 1U);
-    ExpectError(apply({transaction, CommitPush(other, revision, time, user, 1U, {chunk}, tables, 1U)}),
+    // Another transaction id, and a part whose declared partner is missing.
+    ExpectError(apply({transaction, CommitPush(other, revision, time, user, 1U, {chunk}, tables, 2U)}),
         "INVALID_ARGUMENT ");
+    ExpectError(follower.Run("APPLY GROUP $1", {transaction}), "INVALID_ARGUMENT reason=group_incomplete ");
+    ExpectError(follower.Apply(transaction), "INVALID_ARGUMENT reason=group_required ");
+    const auto foreign = "*1\r\n*2\r\n" + Bulk("u") + Bulk(other);
+    ExpectError(follower.Apply(CommitPush(pair.epoch, revision, time, user, 1U, {chunk}, foreign, 1U)), "INVALID_ARGUMENT ");
     for (const auto& bad : Parameters{std::nullopt, "bad", *members[1] + Null(), members[0], another, empty,
              transaction, ProgressPush(pair.epoch, revision),
              CommitPush(pair.epoch, revision + 1U, time, user, 1U, {FormChunk(1, 0, revision + 1U, std::nullopt)}),
@@ -1830,6 +2178,95 @@ void TestCrashDuringApply(const std::string& executable, DurabilityMode mode) {
         pair.ExpectSameChunk(0, 0);
         pair.ExpectSameRevision();
         if (!item.committed) ExpectReplayedCommit(pair, push, true);
+    }
+}
+
+// Child: APPLY GROUP of two tables' pushes with a crash failpoint armed.
+int RunTablesCrashChild(const std::filesystem::path& dir, const std::filesystem::path& pushes, const char* failpoint, const char* value) {
+    Parameters frames;
+    for (const auto* name : {"0", "1"}) {
+        std::ifstream input(pushes / name, std::ios::binary);
+        frames.emplace_back(std::string{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()});
+    }
+    CatalogConfig config;
+    config.data_dir = dir;
+    config.query_limits.txn_max_written_chunks = kCrashFollowerChunkLimit;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    auto session = Greeted(engine);
+    const ScopedEnv armed(failpoint, value);
+    (void)engine.Execute(*session, "APPLY GROUP $1 $2\r\n", frames);
+    return 3;
+}
+
+// A process that stops at any step of a two-table APPLY GROUP leaves both
+// followers at the source revisions or both below them.
+void TestCrashDuringTablesApply(const std::string& executable, DurabilityMode mode) {
+    struct Case {
+        const char* failpoint;
+        const char* value;
+        bool committed;
+    };
+    for (const auto& item : std::vector<Case>{
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true},
+             {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true}}) {
+        Server primary("chunkdb-tables-crash-primary");
+        Server follower("chunkdb-tables-crash-follower", {}, kCrashFollowerChunkLimit);
+        std::vector<std::unique_ptr<FeedSubscription>> watches;
+        for (const auto* name : {"a", "b"}) {
+            assert(primary.Run(std::string("CREATE TABLE ") + name + " " + kColumns) == "+OK\r\n");
+            const auto table = primary.catalog->Require(name);
+            assert(follower.Run(std::string("CREATE TABLE ") + name + " " + kColumns + " WITH follower = '" +
+                StoreIdHex(table->store_id()) + "', durability_mode = '" + DurabilityModeName(mode) + "'") == "+OK\r\n");
+            watches.push_back(table->SubscribeFeed(FeedOptions{.replication = true}));
+        }
+        assert(primary.Run("BEGIN") == "+OK\r\n");
+        for (const auto* statement : {"SET BLOCK 0 0 IN a n = 1", "SET BLOCK 2 0 IN a n = 2", "SET BLOCK 0 0 IN b n = 3"})
+            assert(primary.Run(statement) == "_\r\n");
+        assert(primary.Run("COMMIT").starts_with("%2\r\n"));
+        test::ScopedTempDir files("chunkdb-tables-crash-pushes");
+        Parameters frames;
+        for (std::size_t i = 0U; i < watches.size(); ++i) {
+            const auto entry = feed_test::Next(*watches[i]);
+            frames.emplace_back(*entry->protocol_frame);
+            std::ofstream output(files.path() / std::to_string(i), std::ios::binary);
+            output.write(entry->protocol_frame->data(), static_cast<std::streamsize>(entry->protocol_frame->size()));
+            output.close();
+            assert(output);
+        }
+        follower.Close();
+        const int code = RunChild(executable,
+            {"--tables-apply-crash-child", follower.dir.path().string(), files.path().string(), item.failpoint, item.value});
+        if (code != kCrashExit) {
+            std::fprintf(stderr, "%s child for %s=%s exited with %d\n", DurabilityModeName(mode), item.failpoint, item.value, code);
+            assert(false);
+        }
+        follower.Open();
+        const auto same = [&] {
+            for (const auto* name : {"a", "b"}) {
+                const auto scan = std::string("SCAN CHUNKS FROM ") + name + " SINCE 0 WITH DATA";
+                if (primary.Run(scan) != follower.Run(scan)) return false;
+            }
+            return true;
+        };
+        if (item.committed) {
+            assert(same());
+        } else {
+            for (const auto* name : {"a", "b"})
+                assert(DescribeField(follower.Run(std::string("DESCRIBE ") + name), "revision") == ":0");
+        }
+        assert(follower.Run("APPLY GROUP $1 $2", frames) == (item.committed ? "+skipped\r\n" : "+applied\r\n"));
+        assert(same());
+        // The source's identity survives with the frames.
+        auto replay = follower.catalog->Require("b")->Acquire();
+        auto reader = FeedArchiveAccess::Create(replay->store().data_dir(), replay->store().geometry(), replay->store().store_id(),
+            FeedPosition{replay->store().store_id(), 0U}, *replay->store().CompletedRevision(), {}, replay->store().features());
+        const auto event = reader.Next();
+        assert(event && event->txn && event->txn->id == 1U && event->txn->tables.size() == 2U);
     }
 }
 
@@ -2417,11 +2854,15 @@ int main(int argc, char** argv) {
         return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], "APPLY GROUP $1 $2\r\n");
     if (argc == 6 && std::string(argv[1]) == "--catalog-apply-crash-child")
         return RunApplyCrashChild(argv[2], argv[3], argv[4], argv[5], "APPLY CATALOG $1\r\n");
+    if (argc == 6 && std::string(argv[1]) == "--tables-apply-crash-child")
+        return RunTablesCrashChild(argv[2], argv[3], argv[4], argv[5]);
     assert(argc >= 1);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         TestCrashDuringApplyCatalog(argv[0]);
         for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint})
             TestCrashDuringApply(argv[0], mode);
+        for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal})
+            TestCrashDuringTablesApply(argv[0], mode);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--promote-crash") {
@@ -2485,6 +2926,10 @@ int main(int argc, char** argv) {
     TestCatalogExcludesLegacyNameAndRejectsBooleanMarker();
     TestCatalogReplacesEpochInCoalescedAlter();
     TestTwoTableMirrorAcrossRestart();
+    TestCrossTableMirror();
+    TestApplyMaintenanceRefusals();
+    TestApplyCollectionDuringBackup();
+    TestApplyMaintenanceAgainAfterRestart();
     TestCatalogChecksSeedBeforeChangingNames();
     TestCatalogChecksUnmanagedDestinationBeforeDrop();
     return 0;

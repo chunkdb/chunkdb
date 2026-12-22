@@ -9,6 +9,9 @@
 #include <system_error>
 #include <utility>
 
+#include "commit_txn.hpp"
+#include "store_manifest.hpp"
+
 namespace chunkdb {
 
 namespace {
@@ -151,6 +154,63 @@ std::vector<std::optional<std::string>> Row(const ReplicationPushValue& value, c
     return row;
 }
 
+// A field of the map a schema push carries.
+const ReplicationPushValue& Field(const ReplicationPushValue& map, std::string_view key) {
+    if (map.type != '%') Bad("a schema push does not carry a map");
+    const ReplicationPushValue* found = nullptr;
+    for (std::size_t i = 0U; i < map.items.size(); i += 2U) {
+        if (String(map.items[i], "a schema field name") != key) continue;
+        if (found != nullptr) Bad("a schema field is repeated");
+        found = &map.items[i + 1U];
+    }
+    if (found == nullptr) Bad("the schema push has no " + std::string(key));
+    return *found;
+}
+
+StoreId Epoch(const ReplicationPushValue& value) {
+    const auto epoch = ParseEpochHex(String(value, "the epoch"));
+    if (!epoch) Bad("the epoch is not 32 hex digits");
+    return *epoch;
+}
+
+std::shared_ptr<const CommitTxn> ReadTxn(const ReplicationPushValue& id, const ReplicationPushValue& tables,
+    const StoreId& epoch) {
+    auto txn = std::make_shared<CommitTxn>();
+    txn->id = Unsigned(id, "the transaction id");
+    for (const auto& entry : Array(tables, "txn_tables")) {
+        const auto& pair = Array(entry, "a transaction table");
+        if (pair.size() != 2U) Bad("a transaction table is [name, epoch]");
+        txn->tables.push_back({std::string(String(pair[0], "a transaction table name")), Epoch(pair[1])});
+    }
+    try {
+        ValidateCommitTxn(*txn);
+    } catch (const std::invalid_argument& error) {
+        Bad(error.what());
+    }
+    if (std::none_of(txn->tables.begin(), txn->tables.end(), [&](const auto& table) { return table.epoch == epoch; }))
+        Bad("txn_tables does not hold the push's own epoch");
+    return txn;
+}
+
+void ReadSchema(const ReplicationPushValue& map, std::uint8_t dims, ReplicationPush* push) {
+    push->schema_version = Unsigned(Field(map, "schema_version"), "the schema version");
+    if (Unsigned(Field(map, "dims"), "the dimensions") != dims) Bad("the schema push has other dimensions than the table");
+    const auto decode = [&](std::string_view key, auto read) {
+        const auto bytes = String(Field(map, key), "a schema history");
+        if (bytes.size() > kStoreManifestMaxSize) Bad("a schema history is too large");
+        try {
+            return read(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+        } catch (const std::runtime_error& error) {
+            Bad(error.what());
+        }
+    };
+    push->blocks = decode("block_schema", DecodeTableSchema);
+    push->chunk_columns = decode("chunk_schema", DecodeChunkSchema);
+    if (push->schema_version == 0U || push->blocks.version != push->schema_version ||
+        push->chunk_columns.version != push->schema_version || push->blocks.pending || push->chunk_columns.pending)
+        Bad("a schema history does not end at the push's schema version");
+}
+
 const std::vector<ReplicationPushValue>& PushItems(const ReplicationPushValue& push) {
     if (push.type != '>' && push.type != '*') Bad("it is not a push");
     if (push.items.empty()) Bad("it is empty");
@@ -209,13 +269,21 @@ ReplicationPush ReadReplicationPushHeader(const ReplicationPushValue& value) {
     } else if (kind == "progress") {
         if (items.size() != 3U) Bad("a progress push has 3 elements");
         push.kind = ReplicationPushKind::kProgress;
+    } else if (kind == "schema") {
+        if (items.size() != 2U) Bad("a schema push has 2 elements");
+        push.kind = ReplicationPushKind::kSchema;
+        push.epoch = Epoch(Field(items[1], "epoch"));
+        push.revision = Unsigned(Field(items[1], "revision"), "the revision");
+        return push;
+    } else if (kind == "collect" || kind == "compact") {
+        if (items.size() != 4U) Bad("a collect or compact push has 4 elements");
+        push.kind = kind == "collect" ? ReplicationPushKind::kCollect : ReplicationPushKind::kCompact;
     } else {
-        throw std::invalid_argument("APPLY takes replication and progress pushes, not " + std::string(kind.substr(0U, 32U)) +
+        throw std::invalid_argument("APPLY takes replication, schema, collect, compact and progress pushes, not " +
+            std::string(kind.substr(0U, 32U)) +
             (kind == "resync" ? "; after a resync the follower must be built again" : ""));
     }
-    const auto epoch = ParseEpochHex(String(items[1], "the epoch"));
-    if (!epoch) Bad("the epoch is not 32 hex digits");
-    push.epoch = *epoch;
+    push.epoch = Epoch(items[1]);
     push.revision = Unsigned(items[2], "the revision");
     return push;
 }
@@ -225,12 +293,35 @@ ReplicationPush ReadReplicationPush(const ReplicationPushValue& value, std::uint
     if (push.kind == ReplicationPushKind::kProgress) return push;
     if (dims != 2U && dims != 3U) throw std::logic_error("a table has 2 or 3 dimensions");
     const auto& items = value.items;
+    if (push.kind == ReplicationPushKind::kSchema) {
+        ReadSchema(items[1], dims, &push);
+        return push;
+    }
+    if (push.kind == ReplicationPushKind::kCompact) {
+        push.before = Unsigned(items[3], "the compaction bound");
+        if (push.before <= 1U || push.before > push.revision) Bad("the compaction bound is outside the push's revisions");
+        return push;
+    }
+    if (push.kind == ReplicationPushKind::kCollect) {
+        const auto& chunks = Array(items[3], "the chunks");
+        if (chunks.size() != 1U) Bad("a collect push holds one chunk");
+        const auto& fields = Array(chunks.front(), "a chunk");
+        if (fields.size() != static_cast<std::size_t>(dims) + 2U) Bad("a chunk does not have the table's axes");
+        push.collected.x = Signed(fields[0], "a chunk coordinate");
+        push.collected.y = Signed(fields[1], "a chunk coordinate");
+        if (dims == 3U) push.collected.z = Signed(fields[2], "a chunk coordinate");
+        push.collected_version = Unsigned(fields[dims], "a chunk version");
+        push.commit_time_ms = Unsigned(fields[dims + 1U], "a chunk commit time");
+        return push;
+    }
     push.commit_time_ms = Unsigned(items[3], "the commit time");
     if (!IsNull(items[4])) push.user = std::string(String(items[4], "the user"));
     push.schema_version = Unsigned(items[5], "the schema version");
     if (!IsNull(items[7])) throw std::invalid_argument("APPLY does not take a push with a tag yet");
-    if (!IsNull(items[8])) throw std::invalid_argument("cross-table transaction pushes are not supported");
-    if (items.size() == 10U && !IsNull(items[9])) {
+    if (!IsNull(items[8])) {
+        if (items.size() != 10U) Bad("a transaction push has 10 elements");
+        push.txn = ReadTxn(items[8], items[9], push.epoch);
+    } else if (items.size() == 10U && !IsNull(items[9])) {
         const auto& tables = items[9];
         if (tables.type != '*' || tables.items.size() != 1U ||
             (tables.items.front().type != '$' && tables.items.front().type != '+') ||
@@ -279,6 +370,24 @@ ReplicationPush ReadReplicationPush(const ReplicationPushValue& value, std::uint
     return push;
 }
 
+bool SameTxn(const std::shared_ptr<const CommitTxn>& a, const std::shared_ptr<const CommitTxn>& b) {
+    return a && b ? *a == *b : a == b;
+}
+
+bool ContinuesSchema(const TableSchema& next, const TableSchema& schema) {
+    if (next.version < schema.version) return false;
+    const auto earlier = SchemaAtVersion(next, schema.version);
+    // A rename rewrites the text of earlier checks, so they match by name.
+    return earlier.columns == schema.columns && earlier.history == schema.history &&
+        std::equal(earlier.checks.begin(), earlier.checks.end(), schema.checks.begin(), schema.checks.end(),
+            [](const auto& a, const auto& b) { return a.name == b.name; });
+}
+
+bool StartsSchemaPush(std::string_view bytes) noexcept {
+    return (bytes.starts_with(">2\r\n") || bytes.starts_with("*2\r\n")) &&
+        (bytes.substr(4U).starts_with("$6\r\nschema\r\n") || bytes.substr(4U).starts_with("+schema\r\n"));
+}
+
 ReplicationPush ReadReplicationGroup(std::span<const ReplicationPushValue> pushes, std::uint8_t dims,
     std::string_view table) {
     if (pushes.empty()) Bad("APPLY GROUP needs a commit");
@@ -290,8 +399,8 @@ ReplicationPush ReadReplicationGroup(std::span<const ReplicationPushValue> pushe
             Bad("APPLY GROUP takes nonempty commits at a positive revision");
         if (!group.chunks.empty() && (member.epoch != group.epoch || member.revision != group.revision ||
             member.commit_time_ms != group.commit_time_ms || member.user != group.user ||
-            member.schema_version != group.schema_version))
-            Bad("APPLY GROUP needs one epoch, revision, commit time, user and schema version");
+            member.schema_version != group.schema_version || !SameTxn(member.txn, group.txn)))
+            Bad("APPLY GROUP needs one epoch, revision, commit time, user, schema version and transaction for each table");
         for (const auto& chunk : member.chunks) {
             if (chunk.version != member.revision) Bad("a chunk version differs from the group revision");
             if (!coordinates.insert(chunk.coord).second) Bad("APPLY GROUP writes a chunk twice");

@@ -274,8 +274,8 @@ std::vector<Repair> CheckGroup(const fs::path& root, const Slot& slot) {
         const auto table = root / "tables" / result.table_name;
         RequireNoPathLinks(root, table.lexically_relative(root));
         const auto manifest = ReadStoreManifest(table);
-        if (!manifest || manifest->store_id != result.table_epoch || manifest->commit_owner != slot.counter.scope ||
-            manifest->follower) Damage("table identity or owner differs");
+        if (!manifest || manifest->store_id != result.table_epoch || manifest->commit_owner != slot.counter.scope)
+            Damage("table identity or owner differs");
         // The group owns a synced native suffix even on a shared-log table.
         // Its certified prefix can contain earlier materialized shared frames.
         RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite, kKnownFeatures);
@@ -461,7 +461,8 @@ void TxnGroupJournal::Retire(bool committed) {
 void TxnGroupJournal::Published() noexcept { catalog_.last_txn_.store(decision.txn); }
 void TxnGroupJournal::Fence() noexcept { catalog_.txn_group_failed_.store(true); }
 
-std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining) {
+std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
+    const CommitTxn* source) {
     // Archive seals and time restore choose per-table frontiers. They cannot
     // retain the directory decision once the slot has been retired.
     if (config_.wal_archive.enabled())
@@ -489,7 +490,7 @@ std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std:
     } release{*this};
     CheckStatementCancellation();
     TxnGroupJournal journal(*this);
-    return ChunkStore::CommitTransactionGroup(journal, std::move(tables));
+    return ChunkStore::CommitTransactionGroup(journal, std::move(tables), source);
 }
 
 }  // namespace chunkdb

@@ -162,6 +162,7 @@ add_library(chunkdb_core STATIC
     src/table_expiry.cpp
     src/catalog_txn_snapshot.cpp
     src/table_chunk_columns.cpp
+    src/table_follower_schema.cpp
     src/table_tombstones.cpp
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
@@ -170,6 +171,7 @@ add_library(chunkdb_core STATIC
     src/migrations_apply.cpp
     src/uri.cpp
     src/txn_commit.cpp
+    src/commit_txn.cpp
     src/txn_group.cpp
     src/txn_block_rows.cpp
     src/txn_block_memory.cpp

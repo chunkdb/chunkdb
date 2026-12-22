@@ -63,6 +63,7 @@ struct User;
 class ReadRightCheck;
 struct PendingLogin;
 struct ReplicationVoter;
+struct ReplicationPushValue;
 enum class Right : std::uint8_t;
 enum class ServerRight : std::uint8_t;
 
@@ -597,6 +598,10 @@ class CommandEngine {
     void RequireReplication(SessionState& session) const;
     // The table APPLY writes into: the one whose epoch the push names.
     [[nodiscard]] std::shared_ptr<Table> TableOfEpoch(const StoreId& epoch) const;
+    // APPLY and APPLY GROUP of commits and progress, and APPLY of one schema,
+    // collection or compaction push (docs/design/REPLICATION_APPLY.md).
+    [[nodiscard]] std::string ApplyPushes(std::span<const std::optional<std::string>> frames, bool group);
+    [[nodiscard]] std::string ApplyMaintenance(const ReplicationPushValue& value);
     void RequireMonitor(SessionState& session) const;
     // CREATE TABLE: ADMIN on the name, on a prefix of it, or on `*`.
     void RequireCreateRight(SessionState& session, const std::string& table) const;

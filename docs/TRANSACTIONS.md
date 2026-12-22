@@ -55,7 +55,7 @@ SET BLOCK 0 0 IN transfers count = 1
 COMMIT
 ```
 
-The server checks both tables at COMMIT and applies all changes together. The [reply](protocol/transactions.md) includes a directory transaction ID (`txn`) and the revision of each written table (`versions`). Use each table's revision for subsequent version checks. SHOW STATUS includes the latest committed group ID. A multi-table backup captures the entire group or none of it. Change feeds and follower APPLY remain per table.
+The server checks both tables at COMMIT and applies all changes together. The [reply](protocol/transactions.md) includes a directory transaction ID (`txn`) and the revision of each written table (`versions`). Use each table's revision for subsequent version checks. SHOW STATUS includes the latest committed group ID. A multi-table backup captures the entire group or none of it. Each table's change feed carries its part with the same `txn` and the list of changed tables, and [APPLY GROUP](reference/feed/apply.md#apply-group) applies the parts together on followers.
 
 ## Read-only transactions
 

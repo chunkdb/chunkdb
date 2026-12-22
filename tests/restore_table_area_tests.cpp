@@ -317,6 +317,59 @@ void Crash(const Fixture& f) {
     Reply(Query(existing, "GET BLOCK 0 0 FROM published"), "*1\r\n:1\r\n");
 }
 
+// A backup cut holds whole cross-table transactions: the whole backup restores
+// both tables, and one table alone splits those its WAL still names.
+void CrossTableTransactions(const Fixture& f) {
+    const auto source = f.root / "group-source", backup = f.backups / "group";
+    CatalogConfig config;
+    config.data_dir = source;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false, .backup_dir = f.backups, .txn_max_duration = txn_test::kTxnDuration}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view statement) { return engine.Execute(session, std::string(statement) + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    for (const auto* name : {"a", "b", "c"})
+        Reply(run("CREATE TABLE " + std::string(name) + " (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    const auto commit = [&](const std::string& other, int value) {
+        Reply(run("BEGIN"), "+OK\r\n");
+        Reply(run("SET BLOCK 0 0 IN a n = " + std::to_string(value)), "_\r\n");
+        Reply(run("SET BLOCK 0 0 IN " + other + " n = " + std::to_string(value)), "_\r\n");
+        assert(run("COMMIT").starts_with("%2\r\n"));
+    };
+    commit("c", 1);
+    commit("b", 2);
+    assert(run("SET BLOCK 2 0 IN a n = 9").starts_with(":"));
+    // The other half of transaction 1 is in no backup of this directory.
+    Reply(run("DROP TABLE c"), "+OK\r\n");
+    assert(run("BACKUP TO 'group'").starts_with("%4\r\n"));
+
+    const auto args = [&](const std::string& options, const std::filesystem::path& target) {
+        return options + " \"" + backup.string() + "\" \"" + target.string() + "\"";
+    };
+    std::string output;
+    const auto whole = f.root / "group-whole", part = f.root / "group-part";
+    assert(f.Run(args("", whole), &output) == 0);
+    Reply(Query(whole, "GET BLOCK 0 0 FROM a"), "*1\r\n:2\r\n");
+    Reply(Query(whole, "GET BLOCK 0 0 FROM b"), "*1\r\n:2\r\n");
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(whole, findings).errors == 0U);
+
+    assert(f.Run(args("--table a", part), &output) == 1 && !std::filesystem::exists(part));
+    assert(Contains(output, "splits 1 transactions") && Contains(output, "(txn 2)") && Contains(output, "--allow-split"));
+    assert(f.Run(args("--table a --allow-split", part), &output) == 0 && Contains(output, "split transactions: 2\n"));
+    Reply(Query(part, "GET BLOCK 0 0 FROM a"), "*1\r\n:2\r\n");
+    Reply(Query(part, "GET BLOCK 2 0 FROM a"), "*1\r\n:9\r\n");
+    assert(VerifyDataDirectory(part, findings).errors == 0U);
+
+    assert(run("RESTORE TABLE b FROM 'group' AS copy").starts_with("-ERR INVALID_ARGUMENT reason=split_transactions "));
+    const auto allowed = run("RESTORE TABLE b FROM 'group' AS copy ALLOW SPLIT");
+    assert(allowed.starts_with("%7\r\n") && allowed.ends_with("$18\r\nsplit_transactions\r\n*1\r\n:2\r\n"));
+    Reply(run("GET BLOCK 0 0 FROM copy"), "*1\r\n:2\r\n");
+    // The restored frames no longer name epochs of the backed-up directory.
+    assert(run("BACKUP TO 'again'").starts_with("%4\r\n"));
+    assert(run("RESTORE TABLE copy FROM 'again' AS second").starts_with("%6\r\n"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -332,6 +385,7 @@ int main(int argc, char** argv) {
     Usage(f);
     CompetingDestination(f);
     Crash(f);
+    CrossTableTransactions(f);
     std::cout << "restore_table_area tests passed\n";
     return 0;
 }

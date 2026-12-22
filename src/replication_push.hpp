@@ -2,12 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "chunkdb/change_feed.hpp"
 #include "chunkdb/chunk_store.hpp"
 
 namespace chunkdb {
@@ -40,7 +42,7 @@ inline constexpr std::size_t kMaxReplicationPushValues = 1U << 20U;
     std::span<const std::optional<std::string>> frames, std::size_t max_bytes,
     std::size_t max_values = kMaxReplicationPushValues);
 
-enum class ReplicationPushKind { kReplication, kProgress };
+enum class ReplicationPushKind { kReplication, kProgress, kSchema, kCollect, kCompact };
 
 struct ReplicatedBlockRow {
     std::int64_t x = 0;
@@ -71,17 +73,37 @@ struct ReplicationPush {
     std::optional<std::string> user;
     std::uint64_t schema_version = 0U;
     std::vector<ReplicatedChunk> chunks;
+    // The source transaction of a cross-table commit; null for another one.
+    std::shared_ptr<const CommitTxn> txn{};
+    // kSchema: both column domains at `schema_version`, with their histories.
+    TableSchema blocks{};
+    TableSchema chunk_columns{};
+    // kCollect: the empty chunk, its deletion's version and commit time
+    // (`commit_time_ms`). kCompact: the exclusive version bound.
+    ChunkCoord collected{};
+    std::uint64_t collected_version = 0U;
+    std::uint64_t before = 0U;
 };
+
+// Whether `next` is `schema` itself or a later version with the same past.
+[[nodiscard]] bool ContinuesSchema(const TableSchema& next, const TableSchema& schema);
+// Whether `bytes` start a schema push, read without decoding them.
+[[nodiscard]] bool StartsSchemaPush(std::string_view bytes) noexcept;
 
 // The kind and epoch of a decoded push, before the table is known. Throws
 // std::invalid_argument for a push APPLY does not take.
 [[nodiscard]] ReplicationPush ReadReplicationPushHeader(const ReplicationPushValue& push);
-// The whole push, including any table list, for the follower selected by epoch.
+// The whole push for the follower selected by epoch. The table list of a
+// commit without a transaction names at most `table`; that of a cross-table
+// commit is ordered and holds the push's epoch.
 [[nodiscard]] ReplicationPush ReadReplicationPush(const ReplicationPushValue& push, std::uint8_t dims,
     std::string_view table);
 // All chunks of one single-table commit, with one identity and no repeats.
 [[nodiscard]] ReplicationPush ReadReplicationGroup(std::span<const ReplicationPushValue> pushes,
     std::uint8_t dims, std::string_view table);
+
+// Whether both commits belong to the same source transaction, or to none.
+[[nodiscard]] bool SameTxn(const std::shared_ptr<const CommitTxn>& a, const std::shared_ptr<const CommitTxn>& b);
 
 // 32 hex digits to an epoch; std::nullopt for anything else.
 [[nodiscard]] std::optional<StoreId> ParseEpochHex(std::string_view hex);
