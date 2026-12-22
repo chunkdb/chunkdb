@@ -184,7 +184,7 @@ void TxnRequestLedger::WaitLocked(std::unique_lock<std::mutex>& lock, const Key&
     }
     if (uncertain_ && !pending_.empty() && pending_.front().key == key)
         throw WriteOutcomeUnknownError("the outcome of the commit with this ID is known after a writer restart",
-            WriteOutcomeUnknownError::Stage::kTransactionCommitSync);
+            WriteOutcomeUnknownError::Stage::kTransactionCommitSync, /*restart_required=*/true);
 }
 
 std::optional<CommitGroupDecision> TxnRequestLedger::FindLocked(const Key& key) {

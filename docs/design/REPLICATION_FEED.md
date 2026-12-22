@@ -19,7 +19,7 @@ One push per commit, in commit order, with every chunk the commit changed:
 
 `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`
 
-The sender uses ten fields. `tag` is always null here, and the ordinary feed delivers it. `txn` and `txn_tables` are null except for a [cross-table transaction](#group-pushes).
+The sender uses ten fields. `tag` is the commit's [write tag](../protocol/write-tags.md) or null. `txn` and `txn_tables` are null except for a [cross-table transaction](#group-pushes).
 APPLY also accepts nine fields, without `txn_tables`.
 With a null `txn`, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.
 The sender uses null for single-table commits so they can apply to a follower with a different name.

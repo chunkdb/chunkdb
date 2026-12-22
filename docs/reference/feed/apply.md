@@ -4,7 +4,7 @@
 The WAL frames and live WATCH event carry the user supplied in the push.
 APPLY needs REPLICATION and is refused inside a transaction and on a `--read-only` server.
 The application supplies `$1` as the RESP3 bytes of a `replication`, `schema`, `collect`, `compact` or `progress` push, up to `--feed-buffer-bytes` and 1048576 values. An application can obtain these pushes from [WATCH REPLICATION](watch-replication.md#watch-replication). APPLY rejects `resync` pushes. The application must stop at a gap before applying later pushes.
-A `replication` push is `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`, with a null `tag`.
+A `replication` push is `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`. `tag` is the source commit's [write tag](../../protocol/write-tags.md) or null, and the follower keeps it.
 With a null `txn`, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.
 With a `txn`, `txn_tables` holds the transaction's `[table, epoch]` pairs, including the push's own epoch. APPLY takes such a push only when it is the whole transaction. A transaction over several tables goes through [APPLY GROUP](#apply-group).
 Each chunk is `[cx, cy(, cz), version, kind, data]` with `version` equal to `revision`.
@@ -46,6 +46,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | INVALID_ARGUMENT | The push is malformed, NULL, or of a kind APPLY does not take, such as `resync`, or a schema push does not continue the follower's history, or a collected chunk is not the follower's deletion at that version. |
 | INVALID_ARGUMENT `reason=archive_enabled` | APPLY GROUP writes several followers of a server with WAL archiving on. |
 | INVALID_ARGUMENT `reason=feature_disabled feature=commit_groups` | The push carries a `txn` and the follower's directory lacks `commit_groups`. |
+| INVALID_ARGUMENT `reason=feature_disabled feature=write_tags` | The push carries a `tag` and the follower's directory lacks `write_tags`. |
 | INVALID_ARGUMENT `reason=group_required` | APPLY received one part of a transaction that changed several tables. |
 | INVALID_ARGUMENT `reason=group_incomplete` | APPLY GROUP lacks the push of a declared table that this directory holds. |
 | INVALID_ARGUMENT `reason=group_position` | One follower of the transaction already passed its revision and another did not. |
@@ -69,7 +70,7 @@ The receiver checks the pushes against `txn_tables`. A declared table that this 
 
 If you supply the chunks of a table in several frames, send them together in one statement. Each parameter holds a complete [replication push](#apply) with a nonempty subset of the chunks. Number the parameters consecutively from `$1` in order. Include every chunk exactly once. The statement defines the complete set of chunks, so the receiver cannot detect a chunk omitted by the caller. Sending parts as separate statements can advance the revision after the first part and skip the rest.
 
-All frames of one table must agree on positive revision, commit time and schema version, and all frames on user, `txn` and `txn_tables`. Every chunk version must equal its table's revision. Repeated coordinates, mixed commits and progress receive INVALID_ARGUMENT. The entire statement shares the `--feed-buffer-bytes` and 1048576-value limits.
+All frames of one table must agree on positive revision, commit time and schema version, and all frames on user, `tag`, `txn` and `txn_tables`. Every chunk version must equal its table's revision. Repeated coordinates, mixed commits and progress receive INVALID_ARGUMENT. The entire statement shares the `--feed-buffer-bytes` and 1048576-value limits.
 
 The reply is `applied` once all chunks are durable, or `skipped` if every follower has already reached its revision. A successful new commit emits one replication push per follower. Follow the [APPLY retry rules](#apply) with the whole group. After OUTCOME_UNKNOWN from a group over several followers, restart the writer, since RECOVER TABLE cannot settle a directory decision.
 

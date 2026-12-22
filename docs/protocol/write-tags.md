@@ -1,6 +1,6 @@
 # Write tags
 
-A write tag is up to 256 bytes that a client attaches to a commit, for example to recognize its own changes in the feed. [Change pushes](watch-and-durable-slots.md) carry it, live and from a durable slot. Tags do not change write replies or cause a commit on their own.
+A write tag is up to 256 bytes that a client attaches to a commit, for example to recognize its own changes in the feed. [Change pushes](watch-and-durable-slots.md) carry it, live and from a durable slot. [Replication pushes](watch-replication.md) carry it to followers, which keep it. Tags do not change write replies or cause a commit on their own.
 
 ```text
 SET BLOCK 4 2 IN orders status = 2 TAG $1

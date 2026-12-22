@@ -52,7 +52,7 @@ void RequireVersion(std::span<const std::uint8_t> bytes, const std::array<std::u
         throw std::invalid_argument("chunk file header magic mismatch");
     const auto version = ReadLe(bytes.data() + 8, 2);
     if (version == 1)
-        throw std::invalid_argument("created by an earlier development build of 2.0; recreate it");
+        throw std::invalid_argument("written in an earlier format that this build does not read; recreate it");
     if (version != 2) throw std::invalid_argument("unsupported chunk file header version");
 }
 

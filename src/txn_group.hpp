@@ -42,9 +42,11 @@ struct TxnGroupTable {
     bool writer = false;
     bool publishes_message = false;
     TxnGroupEdit* edit = nullptr;
-    // APPLY only: the source's revision and commit time of this table.
+    // APPLY only: the source's revision and commit time of this table, and
+    // the tag of its transaction, the same for every table.
     std::uint64_t source_revision = 0U;
     std::uint64_t source_time_ms = 0U;
+    const std::string* source_tag = nullptr;
 };
 
 inline constexpr auto kTxnGroupFile = "chunkdb.transactions";

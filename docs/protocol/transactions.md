@@ -23,7 +23,7 @@ For example, `{"txn": 7, "versions": {"terrain": 42, "entities": 15}}` shows the
 
 [Change, chunks and replication pushes](watch-and-durable-slots.md) of a transaction that wrote several tables carry the same `txn` and list its changed tables. One transaction changes at most 512 tables.
 
-Writing several tables, or any table after BEGIN ID, needs the `commit_groups` feature. Without it COMMIT returns INVALID_ARGUMENT, with `reason=feature_disabled feature=commit_groups` if the transaction has an ID. While WAL archiving is on it returns `INVALID_ARGUMENT reason=archive_enabled`.
+Writing several tables, or any table after BEGIN ID, needs the `commit_groups` feature. Without it COMMIT returns `INVALID_ARGUMENT reason=feature_disabled feature=commit_groups`. While WAL archiving is on it returns `INVALID_ARGUMENT reason=archive_enabled`.
 
 ## Conflicts and unknown outcomes
 
@@ -31,6 +31,6 @@ A conflict on a statement aborts the transaction. Every later statement repeats 
 
 COMMIT after the transaction's lifetime returns `CONFLICT reason=duration`, also when waiting for chunk locks or other commits used the time up. With BEGIN ID it first looks for the result of an earlier commit with that ID, and an expired COMMIT leaves the ID free for a retry.
 
-If COMMIT of several tables or with an ID reports `OUTCOME_UNKNOWN stage=transaction_commit_sync`, restart the writer before retrying. Until then RECOVER TABLE and DROP TABLE on an affected table return `INVALID_ARGUMENT reason=transaction_recovery`.
+If COMMIT of several tables or with an ID reports `OUTCOME_UNKNOWN stage=transaction_commit_sync`, restart the writer before retrying. Until then RECOVER TABLE and DROP TABLE on an affected table return `INVALID_ARGUMENT reason=transaction_recovery`, and other commits of several tables or with a new ID return `INTERNAL reason=transaction_recovery`.
 
 [Transaction errors](../reference/transactions/errors.md#errors) lists every reason. [Transaction inputs](../durability/transaction-inputs.md) describes the durability of the values a transaction read.

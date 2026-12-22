@@ -317,7 +317,11 @@ ReplicationPush ReadReplicationPush(const ReplicationPushValue& value, std::uint
     push.commit_time_ms = Unsigned(items[3], "the commit time");
     if (!IsNull(items[4])) push.user = std::string(String(items[4], "the user"));
     push.schema_version = Unsigned(items[5], "the schema version");
-    if (!IsNull(items[7])) throw std::invalid_argument("APPLY does not take a push with a tag yet");
+    if (!IsNull(items[7])) {
+        const auto tag = String(items[7], "the tag");
+        if (tag.size() > kMaxWriteTagBytes) Bad("the tag has more than " + std::to_string(kMaxWriteTagBytes) + " bytes");
+        push.tag = std::string(tag);
+    }
     if (!IsNull(items[8])) {
         if (items.size() != 10U) Bad("a transaction push has 10 elements");
         push.txn = ReadTxn(items[8], items[9], push.epoch);
@@ -399,8 +403,8 @@ ReplicationPush ReadReplicationGroup(std::span<const ReplicationPushValue> pushe
             Bad("APPLY GROUP takes nonempty commits at a positive revision");
         if (!group.chunks.empty() && (member.epoch != group.epoch || member.revision != group.revision ||
             member.commit_time_ms != group.commit_time_ms || member.user != group.user ||
-            member.schema_version != group.schema_version || !SameTxn(member.txn, group.txn)))
-            Bad("APPLY GROUP needs one epoch, revision, commit time, user, schema version and transaction for each table");
+            member.schema_version != group.schema_version || member.tag != group.tag || !SameTxn(member.txn, group.txn)))
+            Bad("APPLY GROUP needs one epoch, revision, commit time, user, schema version, tag and transaction for each table");
         for (const auto& chunk : member.chunks) {
             if (chunk.version != member.revision) Bad("a chunk version differs from the group revision");
             if (!coordinates.insert(chunk.coord).second) Bad("APPLY GROUP writes a chunk twice");

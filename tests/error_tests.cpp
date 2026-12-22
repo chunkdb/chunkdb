@@ -215,6 +215,9 @@ int main() {
             "the table has no column nope; use DESCRIBE <table> to check column names") != std::string::npos);
         const auto missing_column = engine.PlanPayload(session, "SET BLOCK 0 0 IN default nope = $1\r\n");
         assert(missing_column.reject_response.find("the table has no column nope; use DESCRIBE default") != std::string::npos);
+        const auto missing_edit = engine.PlanPayload(session, "SET CHUNK 0 0 IN default BLOCKS (SET 0 0 nope = $1)\r\n");
+        assert(missing_edit.reject_response.find("the table has no column nope; use DESCRIBE default to check column names") !=
+            std::string::npos);
         // Clients recognize this exact stem when refreshing a stale schema.
         assert(engine.Execute(session, "SET BLOCK 1 2 IN default bits = $1\r\n", Parameters{std::string(2, '\x01')}) ==
             "-ERR INVALID_ARGUMENT reason=invalid_argument $1 for column bits (bits(4)) must be 1 bytes, got 2\r\n");

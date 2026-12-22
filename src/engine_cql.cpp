@@ -1689,8 +1689,9 @@ std::string CommandEngine::ApplyPushes(std::span<const std::optional<std::string
     }
     const auto& first = members.front().push;
     for (const auto& member : members)
-        if (!SameTxn(member.push.txn, first.txn) || member.push.user != first.user || (members.size() > 1U && !first.txn))
-            throw std::invalid_argument("APPLY GROUP needs the pushes of one source transaction by one user");
+        if (!SameTxn(member.push.txn, first.txn) || member.push.user != first.user || member.push.tag != first.tag ||
+            (members.size() > 1U && !first.txn))
+            throw std::invalid_argument("APPLY GROUP needs the pushes of one source transaction by one user with one tag");
     if (first.txn) {
         for (const auto& declared : first.txn->tables) {
             if (by_epoch.contains(declared.epoch)) continue;
@@ -1733,10 +1734,11 @@ std::string CommandEngine::ApplyPushes(std::span<const std::optional<std::string
     }
     // The primary's user, in the followers' WAL frames and feeds.
     const ScopedWriteUser user(first.user ? std::string_view(*first.user) : std::string_view{});
+    const auto* tag = first.tag ? &*first.tag : nullptr;
     if (members.size() == 1U) {
         auto& member = members.front();
         return ApplyReply(member.store().ApplyReplicatedCommit(member.push.revision, member.push.commit_time_ms,
-            std::move(member.writes), first.txn.get()));
+            std::move(member.writes), first.txn.get(), tag));
     }
     std::vector<TxnGroupTable> tables;
     tables.reserve(members.size());
@@ -1744,7 +1746,7 @@ std::string CommandEngine::ApplyPushes(std::span<const std::optional<std::string
         member.snapshot = member.store().BeginTxnSnapshot(kMaxTxnDuration);
         tables.push_back(TxnGroupTable{.store = &member.store(), .snapshot = member.snapshot.get(),
             .name = member.table->name(), .reads = {}, .writes = std::move(member.writes), .writer = true,
-            .source_revision = member.push.revision, .source_time_ms = member.push.commit_time_ms});
+            .source_revision = member.push.revision, .source_time_ms = member.push.commit_time_ms, .source_tag = tag});
     }
     (void)catalog_->CommitTxnGroup(std::move(tables), kMaxTxnDuration, nullptr, first.txn.get());
     return ApplyReply(true);
@@ -2463,7 +2465,8 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
                     if (parameter == nullptr) continue;
                     const auto index = layout.FindColumn(assignment.column);
                     if (index == std::string_view::npos)
-                        return reject(Protocol::Error("INVALID_ARGUMENT", "the table has no column " + assignment.column));
+                        return reject(Protocol::Error("INVALID_ARGUMENT", "the table has no column " + assignment.column +
+                            "; use DESCRIBE " + chunk->table + " to check column names"));
                     request.parameter_limits[parameter->index - 1U] = ParameterBytes(layout.schema().columns[index].type);
                 }
             }
@@ -4797,7 +4800,7 @@ std::string CommandEngine::ExecuteStatement(
                             } else Protocol::AppendNull(reply.text());
                         }
                         if (reply.size() > kMaxChunkRangeResponseBytes)
-                            throw std::invalid_argument("scan response exceeds its byte limit");
+                            throw std::out_of_range("scan response exceeds its byte limit");
                     }
                     Protocol::AppendBulk(reply.text(), "more");
                     Protocol::AppendBoolean(reply.text(), page.has_more);

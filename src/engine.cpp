@@ -1016,6 +1016,12 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (dynamic_cast<const TableFencedError*>(&error) != nullptr) {
         return Protocol::Error("INTERNAL", error.what());
     }
+    // The cause can name files on the server, so only the restore's log line has it.
+    if (dynamic_cast<const InvalidBackupError*>(&error) != nullptr)
+        return Protocol::Error("INVALID_ARGUMENT", "the backup is incomplete, damaged or of an unsupported version; nothing was "
+            "restored. The server log has the cause; check the backup with chunkdb_verify", {{"reason", "backup_invalid"}});
+    if (dynamic_cast<const TransactionRecoveryRequiredError*>(&error) != nullptr)
+        return Protocol::Error("INTERNAL", error.what(), {{"reason", "transaction_recovery"}});
     if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(&error) != nullptr)
         return Protocol::Error("INTERNAL", error.what(), {{"reason", "index_recovery_required"}});
     if (dynamic_cast<const IndexDdlCommittedError*>(&error) != nullptr)
@@ -1087,9 +1093,10 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
             LogComponent::kStore,
             "command execution error; outcome unknown",
             {{"error", error.what()}});
-        constexpr std::string_view message =
-            "write outcome unknown: it may or may not be applied; the table is fail-closed until "
-            "RECOVER TABLE or a server restart";
+        const std::string_view message = outcome->restart_required()
+            ? "write outcome unknown: it may or may not be applied; only a server restart recovers from this"
+            : "write outcome unknown: it may or may not be applied; the table is fail-closed until "
+              "RECOVER TABLE or a server restart";
         if (!outcome->table().empty())
             return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}, {"table", outcome->table()}});
         return Protocol::Error("OUTCOME_UNKNOWN", message, {{"stage", outcome->stage()}});

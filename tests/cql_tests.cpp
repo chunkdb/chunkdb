@@ -182,7 +182,8 @@ void TestChunkModelScan() {
     assert(ball.has_area && ball.area.around && ball.area.dims == 3U && ball.area.radius == 4 && ball.with_data);
     assert(ball.area.first.x == 1 && ball.area.first.y == -2 && ball.area.first.z == 3);
     assert(!Get<cql::ScanChunks>("SCAN CHUNKS FROM t").has_area);
-    ExpectError("SCAN CHUNKS FROM t AREA 3 0 TO 1 0", "AREA bounds are reversed");
+    // Reversed corners parse, as in GET AREA; the engine refuses them.
+    assert(Get<cql::ScanChunks>("SCAN CHUNKS FROM t AREA 3 0 TO 1 0").area.first.x == 3);
     ExpectError("SCAN CHUNKS FROM t AREA 0 0 TO 1 1 1", "AREA endpoints have different dimensions");
     ExpectError("SCAN CHUNKS FROM t AREA AROUND 0 0 RADIUS -1", "a radius");
     ExpectError("SCAN CHUNKS FROM t LIMIT 2 AREA 0 0 TO 1 1", "expected the end");
@@ -984,7 +985,8 @@ void TestErrors() {
     ExpectError("SET BLOCK 0 0 IN t a = 1 IF VERSION -1", "a version must be between 0");
     ExpectError("DROP t", "expected TABLE");
     ExpectError("FLUSH", "expected WAL");
-    ExpectError("SHOW GRANTS", "expected TABLES, METRICS, STATUS, CONNECTIONS, MIGRATIONS, USERS or SLOTS");
+    ExpectError("SHOW GRANTS", "expected TABLES, TABLE STATS, STATUS, METRICS, CONNECTIONS, COMMIT, MIGRATIONS, SLOTS, USERS, "
+        "REPLICATION GROUP or APPLIED CATALOG, got 'GRANTS'");
 }
 
 // IF <expr> and computed values of SET BLOCK and DELETE BLOCK (#145): a

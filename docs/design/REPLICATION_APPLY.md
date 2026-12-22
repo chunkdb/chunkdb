@@ -35,7 +35,8 @@ The reply is `applied`, or `skipped` when the follower already holds the push.
 - The tenth field `txn_tables` is null, a list containing only the name of the follower selected by epoch, or with a nonnull `txn` the transaction's `[source_table, epoch]` pairs.
 - A `schema` push adds the next schema version, a `collect` push retires one empty chunk and a `compact` push drops old deletion identities. See [follower operations](#follower-operations).
 - A `progress` push raises the follower's completed revision.
-- Other push kinds, a non-null tag and a transaction with further tables are refused with INVALID_ARGUMENT.
+- The follower's WAL frame keeps a non-null `tag`, so its table needs `write_tags`.
+- Other push kinds and a transaction with further tables are refused with INVALID_ARGUMENT.
 
 The WAL frames and live WATCH pushes carry the supplied user.
 The decoder bounds every length before allocating and refuses malformed pushes with INVALID_ARGUMENT.
@@ -51,7 +52,7 @@ The decoder bounds every length before allocating and refuses malformed pushes w
 
 ## APPLY GROUP
 
-`APPLY GROUP $1 [$2 ...]` accepts the commit that WATCH REPLICATION delivers in one push per changed table. A caller supplying several frames for one table must partition its chunks across them and include the complete set in one statement. The decoder shares its byte and value limits across the frames. For each table it requires one revision, commit time and schema version, and across all frames one user and transaction. It checks every chunk version and rejects repeated coordinates and empty chunk lists.
+`APPLY GROUP $1 [$2 ...]` accepts the commit that WATCH REPLICATION delivers in one push per changed table. A caller supplying several frames for one table must partition its chunks across them and include the complete set in one statement. The decoder shares its byte and value limits across the frames. For each table it requires one revision, commit time and schema version, and across all frames one user, tag and transaction. It checks every chunk version and rejects repeated coordinates and empty chunk lists.
 
 The receiver holds one lease and one apply lock per follower. With one follower the combined writes go to the same synced transaction as APPLY, and one intent covers all WAL frames. [Several followers](#cross-table-apply-group) share a directory decision. One feed event per follower carries the commit. Resending a group already at or below the completed revisions returns `skipped`.
 
@@ -84,7 +85,7 @@ RESTORE TABLE creates an independent primary with a new epoch. There is no follo
 ### Cross-table APPLY GROUP
 
 APPLY GROUP takes the pushes of one source transaction as consecutive bulk parameters, one or more per written table. Each push carries the same source `txn` and the complete `txn_tables`. A program holds each table's stream at a group push until every member has arrived. See [group pushes](REPLICATION_FEED.md#group-pushes).
-The receiver needs REPLICATION and resolves each follower by epoch. Before mutation it requires the same user, `txn` and `txn_tables` on all pushes, and a push for every declared epoch that this directory holds, fenced tables included. A push for an epoch without a table is NO_TABLE, a table that is not a follower is `reason=not_follower`, and schema disagreement is SCHEMA_MISMATCH.
+The receiver needs REPLICATION and resolves each follower by epoch. Before mutation it requires the same user, `tag`, `txn` and `txn_tables` on all pushes, and a push for every declared epoch that this directory holds, fenced tables included. A push for an epoch without a table is NO_TABLE, a table that is not a follower is `reason=not_follower`, and schema disagreement is SCHEMA_MISMATCH.
 A declared epoch without a push is accepted only when the directory holds no table of it. The source may have dropped the table before its part was delivered, and a mirror may leave a table out. Nothing can be split here then. The frames and feed still name the complete source set. A program that is behind on the catalog sends all pushes it has and receives NO_TABLE, so it does not lose a part silently.
 A group whose members are all at or below their followers' completed revisions is `skipped`. A mixture is refused with `reason=group_position`, because a stream was forwarded past the group. Revisions can have gaps, so clients must preserve stream order.
 Several followers commit through the directory's [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions), which recovers every member together. The slot takes an ID of the follower directory, from the same counter as its local commits, and no request ID, so the retained local results stay as they are. The WAL frames keep the source ID and table list in their TXN TLV, and each table keeps its source revision, commit time and chunk versions.
