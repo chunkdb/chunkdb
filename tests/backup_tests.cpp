@@ -1576,15 +1576,35 @@ void DropMoveFailureReturnsError() {
             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         assert(handle != INVALID_HANDLE_VALUE);
         const std::unique_ptr<void, decltype(&CloseHandle)> pinned(handle, &CloseHandle);
+        std::atomic<bool> named{false};
+        SetLogSinkForTests([&, own = "process=" + std::to_string(GetCurrentProcessId())](const std::string& line) {
+            if (line.find("holds a file of a directory that cannot move") != std::string::npos && line.find(own) != std::string::npos)
+                named = true;
+        });
 #else
         const ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE", "1");
 #endif
         assert(run("DROP TABLE a") == "-ERR INTERNAL reason=internal internal error\r\n");
+#ifdef _WIN32
+        SetLogSinkForTests({});
+        assert(named);
+#endif
         assert(catalog->Find("a") && run("GET BLOCK 0 0 FROM a") == "_\r\n");
         assert(run("PING") == "+PONG\r\n");
     }
     assert(run("DROP TABLE a") == "+OK\r\n");
     assert(!catalog->Find("a"));
+#ifdef _WIN32
+    // A holder that lets go during the retries does not fail the statement.
+    assert(run("CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    const auto handle = CreateFileW((source / "tables" / "a").c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    assert(handle != INVALID_HANDLE_VALUE);
+    auto drop = std::async(std::launch::async, [&] { return run("DROP TABLE a"); });
+    std::this_thread::sleep_for(20ms);
+    assert(CloseHandle(handle));
+    assert(drop.get() == "+OK\r\n");
+#endif
 }
 
 void CancelCatalogWaitAndRestrictions() {
