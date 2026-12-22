@@ -512,6 +512,10 @@ ChunkStore::ChunkStore(StoreConfig config)
             initialized_ec) {
             store_preexisting = true;
         }
+        std::error_code recovery_ec;
+        if (std::filesystem::exists(data_dir_ / kFeedRecoveryFileName, recovery_ec) || recovery_ec) {
+            store_preexisting = true;
+        }
     }
 
     if (access_mode_ == AccessMode::kReadWrite) {
@@ -593,7 +597,8 @@ ChunkStore::ChunkStore(StoreConfig config)
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
         const auto previous_ceiling = version_clock_ceiling_.load(std::memory_order_relaxed);
         const auto previous_snapshot = InitializeSnapshotGeneration(store_preexisting);
-        InitializeFeedRecoveryCut(previous_snapshot, previous_ceiling);
+        InitializeFeedRecoveryCut(previous_snapshot, previous_ceiling,
+            DecodeTableOptions(manifest.options).durability_mode == DurabilityMode::kRelaxed);
         if (recover_shared_log) {
             const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
             shared_durability_log_ = std::make_unique<SharedDurabilityLog>(

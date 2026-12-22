@@ -336,7 +336,10 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
     else manifest.features.incompat &= ~kFeatureCommitGroups;
     if (enable_write_tags) manifest.features.incompat |= kFeatureWriteTags;
     // A parent position cannot describe a table that dropped chunks at the cut.
-    manifest.lineage = TableLineage{old_epoch, cut.revision, discarded_chunks};
+    // A backup reserves its cut past revisions a crash may have lost, except
+    // at the last one: nothing proves that cut, so its readers rebuild too.
+    const bool last_revision = cut.revision == std::numeric_limits<std::uint64_t>::max() - 1U;
+    manifest.lineage = TableLineage{old_epoch, cut.revision, discarded_chunks || last_revision};
     // A new epoch is no copy of a primary: the restored table takes writes.
     manifest.follower.reset();
     AtomicWrite(StoreManifestPath(directory), SerializeStoreManifest(manifest), true, true);

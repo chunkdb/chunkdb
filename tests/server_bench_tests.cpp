@@ -2158,9 +2158,9 @@ void TestWatchCatchUpLatchesFirstArrival() {
     WatchFrontierLag lag;
     const DeliveryClock::time_point writes_end{};
     lag.Sample(3U, 7U, writes_end);
-    lag.Advance(5U, writes_end + 100ms);
-    lag.Advance(8U, writes_end + 200ms); // Progress or an unrelated revision may cross the target.
-    lag.Advance(9U, writes_end + 1200ms);
+    assert(!lag.Advance(5U, writes_end + 100ms));
+    assert(lag.Advance(8U, writes_end + 200ms)); // Progress or an unrelated revision may cross the target.
+    assert(!lag.Advance(9U, writes_end + 1200ms));
     assert(lag.revisions() == 4U && std::abs(lag.catch_up_s() - 0.2) < 0.0001);
 }
 
@@ -2222,6 +2222,8 @@ void TestTrackedWatchDelivery() {
         assert(delivery.expected_changes == watch.changes && delivery.matched_changes == watch.changes);
         assert(delivery.send_lag_samples == watch.changes);
         assert(delivery.rates && delivery.rates->changes_during_writes + delivery.rates->changes_after_writes == watch.changes);
+        if (delivery.rates->changes_after_writes != 0U)
+            assert(watch.lag_revisions_at_end > 0U && watch.catch_up_s > 0.0);
     };
     const auto set = Run(args);
     check_delivery(set);
@@ -2263,7 +2265,7 @@ void TestTrackedWatchDelivery() {
         return std::nullopt;
     };
     const auto drain_window = stat("watch_through_drain_s");
-    assert(drain_window && *drain_window + 0.000001 >= world.results.front().duration_s);
+    assert(drain_window && std::abs(*drain_window - world.results.front().duration_s - watch.catch_up_s) < 0.000001);
     for (std::string_view thread : {"watch_sender", "watch_feed_io", "watch_reader"}) {
         const auto during = stat(std::string(thread) + "_cpu_s");
         const auto through_drain = stat(std::string(thread) + "_through_drain_cpu_s");
@@ -2359,6 +2361,13 @@ void TestCompatibleWatchReplies() {
     const auto discarded = TestScriptedWatch(map + row + "\r\n_\r\n_\r\n*0\r\n" + later_change, false, false);
     assert(discarded && discarded->results.front().watchers.front().changes == 2U);
     TestScriptedWatch(map + row + "xx_\r\n_\r\n*0\r\n", false, true, false, "", "", "invalid bulk terminator");
+    const auto rows = map + ">10\r\n$6\r\nchange\r\n$32\r\n" + epoch + "\r\n:1\r\n:1000\r\n_\r\n:1\r\n*1\r\n";
+    for (const auto* bad : {"_\r\n", "*3\r\n:0\r\n:0\r\n_\r\n", "*4\r\n:0\r\n+0\r\n_\r\n_\r\n"})
+        TestScriptedWatch(rows + bad + "_\r\n_\r\n*0\r\n", false, true, false, "", "", "invalid watch entry");
+    const auto sides = rows + "*4\r\n:0\r\n:0\r\n";
+    TestScriptedWatch(sides + "_\r\n:1\r\n_\r\n_\r\n*0\r\n", false, true, false, "", "", "invalid change row");
+    TestScriptedWatch(sides + "*1\r\n:notanumber\r\n_\r\n_\r\n_\r\n*0\r\n", false, true, false, "", "", "invalid integer");
+    TestScriptedWatch(sides + "*1048575\r\n", false, true, false, "", "", "frame node budget");
     TestScriptedWatch("%3\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551615\r\n"
         "$7\r\nunknown\r\n*2\r\n*-1\r\n$-1\r\n", false, false);
     TestScriptedWatch("%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n(18446744073709551616\r\n",

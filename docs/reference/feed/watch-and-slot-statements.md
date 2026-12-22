@@ -116,6 +116,7 @@ Defaults are 64 watches, 67108864 live feed bytes per table, and 1073741824 reta
 Decoded replay windows on a table share the greater of `feed_buffer_bytes` and 256 KiB of credit. One additional revision within that limit can wait while ready watches drain the window. A watch can hold its current pending change while waiting for output credit.
 Slot watches on a table share another `feed_buffer_bytes` of credit for replay state carried between durable frontiers. Finished replay passes release their pin on archived files.
 Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches.
+An ordinary watch that exhausts its share or falls behind retained history receives `resync`. Keep reading while [rebuilding state](../../FEED_RESUME.md#rebuild-after-resync).
 A slot change larger than its share waits until the watch has sent its earlier output, then takes its turn, in arrival order, for a separate table pool of `feed_buffer_bytes`.
 While it waits, the watch sends no progress events.
 The server closes a connection sending any event larger than its share, including schema, progress and resync events, when no byte of it is written for `--client-io-timeout-ms`, which frees the pool; on TLS each completed record of up to 16 KiB counts as written.

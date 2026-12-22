@@ -3,3 +3,7 @@
 - Batch live watch publication and plain TCP output to reduce delivery overhead (#431)
 - Let watches drain already committed revisions while a writer waits for the next durable clock range (#431)
 - Avoid a heap allocation for short WAL span lists and reduce value copying in the watch benchmark (#431)
+- Stream packed fixed-width changes in batches to ordinary watches and report single-subscriber latency and drain time in the watch budget (#431)
+- Keep requesting resync from possibly lost relaxed revisions after a change of durability mode, a multi-process open, or a restore from a later backup (#431)
+- Accept WATCH REPLICATION AFTER at revision 0 on a relaxed table that recovered empty after a crash (#431)
+- Refuse a version clock below the saved watch recovery ceiling, include that ceiling in rebuild-version-clock, and check the recovery record in chunkdb_verify (#431)

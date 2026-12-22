@@ -60,7 +60,6 @@ constexpr auto kLastVersionReservationStart =
 // never silently reset the clock and reissue an already-exposed token.
 constexpr std::array<std::uint8_t, 4> kVersionClockMagic = {'C', 'K', 'V', 'R'};
 constexpr std::array<std::uint8_t, 4> kInitializedMarkerMagic = {'C', 'K', 'I', 'D'};
-constexpr auto kFeedRecoveryFile = "chunkdb.feed-recovery";
 
 [[nodiscard]] std::vector<std::uint8_t> SerializeInitializedMarker() {
     std::vector<std::uint8_t> bytes;
@@ -111,6 +110,16 @@ bool TryParseVersionClockRecord(
     return true;
 }
 
+std::optional<std::uint64_t> ReadFeedRecoveryCeiling(const std::filesystem::path& data_dir) {
+    const auto path = data_dir / kFeedRecoveryFileName;
+    const auto bytes = ReadOptionalRegularFile(path, kVersionClockRecordSize, "live watch recovery record");
+    if (!bytes) return std::nullopt;
+    std::uint64_t ceiling = 0U;
+    if (!TryParseVersionClockRecord(*bytes, &ceiling))
+        throw std::runtime_error("invalid live watch recovery record: " + path.string());
+    return ceiling;
+}
+
 bool IsValidInitializedStoreMarker(const std::vector<std::uint8_t>& bytes) {
     return IsValidInitializedMarker(bytes);
 }
@@ -143,13 +152,9 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
     if (access_mode_ == AccessMode::kReadOnly) {
         return;
     }
-    if (CanExposeRelaxedFeedRevisions()) {
-        const auto path = data_dir_ / kFeedRecoveryFile;
-        if (std::filesystem::exists(path) &&
-            !TryParseVersionClockRecord(LoadFile(path, kVersionClockRecordSize), &feed_recovery_ceiling_)) {
-            throw std::runtime_error("invalid live watch recovery record: " + path.string());
-        }
-    }
+    // In every durability mode: an earlier relaxed session made the cut
+    // uncertain, and switching the mode does not bring its writes back.
+    feed_recovery_ceiling_ = ReadFeedRecoveryCeiling(data_dir_).value_or(0U);
     version_clock_path_ = data_dir_ / "chunkdb.version";
     const auto initialized_marker_path = data_dir_ / ".chunkdb.initialized";
     // A crash while either record was being replaced leaves its temp file.
@@ -219,7 +224,7 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
             throw std::runtime_error(
                 "both version bookkeeping records are missing: " + version_clock_path_.string() +
                 " and " + initialized_marker_path.string() +
-                "; chunk artifacts or a capped startup scan prevent proving this is a new store. "
+                "; chunk artifacts, a live watch recovery record or a capped startup scan prevent proving this is a new store. "
                 "Restore a consistent backup, run chunkdb_admin rebuild-version-clock, or intentionally "
                 "reinitialize the whole store; refusing to open with a reset clock");
         }
@@ -298,6 +303,15 @@ void ChunkStore::InitializeVersionClock(bool store_preexisting, const std::error
             "); refusing to open so a stale chunk version can never be reissued; run chunkdb_admin rebuild-version-clock to replace it");
     }
 
+    if (persisted_ceiling < feed_recovery_ceiling_) {
+        throw std::runtime_error(
+            "version bookkeeping " + version_clock_path_.string() + " reserves revisions below " +
+            std::to_string(persisted_ceiling) + ", but the live watch recovery record proves reservations below " +
+            std::to_string(feed_recovery_ceiling_) +
+            "; refusing to open so a stale chunk version can never be reissued; "
+            "run chunkdb_admin rebuild-version-clock to replace it");
+    }
+
     // Every token ever issued before this start-up was strictly below the last
     // persisted ceiling. Starting the clock there guarantees new tokens are at
     // or above it, so a stale version can never match after a restart. Token
@@ -359,8 +373,13 @@ bool ChunkStore::CanExposeRelaxedFeedRevisions() const noexcept {
         durability_mode_ == DurabilityMode::kRelaxed;
 }
 
-void ChunkStore::InitializeFeedRecoveryCut(std::uint64_t previous_snapshot, std::uint64_t previous_ceiling) {
-    if (!CanExposeRelaxedFeedRevisions()) return;
+void ChunkStore::InitializeFeedRecoveryCut(
+    std::uint64_t previous_snapshot, std::uint64_t previous_ceiling, bool table_relaxed) {
+    // This session's clean close erases the odd record, so save the cut even
+    // if this session itself cannot serve a watch: a multi-process writer, or
+    // a synced override of a table whose stored mode is relaxed.
+    if (access_mode_ != AccessMode::kReadWrite || follower() ||
+        (durability_mode_ != DurabilityMode::kRelaxed && !table_relaxed)) return;
     // An untouched restore records exactly fork + 1. Its published image
     // proves continuity at the fork, and any new reservation would already
     // have raised the persisted ceiling.
@@ -373,10 +392,34 @@ void ChunkStore::PreserveFeedRecoveryCut(std::uint64_t ceiling) {
     if (ceiling <= 1U || ceiling <= feed_recovery_ceiling_) return;
     // Keep the ambiguous boundary across a subsequent clean close with no
     // writes. The live cut itself never consumes a version or changes the clock.
-    const auto path = data_dir_ / kFeedRecoveryFile;
+    WriteFeedRecoveryCeiling(ceiling);
+    feed_recovery_ceiling_ = ceiling;
+}
+
+void ChunkStore::WriteFeedRecoveryCeiling(std::uint64_t ceiling) {
+    const auto path = data_dir_ / kFeedRecoveryFileName;
     CleanupAtomicTmpArtifacts(path);
     AtomicWrite(path, SerializeVersionClockRecord(ceiling), true, true, nullptr, nullptr, /*enable_generic_failpoints=*/false);
-    feed_recovery_ceiling_ = ceiling;
+}
+
+void ChunkStore::PreserveFeedRecoveryCutBeforeModeChange(DurabilityMode next) {
+    if (!CanExposeRelaxedFeedRevisions() || next == DurabilityMode::kRelaxed) return;
+    {
+        // A running slot pass holds what it took until its syncs end.
+        std::lock_guard barrier_lock(wal_barrier_mutex_);
+        std::lock_guard lock(unsynced_mutex_);
+        if (!unsynced_overflow_ && unsynced_files_.empty() && unsynced_dirs_.empty() && unsynced_swept_dirs_.empty())
+            return;
+    }
+    // Only the record changes. If the caller fails, this store keeps serving
+    // and has lost nothing, so its own ceiling stays.
+    WriteFeedRecoveryCeiling(std::max(VersionClockCeilingForNameMove(), feed_recovery_ceiling_));
+}
+
+void ChunkStore::PassFeedRecoveryCut() {
+    const auto clock = version_clock_.load(std::memory_order_seq_cst);
+    if (clock > feed_recovery_ceiling_ || clock > kLastVersionReservationStart) return;
+    (void)NextChunkVersion();
 }
 
 std::uint64_t ChunkStore::VersionClockCeilingForNameMove() {

@@ -25,10 +25,12 @@ class WatchFrontierLag {
         target_ = target;
         end_ = end;
     }
-    void Advance(std::uint64_t revision, DeliveryClock::time_point received) {
-        if (!target_ || revision < *target_) return;
+    // Only the first arrival at the outstanding frontier closes the CPU window.
+    bool Advance(std::uint64_t revision, DeliveryClock::time_point received) {
+        if (!target_ || revision < *target_) return false;
         catch_up_s_ = std::chrono::duration<double>(received - end_).count();
         target_.reset();
+        return true;
     }
     [[nodiscard]] std::uint64_t revisions() const noexcept { return revisions_; }
     [[nodiscard]] double catch_up_s() const noexcept { return catch_up_s_; }

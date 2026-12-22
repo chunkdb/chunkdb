@@ -137,7 +137,7 @@ jq '.results[0] | {throughput_req_s, watch: (.watchers[0] | {changes, resyncs, w
    watch-before.stages.json watch-after.stages.json
 ```
 
-For directly comparable rates, use the updated `bench/server_bench_lib.cpp`, `bench/server_bench_watch_delivery.hpp` and `include/chunkdb/server_bench.hpp` on the before build. In the stage report, a growing `cut_to_decode` points to work queued behind previously eligible changes. Compare it with `write_reply_to_cut`, the producer cut and the write-phase durations to check whether writes still hold the cut. Compare `encode_to_ring`, `ring_to_queue`, `queue_to_socket`, `socket_to_recv` and `recv_to_observed` to locate downstream delay. The results will determine whether to parallelize change preparation before its ordered publication or address a downstream bottleneck.
+For the historical batching comparison, use `bench/server_bench_lib.cpp`, `bench/server_bench_watch_delivery.hpp` and `include/chunkdb/server_bench.hpp` from `924bb2e4` on both builds. In the stage report, a growing `cut_to_decode` points to work queued behind previously eligible changes. Compare it with `write_reply_to_cut`, the producer cut and the write-phase durations to check whether writes still hold the cut. Compare `encode_to_ring`, `ring_to_queue`, `queue_to_socket`, `socket_to_recv` and `recv_to_observed` to locate downstream delay.
 
 ## Batched watch and a stalled writer at `924bb2e4`
 
@@ -180,7 +180,7 @@ The jump between 98,408 and 107,015 requests/s is consistent with queueing near 
 
 The sender already encodes one shared RESP frame outside the ring lock. Live WAL replay now keeps the usual payload and presence spans in two inline entries, using a vector when more spans must be applied in record order. The benchmark reader still verifies RESP framing, depth and size limits for every value, but consumes the contents of ordinary before/after rows without copying bulk values or retaining their subtrees. It keeps the position, tag, and row types used for delivery validation.
 
-On Linux, the benchmark now samples the sender, feed I/O and reader CPU clocks from the coordinator. In the `system` object, `watch_sender_cpu_s`, `watch_feed_io_cpu_s` and `watch_reader_cpu_s` cover the timed requests. The corresponding `*_through_drain_cpu_s` fields cover the requests and catch-up through the write frontier. Divide each CPU value by `duration_s` or `system.watch_through_drain_s` for its own window. A thread first encountered after launch uses its first CPU sample as the start. Unavailable samples are omitted. Compare these fractions with `cut_to_decode` for eligible sender work, `ring_to_queue` and `queue_to_socket` for feed I/O, and `socket_to_recv` and `recv_to_observed` for the transport and reader. For a stall, compare `send_to_write_reply` and `write_reply_to_cut` with the producer cut and the maxima of `version_clock_wait`, `wal_batch_flush` and `inline_checkpoint`. A single slow operation can stall later revisions while its own phase p99 stays low.
+On Linux, the benchmark samples the sender, feed I/O and reader CPU clocks. In the `system` object, `watch_sender_cpu_s`, `watch_feed_io_cpu_s` and `watch_reader_cpu_s` cover the timed requests. The corresponding `*_through_drain_cpu_s` fields cover the requests and catch-up through the write frontier. Divide each CPU value by `duration_s` or `system.watch_through_drain_s` for its own window. A thread first encountered after launch uses its first CPU sample as the start. Unavailable samples are omitted. Compare these fractions with `cut_to_decode` for eligible sender work, `ring_to_queue` and `queue_to_socket` for feed I/O, and `socket_to_recv` and `recv_to_observed` for the transport and reader. For a stall, compare `send_to_write_reply` and `write_reply_to_cut` with the producer cut and the maxima of `version_clock_wait`, `wal_batch_flush` and `inline_checkpoint`. A single slow operation can stall later revisions while its own phase p99 stays low.
 
 Use the `tagged` arguments above on `517b304b` and the updated build. Apply the CPU and stage reporting changes to the baseline to obtain the same counters there. Keep reports for the run near 98,000 requests/s, the runs above 107,000 requests/s and a stalled run if it reproduces. Also collect runs without stage timing for the latency gate so probe overhead does not determine the gate result.
 
@@ -190,6 +190,16 @@ Use the `tagged` arguments above on `517b304b` and the updated build. Apply the 
 jq '.results[0] | {duration_s, throughput_req_s, latency_ms, system, watch: .watchers[0]}' \
    capacity-before.json capacity-after.json
 ```
+
+## Ordinary watch delivery under load
+
+At 107,000 requests/s the tagged mix produces roughly 77,000 distinct changes/s, leaving the sender about 13 µs per change on average. The 4,000 whole-chunk requests in a 200,000-request run can change up to 1,024,000 blocks. Each changed block previously required owned before and after value vectors for present rows. A `bits(16)` value also passed through a 16-character digit string before being packed back into two wire bytes. Reusing a decoded row still copied the owning values, and eviction could free hundreds of rows under the ring lock.
+
+For a single-frame change with one byte-aligned fixed-width column up to 64 bits, the ordinary sender can retain the changed block indexes and their validated value bytes. Point changes store one block inline. The sender encodes one shared RESP frame, using the existing WAL replay and coordinate rules. A typed reader or projection expands the rows once outside the ring lock. The ring charges space for both forms before publication. Small budgets can retain the typed form alone.
+
+The sender carries pending notifications across completed cuts while another scan is already due and the current cut made progress. It wakes readers after 64 publications and flushes the tail before waiting. Plain TCP offers the fitting prefix of shared frames directly to the socket. Only an unsent suffix needs queue entries. The ordinary watch reader in the benchmark validates change rows while consuming them, including their types, framing and resource limits.
+
+The benchmark samples the request end and the reader's revision under the same lock as receipt timestamps. For a tracked watch that is already current, the through-drain counters reuse the request-end samples. Otherwise the reader samples them on the first push reaching the completed write frontier. The wall time for this window is `duration_s + catch_up_s`.
 
 ## Fsync-wal slot frontier
 

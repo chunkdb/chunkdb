@@ -152,10 +152,12 @@ class FeedIo : public std::enable_shared_from_this<FeedIo>, public SlotWatch::No
     void RetireSlotFeed(std::list<SlotWatch::RetiredFeed>& feed) noexcept override;
     void OpenSlotArchives(std::size_t worker);
     void CatchUp();
-    void Pull(Watch& watch, std::size_t share);
+    using WireBatch = std::span<FeedSubscription::WireFrame>;
+    void Pull(Watch& watch, std::size_t share, WireBatch* direct = nullptr);
+    void AdvanceOrdinary(Watch& watch, WireBatch frames, std::size_t written);
     void Read(Watch& watch);
     void Write(Watch& watch);
-    void WritePlain(Watch& watch);
+    void WritePlain(Watch& watch, WireBatch direct = {});
     void Advance(Watch& watch, std::size_t bytes);
     void Queue(Watch& watch, std::shared_ptr<const std::string> bytes, std::optional<std::uint64_t> revision = {}, bool charged = false, bool excess = false);
     void ReleaseOutput(Watch& watch, const std::shared_ptr<SlotWatch>& slot);

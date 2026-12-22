@@ -1454,7 +1454,7 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feed_slots_verify COMMAND chunkdb_feed_slots_verify_test)
 
     add_executable(chunkdb_feed_slots_crash_test tests/feed_slots_crash_tests.cpp)
-    target_link_libraries(chunkdb_feed_slots_crash_test PRIVATE chunkdb_core)
+    target_link_libraries(chunkdb_feed_slots_crash_test PRIVATE chunkdb_core chunkdb_tools)
     target_include_directories(chunkdb_feed_slots_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     chunkdb_add_crash_test(feed_slots_crash chunkdb_feed_slots_crash_test)
     set_tests_properties(feed_slots_crash PROPERTIES TIMEOUT 300)

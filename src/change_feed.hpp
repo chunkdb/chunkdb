@@ -66,6 +66,7 @@ struct FeedTestAccess {
 
 class FeedProducerRegistry;
 struct ChunkIndexRecord;
+struct LiveFeedEntry;
 
 // Subscriptions with the same filters share one projected entry, with its
 // frame, per ring entry. Only their readers use it; writers and the sender
@@ -208,7 +209,7 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
         void Collect() noexcept;
     };
     struct Retained {
-        std::shared_ptr<const FeedEntry> entry;
+        std::shared_ptr<LiveFeedEntry> entry;
         std::size_t bytes;
     };
     struct History {
@@ -217,8 +218,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
         std::uint64_t reset = 0U;
     };
     struct Decoded {
-        std::shared_ptr<const FeedEntry> entry{};
-        std::shared_ptr<const FeedEntry> replication{};
+        std::shared_ptr<LiveFeedEntry> entry{};
+        std::shared_ptr<LiveFeedEntry> replication{};
     };
     bool Reserve(std::size_t bytes) noexcept;
     [[nodiscard]] std::size_t EntryBudget() const noexcept;
@@ -240,8 +241,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     // Under mutex_: puts a filtered reader into the projection group of its
     // filters, at its position; `released` holds what other groups trimmed.
     void JoinGroup(FeedSubscription& subscription, bool chunks, FeedProjectionGroup::Released& released);
-    void Merge(std::uint64_t watermark);
-    void Append(History& history, std::shared_ptr<const FeedEntry> entry, std::size_t bytes, RawWrite* consumed = nullptr);
+    void Merge(std::uint64_t watermark, std::size_t& queued_since_notify);
+    void Append(History& history, std::shared_ptr<LiveFeedEntry> entry, std::size_t bytes, RawWrite* consumed = nullptr);
     // Insert queued maintenance at the same ordered cut as writes. Caller holds mutex_.
     bool DrainMaintenance(std::uint64_t through, bool discard = false);
     void RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before);

@@ -2288,8 +2288,18 @@ class ChunkStore {
     void RaiseVersionClockToFloor();
     [[nodiscard]] std::uint64_t FeedStartClock(std::uint64_t clock) const noexcept;
     [[nodiscard]] bool CanExposeRelaxedFeedRevisions() const noexcept;
-    void InitializeFeedRecoveryCut(std::uint64_t previous_snapshot, std::uint64_t previous_ceiling);
+    // `table_relaxed`: the manifest stores relaxed, whatever this open uses.
+    void InitializeFeedRecoveryCut(std::uint64_t previous_snapshot, std::uint64_t previous_ceiling, bool table_relaxed);
     void PreserveFeedRecoveryCut(std::uint64_t ceiling);
+    void WriteFeedRecoveryCeiling(std::uint64_t ceiling);
+    // Called with table leases drained and WAL batches flushed, before a
+    // manifest records mode `next`. A crash after that leaves no evidence that
+    // the session was relaxed.
+    void PreserveFeedRecoveryCutBeforeModeChange(DurabilityMode next);
+    // Called before sampling a cut for a backup or an archive seal. A cut still
+    // below the recovery ceiling can equal a lost revision that a client
+    // holds, so this reserves one revision past it. An exhausted clock stays.
+    void PassFeedRecoveryCut();
     // Called with table leases drained, before checking a name move's floor.
     [[nodiscard]] std::uint64_t VersionClockCeilingForNameMove();
     // An ordinary table taking a name needs room for a reservation above its name floor.

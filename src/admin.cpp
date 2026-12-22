@@ -150,10 +150,17 @@ std::vector<RebuiltVersionClock> RebuildVersionClock(const std::filesystem::path
             rebuilt.ceiling = *rebuilt.previous_ceiling;
         } else {
             const std::uint64_t base = std::max(table.highest, survey.version_floor);
-            if (base > std::numeric_limits<std::uint64_t>::max() - kRebuiltVersionClockMargin)
-                throw std::overflow_error(
-                    "chunk version clock exhausted for table " + rebuilt.table + "; no clock was changed");
-            rebuilt.ceiling = std::max(base + kRebuiltVersionClockMargin, rebuilt.previous_ceiling.value_or(0U));
+            if (base > std::numeric_limits<std::uint64_t>::max() - kRebuiltVersionClockMargin) {
+                // A live watch recovery record this high certifies a clock that
+                // was already at its end: the last ceiling is above every
+                // revision, and the table opens again for reads.
+                if (ReadFeedRecoveryCeiling(table.table_dir).value_or(0U) <= base)
+                    throw std::overflow_error(
+                        "chunk version clock exhausted for table " + rebuilt.table + "; no clock was changed");
+                rebuilt.ceiling = std::numeric_limits<std::uint64_t>::max();
+            } else {
+                rebuilt.ceiling = std::max(base + kRebuiltVersionClockMargin, rebuilt.previous_ceiling.value_or(0U));
+            }
         }
         rebuilt.rewritten = !keep;
         rebuilt.marker_rewritten = !marker || !IsValidInitializedStoreMarker(*marker);

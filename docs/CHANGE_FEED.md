@@ -40,6 +40,12 @@ A change carries before and after rows, the writing user and the commit time. An
 
 On a `relaxed` table, ordinary WATCH can report a committed change while it is still buffered in memory. A crash can lose changes that a live watch already delivered. Use a slot when delivery needs to wait for durability.
 
+## When a reader falls behind
+
+An ordinary watch shares a bounded live history with the table's other watches. The server also limits unsent data on each connection to its share of `feed_buffer_bytes`. If the next change no longer fits or the reader falls behind retained history, the server sends `resync` when the socket can make progress. Several changes may arrive together, each with its own revision. Revision gaps alone are normal.
+
+On `resync`, keep reading the same connection and [rebuild your state](FEED_RESUME.md#rebuild-after-resync) from the writer. A later `progress` cannot recover the skipped changes. Use a durable slot if you need to replay individual changes or messages across interruptions, and monitor its retention limit in SHOW SLOTS.
+
 ## Save and resume a position
 
 A position pairs a table epoch with an unsigned revision. Revisions can have gaps. Recreating or restoring a table gives it a new epoch. RENAME keeps the epoch, and SWAP moves it with the data. Pass the position of your last applied event to `WATCH world AFTER <epoch> <revision>`. The CLI uses `--after "$epoch:$revision"`.

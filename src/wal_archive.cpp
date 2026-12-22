@@ -1291,6 +1291,7 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     if (WalArchiveContentName("table." + std::to_string(entry.schema_version), bytes) + ".manifest" != entry.manifest)
         return;
     try {
+        store.PassFeedRecoveryCut();
         const auto seal = store.SealForArchive(TrySampleTimeCut(*capture.table, store));
         if (store.StageForArchive(staging_ / WalArchiveTableDirName(entry.epoch)) != 0U && destination_.empty())
             InvalidateUsage(entry.epoch);

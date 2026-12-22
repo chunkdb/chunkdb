@@ -2,6 +2,7 @@
 #include <atomic>
 #include <barrier>
 #include <cassert>
+#include <future>
 #include <map>
 #include <thread>
 
@@ -11,6 +12,13 @@
 
 namespace chunkdb {
 struct FeedFrameBatchTestAccess {
+    static std::shared_ptr<const std::string> TakeOne(FeedSubscription& feed, std::uint64_t revision) {
+        std::array<FeedSubscription::WireFrame, 1U> frames;
+        const auto batch = feed.TakeFrames(frames, feed.buffer_bytes(), feed.buffer_bytes());
+        assert(batch && batch->changed && !batch->overflow && batch->count == 1U);
+        assert(frames.front().revision == revision && feed.position().revision == revision);
+        return frames.front().bytes;
+    }
     static void ExpectByteTarget(FeedSubscription& feed, const FeedEntry& first, const FeedEntry& second) {
         assert(first.protocol_frame && second.protocol_frame);
         // Even a one-byte target can offer a complete frame using the hard
@@ -113,6 +121,7 @@ void ConcurrentModel() {
         assert(event->commit_time_ms != 0U && event->schema_version == 1U);
         assert(event->user == expected_change.user);
         EqualBlocks(expected_change.blocks, event->blocks);
+        assert(event->protocol_frame && *event->protocol_frame == EncodeFeedEntry(*event));
         previous = revision;
     }
     for (std::size_t i = 0; i < inside_count; ++i) {
@@ -238,6 +247,75 @@ void PublishPointChangesInOrder() {
     FeedFrameBatchTestAccess::ExpectByteTarget(*wire_feed, *first, *second);
 }
 
+void NotifyAcrossReadyCuts() {
+    Pause decoding(FeedTestHook::Point::kBeforeDecode);
+    std::promise<void> notified;
+    std::atomic<unsigned> wakes{0U};
+    ScopedTempDir dir("chunkdb-watch-ready-cuts");
+    TableCatalog catalog(Config(dir.path()));
+    auto table = feed_test::CreateDefault(catalog);
+    auto watch = table->SubscribeFeed({.notify = [&] {
+        if (wakes.fetch_add(1U) == 0U) notified.set_value();
+    }});
+    FeedTestAccess::SetHook(*table, &decoding);
+    std::uint64_t last = 0U;
+    {
+        auto lease = table->Acquire();
+        auto& store = lease->store();
+        store.SetBlockBits(0, 0, Bits(1U));
+        (void)decoding.Wait(); // The first cut cannot include the second write.
+        store.SetBlockBits(0, 0, Bits(2U));
+        last = store.GetChunkVersion(0, 0);
+    }
+    decoding.Release();
+    assert(notified.get_future().wait_for(10s) == std::future_status::ready);
+    assert(Next(*watch)->position.revision < last);
+    assert(Next(*watch)->position.revision == last);
+    table->StopFeed();
+    assert(wakes.load() == 2U); // One delivery wake, then the terminal wake.
+}
+
+void PackedRowsAfterWireDelivery() {
+    Pause appended(FeedTestHook::Point::kAfterRingAppend);
+    ScopedTempDir dir("chunkdb-watch-packed");
+    TableCatalog catalog(Config(dir.path()));
+    auto config = txn_test::Config({}).geometry;
+    config.chunk_width_blocks = config.chunk_height_blocks = 16U;
+    config.block_bits = 16U;
+    auto table = test::CreateBitsTable(catalog, config);
+    const std::string tag("a\0b", 3U);
+    auto wire = table->SubscribeFeed();
+    const auto start = wire->position();
+    FeedTestAccess::SetHook(*table, &appended);
+    {
+        auto lease = table->Acquire();
+        ScopedWriteMetadata metadata(WriteMetadata{.tag = &tag});
+        lease->store().SetChunkBits(-1, 2, std::string(256U * 16U, '1'));
+    }
+    const auto revision = appended.Wait();
+    appended.Release();
+    const auto frame = FeedFrameBatchTestAccess::TakeOne(*wire, revision);
+    FeedTestAccess::SetHook(*table, nullptr);
+    // Late typed readers race to expand the same retained entry after the
+    // unfiltered wire reader has already consumed its immutable frame.
+    auto a = table->SubscribeFeed({.after = start});
+    auto b = table->SubscribeFeed({.after = start});
+    const auto charge = FeedTestAccess::BufferedBytes(*table);
+    std::barrier ready(2);
+    std::shared_ptr<const FeedEntry> first;
+    std::thread reader([&] { ready.arrive_and_wait(); first = Next(*a); });
+    ready.arrive_and_wait();
+    const auto second = Next(*b);
+    reader.join();
+    assert(first == second && first->protocol_frame == frame && *frame == EncodeFeedEntry(*first));
+    assert(first->tag && *first->tag == tag && first->blocks.size() == 256U);
+    assert(FeedTestAccess::BufferedBytes(*table) == charge && charge >= FeedEntryRetainedBytes(*first));
+    for (const auto& block : first->blocks) {
+        assert(!block.before && block.after && std::get<BitsValue>(block.after->front()).digits == std::string(16U, '1'));
+        assert(block.x == -16 + static_cast<std::int64_t>(block.local_x) && block.y == 32 + block.local_y);
+    }
+}
+
 void FailedRollback() {
     ScopedTempDir dir("chunkdb-feed-vars");
     TableCatalog catalog(Config(dir.path()));
@@ -267,5 +345,7 @@ int main() {
     ChunkCaptureLifetime();
     CoalesceWholeChunkNotification();
     PublishPointChangesInOrder();
+    NotifyAcrossReadyCuts();
+    PackedRowsAfterWireDelivery();
     FailedRollback();
 }

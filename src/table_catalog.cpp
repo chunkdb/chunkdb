@@ -3483,6 +3483,7 @@ void TableCatalog::RewriteManifest(
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
+    store->PreserveFeedRecoveryCutBeforeModeChange(options.durability_mode);
     // Made now, while a failure still serves the old store: once the manifest
     // is replaced, nothing may fail before the table is fenced or served.
     auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);

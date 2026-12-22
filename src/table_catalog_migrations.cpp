@@ -474,6 +474,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
         records.push_back(journal.record);
         add_file(std::string(kMigrationsFileName), EncodeMigrationRecords(root->data_dir_id, records));
         ValidateMigrationJournal(config_.data_dir, journal);
+        if (store) store->PreserveFeedRecoveryCutBeforeModeChange(next_options.durability_mode);
         if (auto* hook = migration_health_->hook.load(std::memory_order_acquire)) hook->Run(MigrationTestHook::Point::kPrepared, request.record.name);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE");
         WriteMigrationJournal(config_.data_dir, journal, &decided);
@@ -1073,6 +1074,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         records.push_back(journal.record);
         add_file(std::string(kMigrationsFileName), EncodeMigrationRecords(root->data_dir_id, records));
         ValidateMigrationJournal(config_.data_dir, journal);
+        if (store) store->PreserveFeedRecoveryCutBeforeModeChange(next_options.durability_mode);
         if (auto* hook = migration_health_->hook.load(std::memory_order_acquire)) hook->Run(MigrationTestHook::Point::kPrepared, request.record.name);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE");
         WriteMigrationJournal(config_.data_dir, journal, &decided);
