@@ -93,7 +93,7 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 `SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
 
-Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+[Table definitions](#table-definitions) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
 
 `NextChunkVersion` refuses a managed table, so a local mutation path that was not converted fails before it writes anything.
 
@@ -111,7 +111,20 @@ A standalone server replaces an empty chunk with a tombstone at its next checkpo
 
 `COMPACT TOMBSTONES` closes its table, and the applying thread needs the table for earlier entries. The statement therefore collects the empty chunks, closes the table on the leader and only then stages its entry. When the applying thread reaches the entry, it hands the turn to the waiting statement, which already owns the table, and continues after it. A statement that finds an undecided entry of a write that stopped waiting gets `no_quorum`. The other members compact in the applying thread. All of them use one bound and one revision. A compaction that would not raise the deletion floor stages nothing, so after a crash the floor of a table tells which compactions it has. A restart skips every entry of the table before the last of them.
 
-A later statement that needs a closed table can use the same turn.
+
+## Table definitions
+
+`CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` are log entries too. An entry holds the decided effect and no file: the epoch, name and complete manifest of a new table, the resulting manifest of an altered one, or a version floor for the name of a dropped one. Every member makes the change itself, so it does not matter that members checkpoint into different files.
+
+1. The leader closes the table, checks the statement against its data and makes its earlier writes durable. A narrower type, `DROP NULL` and `ADD CHECK` read every stored value here, and the table stays closed for that scan. A refusal up to this point is definite. An undecided write on the table gets the statement `no_quorum`.
+2. It stages the entry and waits until the entry commits or the leadership ends. The quorum timeout does not apply here, because an entry that commits later would find the table closed. No write can come between, because writers wait for the table too.
+3. When the applying thread reaches the entry, the statement takes its turn as for a compaction, publishes the change and opens the table again. The other members do the same in the applying thread and trust the leader's checks, since their data is equal at this entry.
+
+An `ALTER` has its own revision, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
+
+A restart can find such a change done, although the applied position is before it. A table of the epoch shows a finished `CREATE`, its absence a finished `DROP`, and the schema version a finished change of columns. The change made the earlier writes of its table durable first, so the redo skips them. It repeats a change of options, which is harmless.
+
+`DROP TABLE` raises the version floor in `chunkdb.manifest`. The vote is in the same file, so the election writes both under its lock.
 
 ## Copying the directory
 

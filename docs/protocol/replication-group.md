@@ -18,7 +18,7 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 |---|---|
 | `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `removed` or `fenced`. Voting eligibility uses the latest durable configuration, including a pending change. |
 | `leader_id`, `leader_endpoint` | Advisory member ID and roster URI, empty while unknown. |
-| `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes too. User and schema changes remain fenced. |
+| `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes and table definitions too. User, index and slot changes remain fenced. |
 | `elections_fenced` | True when the election service is disabled or a local failure requires recovery. Learners cannot campaign, and a candidate counts their votes only after its log admits them as voters. |
 | `voted_for` | SHOW only. Member ID of the durable choice in `term`, or an empty string. |
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
@@ -45,7 +45,7 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes and `COMPACT TOMBSTONES` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -69,9 +69,10 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, could not claim the chunks within the wait limit, or found an undecided write on the table of `COMPACT TOMBSTONES`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, could not claim the chunks within the wait limit, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit exceeds 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every `CREATE`, `ALTER`, `RENAME`, `SWAP`, `DROP`, index and user statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot, user and grant statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=table_grants` | Not applied. A user has a grant on the table of `DROP TABLE`, and the group cannot take it away. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |

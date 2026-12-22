@@ -1491,6 +1491,16 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
     return std::holds_alternative<cql::CompactTombstones>(statement);
 }
 
+// The table definitions that such a leader puts in the log. A follower table
+// and RENAME TO need more than this directory's tables.
+[[nodiscard]] bool ReplicatedDefinitionChange(const cql::Statement& statement) {
+    if (const auto* create = std::get_if<cql::CreateTable>(&statement))
+        return std::ranges::none_of(create->options, [](const cql::Option& option) { return option.name == "follower"; });
+    if (const auto* alter = std::get_if<cql::AlterTable>(&statement))
+        return !std::holds_alternative<cql::RenameTable>(alter->change);
+    return std::holds_alternative<cql::DropTable>(statement);
+}
+
 // What every member of a group with synchronous writes runs besides writes:
 // it reads the member's applied cut or changes only the connection. The rest
 // changes state that the replication log does not carry yet, or that a new
@@ -2708,7 +2718,8 @@ std::string CommandEngine::ExecuteStatement(
             if (session.replication_peer && !PeerStatement(parsed.statement))
                 return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
                     {{"reason", "peer_connection"}});
-            if (WritesBlocks(parsed.statement) || ReplicatedMaintenance(parsed.statement))
+            if (WritesBlocks(parsed.statement) || ReplicatedMaintenance(parsed.statement) ||
+                ReplicatedDefinitionChange(parsed.statement))
                 writes->RequireLeader(session.replication_term);
             else if (!ManagedMember(parsed.statement))
                 return Protocol::Error("INVALID_ARGUMENT", "this statement has no replicated form yet",
@@ -2870,6 +2881,15 @@ std::string CommandEngine::ExecuteStatement(
                 throw;
             }
             recheck();
+        };
+        // As change_catalog, for a table definition: a replication group
+        // takes it through its log.
+        const auto change_definition = [&](std::string_view table, const std::function<void()>& require,
+                                           const std::function<void()>& change) {
+            change_catalog(table, require, [&] {
+                if (auto* writes = ManagedWrites()) writes->ChangeDefinition(session.replication_term, change);
+                else change();
+            });
         };
         return std::visit(
             Overloaded{
@@ -4124,7 +4144,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateTable& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_catalog(create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
+                    change_definition(create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
                         cql::CreateTable plain = create;
                         const auto follower = TakeFollowerOption(plain);
                         if (follower) RequireReplication(session);
@@ -4146,7 +4166,7 @@ std::string CommandEngine::ExecuteStatement(
                         if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change))
                             RequireCreateRight(session, rename->new_name);
                     };
-                    change_catalog(alter.table, require, [&] { std::visit(
+                    change_definition(alter.table, require, [&] { std::visit(
                         Overloaded{
                             [&](const cql::AddColumn& add) {
                                 if (add.chunk_column) {
@@ -4260,7 +4280,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_catalog(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
+                    change_definition(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
                         [&] { catalog_->Drop(drop.table, config_.users.get(), drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },

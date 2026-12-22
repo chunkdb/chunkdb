@@ -37,6 +37,7 @@ namespace chunkdb {
 class WalArchiver;
 
 struct StoreManifest;
+struct DefinitionEntry;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
 struct ReplicationWriteOptions;
@@ -267,6 +268,8 @@ struct TableDefinition {
     std::optional<TableSchema> chunk_schema{};
     // A follower of this epoch at revision 0 (docs/design/REPLICATION_APPLY.md).
     std::optional<StoreId> follower_epoch{};
+    // The complete table that a replication log decided, with its epoch.
+    std::shared_ptr<const StoreManifest> replicated{};
 };
 
 // A table refused for a reason a client can test: INVALID_ARGUMENT reason=...
@@ -685,6 +688,9 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
+    // CREATE, ALTER or DROP TABLE from the log of a replication group. Changes
+    // nothing where a restart finds the change done.
+    void ApplyReplicatedDefinition(const DefinitionEntry& entry);
     [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
         std::uint64_t revision);
     // With `replicated`, std::nullopt when the follower is not below it.
@@ -969,7 +975,8 @@ class TableCatalog {
     [[nodiscard]] std::filesystem::path DroppedDir() const;
     void OpenDataDirManifest();
     std::unique_ptr<ReplicationGroup> replication_group_{};
-    // Raises the data directory's version floor (chunkdb.manifest) durably.
+    // Raises the data directory's version floor (chunkdb.manifest) durably,
+    // under operations_mutex_ or at startup.
     void RaiseVersionFloor(std::uint64_t floor);
     // Both need exclusive publication and table admission, or startup.
     void CloseReplicatedTables();

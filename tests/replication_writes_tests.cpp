@@ -138,6 +138,8 @@ struct Cluster {
             const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
             UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
             for (const auto& name : names) users.Create("peer_" + name, verifier, false);
+            users.Create("reader", verifier, false);
+            users.Grant("reader", "words", Right::kRead);
         }
         std::ofstream roster(temp.path() / "roster");
         roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
@@ -344,6 +346,36 @@ void MaintenanceCodec() {
     assert(refused([](MaintenanceEntry& e) { e.chunks.clear(); e.before = 10U; }));
 }
 
+void DefinitionCodec() {
+    using Action = DefinitionEntry::Action;
+    DefinitionEntry create{.action = Action::kCreate, .epoch = {}, .name = "one", .manifest = {1U, 2U, 3U}};
+    create.epoch[15] = 1U;
+    const DefinitionEntry alter{.action = Action::kAlter, .epoch = create.epoch, .name = "one", .revision = 9U,
+        .schema_before = 2U, .schema_after = 3U, .manifest = {4U}};
+    const DefinitionEntry drop{.action = Action::kDrop, .epoch = create.epoch, .name = "one", .revision = 100U};
+    for (const auto& entry : {create, alter, drop}) {
+        const auto bytes = EncodeDefinitionEntry(entry);
+        assert(DecodeDefinitionEntry(bytes) == entry);
+        const DirectoryLogEntry logged{{1U, 1U}, bytes};
+        assert(IsDefinitionEntry(logged) && IsTableEntry(logged) && !IsWriteEntry(logged) && !IsMaintenanceEntry(logged));
+        CheckTableEntry(logged);
+        for (std::size_t size = 0U; size < bytes.size(); ++size)
+            assert(Throws([&] { (void)DecodeDefinitionEntry(std::span(bytes).first(size)); }));
+        auto unknown = bytes;
+        unknown[6] = 4U;
+        assert(Throws([&] { (void)DecodeDefinitionEntry(unknown); }));
+    }
+    const auto refused = [](DefinitionEntry entry, auto&& change) {
+        change(entry);
+        return Throws([&] { (void)EncodeDefinitionEntry(entry); });
+    };
+    assert(refused(create, [](DefinitionEntry& e) { e.manifest.clear(); }));
+    assert(refused(create, [](DefinitionEntry& e) { e.revision = 1U; }));
+    assert(refused(alter, [](DefinitionEntry& e) { e.schema_after = 4U; }));
+    assert(refused(alter, [](DefinitionEntry& e) { e.revision = 0U; }));
+    assert(refused(drop, [](DefinitionEntry& e) { e.manifest = {1U}; }));
+}
+
 void SegmentedLog() {
     test::ScopedTempDir dir("chunkdb-segments");
     const StoreId directory{1U};
@@ -436,7 +468,7 @@ void CommitNeedsAQuorum() {
     SessionState fresh;
     ExpectPart(leader.engine->Execute(fresh, "HELLO 3\r\n"), "sync_replication");
     ExpectPart(follower.Run("SET BLOCK 0 0 IN t n = 5"), "reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/");
-    ExpectPart(leader.Run("CREATE TABLE u (n u16)"), "reason=replication_fenced");
+    ExpectPart(leader.Run("CREATE INDEX i ON t (n)"), "reason=replication_fenced");
     Expect(follower.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 
     auto reply = std::async(std::launch::async, [&] { return leader.Run("SET BLOCK 0 0 IN t n = 5"); });
@@ -680,6 +712,153 @@ void DeletedChunksAreCollectedThroughTheLog() {
     }
 }
 
+StoreManifest TableManifest(const Cluster& group, std::size_t member, const std::string& table) {
+    return ReadStoreManifest(group.Path(member) / "tables" / table).value();
+}
+
+void ExpectSameTable(const Cluster& group, std::size_t member, const std::string& table) {
+    const auto leader = TableManifest(group, 0U, table);
+    const auto other = TableManifest(group, member, table);
+    assert(leader.store_id == other.store_id && leader.features.incompat == other.features.incompat && leader.schema == other.schema);
+    assert(leader.chunk_schema == other.chunk_schema && leader.options == other.options);
+}
+
+// Tables are created, changed and dropped on the leader. Every member ends
+// with the same epochs, columns, options and data, also after a restart that
+// applies any part of the log again.
+void TableDefinitionsReachEveryMember() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session follower(group.catalogs[1]);
+    group.Writes(0U).MakeAppliedDurable();
+    const auto run = [&](const std::string& line) { return group.Write(0U, 1U, s, line); };
+    const auto change = [&](const std::string& line) { Expect(run(line), "+OK\r\n"); };
+
+    ExpectPart(follower.Run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "reason=not_leader leader_id=a");
+    ExpectPart(s.Run("ALTER TABLE t RENAME TO u"), "reason=replication_fenced");
+    change("CREATE TABLE fresh (n u16) CHUNK 4 x 4");
+    ExpectPart(run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "TABLE_EXISTS");
+    const auto last = group[0].Status().last;
+    Expect(s.Run("CREATE TABLE IF NOT EXISTS fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    assert(group[0].Status().last == last);
+    (void)Revision(run("SET BLOCK 0 0 IN fresh n = 300"));
+
+    // Both ends of a watch get the new column at the same revision.
+    group.CatchUp(0U, 1U);
+    {
+        const auto leader_watch = group.catalogs[0]->Require("fresh")->SubscribeFeed();
+        const auto other_watch = group.catalogs[1]->Require("fresh")->SubscribeFeed();
+        change("ALTER TABLE fresh ADD COLUMN m u16 DEFAULT 3");
+        (void)Revision(run("SET BLOCK 4 0 IN fresh n = 6, m = 7"));
+        group.CatchUp(0U, 1U);
+        const auto first = leader_watch->Next(30s);
+        const auto second = other_watch->Next(30s);
+        assert(first && second && first->kind == FeedEntry::Kind::kSchema && second->kind == FeedEntry::Kind::kSchema);
+        assert(first->position == second->position && first->schema_version == second->schema_version);
+    }
+    Expect(follower.Run("GET BLOCK 0 0 FROM fresh"), "*2\r\n:300\r\n:3\r\n");
+    Expect(follower.Run("GET BLOCK 4 0 FROM fresh"), "*2\r\n:6\r\n:7\r\n");
+
+    // A change that the stored values forbid stages nothing.
+    const auto before = group[0].Status().last;
+    ExpectPart(s.Run("ALTER TABLE fresh ALTER COLUMN n TYPE u8"), "cannot be narrowed");
+    ExpectPart(s.Run("ALTER TABLE fresh ADD CHECK small (n < 100)"), "CHECK_FAILED");
+    ExpectPart(s.Run("DROP TABLE words"), "reason=table_grants");
+    assert(group[0].Status().last == before);
+    Expect(s.Run("GET BLOCK 0 0 FROM fresh"), "*2\r\n:300\r\n:3\r\n");
+    change("ALTER TABLE fresh ALTER COLUMN m TYPE u8");
+    change("ALTER TABLE fresh ADD CHECK large (n < 1000)");
+    ExpectPart(s.Run("SET BLOCK 0 0 IN fresh n = 2000"), "CHECK_FAILED");
+    change("ALTER TABLE fresh ADD CHUNK COLUMN biome u8 DEFAULT 2");
+    change("ALTER TABLE fresh SET checkpoint_updates = 77");
+    const auto old = Revision(run("SET BLOCK 0 0 IN fresh n = 301"));
+    group.CatchUp(0U, 1U);
+    ExpectSameTable(group, 1U, "fresh");
+
+    // A table of the same name is another table, with later versions.
+    const auto epoch = TableManifest(group, 0U, "fresh").store_id;
+    change("DROP TABLE fresh");
+    ExpectPart(s.Run("GET BLOCK 0 0 FROM fresh"), "NO_TABLE");
+    change("CREATE TABLE fresh (n u16) CHUNK 4 x 4");
+    assert(TableManifest(group, 0U, "fresh").store_id != epoch);
+    assert(Revision(run("SET BLOCK 0 0 IN fresh n = 8")) > old);
+    change("DROP TABLE other");
+    change("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4");
+    (void)Revision(run("SET BLOCK 4 0 IN t n = 9"));
+    s.Close();
+    follower.Close();
+
+    // C applies all of it at once. The others have every change already, but
+    // their applied positions are behind.
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    for (std::size_t i = 0U; i < 3U; ++i) {
+        group.Crash(i);
+        Session member(group.catalogs[i]);
+        Expect(member.Run("GET BLOCK 0 0 FROM fresh"), Row(8U));
+        ExpectPart(member.Run("GET BLOCK 0 0 FROM other"), "NO_TABLE");
+        Expect(member.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:1\r\n:4\r\n");
+        Expect(member.Run("GET BLOCK 4 0 FROM t"), "*2\r\n:9\r\n:4\r\n");
+        member.Close();
+        group.ExpectClean(i);
+        ExpectSameTable(group, i, "fresh");
+        ExpectSameTable(group, i, "t");
+    }
+
+    // Another leader goes on with the tables and with later versions.
+    group.Elect(2U, 1U);
+    Session next(group.catalogs[2]);
+    Expect(group.Write(2U, 1U, next, "DROP TABLE fresh"), "+OK\r\n");
+    Expect(group.Write(2U, 1U, next, "CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    assert(Revision(group.Write(2U, 1U, next, "SET BLOCK 0 0 IN fresh n = 1")) > old);
+}
+
+// A member that did not decide a change tells its own catalog watches.
+void CatalogWatchesFollowTheLog() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session watcher(group.catalogs[1]);
+    ExpectPart(watcher.Run("WATCH CATALOG"), "epoch");
+    const auto& watch = watcher.state.catalog_watch;
+    const auto whole = watch->Next();
+    assert(whole && whole->bytes->find("fresh") == std::string::npos && !watch->Next());
+    Expect(group.Write(0U, 1U, s, "CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    const auto created = watch->Next();
+    assert(created && created->bytes->find("fresh") != std::string::npos);
+    Expect(group.Write(0U, 1U, s, "DROP TABLE fresh"), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    const auto dropped = watch->Next();
+    assert(dropped && dropped->bytes->find("fresh") != std::string::npos);
+}
+
+// The next leader decides an ALTER that its statement could not finish.
+void ADefinitionSurvivesItsLeader() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    auto reply = std::async(std::launch::async, [&] { return s.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"); });
+    group.AwaitPending(0U, 1U);
+    assert(group.Deliver(0U, 1U));
+    group.Elect(1U, 2U);
+    Session next(group.catalogs[1]);
+    Expect(next.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:1\r\n:4\r\n");
+    // A receives the higher term, which ends the statement, and then makes
+    // the change like any follower.
+    (void)group.Deliver(1U, 0U);
+    while (group.Writes(0U).ServingTerm() != 0U) (void)group.Writes(0U).Step();
+    ExpectPart(reply.get(), "OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed");
+    group.CatchUp(1U, 0U);
+    Session member(group.catalogs[0]);
+    Expect(member.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:1\r\n:4\r\n");
+    ExpectSameTable(group, 1U, "t");
+}
+
 // A member whose tables stand still takes no more than its backlog. It still
 // follows the leader, which goes on where that member stopped.
 void AFullBacklogTakesAPartOfTheBatch() {
@@ -882,6 +1061,9 @@ void ATimedOutWriteIsDecidedLater() {
     assert(group.Writes(0U).Pending() == 1U);
     ExpectPart(s.Run("SET BLOCK 1 0 IN t n = 61"), "INVALID_ARGUMENT reason=no_quorum");
     ExpectPart(s.Run("SET BLOCK 0 0 IN t n = 60 ID $1", {"late"}), "CONFLICT");
+    // The write has its place before any change of the table.
+    ExpectPart(s.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "INVALID_ARGUMENT reason=no_quorum");
+    ExpectPart(s.Run("DROP TABLE t"), "INVALID_ARGUMENT reason=no_quorum");
     Expect(s.Run("GET BLOCK 0 0 FROM t"), Row(1U));
     group.Commit(0U, 1U);
     Expect(s.Run("GET BLOCK 0 0 FROM t"), Row(60U));
@@ -1293,6 +1475,22 @@ int CrashChild(const std::filesystem::path& root, const char* point) {
     return 3;
 }
 
+// Creates, changes and drops a table after writes that nothing made durable.
+int DefinitionChild(const std::filesystem::path& root, const char* point) {
+    auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
+    Serve(catalog);
+    Session s(catalog);
+    (void)Revision(s.Run("SET BLOCK 0 0 IN t n = 7"));
+    (void)Revision(s.Run("SET BLOCK 0 0 IN other n = 7"));
+    txn_test::ScopedEnv failpoint(point, "1");
+    Expect(s.Run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    (void)Revision(s.Run("SET BLOCK 0 0 IN fresh n = 8"));
+    Expect(s.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+    (void)Revision(s.Run("SET BLOCK 4 0 IN t n = 9"));
+    Expect(s.Run("DROP TABLE other"), "+OK\r\n");
+    return 3;
+}
+
 std::string Quoted(const std::string& text) { return '"' + text + '"'; }
 
 // Installs a copy of the leader's directory over the closed one at `root`.
@@ -1425,24 +1623,77 @@ void CrashBoundaries(const std::string& executable) {
     }
 }
 
+// Each change is in the log before its first step on disk, so a restart
+// finishes it and keeps the writes around it.
+void DefinitionCrashBoundaries(const std::string& executable) {
+    Cluster group(1U);
+    group.catalogs[0].reset();
+    enum class Step { kCreate, kAlter, kDrop };
+    for (const auto& [point, step] : std::vector<std::pair<const char*, Step>>{
+             {"CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_BEFORE_PUBLISH_ONCE", Step::kCreate},
+             {"CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_AFTER_PUBLISH_ONCE", Step::kCreate},
+             {"CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_BEFORE_RENAME_ONCE", Step::kAlter},
+             {"CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_AFTER_RENAME_ONCE", Step::kAlter},
+             {"CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_JOURNAL_ONCE", Step::kDrop},
+             {"CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_RENAME_ONCE", Step::kDrop}}) {
+        const auto root = group.temp.path() / "crashed";
+        std::filesystem::remove_all(root);
+        std::filesystem::copy(group.Path(0U), root, std::filesystem::copy_options::recursive);
+        const auto code = Child(Quoted(executable) + " --definition-child " + Quoted(root.string()) + ' ' + point);
+        if (code != 86) Expect(std::string(point) + " exited " + std::to_string(code), "86");
+        {
+            std::ostringstream report;
+            if (VerifyDataDirectory(root, report).errors != 0U)
+                Expect(report.str(), "a clean directory at " + std::string(point));
+        }
+        auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
+        Serve(catalog);
+        Session s(catalog);
+        Expect(s.Run("GET BLOCK 0 0 FROM fresh"), step == Step::kCreate ? "_\r\n" : Row(8U));
+        Expect(s.Run("GET BLOCK 0 0 FROM t"), step == Step::kCreate ? Row(7U) : "*2\r\n:7\r\n:4\r\n");
+        if (step == Step::kDrop) {
+            Expect(s.Run("GET BLOCK 4 0 FROM t"), "*2\r\n:9\r\n:4\r\n");
+            ExpectPart(s.Run("GET BLOCK 0 0 FROM other"), "NO_TABLE");
+            Expect(s.Run("CREATE TABLE other (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        } else {
+            Expect(s.Run("GET BLOCK 0 0 FROM other"), Row(7U));
+        }
+        (void)Revision(s.Run("SET BLOCK 0 0 IN other n = 8"));
+        (void)Revision(s.Run("SET BLOCK 0 0 IN fresh n = 9"));
+        s.Close();
+        catalog.reset();
+        std::ostringstream report;
+        if (VerifyDataDirectory(root, report).errors != 0U) Expect(report.str(), "a clean directory");
+        Session again(std::make_shared<TableCatalog>(SingleConfig(root)));
+        Expect(again.Run("GET BLOCK 0 0 FROM other"), Row(8U));
+        Expect(again.Run("GET BLOCK 0 0 FROM fresh"), Row(9U));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--definition-child") return DefinitionChild(argv[2], argv[3]);
     if (argc == 4 && std::string_view(argv[1]) == "--write-child") return CrashChild(argv[2], argv[3]);
     if (argc == 5 && std::string_view(argv[1]) == "--install-child") return InstallChild(argv[2], argv[3], argv[4]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         InstallCrashBoundaries(argv[0]);
         CrashBoundaries(argv[0]);
+        DefinitionCrashBoundaries(argv[0]);
         return 0;
     }
     EntryCodec();
     MaintenanceCodec();
+    DefinitionCodec();
     SegmentedLog();
     CommitNeedsAQuorum();
     WritersShareOneRound();
     EveryKindOfWrite();
     AreaAndBatchWritesAreOneEntry();
     DeletedChunksAreCollectedThroughTheLog();
+    TableDefinitionsReachEveryMember();
+    CatalogWatchesFollowTheLog();
+    ADefinitionSurvivesItsLeader();
     AFullBacklogTakesAPartOfTheBatch();
     AHeartbeatPassesALargeAppend();
     TheNextLeaderCutsAnUnsharedEntry();

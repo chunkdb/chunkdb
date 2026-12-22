@@ -1021,7 +1021,8 @@ class ChunkStore {
     // The first present block the ADD CHECK in progress refuses, described
     // as BlockChecks::FindPendingFailure does, or std::nullopt when none
     // does. Reads every populated chunk (TableCatalog::AddCheck).
-    [[nodiscard]] std::optional<std::string> FindCheckFailure();
+    // With `pending`, that one's added check on this table's blocks.
+    [[nodiscard]] std::optional<std::string> FindCheckFailure(const Geometry* pending = nullptr);
     // Whether memory, images or WALs contain any present block. Callers that
     // use the answer to change a schema must exclude concurrent writers.
     [[nodiscard]] bool HasPresentBlocks();

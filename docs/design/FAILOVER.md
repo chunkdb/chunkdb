@@ -8,7 +8,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | `PROMOTE TABLE` | Works on standalone servers |
 | [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, catch-up, snapshots, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works with `--replication-sync-writes on`. Without it every member refuses them. |
-| Schema, table, index and user changes in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
+| `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` in such a group | Works |
+| Renames, indexes, slots, users and grants in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -98,6 +99,7 @@ A learner must hold the leader's committed cut before it can become a voter. Wit
 - Success needs a durable copy on a majority of the voters. Neither a slot's ACK nor the reply to APPLY proves such a copy.
 - Reads and watches see only the committed and applied prefix.
 - Cancellation and a statement timeout can stop a write only before its entry can survive. After that point the reply is the real outcome or `OUTCOME_UNKNOWN`.
+- `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` replicate their decided effect, with the epoch and schema version that the leader chose.
 - Followers do not run expiry or collection on their own.
 - Table epochs and feed positions do not change with a leader. A consumer continues on any member that has reached its position.
 
@@ -105,4 +107,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers `CREATE`, `ALTER`, `RENAME`, `SWAP`, `DROP`, index, user and grant statements with `replication_fenced`. The [table entries](../storage-format/replication-membership.md#guarded-directory-installation) of a group without the mode cannot carry them: such an entry names the resulting tables by the SHA-256 of every file, and members with synchronous writes hold the same content in different files, because each one checkpoints on its own.
+A group with synchronous writes answers renames, `SWAP TABLES`, index, slot, user, grant, migration and restore statements with `replication_fenced`. A rename and a grant change the users file, whose digest every election record repeats and every member must match, so they need an entry that moves both together. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. A `DROP TABLE` of a table with its own grants is refused with `table_grants`, because a later table of the name would inherit them.

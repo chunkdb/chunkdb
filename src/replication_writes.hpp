@@ -171,6 +171,24 @@ class ReplicationWrites {
     // Waits for the decision of a staged commit with this ID.
     void AwaitRequest(const std::pair<std::string, std::string>& key, std::chrono::steady_clock::time_point deadline);
 
+    // CREATE, ALTER or DROP TABLE on the leader. `change` runs the statement,
+    // which calls DecideDefinition at the last point where it can still fail
+    // without a change.
+    void ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change);
+    // On the statement's thread: stages the entry and waits until every member
+    // may apply it and this one has applied everything before it. On the
+    // applying thread the entry is decided already. `store` is the closed
+    // table, null for a new one. The entry's revision.
+    [[nodiscard]] static std::uint64_t DecideDefinition(const ChunkStore* store, DefinitionEntry entry);
+    // This thread applies a definition that the leader checked.
+    [[nodiscard]] static bool ApplyingDefinition() noexcept;
+    // `observer` runs before (true) and after (false) the applying thread
+    // changes a definition, or all of them for an empty name. An empty
+    // function removes it and waits for a running call.
+    using DefinitionObserver = std::function<void(const std::string& table, bool before)>;
+    void ObserveDefinitions(const void* owner, DefinitionObserver observer);
+    void NotifyDefinitions(const std::string& table, bool before);
+
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();
     // COMPACT TOMBSTONES on the leader: collects the empty chunks of the
@@ -244,6 +262,31 @@ class ReplicationWrites {
     // Returns once this member applied the entry. Throws the unknown outcome.
     void Await(PendingWrite& pending);
     [[noreturn]] static void ThrowUnknown(bool waiting, std::string_view reason);
+    // A statement of the leader that applies its own entry, on a table that
+    // it holds closed.
+    class Turn {
+      public:
+        Turn(ReplicationWrites& owner, std::uint64_t session_term) noexcept
+            : owner_(owner), session_term_(session_term) {}
+        ~Turn();
+        Turn(const Turn&) = delete;
+        Turn& operator=(const Turn&) = delete;
+        // Stages the entry that `encode` makes for the next revision of
+        // `store`, and returns that revision once it is this entry's turn.
+        // After an exception nothing may change here.
+        [[nodiscard]] std::uint64_t Take(const ChunkStore* store,
+            const std::function<std::vector<std::uint8_t>(std::uint64_t)>& encode);
+        [[nodiscard]] bool taken() const noexcept { return pending_ != nullptr; }
+        // Lets the applying thread go on, or fail as this statement did.
+        void Finish(std::exception_ptr failure) noexcept;
+
+      private:
+        ReplicationWrites& owner_;
+        const std::uint64_t session_term_;
+        bool counted_ = false;
+        std::shared_ptr<PendingWrite> pending_{};
+    };
+    class DefinitionScope;
     // Owns claims until an entry takes them over.
     struct ClaimHold {
         ReplicationWrites& owner;
@@ -262,6 +305,7 @@ class ReplicationWrites {
         std::vector<WriteClaims::Key>* emptied = nullptr);
     // Also after a restart: it changes nothing where its effect is there.
     static void ApplyMaintenance(TableCatalog& catalog, const MaintenanceEntry& entry);
+    static void ApplyDefinition(TableCatalog& catalog, const DefinitionEntry& entry);
     // Whether the statement that staged this entry applied it.
     bool TakeTurn(const DirectoryLogEntry& entry);
     // So much is applied and not durable that the applying thread waits.
@@ -333,6 +377,9 @@ class ReplicationWrites {
     std::stop_source copy_stop_{};
     // The log keeps what follows a copy for a while.
     std::atomic<std::uint64_t> hold_{std::numeric_limits<std::uint64_t>::max()};
+
+    std::mutex observers_mutex_;
+    std::map<const void*, DefinitionObserver> observers_{};
 
     std::vector<std::jthread> threads_{};
     bool stopped_ = false;

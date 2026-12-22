@@ -319,6 +319,24 @@ CommandEngine::CommandEngine(
     catalog_feed_ = std::make_shared<CatalogFeed>(
         [this](const CatalogScope& scope) { return ReadCatalog(scope); }, catalog_->feed_buffer_bytes(),
         std::make_unique<CatalogClock>(catalog_->data_dir(), mode, [this] { return CatalogDigest(); }));
+    if (const auto* group = catalog_->replication_group(); group && group->writes) {
+        // Definitions that another member decided reach the catalog watches
+        // of this one too.
+        group->writes->ObserveDefinitions(this, [feed = catalog_feed_](const std::string& table, bool before) {
+            if (before) {
+                feed->Begin();
+                return;
+            }
+            CatalogScope scope{.tables = {}, .all_tables = table.empty()};
+            if (!table.empty()) scope.tables.push_back(table);
+            feed->Refresh(scope, {});
+        });
+    }
+}
+
+CommandEngine::~CommandEngine() {
+    if (const auto* group = catalog_->replication_group(); group && group->writes)
+        group->writes->ObserveDefinitions(this, {});
 }
 
 // The longest SCRAM message HELLO and AUTH take as a parameter frame.

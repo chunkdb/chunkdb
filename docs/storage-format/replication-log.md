@@ -58,9 +58,23 @@ An entry that changes only what a table remembers about deleted chunks begins wi
 
 Chunks ascend by coordinate. Each one after the first takes the next revision. A compaction drops the tombstones below its bound, as `COMPACT TOMBSTONES` does, and always raises the deletion floor of the table to one less than the bound.
 
+## Definition entries
+
+An entry of CREATE TABLE, ALTER TABLE or DROP TABLE begins with `CKMD`, version `1` (`u16`) and the change (`u16`): 1 creates, 2 alters and 3 drops.
+
+| Order | Field |
+|---|---|
+| 1 | Table epoch (16 bytes) |
+| 2 | Revision (`u64`): of the change in the table's feed for an ALTER, a version floor for a DROP, 0 for a CREATE |
+| 3 | Schema version before and after an ALTER (`u64` each), equal when only options change. 0 for the others |
+| 4 | Table name (text) |
+| 5 | Length (`u32`) and bytes of the resulting [table manifest](table-manifest.md), empty for a DROP |
+
+A created table has exactly this manifest on every member. An ALTER takes the columns, checks and options from it. The floor of a DROP lies above every version of the dropped table, and each member raises the version floor of its [data directory](data-directory-manifest.md) to it before the table goes.
+
 ## Prefix digest
 
-The prefix digest of a write or maintenance entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
+The prefix digest of a write, maintenance or definition entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
 
 ## Applied position
 

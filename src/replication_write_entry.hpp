@@ -90,9 +90,34 @@ struct MaintenanceEntry {
 [[nodiscard]] std::vector<std::uint8_t> EncodeMaintenanceEntry(const MaintenanceEntry& entry);
 [[nodiscard]] MaintenanceEntry DecodeMaintenanceEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsMaintenanceEntry(const DirectoryLogEntry& entry) noexcept;
-// Either kind. Only members with synchronous writes have them.
+
+// The decided effect of CREATE TABLE, ALTER TABLE or DROP TABLE. Every member
+// makes the change by itself, so no entry names a file.
+struct DefinitionEntry {
+    enum class Action : std::uint16_t { kCreate = 1U, kAlter = 2U, kDrop = 3U };
+    Action action = Action::kCreate;
+    StoreId epoch{};
+    std::string name{};
+    // Of an ALTER in the table's feed. A DROP has a version floor for the next
+    // table of the name, above every version of this one. 0 for a CREATE.
+    std::uint64_t revision = 0U;
+    // The schema versions around an ALTER. They are equal when it changes only
+    // options.
+    std::uint64_t schema_before = 0U;
+    std::uint64_t schema_after = 0U;
+    // The resulting table manifest, empty for a DROP. An ALTER takes only its
+    // columns and options.
+    std::vector<std::uint8_t> manifest{};
+    friend bool operator==(const DefinitionEntry&, const DefinitionEntry&) = default;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> EncodeDefinitionEntry(const DefinitionEntry& entry);
+[[nodiscard]] DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload);
+[[nodiscard]] bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept;
+
+// Any of the three kinds. Only members with synchronous writes have them.
 [[nodiscard]] inline bool IsTableEntry(const DirectoryLogEntry& entry) noexcept {
-    return IsWriteEntry(entry) || IsMaintenanceEntry(entry);
+    return IsWriteEntry(entry) || IsMaintenanceEntry(entry) || IsDefinitionEntry(entry);
 }
 // Throws for a table entry that this version cannot apply.
 void CheckTableEntry(const DirectoryLogEntry& entry);

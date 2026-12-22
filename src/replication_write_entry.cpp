@@ -17,6 +17,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'M', 'W'};
 constexpr std::array<std::uint8_t, 4> kMaintenanceMagic{'C', 'K', 'M', 'X'};
+constexpr std::array<std::uint8_t, 4> kDefinitionMagic{'C', 'K', 'M', 'D'};
 constexpr std::uint16_t kVersion = 1U;
 constexpr std::uint16_t kRequired = 1U;
 constexpr std::size_t kChunkHeaderBytes = 32U;
@@ -310,8 +311,69 @@ bool IsMaintenanceEntry(const DirectoryLogEntry& entry) noexcept {
         std::ranges::equal(kMaintenanceMagic, std::span(entry.payload).first(kMaintenanceMagic.size()));
 }
 
+namespace {
+void Check(const DefinitionEntry& entry) {
+    using Action = DefinitionEntry::Action;
+    if (entry.name.empty() || entry.name.size() > kMaxTextBytes) Refuse("table name is out of range");
+    if (entry.action != Action::kCreate && entry.action != Action::kAlter && entry.action != Action::kDrop)
+        Refuse("unknown definition change");
+    if ((entry.revision == 0U) != (entry.action == Action::kCreate) ||
+            entry.revision == std::numeric_limits<std::uint64_t>::max())
+        Refuse("definition revision is out of range");
+    if (entry.manifest.empty() != (entry.action == Action::kDrop) || entry.manifest.size() > kMaxWriteEntryBytes / 2U)
+        Refuse("table manifest is out of range");
+    const bool versions = entry.schema_before != 0U &&
+        (entry.schema_after == entry.schema_before || entry.schema_after == entry.schema_before + 1U);
+    if (entry.action == Action::kAlter ? !versions : entry.schema_before != 0U || entry.schema_after != 0U)
+        Refuse("schema versions are out of range");
+}
+}  // namespace
+
+std::vector<std::uint8_t> EncodeDefinitionEntry(const DefinitionEntry& entry) {
+    Check(entry);
+    Bytes out(kDefinitionMagic.begin(), kDefinitionMagic.end());
+    WriteLe16(out, kVersion);
+    WriteLe16(out, static_cast<std::uint16_t>(entry.action));
+    out.insert(out.end(), entry.epoch.begin(), entry.epoch.end());
+    WriteLe64(out, entry.revision);
+    WriteLe64(out, entry.schema_before);
+    WriteLe64(out, entry.schema_after);
+    PutText(out, entry.name);
+    WriteLe32(out, static_cast<std::uint32_t>(entry.manifest.size()));
+    out.insert(out.end(), entry.manifest.begin(), entry.manifest.end());
+    return out;
+}
+
+DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload) {
+    Reader input(payload);
+    if (!std::ranges::equal(input.Take(kDefinitionMagic.size()), kDefinitionMagic) || input.U16() != kVersion)
+        Damaged("invalid definition header");
+    DefinitionEntry entry;
+    entry.action = static_cast<DefinitionEntry::Action>(input.U16());
+    std::ranges::copy(input.Take(entry.epoch.size()), entry.epoch.begin());
+    entry.revision = input.U64();
+    entry.schema_before = input.U64();
+    entry.schema_after = input.U64();
+    entry.name = input.Text();
+    const auto manifest = input.Take(input.U32());
+    entry.manifest.assign(manifest.begin(), manifest.end());
+    input.End();
+    try {
+        Check(entry);
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+    return entry;
+}
+
+bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept {
+    return entry.payload.size() >= kDefinitionMagic.size() &&
+        std::ranges::equal(kDefinitionMagic, std::span(entry.payload).first(kDefinitionMagic.size()));
+}
+
 void CheckTableEntry(const DirectoryLogEntry& entry) {
     if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
+    else if (IsDefinitionEntry(entry)) (void)DecodeDefinitionEntry(entry.payload);
     else (void)DecodeWriteEntry(entry.payload);
 }
 

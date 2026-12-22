@@ -407,6 +407,9 @@ class CommandEngine {
         EngineConfig config,
         std::shared_ptr<TableCatalog> catalog,
         std::shared_ptr<MetricsRegistry> metrics = nullptr);
+    ~CommandEngine();
+    CommandEngine(const CommandEngine&) = delete;
+    CommandEngine& operator=(const CommandEngine&) = delete;
 
     // One admission for a complete post-HELLO request, including a drained rejection.
     [[nodiscard]] std::optional<std::string> AdmitUserStatement(SessionState& session, std::string_view line) const;

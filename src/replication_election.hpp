@@ -136,6 +136,10 @@ class ReplicationElection {
     [[nodiscard]] ElectionStatus Status() const;
     void Tick();
 
+    // Raises the version floor of the directory manifest, which also holds
+    // the term and the vote. Durable on return.
+    void RaiseVersionFloor(std::uint64_t floor);
+
     // Register the incarnation observed at the peer's configured TLS
     // endpoint. Clear it when the outbound control connection closes.
     void SetPeerInstance(std::string_view peer, std::string instance_id, bool synchronous = false);

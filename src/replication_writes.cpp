@@ -57,6 +57,9 @@ constexpr std::string_view kCopiesName = "replication.copies";
 // lease holds the election's lock. So its refusals must not ask the election.
 thread_local bool background_writer = false;
 
+// The definition that this thread applies.
+thread_local const DefinitionEntry* applying_definition = nullptr;
+
 // Cuts the native WAL of one chunk at its first invalid frame. Ordinary
 // recovery calls bytes after an invalid frame damage. Here the frames after
 // the applied position went out without a sync, in any order, and the log
@@ -195,6 +198,20 @@ void ReplicationWrites::Stop() noexcept {
             "the last replicated writes stay in the log for the next start", {{"error", error.what()}});
     }
 }
+
+// The statement of this thread that may change a definition.
+class ReplicationWrites::DefinitionScope {
+  public:
+    explicit DefinitionScope(Turn& turn) noexcept : previous_(std::exchange(current, &turn)) {}
+    ~DefinitionScope() { current = previous_; }
+    DefinitionScope(const DefinitionScope&) = delete;
+    DefinitionScope& operator=(const DefinitionScope&) = delete;
+    static thread_local Turn* current;
+
+  private:
+    Turn* previous_;
+};
+thread_local ReplicationWrites::Turn* ReplicationWrites::DefinitionScope::current = nullptr;
 
 ReplicationWrites::BackgroundScope::BackgroundScope() noexcept : previous_(std::exchange(background_writer, true)) {}
 ReplicationWrites::BackgroundScope::~BackgroundScope() { background_writer = previous_; }
@@ -528,6 +545,108 @@ void ReplicationWrites::ApplyMaintenance(TableCatalog& catalog, const Maintenanc
     }
 }
 
+void ReplicationWrites::ApplyDefinition(TableCatalog& catalog, const DefinitionEntry& entry) {
+    struct Applying {
+        explicit Applying(const DefinitionEntry& value) noexcept { applying_definition = &value; }
+        ~Applying() { applying_definition = nullptr; }
+        Applying(const Applying&) = delete;
+        Applying& operator=(const Applying&) = delete;
+    } const scope(entry);
+    catalog.ApplyReplicatedDefinition(entry);
+}
+
+bool ReplicationWrites::ApplyingDefinition() noexcept { return applying_definition != nullptr; }
+
+std::uint64_t ReplicationWrites::DecideDefinition(const ChunkStore* store, DefinitionEntry entry) {
+    if (applying_definition) return applying_definition->revision;
+    if (!DefinitionScope::current) throw std::logic_error("a managed table changes only through the replication log");
+    return DefinitionScope::current->Take(store, [&](std::uint64_t revision) {
+        if (entry.action == DefinitionEntry::Action::kAlter) entry.revision = revision;
+        return EncodeDefinitionEntry(entry);
+    });
+}
+
+void ReplicationWrites::ObserveDefinitions(const void* owner, DefinitionObserver observer) {
+    std::lock_guard lock(observers_mutex_);
+    if (observer) observers_[owner] = std::move(observer);
+    else observers_.erase(owner);
+}
+
+void ReplicationWrites::NotifyDefinitions(const std::string& table, bool before) {
+    std::lock_guard lock(observers_mutex_);
+    for (const auto& item : observers_) item.second(table, before);
+}
+
+ReplicationWrites::Turn::~Turn() {
+    if (counted_) owner_.turns_.fetch_sub(1U);
+}
+
+std::uint64_t ReplicationWrites::Turn::Take(const ChunkStore* store,
+    const std::function<std::vector<std::uint8_t>(std::uint64_t)>& encode) {
+    if (pending_) throw std::logic_error("a statement took its turn twice");
+    if (store) {
+        // A statement that stopped waiting left its entry behind. The
+        // applying thread cannot take it from a closed table.
+        std::unique_lock lock(owner_.mutex_);
+        const bool undecided = std::ranges::any_of(owner_.pending_, [&](const auto& item) {
+            return std::ranges::any_of(item.second->claims->chunks,
+                [&](const auto& claim) { return claim.first.first == store->store_id(); });
+        });
+        if (undecided) {
+            lock.unlock();
+            owner_.Refuse("no_quorum");
+        }
+    }
+    // Application goes on although tables wait for a disk, because this one
+    // is closed and they cannot all become durable before it opens.
+    if (!std::exchange(counted_, true)) owner_.turns_.fetch_add(1U);
+    {
+        std::lock_guard lock(owner_.dirty_mutex_);
+        owner_.durable_changed_.notify_all();
+    }
+    std::uint64_t revision = 0U;
+    std::shared_ptr<PendingWrite> pending;
+    {
+        std::lock_guard order(owner_.order_mutex_);
+        if (store) revision = owner_.NextRevision(*store);
+        pending = owner_.StagePayload(encode(revision), std::make_shared<WriteClaims::Request>(), std::nullopt,
+            session_term_, /*exclusive=*/true);
+    }
+    std::unique_lock lock(owner_.mutex_);
+    pending->done.wait(lock, [&] { return pending->state != PendingWrite::State::kWaiting; });
+    if (pending->state != PendingWrite::State::kTurn) {
+        const auto reason = pending->reason;
+        lock.unlock();
+        ThrowUnknown(false, reason);
+    }
+    pending_ = std::move(pending);
+    return revision;
+}
+
+void ReplicationWrites::Turn::Finish(std::exception_ptr failure) noexcept {
+    if (!pending_) return;
+    std::lock_guard lock(owner_.mutex_);
+    pending_->finished = true;
+    pending_->failure = std::move(failure);
+    pending_->done.notify_all();
+}
+
+void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change) {
+    RequireLeader(session_term);
+    const std::lock_guard exclusive(exclusive_mutex_);
+    Turn turn(*this, session_term);
+    const DefinitionScope scope(turn);
+    try {
+        change();
+    } catch (const std::exception&) {
+        turn.Finish(std::current_exception());
+        // The group has the change. Only this member failed to make it.
+        if (turn.taken()) ThrowUnknown(false, "storage");
+        throw;
+    }
+    turn.Finish(nullptr);
+}
+
 bool ReplicationWrites::TakeTurn(const DirectoryLogEntry& entry) {
     std::unique_lock lock(mutex_);
     const auto found = pending_.find(entry.position.index);
@@ -550,6 +669,18 @@ void ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
             ApplyEntry(catalog_, write, /*redo=*/false, &emptied);
             for (const auto& table : write.tables)
                 if (!table.chunks.empty()) names.push_back(table.name);
+        } else if (IsDefinitionEntry(entry)) {
+            const auto definition = DecodeDefinitionEntry(entry.payload);
+            if (!TakeTurn(entry)) {
+                NotifyDefinitions(definition.name, true);
+                try {
+                    ApplyDefinition(catalog_, definition);
+                } catch (const std::exception&) {
+                    NotifyDefinitions(definition.name, false);
+                    throw;
+                }
+                NotifyDefinitions(definition.name, false);
+            }
         } else {
             const auto maintenance = DecodeMaintenanceEntry(entry.payload);
             if (!TakeTurn(entry)) ApplyMaintenance(catalog_, maintenance);
@@ -631,7 +762,13 @@ void ReplicationWrites::MakeTablesDurable(TableCatalog& catalog, const std::set<
     for (const auto& name : tables) {
         const auto table = catalog.Find(name);
         auto lease = table ? table->AcquireForApply() : std::nullopt;
-        if (!lease) throw std::runtime_error("table '" + name + "' closed before its writes were durable");
+        if (!lease) {
+            // A DROP that the log holds took the table away. It is durable,
+            // so a restart needs none of the table's earlier writes.
+            if (catalog.Fence(name) || (table && catalog.Find(name) == table))
+                throw std::runtime_error("table '" + name + "' closed before its writes were durable");
+            continue;
+        }
         lease->store().WalBarrier();
     }
     if (catalog.last_txn_.load() == 0U) return;
@@ -789,71 +926,22 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
     RequireLeader(session_term);
     (void)SweepTable(table, session_term);
     const std::lock_guard exclusive(exclusive_mutex_);
-    std::shared_ptr<PendingWrite> turn;
-    const auto finish = [&](std::exception_ptr failure) noexcept {
-        if (!turn) return;
-        std::lock_guard lock(mutex_);
-        turn->finished = true;
-        turn->failure = std::move(failure);
-        turn->done.notify_all();
-    };
-    class Turn {
-      public:
-        explicit Turn(std::atomic<std::size_t>& count) : count_(count) { count_.fetch_add(1U); }
-        Turn(const Turn&) = delete;
-        Turn& operator=(const Turn&) = delete;
-        ~Turn() { count_.fetch_sub(1U); }
-
-      private:
-        std::atomic<std::size_t>& count_;
-    };
-    std::optional<Turn> waiting;
+    Turn turn(*this, session_term);
     const auto decide = [&](ChunkStore& store, std::uint64_t completed) {
-        {
-            // A statement that stopped waiting left its entry behind. The
-            // applying thread cannot take it from a closed table.
-            std::unique_lock lock(mutex_);
-            const bool undecided = std::ranges::any_of(pending_, [&](const auto& item) {
-                return std::ranges::any_of(item.second->claims->chunks,
-                    [&](const auto& claim) { return claim.first.first == store.store_id(); });
-            });
-            if (undecided) {
-                lock.unlock();
-                Refuse("no_quorum");
-            }
-        }
-        // Application goes on although tables wait for a disk, because this
-        // one is closed and they cannot all become durable before it opens.
-        waiting.emplace(turns_);
-        {
-            std::lock_guard lock(dirty_mutex_);
-            durable_changed_.notify_all();
-        }
         MaintenanceEntry entry{.epoch = store.store_id(), .name = table->name(),
             .before = std::min(before - 1U, completed) + 1U};
-        std::shared_ptr<PendingWrite> pending;
-        {
-            std::lock_guard order(order_mutex_);
-            entry.revision = NextRevision(store, 1U);
-            pending = StagePayload(EncodeMaintenanceEntry(entry), std::make_shared<WriteClaims::Request>(), std::nullopt,
-                session_term, /*exclusive=*/true);
-        }
-        std::unique_lock lock(mutex_);
-        pending->done.wait(lock, [&] { return pending->state != PendingWrite::State::kWaiting; });
-        if (pending->state != PendingWrite::State::kTurn) {
-            const auto reason = pending->reason;
-            lock.unlock();
-            ThrowUnknown(false, reason);
-        }
-        turn = std::move(pending);
-        return std::pair(entry.before, entry.revision);
+        const auto revision = turn.Take(&store, [&](std::uint64_t next) {
+            entry.revision = next;
+            return EncodeMaintenanceEntry(entry);
+        });
+        return std::pair(entry.before, revision);
     };
     try {
         const auto floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
-        finish(nullptr);
+        turn.Finish(nullptr);
         return floor;
     } catch (const std::exception&) {
-        finish(std::current_exception());
+        turn.Finish(std::current_exception());
         throw;
     }
 }
@@ -909,6 +997,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
         if (!CreateOwnerOnlyDirectory(copy->directory)) throw std::runtime_error("the directory copy already exists");
         std::optional<DirectoryLogSnapshot> boundary;
         RetainedCommits commits;
+        std::uint64_t version_floor = 0U;
         {
             std::unique_lock exclusive(exclusive_mutex_);
             std::unique_lock apply(apply_mutex_);
@@ -917,6 +1006,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
                 if (!boundary) throw std::runtime_error("the leadership changed before the cut");
                 hold_.store(Applied());
                 commits = {.last_txn = catalog_.last_txn_.load(), .requests = catalog_.Requests().Records()};
+                version_floor = catalog_.version_floor_;
                 apply.unlock();
                 exclusive.unlock();
             };
@@ -929,7 +1019,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
             copy->records.tree = DescribeReplicationTree(tables, sink);
         }, false, false, nullptr, nullptr, false);
         copy->snapshot = EncodeReplicationSnapshot(root, membership, *boundary,
-            {.records = copy->records, .version_floor = catalog_.version_floor_}, ReadTableNamespace(tables), &commits);
+            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), &commits);
         copy->digest = crypto::Sha256Of(copy->snapshot);
         LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "copied the directory for a member behind the log",
             {{"index", std::to_string(copy->position.index)},
@@ -1032,32 +1122,58 @@ void ReplicationWrites::RunDurable(std::stop_token stop) {
 }
 
 void ReplicationWrites::RepairTables(const std::filesystem::path& root, const ReplicationDirectoryLog& log) {
-    std::map<std::string, std::set<ChunkCoord>> chunks;
+    std::map<std::pair<std::string, StoreId>, std::set<ChunkCoord>> chunks;
+    // Tables that these entries create or drop, so they can be absent here.
+    std::set<StoreId> passing;
     for (const auto& entry : log.entries().subspan(EntryOffset(log, log.applied() + 1U))) {
+        if (IsDefinitionEntry(entry)) {
+            const auto definition = DecodeDefinitionEntry(entry.payload);
+            if (definition.action != DefinitionEntry::Action::kAlter) passing.insert(definition.epoch);
+        }
         if (!IsWriteEntry(entry)) continue;
         for (const auto& table : DecodeWriteEntry(entry.payload).tables)
-            for (const auto& chunk : table.chunks) chunks[table.name].insert(chunk.coord);
+            for (const auto& chunk : table.chunks) chunks[{table.name, table.epoch}].insert(chunk.coord);
     }
-    for (const auto& [name, coords] : chunks) {
+    for (const auto& [key, coords] : chunks) {
+        const auto& [name, epoch] = key;
         RequireValidTableName(name);
         const auto table = root / "tables" / name;
         RequireNoPathLinks(root, table.lexically_relative(root));
         const auto manifest = ReadStoreManifest(table);
-        if (!manifest) throw std::runtime_error("the replication log names the missing table '" + name + "'");
+        if (!manifest || manifest->store_id != epoch) {
+            if (passing.contains(epoch)) continue;
+            throw std::runtime_error("the replication log names the missing table '" + name + "'");
+        }
         const Geometry geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
         for (const auto& coord : coords) RepairTail(table, *manifest, geometry, coord);
     }
 }
 
 namespace {
-// A compaction makes its table durable first, so everything before the last
-// one that the table shows is done. A redo would miss what a tombstone knew.
-// Each compaction in the log raised the deletion floor.
-std::map<StoreId, std::uint64_t> FinishedCompactions(TableCatalog& catalog, const ReplicationDirectoryLog& log,
+// Whether the tables show this change of a schema, or a DROP. A changed option
+// leaves no trace, and setting it again is harmless.
+bool ShowsDefinition(const TableCatalog& catalog, const DefinitionEntry& entry) {
+    const auto table = catalog.FindByEpoch(entry.epoch);
+    if (entry.action == DefinitionEntry::Action::kDrop) return !table;
+    if (entry.action == DefinitionEntry::Action::kCreate) return table != nullptr;
+    return table && entry.schema_before != entry.schema_after && table->Info().schema.version >= entry.schema_after;
+}
+
+// A compaction and a change of columns make their table durable first, so
+// everything before the last one that the table shows is done. A redo would
+// miss what a tombstone knew, or meet later columns. Each compaction in the
+// log raised the deletion floor. Of a dropped table nothing is needed.
+std::map<StoreId, std::uint64_t> FinishedChanges(TableCatalog& catalog, const ReplicationDirectoryLog& log,
     std::uint64_t committed) {
     std::map<StoreId, std::uint64_t> finished;
     for (auto index = log.applied() + 1U; index <= committed; ++index) {
         const auto& entry = log.entries()[EntryOffset(log, index)];
+        if (IsDefinitionEntry(entry)) {
+            const auto definition = DecodeDefinitionEntry(entry.payload);
+            if (definition.action != DefinitionEntry::Action::kCreate && ShowsDefinition(catalog, definition))
+                finished[definition.epoch] = index;
+            continue;
+        }
         if (!IsMaintenanceEntry(entry)) continue;
         const auto maintenance = DecodeMaintenanceEntry(entry.payload);
         if (!maintenance.chunks.empty()) continue;
@@ -1073,11 +1189,25 @@ std::map<StoreId, std::uint64_t> FinishedCompactions(TableCatalog& catalog, cons
 void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& log) {
     const auto entries = log.entries();
     auto committed = log.committed();
+    std::set<StoreId> created;
+    for (const auto& entry : entries.subspan(EntryOffset(log, log.applied() + 1U))) {
+        if (!IsDefinitionEntry(entry)) continue;
+        const auto definition = DecodeDefinitionEntry(entry.payload);
+        if (definition.action == DefinitionEntry::Action::kCreate) created.insert(definition.epoch);
+    }
     // Only committed entries change a table, so a chunk at or above an
     // entry's revision proves that the entry, and all before it, committed.
-    // The revisions of a table ascend in log order.
+    // The revisions of a table ascend in log order. A changed definition is
+    // the same proof, but a table that these entries also create can be
+    // absent because it does not exist yet.
     for (auto index = log.last().index; index > committed; --index) {
         const auto& entry = entries[EntryOffset(log, index)];
+        if (IsDefinitionEntry(entry)) {
+            const auto definition = DecodeDefinitionEntry(entry.payload);
+            const bool early = definition.action == DefinitionEntry::Action::kDrop && created.contains(definition.epoch);
+            if (!early && ShowsDefinition(catalog, definition)) committed = index;
+            continue;
+        }
         if (!IsWriteEntry(entry)) continue;
         const auto write = DecodeWriteEntry(entry.payload);
         const bool applied = std::ranges::any_of(write.tables, [&](const WriteEntryTable& table) {
@@ -1095,7 +1225,7 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
     if (committed == log.applied()) return;
 
     std::set<std::string> tables;
-    const auto finished = FinishedCompactions(catalog, log, committed);
+    const auto finished = FinishedChanges(catalog, log, committed);
     const auto done = [&](const StoreId& epoch, std::uint64_t index) {
         const auto found = finished.find(epoch);
         return found != finished.end() && index <= found->second;
@@ -1107,14 +1237,25 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
         if (IsWriteEntry(entry)) {
             auto write = DecodeWriteEntry(entry.payload);
             for (auto& table : write.tables) {
-                if (!table.chunks.empty()) tables.insert(table.name);
                 if (done(table.epoch, index)) table.chunks.clear();
+                // The last change made the earlier writes of a finished table
+                // durable.
+                if (!table.chunks.empty()) tables.insert(table.name);
             }
             ApplyEntry(catalog, write, /*redo=*/true);
+        } else if (IsDefinitionEntry(entry)) {
+            const auto definition = DecodeDefinitionEntry(entry.payload);
+            // A finished DROP can still miss the version floor of its entry,
+            // and a finished ALTER the sync of its manifest.
+            const bool again = definition.action == DefinitionEntry::Action::kDrop ||
+                (definition.action == DefinitionEntry::Action::kAlter && catalog.FindByEpoch(definition.epoch));
+            if (again || !done(definition.epoch, index)) ApplyDefinition(catalog, definition);
         } else if (IsMaintenanceEntry(entry)) {
             const auto maintenance = DecodeMaintenanceEntry(entry.payload);
-            tables.insert(maintenance.name);
-            if (!done(maintenance.epoch, index)) ApplyMaintenance(catalog, maintenance);
+            if (!done(maintenance.epoch, index)) {
+                tables.insert(maintenance.name);
+                ApplyMaintenance(catalog, maintenance);
+            }
         }
         prefix = ExtendDirectoryLogPrefix(prefix, entry);
         position = entry.position;

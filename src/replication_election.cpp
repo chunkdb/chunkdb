@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "checkpoint.hpp"
 #include "chunkdb/logging.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_write_entry.hpp"
@@ -155,6 +156,7 @@ struct ReplicationElection::State {
         // Check room for every future vote before making participation
         // durable, even on a member with a nearly full manifest.
         auto check = manifest;
+        if (synchronous) SetDataDirVersionFloor(&check, std::numeric_limits<std::uint64_t>::max());
         for (const auto& peer : membership.voters) {
             check.replication_term_vote = ReplicationTermVote{1U, peer.member, true};
             (void)SerializeDataDirManifest(check);
@@ -711,6 +713,22 @@ void ReplicationElection::Tick() {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     s.Tick();
+}
+
+void ReplicationElection::RaiseVersionFloor(std::uint64_t floor) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    auto live = ReadDataDirManifest(s.root);
+    if (!live || live->data_dir_id != s.manifest.data_dir_id ||
+            live->replication_term_vote != s.manifest.replication_term_vote)
+        throw std::runtime_error("the directory manifest changed since election admission");
+    // A failure can leave the higher floor visible. That is harmless, and the
+    // next change of the term reads the live manifest.
+    if (DataDirVersionFloor(*live) < floor) {
+        SetDataDirVersionFloor(&*live, floor);
+        AtomicWrite(DataDirManifestPath(s.root), SerializeDataDirManifest(*live), true, true, nullptr, nullptr, false);
+    }
+    s.manifest = std::move(*live);
 }
 
 void ReplicationElection::SetPeerInstance(std::string_view name, std::string instance_id, bool synchronous) {

@@ -1908,6 +1908,12 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     std::unique_lock<BackupMaintenanceGate> publish;
     ReplicationWrites::Pause paused;
     std::unique_lock<detail::CheckedSharedMutex> tables_lock;
+    if (writes) {
+        // Before the switch, because the tables of the cut need it. A higher
+        // floor alone changes nothing.
+        const std::lock_guard operations(operations_mutex_);
+        RaiseVersionFloor(snapshot.version_floor);
+    }
     // Peer messages take shared publication before the election's lock, and so
     // does this install. A superseded snapshot releases both without a change.
     // A statement that still waits for its write needs the applying thread, so
@@ -1924,7 +1930,6 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
         }));
     if (writes) {
         // The retained results and the transaction counter came with the cut.
-        version_floor_ = std::max(version_floor_, snapshot.version_floor);
         last_txn_.store(std::max(last_txn_.load(), snapshot.commits.value().last_txn));
         requests_ = std::make_shared<TxnRequestLedger>(
             config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
@@ -1937,6 +1942,10 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
     group->election->FinishInstall();
     group->recovery_required = false;
+    if (writes) {
+        writes->NotifyDefinitions({}, true);
+        writes->NotifyDefinitions({}, false);
+    }
 }
 
 void TableCatalog::CloseReplicatedTables() {
@@ -2059,6 +2068,12 @@ void TableCatalog::OpenDataDirManifest() {
 
 void TableCatalog::RaiseVersionFloor(std::uint64_t floor) {
     if (floor <= version_floor_) {
+        return;
+    }
+    if (replication_group_ && replication_group_->election) {
+        // The same file holds this member's vote.
+        replication_group_->election->RaiseVersionFloor(floor);
+        version_floor_ = floor;
         return;
     }
     auto manifest = ReadDataDirManifest(config_.data_dir);
@@ -2737,7 +2752,7 @@ StoreManifest TableCatalog::ReadOpenableManifest(const std::filesystem::path& di
 FeatureFlags TableCatalog::NewTableFeatures(FeatureFlags directory_features, const TableOptions& options,
     bool follower) const {
     auto features = TableScopedFeatures(directory_features);
-    if (config_.shared_durability_log_for_new_tables && !follower && !config_.wal_archive.enabled() &&
+    if (config_.shared_durability_log_for_new_tables && !follower && !managed_writes_ && !config_.wal_archive.enabled() &&
         !config_.allow_multiple_processes && options.durability_mode == DurabilityMode::kFsyncWal)
         features.incompat |= kFeatureSharedDurabilityLog;
     return features;
@@ -2801,7 +2816,8 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
         throw TableExistsError("table '" + table_name + "' already exists; use another name, CREATE TABLE IF NOT EXISTS, or DROP TABLE " + table_name + " first");
     }
     // One table of an epoch per data directory: APPLY finds a follower by it.
-    const auto epoch = prepared.follower_epoch ? *prepared.follower_epoch : NewStoreId();
+    const auto epoch = prepared.replicated ? prepared.replicated->store_id :
+        prepared.follower_epoch ? *prepared.follower_epoch : NewStoreId();
     RequireUnusedEpoch(epoch);
     const auto directory_manifest = ReadDataDirManifest(config_.data_dir);
     if (!directory_manifest) throw std::runtime_error("data directory manifest disappeared");
@@ -2820,7 +2836,7 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     EnsureDirectoryPathExists(StagingDir(), /*durable_sync=*/true);
     const auto staging = StagingDir() / UniqueOperationName(table_name);
     if (!CreateOwnerOnlyDirectory(staging)) throw std::runtime_error("table staging directory already exists");
-    const StoreManifest manifest{
+    const auto manifest = prepared.replicated ? *prepared.replicated : StoreManifest{
         .features = features,
         .geometry = geometry,
         .store_id = epoch,
@@ -2841,6 +2857,9 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
             throw std::runtime_error("table manifest appeared in " + staging.string());
         }
         if (commit_owner_context_) owner_admission = commit_owner_context_->ForStagedTable(staging.filename().string(), manifest.store_id);
+        if (managed_writes_)
+            (void)ReplicationWrites::DecideDefinition(nullptr, {.action = DefinitionEntry::Action::kCreate, .epoch = epoch,
+                .name = table_name, .manifest = SerializeStoreManifest(manifest)});
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_BEFORE_PUBLISH_ONCE");
         EnterStatementDecision();
         const auto moved = MoveDirectoryNoReplace(staging, target);
@@ -3097,6 +3116,21 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     DropAdmitted(name, users, if_exists, std::nullopt);
 }
 
+namespace {
+// The users of a replication group are fixed, so a DROP cannot take the grants
+// on the table away, and a later table of the name must not inherit them.
+void RequireNoTableGrants(const std::filesystem::path& root, const std::string& table) {
+    const auto image = ReadUsersFileImage(root);
+    if (!image) return;
+    const auto registry = DecodeUsers(*image);
+    for (const auto& [name, user] : registry.users) {
+        if (user.grants.contains(table))
+            throw TableArgumentError("table_grants", "table '" + table + "' was not dropped: user '" + name +
+                "' has a grant on it, and a replication group cannot change grants");
+    }
+}
+}  // namespace
+
 void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch) {
     RequireWritable("DROP TABLE");
     auto metadata = LockFeatureMetadataShared();
@@ -3118,6 +3152,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         }
     }
     if (table == nullptr) table = Require(name);
+    if (managed_writes_ && !ReplicationWrites::ApplyingDefinition()) RequireNoTableGrants(config_.data_dir, table->name_);
     std::lock_guard ddl(table->ddl_mutex_);
     if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     const TableOptions options = table->Info().options;
@@ -3168,14 +3203,18 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // A table created later under this name must not issue this table's
     // tokens again: the data directory keeps a floor above all of them,
     // durably before the drop. Failing here fails the drop.
-    RaiseVersionFloor(store->version_clock_ceiling_.load(std::memory_order_acquire));
+    const auto version_floor = store->version_clock_ceiling_.load(std::memory_order_acquire);
+    RaiseVersionFloor(version_floor);
+    if (managed_writes_)
+        (void)ReplicationWrites::DecideDefinition(store.get(), {.action = DefinitionEntry::Action::kDrop,
+            .epoch = table->store_id_, .name = table->name_, .revision = std::max<std::uint64_t>(version_floor, 1U)});
     // The grant removal is part of the drop: journaled before the move that
     // commits both, it is completed by this statement or by the next writer
     // start, and dropped with the journal when the move does not happen.
     // Inside catalog admission, so a statement creating or granting the same
     // name follows the whole drop.
     const auto operation = UniqueOperationName(table->name_);
-    const auto grants = follower_epoch ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/false, operation, [&](Users& next) {
+    const auto grants = follower_epoch || managed_writes_ ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/false, operation, [&](Users& next) {
         bool changed = false;
         for (auto& [_, user] : next.users) {
             if (user.grants.erase(table->name_) != 0U) changed = true;
@@ -3664,6 +3703,32 @@ void TableCatalog::CheckColumnValues(std::string_view name, const std::function<
     std::lock_guard ddl(table->ddl_mutex_);
     table->RequireLocalDdl("ALTER TABLE");
     const TableOptions options = table->Info().options;
+    if (managed_writes_) {
+        // The log carries one finished change, so the table stays closed for
+        // the scan and no write can come between. Other members repeat only
+        // the change: their blocks are the same.
+        RewriteManifest(
+            *table, options,
+            [&](StoreManifest* manifest) {
+                manifest->schema = finish(start(manifest->schema));
+                manifest->geometry.block_bits = FixedBitsPerBlock(manifest->schema);
+            },
+            "CHUNKDB_FAILPOINT_ALTER_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", std::nullopt, nullptr,
+            [&](ChunkStore& store) {
+                const auto& geometry = store.geometry();
+                const auto schema = start(geometry.layout().schema());
+                const auto& narrowing = schema.pending.value();
+                if (narrowing.check.has_value()) {
+                    const Geometry checked(geometry.config(), schema, geometry.chunk_schema());
+                    if (const auto failure = store.FindCheckFailure(&checked))
+                        throw CheckFailedError(narrowing.check->name, refusal(*failure));
+                } else if (const auto value =
+                               store.FindValueNotFitting(narrowing.column_id, narrowing.type, narrowing.not_null)) {
+                    throw std::invalid_argument(refusal(*value));
+                }
+            });
+        return;
+    }
     // 1. Every write to the column must pass the check from here on.
     RewriteManifest(
         *table, options,
@@ -3801,6 +3866,10 @@ void TableCatalog::RewriteManifest(
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
+    // A restart that finds the new definition takes every earlier write of
+    // the table for durable.
+    if (managed_writes_) store->WalBarrier();
+    std::optional<std::uint64_t> replicated;
     // Made now, while a failure still serves the old store: once the manifest
     // is replaced, nothing may fail before the table is fenced or served.
     auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);
@@ -3827,9 +3896,11 @@ void TableCatalog::RewriteManifest(
         if (chunk_schema) manifest->chunk_schema = *chunk_schema;
         AlignManifestSchemaDomains(&*manifest, previous_schema, previous_chunk_schema);
         RequireCompatibleIndexColumns(previous_indexes, previous_schema, manifest->schema);
-        RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
+        // The leader checked its equal blocks and chunks already.
+        const bool checked = ReplicationWrites::ApplyingDefinition();
+        if (!checked) RequireCompatibleColumnAdditions(previous_schema, manifest->schema, *store);
         for (const auto& column : manifest->chunk_schema->columns) {
-            if (!column.required || column.has_default ||
+            if (checked || !column.required || column.has_default ||
                 std::any_of(previous_chunk_schema.columns.begin(), previous_chunk_schema.columns.end(),
                     [&](const auto& old) { return old.id == column.id; })) continue;
             if (store->HasWrittenChunkIdentities())
@@ -3839,6 +3910,13 @@ void TableCatalog::RewriteManifest(
         }
         if (index_ddl)
             committed_indexes = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
+        if (managed_writes_) {
+            replicated = ReplicationWrites::DecideDefinition(store.get(), {.action = DefinitionEntry::Action::kAlter,
+                .epoch = table.store_id_, .name = table.name_, .schema_before = previous_schema.version,
+                .schema_after = manifest->schema.version, .manifest = SerializeStoreManifest(*manifest)});
+            store->ReserveReplicatedRevision(*replicated);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_BEFORE_RENAME_ONCE");
+        }
         AtomicWrite(
             StoreManifestPath(table.dir_),
             SerializeStoreManifest(*manifest),
@@ -3847,7 +3925,8 @@ void TableCatalog::RewriteManifest(
             &replaced,
             index_ddl ? "CHUNKDB_FAILPOINT_INDEX_TABLE_MANIFEST_SYNC_FAIL_ONCE" : dir_sync_failpoint,
             /*enable_generic_failpoints=*/false, EnterStatementDecision,
-            index_ddl ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE" : nullptr);
+            index_ddl ? "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE"
+                : managed_writes_ ? "CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_AFTER_RENAME_ONCE" : nullptr);
     } catch (const std::exception&) {
         if (!replaced) throw;
         if (index_ddl) {
@@ -3901,6 +3980,8 @@ void TableCatalog::RewriteManifest(
         }
         reopened = OpenStore(table.name_, table.dir_, table.geometry().config(), 0U, options);
         reopened->AdoptUnsynced(*unsynced);
+        // The feed gives the new columns this revision.
+        if (replicated) (void)reopened->ApplyReplicatedProgress(*replicated);
         table.EndExclusive(std::move(reopened), options);
     } catch (const std::exception& e) {
         store.reset();

@@ -70,6 +70,6 @@ A failed log write or an entry that cannot be applied fences the member and stop
 
 A member that lacks entries which the leader's log no longer has replaces its directory with a copy of the leader's. Tables, users, catalog revision, retained request results, the log base and the applied position switch under one guard, and startup finishes a switch that was interrupted. The copy holds exactly the entries through its index. Nothing that the group acknowledged is lost by it: the member never confirmed the entries it lacked, and everything after the copy arrives through the log.
 
-Tombstones of deleted chunks and their compaction are log entries too. A member that restarts reads from the deletion floor which compactions its tables already have.
+Tombstones of deleted chunks and their compaction, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` are log entries too. A success of one of these statements has the same guarantee as an acknowledged write. A member makes the earlier writes of a table durable before it publishes the table's new definition. A member that restarts reads from the deletion floor which compactions its tables already have.
 
 FLUSH WAL makes the applied entries of the member it runs on durable in its tables. It says nothing about other members. `chunkdb_verify` checks every batch of the log and reports entries that the next start applies.
