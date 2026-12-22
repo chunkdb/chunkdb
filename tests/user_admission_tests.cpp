@@ -7,10 +7,29 @@
 #include <barrier>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <new>
 #include <thread>
 #include <vector>
+
+// Counts what the calling thread allocates.
+namespace allocation { thread_local std::size_t bytes = 0U; }
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void* operator new(std::size_t size) {
+    allocation::bytes += size;
+    if (auto* memory = std::malloc(size == 0U ? 1U : size)) return memory;
+    throw std::bad_alloc();
+}
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { ::operator delete(memory); }
 
 namespace {
 using namespace chunkdb;
@@ -61,6 +80,26 @@ void ConnectionCreditsAndIncarnations() {
     assert(snapshot.state->connections == 0U);
 }
 
+// A login waiting for its proof holds the user's credentials, not the rights.
+void SnapshotOmitsGrants() {
+    test::ScopedTempDir dir("chunkdb-user-snapshot-size");
+    UserRegistry users(dir.path(), std::make_pair(std::string("admin"), Verifier()), {});
+    users.Create("bot", Verifier(), false);
+    const auto allocated = [&] {
+        const auto before = allocation::bytes;
+        const auto snapshot = users.AuthenticationSnapshot("bot");
+        assert(snapshot && snapshot->verifier == Verifier());
+        return allocation::bytes - before;
+    };
+    const auto without_grants = allocated();
+    for (const auto* suffix : {"a", "b", "c", "d"}) {
+        const auto name = std::string(40U, 't') + suffix;
+        users.Grant("bot", name, Right::kRead);
+        users.Grant("bot", name + "*", Right::kRead);
+    }
+    assert(allocated() == without_grants);
+}
+
 void ConcurrentConnectionLimit() {
     test::ScopedTempDir dir("chunkdb-user-credit-race");
     const auto verifier = Verifier();
@@ -105,7 +144,7 @@ void VerifierIdentityAndPublishedPair() {
     }
     const auto during = *users.AuthenticationSnapshot("admin");
     assert(during.verifier_generation == current.verifier_generation);
-    assert(during.user.verifier == current.user.verifier);
+    assert(during.verifier == current.verifier);
     assert(!users.AuthenticationCurrent(during));
     assert(users.AcquireConnection(during).status == UserAdmissionStatus::kStale);
 }
@@ -120,11 +159,11 @@ void AddedVerifierGenerationAndRetry() {
     users.AddVerifier("admin", Verifier("next"));
     assert(users.AuthenticationCurrent(before));
     const auto added = *users.AuthenticationSnapshot("admin");
-    assert(added.user.verifier == Verifier() && added.user.added_verifier == Verifier("next"));
+    assert(added.verifier == Verifier() && added.added_verifier == Verifier("next"));
     users.DropOldVerifier("admin");
     assert(!users.AuthenticationCurrent(added));
     const auto dropped = *users.AuthenticationSnapshot("admin");
-    assert(dropped.user.verifier == Verifier("next") && !dropped.user.added_verifier);
+    assert(dropped.verifier == Verifier("next") && !dropped.added_verifier);
     {
         txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
         bool unknown = false;
@@ -296,6 +335,7 @@ int main(int argc, char** argv) {
     struct Case { const char* name; void (*run)(); };
     const Case cases[]{
         {"credits", ConnectionCreditsAndIncarnations}, {"race", ConcurrentConnectionLimit},
+        {"snapshot", SnapshotOmitsGrants},
         {"verifier", VerifierIdentityAndPublishedPair}, {"rate", RollingRateWindowAndLowering},
         {"growth", GrowthRetainsAdmissionsDuringPublication}, {"unknown", UnknownReplacementPublishesWholeImage},
         {"allocation", HistoryAllocationFollowsUse},

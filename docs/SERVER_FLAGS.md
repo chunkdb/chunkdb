@@ -274,12 +274,12 @@ With `--auth scram` the directory must already have users, because `--read-only`
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Transaction lifetime from BEGIN, also for BEGIN READ ONLY. Expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
+| `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Lifetime from BEGIN or BEGIN READ ONLY. Expiry releases private state and retained history. COMMIT after expiry returns `CONFLICT reason=duration` even before the first snapshot. |
 | `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS or AGGREGATE, including empty cells and cells visited by a page. |
 | `--max-area-response-bytes` | `67108864` | Byte limit for GET AREA, every GET BLOCKS form, AGGREGATE and RETURNING rows, including framing. GET BLOCK and SCAN CHUNKS have separate fixed limits. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
 | `--txn-max-read-chunks` | `8192` | Distinct table and chunk-coordinate pairs read by one transaction. BEGIN READ ONLY keeps no read set and has no such limit. |
-| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state, block observations and edits, and block commit staging for one transaction. |
+| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state (including retained value buffers and offsets), block observations and edits, and block commit staging for one transaction. |
 | `--txn-total-bytes` | `268435456` | The same memory across transactions. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
 | `--txn-history-bytes` | `67108864` | Earlier chunk states retained per table for open snapshots, also of BEGIN READ ONLY; overflow cancels oldest transactions. `chunkdb_txn_history_bytes` reports the retained bytes. |
 | `--txn-history-total-bytes` | `0` | Earlier chunk states retained across all tables; `0` sets no limit beyond `--txn-history-bytes`. |

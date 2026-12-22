@@ -1,0 +1,6 @@
+- Check a statement's right for the table it uses: when DROP TABLE, RENAME TO or a user change completes while a statement or a catalog change starts, the right is read again after the table is found and before the change is decided. (#154)
+- Take the MONITOR right, the visibility of users and the watched user generation of WATCH CATALOG from one version of the user, so a change during its admission ends the watch. (#146)
+- Keep a resumed WATCH CATALOG receiving changes when the last other catalog watch ends while it starts, and keep the catalog feed usable after a watch allocation fails. (#146)
+- Report a column named twice in `CREATE SLOT ... COLUMNS` inside MIGRATE as INVALID_ARGUMENT. (#161)
+- Hold only the credentials of a user, not the rights, while a login waits for its proof. (#154)
+- Print the authentication and TLS listener warnings for a host name that starts with `127.` but is not a loopback address. (#154)

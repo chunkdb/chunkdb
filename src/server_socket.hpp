@@ -113,6 +113,12 @@ bool ConfigureSocketSendTimeout(
     std::size_t timeout_ms,
     std::string* error);
 
+// 127.0.0.0/8, ::1, or an IPv4-mapped address of 127.0.0.0/8.
+bool IsLoopbackAddress(const sockaddr_storage& address);
+// Whether `host` surely binds a loopback address: "localhost" or such an
+// address in numeric form. Any other name can resolve to another interface.
+bool IsLoopbackHost(const std::string& host);
+
 SocketHandle CreateListenSocket(const std::string& host, std::uint16_t port);
 // The local port a bound socket listens on; throws when the system cannot say.
 std::uint16_t ListenSocketPort(SocketHandle socket_fd);

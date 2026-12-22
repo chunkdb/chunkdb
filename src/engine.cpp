@@ -1139,8 +1139,8 @@ std::string CommandEngine::HandleHello(
     }
     const auto found = config_.users->AuthenticationSnapshot(user);
     // A user with two verifiers logs in with either.
-    std::vector<scram::Verifier> verifiers{found.has_value() ? found->user.verifier : config_.users->DecoyVerifier(user)};
-    if (found.has_value() && found->user.added_verifier.has_value()) verifiers.push_back(*found->user.added_verifier);
+    std::vector<scram::Verifier> verifiers{found.has_value() ? found->verifier : config_.users->DecoyVerifier(user)};
+    if (found.has_value() && found->added_verifier.has_value()) verifiers.push_back(*found->added_verifier);
     session.pending_login = std::make_shared<PendingLogin>(PendingLogin{
         .user = user,
         .known = found.has_value(),
@@ -1148,7 +1148,7 @@ std::string CommandEngine::HandleHello(
         .bound = bound,
         .exchange = scram::ServerExchange(std::move(first), std::move(verifiers), scram::NewNonce(), binding_data),
         .options = std::move(options),
-        .unbound_refused = !bound && found.has_value() && found->user.requires_channel_binding,
+        .unbound_refused = !bound && found.has_value() && found->requires_channel_binding,
     });
     return Protocol::SimpleString("SCRAM " + session.pending_login->exchange.ServerFirst());
 }

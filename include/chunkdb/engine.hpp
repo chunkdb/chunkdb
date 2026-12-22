@@ -73,7 +73,9 @@ struct CommandEngineTestHook {
         kAfterRestoreProgress, kAfterRestoreUserRead, kBeforeTableStatsListing,
         kBeforeCatalogRefresh, kAfterCatalogMark, kBeforeSlotOwnerBind, kAfterCatalogTablesCaptured,
         kBeforeBlockSyntaxCacheAllocation, kReuseBlockSyntax, kBeforeSlotWatchReply, kBeforeSlotWatchUserRecheck,
-        kBeforePromotionReply, kBeforeIndexedBlockRecheck };
+        kBeforePromotionReply, kBeforeIndexedBlockRecheck,
+        // A statement checked its right on `table` and has not resolved the name yet.
+        kAfterTableRightCheck };
     virtual ~CommandEngineTestHook() = default;
     virtual void Run(Point point, std::string_view table) = 0;
 };
@@ -548,8 +550,14 @@ class CommandEngine {
     // not parse.
     static void DescribeLine(std::string_view line, StatementLogInfo& info);
     // The table a statement names, leased for it; the session keeps the
-    // table so the next statement on it skips the catalog.
-    [[nodiscard]] Table::Lease AcquireNamedTable(SessionState& session, std::string_view name) const;
+    // table so the next statement on it skips the catalog. `needed` is the
+    // right the statement checked, confirmed for the leased table by
+    // RecheckRight; std::nullopt when none depends on the name.
+    [[nodiscard]] Table::Lease AcquireNamedTable(SessionState& session, const std::string& name,
+        std::optional<Right> needed) const;
+    // The same without a lease.
+    [[nodiscard]] std::shared_ptr<Table> RequireNamedTable(SessionState& session, const std::string& name,
+        Right needed) const;
     // Login (engine.cpp): HELLO 3 [USER <name> $1], then AUTH $1.
     [[nodiscard]] std::string HandleHello(
         SessionState& session,
@@ -588,6 +596,14 @@ class CommandEngine {
     [[nodiscard]] std::optional<Right> RightOnTable(SessionState& session, const std::string& table,
         bool cache_read = false) const;
     void RequireRight(SessionState& session, const std::string& table, Right needed) const;
+    // After RequireRight, once the statement has resolved the name: confirms
+    // the right for the table found. A drop or rename publishes its grants
+    // before another table can take the name, so while the users are at the
+    // generation RequireRight read, which is one atomic load and compare, the
+    // right belongs to that table; otherwise it is read again.
+    void RecheckRight(SessionState& session, const std::string& table, Right needed) const;
+    // The test hook between RequireRight and the lookup.
+    void AfterTableRightCheck(std::string_view table) const;
     void RequireRightOnEveryTable(SessionState& session, Right needed) const;
     // Whether the session's user holds `right`; every right without auth.
     [[nodiscard]] bool HasServerRight(SessionState& session, ServerRight right) const;
@@ -644,7 +660,7 @@ class CommandEngine {
     // the snapshot captured at the first executable statement.
     [[nodiscard]] Table::Lease TxnLease(SessionState& session, const std::string& table);
     // TxnLease inside a transaction, which COMMIT checks; otherwise
-    // AcquireNamedTable for a data write, refused with DISK_FULL while
+    // AcquireNamedTable for a data write with WRITE, refused with DISK_FULL while
     // TableCatalog::RequireDiskRoom refuses the table.
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
@@ -652,7 +668,6 @@ class CommandEngine {
     // leaving it as it was. Point batches arbitrate cancellation just before publication.
     void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
         std::span<const ChunkCoord> coords, bool decide = false);
-    [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
     [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         TxnOverlayCharge& charge);
     [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
@@ -660,10 +675,12 @@ class CommandEngine {
     [[nodiscard]] std::string GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
         std::span<const std::optional<std::string>> parameters,
         const std::function<void(std::size_t)>* reserve_reply);
-    [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
-        std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
+    // Read the private view without publishing a dependency.
+    [[nodiscard]] BlockReadMetadata TxnGetBlock(const SessionTxnTable& table, ChunkStore& store, TxnBlockKey key);
+    // GET BLOCK prepares its reply from the pending observation before the decision.
     void TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,
-        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false);
+        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false,
+        const std::function<void(const BlockReadMetadata&)>& prepare_reply = {});
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,

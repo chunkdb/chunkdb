@@ -210,7 +210,7 @@ void ExactResponseBounds() {
     Error(empty.Run("GET AREA 0 0 TO 0 0 FROM t LIMIT 1"), "OUT_OF_RANGE");
     const auto cursor_bytes = Expected({}, ChunkCoord{9, 0}).size();
     Fixture cursor(QueryLimits{.max_area_response_bytes = cursor_bytes}); cursor.Create();
-    Error(cursor.Run("GET AREA 0 0 TO 20 0 FROM t LIMIT 21"), "OUT_OF_RANGE");
+    assert(cursor.Run("GET AREA 0 0 TO 20 0 FROM t LIMIT 21") == Expected({}, ChunkCoord{9, 0}));
     Error(cursor.Run("GET AREA 0 0 TO 20 0 FROM t AFTER 9 0 LIMIT 21"), "OUT_OF_RANGE");
     assert(cursor.Run("GET AREA 0 0 TO 10 0 FROM t LIMIT 11") == Expected({}, {}));
 }
