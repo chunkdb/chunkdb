@@ -34,6 +34,7 @@
 #include "scram.hpp"
 #include "secret_file.hpp"
 #include "replication_group.hpp"
+#include "replication_election.hpp"
 #include "replication_receiver.hpp"
 #include "user_registry.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -136,6 +137,8 @@ void PrintUsage() {
         << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
+        << "  --replication-elections <off|on>\n"
+        << "      Run elections with peer credentials instead of pinned startup catch-up.\n"
         << "  --replication-catch-up-from <member> --replication-catch-up-term <term>\n"
         << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
         << "  --replication-catch-up-timeout-ms <ms>\n"
@@ -190,6 +193,7 @@ int main(int argc, char** argv) {
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
         chunkdb::ReplicationCatchUpOptions catch_up;
+        bool elections = false;
         bool print_replication_genesis = false;
         bool shared_durability_log_for_new_tables = false;
         chunkdb::EngineConfig engine_config;
@@ -348,6 +352,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--replication-member") {
                 replication_member = require_value("--replication-member");
                 if (replication_member.empty()) throw std::invalid_argument("--replication-member must not be empty");
+            } else if (arg == "--replication-elections") {
+                const auto mode = require_value("--replication-elections");
+                if (mode != "on" && mode != "off")
+                    throw std::invalid_argument("--replication-elections is off or on");
+                elections = mode == "on";
             } else if (arg == "--replication-catch-up-from") {
                 catch_up.source = require_value("--replication-catch-up-from");
                 chunkdb::RequireValidTableName(catch_up.source);
@@ -442,7 +451,12 @@ int main(int argc, char** argv) {
 
         engine_config.require_auth = auth_mode == "scram";
         const bool receive_replication = !catch_up.source.empty() || catch_up.term != 0U ||
-            !catch_up.password_file.empty() || !catch_up.ca_file.empty() || catch_up.timeout.has_value();
+            (!elections && (!catch_up.password_file.empty() || !catch_up.ca_file.empty())) || catch_up.timeout.has_value();
+        if (elections) {
+            if (receive_replication || print_replication_genesis || catch_up.password_file.empty())
+                throw std::invalid_argument("elections require a peer password file and exclude pinned catch-up and genesis");
+            (void)chunkdb::ReadFirstLineSecret(catch_up.password_file, "the peer password", true);
+        }
         if (receive_replication && (catch_up.source.empty() || catch_up.term == 0U || catch_up.password_file.empty()))
             throw std::invalid_argument("replication catch-up requires a source member, term and peer password file");
         if (print_replication_genesis) {
@@ -623,6 +637,7 @@ int main(int argc, char** argv) {
         catalog_config.wal_archive = wal_archive;
         catalog_config.replication_bootstrap = std::move(replication_bootstrap);
         catalog_config.replication_member = std::move(replication_member);
+        if (elections) catalog_config.replication_elections = std::make_shared<chunkdb::ReplicationElectionOptions>();
         if (receive_replication) {
 #ifndef _WIN32
             // Outgoing TLS also needs the usual broken-pipe handling before
@@ -688,6 +703,8 @@ int main(int argc, char** argv) {
             std::signal(SIGHUP, OnHangup);
         }
 #endif
+        std::vector<std::jthread> election_workers;
+        if (elections) election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), catch_up);
         std::thread signal_watcher([&server, audit, tls_enabled]() {
             std::uint64_t hangups = 0;
             while (!g_shutdown_requested.load()) {
@@ -726,6 +743,7 @@ int main(int argc, char** argv) {
         }
         g_shutdown_requested.store(true);
         signal_watcher.join();
+        for (auto& worker : election_workers) worker.request_stop();
         return 0;
     } catch (const std::exception& e) {
         chunkdb::SetLogLevel(log_level);

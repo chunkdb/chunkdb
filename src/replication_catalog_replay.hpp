@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -13,6 +14,8 @@ namespace chunkdb {
 
 struct DataDirManifest;
 struct DirectoryLogEntry;
+struct DirectoryLogPosition;
+struct ReplicationMembership;
 struct DirectoryLogCatalogGenesis;
 class ReplicationDirectoryLog;
 class ReplicationGenesis;
@@ -30,6 +33,33 @@ struct ManagedCatalogEntry {
 };
 
 [[nodiscard]] std::vector<std::uint8_t> EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry);
+
+// The stable configuration has no incoming set. A joint configuration
+// requires a separate majority of each set, including during recovery.
+struct VoterConfiguration {
+    std::uint64_t voters = 0;
+    std::uint64_t incoming = 0;
+    std::uint64_t retired = 0;
+    [[nodiscard]] bool Quorum(std::uint64_t receipts) const;
+    [[nodiscard]] VoterConfiguration Final() const;
+    friend bool operator==(const VoterConfiguration&, const VoterConfiguration&) = default;
+};
+
+enum class ElectionRecord : std::uint16_t { kTermStart = 1, kJoint = 2, kFinal = 3 };
+struct ElectionCatalogEntry {
+    ElectionRecord kind{};
+    VoterConfiguration configuration{};
+    crypto::Sha256Digest users{};
+    crypto::Sha256Digest catalog{};
+};
+
+[[nodiscard]] VoterConfiguration BootstrapConfiguration(const ReplicationMembership& membership);
+[[nodiscard]] std::vector<std::uint8_t> EncodeElectionEntry(const ElectionCatalogEntry& entry);
+[[nodiscard]] bool IsElectionEntry(const DirectoryLogEntry& entry);
+[[nodiscard]] ElectionCatalogEntry DecodeElectionEntry(const DirectoryLogEntry& entry,
+    const ReplicationMembership& membership);
+void CheckElectionTransition(const ElectionCatalogEntry& entry, DirectoryLogPosition position,
+    VoterConfiguration previous, DirectoryLogPosition preceding);
 
 // Before committing a received suffix, verify the supported payloads and
 // continuity from the already confirmed live cut under startup admission.

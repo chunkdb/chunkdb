@@ -67,6 +67,7 @@
 #include "statement_control.hpp"
 #include "replication_push.hpp"
 #include "replication_group.hpp"
+#include "replication_election.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_block_memory.hpp"
 #include "txn_block_rows.hpp"
@@ -1424,6 +1425,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowMigrations>(statement) || std::holds_alternative<cql::ShowMetrics>(statement) ||
            std::holds_alternative<cql::ShowStatus>(statement) ||
            std::holds_alternative<cql::ShowReplicationGroup>(statement) ||
+           std::holds_alternative<cql::AlterReplicationGroup>(statement) ||
+           std::holds_alternative<cql::ReplicationRpc>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
            std::holds_alternative<cql::ReplicationFetch>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
@@ -1709,6 +1712,11 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ReloadTls&) { info.verb = "RELOAD TLS"; info.audit_event = "reload_tls"; },
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
             [&](const cql::ShowReplicationGroup&) { info.verb = "SHOW REPLICATION GROUP"; },
+            [&](const cql::AlterReplicationGroup&) {
+                info.verb = "ALTER REPLICATION GROUP";
+                info.audit_event = "alter_replication_group";
+            },
+            [&](const cql::ReplicationRpc& rpc) { info.verb = rpc.vote ? "REPLICATION VOTE" : "REPLICATION APPEND"; },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
             [&](const cql::ReplicationFetch&) { info.verb = "REPLICATION FETCH"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
@@ -2365,14 +2373,18 @@ std::string CommandEngine::ExecuteStatement(
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (session.replication_peer && !std::holds_alternative<cql::Ping>(parsed.statement) &&
                 !std::holds_alternative<cql::ReplicationHello>(parsed.statement) &&
+                !std::holds_alternative<cql::ReplicationRpc>(parsed.statement) &&
                 !std::holds_alternative<cql::ReplicationFetch>(parsed.statement)) {
                 return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
                     {{"reason", "peer_connection"}});
             }
             if (!AvailableReadOnly(parsed.statement)) {
-                if (catalog_->replication_group())
+                if (const auto* group = catalog_->replication_group()) {
+                    const auto fence = group->election ? group->election->WriteFence(session.replication_term)
+                                                       : std::string_view{};
                     return Protocol::Error("INVALID_ARGUMENT", "managed replication has fenced writes",
-                        {{"reason", "replication_fenced"}});
+                        {{"reason", fence.empty() ? "replication_fenced" : fence}});
+                }
                 StatementLogInfo described;
                 DescribeStatement(parsed.statement, described);
                 return Protocol::Error(
@@ -4444,6 +4456,33 @@ std::string CommandEngine::ExecuteStatement(
                     std::string reply;
                     AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow);
                     return reply;
+                },
+                [&](const cql::AlterReplicationGroup& change) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireRightOnEveryTable(session, Right::kAdmin);
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->election)
+                        return Protocol::Error("INVALID_ARGUMENT", "membership changes require elections",
+                            {{"reason", "replication_fenced"}});
+                    const auto proposal = group->election->Propose(session.replication_term, change.add, change.member);
+                    const auto reason = group->election->Result(proposal, true);
+                    if (reason == "outcome_unknown")
+                        return Protocol::Error("OUTCOME_UNKNOWN", "check the committed group membership",
+                            {{"stage", "replication_membership"}});
+                    if (!reason.empty())
+                        return Protocol::Error("INVALID_ARGUMENT", "membership change refused", {{"reason", reason}});
+                    return Protocol::SimpleString("OK");
+                },
+                [&](const cql::ReplicationRpc& rpc) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.replication_peer)
+                        return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
+                            {{"reason", "peer_required"}});
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->election || !group->election->Status().enabled)
+                        return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
+                            {{"reason", "replication_fenced"}});
+                    return HandleReplicationRpc(*group->election, session.replication_peer->member, rpc);
                 },
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

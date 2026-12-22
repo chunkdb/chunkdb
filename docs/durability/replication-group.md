@@ -24,7 +24,7 @@ A persisted vote or a persisted term ahead of the local log fences pinned catch-
 
 The transfer deadline covers name resolution, connection and login, requests for the entire suffix, and waits for peer statement credits. Expiring that deadline aborts transfer before the receiver appends. Storage validation, sync and replay run separately under startup admission.
 
-`chunkdb_verify` reports a checked pending bootstrap, unapplied entries or a surviving apply decision as recovery required when the cut and its evidence validate. Invalid evidence or a missing required record is damage. Live table and namespace publication, peer snapshot installation and elections are pending. Group writes and quorum acknowledgements remain fenced.
+`chunkdb_verify` reports a checked pending bootstrap, unapplied entries or a surviving apply decision as recovery required when the cut and its evidence validate. Invalid evidence or a missing required record is damage. Live table and namespace publication and peer snapshot installation remain unavailable.
 
 ## Local term and vote durability
 
@@ -35,3 +35,13 @@ If the version 3 upgrade exceeds the manifest size limit, the server confirms an
 The local term can only increase. In a positive term, the first vote fixes the chosen member for that term. Repeating the same vote is idempotent. A different choice or clearing the choice in that term is refused. Advancing to a higher term can record an empty vote or a voter. A successful replacement is durable across restart.
 
 A failure after replacement can leave the new bytes visible while the caller still holds its prior state. Further publication with that stale state is refused. Startup validates the surviving manifest and confirms it with file and directory sync before serving. A process crash before replacement leaves the prior record. A storage crash before directory sync can preserve either complete record. [Term and vote storage format](../storage-format/replication-membership.md#local-term-and-vote)
+
+## Elections and membership
+
+Election admission checks that every candidate's vote fits and durably disables pinned import before participating. A restart grants no leadership. Voters draw a fresh monotonic timeout of 1 to 2 seconds. A valid leader contact or a granted vote resets the timeout. On expiry a voter persists its next term and self-vote before campaigning. Voters compare last durable term first, then index, and check the prefix for equal positions. A voter also accepts a candidate or leader that its own log does not list as a voter, because the entry admitting it can be the one still missing. Each candidate counts votes and receipts by its own latest configuration. A higher term from a peer whose removal has not committed revokes leadership before the member persists it and replies. A failed publication fences participation until recovery.
+
+The leader sends appends or heartbeats at 200 ms intervals. It needs a majority of distinct voters to elect it, and another majority to store its current-term start before it admits membership writes. A leader without quorum contact for an election timeout steps down. Timing controls progress. A membership entry requires its own matching durable receipts in that term, even before the leader detects a partition.
+
+Adding a caught-up learner or removing a voter first commits a joint configuration with separate majorities of the old and new sets. The leader then commits the final configuration with a new-set majority. Each member calculates quorums from its latest durable configuration, including a pending change. A new leader can finish an inherited joint change after committing its term start. A removed voter keeps its part in elections until the final entry commits, since it can hold the only surviving copy. If elected then, it commits that entry and steps down. Replacing a conflicting private suffix restores the configuration at the matching prefix.
+
+Success requires the serving term to match the session again and a quorum to confirm the committed final cut. A minority cannot acknowledge the change. A lost term, interrupted response or expired wait after staging leaves an unknown outcome. Check the committed roster after recovery. These guarantees cover the membership log. Table data remains read-only in a managed group.

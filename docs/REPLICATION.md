@@ -2,7 +2,7 @@
 
 Chunkdb replicates individual tables asynchronously. A relay reads `WATCH REPLICATION` on the primary and sends pushes to `APPLY` on a separate server. The follower serves reads and can be promoted manually. Primary write acknowledgements use the primary's local durability mode. See the [durability contract](durability/primary-loss.md#replication-and-loss-of-a-primary).
 
-For managed directories with fenced writes and elections, see [Replication group membership](reference/server/replication-group.md).
+For automatic leader election and quorum changes to voting membership in managed directories, see [Replication group membership](reference/server/replication-group.md). Managed tables remain read-only.
 
 ## Set up a follower
 

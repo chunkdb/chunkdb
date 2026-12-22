@@ -1,0 +1,98 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "replication_catalog_replay.hpp"
+#include "replication_directory_log.hpp"
+
+namespace chunkdb {
+
+using ElectionClock = std::chrono::steady_clock;
+inline constexpr std::chrono::milliseconds kReplicationHeartbeat{200};
+
+struct ReplicationElectionOptions {
+    std::function<ElectionClock::time_point()> now = ElectionClock::now;
+    std::optional<std::uint64_t> seed{};
+};
+
+// The authenticated session supplies group, sender and destination. Requests
+// are correlated by the caller on a single, ordered peer connection.
+struct ElectionRequest {
+    bool vote = false;
+    std::uint64_t term = 0;
+    DirectoryLogPosition previous{};
+    crypto::Sha256Digest prefix{};
+    std::uint64_t commit = 0;
+    std::optional<DirectoryLogEntry> entry{};
+    // Local only. A delayed reply cannot refresh a newer probe's deadline.
+    std::uint64_t sequence = 0;
+    ElectionClock::time_point sent{};
+};
+
+struct ElectionReply {
+    std::uint64_t term = 0;
+    bool accepted = false;
+    std::uint64_t index = 0;
+    crypto::Sha256Digest prefix{};
+};
+
+struct ElectionStatus {
+    ReplicationTermVote state{};
+    std::string_view role{};
+    std::string leader{};
+    DirectoryLogPosition last{};
+    DirectoryLogPosition committed{};
+    VoterConfiguration configuration{};
+    bool enabled = false;
+    bool serving = false;
+    ElectionClock::time_point deadline{};
+};
+
+struct MembershipProposal {
+    std::uint64_t term = 0;
+    std::uint64_t index = 0;
+    std::string_view refusal{};
+};
+
+// All durable and volatile election state is serialized here, under both
+// lifetime directory locks. No network operation holds the election mutex.
+class ReplicationElection {
+  public:
+    ReplicationElection(const std::filesystem::path& root, const DataDirManifest& manifest,
+        const ReplicationElectionOptions* options);
+    ~ReplicationElection();
+    ReplicationElection(const ReplicationElection&) = delete;
+    ReplicationElection& operator=(const ReplicationElection&) = delete;
+
+    const std::string instance;
+    [[nodiscard]] std::string CatalogCut() const;
+    [[nodiscard]] ElectionStatus Status() const;
+    void Tick();
+
+    // Register the incarnation observed at the peer's configured TLS
+    // endpoint. Clear it when the outbound control connection closes.
+    void SetPeerInstance(std::string_view peer, std::string instance_id);
+    [[nodiscard]] std::optional<ElectionRequest> Request(std::string_view peer);
+    [[nodiscard]] ElectionReply Receive(std::string_view peer, std::string_view instance_id,
+        const ElectionRequest& request);
+    void Observe(std::string_view peer, const ElectionRequest& request, const ElectionReply& reply);
+
+    [[nodiscard]] std::string_view WriteFence(std::uint64_t session_term) const;
+    [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, bool add, std::string_view member);
+    // The caller can poll or wait for commitment and a current-term quorum
+    // confirming the final cut. A lost term leaves a staged outcome unknown.
+    [[nodiscard]] std::string_view Result(const MembershipProposal& proposal, bool wait);
+
+  private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+}  // namespace chunkdb

@@ -409,6 +409,21 @@ struct SwapTables {
 struct ShowMetrics {};
 struct ShowStatus {};
 struct ShowReplicationGroup {};
+struct AlterReplicationGroup {
+    bool add = false;
+    std::string member{};
+};
+struct ReplicationRpc {
+    bool vote = false;
+    std::string instance{};
+    std::uint64_t term = 0;
+    std::uint64_t previous_term = 0;
+    std::uint64_t previous_index = 0;
+    std::string prefix{};
+    std::uint64_t commit = 0;
+    std::uint64_t entry_term = 0;
+    std::string payload{};
+};
 struct ReplicationHello {
     std::string group;
     std::string member;
@@ -578,6 +593,8 @@ using Statement = std::variant<
     ShowMetrics,
     ShowStatus,
     ShowReplicationGroup,
+    AlterReplicationGroup,
+    ReplicationRpc,
     ReplicationHello,
     ReplicationFetch,
     ShowConnections,

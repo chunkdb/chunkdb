@@ -17,11 +17,13 @@
 
 namespace chunkdb {
 
+namespace cql { struct ReplicationRpc; }
 class ProcessLock;
 class ReplicationGenesis;
 struct DataDirManifest;
 struct DirectoryLogEntry;
 class ReplicationDirectoryLog;
+class ReplicationElection;
 struct ReplicationLogFetchView;
 
 inline constexpr std::string_view kReplicationGenesisFileName = "chunkdb.replication.pending";
@@ -38,13 +40,17 @@ struct ReplicationMembership {
     StoreId group{};
     crypto::Sha256Digest genesis{};
     std::string local_member;
+    // Immutable bootstrap identities. Bits in initial_learners refer to
+    // their sorted positions. Voting rights thereafter belong to the log.
     std::vector<ReplicationVoter> voters;
+    std::uint64_t initial_learners = 0U;
     friend bool operator==(const ReplicationMembership&, const ReplicationMembership&) = default;
 };
 
 struct ReplicationTermVote {
     std::uint64_t term = 0U;
     std::string voted_for{};
+    bool participating = false;
     friend bool operator==(const ReplicationTermVote&, const ReplicationTermVote&) = default;
 };
 
@@ -94,6 +100,7 @@ class ReplicationGroup {
     const std::string roster_digest;
     const std::shared_ptr<const ReplicationLogFetchView> fetch_view;
     const std::optional<std::uint64_t> term;
+    std::shared_ptr<ReplicationElection> election{};
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
@@ -107,7 +114,10 @@ class ReplicationGroup {
 };
 
 enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
-void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
+// Returns the session term from the very same snapshot as the greeting.
+std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
+[[nodiscard]] std::string HandleReplicationRpc(ReplicationElection& election, std::string_view member,
+    const cql::ReplicationRpc& rpc);
 // Only a connection holding an admitted peer ticket may fetch the log.
 [[nodiscard]] std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
     std::uint64_t index, std::uint64_t offset);

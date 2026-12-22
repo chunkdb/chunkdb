@@ -1422,6 +1422,90 @@ struct ReplicationCatchUpFixture {
     }
 };
 
+void TestLiveElections(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    test::ScopedTempDir temp{"chunkdb-election-process"};
+    const auto seed = temp.path() / "seed";
+    const auto roster = temp.path() / "roster";
+    const auto cert = temp.path() / "cert.pem";
+    const auto key = temp.path() / "key.pem";
+    test::WriteTestTlsFiles(cert, key);
+    constexpr std::array names{"a", "b", "c"};
+    std::array<RosterListener, 3> listeners;
+    {
+        TableCatalog tables(ReplicationCatchUpFixture::Config(seed));
+        const auto users = test::MakeUsers(seed, "admin", "secret");
+        for (const auto* id : names) {
+            const auto user = "peer_" + std::string(id);
+            users->Create(user, test::PrepareLoginVerifier(user, crypto::RandomBytes(16U),
+                scram::kMinIterations), false);
+            WriteFile(temp.path() / user, user + "\n");
+            std::filesystem::permissions(temp.path() / user, std::filesystem::perms::owner_read);
+        }
+    }
+    std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
+    for (std::size_t i = 0; i < names.size(); ++i)
+        contents += "voter " + std::string(names[i]) + " chunks://127.0.0.1:" +
+            std::to_string(listeners[i].port()) + "/ peer_" + names[i] + "\n";
+    WriteFile(roster, contents);
+    std::array<std::unique_ptr<ServerProcess>, 3> servers;
+    std::array<std::unique_ptr<Client>, 3> clients;
+    std::vector<std::unique_ptr<RosterRelay>> relays;
+    const auto start = [&](std::size_t i, bool bootstrap) {
+        const auto directory = temp.path() / names[i];
+        if (bootstrap) {
+            std::filesystem::copy(seed, directory, std::filesystem::copy_options::recursive);
+            ReplicationCatchUpFixture::Bootstrap(directory, roster, names[i]);
+        }
+        const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
+            "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
+            "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
+            "--replication-peer-ca-file", cert.string()};
+        servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
+        clients[i] = std::make_unique<Client>(servers[i]->port(), true);
+        clients[i]->Login();
+    };
+    for (std::size_t i = 0; i < names.size(); ++i) start(i, true);
+    // The existing opaque relay holds one TLS stream per peer.
+    for (std::size_t i = 0; i < names.size(); ++i)
+        for (std::size_t j = 1; j < names.size(); ++j)
+            relays.push_back(std::make_unique<RosterRelay>(listeners[i], servers[i]->port()));
+    const auto leader = [&](std::uint64_t after) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < until) {
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                if (!clients[i]) continue;
+                const auto status = clients[i]->Command("SHOW REPLICATION GROUP");
+                if (Boolean(Field(status, "writes_fenced")) || Number(Field(status, "term")) <= after) continue;
+                assert(Field(status, "role").value == "leader" && Field(status, "leader_id").value == names[i]);
+                assert(Number(Field(status, "term")) == Number(Field(status, "commit_term")));
+                return std::make_pair(i, Number(Field(status, "term")));
+            }
+        }
+        throw std::runtime_error("no serving leader after term " + std::to_string(after));
+    };
+    const auto [first, term] = leader(0U);
+    assert(clients[first]->Command("REPLICATION VOTE 'x' 42 0 0 'x'").value.find("peer_required") != std::string::npos);
+    clients[first].reset();
+    servers[first]->Kill();
+    const auto [second, successor] = leader(term);
+    assert(second != first && successor > term);
+    Client admin(servers[second]->port(), true);
+    admin.Login();
+    admin.Ok("ALTER REPLICATION GROUP REMOVE MEMBER '" + std::string(names[first]) + "'");
+    const auto result = admin.Command("SHOW REPLICATION GROUP");
+    assert(Field(result, "voters").items.size() == 2 && Field(result, "incoming_voters").items.empty());
+    assert(Number(Field(result, "applied_index")) == Number(Field(result, "commit_index")));
+    relays.clear();
+    clients[second].reset();
+    servers[second]->Kill();
+    start(second, false);
+    const auto restarted = clients[second]->Command("SHOW REPLICATION GROUP");
+    assert(Field(restarted, "voters") == Field(result, "voters"));
+    assert(Boolean(Field(restarted, "writes_fenced")));
+}
+
 void TestReplicationCatchUp(const std::string& binary) {
     using namespace chunkdb;
     ReplicationCatchUpFixture fixture;
@@ -2303,6 +2387,10 @@ void TestRebuildFromCapturedPushes(const std::string& binary) {
 int main(int argc, char** argv) {
 #ifndef _WIN32
 #ifdef CHUNKDB_WITH_OPENSSL
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-elections") {
+        TestLiveElections(argv[2]);
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-catch-up-crash") {
         TestReplicationCatchUpCrash(argv[2]);
         std::puts("replication catch-up crash test passed");

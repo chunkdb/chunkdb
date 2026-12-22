@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed replication currently supports bootstrap, authenticated peer admission and startup catch-up of committed catalog metadata. Group members serve reads with writes and elections fenced. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
+Managed directories serve reads and can elect a leader to change voting membership. Application writes remain fenced on every member. Standalone servers and asynchronous table followers keep their existing behavior. [Operate a follower table](../../REPLICATION.md)
 
 ## Bootstrap a group
 
@@ -36,7 +36,7 @@ Managed replication currently supports bootstrap, authenticated peer admission a
 
 Managed replication genesis requires tables with native WAL durability, the default for new `fsync-wal` tables. [Server flags](../../SERVER_FLAGS.md#directory-and-shared-resources)
 
-The bootstrap file accepts 1 to 64 voters. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each voter. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Voter lines can appear in any order. Each server stores them in member-ID order.
+The bootstrap file accepts 1 to 64 identities with at least one voter. To reserve a nonvoting member, provision its SCRAM user on the seed and include a line such as `learner d chunks://d.example:4242/ peer_d` on every member before bootstrap. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each member. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Member lines can appear in any order. Each server stores them in member-ID order.
 
 After membership is published, restart with the data directory, SCRAM authentication, and a `chunks://` listener with a valid certificate and key. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. A crash that leaves an activation bit alone can be resumed with the bootstrap flags. A surviving bootstrap decision resumes without those flags. A managed member always holds the exclusive writer lock and serving lease. An independent read-only server on the same live directory blocks bootstrap, so stop it before starting the managed member. [Replication group bootstrap durability](../../durability/replication-group.md)
 
@@ -65,6 +65,28 @@ Catch-up holds startup admission until the receiver has fetched and durably appl
 
 The peer transfer has a single 30-second deadline. Use `--replication-catch-up-timeout-ms` to set a different budget. It includes DNS, TCP, TLS and SCRAM setup, all fragments and any waiting for the source's statement rate limit. Local validation and durable replay have their own storage work after transfer.
 
+## Elect a leader and change voters
+
+Start every voter and learner at its registered endpoint. Use the same settled catalog cut on each member. Complete any pinned catch-up first. Supply each member's own peer password and the CA that verifies the roster endpoints.
+
+```sh
+chunkdb_server --data-dir /srv/chunkdb/member-a \
+  --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key \
+  --replication-elections on --replication-peer-password-file ./a-password \
+  --replication-peer-ca-file ./group-ca.pem
+```
+
+Election admission persists membership version 4 and disables pinned catch-up permanently for that directory. Keep the election flags on restart. Omitting them opens a fenced reader. Never restore an older copy of a voting directory or start two processes with the same identity. Keep each endpoint routed to one member. Members need bidirectional peer connectivity. A member behind a compacted base cannot catch up by append alone.
+
+Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, add a caught-up bootstrap learner or remove a voter. For example, with learner `d` provisioned and running, issue each change separately and wait for `OK` before the next.
+
+```sql
+ALTER REPLICATION GROUP ADD MEMBER 'd'
+ALTER REPLICATION GROUP REMOVE MEMBER 'c'
+```
+
+Keep majorities of both rosters reachable during the transition. Removing a leader causes it to step down and can leave the result unknown to that session. Check the committed roster on the new leader. Retire a removed identity permanently. Editing the bootstrap file cannot grant voting rights or introduce an unprovisioned identity.
+
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. Members with version 3 membership report their local persisted `term`. Members that can serve peer fetches report `commit_term` and `commit_index` for the cut they serve. Use `commit_term` for pinned catch-up. [Replication group protocol](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. During a committed joint change, both `voters` and `incoming_voters` are populated. Use `commit_term` for pinned catch-up before election admission. [All fields and error reasons](../../protocol/replication-group.md)

@@ -32,6 +32,7 @@
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
 #include "replication_group.hpp"
+#include "replication_election.hpp"
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
 #include "store_manifest.hpp"
@@ -1473,6 +1474,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
 
     const bool writable = config_.access_mode == AccessMode::kReadWrite;
     const bool bootstrap_group = !config_.replication_bootstrap.empty();
+    if (config_.replication_elections && (config_.replication_startup_fetch || !writable ||
+            config_.allow_multiple_processes || !ReadDataDirManifest(config_.data_dir)))
+        throw std::invalid_argument("elections require exclusive managed startup without pinned catch-up");
     if (config_.replication_startup_fetch &&
             (!writable || config_.allow_multiple_processes || !ReadDataDirManifest(config_.data_dir)))
         throw std::invalid_argument("replication catch-up requires an initialized directory and exclusive writer lock");
@@ -1560,6 +1564,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         (activation && activation->feature == kFeatureQuorumFailover);
     if (config_.replication_startup_fetch && !needs_managed_lease)
         throw std::invalid_argument("replication catch-up requires bootstrapped membership");
+    if (config_.replication_elections && !needs_managed_lease)
+        throw std::invalid_argument("elections require bootstrapped membership");
     if (needs_managed_lease) {
         if (!process_lock_ || config_.wal_archive.enabled())
             throw std::invalid_argument("managed replication needs the exclusive writer lock with WAL archiving off");
@@ -1579,8 +1585,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (activation) directory = read_directory();
     const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
     if (managed || bootstrap_group) {
-        // This stage has no group mutation admission. Keep the exclusive
-        // process lock, but open stores and session admission read-only.
+        // Only the managed log can admit group writes. Keep table stores
+        // read-only under the exclusive process lock.
         config_.access_mode = AccessMode::kReadOnly;
     }
     CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, config_.wal_archive.enabled());
@@ -1634,9 +1640,17 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             config_.data_dir, directory, requested_membership, group_decision, config_.replication_startup_fetch);
         config_.replication_startup_fetch = {};
         resources_->replication_genesis_ = std::move(admitted.inventory);
+        std::shared_ptr<ReplicationElection> election;
+        if (config_.replication_elections ||
+                (directory.replication_term_vote && directory.replication_term_vote->participating)) {
+            admitted.fetch_view.reset();
+            election = std::make_shared<ReplicationElection>(
+                config_.data_dir, directory, config_.replication_elections.get());
+        }
         replication_group_ = std::make_unique<ReplicationGroup>(
             std::move(directory.replication_membership), std::move(admitted.fetch_view),
             directory.replication_term_vote ? std::optional{directory.replication_term_vote->term} : std::nullopt);
+        replication_group_->election = std::move(election);
     }
     if (!writable) {
         RequireNoPendingTableSwap(config_.data_dir);

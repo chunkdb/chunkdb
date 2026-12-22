@@ -1,2 +1,4 @@
 - Persist the managed member's local term and vote when the checked manifest has room, and report the persisted term in `SHOW REPLICATION GROUP` (#155)
 - Restrict pinned startup catch-up to managed members in pre-election state (#155)
+- Elect a managed leader with durable votes and quorum checks, fence stale sessions, and report the live role and log positions in `SHOW REPLICATION GROUP` (#155)
+- Add a provisioned learner or remove a voter through a committed joint membership change with `ALTER REPLICATION GROUP` (#155)

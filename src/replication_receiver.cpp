@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -9,7 +11,10 @@
 #include <utility>
 
 #include "chunk_connection.hpp"
+#include "chunkdb/logging.hpp"
 #include "decimal.hpp"
+#include "replication_election.hpp"
+#include "replication_push.hpp"
 #include "server_socket.hpp"
 #include "store_manifest.hpp"
 
@@ -84,7 +89,123 @@ class WinsockSession {
 };
 #endif
 
+std::string ElectionStatement(const std::string& instance, const ElectionRequest& request) {
+    std::string line = request.vote ? "REPLICATION VOTE '" : "REPLICATION APPEND '";
+    line += instance + "' " + std::to_string(request.term) + " " + std::to_string(request.previous.term) +
+        " " + std::to_string(request.previous.index) + " '" + ReplicationDigestHex(request.prefix) + "'";
+    if (!request.vote) line += " " + std::to_string(request.commit);
+    if (request.entry) {
+        constexpr std::string_view digits = "0123456789abcdef";
+        line += " ENTRY " + std::to_string(request.entry->position.term) + " '";
+        for (const auto byte : request.entry->payload) {
+            line += digits[byte >> 4U];
+            line += digits[byte & 15U];
+        }
+        line += "'";
+    }
+    return line;
+}
+
+ElectionReply ParseReceipt(const ChunkReplyMap& fields, bool vote) {
+    const auto& accepted = Field(fields, vote ? "granted" : "matched", '#');
+    ElectionReply result{Number(fields, "term"), accepted == "t", Number(fields, "index")};
+    const auto& prefix = Field(fields, "prefix", '$');
+    if (prefix.size() != result.prefix.size() || (accepted != "t" && accepted != "f"))
+        throw std::runtime_error("invalid election reply");
+    std::ranges::copy(prefix, result.prefix.begin());
+    return result;
+}
+
+void WaitUntil(std::stop_token stop, Clock::time_point deadline) {
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    std::condition_variable_any timer;
+    timer.wait_until(lock, stop, deadline, [] { return false; });
+}
+
+void RunPeer(std::stop_token stop, const ReplicationGroup& group, const ReplicationVoter& destination,
+    const ChunkConnectionOptions& options) {
+    const auto& membership = *group.membership;
+    auto& election = *group.election;
+    const auto id = StoreIdHex(membership.group);
+    const auto genesis = ReplicationDigestHex(membership.genesis);
+    const auto hello = "REPLICATION HELLO '" + id + "' '" + membership.local_member + "' '" +
+        genesis + "' '" + group.roster_digest + "'";
+    bool disconnected = false;
+    while (!stop.stop_requested() && election.Status().enabled) {
+        try {
+#ifdef _WIN32
+            const WinsockSession sockets;
+#endif
+            const auto deadline = Clock::now() + 5 * kReplicationHeartbeat;
+            ChunkConnection peer(options, deadline, stop);
+            const auto greeting = peer.QueryMap(hello, deadline, stop);
+            const auto& instance = Field(greeting, "instance_id", '$');
+            if (Field(greeting, "state", '$') != "bootstrapped" || Field(greeting, "group_id", '$') != id ||
+                    Field(greeting, "member_id", '$') != destination.member || Field(greeting, "genesis", '$') != genesis ||
+                    Field(greeting, "roster_digest", '$') != group.roster_digest ||
+                    Field(greeting, "catalog_cut", '$') != election.CatalogCut() ||
+                    Field(greeting, "elections_fenced", '#') != "f" || !ParseEpochHex(instance))
+                throw std::runtime_error("election peer identity or admission mismatch");
+            election.SetPeerInstance(destination.member, instance);
+            election.Observe(destination.member, {}, {.term = Number(greeting, "term")});
+            disconnected = false;
+            while (!stop.stop_requested() && election.Status().enabled) {
+                const auto start = Clock::now();
+                const auto until = start + 4 * kReplicationHeartbeat;
+                if (const auto request = election.Request(destination.member)) {
+                    const auto fields = peer.QueryMap(ElectionStatement(election.instance, *request), until, stop);
+                    const auto receipt = ParseReceipt(fields, request->vote);
+                    election.Observe(destination.member, *request, receipt);
+                    // Stream a retained suffix without a heartbeat delay per entry.
+                    if (request->entry && receipt.accepted) continue;
+                } else if (peer.Query("PING", until, stop) != "PONG") {
+                    throw std::runtime_error("invalid peer heartbeat");
+                }
+                WaitUntil(stop, start + kReplicationHeartbeat);
+            }
+        } catch (const std::exception& error) {
+            election.SetPeerInstance(destination.member, {});
+            if (!stop.stop_requested() && !disconnected) {
+                LogMessage(LogLevel::kWarn, LogComponent::kServer, "replication peer disconnected",
+                    {{"member", destination.member}, {"error", error.what()}});
+                disconnected = true;
+            }
+            WaitUntil(stop, Clock::now() + kReplicationHeartbeat);
+        }
+    }
+}
+
 }  // namespace
+
+std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
+    const ReplicationCatchUpOptions& credentials) {
+    const auto& roster = *group.membership;
+    const auto local = std::ranges::find(roster.voters, roster.local_member, &ReplicationVoter::member);
+    std::vector<std::jthread> workers;
+    for (const auto& destination : roster.voters) {
+        if (destination.member == roster.local_member) continue;
+        auto uri = ParseConnectionUri(destination.endpoint);
+        uri.user = local->user;
+        ChunkConnectionOptions options{.uri = std::move(uri), .password_file = credentials.password_file,
+            .tls_ca_file = credentials.ca_file, .channel_binding = true, .max_reply_bytes = 65536U,
+            .bound_resolution = true};
+        workers.emplace_back(RunPeer, std::cref(group), std::cref(destination), std::move(options));
+    }
+    workers.emplace_back([&group](std::stop_token stop) {
+        while (!stop.stop_requested() && group.election->Status().enabled) {
+            try {
+                group.election->Tick();
+            } catch (const std::exception& error) {
+                LogMessage(LogLevel::kError, LogComponent::kRecovery, "replication election failed",
+                    {{"error", error.what()}});
+                return;
+            }
+            WaitUntil(stop, Clock::now() + kReplicationHeartbeat / 10);
+        }
+    });
+    return workers;
+}
 
 std::vector<DirectoryLogEntry> FetchReplicationSuffix(const ReplicationCatchUpOptions& options,
     const ReplicationMembership& membership, const ReplicationDirectoryLog& log) {

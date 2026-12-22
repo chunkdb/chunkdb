@@ -1362,7 +1362,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
     if (group) {
         Protocol::AppendBulk(reply, "group");
-        AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);
+        session.replication_term = AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);
     }
     return reply;
 }

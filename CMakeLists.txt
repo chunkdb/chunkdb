@@ -134,6 +134,7 @@ add_library(chunkdb_core STATIC
     src/feature_flags.cpp
     src/feature_activation_records.cpp
     src/replication_group.cpp
+    src/replication_election.cpp
     src/file_layout.cpp
     src/geometry.cpp
     src/lifecycle_log.cpp
@@ -870,6 +871,11 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_group_crash chunkdb_replication_group_test --crash)
     set_tests_properties(replication_group replication_group_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_election_test tests/replication_election_tests.cpp)
+    target_link_libraries(chunkdb_replication_election_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_election_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_election COMMAND chunkdb_replication_election_test)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -961,6 +967,9 @@ if(CHUNKDB_BUILD_TESTS)
         add_dependencies(chunkdb_server_process_test chunkdb_restore)
         if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+            add_test(NAME replication_election_process COMMAND chunkdb_server_process_test --replication-elections
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_election_process PROPERTIES TIMEOUT 120)
             chunkdb_add_crash_test(replication_catch_up_crash chunkdb_server_process_test --replication-catch-up-crash
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_catch_up_crash PROPERTIES TIMEOUT 180)
@@ -1597,6 +1606,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_expr_test
         chunkdb_feature_activation_records_test
         chunkdb_replication_group_test
+        chunkdb_replication_election_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1755,6 +1765,7 @@ if(CHUNKDB_BUILD_TESTS)
         migrations_records
         feature_activation_records
         replication_group
+        replication_election
         migrations_engine
         feed_slot_records
         feed_archive_reader

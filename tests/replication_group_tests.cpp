@@ -1163,6 +1163,77 @@ void ReplicationTermVoteStorage() {
     }
 }
 
+void ReplicationTermUpgradeReclaimsManifestTemporary() {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    const auto path = DataDirManifestPath(fixture.root);
+    auto legacy = *ReadDataDirManifest(fixture.root);
+    legacy.replication_term_vote.reset();
+    AtomicWrite(path, SerializeDataDirManifest(legacy), true, true);
+    // The interrupted process ID now belongs to a live process, this one.
+    const auto stale = path.string() + ".tmp." + std::to_string(CurrentProcessIdValue()) + ".456.789.1";
+    std::filesystem::copy_file(path, stale);
+    const auto log = std::filesystem::weakly_canonical(fixture.root / kReplicationDirectoryLogName);
+    bool checked = false;
+    struct ResetObserver {
+        ~ResetObserver() { SetFileSyncObserverForTests({}); }
+    } reset_observer;
+    // Startup confirms the log before it replaces the manifest.
+    SetFileSyncObserverForTests([&](const auto& synced) {
+        if (std::filesystem::weakly_canonical(synced) != log) return;
+        checked = true;
+        assert(!std::filesystem::exists(stale));
+        assert(!ReadDataDirManifest(fixture.root)->replication_term_vote);
+    });
+    { TableCatalog member(fixture.Config(fixture.root)); }
+    assert(checked && !std::filesystem::exists(stale));
+    assert(ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{});
+}
+
+void RestartConfirmsTermAndVoteBeforeAdmission() {
+    Fixture fixture;
+    { TableCatalog member(fixture.Config(fixture.root, "a")); }
+    {
+        const ProcessLock writer(fixture.root);
+        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+        auto admitted = *ReadDataDirManifest(fixture.root);
+        txn_test::ScopedEnv failpoint("CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE", "1");
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "b"}); }, "directory");
+    }
+    const auto root = std::filesystem::weakly_canonical(fixture.root);
+    const auto manifest = std::filesystem::weakly_canonical(DataDirManifestPath(fixture.root));
+    bool file_synced = false;
+    bool confirmed = false;
+    enum class Fail { kNone, kFile, kDirectory } fail = Fail::kFile;
+    struct ResetObservers {
+        ~ResetObservers() {
+            SetFileSyncObserverForTests({});
+            SetDirectorySyncObserverForTests({});
+        }
+    } reset_observers;
+    SetFileSyncObserverForTests([&](const auto& synced) {
+        if (std::filesystem::weakly_canonical(synced) != manifest) return;
+        file_synced = true;
+        if (fail == Fail::kFile) throw std::runtime_error("injected manifest confirmation error");
+    });
+    // The log confirmation also syncs the root. Only a sync after the
+    // manifest's own can settle the replacement that lost its directory sync.
+    SetDirectorySyncObserverForTests([&](const auto& synced) {
+        if (!file_synced || std::filesystem::weakly_canonical(synced) != root) return;
+        confirmed = true;
+        if (fail == Fail::kDirectory) throw std::runtime_error("injected manifest confirmation error");
+    });
+    for (const auto injected : {Fail::kFile, Fail::kDirectory}) {
+        fail = injected;
+        file_synced = confirmed = false;
+        Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "injected manifest confirmation error");
+    }
+    fail = Fail::kNone;
+    file_synced = confirmed = false;
+    TableCatalog member(fixture.Config(fixture.root));
+    assert(file_synced && confirmed && member.replication_group()->term == 8U);
+}
+
 void ReplicationTermVoteManifestCapacity() {
     constexpr std::size_t empty_vote_bytes = 9U;
     for (const std::size_t spare : {empty_vote_bytes - 1U, empty_vote_bytes, std::size_t{0U}}) {
@@ -1872,6 +1943,8 @@ int main(int argc, char** argv) {
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();
     ReplicationTermVoteStorage();
+    ReplicationTermUpgradeReclaimsManifestTemporary();
+    RestartConfirmsTermAndVoteBeforeAdmission();
     ReplicationTermVoteManifestCapacity();
     PinnedCatchUpRequiresPreElectionState();
 }

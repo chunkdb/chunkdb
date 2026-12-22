@@ -37,6 +37,7 @@ class WalArchiver;
 
 struct StoreManifest;
 class ReplicationGroup;
+struct ReplicationElectionOptions;
 class ReplicationDirectoryLog;
 struct ReplicationMembership;
 struct DirectoryLogEntry;
@@ -157,6 +158,7 @@ struct CatalogConfig {
     // Fetches a checked committed suffix under exclusive startup admission.
     std::function<std::vector<DirectoryLogEntry>(
         const ReplicationMembership&, const ReplicationDirectoryLog&)> replication_startup_fetch{};
+    std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = false;
