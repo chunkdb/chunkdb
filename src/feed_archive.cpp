@@ -308,10 +308,7 @@ struct FeedArchiveReader::Impl {
             cursor.next = cursor.first;
             cursors.push_back(std::move(cursor));
         }
-        std::sort(cursors.begin(), cursors.end(), [](const auto& a, const auto& b) {
-            if (a.coord != b.coord) return a.coord < b.coord;
-            return a.first < b.first;
-        });
+        SortCursors();
         for (std::size_t i = 1U; i < cursors.size(); ++i) if (cursors[i - 1U].coord == cursors[i].coord &&
             cursors[i].first <= cursors[i - 1U].last)
             throw std::runtime_error("feed archive revision ranges overlap for a chunk");
@@ -352,7 +349,18 @@ struct FeedArchiveReader::Impl {
         }
         if (ReadSnapshotGenerationForScan(generation_path, generation_required) != generation)
             throw std::runtime_error("feed archive snapshot changed while it was captured");
+        // The live WALs came in directory order.
+        SortCursors();
         QueueCursors();
+    }
+
+    // Frames of one revision are merged in cursor order. This is the order in
+    // which a commit writes its chunks and the live feed sends them.
+    void SortCursors() {
+        std::sort(cursors.begin(), cursors.end(), [](const auto& a, const auto& b) {
+            if (a.coord != b.coord) return a.coord < b.coord;
+            return a.first < b.first;
+        });
     }
 
     void QueueCursors() {
@@ -417,10 +425,7 @@ struct FeedArchiveReader::Impl {
             by_generation.emplace(std::make_pair(cursor.coord, cursor.first), cursors.size());
             cursors.push_back(std::move(cursor));
         }
-        std::sort(cursors.begin(), cursors.end(), [](const auto& a, const auto& b) {
-            if (a.coord != b.coord) return a.coord < b.coord;
-            return a.first < b.first;
-        });
+        SortCursors();
         for (std::size_t i = 1U; i < cursors.size(); ++i) if (cursors[i - 1U].coord == cursors[i].coord &&
             cursors[i].first <= cursors[i - 1U].last)
             throw std::runtime_error("feed archive revision ranges overlap for a chunk");
