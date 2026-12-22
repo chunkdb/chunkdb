@@ -2647,8 +2647,10 @@ class ChunkStore {
     template <typename Assignment>
     [[nodiscard]] ChunkMutationResult SetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
         const std::vector<Assignment>& values, std::optional<std::uint64_t> expected_version);
+    // The reply encoder can consume wide bits(N) as BytesValue. Typed callers get BitsValue.
+    [[nodiscard]] BlockReadMetadata ReadBlockForReply(std::int64_t x, std::int64_t y, std::int64_t z, bool with_version);
     [[nodiscard]] BlockReadMetadata ReadBlockAtAddress(const ChunkCoord& coord, std::size_t index,
-        bool with_version, const TxnSnapshot* snapshot = nullptr);
+        bool with_version, const TxnSnapshot* snapshot = nullptr, bool packed_bits = false);
     // With `coord`, the table has checks: the block must pass them, and a
     // block that fails leaves `state` as it was.
     template <typename Assignment>

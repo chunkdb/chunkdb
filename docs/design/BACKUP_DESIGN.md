@@ -48,6 +48,7 @@ All mutations load and lock their targets before reserving revisions; transactio
 The cut includes either all changes from a cross-table transaction or none. A restored directory gets its own transaction counter.
 
 Record frozen table manifests with schema history, a clock ceiling above S, initialized markers and an even snapshot generation for the independent copy.
+Capture the fixed-size empty coordinate inventory as metadata under the table pin. This leaves the copy reader and staging cleanup with no file shared with an empty table during a concurrent DROP. Populated inventories and their index files stay hard-linked.
 Slot metadata keeps names and loss state, clamping positions to S; archives are excluded because restore resets consumption to S.
 Release each table's pin and maintenance hold after capturing its links and metadata.
 Then save catalog metadata, the durable users file and the completed migrations ledger outside those table holds, while still holding the metadata gate.

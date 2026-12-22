@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "wait_test_hook.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_test_utils.hpp"
@@ -789,10 +790,11 @@ void TestFewWalStreams() {
         auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
         const auto a = CounterOf(store.ReadChunkStateAt(*snapshot, r1.x, r1.y));
         const auto b = CounterOf(store.ReadChunkStateAt(*snapshot, r2.x, r2.y));
-        const auto started = std::chrono::steady_clock::now();
-        assert(store.CommitTransaction(*snapshot, {r1, r2}, Writes(store, *snapshot, {{w, a + b + round}})) > 0U);
-        // Never the pool's capacity wait.
-        assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(900));
+        {
+            chunkdb::WaitTestHook capacity(chunkdb::WaitTestHook::Point::kWalCapacity);
+            assert(store.CommitTransaction(*snapshot, {r1, r2}, Writes(store, *snapshot, {{w, a + b + round}})) > 0U);
+            assert(capacity.count() == 0U);
+        }
         WriteCounter(store, r1, 11 + round);  // a stream for R1 again
     }
     stop.store(true);

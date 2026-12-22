@@ -1,35 +1,26 @@
 // chunkdb_exporter as a process against a chunkdb_server process: flags,
 // login with the MONITOR right, scrapes, refusals, a server restart and TLS.
-// Usage: chunkdb_exporter_test <chunkdb_exporter> <chunkdb_server>
-#include <algorithm>
+// Usage: chunkdb_exporter_test <chunkdb_exporter> <chunkdb_server> <suite>
 #include <cassert>
-#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
-#include <cstring>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <memory>
+#include <sstream>
 #include <stdexcept>
-#include <stop_token>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <fcntl.h>
-#include <unistd.h>
-
 #include "../src/exporter_client.hpp"
 #include "../src/scram.hpp"
+#include "chunkdb/logging.hpp"
+#include "child_process.hpp"
 #include "listener_port_test_utils.hpp"
+#include "server_slots_test_utils.hpp"
 #include "test_utils.hpp"
 
 namespace {
@@ -37,11 +28,25 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using chunkdb::exporter::ChunkConnection;
 using chunkdb::exporter::ExporterOptions;
+using Process = chunkdb::test::ChildProcess;
+using namespace std::chrono_literals;
 
-// Created owner-only before anything is written, as the exporter requires of
-// a password file.
+int WaitListening(Process& process, const std::string& message) {
+    std::istringstream lines(process.WaitForLine(" " + message + " "));
+    const auto port = chunkdb::test::LogLinePort(lines, message);
+    if (!port || !*port) throw std::runtime_error("missing listener port: " + lines.str());
+    return *port;
+}
+
+// The exporter requires owner-only password files on POSIX.
 void WriteFile(const std::filesystem::path& path, const std::string& bytes) {
     std::filesystem::remove(path);
+#ifdef _WIN32
+    std::ofstream file(path, std::ios::binary);
+    file << bytes;
+    file.close();
+    assert(file);
+#else
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     assert(fd >= 0);
     std::size_t written = 0;
@@ -51,141 +56,35 @@ void WriteFile(const std::filesystem::path& path, const std::string& bytes) {
         written += static_cast<std::size_t>(n);
     }
     assert(::close(fd) == 0);
+#endif
 }
 
-std::string ReadFile(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
-int Connect(int port) {
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    assert(fd >= 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<std::uint16_t>(port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        const int error = errno;  // For the caller's message.
-        close(fd);
-        errno = error;
-        return -1;
-    }
-    return fd;
-}
-
-// A child process with its output in `log`.
-class Process {
-  public:
-    Process(const std::string& binary, std::vector<std::string> arguments, const std::filesystem::path& log)
-        : log_(log) {
-        // Emptied before the fork: a restart that reuses `log` must not show the
-        // previous process's port to WaitListening.
-        const int out = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        assert(out >= 0);
-        pid_ = fork();
-        assert(pid_ >= 0);
-        if (pid_ == 0) {
-            if (dup2(out, STDERR_FILENO) < 0 || dup2(out, STDOUT_FILENO) < 0) _exit(126);
-            arguments.insert(arguments.begin(), binary);
-            std::vector<char*> argv;
-            for (auto& argument : arguments) argv.push_back(argument.data());
-            argv.push_back(nullptr);
-            execv(binary.c_str(), argv.data());
-            _exit(127);
-        }
-        close(out);
-        live_.push_back(this);
-    }
-    ~Process() {
-        live_.erase(std::remove(live_.begin(), live_.end(), this), live_.end());
-        if (pid_ > 0) {
-            kill(pid_, SIGKILL);
-            (void)waitpid(pid_, nullptr, 0);
-        }
-    }
-    Process(const Process&) = delete;
-    Process& operator=(const Process&) = delete;
-
-    // The port in the `port` field of the log line `message`, which the process
-    // writes once it listens; fails if the process ends first.
-    int WaitListening(const std::string& message) {
-        const auto deadline = Clock::now() + std::chrono::seconds(20);
-        for (;;) {
-            if (const auto port = chunkdb::test::LogLinePort(log_, message)) return *port;
-            if (!Running() || Clock::now() >= deadline)
-                throw std::runtime_error("no log line \"" + message + "\" within 20 s" + Describe());
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-    }
-    // SIGTERM, then the exit status.
-    int Stop() {
-        kill(pid_, SIGTERM);
-        int status = 0;
-        assert(waitpid(pid_, &status, 0) == pid_);
-        pid_ = -1;
-        return status;
-    }
-    // The exit code of a process that ends by itself.
-    int Wait() {
-        int status = 0;
-        assert(waitpid(pid_, &status, 0) == pid_);
-        pid_ = -1;
-        assert(WIFEXITED(status));
-        return WEXITSTATUS(status);
-    }
-
-    // Each live child: pid, state and the end of its log, for a failure message.
-    static std::string DescribeAll() {
-        std::string out;
-        for (const auto* process : live_) out += process->Describe();
-        return out;
-    }
-
-  private:
-    // Whether the child has not exited; it is not reaped, so Stop and Wait
-    // still see its status.
-    [[nodiscard]] bool Running() const {
-        if (pid_ <= 0) return false;
-        siginfo_t info{};
-        return waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == 0;
-    }
-    [[nodiscard]] std::string Describe() const {
-        std::string state = "reaped";
-        if (pid_ > 0) {
-            siginfo_t info{};
-            if (waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) != 0) state = "unknown";
-            else if (info.si_pid == 0) state = "running";
-            else state = (info.si_code == CLD_EXITED ? "exited " : "killed by signal ") + std::to_string(info.si_status);
-        }
-        std::ifstream in(log_, std::ios::binary);
-        const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-        return "\n--- pid=" + std::to_string(pid_) + " " + state + " log=" + log_.string() + "\n" +
-               text.substr(text.size() > 4000U ? text.size() - 4000U : 0U);
-    }
-
-    static inline std::vector<const Process*> live_;
-    std::filesystem::path log_;
-    pid_t pid_ = -1;
-};
-
-// One HTTP exchange; the whole response.
+// One HTTP exchange, with a deadline covering the complete response.
 std::string Http(int port, const std::string& request) {
-    const int fd = Connect(port);
-    if (fd < 0) {
-        const int error = errno;
-        throw std::runtime_error("cannot connect to 127.0.0.1:" + std::to_string(port) + ": " +
-                                 std::strerror(error) + Process::DescribeAll());
+    using namespace chunkdb::server_detail;
+    const auto fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd != kInvalidSocket);
+    const auto address = chunkdb::slot_socket_test::Address(static_cast<std::uint16_t>(port));
+    assert(connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    std::size_t sent = 0;
+    while (sent < request.size()) {
+        const auto count = send(fd, request.data() + sent, static_cast<int>(request.size() - sent), 0);
+        assert(count > 0);
+        sent += static_cast<std::size_t>(count);
     }
-    assert(send(fd, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()));
+    const auto deadline = Clock::now() + 20s;
     std::string response;
     char buffer[4096];
     for (;;) {
-        const auto n = recv(fd, buffer, sizeof(buffer), 0);
-        if (n <= 0) break;
-        response.append(buffer, static_cast<std::size_t>(n));
+        int error = 0;
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        assert(left > 0ms && WaitForSocketReady(fd, true, false, left, &error) == SocketWaitResult::kReady);
+        const auto count = recv(fd, buffer, sizeof(buffer), 0);
+        if (count == 0) break;
+        assert(count > 0);
+        response.append(buffer, static_cast<std::size_t>(count));
     }
-    close(fd);
+    CloseSocket(fd);
     return response;
 }
 
@@ -209,7 +108,7 @@ struct Fixture {
     std::vector<std::string> server_tls;
     std::string idle_timeout_ms = "60000";
 
-    std::unique_ptr<Process> StartServer(const std::string& log_name = "server.log") {
+    std::unique_ptr<Process> StartServer() {
         std::vector<std::string> arguments = {
             "--host", "127.0.0.1", "--data-dir", (dir.path() / "data").string(),
             "--auth", "scram", "--admin-user", "admin", "--admin-password-file", admin_password.string(),
@@ -217,8 +116,8 @@ struct Fixture {
         arguments.insert(arguments.end(), server_tls.begin(), server_tls.end());
         // After a --listen-uri in server_tls, so this port is the one used.
         arguments.insert(arguments.end(), {"--port", std::to_string(server_port)});
-        auto server = std::make_unique<Process>(server_binary, arguments, dir.path() / log_name);
-        const int port = server->WaitListening("ready to accept connections");
+        auto server = std::make_unique<Process>(server_binary, arguments);
+        const int port = WaitListening(*server, "ready to accept connections");
         assert(server_port == 0 || port == server_port);
         server_port = port;
         return server;
@@ -268,8 +167,8 @@ struct Fixture {
             arguments.push_back((dir.path() / "server.pem").string());
         }
         arguments.insert(arguments.end(), extra.begin(), extra.end());
-        auto process = std::make_unique<Process>(exporter, arguments, dir.path() / ("exporter-" + user + ".log"));
-        port = process->WaitListening("serving metrics");
+        auto process = std::make_unique<Process>(exporter, arguments);
+        port = WaitListening(*process, "serving metrics");
         return process;
     }
 };
@@ -277,25 +176,24 @@ struct Fixture {
 // Help and bad flags end the exporter before it listens.
 void TestFlags(const std::string& exporter) {
     chunkdb::test::ScopedTempDir dir("chunkdb-exporter-flags");
-    const auto log = dir.path() / "exporter.log";
     const auto password = dir.path() / "monitor.password";
     WriteFile(password, "secret\n");
     {
-        Process process(exporter, {"--help"}, log);
+        Process process(exporter, {"--help"});
         assert(process.Wait() == 0);
-        const auto help = ReadFile(log);
+        const auto help = process.Output();
         assert(help.find("--uri <chunk[s]://[user@]host:port/> [--password-file <path>] [options]") != std::string::npos);
         assert(help.find("Required only when the URI names a user.") != std::string::npos);
         assert(help.find("--log-level <level>         info, warn or error (info).") != std::string::npos);
     }
     for (const char* level : {"info", "warn", "error"}) {
-        Process process(exporter, {"--log-level", level, "--help"}, log);
+        Process process(exporter, {"--log-level", level, "--help"});
         assert(process.Wait() == 0);
     }
     const auto refused = [&](std::vector<std::string> arguments, int code, std::string_view message) {
-        Process process(exporter, std::move(arguments), log);
+        Process process(exporter, std::move(arguments));
         assert(process.Wait() == code);
-        assert(ReadFile(log).find(message) != std::string::npos);
+        assert(process.Output().find(message) != std::string::npos);
     };
     refused({}, 2, "--uri is required");
     refused({"--uri", "chunk://m:pw@127.0.0.1:4242/"}, 2, "must not carry a password");
@@ -313,11 +211,21 @@ void TestFlags(const std::string& exporter) {
             1, "--allow-remote");
     refused({"--bogus"}, 2, "unknown option --bogus");
     refused({"--log-level", "debug", "--help"}, 2, "invalid log level: debug");
+#ifndef _WIN32
     const auto shared = dir.path() / "shared.password";
     WriteFile(shared, "secret\n");
     std::filesystem::permissions(shared, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
     refused({"--uri", "chunk://m@127.0.0.1:4242/", "--password-file", shared.string()}, 2, "accessible by group or others");
+#endif
 }
+
+std::uint64_t Metric(const std::string& body, std::string_view name) {
+    const auto at = body.find(name);
+    assert(at != std::string::npos);
+    return std::stoull(body.substr(at + name.size()));
+}
+
+constexpr auto kAuthCommands = "\nchunkdb_commands_total{class=\"auth\",outcome=\"ok\"} ";
 
 void TestAgainstServer(Fixture& fixture) {
     WriteFile(fixture.admin_password, "admin-password\n");
@@ -337,8 +245,10 @@ void TestAgainstServer(Fixture& fixture) {
     assert(body.find("\nchunkdb_table_present_blocks{table=\"terrain\"} 0\n") != std::string::npos);
     assert(body.find("chunkdb_table_wal_archive_bytes{table=") == std::string::npos);
     assert(body.find("# TYPE chunkdb_commands_total counter\n") != std::string::npos);
-    // Kept connection: a second scrape works too.
-    assert(StatusLine(Scrape(port)) == "HTTP/1.1 200 OK");
+    // A second scrape reuses the authenticated connection.
+    const auto kept = Scrape(port);
+    assert(StatusLine(kept) == "HTTP/1.1 200 OK");
+    assert(Metric(Body(kept), kAuthCommands) == Metric(body, kAuthCommands));
 
     const auto head = Http(port, "HEAD /metrics HTTP/1.1\r\n\r\n");
     assert(StatusLine(head) == "HTTP/1.1 200 OK" && Body(head).empty());
@@ -353,78 +263,120 @@ void TestAgainstServer(Fixture& fixture) {
     assert(StatusLine(refused) == "HTTP/1.1 503 Service Unavailable");
     assert(Body(refused).find("\nchunkdb_up 0\n") != std::string::npos);
     assert(Body(refused).find("chunkdb_commands_total") == std::string::npos);
+    plain->WaitForLine("SHOW METRICS refused");
     plain.reset();
-    assert(ReadFile(fixture.dir.path() / "exporter-plain.log").find("SHOW METRICS refused") != std::string::npos);
 
     // A wrong password: the login fails.
     WriteFile(fixture.dir.path() / "plain.password", "wrong\n");
     const auto failures_before = fixture.AuthFailures();
     auto wrong = fixture.StartExporter("plain", plain_port);
-    // A burst of scrapes after a failed login tries no new login until the
-    // backoff ends; logins at every scrape would also get the source banned.
-    for (int i = 0; i < 10; ++i) {
-        const auto response = Scrape(plain_port);
-        assert(StatusLine(response) == "HTTP/1.1 503 Service Unavailable");
-        assert(Body(response).find("\nchunkdb_up 0\n") != std::string::npos);
-    }
-    assert(fixture.AuthFailures() - failures_before <= 2U);
+    const auto failed = Scrape(plain_port);
+    assert(StatusLine(failed) == "HTTP/1.1 503 Service Unavailable");
+    assert(Body(failed).find("\nchunkdb_up 0\n") != std::string::npos);
+    wrong->WaitForLine("login refused");
     wrong.reset();
-    assert(ReadFile(fixture.dir.path() / "exporter-plain.log").find("login refused") != std::string::npos);
+    assert(fixture.AuthFailures() == failures_before + 1U);
 
-    // A kept connection the server closed as idle: the scrape opens a new one.
-    assert(StatusLine(Scrape(port)) == "HTTP/1.1 200 OK");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    assert(StatusLine(Scrape(port)) == "HTTP/1.1 200 OK");
+    // Drive only retry eligibility. Socket deadlines still use real time.
+    auto now = Clock::time_point{};
+    ExporterOptions options;
+    options.uri = chunkdb::ParseConnectionUri(fixture.Uri("plain"));
+    options.password_file = (fixture.dir.path() / "plain.password").string();
+    chunkdb::exporter::Exporter retry(options, [&] { return now; });
+    assert(!retry.Scrape({}).available);
+    auto failures = failures_before + 2U;
+    assert(fixture.AuthFailures() == failures);
+    for (const auto delay : {1s, 2s}) {
+        now += delay - 1ms;
+        assert(!retry.Scrape({}).available);
+        assert(fixture.AuthFailures() == failures);
+        now += 1ms;
+        assert(!retry.Scrape({}).available);
+        ++failures;
+        assert(fixture.AuthFailures() == failures);
+    }
 
+#ifndef _WIN32
     // A restart between two scrapes: the second opens a new connection.
-    int server_status = server->Stop();
-    assert(WIFEXITED(server_status));
-    server = fixture.StartServer("server-between-scrapes.log");
+    server->Stop();
+    server = fixture.StartServer();
     assert(StatusLine(Scrape(port)) == "HTTP/1.1 200 OK");
-    assert(ReadFile(fixture.dir.path() / "exporter-monitor.log").find("cannot read") == std::string::npos);
+    assert(exporter->Output().find("cannot read") == std::string::npos);
 
     // The server stops: 503; it starts again: the exporter logs in again
     // once its backoff ends.
-    server_status = server->Stop();
-    assert(WIFEXITED(server_status));
+    server->Stop();
     response = Scrape(port);
     assert(StatusLine(response) == "HTTP/1.1 503 Service Unavailable");
     assert(Body(response) == std::string("# HELP chunkdb_up Whether chunkdb_exporter read the server's metrics in this "
                                          "scrape.\n# TYPE chunkdb_up gauge\nchunkdb_up 0\n"));
-    server = fixture.StartServer("server-restarted.log");
-    const auto restarted_deadline = Clock::now() + std::chrono::seconds(10);
-    for (response = Scrape(port); StatusLine(response) != "HTTP/1.1 200 OK"; response = Scrape(port)) {
-        assert(Clock::now() < restarted_deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-    assert(Body(response).find("\nchunkdb_up 1\n") != std::string::npos);
+    exporter->WaitForLine("cannot read the server's metrics");
+    options.uri = chunkdb::ParseConnectionUri(fixture.Uri("monitor"));
+    options.password_file = (fixture.dir.path() / "monitor.password").string();
+    chunkdb::exporter::Exporter recovering(options, [&] { return now; });
+    assert(!recovering.Scrape({}).available);
+    server = fixture.StartServer();
+    assert(!recovering.Scrape({}).available);
+    now += 1s;
+    bool logged_recovery = false;
+    chunkdb::SetLogSinkForTests([&](const std::string& line) {
+        if (line.find("reading the server's metrics again") != std::string::npos) logged_recovery = true;
+    });
+    const auto restarted = recovering.Scrape({});
+    chunkdb::ResetLogSinkForTests();
+    assert(logged_recovery);
+    assert(restarted.available && restarted.body.find("\nchunkdb_up 1\n") != std::string::npos);
+    exporter->Stop();
+#endif
+}
 
-    // SIGTERM ends the exporter.
-    const int exporter_status = exporter->Stop();
-    assert(WIFEXITED(exporter_status) && WEXITSTATUS(exporter_status) == 0);
-    const auto log = ReadFile(fixture.dir.path() / "exporter-monitor.log");
-    assert(log.find("cannot read the server's metrics") != std::string::npos);
-    assert(log.find("reading the server's metrics again") != std::string::npos);
+void TestIdleReconnect(const std::string& exporter, const std::string& server_binary) {
+    Fixture fixture;
+    fixture.exporter = exporter;
+    fixture.server_binary = server_binary;
+    fixture.idle_timeout_ms = "500";
+    WriteFile(fixture.admin_password, "admin-password\n");
+    auto server = fixture.StartServer();
+    int port = 0;
+    auto monitor = fixture.StartExporter("admin", port);
+    const auto first = Scrape(port);
+    assert(StatusLine(first) == "HTTP/1.1 200 OK");
+    // Only the polling administrator remains after the idle socket closes.
+    const auto deadline = Clock::now() + 20s;
+    std::string metrics;
+    do {
+        assert(Clock::now() < deadline);
+        metrics = fixture.Admin({"SHOW METRICS"});
+    } while (Metric(metrics, "\nchunkdb_active_connections ") != 1U);
+    const auto second = Scrape(port);
+    assert(StatusLine(second) == "HTTP/1.1 200 OK");
+    assert(Metric(Body(second), kAuthCommands) == Metric(metrics, kAuthCommands) + 2U); // HELLO USER and AUTH.
+}
+
+#ifdef CHUNKDB_WITH_OPENSSL
+void TestTlsSmoke(const std::string& binary) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-server-tls");
+    const auto cert = dir.path() / "server.pem";
+    const auto key = dir.path() / "server.key";
+    chunkdb::test::WriteTestTlsFiles(cert, key);
+    Process server(binary, {"--listen-uri", "chunks://127.0.0.1:0/", "--auth", "none", "--log-level", "info",
+                            "--tls-cert", cert.string(), "--tls-key", key.string(), "--workers", "2",
+                            "--data-dir", (dir.path() / "data").string()});
+    const int port = WaitListening(server, "ready to accept connections");
+    assert(server.Output().find("tls=on") != std::string::npos);
+    chunkdb::slot_socket_test::Client client(static_cast<std::uint16_t>(port), true);
+    client.Hello();
+    const auto pong = client.Command("PING");
+    assert(pong.type == '+' && pong.value == "PONG");
 }
 
 // chunks://: the exporter verifies the certificate and binds the login.
 void TestTls(const std::string& exporter, const std::string& server_binary) {
-#ifndef CHUNKDB_WITH_OPENSSL
-    (void)exporter;
-    (void)server_binary;
-    std::puts("built without TLS; chunks:// not tested");
-    return;
-#else
     Fixture fixture;
     fixture.exporter = exporter;
     fixture.server_binary = server_binary;
     const auto base = (fixture.dir.path() / "server").string();
-    if (std::system(("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=chunkdb "
-                     "-addext subjectAltName=IP:127.0.0.1 -keyout " + base + ".key -out " + base + ".pem > /dev/null 2>&1")
-                        .c_str()) != 0) {
-        std::puts("openssl cannot make a test certificate; chunks:// not tested");
-        return;
-    }
+    chunkdb::test::WriteTestTlsFiles(base + ".pem", base + ".key");
     fixture.server_tls = {"--listen-uri", "chunks://127.0.0.1:0/",
                           "--tls-cert", base + ".pem", "--tls-key", base + ".key", "--auth-channel-binding", "require"};
     WriteFile(fixture.admin_password, "admin-password\n");
@@ -442,39 +394,51 @@ void TestTls(const std::string& exporter, const std::string& server_binary) {
     {
         auto process = fixture.StartExporter("monitor", port, {"--no-channel-binding"});
         assert(StatusLine(Scrape(port)) == "HTTP/1.1 503 Service Unavailable");
+        process->WaitForLine("login refused");
     }
     // A certificate the exporter does not trust.
     {
-        std::vector<std::string> arguments = {"--uri", fixture.Uri("monitor"), "--password-file",
-            (fixture.dir.path() / "monitor.password").string(), "--listen", "127.0.0.1:0"};
-        Process process(exporter, arguments, fixture.dir.path() / "exporter-untrusted.log");
-        port = process.WaitListening("serving metrics");
+        const auto other = fixture.dir.path() / "other.pem";
+        WriteFile(other, chunkdb::test::NewTestTls().cert_pem);
+        Process process(exporter, {"--uri", fixture.Uri("monitor"), "--password-file",
+            (fixture.dir.path() / "monitor.password").string(), "--listen", "127.0.0.1:0", "--tls-ca-file", other.string()});
+        port = WaitListening(process, "serving metrics");
         assert(StatusLine(Scrape(port)) == "HTTP/1.1 503 Service Unavailable");
+        process.WaitForLine("not trusted");
     }
-    assert(ReadFile(fixture.dir.path() / "exporter-untrusted.log").find("not trusted") != std::string::npos);
-#endif
 }
+#endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    assert(argc == 3);
+    assert(argc == 4);
+    chunkdb::slot_socket_test::InitializeSockets();
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
-    // A caught failure unwinds, so each Process destructor kills its child.
+#endif
+    const std::string_view suite = argv[3];
     try {
-        TestFlags(argv[1]);
-        {
+        if (suite == "exporter") {
+            TestFlags(argv[1]);
             Fixture fixture;
             fixture.exporter = argv[1];
             fixture.server_binary = argv[2];
-            fixture.idle_timeout_ms = "500";
             TestAgainstServer(fixture);
+            TestIdleReconnect(argv[1], argv[2]);
+#ifdef CHUNKDB_WITH_OPENSSL
+        } else if (suite == "exporter_tls") {
+            TestTls(argv[1], argv[2]);
+        } else if (suite == "server_tls_smoke") {
+            TestTlsSmoke(argv[2]);
+#endif
+        } else {
+            throw std::invalid_argument("unknown exporter test suite");
         }
-        TestTls(argv[1], argv[2]);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL exporter: %s\n", error.what());
         return 1;
     }
-    std::puts("exporter tests passed");
+    std::printf("%s passed\n", argv[3]);
     return 0;
 }

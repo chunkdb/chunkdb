@@ -1997,7 +1997,7 @@ constexpr std::string_view kHelp =
     "                        compare constant before and wall-clock after from the same clean source\n"
     "  --noise-floor         same-binary window-start calibration without older reference\n"
     "  --window-id WINDOW_ID\n"
-    "                        coordinator-assigned measurement window identity\n"
+    "                        measurement window identity shared by its control and comparisons\n"
     "  --noise-reference NOISE_REFERENCE\n"
     "                        completed same-window raw control JSON; required for comparisons\n"
     "  --relaxed-concurrency {4,8,16}\n"
