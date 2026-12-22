@@ -122,7 +122,7 @@ struct Cluster {
                 Session session(initial);
                 Expect(session.Run("CREATE TABLE t (n u16) CHUNK 4 x 4"), "+OK\r\n");
                 Expect(session.Run("CREATE TABLE other (n u16) CHUNK 4 x 4"), "+OK\r\n");
-                Expect(session.Run("CREATE TABLE words (w text) CHUNK 4 x 4"), "+OK\r\n");
+                Expect(session.Run("CREATE TABLE words (n u16 DEFAULT 0, w text(64) NULL) CHUNK 4 x 4"), "+OK\r\n");
                 Expect(session.Run("CREATE TABLE mortal (n u16, until u64 NULL) CHUNK 4 x 4 WITH expire_column = until"), "+OK\r\n");
                 (void)Revision(session.Run("SET BLOCK 0 0 IN t n = 1"));
             }
