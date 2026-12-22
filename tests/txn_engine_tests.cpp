@@ -985,6 +985,7 @@ void TestGroupReadDependency() {
 
 void TestGroupConflictsAndRollback() {
     Fixture f;
+    ExpectReply(f.Run(f.b, "ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
     ExpectReply(f.Run(f.b, "CREATE INDEX by_n ON t (n)"), "+OK\r\n");
     ExpectReply(f.Run(f.b, "CREATE INDEX by_n ON other (n)"), "+OK\r\n");
     const auto stage = [&] {

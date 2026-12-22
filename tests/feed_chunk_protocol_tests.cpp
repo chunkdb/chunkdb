@@ -156,18 +156,25 @@ void RetainedMetadataBudget() {
     FeedEntry entry;
     if constexpr (sizeof(void*) == 8U) {
         // The pre-tag entry has three aligned slots for kind, dims and
-        // the chunk-form boolean. Its untagged ring charge must stay the same.
+        // the chunk-form boolean. The tag pointer uses that room, and only the
+        // transaction pointer adds to an untagged entry's ring charge.
         const auto previous_bytes = 5U * sizeof(void*) + 2U * sizeof(std::uint64_t) +
             sizeof(entry.position) + sizeof(entry.user) + sizeof(entry.blocks) +
             sizeof(entry.chunk_forms) + sizeof(entry.columns) + sizeof(entry.protocol_frame) +
             sizeof(entry.chunk_columns) + sizeof(entry.chunk_changes) + sizeof(entry.messages) +
-            sizeof(entry.message_chunk);
+            sizeof(entry.message_chunk) + sizeof(entry.txn);
         assert(FeedEntryRetainedBytes(entry) == previous_bytes);
     }
     const auto untagged = FeedEntryRetainedBytes(entry);
     entry.tag = std::make_shared<const std::string>(kMaxWriteTagBytes, 't');
     assert(FeedEntryRetainedBytes(entry) >= untagged + kMaxWriteTagBytes + sizeof(std::string) + 2U * sizeof(void*));
     entry.tag.reset();
+    assert(FeedEntryRetainedBytes(entry) == untagged);
+    const std::string table_name(60U, 'n');
+    entry.txn = std::make_shared<const CommitTxn>(CommitTxn{.id = 1U, .tables = {CommitTxnTable{table_name, {}}, CommitTxnTable{table_name, {}}}});
+    assert(FeedEntryRetainedBytes(entry) >= untagged + sizeof(CommitTxn) + 2U * sizeof(void*) +
+        2U * (sizeof(CommitTxnTable) + table_name.size()));
+    entry.txn.reset();
     constexpr std::size_t row_bytes = 128U * 1024U;
     entry.chunk_changes.push_back({{}, MakeRow(std::string(row_bytes, 'a')),
         MakeRow(BytesValue{std::vector<std::uint8_t>(row_bytes, 7U)})});
