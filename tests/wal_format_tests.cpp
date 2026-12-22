@@ -28,6 +28,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "commit_txn.hpp"
 #include "feature_flags.hpp"
 #include "test_utils.hpp"
 #include "catalog_test_utils.hpp"
@@ -1045,6 +1046,66 @@ void TestWriteTagFrames() {
     assert(refused && batch == before);
 }
 
+// The TXN TLV of a cross-table commit: exact encoding, its feature, the
+// shapes replay refuses, and a frame without it.
+void TestTxnFrames() {
+    const chunkdb::FeatureFlags enabled{.incompat = kBaseFeatures.incompat | chunkdb::kFeatureCommitGroups};
+    const std::uint8_t value = 0xAAU;
+    const std::vector<Record> records{Span(0U, {value})};
+    chunkdb::StoreId first{}, second{};
+    first.fill(1U);
+    second.fill(2U);
+    const chunkdb::CommitTxn txn{.id = 0x0102U, .tables = {{"a", second}, {"b", first}}};
+    Bytes encoded{2U, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 2U, 0U};
+    encoded.insert(encoded.end(), second.begin(), second.end());
+    encoded.insert(encoded.end(), {1U, 'a'});
+    encoded.insert(encoded.end(), first.begin(), first.end());
+    encoded.insert(encoded.end(), {1U, 'b'});
+    assert(chunkdb::EncodeCommitTxn(txn) == encoded && chunkdb::ParseCommitTxn(encoded) == txn);
+
+    Bytes frame;
+    chunkdb::WalFrameBuilder builder(&frame, 1U, {}, {}, false, nullptr, nullptr, encoded);
+    builder.AppendSpan(0U, &value, 1U);
+    (void)builder.Finish(7U, 99U);
+    assert(frame == BuildFrame(7U, 99U, Tlv(chunkdb::kWalTlvTxn, encoded), records));
+    const auto info = chunkdb::InspectFeedFrame(frame, kGeometry, enabled);
+    assert(info.txn && *info.txn == txn);
+    const auto plain = BuildFrame(7U, 99U, {}, records);
+    assert(chunkdb::FrameWithoutCommitTxn(frame) == plain && chunkdb::FrameWithoutCommitTxn(plain) == plain);
+    assert(!chunkdb::InspectFeedFrame(plain, kGeometry, enabled).txn);
+
+    const auto reject = [&](const Bytes& metadata, std::uint16_t flags, const chunkdb::FeatureFlags& features, std::string_view reason) {
+        auto wal = Header();
+        Append(&wal, BuildFrame(7U, 99U, metadata, records, flags));
+        Bytes payload, presence;
+        const auto result = Replay(wal, &payload, &presence, features);
+        assert(result.stop_reason == reason && result.applied_frames == 0U && !result.stopped_at_crash_tail);
+        assert(payload[0] == 0U);
+    };
+    reject(Tlv(chunkdb::kWalTlvTxn, encoded), 0U, kBaseFeatures, "tlv_txn_without_feature");
+    auto duplicate = Tlv(chunkdb::kWalTlvTxn, encoded);
+    Append(&duplicate, Tlv(chunkdb::kWalTlvTxn, encoded));
+    reject(duplicate, 0U, enabled, "tlv_duplicate_txn");
+    const auto change = [&](std::size_t at, std::uint8_t byte) {
+        auto bytes = encoded;
+        bytes.at(at) = byte;
+        return bytes;
+    };
+    auto zero_id = change(0U, 0U);
+    zero_id[1] = 0U;
+    auto longer = encoded;
+    longer.push_back(0U);
+    for (const auto& bad : {Bytes{}, zero_id, change(8U, 1U), change(8U, 3U), change(27U, 'c'), change(27U, 'A'), longer,
+             Bytes(encoded.begin(), encoded.end() - 1)})
+        reject(Tlv(chunkdb::kWalTlvTxn, bad), 0U, enabled, "tlv_txn_invalid");
+    auto twice = txn;
+    twice.tables[1].epoch = second;
+    bool refused = false;
+    try { (void)chunkdb::EncodeCommitTxn(twice); }
+    catch (const std::invalid_argument&) { refused = true; }
+    assert(refused);
+}
+
 void TestCommitTimeSurvivesReload() {
     ScopedTempDir dir("chunkdb-wal-commit-time");
     const auto config = StoreConfig(dir.path(), chunkdb::DurabilityMode::kFsyncWal);
@@ -1125,5 +1186,6 @@ int main(int argc, char** argv) {
     TestSlotFrameGuards();
     TestGroupFrameAdmission();
     TestWriteTagFrames();
+    TestTxnFrames();
     return 0;
 }

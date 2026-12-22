@@ -29,6 +29,7 @@
 #include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "commit_txn.hpp"
 #include "commit_owner_artifact_identity.hpp"
 #include "chunkdb/crc32.hpp"
 #include "verify.hpp"
@@ -41,6 +42,7 @@
 #include "statement_control.hpp"
 #include "area_cursor.hpp"
 #include "populated_index_format.hpp"
+#include "txn_group.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -248,7 +250,8 @@ void RewriteRetainedIndex(const std::filesystem::path& directory, const Geometry
 } // namespace
 StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled, bool enable_write_tags, bool discarded_chunks) {
+    const BackupCancel& cancelled, bool enable_write_tags, bool discarded_chunks,
+    const std::function<void(const CommitTxn&)>& on_transaction) {
     const auto check_cancelled = [&] { if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled"); };
     const auto copied_manifest = ReadStoreManifest(directory);
     if (!copied_manifest) throw std::runtime_error("restore copy is missing its table manifest: " + directory.string());
@@ -286,7 +289,22 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
                 if (!input) throw std::runtime_error("cannot read restored WAL header");
                 const auto remaining = size - header.size();
                 sink(RewriteWalStoreId(std::move(header), coord, old_epoch, new_epoch, manifest.features, geometry.dims()));
-                CopyWalPrefix(input, remaining, sink, check_cancelled);
+                if ((manifest.features.incompat & kFeatureCommitGroups) == 0U) {
+                    CopyWalPrefix(input, remaining, sink, check_cancelled);
+                    return;
+                }
+                input.clear();
+                input.seekg(0);
+                (void)VisitWalStream(input, size, geometry, coord, old_epoch, manifest.features,
+                    [&](const FeedFrameInfo& frame, std::span<const std::uint8_t> raw) {
+                        check_cancelled();
+                        if (!frame.txn) {
+                            sink(raw);
+                            return;
+                        }
+                        sink(FrameWithoutCommitTxn(raw));
+                        if (on_transaction) on_transaction(*frame.txn);
+                    });
             }, true, true);
         }
     }
@@ -1723,6 +1741,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         directory_manifest.features.incompat |= archived_directory_features;
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
+        if (copied_manifest->commit_owner && directory_manifest.commit_owner)
+            RebindTxnGroupFiles(temporary, *copied_manifest->commit_owner, *directory_manifest.commit_owner);
         if (std::filesystem::exists(temporary / kMigrationsFileName))
             AtomicWrite(temporary / kMigrationsFileName, EncodeMigrationRecords(directory_manifest.data_dir_id, migrations), true, true);
         for (auto& cut : record.tables) {

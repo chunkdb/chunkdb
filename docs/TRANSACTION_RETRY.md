@@ -75,4 +75,5 @@ gold = 105
 - `snapshot_busy`: retry from BEGIN to capture the table at a new cut.
 
 Bound retries in your application and report persistent conflicts to its caller.
+A conflict means that nothing was written. To repeat a transaction whose reply was lost, use a [request ID](protocol/request-ids.md).
 See [Transaction statements](reference/transactions/errors.md#errors) for the complete error behavior.

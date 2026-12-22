@@ -681,7 +681,7 @@ void TestRelaxedBoundaryMakesImageDurable() {
         assert(store.CasChunkStateBytes(kB.x, kB.y, state.version, state.payload, state.presence_bitmap).ok);
         // Only the conditional frame itself, which relaxed mode appends
         // without a sync, is left for a barrier: the image and the
-        // directories went before its intent.
+        // directories were synced before it.
         assert(store.UnsyncedTrackedCountForTests() == 1U);
     }
     ChunkStore reopened(config);
@@ -692,7 +692,7 @@ void TestRelaxedBoundaryMakesImageDurable() {
 
 // A table created in this process, in relaxed mode, has seen no barrier.
 // A committed transaction is durable in every mode, and a conditional write
-// syncs its WAL for its rollback, so a later checkpoint of the chunk syncs
+// makes the chunk's earlier writes durable, so a later checkpoint of the chunk syncs
 // the image and its directory before it removes the WAL that holds the
 // commit, as after a barrier or a reopen.
 void TestRelaxedCommitSetsDurabilityFloor() {

@@ -26,7 +26,8 @@ inline constexpr std::uint32_t kFeatureChunkModel = 32U;
 // Directory commit decisions and the grouped WAL metadata they authorize. A
 // directory or table carrying it binds a checked owner scope and a canonical
 // owner root; new directories and tables set it, and ENABLE FEATURE adds it.
-// In this build every owner stays INACTIVE: no grouped write path exists yet.
+// It covers the GROUP and TXN WAL TLVs and the synced cross-table decision.
+// The owner journal stays INACTIVE: no relaxed group path exists yet.
 // The WAL format code takes it as an explicit flag (InspectFeedFrame,
 // ReplayFeedFrame).
 inline constexpr std::uint32_t kFeatureCommitGroups = 64U;

@@ -3,7 +3,7 @@
 This design specifies prepared physical block staging for [#136](https://github.com/chunkdb/chunkdb/issues/136).
 The implementation includes allocation-aware variable storage, prepared physical block stages and charged retained history.
 It follows [block observations and deltas](TRANSACTION_BLOCK_DELTAS.md).
-The single-table [COMMIT coordinator](TRANSACTIONS_DESIGN.md) supplies the producing revision and applies the prepared stage after the durable decision.
+The [COMMIT coordinator](TRANSACTIONS_DESIGN.md) supplies the producing revision and applies the prepared stage after the durable decision.
 
 ## Existing storage constraint
 

@@ -348,8 +348,8 @@ CheckedChunkIndexLog ReadChunkIndexLog(
 }
 
 std::optional<ChunkIndexRecord> ReadChunkIndexEmptyBoundary(std::istream& input, std::uint64_t committed_bytes,
-    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord) {
-    const auto log = ReadIndexLog<true>(&coord, input, committed_bytes, geometry, table_id, geometry.ChunkToLarge(coord),
+    const Geometry& geometry, const StoreId& table_id, const ChunkCoord& coord, std::optional<std::uint64_t> file_bytes) {
+    const auto log = ReadIndexLog<true>(&coord, input, file_bytes.value_or(committed_bytes), geometry, table_id, geometry.ChunkToLarge(coord),
         committed_bytes, {});
     const auto found = log.empty_boundaries.find(coord);
     return found == log.empty_boundaries.end() ? std::nullopt : std::optional(found->second);

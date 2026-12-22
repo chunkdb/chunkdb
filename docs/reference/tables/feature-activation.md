@@ -8,7 +8,7 @@ Its protected snapshot refuses unhealthy serving state instead of guessing wheth
 `ENABLE FEATURE 'name'` requires ADMIN on `*` and returns OK when a feature supported for online activation is already enabled.
 
 New directories enable `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `chunk_model`, `commit_groups`, `catalog_revision`, `messages`, `slot_partitions`, `write_tags`, and `catalog_apply`.
-`commit_groups` installs the INACTIVE [commit owner](../../storage-format/commit-group-owner.md#commit-group-owner). [Transactions](../transactions/transaction-statements.md) can read several tables and commit writes to one.
+`commit_groups` installs the INACTIVE [commit owner](../../storage-format/commit-group-owner.md#commit-group-owner). [Transactions](../transactions/transaction-statements.md) can commit across tables through a synced directory decision.
 COMMIT makes its writes [durable in every table mode](../../durability/write-acknowledgements.md).
 `catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.
 A directory keeps its recorded bits. Enable `feature_activation` first to add other bits through online activation.
@@ -18,7 +18,7 @@ Starting a writer with WAL archiving also enables the directory's `wal_archive` 
 New single-process `fsync-wal` primary tables use shared durability by default when WAL archiving is off. Start the server with `--no-shared-durability-log` to create native WAL tables. The creation flag leaves existing table features in place.
 `ENABLE FEATURE 'shared_durability_log'` marks existing `fsync-wal` primary tables. It is a no-op when all eligible tables already have the bit or there are no eligible tables. SHOW STATUS reports the bit in each marked table's `enabled` list. A marked table can use either synced mode. ALTER TABLE and MIGRATE reject a switch to `relaxed`. If a stored manifest already has that combination, startup fences the table and reports it in SHOW STATUS.
 Activation needs the exclusive writer lock and takes the exclusive serving lease while publishing, so close independent read-only servers first. With WAL archiving configured, the command returns `feature_unavailable` before checking the directory's activation prerequisite or table fences. Follower tables retain native WAL durability for APPLY. [Shared durability log](../../storage-format/shared-durability-log.md)
-Activation prepares every eligible log before recording its decision. After a failure with no published decision, the tables keep their current feature bits and the activation discards empty preparations. A writer opening an unmarked table removes any such preparations left by an interruption once the catalog has handled any durable decision. Recovery syncs a pending journal and its parent before publishing table manifests.
+Activation first syncs every file of each table it marks, so a large table pauses for that sync. It prepares every eligible log before recording its decision. After a failure with no published decision, the tables keep their current feature bits and the activation discards empty preparations. A writer opening an unmarked table removes any such preparations left by an interruption once the catalog has handled any durable decision. Recovery syncs a pending journal and its parent before publishing table manifests.
 For a managed replication seed, the stopped-directory genesis tool can convert these tables to native WAL. [Bootstrap a group](../server/replication-group.md#bootstrap-a-group)
 Newly prepared shared logs on tables without `max_disk_bytes` reserve `--shared-durability-segment-bytes` per segment, 16 MiB by default. Rotation can temporarily hold both segments and can retry with a header-only successor if it runs out of space or filesystem quota preparing that reservation. Tables with a table quota prepare header-only segments. Writer reopen releases unused padding if the table now has a quota. Disk usage includes reserved bytes while they exist. [Shared durability log](../../storage-format/shared-durability-log.md)
 Activation validates every table before recording its durable decision, then updates only that feature's registered owners.
@@ -32,6 +32,7 @@ An incomplete published activation fences serving until writer startup completes
 | INVALID_ARGUMENT reason=unknown_feature | The feature name is not registered. |
 | INVALID_ARGUMENT reason=startup_required | The named feature requires explicit replication bootstrap at startup. |
 | INVALID_ARGUMENT reason=feature_unavailable | The current server configuration prevents activation of the named feature. |
+| OUTCOME_UNKNOWN stage=barrier_sync | Syncing a table before activation failed. The feature is not activated, and the table named by SHOW STATUS is fenced until RECOVER TABLE. |
 | OUTCOME_UNKNOWN stage=feature_activation | Publication may have happened; restart to finish recovery. |
 
 [Table reference index](../TABLES.md)

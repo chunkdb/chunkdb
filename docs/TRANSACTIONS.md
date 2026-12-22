@@ -1,6 +1,6 @@
 # Transactions
 
-Use a transaction to read several tables at one snapshot or commit changes to several chunks of one table together. Run BEGIN, the table statements, then COMMIT or ROLLBACK on the same connection. Closing the connection discards pending changes.
+Use a transaction to read several tables at one snapshot or commit changes to several chunks or tables together. Run BEGIN, the table statements, then COMMIT or ROLLBACK on the same connection. Closing the connection discards pending changes.
 
 ## Commit two changes together
 
@@ -36,11 +36,30 @@ gold = 110
 
 BEGIN opens a transaction. Its first executable statement, including PING or DESCRIBE, captures a shared snapshot of the tables the connection can read at that moment. Start a new transaction to include tables that become accessible later. If a table was busy during capture, using it returns `CONFLICT reason=snapshot_busy`. SHOW CONNECTIONS, CANCEL, and KILL CONNECTION can run without taking a snapshot.
 
-Reads see each table's captured revision and your own pending writes. The first staged write chooses the only table you can write in that transaction. A write to a second table returns INVALID_ARGUMENT and leaves the earlier writes staged. Other connections see the changes only after COMMIT. The two chunks in the example share the returned version. ROLLBACK discards pending changes.
+Reads see each table's captured revision and your own pending writes. Other connections see the changes only after COMMIT. The two chunks in the example share the returned version. ROLLBACK discards pending changes.
 
 COMMIT checks the identity and snapshot registration of every table you used, including tables inspected with DESCRIBE. DESCRIBE's revision is metadata. DROP TABLE, SWAP TABLES, and RENAME wait while COMMIT holds leases on the affected tables. If the catalog change wins, COMMIT reports `CONFLICT reason=table_changed`.
 
 A successful write COMMIT is durable in every mode. A relaxed write that supplied an input can still be lost in a crash. When those inputs also need to survive, coordinate with their writers and run FLUSH WAL after the input writes and before BEGIN, or use synced durability on the input tables. See [Durability](DURABILITY_CONTRACT.md).
+
+## Write several tables
+
+On an exclusive writer with `commit_groups` enabled and WAL archiving off, a transaction can update two tables even when their revisions and chunk sizes differ. For example, record the transfer count along with a move between players.
+
+```cql
+CREATE TABLE transfers (count u32) CHUNK 1 x 1
+BEGIN
+SET BLOCK 0 0 IN transfer_guide gold = gold - 10
+SET BLOCK 2 0 IN transfer_guide gold = gold + 10
+SET BLOCK 0 0 IN transfers count = 1
+COMMIT
+```
+
+The server checks both tables at COMMIT and applies all changes together. The [reply](protocol/transactions.md) includes a directory transaction ID (`txn`) and the revision of each written table (`versions`). Use each table's revision for subsequent version checks. SHOW STATUS includes the latest committed group ID. A multi-table backup captures the entire group or none of it. Each table's change feed carries its part with the same `txn` and the list of changed tables, and [APPLY GROUP](reference/feed/apply.md#apply-group) applies the parts together on followers.
+
+## Send a transaction again safely
+
+A connection can fail after COMMIT was sent and before its reply arrived. Open the transaction with BEGIN ID and a random parameter of up to 64 bytes, and send the same statements with the same ID again on a new connection. COMMIT applies them once, and a repeat returns the first `txn` and `versions` without writing. SHOW COMMIT looks the result up without repeating the statements. Results stay known for ten minutes by default. Single writes take ID as well. See [Request IDs](protocol/request-ids.md).
 
 ## Read-only transactions
 
@@ -63,7 +82,7 @@ IF VERSION, IF ABSENT, and NOW() in writes are unavailable in transactions. A bl
 | Limit | Default |
 | --- | --- |
 | Lifetime from BEGIN, `--txn-max-duration-ms` (1–31,536,000,000 ms) | 5,000 ms |
-| Written chunks in one table, `--txn-max-written-chunks` | 1,024 |
+| Written chunks across all tables, `--txn-max-written-chunks` | 1,024 |
 | Distinct table and chunk-coordinate pairs read, `--txn-max-read-chunks` | 8,192 for read-write transactions |
 | Snapshot bookkeeping, private state, and block commit staging per transaction, `--txn-max-bytes` | 16 MiB |
 | Snapshot bookkeeping, private state, and block commit staging across transactions, `--txn-total-bytes` | 256 MiB |

@@ -8,13 +8,18 @@ The following list notation describes push elements, rather than literal wire by
 
 - `[change, epoch, revision, commit_time_ms, user, schema_version, blocks, tag, txn, chunk_changes]`, with each block `[x, y, before, after]` or `[x, y, z, before, after]`.
 - `[change, ..., chunk_changes, messages]` when the commit published a message: `messages` is an array of `[channel, message]` bulk pairs.
+- `[change, ..., chunk_changes, messages, txn_tables]` when a cross-table transaction made the commit: `messages` is then always present and can be empty, and `txn_tables` is an array of `[table, epoch]` bulk pairs.
 - `[schema, {epoch, revision, schema_version, dims, columns, chunk_columns}]`, using DESCRIBE column maps.
 - `[resync, epoch, revision, parent_epoch, fork_revision]`, requesting consumer state reconstruction.
 - `[progress, epoch, revision]`, marking a sender-drained cut during idle or filtered periods.
 
-The `tag` in a change or chunks push is bulk bytes (possibly empty) for a tagged commit, or null for an untagged commit. `txn` is null.
+The `tag` in a change or chunks push is bulk bytes (possibly empty) for a tagged commit, or null for an untagged commit.
+`txn` is the positive integer `txn` of COMMIT's reply for a cross-table transaction, one that wrote several tables, and null for any other commit. A commit of one table with a [request ID](request-ids.md) also has null: only its reply and SHOW COMMIT name its transaction. The `feed_transactions` capability in HELLO announces it. Clients that read elements by position and ignore trailing ones keep working.
+`txn_tables` names every table the transaction changed, by its name at the commit and its epoch, in name order. The pushes of one transaction carry the same `txn` and `txn_tables`, each on its own table's watch with that table's revision. A consumer holds the complete transaction once it has the push of each listed epoch. A table whose writes changed nothing is not listed. When a transaction with a request ID changed nothing at all, one written table takes a revision for it and is listed, but slots and filtered watches only progress past that empty change.
+A filtered watch can drop a listed table's push. Its progress past the transaction's revision in COMMIT's `versions` shows that nothing more follows. A slot delivers the same `txn` and `txn_tables` after a restart.
+Transaction IDs belong to the data directory that ran the COMMIT. On a follower, pushes keep the source's ID.
 A schema map gives the table's `dims`, the watched block columns, and all chunk columns of its `schema_version`.
-The trailing `messages` element is specific to change and chunks pushes. Replication commits carry ten elements.
+The trailing `messages` and `txn_tables` elements are specific to change and chunks pushes. Replication commits carry ten elements.
 Resync lineage fields are null when no parent lineage is recorded.
 After an offline area restore that discards chunk state, WATCH AFTER from the backed-up epoch receives `resync` even at the backup cut. The push still includes the recorded parent epoch and fork revision.
 
@@ -54,14 +59,14 @@ CREATE SLOT persists its channel filter. WATCH SLOT inherits an omitted CHANNEL 
 Standalone CREATE SLOT and DROP SLOT accept `IF EPOCH 'epoch'` after the table name. The quoted epoch has 32 hexadecimal digits.
 A different epoch returns INVALID_ARGUMENT before any slot change, including with IF EXISTS or IF NOT EXISTS. The check and slot operation address the same table object.
 CHUNKS pushes use `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`.
-A CHUNKS push of a commit that published a message appends `messages` after `txn`.
+A CHUNKS push of a commit that published a message appends `messages` after `txn`. A push of a cross-table transaction appends `messages`, possibly empty, and `txn_tables`.
 Each chunk is `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; a null form represents deletion.
 Forms match GET CHUNK for that exact commit and projection; later writes cannot change queued bytes.
 Every nonnull form retains that chunk's producing version and time, which can precede the enclosing feed entry.
 Each `chunk_changes` row contains the active chunk coordinates followed by complete before and after metadata rows.
 A null metadata before row means no prior written identity, or NO BEFORE was requested. NO BEFORE encodes both block and metadata before positions as null.
 Block projections preserve all metadata columns; empty metadata domains emit no metadata-change rows.
-CHUNKS pushes that carry a tag are delivered individually, including when the watch is lagging.
+CHUNKS pushes that carry a tag or a `txn` are delivered individually, including when the watch is lagging.
 
 A slot permits one watch per partition; a slot created without PARTITIONS has one, and `WATCH ... SLOT 's' PARTITION p, ...` holds some partitions of a partitioned slot, see [partitions](../reference/feed/partitions.md#partitions).
 A watch asking for a partition another watch holds receives SLOT_BUSY, and a lost slot receives SLOT_LOST.

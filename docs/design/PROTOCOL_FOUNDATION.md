@@ -37,7 +37,7 @@ It adds the following fields; the SCRAM intermediate exchange remains unchanged,
 | `options` | Map of actually applied option names to effective values. |
 | `not_applied` | Map of ignored requested names to `{reason}`; unknown names use `reason=unknown_option`. |
 | `idle_timeout_ms` | Effective configured idle timeout; current default 60000. |
-| `limits` | Map containing all eight limits below. |
+| `limits` | Map containing all ten limits below. |
 
 Known options are `client_name` (text, at most 8192 bytes or `--max-line-bytes` when smaller), `statement_timeout_ms` (nonnegative milliseconds; zero disables), and `default_tag` (bytes, maximum 256).
 Names are case-insensitive and normalized to lowercase; duplicate names are `INVALID_ARGUMENT reason=duplicate_option`.
@@ -58,6 +58,8 @@ An explicit TAG on a standalone write or BEGIN overrides `default_tag`, includin
 | `max_returning_rows` | 65536, the most rows one RETURNING answers (E4). |
 | `max_expression_nodes` | 256, the ceiling from E1 for the expressions of SET BLOCK and DELETE BLOCK and the WHERE of AGGREGATE and SCAN CHUNKS. |
 | `max_message_bytes` | 16384 bytes per published message. |
+| `request_id_window_ms` | Configured time the results of [request IDs](../protocol/request-ids.md) stay known, default 600000. |
+| `request_id_max_bytes` | Configured bytes of those results together, default 67108864. |
 
 HELLO advertises the names listed in the [protocol reference](../protocol/hello-features.md). The expression grammar and CHUNKS coalescing are implemented and have no `expressions` or `feed_coalescing` capability names.
 The connection model reports the effective statement timeout in `options`. A supplied default tag appears in `options` if `write_tags` is enabled in the directory at HELLO. Before activation it appears in `not_applied` with `reason=feature_disabled`.

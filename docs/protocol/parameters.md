@@ -20,12 +20,14 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | IF VERSION $n | 8-byte little-endian u64. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 | TAG $n | The write tag as 0–256 binary bytes. |
+| ID $n | The request ID as 1–64 binary bytes. |
+| APPLY, APPLY GROUP, APPLY CATALOG | One RESP3 push per parameter, up to `--feed-buffer-bytes` for all parameters together. See [APPLY](../reference/feed/apply.md). |
 
 The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
+For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. ID adds 64 bytes. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
 The TAG allowance applies even to an empty tag frame. Each header is checked before its payload is read or allocated. NULL frames add no payload bytes. SET CHUNK with a chunk-form parameter has its own form bound. Small values remain accepted when their columns allow larger maxima.
 An oversized typed frame ordinarily closes the connection with `PROTOCOL reason=parameter_frame_limit`. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=statement_parameter_limit`.
-Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
+Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes. A write with an ID outside a transaction reads them under the statement bound instead, so that a [repeat](request-ids.md#repeat-a-write) can be answered.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
 Recoverable HELLO syntax and option errors drain their frames before replying, so a later handshake remains correctly framed.
 Repeated or gapped indices still determine the drain count by token occurrence; quoted `$n` text does not count.

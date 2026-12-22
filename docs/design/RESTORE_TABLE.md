@@ -1,6 +1,6 @@
 # Online table restore: design
 
-`RESTORE TABLE t FROM 'snapshot' [AS t_restored]` copies one table of a completed backup into a running writer as a new table (#158).
+`RESTORE TABLE t FROM 'snapshot' [AS t_restored] [ALLOW SPLIT]` copies one table of a completed backup into a running writer as a new table (#158).
 `SWAP TABLES t, t_restored` then exchanges the two names atomically; the restore itself never replaces a live table.
 `ALTER TABLE t RENAME TO u` moves one table to a free name with the same machinery.
 The [backup design](BACKUP_DESIGN.md) defines backups, cuts and lineage; the [table catalog](TABLES_DESIGN.md) defines table publication.

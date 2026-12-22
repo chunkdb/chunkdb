@@ -39,6 +39,8 @@ void AppendReplicationBlock(std::string& out, const FeedEntry& entry, ChunkCoord
     std::int64_t x, std::int64_t y, std::int64_t z,
     const std::optional<std::vector<ColumnValue>>& after,
     const std::optional<std::vector<ColumnValue>>& chunk_row);
+// Appends the tag, transaction id and table list that end the push.
+void EndReplicationCommit(std::string& out, const CommitTxn* txn);
 std::string EncodeReplicationSchema(const FeedEntry& entry, const TableSchema& blocks, const TableSchema& chunks);
 std::string EncodeReplicationCollect(const FeedEntry& entry, ChunkCoord coord, std::uint64_t version,
     std::uint64_t commit_time_ms);
@@ -77,7 +79,7 @@ std::size_t FeedChunksEncodedBytes(const FeedEntry& entry);
 // Merges consecutive chunks pushes of a lagging watch into one push. Each chunk
 // keeps its newest version and form, in the order chunks first appear; the push
 // takes the position, commit time and user of the newest merged push.
-// A push that carries a message is never merged: it is sent alone.
+// A push that carries a message, tag or transaction is never merged: it is sent alone.
 class FeedChunksMerge {
   public:
     // Adds a chunks push above the merged ones. Returns false and changes

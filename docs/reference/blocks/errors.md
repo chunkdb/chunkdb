@@ -9,6 +9,7 @@
 | INVALID_ARGUMENT | You run SET BLOCK or DELETE BLOCK on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT reason=feature_disabled | PUBLISH on a table without the `messages` feature. | Run `ENABLE FEATURE 'messages'`, see [Tables](../tables/feature-activation.md#feature-activation). |
 | INVALID_ARGUMENT reason=follower | The destination is a follower. | Write on the primary. |
+| INVALID_ARGUMENT reason=id_reused | The ID names an earlier commit with another request. Nothing changed. | See [Request IDs](../../protocol/request-ids.md). |
 | NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
 | OUT_OF_RANGE | A computed value does not fit its column, such as `coins - 3` below zero in a u16 column. | Change the expression or add a condition. |
 | OUT_OF_RANGE | A GET BLOCK reply exceeds 67108864 encoded bytes. | Request fewer COLUMNS. |

@@ -165,7 +165,11 @@ void TestChunkModelScan() {
     assert(Get<cql::ShowTableStats>("SHOW TABLE STATS t").table == "t");
     assert(Get<cql::Apply>("APPLY $1", 1U).push.index == 1U);
     assert(Get<cql::Apply>("APPLY CATALOG $1", 1U).kind == cql::Apply::Kind::kCatalog);
+    assert(Get<cql::Apply>("APPLY GROUP $1", 1U).kind == cql::Apply::Kind::kGroup);
     assert(Get<cql::Apply>("APPLY GROUP $1 $2", 2U).kind == cql::Apply::Kind::kGroup);
+    ExpectError("APPLY GROUP $2 $1", "APPLY GROUP starts with $1");
+    ExpectError("APPLY GROUP $1 $3", "APPLY GROUP parameters must be in order");
+    ExpectError("APPLY GROUP $1 $1", "$1 is used twice");
     assert(cql::Parse("apply $1").parameters == 1U);
     ExpectError("APPLY 'push'", "the push is sent as a parameter ($1)");
     ExpectError("APPLY $1 $2", "expected the end of the statement");
@@ -836,6 +840,11 @@ void TestBackup() {
     ExpectError("RESTORE TABLE world FROM snap", "expected a quoted backup path");
     ExpectError("RESTORE TABLE world FROM $1", "expected a quoted backup path");
     ExpectError("RESTORE TABLE world FROM 'snap' AS", "expected a table name");
+    assert(!restore.allow_split);
+    assert(Get<cql::RestoreTable>("RESTORE TABLE world FROM 'snap' ALLOW SPLIT").allow_split);
+    const auto part = Get<cql::RestoreTable>("RESTORE TABLE world FROM 'snap' AS other ALLOW SPLIT");
+    assert(part.name == "other" && part.allow_split);
+    ExpectError("RESTORE TABLE world FROM 'snap' ALLOW", "expected SPLIT");
     ExpectError("RESTORE TABLE world FROM 'snap' INTO other", "expected the end of the statement");
     const auto swap = Get<cql::SwapTables>("SWAP TABLES world, world_restored");
     assert(swap.first == "world" && swap.second == "world_restored");
@@ -1123,6 +1132,27 @@ void TestWriteTags() {
     ExpectError("SET BLOCK 0 0 IN t a = $1 TAG $1", "$1 is used twice");
 }
 
+void TestRequestIds() {
+    assert(Get<cql::Begin>("BEGIN ID $1", 1).id.index == 1U);
+    const auto begin = Get<cql::Begin>("BEGIN TAG $1 ID $2", 2);
+    assert(begin.tag.index == 1U && begin.id.index == 2U && Get<cql::Begin>("BEGIN").id.index == 0U);
+    assert(Get<cql::ShowCommit>("SHOW COMMIT $1", 1).id.index == 1U);
+    const auto plain = Get<cql::SetBlock>("SET BLOCK 0 0 IN t id = $1 ID $2", 2);
+    assert(plain.id.index == 2U && plain.values.size() == 1U && !plain.expressions);
+    const auto computed = Get<cql::SetBlock>("SET BLOCK 0 0 IN t id = id + 1 ID $1", 1);
+    assert(computed.id.index == 1U && computed.expressions);
+    assert(Get<cql::SetBlock>(
+        "SET BLOCK 0 0 IN t a = $1 IF id = 1 RETURNING NEW a, id PUBLISH 'orders' $2 TAG $3 ID $4", 4).id.index == 4U);
+    assert(Get<cql::DeleteBlock>("DELETE BLOCK 0 0 FROM t IF VERSION 3 ID $1", 1).id.index == 1U);
+    assert(Get<cql::SetChunk>("SET CHUNK 0 0 IN t $1 IF ABSENT ID $2", 2).id.index == 2U);
+    assert(Get<cql::SetChunk>("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 a = 1), (DELETE 1 0) ID $1", 1).id.index == 1U);
+    ExpectError("SET BLOCK 0 0 IN t a = 1 ID 'x'", "ID takes a parameter");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 ID $1 TAG $2", "expected the end of the statement");
+    ExpectError("BEGIN READ ONLY ID $1", "expected the end of the statement");
+    ExpectError("SHOW COMMIT 'x'", "SHOW COMMIT takes a parameter");
+    ExpectError("SHOW COMMIT", "SHOW COMMIT takes a parameter");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -1224,5 +1254,6 @@ int main() {
     TestBlockBatches();
     TestPublish();
     TestWriteTags();
+    TestRequestIds();
     return 0;
 }

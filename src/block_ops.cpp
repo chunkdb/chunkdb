@@ -1984,6 +1984,31 @@ std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<c
     return values;
 }
 
+bool ChunkStore::DecideBlockInState(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z, bool remove,
+    std::span<const std::size_t> block_slots, bool read_chunk_columns, std::uint64_t commit_time_ms,
+    BlockWriteDecision decide) const {
+    const bool deep = geometry_.dims() == 3U;
+    const auto block_index = (deep ? geometry_.BlockToChunkAndIndex(x, y, z) : geometry_.BlockToChunkAndIndex(x, y)).second;
+    std::optional<std::vector<ColumnValue>> values;
+    if (BlockPresent(state.presence_bitmap, block_index))
+        values = DecodeBlockSlots(geometry_.layout(), state.payload, state.vars, block_index, block_slots);
+    std::vector<ColumnValue> chunk_columns;
+    if (read_chunk_columns) chunk_columns = ChunkColumnValues(state.chunk_columns.get());
+    std::vector<ColumnAssignment> assignments;
+    const BlockWriteView view{.values = values ? &*values : nullptr, .chunk_columns = chunk_columns,
+        .version = ReportedVersion(state.version), .commit_time_ms = commit_time_ms, .written = state.written};
+    if (!decide(view, assignments)) return false;
+    if (remove) {
+        if (deep) UnsetBlockInState3D(state, x, y, z);
+        else UnsetBlockInState(state, x, y);
+    } else if (deep) {
+        SetBlockInState3D(state, x, y, z, assignments);
+    } else {
+        SetBlockInState(state, x, y, assignments);
+    }
+    return true;
+}
+
 ChunkMutationResult ChunkStore::WriteBlockDecided(std::int64_t x, std::int64_t y, std::int64_t z, bool remove,
     std::span<const std::size_t> block_slots, bool read_chunk_columns, BlockWriteDecision decide) {
     if (access_mode_ == AccessMode::kReadOnly) {

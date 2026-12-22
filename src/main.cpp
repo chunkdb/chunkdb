@@ -104,6 +104,10 @@ void PrintUsage() {
         << "      Transactions: how long one stays open (5000), the bytes of the\n"
         << "      chunks one writes (16 MiB) and all open ones write (256 MiB), and\n"
         << "      the bytes per table of chunk states kept for them (64 MiB).\n"
+        << "  --request-id-window-ms <ms>\n"
+        << "  --request-id-max-bytes <n>\n"
+        << "      Writes with an ID: how long their results stay known (600000) and the\n"
+        << "      bytes all results take (64 MiB); the oldest leave first.\n"
         << "  --cache-max-bytes <n>\n"
         << "  --feed-total-bytes <n>\n"
         << "  --txn-history-total-bytes <n>\n"
@@ -209,6 +213,8 @@ int main(int argc, char** argv) {
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
+        std::size_t request_id_window_ms = static_cast<std::size_t>(chunkdb::kDefaultRequestIdWindow.count());
+        std::size_t request_id_max_bytes = chunkdb::kDefaultRequestIdMaxBytes;
 
         store_config.data_dir = "data";
         store_config.durability_mode = chunkdb::DurabilityMode::kRelaxed;
@@ -305,6 +311,10 @@ int main(int argc, char** argv) {
                 const auto duration = chunkdb::ParseBounded<std::uint64_t>(
                     require_value(arg.c_str()), arg, 1U, chunkdb::kMaxTxnDuration.count());
                 engine_config.txn_max_duration = std::chrono::milliseconds(static_cast<MillisecondsRep>(duration));
+            } else if (arg == "--request-id-window-ms") {
+                request_id_window_ms = number(1U, kDayMs);
+            } else if (arg == "--request-id-max-bytes") {
+                request_id_max_bytes = number(65536U, std::size_t{1} << 30U);
             } else if (arg == "--txn-max-bytes") {
                 engine_config.txn_max_bytes = number();
             } else if (arg == "--txn-total-bytes") {
@@ -657,6 +667,8 @@ int main(int argc, char** argv) {
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;
         catalog_config.disk_check_interval = std::chrono::milliseconds(disk_check_ms);
+        catalog_config.request_id_window = std::chrono::milliseconds(request_id_window_ms);
+        catalog_config.request_id_max_bytes = request_id_max_bytes;
         catalog_config.wal_archive = wal_archive;
         catalog_config.replication_bootstrap = std::move(replication_bootstrap);
         catalog_config.replication_member = std::move(replication_member);

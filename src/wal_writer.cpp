@@ -93,7 +93,8 @@ WalFrameBuilder::WalFrameBuilder(
     std::optional<std::string_view> user,
     bool gc,
     const FeedMessage* message,
-    const std::string* write_tag)
+    const std::string* write_tag,
+    std::span<const std::uint8_t> txn)
     : batch_(batch), header_index_(batch == nullptr ? 0 : batch->size()), records_begin_(0),
       frame_flags_(gc ? kWalFrameGc : 0U) {
     if (batch_ == nullptr) {
@@ -114,11 +115,13 @@ WalFrameBuilder::WalFrameBuilder(
     const std::size_t message_size = message == nullptr ? 0U : 1U + message->channel.size() + message->payload.size();
     if (write_tag != nullptr && (gc || write_tag->size() > kMaxWriteTagBytes))
         throw std::invalid_argument("WAL frame write tag is invalid");
+    if (gc && !txn.empty()) throw std::invalid_argument("WAL collection frame cannot carry a transaction");
     const std::size_t tlv_bytes = (tag.empty() ? 0U : kWalTlvHeaderSize + tag.size()) +
         (schema_version > 1U ? kWalTlvHeaderSize + 8U : 0U) +
         (user_size == 0U ? 0U : kWalTlvHeaderSize + user_size) +
         (message == nullptr ? 0U : kWalTlvHeaderSize + message_size) +
-        (write_tag == nullptr ? 0U : kWalTlvHeaderSize + write_tag->size());
+        (write_tag == nullptr ? 0U : kWalTlvHeaderSize + write_tag->size()) +
+        (txn.empty() ? 0U : kWalTlvHeaderSize + txn.size());
     if (tlv_bytes > std::numeric_limits<std::uint16_t>::max()) {
         throw std::invalid_argument("WAL frame TLV area is too long");
     }
@@ -155,6 +158,12 @@ WalFrameBuilder::WalFrameBuilder(
         WriteLe16(*batch_, static_cast<std::uint16_t>(write_tag->size()));
         batch_->insert(batch_->end(), write_tag->begin(), write_tag->end());
         tlv_size_ = static_cast<std::uint16_t>(tlv_size_ + kWalTlvHeaderSize + write_tag->size());
+    }
+    if (!txn.empty()) {
+        WriteLe16(*batch_, kWalTlvTxn);
+        WriteLe16(*batch_, static_cast<std::uint16_t>(txn.size()));
+        batch_->insert(batch_->end(), txn.begin(), txn.end());
+        tlv_size_ = static_cast<std::uint16_t>(tlv_size_ + kWalTlvHeaderSize + txn.size());
     }
     // The header CRC slot follows the TLV area.
     batch_->resize(batch_->size() + kWalFrameHeaderCrcSize, 0U);
@@ -602,6 +611,10 @@ void ChunkStore::FlushWalBatch(
             const ScopedIoPhaseTimer append_timing(measure_io_phases_ ? &stats_wal_batch_append_us_ : nullptr);
             AppendWalRecords(*output, wal_path, chunk->wal_batch, kind);
         }
+        if (mode == WalFlushMode::kConditional) {
+            PauseConditionalMutationForTests(ConditionalMutationPausePoint::kAfterWalAppend);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_WAL_APPEND_ONCE");
+        }
 
         // A new WAL's directory's own entry, or bytes written without a
         // sync, are not known durable.
@@ -636,25 +649,25 @@ void ChunkStore::FlushWalBatch(
         // and no later retry can observe records that were never
         // acknowledged. The batch itself is retained for the caller.
         try {
+            if (mode == WalFlushMode::kConditional)
+                PauseConditionalMutationForTests(ConditionalMutationPausePoint::kBeforeWalRollback);
             // Undo the append even if its sync fenced the store. This sync
             // only persists the removal of the rejected tail. It neither
             // clears the fence nor credits any earlier bytes as durable.
             const ScopedDurabilitySync rollback_sync(
                 durability_poisoned_.load(std::memory_order_acquire) ? nullptr : durability_sync_state_.get());
-            TruncateWalTail(chunk_coord, chunk, pre_flush_size, force_sync, wal_path);
+            // A refused conditional write stays refused after a power loss,
+            // so its cut is synced even where the append is not.
+            TruncateWalTail(chunk_coord, chunk, pre_flush_size,
+                force_sync || mode == WalFlushMode::kConditional, wal_path);
             snapshot_write.Finish();
         } catch (const std::exception& repair_error) {
-            // A conditional caller still holds the chunk lock and owns a
-            // durable rollback intent. Let it finish the repair unless a
-            // native sync error has already fenced the store.
-            if (mode != WalFlushMode::kConditional) {
-                chunk->wal_repair_failed = true;
-                durability_poisoned_.store(true, std::memory_order_release);
-            }
+            chunk->wal_repair_failed = true;
+            durability_poisoned_.store(true, std::memory_order_release);
             const std::string reason =
                 "WAL append repair failed for chunk (" + std::to_string(chunk_coord.x) + "," +
                 std::to_string(chunk_coord.y) + "): " + repair_error.what();
-            if (mode != WalFlushMode::kConditional) PoisonDurability(reason);
+            PoisonDurability(reason);
             throw WriteOutcomeUnknownError(
                 "the records of this flush may or may not be applied: " + reason +
                 "; the store is fail-closed until RECOVER TABLE or a restart", WriteOutcomeUnknownError::Stage::kWalAppendRepair);
@@ -677,16 +690,20 @@ void ChunkStore::FlushWalBatch(
     try {
         snapshot_write.Finish();
     } catch (const std::exception& publish_error) {
-        LogMessage(
-            LogLevel::kWarn,
-            LogComponent::kStore,
-            "WAL batch committed but snapshot generation could not be republished; "
-            "store will fail closed until RECOVER TABLE or a writer restart",
-            {
-                {"chunk_x", std::to_string(chunk_coord.x)},
-                {"chunk_y", std::to_string(chunk_coord.y)},
-                {"error", publish_error.what()},
-            });
+        try {
+            LogMessage(
+                LogLevel::kWarn,
+                LogComponent::kStore,
+                "WAL batch committed but snapshot generation could not be republished; "
+                "store will fail closed until RECOVER TABLE or a writer restart",
+                {
+                    {"chunk_x", std::to_string(chunk_coord.x)},
+                    {"chunk_y", std::to_string(chunk_coord.y)},
+                    {"error", publish_error.what()},
+                });
+        } catch (...) {
+            // Logging is best-effort; the appended batch stands.
+        }
     }
 }
 
@@ -844,12 +861,12 @@ void ChunkStore::MakeWalBoundaryDurableLocked(
     NativeFilePath wal_path) try {
     ThrowIfDurabilityPoisoned();
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
-    // A boundary starts a commit that syncs what it writes: a transaction,
-    // durable in every mode, or a conditional write, whose rollback relies
-    // on the synced WAL. From here on a checkpoint must not replace a WAL
-    // with an unsynced image, as after a barrier. A later checkpoint of this
-    // chunk takes its lock, held by the caller until the commit ends, and
-    // sees the floor.
+    // A boundary starts a transaction, durable in every mode, or a
+    // conditional write, which makes the chunk's earlier acknowledged writes
+    // durable before it changes anything. From here on a checkpoint must not
+    // replace a WAL with an unsynced image, as after a barrier. A later
+    // checkpoint of this chunk takes its lock, held by the caller until the
+    // commit ends, and sees the floor.
     barrier_durability_floor_.store(true, std::memory_order_release);
     chunk->wal_size_needs_probe = true;
     // Every acknowledged frame goes before the boundary. A relaxed flush

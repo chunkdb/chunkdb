@@ -35,6 +35,7 @@
 #include "table_indexes.hpp"
 #include "returning.hpp"
 #include "replication_group.hpp"
+#include "txn_requests.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -944,7 +945,22 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
                 .reject_response = ExpectedHelloReply(), .frame_count = 0U};
         return PayloadRequest{};
     }
-    return PlanParameters(session, line, block_syntax_budget);
+    auto request = PlanParameters(session, line, block_syntax_budget);
+    if (session.transaction != nullptr && session.transaction->request) [[unlikely]] {
+        const bool discard = request.plan == PayloadPlan::kDiscard;
+        session.transaction->request->Announce(!discard && !Protocol::CommandEquals(name, "COMMIT") &&
+            !Protocol::CommandEquals(name, "ROLLBACK") && !Protocol::CommandEquals(name, "PING") &&
+            !Protocol::CommandEquals(name, "HELLO"));
+        // The refused statement stays in the transcript COMMIT compares.
+        auto& transcript = session.transaction->request->transcript;
+        if (discard && transcript.complete()) {
+            auto statement = line;
+            while (!statement.empty() && (statement.back() == '\n' || statement.back() == '\r')) statement.remove_suffix(1);
+            transcript.BeginStatement(statement, request.frame_count);
+            request.transcript = &transcript;
+        }
+    }
+    return request;
 }
 
 std::string CommandEngine::ErrorReply(const std::exception& error) {
@@ -1283,6 +1299,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"connection_controls", 7},
         {"failover"},
         {"feed_progress", 3},
+        {"feed_transactions"},
         {"lineage", 6},
         {"messages", 20},
         {"ordered_versions", 1},
@@ -1290,7 +1307,11 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"read_metadata", 2},
         {"read_only_transactions", 12},
         {"replication_apply", 19},
+        {"replication_apply_group"},
+        {"replication_apply_maintenance"},
+        {"replication_apply_tables"},
         {"replication_watch", 22},
+        {"request_ids"},
         {"returning", 13},
         {"scan_area", 16},
         {"slot_areas", 15},
@@ -1352,7 +1373,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     for (const auto& name : session.hello_options.unknown_options) deferred(name, "unknown_option");
     entry("idle_timeout_ms", session.idle_timeout_ms);
     Protocol::AppendBulk(reply, "limits");
-    Protocol::AppendMapHeader(reply, 8);
+    Protocol::AppendMapHeader(reply, 10);
     entry("max_area_chunks", limits.max_area_chunks);
     entry("max_area_response_bytes", limits.max_area_response_bytes);
     entry("txn_max_written_chunks", limits.txn_max_written_chunks);
@@ -1361,6 +1382,8 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     entry("max_returning_rows", kMaxReturningRows);
     entry("max_expression_nodes", 256U);
     entry("max_message_bytes", kMaxFeedMessageBytes);
+    entry("request_id_window_ms", static_cast<std::uint64_t>(catalog_->request_id_window().count()));
+    entry("request_id_max_bytes", catalog_->request_id_max_bytes());
     Protocol::AppendBulk(reply, "replication");
     Protocol::AppendMapHeader(reply, group ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");

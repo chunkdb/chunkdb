@@ -27,6 +27,8 @@
 #include "chunkdb/geometry.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_revision.hpp"
+#include "txn_group.hpp"
+#include "txn_requests.hpp"
 #include "catalog_apply.hpp"
 #include "feature_flags.hpp"
 #include "shared_durability_log.hpp"
@@ -610,7 +612,8 @@ enum class TableVerifyContext { kCatalog, kDetached, kStandalone };
 // Verifies one table directory (a store): its manifest, bookkeeping, chunk
 // images, WALs and conditional intents.
 void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters,
-    std::optional<chunkdb::CommitOwnerScope> owner_scope, TableVerifyContext context = TableVerifyContext::kCatalog) {
+    std::optional<chunkdb::CommitOwnerScope> owner_scope, TableVerifyContext context = TableVerifyContext::kCatalog,
+    std::span<const chunkdb::CommitGroupMember> group = {}) {
     counters->highest_revision = 0;
     bool initialized_marker_present = false;
 
@@ -721,8 +724,16 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
             Report(counters, true, "coordinate_index_invalid", data_dir / chunkdb::kChunkIndexFileName, error.what());
         }
         if (index) {
-            try { index->wal_cuts = VisibilityCuts(data_dir, *store_geometry, *store_manifest, shared_redo.has_value()); }
-            catch (const std::exception& error) {
+            try {
+                index->wal_cuts = VisibilityCuts(data_dir, *store_geometry, *store_manifest, shared_redo.has_value());
+                // The directory preflight checked the entire suffix, including
+                // installed members. Native replay checks the preceding cut.
+                for (const auto& member : group) {
+                    if (member.table_epoch == store_manifest->store_id &&
+                        !index->wal_cuts.emplace(member.coord, member.wal_before_bytes).second)
+                        throw std::runtime_error("overlapping group and table rollback cuts");
+                }
+            } catch (const std::exception& error) {
                 Report(counters, true, "rollback_visibility_invalid", chunkdb::ConditionalIntentDirectory(data_dir), error.what());
                 index.reset();
             }
@@ -1272,7 +1283,21 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     chunkdb::PendingPromotion promotion;
     const auto& promotion_successor = promotion.successor;
     bool promotion_inventory_valid = false;
+    std::vector<chunkdb::CommitGroupMember> pending_group;
     if (check_tables) {
+        if (Present(data_dir / chunkdb::kTxnGroupFile) || Present(data_dir / chunkdb::kTxnGroupOwner) ||
+                Present(data_dir / chunkdb::kTxnRequestsFile)) {
+            ++counters->checked;
+            try {
+                (void)chunkdb::TxnGroupJournal::Open(data_dir, owner_scope,
+                    chunkdb::TxnGroupOpen::kSettled, &pending_group);
+                if (!pending_group.empty())
+                    Report(counters, false, "transaction_group_pending", data_dir / chunkdb::kTxnGroupFile,
+                        "checked all members, exclusive writer recovery required");
+            } catch (const std::exception& error) {
+                Report(counters, true, "transaction_group_invalid", data_dir / chunkdb::kTxnGroupFile, error.what());
+            }
+        }
         ++counters->checked;
         try {
             (void)chunkdb::ReadMigrationRecords(data_dir);
@@ -1452,6 +1477,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             ReportUnclaimedGroupOwner(counters, entry.path());
             continue;
         }
+        if (name == chunkdb::kTxnGroupFile || name == chunkdb::kTxnGroupOwner || name == chunkdb::kTxnRequestsFile) continue;
         if (chunkdb::IsStoreEntryName(name)) {
             // Store state belongs inside a table; chunkdb never reads it here.
             Report(counters, false, "unexpected_entry", entry.path(), "not inside a table");
@@ -1542,7 +1568,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     for (std::size_t i = 0U; i < tables.size(); ++i) {
         const auto& table = tables[i];
         const auto errors = counters->errors;
-        VerifyTable(table, counters, table_scopes[i]);
+        VerifyTable(table, counters, table_scopes[i], TableVerifyContext::kCatalog, pending_group);
         if (counters->tables != nullptr) counters->tables->push_back({table, counters->highest_revision});
         if (check_tables) {
             try {

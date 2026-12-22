@@ -33,6 +33,8 @@
 #include "store_manifest.hpp"
 #include "shared_durability_log.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "txn_group.hpp"
+#include "txn_requests.hpp"
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
 
@@ -171,6 +173,33 @@ class StagedBackupStream final : public BackupStreamSource {
 };
 void Save(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
     AtomicWrite(path, bytes, false, false, nullptr, nullptr, false);
+}
+
+// The retained IDs whose commits the backup's tables hold: a commit has one
+// revision per table, and each table's cut decides. A commit whose tables are
+// not in the backup counts when it preceded the cuts.
+std::optional<TxnGroupFiles> BackupTxnRequests(TxnRequestLedger& ledger, const CommitOwnerScope& scope,
+    const std::vector<BackupTableCut>& cuts, std::uint64_t last_request_at_cut, std::uint64_t last_txn_at_cut) {
+    std::vector<std::vector<std::uint8_t>> kept;
+    std::uint64_t last = 0U;
+    for (auto& record : ledger.Records()) {
+        const auto result = ParseCommitGroupDecision(record, scope.directory_id);
+        bool known = false;
+        bool included = true;
+        for (const auto& version : result.versions) {
+            if (version.revision == 0U) continue;
+            const auto cut = std::find_if(cuts.begin(), cuts.end(),
+                [&](const BackupTableCut& table) { return table.epoch == version.table_epoch; });
+            if (cut == cuts.end()) continue;
+            known = true;
+            included = included && version.revision <= cut->revision;
+        }
+        if (known ? !included : result.txn > last_request_at_cut) continue;
+        last = result.txn;
+        kept.push_back(std::move(record));
+    }
+    if (kept.empty()) return std::nullopt;
+    return BuildTxnGroupFiles(scope, std::max(last, last_txn_at_cut), last, kept);
 }
 
 struct RetainedBackupIndex {
@@ -324,6 +353,12 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
         };
         const bool common_cut = tables.size() > 1U;
+        std::uint64_t last_request = 0U;
+        std::uint64_t last_txn = 0U;
+        const auto sample_requests = [&] {
+            last_request = requests_ ? requests_->LastTxn() : 0U;
+            last_txn = last_txn_.load();
+        };
         for (auto& entry : tables) pin_table(entry);
         if (common_cut) {
             // Establish every maintenance hold before any revision is read.
@@ -339,11 +374,15 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             for (auto* table : ordered) paused.push_back(table->PauseAdmission(options.cancelled));
             for (auto& entry : tables)
                 entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
+            sample_requests();
             CheckCancelled(options.cancelled);
             // Release admission before linking, flushing, replaying or copying files.
-        } else if (!tables.empty()) {
-            auto& entry = tables.front();
-            entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
+        } else {
+            if (!tables.empty()) {
+                auto& entry = tables.front();
+                entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
+            }
+            sample_requests();
         }
         // Freeze the root manifest while feature admission is still held.
         // The table pins preserve the stores while their own files are linked.
@@ -506,6 +545,14 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             if (CommitOwnerBootstrap::ReadInactiveRoot(config_.data_dir, *commit_owner) != owner_bytes)
                 throw std::runtime_error("backup owner changed during table capture");
             save("chunkdb.groups.owner", owner_bytes);
+            // The commits up to every cut have finished, so their IDs are in.
+            if (requests_) {
+                if (const auto kept = BackupTxnRequests(*requests_, *commit_owner, record.tables, last_request, last_txn)) {
+                    save(kTxnGroupFile, kept->slot);
+                    save(kTxnGroupOwner, kept->owner);
+                    save(kTxnRequestsFile, kept->requests);
+                }
+            }
         }
         (void)ReadMigrationRecords(config_.data_dir);
         if (std::filesystem::exists(config_.data_dir / kMigrationsFileName))

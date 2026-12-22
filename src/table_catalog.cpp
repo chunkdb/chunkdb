@@ -1,4 +1,5 @@
 #include "chunkdb/table_catalog.hpp"
+#include "txn_group.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +41,7 @@
 #include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "table_swap_guard.hpp"
+#include "txn_requests.hpp"
 #include "migrations_records.hpp"
 #include "user_registry.hpp"
 #include "maintenance_pool.hpp"
@@ -1297,6 +1299,25 @@ void Table::ReleaseBackupPin() noexcept {
     cv_.notify_all();
 }
 
+void Table::AwaitBackupFiles() {
+    const auto stop = StatementStopToken();
+    // The pin keeps the store open without a lease. Like the backup's own
+    // pin, it only delays exclusive work.
+    std::optional<BackupPin> pin;
+    try {
+        pin.emplace(PinForBackup(stop));
+    } catch (const std::runtime_error&) {
+        CheckStatementCancellation();
+        throw;
+    }
+    auto& gate = pin->store().backup_maintenance_mutex_;
+    if (!gate.lock_shared(stop)) {
+        CheckStatementCancellation();
+        throw std::logic_error("a statement left a backup wait without a stop");
+    }
+    gate.unlock_shared();
+}
+
 std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token cancelled, bool* admitted) {
     const bool statement_wait = !closing && !cancelled.stop_possible();
     if (statement_wait) cancelled = StatementStopToken();
@@ -1457,6 +1478,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (config_.slot_max_bytes == 0U) throw std::invalid_argument("slot_max_bytes must be positive");
     if (config_.disk_check_interval.count() <= 0)
         throw std::invalid_argument("disk_check_interval must be positive");
+    if (config_.request_id_window.count() <= 0 || config_.request_id_max_bytes == 0U)
+        throw std::invalid_argument("request_id_window and request_id_max_bytes must be positive");
     if (config_.feed_linger.count() < 0 || config_.feed_linger.count() > std::numeric_limits<std::int32_t>::max())
         throw std::invalid_argument("feed_linger must be 0..2147483647 milliseconds");
     RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
@@ -1614,6 +1637,14 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         }
     }
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
+    last_txn_.store(TxnGroupJournal::Open(config_.data_dir, directory.commit_owner,
+        !process_lock_ ? (config_.access_mode == AccessMode::kReadOnly ? TxnGroupOpen::kObserve : TxnGroupOpen::kSettled)
+        : config_.access_mode == AccessMode::kReadWrite ? TxnGroupOpen::kRecover : TxnGroupOpen::kSettled));
+    if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) {
+        requests_ = std::make_shared<TxnRequestLedger>(
+            config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
+        if (directory.commit_owner) requests_->Load(directory.commit_owner->directory_id);
+    }
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
     if (config_.access_mode == AccessMode::kReadWrite && process_lock_)
         (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);
@@ -2384,6 +2415,8 @@ void TableCatalog::RecoverTable(std::string_view name, std::stop_token cancelled
     }
     ScopeExit serving([&] { table->EndExclusive(std::move(store), options); });
     if (!store) serving.Dismiss();
+    if (txn_group_failed_.load() && (!store || store->durability_poisoned_.load()))
+        throw TableArgumentError("transaction_recovery", "cross-table transaction recovery requires writer restart");
     CheckStatementCancellation();
     std::lock_guard operations(operations_mutex_);
     if (migration_health_->failed.load(std::memory_order_acquire)) {
@@ -2931,6 +2964,8 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         throw TableNotFoundError("table was dropped");
     }
     ScopeExit admission([&] { table->EndExclusive(std::move(store), options); });
+    if (txn_group_failed_.load() && store->durability_poisoned_.load())
+        throw TableArgumentError("transaction_recovery", "cross-table transaction recovery requires writer restart");
     if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeCatalogAdmission, table->name_);
     std::lock_guard operations(operations_mutex_);
@@ -3571,7 +3606,8 @@ void TableCatalog::RewriteManifest(
     const TableOptions& options,
     const std::function<void(StoreManifest*)>& change,
     const char* dir_sync_failpoint,
-    const std::optional<TableSchema>& chunk_schema, bool* index_uncertain) {
+    const std::optional<TableSchema>& chunk_schema, bool* index_uncertain,
+    const std::function<void(ChunkStore&)>& admit) {
     const TableOptions previous = table.Info().options;
     auto store = table.BeginExclusive();
     if (!store) throw TableNotFoundError("table was dropped");
@@ -3593,6 +3629,7 @@ void TableCatalog::RewriteManifest(
     // crash recovery.
     store->ThrowIfDurabilityPoisoned();
     if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
+    if (admit) admit(*store);
     store->StopMaintenanceThread();
     ScopeExit maintenance([&] {
         try { store->StartMaintenanceThread(); }
@@ -3912,6 +3949,19 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         if (participants.back().store->SecondaryIndexRecoveryRequired())
             throw SecondaryIndexRecoveryRequiredError();
         participants.back().store->StopMaintenanceThread();
+    }
+    if (shared_log) {
+        // Shared redo starts where the native WAL ends, so recovery needs that
+        // prefix after a power loss. An earlier process can have left readable
+        // frames, images or directories that nothing has synced since.
+        for (const auto& participant : participants) {
+            auto& store = *participant.store;
+            if (!eligible(store) || (store.features().incompat & feature->incompat) != 0U) continue;
+            ChunkStore::UnsyncedArtifacts everything;
+            everything.overflow = true;
+            store.AdoptUnsynced(everything);
+            store.WalBarrier();
+        }
     }
     std::lock_guard operations(operations_mutex_);
     std::unique_lock eviction(resources_->stores_mutex_);

@@ -10,13 +10,14 @@ Starting a new replication capture on a populated primary establishes a fresh cu
 
 | Push | Payload |
 | --- | --- |
-| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag`, `txn` and `txn_tables` are null for these single-table commits. |
-| `[schema, map]` | The ordinary schema map plus `checks` and `step`, before commits at that schema version. |
+| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag` is null. `txn` and `txn_tables` are null except for a cross-table transaction. |
+| `[schema, map]` | The ordinary schema map plus `checks`, `step`, `block_schema` and `chunk_schema`, before commits at that schema version. |
 | `[collect, epoch, revision, chunks]` | The empty chunk boundary recorded by checkpoint collection. Each item is `[cx, cy, version, commit_time_ms]` in 2D and `[cx, cy, cz, version, commit_time_ms]` in 3D. |
 | `[compact, epoch, revision, before]` | Tombstone compaction's effective exclusive version bound. |
 | `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` | Standard WATCH progress and resync. |
 
 Each commit chunk is `[cx, cy, version, kind, data]` in 2D and `[cx, cy, cz, version, kind, data]` in 3D. Its version equals the commit revision.
+For a cross-table transaction `txn` is the integer ID from COMMIT's reply and `txn_tables` lists `[table, epoch]` for every table it changed, in name order. Each of those tables sends its own push with the same pair on its own stream. Hold the stream at that push until the push of every listed epoch arrived, then send them together with [APPLY GROUP](apply.md#apply-group).
 `form` carries the complete GET CHUNK form for writes captured with a whole-chunk preimage, including transactions. A null form means the write left the chunk empty.
 `rows` carries `[blocks, chunk_row]` for writes captured with a one-row preimage. Each block is `[x, y, after]` or `[x, y, z, after]`, with signed absolute coordinates and a full row or null on deletion.
 `chunk_row` is the full chunk-column row on change, including initialization, or null when unchanged.
@@ -26,6 +27,7 @@ Each value in a row is a bulk string in [parameter encoding](../../protocol/para
 Column changes carry `kind`, `column_id` and `default`. The default uses parameter bytes when present and null otherwise. `retype` also carries `conversion` (`exact`, `clamp`, `default` or `truncate`).
 Kinds are `add`, `drop`, `rename`, `retype`, `attributes`, `add_check`, `drop_check`, and the chunk-column forms of column changes prefixed with `chunk_`.
 Check changes carry `kind` and a `check` map with `name` and `expression`.
+`block_schema` and `chunk_schema` are the binary schema histories through this version, as [WATCH CATALOG](watch-catalog.md) sends them. [APPLY](apply.md#schema-collection-and-compaction) continues the follower's history with them.
 
 Collection and compaction have their own ordered feed revisions. The collected chunk's `version` and `commit_time_ms` remain those of the write that emptied it.
 Collection is visible when the durable deletion boundary is published. The `compact` bound is clamped to at most one past the completed revision sampled for the compaction.

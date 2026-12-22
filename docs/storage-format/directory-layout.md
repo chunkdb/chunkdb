@@ -10,6 +10,9 @@ data_dir/
   chunkdb.migration.pending           decided migration, or DROP TABLE or RENAME TO grant change, awaiting completion, when present
   chunkdb.groups.owner                commit owner root, initially INACTIVE
   chunkdb.groups.counter              commit group transaction reservation, not created by this build
+  chunkdb.transactions                transaction slot, from the first cross-table COMMIT or commit with an ID
+  chunkdb.transactions.owner          marker that the slot has been used, kept with it
+  chunkdb.requests                    retained results of commits with an ID, from the first of them
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
   chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 4
@@ -38,7 +41,7 @@ data_dir/
     .chunkdb.lock/snapshot.writer     writer-lifetime coordination lock
     .chunkdb.lock/snapshot.owner      lock that excludes a second writer
     .chunkdb.initialized              checked revision-clock initialization marker
-    .chunkdb.intents/                  conditional and transaction recovery intents
+    .chunkdb.intents/                  transaction recovery intents, and conditional ones left by earlier builds
     .chunkdb.durability/               table-local shared durability log, when marked
       segment-0000000000000001         checked append-only segment
       settled                         checked recovery position and close certificate, when published

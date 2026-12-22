@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <istream>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -63,6 +64,8 @@ struct FeedFrameInfo {
     // The frame's MESSAGE TLV.
     std::optional<FeedMessage> message{};
     std::optional<std::string> tag{};
+    // The frame's TXN TLV.
+    std::shared_ptr<const CommitTxn> txn{};
 };
 // Validates the whole frame's framing and records without applying state.
 // A GROUP frame is refused: no caller admits group members yet.

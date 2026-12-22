@@ -112,6 +112,20 @@ inline constexpr std::size_t kMaxWriteTagBytes = 256U;
 // Whether `channel` is a valid channel name.
 [[nodiscard]] bool IsValidFeedChannel(std::string_view channel) noexcept;
 
+// A commit that changed tables together: the id of the directory that ran it
+// and every table it changed, by the name the table had, in name order. All
+// members are committed once each of these tables delivered its part.
+struct CommitTxnTable {
+    std::string name{};
+    StoreId epoch{};
+    friend bool operator==(const CommitTxnTable&, const CommitTxnTable&) = default;
+};
+struct CommitTxn {
+    std::uint64_t id = 0U;
+    std::vector<CommitTxnTable> tables{};
+    friend bool operator==(const CommitTxn&, const CommitTxn&) = default;
+};
+
 enum class FeedEndCause : std::uint8_t {
     kStopped, kDropped, kFenced, kRecovered, kSwapped, kRenamed, kMigrationRecovery, kPromoted
 };
@@ -143,6 +157,9 @@ struct FeedEntry {
     std::optional<ChunkCoord> message_chunk{};
     // Stored only for tagged commits. A non-null empty string is a tag.
     std::shared_ptr<const std::string> tag{};
+    // Set in every table of a cross-table commit, null otherwise, also for a
+    // one-table commit with a request ID.
+    std::shared_ptr<const CommitTxn> txn{};
 };
 
 // A subscription has one reader. Different subscriptions are independent.

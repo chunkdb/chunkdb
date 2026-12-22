@@ -1029,8 +1029,8 @@ void ChunkStore::AbandonSnapshotGenerationWrite(bool fail_epoch) noexcept {
 
 void ChunkStore::CloseSnapshotGeneration() noexcept {
     // Artifact guards certify coherence independently of write durability.
-    // A retained durable CKRB can safely bound read-only replay even when its
-    // failed local WAL repair poisoned further writes. Uncertain publication
+    // A retained durable rollback intent can safely bound read-only replay even
+    // when its failed WAL repair poisoned further writes. Uncertain publication
     // instead abandons its guard and leaves the mapped epoch failed/odd.
     if (!snapshot_generation_mapping_ ||
         (snapshot_generation_mapping_->Load() & (kGenerationOdd | kGenerationFailed | kGenerationCountMask)) != 0U) return;

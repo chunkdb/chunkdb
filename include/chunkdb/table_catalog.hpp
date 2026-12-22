@@ -28,6 +28,7 @@
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/geometry.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "chunkdb/statement_mutex.hpp"
 #include "chunkdb/wal_archive.hpp"
 
@@ -55,6 +56,10 @@ class UserRegistry;
 struct Users;
 
 class ProcessLock;
+class TxnGroupJournal;
+class TxnRequestLedger;
+struct CommitRequestBinding;
+struct TxnGroupTable;
 class CommitOwnerDirectoryContext;
 class CommitOwnerContext;
 class SlotWatch;
@@ -170,6 +175,10 @@ struct CatalogConfig {
     bool measure_io_phases = false;
     std::optional<bool> background_relaxed_checkpoints{};
     std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
+    // How long the results of commits with an ID stay known, and the bytes
+    // they take together; the oldest leave first.
+    std::chrono::milliseconds request_id_window = kDefaultRequestIdWindow;
+    std::size_t request_id_max_bytes = kDefaultRequestIdMaxBytes;
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -276,7 +285,8 @@ struct TableRestoreRequest {
     std::function<void(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t)> progress{};
     // Only the chunks this area selects (chunkdb_restore --area).
     std::optional<ChunkAreaSelector> area{};
-    // Restore an area that splits commits (SelectRestoredArea).
+    // Restore an area that splits commits (SelectRestoredArea), or a table
+    // without the other tables its cross-table transactions changed.
     bool allow_split = false;
 };
 struct TableRestoreResult {
@@ -290,6 +300,9 @@ struct TableRestoreResult {
     // With an area: its chunks, and the revisions of the commits it splits.
     std::uint64_t chunks = 0;
     std::vector<std::uint64_t> split_revisions{};
+    // Ascending ids of the transactions, as the restored WAL frames name
+    // them, that also changed another table of the backup.
+    std::vector<std::uint64_t> split_transactions{};
 };
 
 struct TablePromotionResult {
@@ -346,6 +359,9 @@ class Table : public std::enable_shared_from_this<Table> {
     // exclusive statement holds or waits for it, after a failure (its feed
     // cleanup included), or once it was dropped.
     [[nodiscard]] std::optional<Lease> TryAcquire();
+    // Waits until no backup owns the table's files. The caller holds no
+    // lease: the backup may be draining them.
+    void AwaitBackupFiles();
 
     [[nodiscard]] std::unique_ptr<FeedSubscription> SubscribeFeed(const FeedOptions& options = {});
     [[nodiscard]] std::size_t FeedBufferBytes() const noexcept { return effective_feed_buffer_bytes_.load(std::memory_order_acquire); }
@@ -639,6 +655,33 @@ struct CatalogTxnLease {
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
 // all of them.
 class TableCatalog {
+    friend class CommandEngine;
+    friend class TxnGroupJournal;
+    // With `request`, which the caller holds admitted, one table is enough and
+    // the result stays known under its ID. With `source`, APPLY GROUP commits
+    // that source transaction's parts on follower tables; the group still
+    // takes an id of this directory. A commit has at most one of them.
+    std::string CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
+        const CommitRequestBinding* request = nullptr, const CommitTxn* source = nullptr);
+    // The retained IDs; throws without the exclusive writer.
+    [[nodiscard]] TxnRequestLedger& Requests() const;
+    std::shared_ptr<TxnRequestLedger> requests_;
+    // APPLY of a source table's next schema version and of its tombstone
+    // compaction, at the source's revision. Callers hold no lease. Return
+    // false, changing nothing, when another APPLY brought the follower to
+    // `revision` meanwhile.
+    [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
+        const TableSchema& chunks, std::uint64_t revision);
+    [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
+        std::uint64_t revision);
+    // With `replicated`, std::nullopt when the follower is not below it.
+    std::optional<std::uint64_t> CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
+        std::optional<std::uint64_t> replicated);
+    std::mutex txn_group_mutex_;
+    std::condition_variable_any txn_group_changed_;
+    bool txn_group_busy_ = false;
+    std::atomic<bool> txn_group_failed_{false};
+    std::atomic<std::uint64_t> last_txn_{0U};
     friend struct CatalogTxnTestAccess;
     friend struct ExpiryTestAccess;
   public:
@@ -660,6 +703,8 @@ class TableCatalog {
     [[nodiscard]] std::size_t feed_buffer_bytes() const noexcept { return config_.feed_buffer_bytes; }
     [[nodiscard]] std::size_t slot_max_bytes() const noexcept { return config_.slot_max_bytes; }
     [[nodiscard]] const QueryLimits& query_limits() const noexcept { return config_.query_limits; }
+    [[nodiscard]] std::chrono::milliseconds request_id_window() const noexcept { return config_.request_id_window; }
+    [[nodiscard]] std::size_t request_id_max_bytes() const noexcept { return config_.request_id_max_bytes; }
     [[nodiscard]] const TableOptions& default_options() const noexcept {
         return config_.default_options;
     }
@@ -967,7 +1012,8 @@ class TableCatalog {
         const TableOptions& options,
         const std::function<void(StoreManifest*)>& change,
         const char* dir_sync_failpoint,
-        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr);
+        const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr,
+        const std::function<void(ChunkStore&)>& admit = {});
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps
     // writes from adding values that do not fit meanwhile. Returns the first
