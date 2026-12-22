@@ -1432,13 +1432,22 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::Unwatch>(statement) || std::holds_alternative<cql::Ack>(statement);
 }
 
-[[nodiscard]] std::size_t StateBytes(const ChunkState& state) {
-    return state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() +
-        (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
-}
-
 [[nodiscard]] std::size_t NonVariableStateBytes(const ChunkState& state) {
     return state.payload.size() + state.presence_bitmap.size() + (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
+}
+
+[[nodiscard]] std::size_t StateBytes(const ChunkState& state) {
+    return NonVariableStateBytes(state) + detail::ChunkVarsStorageAccess::BufferAllocationBytes(state.vars);
+}
+
+// Whole-chunk edits without a storage policy can leave undo space in both
+// vectors. Drop that space before charging the actual retained allocations.
+[[nodiscard]] std::size_t CompactTxnState(ChunkState& state) {
+    auto& vars = state.vars;
+    if (vars.Encode().capacity() > vars.encoded_size() ||
+        detail::ChunkVarsStorageAccess::OffsetCapacityBytes(vars) > vars.size() * sizeof(std::uint32_t))
+        vars = ChunkVars(vars);
+    return StateBytes(state);
 }
 
 // The fewest StateBytes of the state `form` decodes to: the chunk's payload
@@ -2897,43 +2906,43 @@ std::string CommandEngine::ExecuteStatement(
                     const auto columns = ColumnsOf(layout, get.columns);
                     const auto count = columns.empty() ? layout.schema().columns.size() : columns.size();
                     const auto column_at = [&](std::size_t slot) { return columns.empty() ? slot : columns[slot]; };
-                    std::optional<std::vector<ColumnValue>> values;
                     if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, columns, columns.empty()));
-                    std::optional<std::uint64_t> version;
-                    if (session.transaction != nullptr) {
-                        auto& txn = *session.transaction;
-                        auto read = TxnGetBlock(txn, TxnTable(txn, get.table), store, get.x, get.y, get.z);
-                        values = std::move(read.values);
-                        version = read.version;
-                    } else if (get.with_version) {
-                        auto read = get.dims == 3U ? store.GetBlockWithVersion3D(get.x, get.y, get.z)
-                                                  : store.GetBlockWithVersion(get.x, get.y);
-                        values = std::move(read.values);
-                        version = read.version;
-                    } else values = get.dims == 3U ? store.GetBlock3D(get.x, get.y, get.z) : store.GetBlock(get.x, get.y);
                     std::string reply;
-                    if (get.with_version || get.with_schema) {
-                        Protocol::AppendArrayHeader(reply, 1U + (get.with_version ? 1U : 0U) + (get.with_schema ? 1U : 0U));
-                        if (get.with_version) {
-                            if (version) Protocol::AppendInteger(reply, *version);
-                            else Protocol::AppendNull(reply);
+                    const auto encode = [&](const BlockReadMetadata& read) {
+                        if (get.with_version || get.with_schema) {
+                            Protocol::AppendArrayHeader(reply, 1U + (get.with_version ? 1U : 0U) + (get.with_schema ? 1U : 0U));
+                            if (get.with_version) {
+                                if (read.version) Protocol::AppendInteger(reply, *read.version);
+                                else Protocol::AppendNull(reply);
+                            }
+                            if (get.with_schema) Protocol::AppendInteger(reply, layout.schema().version);
                         }
-                        if (get.with_schema) Protocol::AppendInteger(reply, layout.schema().version);
-                    }
-                    if (!values) Protocol::AppendNull(reply);
-                    else {
+                        if (!read.values) {
+                            Protocol::AppendNull(reply);
+                            return;
+                        }
                         Protocol::AppendArrayHeader(reply, count);
                         auto response_bytes = reply.size();
                         for (std::size_t slot = 0U; slot < count; ++slot) {
                             CheckStatementCancellation();
-                            const auto bytes = ValueReplyBytes((*values)[column_at(slot)]);
+                            const auto bytes = ValueReplyBytes((*read.values)[column_at(slot)]);
                             if (bytes > kMaxChunkRangeResponseBytes - response_bytes)
                                 throw std::out_of_range("GET BLOCK response exceeds the response byte limit; request fewer columns");
                             response_bytes += bytes;
                         }
                         reply.reserve(response_bytes);
                         for (std::size_t slot = 0U; slot < count; ++slot)
-                            Protocol::AppendValue(reply, (*values)[column_at(slot)]);
+                            Protocol::AppendValue(reply, (*read.values)[column_at(slot)]);
+                    };
+                    if (auto* txn = session.transaction.get()) {
+                        TxnEditBlock(*txn, TxnTable(*txn, get.table), store, BlockKey(store.geometry(), get.x, get.y, get.z),
+                            TxnBlockAction::kObserve, nullptr, /*count_read=*/true, encode);
+                    } else if (get.with_version) {
+                        encode(get.dims == 3U ? store.GetBlockWithVersion3D(get.x, get.y, get.z)
+                                              : store.GetBlockWithVersion(get.x, get.y));
+                    } else {
+                        encode({.version = std::nullopt, .values = get.dims == 3U
+                            ? store.GetBlock3D(get.x, get.y, get.z) : store.GetBlock(get.x, get.y)});
                     }
                     return reply;
                 },
@@ -2977,9 +2986,9 @@ std::string CommandEngine::ExecuteStatement(
                         CheckStatementCancellation();
                         BlockReadMetadata read;
                         if (table != nullptr) {
-                            const auto coord = BlockCoord(geometry, x, y, z);
-                            if (!txn->read_only) covered.push_back(coord);
-                            read = TxnGetBlock(*txn, *table, store, x, y, z, /*observe=*/false);
+                            const auto key = BlockKey(geometry, x, y, z);
+                            if (!txn->read_only) covered.push_back(key.chunk);
+                            read = TxnGetBlock(*table, store, key);
                         } else if (get.with_version) {
                             read = three_axes ? store.GetBlockWithVersion3D(x, y, z) : store.GetBlockWithVersion(x, y);
                         } else {
@@ -4742,8 +4751,11 @@ SessionTxnTable& CommandEngine::TxnTable(SessionTransaction& txn, const std::str
 Table::Lease CommandEngine::LeaseTxnEntry(const SessionTransaction& txn, const SessionTxnTable& entry) {
     if (entry.unavailable) std::rethrow_exception(entry.unavailable);
     const auto remaining = TxnRemaining(txn);
-    return catalog_->AcquireTxnTable({entry.table, entry.snapshot.get()},
+    auto lease = catalog_->AcquireTxnTable({entry.table, entry.snapshot.get()},
         std::chrono::steady_clock::now() + remaining, StatementStopToken());
+    // A private copy can serve the entire statement without a history read.
+    lease.store().RequireRegisteredTxnSnapshot(*entry.snapshot);
+    return lease;
 }
 
 Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& table) {
@@ -5239,66 +5251,37 @@ void CommandEngine::CaptureTxnTables(SessionState& session, SessionTransaction& 
     }
 }
 
-SessionTxnBlocks& CommandEngine::TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store) {
-    if (!table.blocks) table.blocks = std::make_unique<SessionTxnBlocks>(txn, store, config_);
-    return *table.blocks;
-}
-
-BlockReadMetadata CommandEngine::TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
-    std::int64_t x, std::int64_t y, std::int64_t z, bool observe) {
-    const auto& geometry = store.geometry();
-    const auto key = BlockKey(geometry, x, y, z);
-    if (observe) RequireTxnPointReadRoom(txn, table, key.chunk);
-    const auto read_snapshot = [&] {
-        return geometry.dims() == 3U ? store.GetBlockWithVersion3DAt(*table.snapshot, x, y, z)
-                                     : store.GetBlockWithVersionAt(*table.snapshot, x, y);
-    };
-    if (txn.read_only || table.read_set.contains(key.chunk) || table.writes.contains(key.chunk)) {
-        if (observe && !txn.read_only && !table.read_set.contains(key.chunk))
-            TxnRead(txn, table, store, std::span<const ChunkCoord>(&key.chunk, 1U));
-        if (const auto own = table.writes.find(key.chunk); own != table.writes.end()) {
+BlockReadMetadata CommandEngine::TxnGetBlock(const SessionTxnTable& table, ChunkStore& store, TxnBlockKey key) {
+    if (const auto own = table.writes.find(key.chunk); own != table.writes.end()) {
+        store.RequireRegisteredTxnSnapshot(*table.snapshot);
+        return {.version = std::nullopt, .values = store.BlockInStateAtIndex(own->second, key.index)};
+    }
+    if (table.blocks) {
+        if (const auto* row = table.blocks->deltas.Read(key)) {
             store.RequireRegisteredTxnSnapshot(*table.snapshot);
-            return {.version = std::nullopt, .values = geometry.dims() == 3U
-                ? store.BlockInState3D(own->second, x, y, z) : store.BlockInState(own->second, x, y)};
+            const auto& before = table.blocks->deltas.rows().find(key)->second.before;
+            return {.version = before.written && !table.blocks->writes.contains(key.chunk)
+                        ? std::optional{store.ReportedVersion(before.version)} : std::nullopt,
+                .values = DecodeTxnBlockRow(store.geometry().layout(), *row)};
         }
-        auto read = read_snapshot();
-        if (observe) table.touched = true;
-        return read;
     }
-    if (!observe) {
-        if (table.blocks) {
-            const auto* row = table.blocks->deltas.Read(key);
-            if (row) {
-                store.RequireRegisteredTxnSnapshot(*table.snapshot);
-                const auto& before = table.blocks->deltas.rows().find(key)->second.before;
-                return {.version = before.written && !table.blocks->writes.contains(key.chunk)
-                            ? std::optional{store.ReportedVersion(before.version)} : std::nullopt,
-                    .values = DecodeTxnBlockRow(geometry.layout(), *row)};
-            }
-        }
-        auto read = read_snapshot();
-        if (table.blocks && table.blocks->writes.contains(key.chunk)) read.version.reset();
-        return read;
-    }
-    TxnEditBlock(txn, table, store, key, TxnBlockAction::kObserve);
-    const auto& blocks = *table.blocks;
-    const auto& entry = blocks.deltas.rows().find(key)->second;
-    return {
-        .version = entry.before.written && !blocks.writes.contains(key.chunk)
-            ? std::optional{store.ReportedVersion(entry.before.version)} : std::nullopt,
-        .values = DecodeTxnBlockRow(geometry.layout(), *blocks.deltas.Read(key)),
-    };
+    auto read = store.ReadBlockAtAddress(key.chunk, key.index, true, table.snapshot.get());
+    if (table.blocks && table.blocks->writes.contains(key.chunk)) read.version.reset();
+    return read;
 }
 
 void CommandEngine::TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key,
-    TxnBlockAction action, const std::vector<ColumnAssignment>* assignments, bool count_read) {
+    TxnBlockAction action, const std::vector<ColumnAssignment>* assignments, bool count_read,
+    const std::function<void(const BlockReadMetadata&)>& prepare_reply) {
     const bool observe = action == TxnBlockAction::kObserve;
     count_read = count_read || observe;
     const auto& geometry = store.geometry();
     const auto& layout = geometry.layout();
-    if (table.read_set.contains(key.chunk) || table.writes.contains(key.chunk)) {
-        store.RequireRegisteredTxnSnapshot(*table.snapshot);
-        if (count_read) TxnRead(txn, table, store, std::span<const ChunkCoord>(&key.chunk, 1U));
+    if (count_read) RequireTxnPointReadRoom(txn, table, key.chunk);
+    if (txn.read_only || table.read_set.contains(key.chunk) || table.writes.contains(key.chunk)) {
+        if (prepare_reply) prepare_reply(TxnGetBlock(table, store, key));
+        else store.RequireRegisteredTxnSnapshot(*table.snapshot);
+        if (count_read) TxnRead(txn, table, store, std::span<const ChunkCoord>(&key.chunk, 1U), /*decide=*/observe);
         if (observe) return;
         TxnWrite(txn, table, store, key.chunk, [&](ChunkState& state) {
             if (assignments) store.SetTxnBlockInState(state, key.chunk, key.index, *assignments);
@@ -5306,9 +5289,10 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table
         });
         return;
     }
-    auto& blocks = TxnBlocks(txn, table, store);
+    std::unique_ptr<SessionTxnBlocks> pending;
+    if (!table.blocks) pending = std::make_unique<SessionTxnBlocks>(txn, store, config_);
+    auto& blocks = pending ? *pending : *table.blocks;
     const auto& limits = store.query_limits();
-    if (count_read) RequireTxnPointReadRoom(txn, table, key.chunk);
     if (!observe && !blocks.writes.contains(key.chunk) &&
         TxnWrittenChunkCount(table) >= limits.txn_max_written_chunks)
         throw TxnWrittenChunksError(limits.txn_max_written_chunks);
@@ -5353,7 +5337,12 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table
                     " bytes, more than var_max_chunk_bytes (" + std::to_string(store.var_max_chunk_bytes()) + ")");
         }
         auto edit = blocks.deltas.Prepare(key, before, action, replacement ? &*replacement : nullptr);
-        if (!observe) EnterStatementDecision();
+        if (prepare_reply) {
+            prepare_reply({.version = before.written && !blocks.writes.contains(key.chunk)
+                    ? std::optional{store.ReportedVersion(before.version)} : std::nullopt,
+                .values = DecodeTxnBlockRow(layout, current)});
+        }
+        EnterStatementDecision();
         blocks.deltas.Publish(std::move(edit));
         txn.read_chunks += read_admission.size();
         blocks.reads.merge(read_admission);
@@ -5363,6 +5352,7 @@ void CommandEngine::TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table
             written_chunk->second = next;
             if (new_write) blocks.writes.merge(write_admission);
         }
+        if (pending) table.blocks = std::move(pending);
     };
     try {
         prepare_and_publish();
@@ -5449,7 +5439,7 @@ void CommandEngine::StageTxnChunkBatch(SessionTransaction& txn, SessionTxnTable&
         store.PrepareTxnChunkState(*next, current_vars, current_metadata.get());
         next->written = true;
     }
-    const auto after = managed ? NonVariableStateBytes(*next) : StateBytes(*next);
+    const auto after = managed ? NonVariableStateBytes(*next) : CompactTxnState(*next);
     if (managed) overlay.Resize(after);
     else if (txn.bytes - before + after > config_.txn_max_bytes)
         throw TxnMaxBytesError(txn.bytes - before + after, config_.txn_max_bytes);
@@ -5561,7 +5551,7 @@ void CommandEngine::TxnWrite(
         change(state);
         state.written = state.written || was_written ||
             ChunkPopulated(store.geometry(), state.presence_bitmap, state.chunk_columns.get());
-        const std::size_t after = StateBytes(state);
+        const std::size_t after = CompactTxnState(state);
         if (txn.bytes - before + after > config_.txn_max_bytes) {
             throw TxnMaxBytesError(txn.bytes - before + after, config_.txn_max_bytes);
         }
@@ -5626,18 +5616,18 @@ std::string CommandEngine::BlockWriteWithExpressions(
     // RETURNING reads the returned columns with the block, and its rows
     // are kept until the reply is written (docs/DESIGN-2.0.md E4).
     std::vector<std::size_t> returned;
+    std::vector<std::size_t> distinct;
     std::optional<ReturningRows> rows;
-    bool returned_once = true;
     if (returning != nullptr) {
         returned = ReturnedColumns(layout, *returning);
-        std::vector<std::size_t> distinct = returned;
+        distinct = returned;
         std::sort(distinct.begin(), distinct.end());
-        returned_once = std::adjacent_find(distinct.begin(), distinct.end()) == distinct.end();
-        plan.block_slots.insert(plan.block_slots.end(), returned.begin(), returned.end());
+        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        plan.block_slots.insert(plan.block_slots.end(), distinct.begin(), distinct.end());
         // NEW of a DEFAULT COMMIT_TIME column is the commit time when another
         // value changes: the given columns are read too, to compare.
         if (set != nullptr && returning->new_values &&
-            std::any_of(returned.begin(), returned.end(),
+            std::any_of(distinct.begin(), distinct.end(),
                 [&](std::size_t index) { return layout.schema().columns[index].default_commit_time; })) {
             if (session.transaction != nullptr)
                 throw std::invalid_argument("RETURNING NEW of a DEFAULT COMMIT_TIME column is not used in a "
@@ -5652,8 +5642,9 @@ std::string CommandEngine::BlockWriteWithExpressions(
         plan.block_slots.erase(std::unique(plan.block_slots.begin(), plan.block_slots.end()), plan.block_slots.end());
         plan.reads_chunk = true;
         // Admitted before the write, so a refusal changes nothing.
-        if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, returned));
-        rows.emplace(geometry.dims(), kMaxReturningRows, store.query_limits().max_area_response_bytes,
+        const auto budget = store.query_limits().max_area_response_bytes;
+        if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, returned, false, budget));
+        rows.emplace(geometry.dims(), kMaxReturningRows, budget,
             ReturningPrefix(false, true, std::numeric_limits<std::uint64_t>::max()).size());
     }
     // Single values with IF <expr> are decoded as without it.
@@ -5706,19 +5697,13 @@ std::string CommandEngine::BlockWriteWithExpressions(
         chunk_written = block.written;
         if (!decide_write(block, out)) return false;
         if (!rows || (!returning->new_values && block.values == nullptr)) return true;
-        std::vector<ColumnValue> row;
-        row.reserve(returned.size());
+        // Evaluate each requested slot once. Only the wire projection repeats.
         if (returning->new_values) {
-            // The NEW values are this row's own: moved unless a column is
-            // named twice.
-            auto after = store.BlockAfterSet(block.values, out, returned, block.commit_time_ms);
-            for (const std::size_t index : returned)
-                row.push_back(returned_once ? std::move(after[index]) : after[index]);
+            auto after = store.BlockAfterSet(block.values, out, distinct, block.commit_time_ms);
+            rows->Add(x, y, z, std::move(after), std::move(returned));
         } else {
-            // The OLD values belong to the block read: copied.
-            for (const std::size_t index : returned) row.push_back((*block.values)[index]);
+            rows->AddOld(x, y, z, *block.values, distinct, std::move(returned));
         }
-        rows->Add(x, y, z, std::move(row));
         return true;
     };
     // A refused write with RETURNING answers applied false; the metrics
@@ -5752,12 +5737,13 @@ std::string CommandEngine::BlockWriteWithExpressions(
     if (plan.reads_now) throw std::invalid_argument("NOW() is not used in a transaction's writes; pass the time as a parameter");
     auto& txn = *session.transaction;
     auto& entry = TxnTable(txn, table);
-    const ChunkCoord coord = BlockCoord(geometry, x, y, z);
+    const auto key = BlockKey(geometry, x, y, z);
+    const auto coord = key.chunk;
     RequireTxnMessageRoom(txn, message);
     if (plan.reads_chunk) RequireTxnPointReadRoom(txn, entry, coord);
     // Capture the view before admitting any read dependency. RETURNING can
     // still refuse the row on its byte bound while evaluating the write.
-    auto read = plan.reads_chunk ? TxnGetBlock(txn, entry, store, x, y, z, /*observe=*/false) : BlockReadMetadata{};
+    auto read = plan.reads_chunk ? TxnGetBlock(entry, store, key) : BlockReadMetadata{};
     auto& block = read.values;
     std::vector<ColumnValue> chunk_columns;
     auto version = read.version.value_or(0U);
@@ -5776,7 +5762,6 @@ std::string CommandEngine::BlockWriteWithExpressions(
     const BlockWriteView view{.values = block ? &*block : nullptr, .chunk_columns = chunk_columns, .version = version,
         .written = visible_version.has_value()};
     const bool applied = decide(view, assignments);
-    const auto key = BlockKey(geometry, x, y, z);
     if (plan.reads_chunk_columns) TxnRead(txn, entry, store, std::span<const ChunkCoord>(&coord, 1U));
     if (!applied) {
         if (plan.reads_chunk && !plan.reads_chunk_columns) TxnEditBlock(txn, entry, store, key, TxnBlockAction::kObserve);
@@ -5803,8 +5788,9 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     std::vector<CatalogTxnParticipant> participants;
     for (const auto& [_, table] : txn->tables)
         if (table.touched) participants.push_back({table.table, table.snapshot.get()});
+    const auto remaining = TxnRemaining(*txn);
     if (participants.empty()) return NullReply();
-    const auto leases = catalog_->AcquireTxnTables(participants, TxnRemaining(*txn), StatementStopToken());
+    const auto leases = catalog_->AcquireTxnTables(participants, remaining, StatementStopToken());
     if (txn->writer == nullptr) {
         for (const auto& held : leases)
             (void)held.lease.store().CommitTransaction(*TxnTable(*txn, held.table->name()).snapshot, {}, {});

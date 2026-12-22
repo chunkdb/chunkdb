@@ -241,6 +241,14 @@ void WideNullableSchemaHasAnObtainableCaptureBound() {
     for (std::size_t i = 0U; i < layout.schema().columns.size(); ++i) all.push_back(i);
     assert(BlockReplyCaptureBound(layout, all) <= 2147483648ULL);
     assert(BlockReplyCaptureBound(layout, {}, true) == BlockReplyCaptureBound(layout, all));
+    // A larger configured reply limit keeps the bound obtainable, because one
+    // chunk holds at most kVarMaxChunkBytesLimit of values. Repeats add to it.
+    constexpr std::size_t large_limit = 1024U * 1024U * 1024U;
+    assert(BlockReplyCaptureBound(layout, all, false, large_limit) <= 2147483648ULL);
+    const std::vector<std::size_t> once{1U};
+    const std::vector<std::size_t> repeated(24U, 1U);
+    assert(BlockReplyCaptureBound(layout, repeated, false, large_limit) >=
+        BlockReplyCaptureBound(layout, once, false, large_limit) + 23U * kMaxVariableValueBytes);
 }
 }
 int main() {

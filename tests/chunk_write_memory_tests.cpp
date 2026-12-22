@@ -170,9 +170,10 @@ struct Fixture {
     std::string form;
     std::size_t state_bytes = 0;
 
-    explicit Fixture(chunkdb::EngineConfig config = {}) {
+    explicit Fixture(chunkdb::EngineConfig config = {}, chunkdb::QueryLimits limits = {}) {
         chunkdb::CatalogConfig catalog_config;
         catalog_config.data_dir = dir.path();
+        catalog_config.query_limits = limits;
         catalog = std::make_shared<chunkdb::TableCatalog>(catalog_config);
         config.require_auth = false;
         config.server_version = "test";
@@ -265,6 +266,30 @@ void TestTxnLimitRefusesBeforeDecoding() {
     ExpectReplyStarts(f.Run(f.a, "ROLLBACK"), "+OK");
 }
 
+// A repeated column costs one retained value even when the wire row fits.
+// The continuation has not encoded any of its rows during this measurement.
+void TestRepeatedReturningCapture() {
+    constexpr std::size_t value_bytes = 262144U;
+    Fixture f({}, {.max_area_response_bytes = 32U * value_bytes});
+    ExpectReplyStarts(f.Run(f.a, "CREATE TABLE notes (n u8, v text(262144)) CHUNK 4 x 4"), "+OK");
+    ExpectReplyStarts(f.Run(f.a, "SET BLOCK 0 0 IN notes n=1, v=$1", {std::string(value_bytes, 'x')}), ":");
+    for (const auto* mode : {"OLD", "NEW"}) {
+        std::string statement = std::string("SET BLOCK 0 0 IN notes n=2 RETURNING ") + mode + " v";
+        for (std::size_t i = 1U; i < 16U; ++i) statement += ",v";
+        {
+            std::unique_ptr<chunkdb::ReplyContinuation> reply;
+            const HeapWindow window;
+            assert(f.engine->Execute(f.a, statement + "\r\n", {}, &reply).empty());
+            assert(reply && reply->encoded_size() > 16U * value_bytes);
+            ExpectGrowthBelow("RETURNING with repeated columns", window.PeakGrowth(), 8U * value_bytes);
+        }
+        for (std::size_t i = 16U; i < 32U; ++i) statement += ",v";
+        const HeapWindow window;
+        ExpectReplyStarts(f.Run(f.a, statement), "-ERR OUT_OF_RANGE reason=returning_limit");
+        ExpectGrowthBelow("oversized RETURNING", window.PeakGrowth(), 8U * value_bytes);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -277,6 +302,7 @@ int main() {
     TestSetChunkKeepsWithoutCopy(false);
     TestSetChunkKeepsWithoutCopy(true);
     TestTxnLimitRefusesBeforeDecoding();
+    TestRepeatedReturningCapture();
     return 0;
 #endif
 }

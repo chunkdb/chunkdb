@@ -649,7 +649,6 @@ class CommandEngine {
     // leaving it as it was. Point batches arbitrate cancellation just before publication.
     void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
         std::span<const ChunkCoord> coords, bool decide = false);
-    [[nodiscard]] SessionTxnBlocks& TxnBlocks(SessionTransaction& txn, SessionTxnTable& table, const ChunkStore& store);
     [[nodiscard]] std::optional<ChunkState> TxnBlockOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         TxnOverlayCharge& charge);
     [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
@@ -657,10 +656,12 @@ class CommandEngine {
     [[nodiscard]] std::string GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
         std::span<const std::optional<std::string>> parameters,
         const std::function<void(std::size_t)>* reserve_reply);
-    [[nodiscard]] BlockReadMetadata TxnGetBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
-        std::int64_t x, std::int64_t y, std::int64_t z, bool observe = true);
+    // Read the private view without publishing a dependency.
+    [[nodiscard]] BlockReadMetadata TxnGetBlock(const SessionTxnTable& table, ChunkStore& store, TxnBlockKey key);
+    // GET BLOCK prepares its reply from the pending observation before the decision.
     void TxnEditBlock(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store, TxnBlockKey key, TxnBlockAction action,
-        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false);
+        const std::vector<ColumnAssignment>* assignments = nullptr, bool count_read = false,
+        const std::function<void(const BlockReadMetadata&)>& prepare_reply = {});
     // Throws as TxnWrite would for a change that leaves the chunk's private
     // copy at `after` bytes, before that change is built or the chunk read.
     void RequireTxnRoom(const SessionTransaction& txn, const SessionTxnTable& table,

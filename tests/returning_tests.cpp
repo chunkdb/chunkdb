@@ -417,6 +417,10 @@ void TestResponseBound() {
     const auto version = f.ChunkVersion(0, 0);
     ExpectError(f.Run("DELETE BLOCK 0 0 FROM bank RETURNING coins, name"), "OUT_OF_RANGE");
     ExpectError(f.Run("SET BLOCK 0 0 IN bank coins = coins + 1 IF EXISTS RETURNING OLD coins, name"), "OUT_OF_RANGE");
+    // One copy fits, but every occurrence contributes to the wire size.
+    ExpectError(f.Run("DELETE BLOCK 0 0 FROM bank RETURNING OLD name, name"), "OUT_OF_RANGE reason=returning_limit");
+    ExpectError(f.Run("SET BLOCK 0 0 IN bank name = 'replaced' RETURNING NEW name, name"),
+        "OUT_OF_RANGE reason=returning_limit");
     assert(f.ChunkVersion(0, 0) == version);
     ExpectReply(f.Run("GET BLOCK 0 0 FROM bank COLUMNS coins"), "*1\r\n:10\r\n");
 
@@ -500,6 +504,17 @@ void TestContinuation() {
     ExpectReply(empty->Next(4U), "+*0\r");
     ExpectReply(empty->Next(4U), "\n");
     assert(empty->done());
+
+    // The first row takes 30 bytes, the second takes 21, plus the array header.
+    ReturningRows projected(2U, 3U, 55U, 0U);
+    const std::vector<chunkdb::ColumnValue> block{std::string("abc"), std::uint64_t{5}};
+    const std::vector<std::size_t> slots{0U};
+    projected.AddOld(0, 0, 0, block, slots, {0U, 0U});
+    projected.Add(1, 0, 0, block, {0U});
+    assert(projected.encoded_bytes() == 55U);
+    std::unique_ptr<ReplyContinuation> stream;
+    ExpectReply(std::move(projected).Reply({}, {}, &stream), "");
+    ExpectReply(Drain(*stream, 3U), "*2\r\n*4\r\n:0\r\n:0\r\n$3\r\nabc\r\n$3\r\nabc\r\n*3\r\n:1\r\n:0\r\n$3\r\nabc\r\n");
 }
 
 // Through the engine: the reply is a continuation when the caller writes
@@ -527,6 +542,24 @@ void TestEngineContinuation() {
     ExpectReply(f.Run("GET BLOCK 1 1 FROM bank COLUMNS coins"), "*1\r\n:4\r\n");
 }
 
+// A configured RETURNING ceiling can exceed the fixed GET BLOCK ceiling.
+// Check the reservation before loading a row or allocating a large reply.
+void TestProjectionCredit() {
+    constexpr auto budget = 384U * 1024U * 1024U;
+    Fixture f(chunkdb::QueryLimits{.max_area_response_bytes = budget});
+    ExpectReply(f.Run("CREATE TABLE wide (n u8, v bytes(16777216) NULL) CHUNK 2 x 2"), "+OK\r\n");
+    std::string statement = "SET BLOCK 0 0 IN wide n=1 RETURNING NEW v";
+    for (std::size_t i = 1U; i < 24U; ++i) statement += ",v";
+    std::size_t requested = 0U;
+    const std::function<void(std::size_t)> refuse = [&](std::size_t bytes) {
+        requested = bytes;
+        throw chunkdb::ReplyAdmissionError("reply capture budget is full");
+    };
+    ExpectError(f.engine->Execute(f.session, statement + "\r\n", {}, nullptr, &refuse), "BUSY reason=reply_budget");
+    assert(requested >= budget);
+    ExpectReply(f.Run("GET BLOCK 0 0 FROM wide"), "_\r\n");
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +575,7 @@ int main() {
     TestRowsBounds();
     TestContinuation();
     TestEngineContinuation();
+    TestProjectionCredit();
     TestRepeatedColumn();
     TestNeverWrittenChunk();
     TestRefusalMetrics();

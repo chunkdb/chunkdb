@@ -41,11 +41,13 @@ std::size_t CoordinateBytes(std::int64_t value) {
 }
 
 void AppendRow(std::string& out, std::uint8_t dims, const ReturningRows::Row& row) {
-    Protocol::AppendArrayHeader(out, dims + row.values.size());
+    const auto count = row.projection.empty() ? row.values.size() : row.projection.size();
+    Protocol::AppendArrayHeader(out, dims + count);
     Protocol::AppendInteger(out, row.x);
     Protocol::AppendInteger(out, row.y);
     if (dims == 3U) Protocol::AppendInteger(out, row.z);
-    for (const auto& value : row.values) Protocol::AppendValue(out, value);
+    for (std::size_t i = 0U; i < count; ++i)
+        Protocol::AppendValue(out, row.values[row.projection.empty() ? i : row.projection[i]]);
 }
 
 // Writes `head`, then each row, encoded when the connection reaches it and
@@ -88,7 +90,7 @@ class RowsContinuation final : public ReplyContinuation {
             } else if (next_row_ < rows_.size()) {
                 auto& row = rows_[next_row_++];
                 AppendRow(pending_, dims_, row);
-                std::vector<ColumnValue>{}.swap(row.values);
+                row = {};
             } else {
                 pending_.swap(tail_);
                 stage_ = Stage::kDone;
@@ -120,20 +122,39 @@ ReturningLimitError::ReturningLimitError(std::string_view limit_name, std::size_
 ReturningRows::ReturningRows(std::uint8_t dims, std::size_t max_rows, std::size_t max_bytes, std::size_t framing_bytes)
     : dims_(dims), max_rows_(max_rows), max_bytes_(max_bytes), framing_bytes_(framing_bytes) {}
 
-void ReturningRows::Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values) {
+std::size_t ReturningRows::Measure(std::int64_t x, std::int64_t y, std::int64_t z,
+    const std::vector<ColumnValue>& values, std::span<const std::size_t> projection) const {
     if (rows_.size() >= max_rows_) throw ReturningLimitError("max_returning_rows", max_rows_);
-    std::size_t bytes = HeaderBytes(dims_ + values.size()) + CoordinateBytes(x) + CoordinateBytes(y) +
+    const auto count = projection.empty() ? values.size() : projection.size();
+    std::size_t bytes = HeaderBytes(dims_ + count) + CoordinateBytes(x) + CoordinateBytes(y) +
                         (dims_ == 3U ? CoordinateBytes(z) : 0U);
-    for (const auto& value : values) {
-        const auto value_bytes = ValueBytes(value);
-        if (value_bytes > max_bytes_ - std::min(bytes, max_bytes_)) throw ReturningLimitError("max_response_bytes", max_bytes_);
+    const auto header = HeaderBytes(rows_.size() + 1U);
+    if (framing_bytes_ > max_bytes_ || header > max_bytes_ - framing_bytes_ ||
+        row_bytes_ > max_bytes_ - framing_bytes_ - header)
+        throw ReturningLimitError("max_response_bytes", max_bytes_);
+    const auto remaining = max_bytes_ - framing_bytes_ - header - row_bytes_;
+    if (bytes > remaining) throw ReturningLimitError("max_response_bytes", max_bytes_);
+    for (std::size_t i = 0U; i < count; ++i) {
+        const auto value_bytes = ValueBytes(values.at(projection.empty() ? i : projection[i]));
+        if (value_bytes > remaining - bytes) throw ReturningLimitError("max_response_bytes", max_bytes_);
         bytes += value_bytes;
     }
-    // The whole reply, with the rows array header for one more row.
-    const std::size_t fixed = framing_bytes_ + HeaderBytes(rows_.size() + 1U);
-    if (fixed > max_bytes_ || row_bytes_ > max_bytes_ - fixed || bytes > max_bytes_ - fixed - row_bytes_)
-        throw ReturningLimitError("max_response_bytes", max_bytes_);
-    rows_.push_back(Row{.x = x, .y = y, .z = z, .values = std::move(values)});
+    return bytes;
+}
+
+void ReturningRows::Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values,
+    std::vector<std::size_t> projection) {
+    const auto bytes = Measure(x, y, z, values, projection);
+    rows_.push_back({x, y, z, std::move(values), std::move(projection)});
+    row_bytes_ += bytes;
+}
+
+void ReturningRows::AddOld(std::int64_t x, std::int64_t y, std::int64_t z, const std::vector<ColumnValue>& block,
+    std::span<const std::size_t> slots, std::vector<std::size_t> projection) {
+    const auto bytes = Measure(x, y, z, block, projection);
+    std::vector<ColumnValue> values(block.size());
+    for (const auto index : slots) values[index] = block.at(index);
+    rows_.push_back({x, y, z, std::move(values), std::move(projection)});
     row_bytes_ += bytes;
 }
 
