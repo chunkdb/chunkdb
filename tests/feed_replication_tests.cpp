@@ -454,6 +454,9 @@ void DenseChunkKeepsReplicationHistory(bool watch_ordinary) {
 
 void CompactionWakesWaitingSubscriber() {
     using namespace std::chrono_literals;
+    // The feed thread can still be leaving the hook after it is cleared, so
+    // the hook outlives the fixture that joins this thread.
+    feed_test::Pause pause(FeedTestHook::Point::kBeforeNextWait);
     Fixture f("chunkdb-replication-compaction-wake");
     f.Ok("CREATE TABLE t (n u8) CHUNK 4 x 4");
     auto table = f.catalog->Require("t");
@@ -467,7 +470,6 @@ void CompactionWakesWaitingSubscriber() {
         lease->store().CheckpointForTests(0, 0);
     }
     assert(feed_test::Next(*replica)->kind == FeedEntry::Kind::kCollect);
-    feed_test::Pause pause(FeedTestHook::Point::kBeforeNextWait);
     FeedTestAccess::SetHook(*table, &pause);
     auto waiting = std::async(std::launch::async, [&] { return replica->Next(30s); });
     (void)pause.Wait();
