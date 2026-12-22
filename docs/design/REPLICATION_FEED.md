@@ -1,7 +1,6 @@
 # Replication feed
 
-`WATCH t REPLICATION` streams everything a mirror needs to keep a copy of table `t` identical to the primary: same epoch, revisions, chunk versions, values, tombstones and schema (DESIGN-2.0 F3, #146 box 3).
-[APPLY](REPLICATION_APPLY.md) (box 4) accepts the pushes of this stream or pushes supplied externally. Existing watches keep their documented push shapes. The follower program comes after 2.0.
+`WATCH t REPLICATION` streams everything a mirror needs to keep a copy of table `t` identical to the primary: the same epoch, revisions, chunk versions, values, tombstones and schema. [APPLY](REPLICATION_APPLY.md) accepts every state-changing push of this stream.
 
 ## Statement
 
@@ -11,8 +10,8 @@ HELLO adds feature `replication_watch`.
 The reply is `{epoch, revision}` as for WATCH. AFTER resumes within a continuous interval of replication capture, and a position the live history no longer holds receives `resync` and requires a new baseline.
 A new capture on a primary with existing history uses a fresh clock revision as its lower bound, since an unobserved collection can occur at an otherwise unchanged data revision. Followers start capture at their current revision because their checkpoints keep empty chunks and only APPLY advances their revisions.
 `AFTER epoch 0` continues on a table with no commit and no schema change, whatever its revision: a new table's clock starts at the directory's version floor, so its revision can be above 0 before its first commit.
-With the planned follower restore, the program would start the replication watch before BACKUP to retain the cut, then resume `AFTER epoch cut`. Existing backup and WAL archive restores create a new epoch. See [Resume or rebuild](../REPLICATION.md#resume-or-rebuild).
-Durable gap-free delivery through slots is not part of this box: a mirror that must survive primary restarts without a copy uses a slot when slots accept REPLICATION (later, if needed).
+
+Replication watches do not use slots. Restart loses the live history, and backup and WAL archive restores create a new epoch. See [Resume or rebuild](../REPLICATION.md#resume-or-rebuild).
 
 ## Pushes
 

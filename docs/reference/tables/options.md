@@ -16,8 +16,7 @@
 On a directory where the feature is disabled, an administrator can run `ENABLE FEATURE 'feed_slots'` before creating a follower.
 The checkpoint thresholds, WAL batch threshold, feed budget and slot budget must be positive integers. WITH rejects duplicate option names.
 DESCRIBE lists `max_disk_bytes` only when the table sets it; see [Server flags](../../SERVER_FLAGS.md#disk-space) for when it is checked.
-Unset limits inherit server defaults each time the table opens; explicit table values persist across restarts.
-DESCRIBE reports effective limits; changing another option preserves whether a limit inherits.
-See [Server flags](../../SERVER_FLAGS.md#persisted-table-options) for option defaults and ranges.
+
+Only `feed_buffer_bytes` and `slot_max_bytes` inherit [server defaults](../../SERVER_FLAGS.md#persisted-table-options) on each open when unset. Explicit values persist. DESCRIBE reports the effective limits.
 
 [Table reference index](../TABLES.md)

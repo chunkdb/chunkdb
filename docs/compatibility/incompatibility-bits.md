@@ -1,7 +1,5 @@
 # Incompatibility bits and rollback backups
 
-<!-- Next free incompatibility bit is 0x20000. -->
-
 | Bit mask | Feature | Scope and owned metadata | Rollback backup |
 |---|---|---|---|
 | `0x1` | `feed_slots` | Tables: slots, feed archive, writer identity and collection records. | Before the feature was enabled. |

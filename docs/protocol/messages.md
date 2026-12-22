@@ -1,8 +1,7 @@
 # Messages
 
-`PUBLISH 'channel' message` on SET BLOCK, DELETE BLOCK or SET CHUNK publishes a message in the write's commit; see [Blocks](../reference/blocks/publish.md#publish).
-The reply is the write's usual reply; a write that publishes always commits, even when its data are unchanged.
-Inside a transaction the write stages the message and COMMIT publishes it; a transaction publishes at most one.
-The change of that commit carries the message, see [WATCH](watch-and-durable-slots.md#watch-and-durable-slots), and a slot replays it from retained history.
+SET BLOCK, DELETE BLOCK and SET CHUNK accept [PUBLISH](../reference/blocks/publish.md). An accepted standalone write with PUBLISH commits even if its data are unchanged. A failed condition publishes nothing.
 
-The `messages` feature permits [PUBLISH](#messages) on writes and the `messages` element of change and chunks pushes; `limits.max_message_bytes` bounds a message.
+A transaction can stage one message. COMMIT publishes it and ROLLBACK discards it. [WATCH](watch-and-durable-slots.md) delivers messages with changes, and a slot can replay them from retained history.
+
+The `messages` capability covers PUBLISH and the trailing `messages` field of change and chunks pushes. HELLO reports the per-message limit in `limits.max_message_bytes`.

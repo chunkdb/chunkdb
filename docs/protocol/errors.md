@@ -14,10 +14,8 @@ RESTORE TABLE can report `right=MANAGES USERS or ADMIN on * or (BACKUP and ADMIN
 NO_TABLE also hides tables on which a user has no rights.
 
 TABLE_EXISTS, VERSION_MISMATCH, CONDITION_FAILED and SCHEMA_MISMATCH leave rejected operations unapplied.
-Errors contain a code, structured keys, and optional diagnostic text.
-Keys precede text; percent escapes encode whitespace, `%`, `=`, and non-ASCII bytes in values.
-Every error includes `reason`; additional keys identify versions, options, publication stages, or retry delays.
-Clients classify errors by code and structured keys and preserve unknown keys.
+
+Errors carry a code, structured keys and optional diagnostic text. Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error includes `reason`, which defaults to the lowercase error code. Classify errors by code and structured keys and preserve unknown keys.
 
 | Retry class | Codes | Action |
 | --- | --- | --- |

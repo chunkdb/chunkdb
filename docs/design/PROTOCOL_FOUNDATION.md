@@ -38,13 +38,17 @@ It adds the following fields; the SCRAM intermediate exchange remains unchanged,
 | `not_applied` | Map of ignored requested names to `{reason}`; unknown names use `reason=unknown_option`. |
 | `idle_timeout_ms` | Effective configured idle timeout; current default 60000. |
 | `limits` | Map containing all ten limits below. |
+| `replication` | Map with `role`, `read_only` and, in managed directories, `group`. |
 
-Known options are `client_name` (text, at most 8192 bytes or `--max-line-bytes` when smaller), `statement_timeout_ms` (nonnegative milliseconds; zero disables), and `default_tag` (bytes, maximum 256).
+Known options are `client_name` (UTF-8 text up to 8192 bytes or `--max-line-bytes` when smaller), `statement_timeout_ms` (0–86400000, zero disables the timeout), `default_tag` (up to 256 bytes) and `block_value_lookup` (Boolean, default false).
+
 Names are case-insensitive and normalized to lowercase; duplicate names are `INVALID_ARGUMENT reason=duplicate_option`.
 Invalid known values are `INVALID_ARGUMENT reason=option_value option=<name>`, not authentication failures.
 Unknown options are lexically parsed, accepted and reported as not applied; they never increment authentication-failure counters.
 Parameters in WITH follow the same framing rules as all other parameters, independently of SCRAM's authentication parameter.
-Before authentication HELLO carries at most 12 parameters, enough for `$1` of USER, every known option and eight unknown ones; more receive `PROTOCOL` and close without their frames being read.
+
+Before authentication HELLO carries at most 12 parameters including the SCRAM message. More receive PROTOCOL and close the connection without reading the frames.
+
 Unset session options use server defaults where applicable.
 An explicit TAG on a standalone write or BEGIN overrides `default_tag`, including an empty tag. Inside a transaction, a statement tag must match the tag chosen by BEGIN.
 
@@ -56,7 +60,7 @@ An explicit TAG on a standalone write or BEGIN overrides `default_tag`, includin
 | `txn_max_read_chunks` | Configured statement/commit admission, default 8192. |
 | `max_watches` | Effective server configuration; current default 64. |
 | `max_returning_rows` | 65536, the most rows one RETURNING answers (E4). |
-| `max_expression_nodes` | 256, the ceiling from E1 for the expressions of SET BLOCK and DELETE BLOCK and the WHERE of AGGREGATE and SCAN CHUNKS. |
+| `max_expression_nodes` | 256, the ceiling from E1 for the expressions of SET BLOCK, DELETE BLOCK and area writes and the WHERE of GET AREA, GET BLOCKS, AGGREGATE and SCAN CHUNKS. |
 | `max_message_bytes` | 16384 bytes per published message. |
 | `request_id_window_ms` | Configured time the results of [request IDs](../protocol/request-ids.md) stay known, default 600000. |
 | `request_id_max_bytes` | Configured bytes of those results together, default 67108864. |
@@ -84,13 +88,15 @@ Parsed, resolvable statements retain per-column and aggregate parameter bounds, 
 Parse failures, unknown commands and failures to resolve parameter types drain frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes in aggregate.
 Draining uses bounded scratch storage and checked length arithmetic; it never allocates the advertised frame length.
 After a successful drain the server returns exactly one SYNTAX, UNKNOWN_COMMAND or semantic error and reads the next request.
-An over-bound frame, malformed length/terminator, truncated frame or framing count overflow yields PROTOCOL and closes the connection.
-The essential regression pipelines good request, unparsable request plus frames, good request, and checks all three ordered replies.
+
+A typed frame above its individual limit or a framing error receives PROTOCOL and closes the connection. Exceeding the combined payload bound closes the connection with `INVALID_ARGUMENT reason=statement_parameter_limit`. See [Connection-closing replies](../protocol/connection-closing-replies.md).
 
 ## Errors and outcomes (A4)
 
 The wire form is `-ERR CODE [key=value ...] [free text]\r\n`.
-Keys precede free text; values are whitespace-free UTF-8 with percent escapes for whitespace, `%` and `=`.
+
+Keys precede free text. See [error encoding](../protocol/errors.md) for escaping and the default `reason`.
+
 Clients expose `code`, known typed keys, unknown keys for diagnostics, message and retry class; classification never depends on free text.
 Unknown codes are generic fatal errors; malformed escape sequences remain opaque diagnostic values, rather than changing classification.
 
@@ -107,20 +113,26 @@ Success exits 0; CLI local usage errors use fatal exit 1.
 Known keys include `reason`, `table`, `column`, `current`, `expected`, `actual`, `epoch`, `revision`, `connection_id`, `retry_after_ms`, and `stage`.
 VERSION_MISMATCH and SCHEMA_MISMATCH preserve `current=<version>`; E3's CONDITION_FAILED also carries `current=<version>`.
 Additional expected/actual metadata may supplement those keys, never replace them; migration reuse becomes MIGRATION_MISMATCH, and an attached slot becomes SLOT_BUSY.
-Every existing error call site is audited; CONFLICT must not remain a generic schema/migration/slot code.
-OUTCOME_UNKNOWN replaces the ambiguous INTERNAL prefix and records the failed publication stage; no client retries it automatically.
-SHOW COMMIT and durable ID resolution belong to task 53, so task 51 documents the unresolved outcome without pretending resolution already exists.
+
+OUTCOME_UNKNOWN records the failed publication stage. Inspect recovery state before deciding whether to retry.
+
 CANCELLED/TIMEOUT caused by statement cancellation always mean not applied; after the commit point the statement returns its actual outcome.
 A lost connection after a write was sent is likewise not evidence that the write was unapplied.
 
 ## Read shapes and ordered positions (A6, A7)
 
-DESCRIBE keeps existing fields and adds `epoch`, `revision`, `dims`, and `chunk_columns`; current values are dims 2 and empty chunk columns.
+DESCRIBE includes `epoch`, `revision`, `dims` (2 or 3) and `chunk_columns` (empty if none are defined).
+
 The existing `version` remains the schema version, distinct from the table commit revision.
-A chunk version is its producing commit revision, ordered only within the same table epoch.
+
+A chunk's stored version is its producing commit revision. Ordinary table reads can report a higher [name floor](../protocol/read-metadata.md) after a name change or restore.
+
 DESCRIBE's revision is the completed frontier, never the largest allocated revision or a per-chunk counter.
-Read-only DESCRIBE returns null for revision because its process cannot establish the writer's completed frontier.
-Read-write DESCRIBE returns the numeric frontier from the existing producer registry, without cross-process scanning or write bookkeeping.
+
+DESCRIBE returns null for revision on a read-only server or a fenced table with available metadata.
+
+On a healthy writer DESCRIBE returns the numeric frontier from the existing producer registry, without cross-process scanning or write bookkeeping.
+
 Aborted/reserved revisions become terminal gaps; the frontier may cross them only after they cannot produce a later commit.
 The existing clock-then-producer-bound sampling order must be preserved, including recovery's reserved ceiling; outstanding producers prevent frontier advancement.
 DESCRIBE computes this without creating a feed, archive worker or per-write optional bookkeeping for an unwatched table.
@@ -134,8 +146,9 @@ Manifest-only initialization remains valid, and read-only inspection keeps its u
 | GET BLOCK WITH VERSION | `[chunk_version, row_or_null]`. |
 | GET BLOCK WITH SCHEMA | `[schema_version, row_or_null]`. |
 | GET BLOCK WITH VERSION WITH SCHEMA | `[chunk_version, schema_version, row_or_null]`, regardless of clause order. |
-| GET AREA, none | Existing array of `[cx, cy, form]` entries. |
-| GET AREA WITH SCHEMA | `[schema_version, entries]`. |
+| GET AREA without paging | Array of `[cx, cy, form]` or `[cx, cy, cz, form]` entries. |
+| GET AREA WITH SCHEMA without paging | `[schema_version, entries]`. |
+| GET AREA with LIMIT or AFTER | [Page map](../protocol/area-paging.md), wrapped in `[schema_version, page]` with WITH SCHEMA. |
 
 Row, version and schema metadata are captured under the same table lease and chunk read/snapshot boundary.
 An absent block with a retained committed chunk version still returns that version.
@@ -156,12 +169,14 @@ A naked map would be indistinguishable from an ordinary reply, so it is not the 
 | Kind | Known prefix |
 | --- | --- |
 | WATCH ordinary reply | Map `{epoch, revision}` with the established starting completed position. |
+| WATCH MEMBER reply | Map `{epoch,revision,generation,partitions}`. |
+| `rebalance` | `[rebalance,epoch,revision]` ends a member watch. |
 | `schema` | `[schema, {epoch,revision,schema_version,dims,columns,chunk_columns}]`. |
 | `change` | `[change,epoch,revision,commit_time_ms,user,schema_version,blocks,tag,txn,chunk_changes]`. |
 | `progress` | `[progress,epoch,revision]`. |
 | `resync` | `[resync,epoch,revision,parent_epoch,fork_revision]`. |
 | `chunks` | `[chunks,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn]`. |
-| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn,whole]`. |
+| `catalog` | `[catalog,epoch,revision,commit_time_ms,user,events,txn,whole,marker]`. |
 | `replication` | `[replication,epoch,revision,commit_time_ms,user,schema_version,chunks,tag,txn,txn_tables]`. |
 | `collect` | `[collect,epoch,revision,chunks]`. |
 | `compact` | `[compact,epoch,revision,before]`. |
@@ -172,11 +187,10 @@ Chunk-change entries are `[cx,cy,before,after]` or `[cx,cy,cz,before,after]`; be
 Chunk push entries are `[cx,cy,version,form_or_null]` or `[cx,cy,cz,version,form_or_null]`; null form denotes deletion.
 Block axes retain the existing integer-or-`[chunk,local]` representation when an absolute position exceeds int64; chunk axes are signed int64.
 Catalog events are extensible maps with `kind`, `action`, `name`, `table`, and `data`; irrelevant keys are null and unknown keys are ignored.
-The WATCH CATALOG prefix ends in the boolean `whole` flag. The ninth field is a bulk string marker. The [feed reference](../reference/feed/watch-catalog.md#watch-catalog) defines the marker, event data maps and authorization.
-`txn` is a nullable unsigned u64 directory counter, encoded as an integer or big number under the boundary rule above.
-It has the same type in change, chunks, catalog, repeated-ID and SHOW COMMIT replies.
-Change and chunks pushes send the commit's bulk-byte tag or null in `tag`. Current pushes use null in `txn`.
-Task 53's repeated-ID reply is `{repeated:true,txn,versions}`, and SHOW COMMIT is `{txn,versions,durable}` or null: canonical D5 includes txn.
+
+The [catalog reference](../reference/feed/watch-catalog.md#watch-catalog) defines the marker, event data maps and authorization. [Replication watches](../reference/feed/watch-replication.md) add `checks` and `step` to schema pushes.
+
+`txn` holds the directory transaction ID of a commit that changed several tables and is null for other commits. Change and chunks pushes carry the commit's tag or null and can append a [messages array](../protocol/messages.md). A push with a `txn` also appends `txn_tables`. See [group pushes](REPLICATION_FEED.md#group-pushes).
 
 ## Progress and durable consumer ownership (A8)
 
@@ -184,7 +198,8 @@ Progress advertises the completed frontier when changes were filtered or the tab
 A slot's progress cannot pass its durable frontier; it cannot pass changes that must still be sent to that watch.
 Change, chunks and progress revisions become ACK-eligible only after their entire frames have been written, not after encoding or queueing.
 Clients update their delivered bound only after returning that event to the application; schema/resync/unknown and reserved catalog events do not advance it.
-ACK remains monotonic, in the watch epoch and no greater than the last eligible change, chunks or progress revision.
+
+ACK is monotonic in the watch epoch. The upper bound starts at the accepted WATCH position and advances with fully sent change, chunks and progress pushes. A member ACK must also supply its [generation](../protocol/slot-members.md).
 
 A `chunks` push carries mutations exactly like `change`, so a fully written `chunks` frame delivered to the application is ACK-eligible and starts (or keeps) the deadline of the oldest unacknowledged mutation; progress stays ACK-eligible but never starts or extends the timeout; schema, resync and unknown pushes move nothing.
 
@@ -194,13 +209,16 @@ Column projections persist stable column ids in declared order; equivalent area 
 Channel filters persist distinct names in lexical order.
 A dropped projected column makes the slot lost with reason=schema_filter; it never silently broadens or changes the projection.
 Changing filters requires creating a different slot; IF NOT EXISTS must compare filters rather than silently accept incompatible existing state.
-Task 51 implements these fixed filters, including CHUNKS forms for relevant committed chunks. Task 56 adds lagging-consumer coalescing for ordinary watches and unpartitioned slots. Watches and slots take several areas.
+
+Watches and slots can select several areas. Ordinary watches and unpartitioned slots can coalesce CHUNKS pushes for lagging consumers.
+
 The chunk push prefix is selected by dims and does not depend on the form format.
 
 CREATE SLOT accepts an AREA list, COLUMNS, CHANNEL, NO BEFORE, CHUNKS, OWNER and PARTITIONS, each once in any order after `ON table`.
 OWNER names the user the slot belongs to, by default the user running CREATE SLOT; IF NOT EXISTS with OWNER also requires an existing slot to have that owner, or returns INVALID_ARGUMENT reason=slot_filters.
 PARTITIONS fixes the count at creation. A WATCH SLOT can hold a subset, and ACK advances each partition it holds. See [Slot partitions](SLOT_PARTITIONS.md).
-SHOW SLOTS retains `table`, `name`, `epoch`, `acked`, `retained_bytes` and `lost`, adding the following keys.
+
+SHOW SLOTS includes `table`, `name`, `epoch`, `acked`, `revision`, `lag_revisions`, `retained_bytes`, `lost`, `attached`, `peer`, `last_ack_ms` and the following fields.
 
 | Key | Shape |
 | --- | --- |
@@ -225,11 +243,14 @@ Header flag `0x8` adds the channel list to each slot, as specified in [Storage f
 The filter-format flag never clears after filtering metadata was recorded.
 The owner needs no feature bit; earlier development formats 1 to 3 are refused.
 Schema replacement and startup compare every live projection ID before serving, persisting schema-filter loss for a missing ID.
-Existing lost records map to `retention_limit`: `FeedSlots::Retain` currently persists loss only when retained bytes exceed the slot limit.
+
+A lost record without the schema-filter flag reports `retention_limit`.
+
 `Column::id` is never reused; `RenameColumn` preserves it, while `DropColumn` removes the column from the live schema.
 The listing captures slot filters and the live schema under one table lease so names cannot race a schema replacement.
 
-`WATCH … ACK TIMEOUT ms` requires a slot and a positive interval; omission disables this watch deadline.
+ACK TIMEOUT requires a slot and a positive interval. Member watches require it and cap it at 2147483647 ms. Other slot watches omit it to disable this deadline.
+
 The monotonic clock starts when the first unacknowledged change or chunks frame finishes writing; later mutations do not refresh it.
 ACK removes covered timestamps, making the oldest remaining mutation the new deadline basis; partial writes never start the clock.
 Expiry closes the owning connection with a best-effort TIMEOUT reason=ack_timeout and retains only safely published ACK state.
@@ -263,7 +284,8 @@ Restore publishes a checked clock containing `fork_revision + 1` inside the guar
 The verified cut bounds every restored committed image, WAL record and saved slot; those committed revisions are never lowered.
 An exhausted fork without a representable successor is refused before publication.
 
-An initial exact-fork watch continues when the restored completed cut is proven and all ordinary replay/loss bounds hold.
+An area restore that discards chunk state requires resync even at the exact fork. For a complete restore, an initial exact-fork watch continues when the restored completed cut is proven and all ordinary replay/loss bounds hold.
+
 The unchanged checked successor clock proves that no post-fork token was issued; retained feed or durable slot history can also prove the prefix.
 After a crash or restart, the reopened feed starts its floor and watermark at the persisted clock ceiling minus one (`ChangeFeed::ResumeImpl`).
 That ceiling advances in reservation batches whenever a revision is issued, so chunk files and retained tombstones never extend the floor below it.
@@ -276,19 +298,8 @@ It does not copy `.chunkdb.feed/`'s retained historical WAL/base files into the 
 
 ## Explicit features, recovery and rollback (G7)
 
-The initial named registry is `feed_slots` (incompat bit 1), `migrations` (bit 2), `table_lineage` (new bit 4), `slot_filters` (new bit 8), and `feature_activation` (new bit 16).
-`migrations` and `feature_activation` own directory metadata; `feed_slots`, `table_lineage`, and `slot_filters` own table metadata.
-New table masks derive from registered table-scoped features, not a complement that could inherit unsupported directory bits.
-Lineage and slot-filter records need new ownership bits because an older build already knows bits 1 and 2 but cannot preserve their new metadata.
-`feature_activation` owns the directory activation journal and is directory-scoped; enabling it alone atomically publishes one checked root manifest.
-New data directories enable these baseline features at creation, before serving requests; every new table inherits the directory's table-scoped features.
-Existing directories preserve their recorded bits until `ENABLE FEATURE name`; CREATE SLOT/MIGRATE/restore must not implicitly set a missing bit.
-An operation needing a disabled feature returns INVALID_ARGUMENT reason=feature_disabled feature=<name> before changing state.
-ENABLE requires ADMIN on `*`, is idempotent when enabled, and rejects unknown names with INVALID_ARGUMENT reason=unknown_feature.
-Features are monotonic: dropping the last slot or migration never clears their bits, and no automatic DISABLE operation is provided.
+The [feature registry](../compatibility/incompatibility-bits.md) defines each bit and its owners. Fresh directories enable the [default features](../reference/tables/feature-activation.md). Existing directories keep their recorded bits. Online activation uses `ENABLE FEATURE 'name'` and requires ADMIN on `*`. Features cannot be disabled by removing the last object that uses them.
 
-Other feature activations require `feature_activation` first on an existing directory, or return INVALID_ARGUMENT reason=feature_required feature=feature_activation.
-This explicit prerequisite makes older writers reject the directory before any partial multi-manifest decision can exist.
 Enabling validates the complete directory/table target set before writing anything and excludes concurrent table creation/drop/publication.
 A checked directory activation journal durably records target table identities and feature-bit unions before publishing any replacement manifest.
 Every activation validates the complete table inventory; replay adds the bit only to its registered owners.
@@ -298,30 +309,13 @@ After that decision an incomplete publication returns OUTCOME_UNKNOWN stage=feat
 Each manifest uses the established atomic checked publication and directory-sync rules; no unsynced shortcut or fallback is allowed.
 The journal is cleared only after all affected manifests and directories are durable; replay is idempotent across every publication crash point.
 
-SHOW STATUS requires MONITOR or ADMIN on `*` and returns `{directory,tables,activation_pending}`.
-The directory map is `{enabled,compat,ro_compat,incompat}`; table maps add `name` and appear in the `tables` array.
-`enabled` is `[bulk_feature_name,…]`, containing known feature names.
-The raw masks are checked unsigned u64 values, preserving unsupported bits explicitly.
-Unknown keys and feature names remain extensible; later status fields do not change these prefixes.
+SHOW STATUS requires MONITOR or ADMIN on `*`. Its [reply](../reference/tables/table-statements.md#returns) reports the directory and table feature masks, fences and `activation_pending` under a protected snapshot. Manifest masks occupy unsigned 32-bit fields.
 
-`activation_pending` is a boolean derived from the protected activation journal/state, not inferred from feature masks.
-The status snapshot serializes with feature activation and table create/drop/publication, without adding bookkeeping to ordinary reads.
-An unhealthy serving fence is not bypassed: SHOW STATUS returns the corresponding recovery error if it cannot obtain a truthful protected snapshot.
-This prevents a fabricated `activation_pending=false` after an uncertain journal publication.
-
-Manifest masks currently occupy u32 fields; the wire uses exact unsigned integer values without assuming a JavaScript number width.
-`chunkdb_verify --features` reads the registry, manifests and activation journal without changing them and reports missing/conflicting feature ownership.
-Unknown incompatibility bits reject every open; unknown read-only-compatible bits allow only read-only opens; unknown compatible bits are preserved.
-COMPATIBILITY lists each feature's scope, format ownership, minimum reader/writer and rollback procedure.
-Rollback to a build lacking an enabled incompatibility feature requires an explicitly supported export/rebuild; clearing a bit is never a rollback procedure.
+`chunkdb_verify --data-dir PATH --features` reads the registry, manifests and activation journal without changing them. Unknown incompatibility bits reject every open. Unknown read-only-compatible bits allow only read-only opens. Unknown compatible bits are preserved.
 
 ## Session and lineage handoffs
 
-1. **A2 applied keys.** Session negotiation reports client_name when given, the effective statement_timeout_ms and any active default_tag in `options`.
-   HELLO lists `statement_timeout` and `write_tags` in `features`. A table must enable the `write_tags` storage feature before it accepts a tagged write.
-2. **A9 continuation.** A parent position at/below the fork continues only when its required replay prefix survives, or it is exactly at the fork.
-   Otherwise the consumer receives the lineage-bearing resync and rebuilds; a compatible ancestor does not justify skipping missing changes.
-   Backups retain the state cut without catch-up history.
+The effective timeout and each applied option appear in `options`. See [Transport and greeting](../protocol/transport-and-greeting.md) for negotiation and [Restore and resume](../compatibility/restore-and-resume.md) for continuation across a fork.
 
 ## Invariants and verification plan
 

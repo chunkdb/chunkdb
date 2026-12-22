@@ -19,24 +19,25 @@ DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [
 - `COLUMNS`: returned columns, in your requested order; omitting it uses schema order.
 - `WITH VERSION`: include the containing chunk's committed version with the row.
 - `WITH SCHEMA`: include the table's schema version with the row.
-- `column = expression`: values to change, each a value, a `$n` parameter or an [expression](../expressions/expressions.md) such as `coins + $1`; unspecified columns of an existing block retain their values.
+- Assign a literal, `$n` parameter or [expression](../expressions/expressions.md) to each named column. Omitted columns of an existing block retain their values except for [commit-time stamps](../tables/commit-time.md).
 - `IF VERSION`: update only when the containing chunk still has this version, an integer or a `$n` u64 parameter; another block's change can invalidate it.
 - `IF condition`: write only when the [condition](../expressions/expressions.md) holds for the block as it is ([conditions](../../cql/conditions.md#conditions)); it is false when it is unknown (NULL).
 - IF VERSION and IF condition exclude each other; `IF version = 3` tests a column named `version`.
 - `RETURNING`: return the block with the write; `NEW`, SET's default, is the block after the write, and `OLD`, DELETE's default and only form, the block before it.
-- RETURNING `*` returns every column in schema order, a list the named columns in your order; OLD or NEW right after RETURNING is the keyword, so `RETURNING NEW old` returns a column named `old`.
+- RETURNING `*` returns every block column in schema order. A column list preserves your order. OLD and NEW immediately after RETURNING are keywords, so `RETURNING NEW old` returns a column named `old`.
 - `PUBLISH`: publish a message in the write's commit, see [Publish](publish.md#publish); `channel` is 1 to 63 bytes of `[a-z_][a-z0-9_.]*`, `message` a text or bytes value or a `$n` parameter.
 - `TAG $n` supplies the commit's [write tag](../../protocol/write-tags.md#write-tags) as a parameter of 0 to 256 bytes.
 - `ID $n` lets you send the write again safely: a repeat returns the first revision without writing. See [Request IDs](../../protocol/request-ids.md).
 
 ## Returns
 
-- GET: one `column = value` line per column, or `NULL` when the block is absent.
+- GET BLOCK returns a row or null. The CLI prints `column = value` lines or `NULL`. [Point-list GET BLOCKS](point-list-reads.md) returns one entry per point in request order.
 - SET and DELETE return the containing chunk's version after the statement. An unchanged write can return the existing version. Deleting from a never-written chunk returns zero if there is no PUBLISH.
 - SET and DELETE with RETURNING: `applied`, `version` and `rows`, described below.
 - Transaction writes without RETURNING encode null. The CLI shell prints `(applies at COMMIT)`.
 
-WITH VERSION returns `[chunk_version, row_or_null]`; WITH SCHEMA returns `[schema_version, row_or_null]`.
+For GET BLOCK, WITH VERSION returns `[chunk_version, row_or_null]` and WITH SCHEMA returns `[schema_version, row_or_null]`.
+
 Combining them returns `[chunk_version, schema_version, row_or_null]` in either clause order.
 The metadata describes the returned row, including transaction snapshot reads.
 Transaction-private modified chunks have null versions until COMMIT.
@@ -47,7 +48,9 @@ Never-written chunks and chunks forgotten by [tombstone compaction](../chunks/to
 The schema version is present even when the row is absent.
 
 With RETURNING, `applied` is false when IF VERSION or the IF condition refuses the write, which then changes nothing and returns no rows.
-`version` is the chunk's version after the write, or its current version when refused. A refusal on a never-written chunk returns null. An applied no-op deletion from a never-written chunk returns zero. Inside a transaction it is the version in the transaction's view, null for a chunk the transaction wrote.
+
+`version` is the chunk's version after the write, or its current version when refused. A refusal on a never-written chunk returns null. Inside a transaction it is the version in the transaction's view, null for a chunk the transaction wrote.
+
 Each row is `[x, y, values...]`, with `z` after `y` in a three-dimensional table.
 An OLD row exists only for a block present before the write; a NEW row holds the values a GET BLOCK reads after the write, including the defaults of a new block.
 A NEW row holds a [DEFAULT COMMIT_TIME](../tables/commit-time.md#commit-time) column as the write stamps it; inside a transaction, where that time is known only at COMMIT, RETURNING NEW of such a column is refused with INVALID_ARGUMENT.
@@ -64,7 +67,9 @@ A chunk's version in an ordinary table is its producing commit revision or the t
 A follower reports the primary's producing revision.
 SWAP TABLES, ALTER TABLE ... RENAME TO or RESTORE TABLE can invalidate earlier versions even if the statement fails, so read the chunk again before retrying a conditional write.
 Compare revisions only within the same table epoch, obtained from DESCRIBE.
-IF VERSION still compares for equality; another chunk's write does not change this chunk's version.
+
+IF VERSION compares for equality outside transactions. Inside a transaction use an IF condition on the block.
+
 In a GET BLOCK WITH VERSION reply, the version element is null when no chunk version is retained. Use `IF NOT EXISTS` to test block absence.
 
 A condition and computed values read the block with the write, so no other write comes between; see [Expressions in writes](../expressions/expressions.md#in-writes).

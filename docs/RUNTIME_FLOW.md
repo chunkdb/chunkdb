@@ -16,10 +16,10 @@ A table's chunk geometry determines which blocks belong together.
 ## Writes
 
 - Values and conditional versions are checked before changing data.
-- SET BLOCK changes the named columns; other values of an existing block remain.
+- SET BLOCK changes the named columns and can stamp [commit-time columns](reference/tables/commit-time.md). Other values of an existing block remain.
 - A full SET CHUNK form replaces both column domains. COLUMNS replaces presence and the selected block columns while preserving chunk metadata and unselected values of continuing blocks. META changes the named chunk columns while preserving blocks. Form writes reject a mismatched schema version.
 - A version is an equality token for the whole chunk, including changes to other blocks.
-- Ordinary write durability follows the table's configured mode.
+- SET CHUNK BLOCKS applies a list of edits to distinct blocks in one chunk. Ordinary write durability follows the table's configured mode.
 
 ## Metadata and streams
 

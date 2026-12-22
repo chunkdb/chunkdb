@@ -5,7 +5,7 @@ The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/example
 
 ## Collect changes
 
-Create the slot before the writes you need to keep:
+Create the slot before the writes you need to keep. The example uses a fresh data directory and the first administrator `admin`.
 
 ```cql docs-check session=main
 CREATE TABLE journal_demo (kind u8) CHUNK 2 x 2
@@ -34,11 +34,11 @@ change revision 2 time_ms <time-ms> user admin
   block 1 0: (absent) -> {kind = 2}
 ```
 
-The CLI acknowledges after printing, so a collector uses a client API instead.
-For each change, it writes the epoch, revision, schema version, `time_ms`, user, blocks and chunk metadata rows to its store in one write, waits for the store's own sync, such as `fsync` of an append-only file, and only then sends ACK for that revision.
-The revision is the ordering key; `time_ms` comes from the server clock and can move backward.
-It also stores each schema event with its version, columns and chunk columns; schema events need no ACK.
-A slot with AREA also needs progress acknowledged; store the progress position before you acknowledge it.
+Use an unfiltered slot in the default change format to retain individual commits. The CLI acknowledges after printing. A collector should use a client API and ACK only after its own store has synced the entry.
+
+Store the epoch, revision, schema version, `commit_time_ms` (printed as `time_ms`), user, block changes, chunk metadata changes, tag and any messages together. Order entries by revision within an epoch. The server clock can move backward.
+
+Save each schema event with its version and both sets of columns. Schema events require no ACK. Save progress before acknowledging it, after applying all preceding changes.
 
 ## Take a base snapshot
 
@@ -75,9 +75,11 @@ Before publishing, confirm that the slot still belongs to the snapshot epoch. If
 2. Replay the journal entries of that epoch after the snapshot's revision in order up to the target revision. Treat chunks absent from the snapshot as empty at that revision.
 
 Each entry holds the values of its blocks after the change, where an absent value deletes the block, and each changed chunk metadata row after the change.
-A slot with CHUNKS delivers each changed chunk's whole form instead; applying it replaces the chunk, and a null form deletes it.
-To rebuild a commit time, replay in revision order and stop before the first entry whose `time_ms` is later, without sorting entries by `time_ms`.
-A schema change converts every stored block and chunk metadata row, but the journal holds only the rows written after it.
+
+[CHUNKS](reference/feed/chunks-pushes.md) replaces each listed chunk with its form or removes it on null. A lagging unpartitioned watch can merge several commits, losing the intermediate states a timelapse needs.
+
+Choose a target revision for an exact replay boundary. A timestamp alone cannot identify one. Schema changes can affect existing rows without a corresponding row change in the feed.
+
 A replay stops at the first entry with a schema version above its snapshot's, so take a new base snapshot after each schema change; targets between the change and that snapshot's position cannot be rebuilt.
 Keep the journal as segments, files that each start after a base snapshot or after the previous segment.
 A timelapse is one replay: load a snapshot, replay the following segments in order, and render a frame each time the replay passes the next revision or time step; at a schema change it continues from the next snapshot.
@@ -93,12 +95,14 @@ chunkdb discards acknowledged changes, so the application owns the history: take
 
 ACK persistence is asynchronous, so after a crash the slot can deliver changes the store already holds.
 Make store writes idempotent by `epoch:revision`, and skip a change at or below the last stored revision of that epoch, and a schema event whose version is already stored, because a resumed watch describes the schema again.
-On start, read the last stored change and resume after it with `WATCH journal_demo SLOT 'journal' AFTER epoch revision`, so a crash between the store's sync and ACK neither loses nor repeats an entry.
+
+Resume with `WATCH journal_demo SLOT 'journal' AFTER epoch revision` using the last durably stored position. If the slot's saved ACK is ahead of the journal, rebuild the baseline.
+
 Remove an incomplete last entry; it was never acknowledged, so the slot delivers it again.
 
 - `resync`: the history after your position is unavailable, for example after the table was recreated; start a new segment from a base snapshot.
 - `SLOT_LOST`: the collector fell behind, or a projected column was dropped (`reason=schema_filter`); follow Retention.
 - `SLOT_BUSY`: another collector, or the connection of the crashed one, holds the slot; stop it or watch with TAKEOVER.
-- `NO_TABLE`: the table was dropped or your user lost READ on it.
+- `NO_TABLE` can mean a dropped table or loss of READ access.
 
 See [Change feed](CHANGE_FEED.md), [Resume a consumer](FEED_RESUME.md), and [Feed statements](reference/FEED.md).

@@ -21,8 +21,6 @@ The CREATE SLOT and DROP SLOT epoch guard uses the existing 16-byte table epoch.
 
 Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore, SWAP TABLES, or quarantine and never with `0x1`; the projection count is nonzero exactly with `0x4`.
 
-<!-- Next free slot header flag is 0x10 (0x8 for watch_channel). -->
-
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
 Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.
 Header flag `0x4` is the partition format; it requires `slot_partitions` and stays set once written.

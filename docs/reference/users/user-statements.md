@@ -19,7 +19,9 @@ setting := max_connections = n | statements_per_sec = n
 ```
 
 The CLI accepts PASSWORD in place of VERIFIER and prompts twice unless you provide `--new-password-file`.
-VERIFIER accepts a quoted value or a binary client parameter.
+
+VERIFIER accepts a quoted value or a binary client parameter. CREATE USER accepts MANAGES USERS and REQUIRE CHANNEL BINDING once each, in either order after the verifier.
+
 VERIFIER makes the verifier the user's only one.
 ADD VERIFIER gives the user a second verifier, and the user logs in with either password; see [Rotate a password](../../USERS.md#rotate-a-password).
 The added verifier must use the salt and iteration count of the user's verifier, and a user has at most two.
@@ -30,7 +32,9 @@ Both limits default to zero, which disables them. `max_connections` is an unsign
 Lowering `max_connections` leaves existing connections open and refuses new logins until their count falls below the limit.
 A rolling one-second statement window retains unexpired admissions when a rate limit is lowered.
 The server allocates statement history as a user spends credits. If it cannot grow that history, the statement receives `BUSY reason=user_admission_memory` before execution and uses no credit.
-CANCEL, KILL and ROLLBACK remain available when the statement limit is reached.
+
+CANCEL, KILL CONNECTION and ROLLBACK remain available when the statement limit is reached.
+
 Limit refusals return `RATE_LIMITED` with `reason=max_connections` for login or `reason=statements_per_sec` for statements, and `retry_after_ms`. A statement refused at admission leaves its transaction unchanged.
 Dropping and recreating a user does not transfer the old user's authenticated sessions to the new identity.
 A login still between HELLO and AUTH when the user gets a new verifier, gets REQUIRE CHANNEL BINDING for an unbound login, or is dropped fails with AUTH_FAILED.
@@ -57,7 +61,7 @@ See [Protocol](../../protocol/transport-and-greeting.md) for authentication enco
 ## Returns
 
 - CREATE, ALTER, DROP, GRANT, and REVOKE: `OK`.
-- SHOW USERS returns records in user-name order. Each has `name`, `manages_users`, `requires_channel_binding`, `verifiers`, `grants`, and `server_rights`, in that order. `verifiers` is 1 or 2, `grants` maps exact names, `prefix*` and `*` to rights in name order, and `server_rights` lists held rights in MONITOR, BACKUP, REPLICATION order.
+- SHOW USERS returns records in user-name order. Each has `name`, `manages_users`, `requires_channel_binding`, `verifiers`, `grants`, and `server_rights`, in that order. `verifiers` is 1 or 2, `grants` maps exact names, `prefix*` and `*` to rights in name order, and `server_rights` lists held rights in MONITOR, BACKUP, REPLICATION order. The reply omits both LIMIT settings.
 
 ## Notes
 
@@ -72,7 +76,6 @@ Dropping a table removes its table-specific grants, while prefix and wildcard gr
 
 ## Limits
 
-Verifiers use SCRAM-SHA-256 with 4096 through 1000000 iterations and a salt of at least 16 bytes.
-See [Users and rights](../../USERS.md) for bootstrap and statement permissions.
+The [verifier limits](#arguments) apply to both passwords. For login failure limits and address bans, see [Server flags](../../SERVER_FLAGS.md#connection-and-authentication).
 
 [User and grant reference index](../USER_STATEMENTS.md)

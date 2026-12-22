@@ -60,7 +60,7 @@ edit:
 
 - GET CHUNK returns a binary form. The CLI summarizes version, schema version, commit time and presence. `--blocks` adds individual values.
 - Unwritten chunk: `NULL`, with no version token.
-- SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
+- SET CHUNK returns the destination version outside a transaction and null for a staged write. The input's version and time do not select the committed identity.
 - [Area writes and SET CHUNKS](area-writes.md) return counts of changed chunks and blocks, the new versions and any requested rows. Each statement commits as a unit.
 - GET AREA and GET BLOCKS with TO return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
@@ -71,14 +71,13 @@ edit:
 - With WHERE or BLOCKS, continue AFTER the returned `after` while `more` is true, since a page may return no rows.
 - In other scans, continue AFTER the last returned coordinate while `more` is true.
 - On a server started with `--read-only`, `position` is null.
-- Pass the first page's `epoch` and `position` to WATCH AFTER to follow later changes; see [Resume a consumer](../../FEED_RESUME.md).
+- On a writer, use the first page's `epoch` and `position` in `WATCH table AFTER epoch revision` to follow later changes. See [Resume a consumer](../../FEED_RESUME.md).
 - COMPACT TOMBSTONES: the retained-deletion floor after completion.
 - SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, `present_blocks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, `feed_bytes`, nullable `wal_archive_bytes`, and `wal_archive_state`.
 
 ## Notes
 
 SET CHUNK with a full form replaces both column domains, including text and bytes.
-With the server's default relaxed checkpoint scheduling, a write waits before changing its chunk when queued checkpoint work has reached four times the update or WAL threshold. During publication of a populated checkpoint with the chunk lock released, only updates and WAL bytes newer than its image count toward the limit. Writes can continue through the WAL while backup is waiting for or holds checkpoint admission. Checkpoints for tables with durable feed slots or WAL archiving keep the chunk lock during publication. See [write acknowledgements](../../durability/write-acknowledgements.md).
 A projected write replaces presence and selected block columns while preserving metadata.
 Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
 Absent positions lose all block values.
@@ -90,7 +89,7 @@ An active transaction keeps its earlier snapshot within the [Transactions](../..
 Reading an unwritten chunk leaves it unwritten.
 
 Plain area reads and scan pages do not share a snapshot.
-Use [Transactions](../../TRANSACTIONS.md) when you need a consistent view of one table.
-Reads on a fenced table can still load a cold chunk if the cache can make room. Eviction leaves dirty batches and unresolved WALs in memory until orderly close or recovery.
+
+Use [BEGIN READ ONLY](../../TRANSACTIONS.md#read-only-transactions) for one snapshot across tables and scan pages. SCAN CHUNKS in that snapshot excludes SINCE.
 
 [Chunk and area reference index](../CHUNKS.md)

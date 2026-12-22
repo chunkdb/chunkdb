@@ -12,6 +12,6 @@
 | OUTCOME_UNKNOWN stage=migration_completion | Publishing or completing the migration decision failed, so the outcome is unknown. | Restart the writer to recover, then retry the same name and text. |
 | OUT_OF_RANGE | The ledger exceeds 16384 records or 16777216 bytes. | Stop adding new migration names. |
 | PERMISSION_DENIED | You lack the inner statement's rights, or the name is recorded for a change outside your rights. | Request access, or use another name. |
-| SYNTAX | A recognized inner statement is disallowed, uses parameters or ALTER TABLE ... RENAME TO, or the step list has a trailing semicolon or more than 64 steps. | Use an allowed statement and put semicolons only between steps. |
+| SYNTAX | A step uses an unknown or disallowed statement, parameters, IF EPOCH or ALTER TABLE ... RENAME TO, or the step list has a trailing semicolon or more than 64 steps. | Use an allowed statement and put semicolons only between steps. |
 
 [Migration reference index](../MIGRATIONS.md)

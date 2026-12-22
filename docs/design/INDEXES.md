@@ -10,10 +10,12 @@ Chunk state stays the only source of truth: an index is derived data, every inde
 `CREATE INDEX [IF NOT EXISTS] name ON t (column [PREFIX n])` and `DROP INDEX [IF EXISTS] name ON t` need ADMIN on the table.
 An administrator with ADMIN on `*` enables `secondary_indexes` for the directory before creating an index.
 An index covers one block column. A fixed-width key is at most 256 bytes. Text and bytes columns require `PREFIX n` with `1 <= n <= 256`. A table holds at most 16 indexes, each named by a unique lowercase identifier of at most 63 bytes.
-DESCRIBE and WATCH CATALOG show committed definitions as `indexes: [{name, column, prefix, state}]`. The prefix is an integer for text and bytes and null for fixed-width columns. Committed entries show state `ready`. DESCRIBE also shows an active build with state `building` and chunk counts. HELLO advertises `secondary_indexes`.
+
+DESCRIBE and WATCH CATALOG show committed definitions as `indexes: [{name, column, prefix, state}]`. The prefix is an integer for text and bytes and null for fixed-width columns. Committed entries show state `ready`. Outside transactions DESCRIBE also shows an active build with state `building`, `chunks_done` and `chunks_total`. HELLO advertises `secondary_indexes`.
 
 The value lookup is `GET BLOCKS FROM t WHERE condition [COLUMNS ...] [LIMIT n] [AFTER 'cursor'] [ALLOW SCAN]`.
-It returns rows `[x, y(, z), values...]` of present blocks. The rectangular form keeps its existing chunk forms and coordinate pagination.
+
+It returns `{rows, more, after}` with one `[x, y(, z), values...]` row per matching block on the page. The rectangular form keeps its existing chunk forms and coordinate pagination.
 
 ## Index selection
 

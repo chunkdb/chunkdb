@@ -2,30 +2,24 @@
 
 In chunkdb 2.0, a durable acknowledgement means the change survives a process crash or power loss on the writer's storage. The filesystem and device must honor the required sync and atomic publication operations. Keep a verified [backup](BACKUP.md) for storage loss or damage.
 
-New single-process `fsync-wal` primary tables use the shared durability log by default when WAL archiving is off. `--no-shared-durability-log` selects native WAL for new tables. Ordinary opens use the feature recorded in the table manifest. A marked synced table acknowledges an ordinary write after its complete redo group is synced, including groups that overwrite previously synced zeros. Writer startup recognizes unused zero padding, discards an interrupted terminal group, restores missing native frames and discards unmatched tentative native frames before serving. Maintenance retires a segment after a native WAL barrier makes its effects independently durable and a synced cut records that proof. This can run below the configured segment target when the table reaches its sampled disk limit. Both backup forms sync their native file copies. A directory backup preserves the feature with a materialized cut that restore rebinds to the new epoch. A stream backup encodes the same cut as native WAL for the existing stream readers. See [What success means](durability/write-acknowledgements.md) and the [shared log format](storage-format/shared-durability-log.md).
+Ordinary writes in `relaxed` mode can be lost after acknowledgement. Run [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged writes durable. A successful write COMMIT is durable in every mode. [Earlier relaxed inputs](durability/transaction-inputs.md) retain their own durability requirements.
 
-ALTER TABLE and MIGRATE refuse to set an existing marked table to `relaxed`. A migration unit that creates a table selects its WAL path from the final table options. If startup encounters a stored mark with `relaxed` durability, it fences the table before opening it.
+New single-process `fsync-wal` primary tables use the [shared durability log](storage-format/shared-durability-log.md) by default when WAL archiving is off. `--no-shared-durability-log` selects native WAL for new tables. Existing tables keep their recorded path. A marked table requires synced durability and acknowledges ordinary writes only after the redo group is synced. See [What success means](durability/write-acknowledgements.md).
 
-A shared-log rotation can retry with a header-only successor when preparation of the private padding reports exhausted space or filesystem quota. The successor and active cut must still be synced before appends switch segments, and the existing native WAL barrier and durable retirement cut still precede deletion. A failed feature activation can discard empty preparations only when the activation decision is confirmed absent. [Shared durability log](storage-format/shared-durability-log.md#settled-prefix-and-segment-rotation)
+The server runs due relaxed checkpoints on maintenance workers by default. A write rejected before a mutation because of a failed checkpoint applies nothing.
 
-Offline genesis conversion recovers each marked table, completes native WAL barriers and durably checkpoints every live chunk. It syncs retained WALs in native form and closes the shared writer before recording its conversion decision. The native manifest and its directory are durable before the shared log can be removed. The decision remains through the durable removal, so another conversion invocation can resume after an interruption. [Native WAL conversion format](storage-format/shared-durability-log.md#native-wal-conversion)
+[Secondary indexes](durability/secondary-indexes.md) follow the chunk write's decision. A multi-chunk COMMIT or APPLY publishes all its index replacements together. After a crash, the writer resolves the data first and then repairs indexes.
 
-The server runs due relaxed checkpoints on maintenance workers by default. Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
+Cross-table COMMIT syncs all member WALs before one directory decision. Before that decision, recovery discards every member. After it, recovery verifies the complete group and finishes installing it before opening tables. Missing committed data stops startup. See [Transaction inputs and writes](durability/transaction-inputs.md).
 
-[Secondary indexes](durability/secondary-indexes.md) follow the chunk write's decision. A multi-chunk COMMIT or APPLY publishes all its index replacements together. Checkpoints sync the index runs and manifests before replacing a chunk's replay base. After a crash, the writer resolves the data first and repairs indexes from checkpoint images, retained deletions and surviving WAL.
-
-To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
-
-Cross-table COMMIT syncs all member WALs before one directory decision. Before that decision recovery discards every member. After it, recovery verifies the complete group and finishes installing it before opening tables. Missing committed data stops startup. [Transaction inputs and writes](durability/transaction-inputs.md)
-
-The internal commit-group planner distinguishes an incomplete relaxed observation from damage or loss required by certified durability. [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
+To save a [backup stream](durability/backup-and-name-changes.md), receive the terminator, validate the container and sync both the file and its parent directory.
 
 ## Contents
 
 - <a name="what-success-means"></a>[What success means](durability/write-acknowledgements.md)
 - [Message durability](durability/messages.md)
 - [Write tag durability](durability/write-tags.md)
-- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md) · [Commit-group recovery discovery](durability/transaction-inputs.md#commit-group-recovery-discovery) · [Retained-ID ownership](durability/transaction-inputs.md#retained-id-ownership) · [Joined recovery evidence](durability/transaction-inputs.md#joined-recovery-evidence) · [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
+- <a name="transaction-inputs-and-writes"></a>[Transaction inputs and writes](durability/transaction-inputs.md)
 - <a name="slot-member-handoffs"></a>[Slot member handoffs](durability/slot-handoffs.md)
 - [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)

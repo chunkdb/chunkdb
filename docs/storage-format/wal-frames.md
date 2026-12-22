@@ -16,8 +16,6 @@ Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.
 Archives apply them without an extra user change.
 
-<!-- Next free WAL record type is 6. -->
-
 | Type | Record body |
 |---|---|
 | 1 SPAN | `offset:u32` followed by at least one state byte |
@@ -44,6 +42,5 @@ Backward schema order or an unknown future version is damage.
 Translation preserves presence, adds defaults/NULL/zero for added columns in present blocks, drops removed columns, and uses the history's conversion for changed types.
 Clamp selects the nearest representable value; default uses DEFAULT, otherwise NULL or zero/empty; truncate retains leading bits/bytes and stops text at a UTF-8 boundary.
 The final variable state must obey the VARS presence, type, ordering, UTF-8, and size rules.
-
 
 See [WAL metadata TLVs](wal-tlvs.md) for the frame’s metadata area.

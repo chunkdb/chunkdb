@@ -1,13 +1,11 @@
 # Replication apply
 
-`APPLY $1` accepts commit, schema, collection, compaction and progress pushes for follower tables. `APPLY GROUP` commits the chunks of one source commit, on one follower or on every follower of a cross-table transaction, and `APPLY CATALOG $1` sets up the catalog (DESIGN-2.0 F3, #146 box 4).
-The [feed reference](../reference/feed/apply.md#apply) describes the implemented push format.
-[Replication feed](REPLICATION_FEED.md) describes the `WATCH t REPLICATION` sender (box 3).
-The two-table mirror tests cover the table, group and catalog paths. The follower program comes after 2.0.
+`APPLY $1` accepts commit, schema, collection, compaction and progress pushes from [WATCH t REPLICATION](REPLICATION_FEED.md) for follower tables. `APPLY GROUP` commits the chunks of one source commit, on one follower or on every follower of a cross-table transaction. `APPLY CATALOG $1` reconciles follower tables. See the [feed reference](../reference/feed/apply.md#apply) for the wire format.
 
 ## Follower tables
 
-A follower's store id is the primary's epoch, so DESCRIBE, GET CHUNK, SCAN CHUNKS and WATCH on the follower answer with the primary's epoch, revisions and versions.
+A follower's store ID is the primary's epoch. DESCRIBE, SCAN CHUNKS and WATCH report that epoch. GET CHUNK returns the chunk's version in its form.
+
 Follower reads use stored producing revisions even when the primary reports a local name floor as its conditional-write token.
 One data directory holds at most one table of an epoch, including tables that are fenced.
 `CREATE TABLE f (...) WITH follower = 'epoch'` creates an empty follower at revision 0 for a primary with no commits or schema changes.
@@ -81,8 +79,7 @@ A `collect` push runs the primary's empty-chunk checkpoint on the follower. The 
 A `compact` push runs COMPACT TOMBSTONES with the push's effective bound under exclusive table admission.
 Neither stores its revision: after a restart the position returns to the last commit or schema revision, and the source sends the event again. Both are idempotent.
 On the follower each event enters the table's own feeds at the source revision, so a mirror of the follower receives the bytes the source sent.
-Planned `RESTORE TABLE t FROM 'backup' AS f FOLLOWER` would seed a follower at the backup cut with the primary's epoch, lineage, chunks, versions, tombstones and schema history, with slots left out.
-That restore mode will also require the `feed_slots` table feature.
+RESTORE TABLE creates an independent primary with a new epoch. There is no follower restore mode.
 
 ### Cross-table APPLY GROUP
 
@@ -104,7 +101,9 @@ Table entries only:
 - An `alter` naming a new epoch can represent a drop and create combined into one refresh. An `alter` of a matching epoch leaves schema and options in place. The table stream owns schema changes.
 
 Users, grants, slots and indexes stay local. Replay leaves local grants on their existing names and ignores the reserved legacy name `catalog`.
-A follower made from a whole-catalog `create` is empty. A populated table whose replication watch requires a resync needs the planned follower backup seed.
+
+A follower made from a whole-catalog `create` is empty. A populated table whose replication watch requires resync needs a new baseline before replay can continue.
+
 The `snapshot` marker authorizes the receiver to reconcile table topology, including dropping followers whose epochs the snapshot omits. The current wire format pairs it with a true `whole` flag. Slot records may be temporarily absent. The sender uses `incomplete` for uncertain table topology and combines overlapping deltas after the in-flight decisions settle. Bootstrap and resync still require a single snapshot push within the receiver's frame and RESP value limits. Bounded snapshot parts remain follow-up work.
 Before modifying names, the receiver checks geometry and equal-version column and CHECK descriptors at matching epochs. It refuses occupied filesystem destinations that the replay plan does not vacate.
 The applied catalog position, epoch and revision, is stored in `data_dir/chunkdb.follow` by atomic replace with file and directory sync after the entries are applied. Topology admission excludes concurrent local name changes through publication. An exclusive writer syncs the parent directory on first loading an existing position after restart or after an error following replacement. A crash before publication leaves the earlier position and the completed operations can be replayed by matching names and epochs.

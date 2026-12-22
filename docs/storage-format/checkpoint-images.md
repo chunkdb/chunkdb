@@ -15,8 +15,6 @@ A directory entry is `type:u16, flags:u16, stored_size:u32, raw_size:u32, raw_cr
 Only flag bit 0 is defined: the body uses zrle; an uncompressed body has equal stored/raw sizes.
 Types are strictly ascending, with no duplicates:
 
-<!-- Next free image section type is 6. -->
-
 | Type | Section | Raw body |
 |---|---|---|
 | 1 | PAYLOAD, required | fixed payload of the stored schema |

@@ -2,14 +2,12 @@
 
 TLVs fill their declared area exactly; each known type appears at most once:
 
-<!-- Next free WAL TLV type is 8 (7 for TXN). -->
-
 | Type | TLV body |
 |---|---|
 | 1 TAG | nonempty opaque bytes |
 | 2 SCHEMA | schema version `u64`; absent means version 1 |
 | 3 USER | nonempty writer-identity bytes, requiring the feed-slots feature; absent for anonymous writes |
-| 4 GROUP | reserved for commit groups: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal. Serving replay refuses GROUP frames, including in a table with `commit_groups`. |
+| 4 GROUP | commit group membership: nonzero 16-byte group identity, `u64` member count, `u64` member ordinal. An interrupted cross-table commit is resolved before its tables open, and serving replay refuses any GROUP frame left. |
 | 5 MESSAGE | channel length `u8` (1–63), the channel (`[a-z_][a-z0-9_.]*`), then 0–16384 message bytes, requiring the `messages` feature; never in a collection frame |
 | 6 WRITE_TAG | 0–256 opaque bytes, requiring the `write_tags` feature in the table manifest; forbidden in a collection frame |
 | 7 TXN | transaction ID `u64` (nonzero), table count `u16` (1–512), then per table its 16-byte epoch, name length `u8` and name, requiring the `commit_groups` feature; forbidden in a collection frame |

@@ -1,6 +1,6 @@
 # Connection administration
 
-- `id` is the unsigned 64-bit identifier from SHOW CONNECTIONS or HELLO. It is scoped to the server process.
+Use `id` from SHOW CONNECTIONS or `connection_id` from HELLO as the unsigned 64-bit argument to CANCEL or KILL CONNECTION. The identifier is local to this server process.
 
 ## Returns
 
@@ -10,7 +10,6 @@
 
 ## Notes
 
-Connection identifiers are exact unsigned integers scoped to the server process.
 A user may list and control connections of the same live user incarnation; ADMIN on `*` permits access to all connections, and MONITOR lists all connections without controlling them.
 Dropping and recreating a user does not grant the replacement user access to the previous user's connections.
 An empty user or statement is null in SHOW CONNECTIONS, and `statement` contains only the statement verb.
@@ -25,9 +24,6 @@ When KILL wins before the decision on a queued or running statement, the target 
 Self-KILL returns its reply before closing the connection.
 These statements also run inside an open or aborted transaction and on a read-only server.
 
-Between requests, a parked connection releases its line and ordinary reply reservations. An incomplete request or a stalled reply holds its applicable reservation until it can proceed or its [transport deadline](../../protocol/deadlines.md) closes the connection.
-Closely spaced requests can reuse the worker that sent the previous reply, including over TLS. With spare workers, a recently active plain connection can wait on its worker for up to 16 ms from the start of the reply write. Queued work can make the worker give up the connection sooner. Quiet connections return to the shared I/O owner.
-When a parked plain TCP connection sends a complete request, the shared I/O owner can pass it directly to an available statement worker.
-The server can greet new connections while all statement workers are busy. The shared I/O owner handles partial request bodies and continues replies that wait for the client to read. BACKUP STREAM returns its statement worker after preparing the copy.
+The server can greet new connections while statement workers are busy. Incomplete requests and stalled replies release their reservations when they complete or reach a [transport deadline](../../protocol/deadlines.md).
 
 [Server reference index](../SERVER.md)

@@ -20,7 +20,9 @@ two unsigned limit fields and the unknown-user secret; see [storage format](../s
 Earlier development formats are refused before permission changes or bookkeeping,
 including in a standalone UserRegistry. There is no users feature bit or catalog ownership link.
 Existing sessions consult current rights on each statement, so changes take effect without reconnecting.
-Every change of the users wakes the feed, and open watches recheck READ on their table from a published view of the rights, without the registry lock.
+
+Open watches recheck current access when user records change. Table watches need READ and, for another user's slot, ADMIN on `*`. Catalog and replication watches check their respective server rights.
+
 Each user has an in-memory incarnation, assigned at creation or load; a session whose user was dropped, or dropped and created again, has no user and closes.
 Rights form READ < WRITE < ADMIN; wildcard and prefix grants cover future tables, and a user gets the highest of its exact, prefix and wildcard grants.
 A user without prefix grants is checked with two map lookups per statement; prefix grants add a walk over the user's prefixes that sort at or before the table name.

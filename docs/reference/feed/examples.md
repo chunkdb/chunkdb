@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `feed_demo`; use a server where that table does not exist.
+Run the examples as `admin` on a fresh server to reproduce the slot owner and starting revision.
 
 ```cql docs-check session=main
 CREATE TABLE feed_demo (kind u8) CHUNK 2 x 2

@@ -7,7 +7,7 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Write in `relaxed` | The change is applied in memory. A process crash can lose changes still in a WAL batch. Power loss can also lose written but unsynced changes. |
 | Write in `fsync-wal` | Before success, a changed ordinary write is covered by a synced redo group on a table with `shared_durability_log`, or by the native WAL and required directory entries on other tables. A conditional write syncs its native WAL frame and any new directory entry. |
 | Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
-| Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
+| Transaction COMMIT | All changed chunks in all its tables commit together, durably, in every mode. Separate writes have separate outcomes. |
 | Write or COMMIT with an [ID](../protocol/request-ids.md) | The change and its ID are durable together in every mode. |
 | [Area writes and SET CHUNKS](../reference/chunks/area-writes.md) | Outside a transaction each statement durably commits all its changed chunks together in every mode, including `relaxed`. |
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |

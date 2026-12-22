@@ -56,9 +56,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | PERMISSION_DENIED | You lack REPLICATION. |
 | SCHEMA_MISMATCH | The push or a form has another schema version than the follower. |
 
-A refused push changes nothing.
-Retry a commit after a confirmed rollback using the same push.
-After OUTCOME_UNKNOWN, recover the table or restart before retrying.
+A validation failure leaves the follower unchanged. Retry a confirmed rollback with the same push. After OUTCOME_UNKNOWN or a fence, recover the table or restart the writer and check its position before retrying.
 
 ## APPLY GROUP
 

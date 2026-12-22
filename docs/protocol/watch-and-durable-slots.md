@@ -42,7 +42,9 @@ On a catalog, slot, or replication watch, WATCH AREA returns INVALID_ARGUMENT an
 Lines sent after WATCH before its reply are read by the stream the same way.
 UNWATCH replies OK after the last push, then ordinary statements resume. An ordinary subscription is removed and its configured linger policy takes effect before OK.
 On a plain TCP connection, a client can end its write side after sending UNWATCH and keep reading the queued pushes and OK.
-ACK has no success reply and cannot exceed the last fully sent change, progress push or accepted start position.
+
+ACK has no success reply. The accepted start position is eligible immediately. A fully sent `change`, `chunks` or `progress` push can raise the bound.
+
 Schema and resync pushes never advance its bound.
 Slot progress cannot pass the durable frontier or changes not yet queued ahead of it.
 
@@ -66,10 +68,13 @@ Every nonnull form retains that chunk's producing version and time, which can pr
 Each `chunk_changes` row contains the active chunk coordinates followed by complete before and after metadata rows.
 A null metadata before row means no prior written identity, or NO BEFORE was requested. NO BEFORE encodes both block and metadata before positions as null.
 Block projections preserve all metadata columns; empty metadata domains emit no metadata-change rows.
-CHUNKS pushes that carry a tag or a `txn` are delivered individually, including when the watch is lagging.
+
+CHUNKS pushes with a tag, a message or a `txn` are delivered individually, including when the watch is lagging.
 
 A slot permits one watch per partition; a slot created without PARTITIONS has one, and `WATCH ... SLOT 's' PARTITION p, ...` holds some partitions of a partitioned slot, see [partitions](../reference/feed/partitions.md#partitions).
-A watch asking for a partition another watch holds receives SLOT_BUSY, and a lost slot receives SLOT_LOST.
+
+A conflicting manual claim receives SLOT_BUSY unless an authorized [takeover](slot-takeover.md) succeeds. Attaching to a lost slot returns SLOT_LOST.
+
 Manual slot watches release their claim before the terminal reply or connection closure for lost access, an ACK timeout, or an output deadline, so a new WATCH can claim it immediately.
 A slot belongs to its owner; another user needs ADMIN on `*` to watch it, see [feed statements](../reference/feed/watch-and-slot-statements.md#arguments).
 
@@ -79,7 +84,7 @@ The `slot_partitions` feature advertises CREATE SLOT PARTITIONS, WATCH SLOT PART
 
 The `watch_channel` feature permits `CHANNEL` in WATCH and CREATE SLOT and adds `channels` to slot filter maps.
 
-SLOT_BUSY identifies an attached requested partition or a takeover in progress. SLOT_LOST identifies unavailable retained history, a dropped projected column or a slot removed during a watch.
+SLOT_BUSY also reports [member group conflicts](slot-members.md). SLOT_LOST identifies unavailable retained history, a dropped projected column or a slot removed during a watch.
 
 `schema_filter` identifies a lost stable-ID projection, and `retention_limit` identifies retained-history overflow.
 SLOT_LOST reports these values in `reason` when opening a watch or in `slot_reason` when ending an open watch with a known loss cause.

@@ -99,4 +99,4 @@ Keep majorities of both rosters reachable during the transition. Removing a lead
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. During a committed joint change, both `voters` and `incoming_voters` are populated. Use `commit_term` for pinned catch-up before election admission. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`. Managed servers report `bootstrap_required` or `bootstrapped`, the write and election fences and the voter roster, which is empty before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. During a committed joint change, both `voters` and `incoming_voters` are populated. Use `commit_term` for pinned catch-up before election admission. [All fields and error reasons](../../protocol/replication-group.md)

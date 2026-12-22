@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `block_demo`; use a server where that table does not exist.
+Use a fresh data directory to reproduce the versions shown for `block_demo`.
 
 ```cql docs-check session=main
 CREATE TABLE block_demo (kind u8, name text(16) NULL) CHUNK 2 x 2

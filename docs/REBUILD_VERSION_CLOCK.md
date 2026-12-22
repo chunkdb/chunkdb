@@ -1,10 +1,8 @@
 # Rebuild a lost version clock
 
-Each table keeps its revision clock in `tables/<name>/chunkdb.version` and `tables/<name>/.chunkdb.initialized`.
-The server refuses to open a table whose clock is missing, malformed or the wrong size, or whose marker is invalid, so it never gives out a revision twice; the error names `chunkdb_admin rebuild-version-clock`.
-The server accepts both files missing on a table that holds no data, and rewrites a lost marker beside a valid clock at startup.
-Fix any permission, disk, or directory traversal error before rebuilding. The rebuild needs a readable clock if one exists and a readable table inventory to determine the highest stored revision.
-Restore a consistent [backup](BACKUP.md) when you have one; rebuild the clock when no backup holds the lost files.
+A writer refuses an invalid `tables/<name>/chunkdb.version` clock or `.chunkdb.initialized` marker, and a missing clock beside an existing marker. A valid clock can recreate a missing marker. With both files missing, initialization requires a complete startup inventory showing no chunk artifacts.
+
+Restore a consistent [backup](BACKUP.md) if possible. Before rebuilding, resolve permission, disk and traversal errors. The tool needs a readable table inventory and access to each existing clock.
 
 ## Docker
 
@@ -37,7 +35,7 @@ The next write of a rebuilt table gets a revision at or above its printed next r
 
 ## What the rebuild does
 
-- It takes the writer lock, so it refuses while a server has the directory open.
+- It needs the exclusive writer lock on a standalone directory. It refuses managed replication directories and any table with `shared_durability_log` before replacing clocks.
 - It runs the `chunkdb_verify` checks on authoritative table records and writes their findings to standard error. Secondary index runs are derived from those records.
 - It reads the highest revision of chunk images, WALs, archived WALs and their bases, coordinate files, transaction intents, slot positions and the restore lineage.
 - Damage other than a missing or malformed clock or initialized marker refuses the whole directory, and no file changes.
