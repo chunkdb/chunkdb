@@ -1530,8 +1530,9 @@ class ChunkStore {
     [[nodiscard]] std::optional<ArchiveSeal> SealForArchive(std::optional<ArchiveSeal> sampled);
     // Hard-links every archived segment and its base descriptor not staged
     // yet into `directory`, syncs it, then lets slot retention remove what is
-    // staged. Returns how many segments it staged.
-    std::size_t StageForArchive(const std::filesystem::path& directory);
+    // staged. Returns how many segments it staged. `before_links` runs once
+    // `directory` exists and before the first link of a new segment.
+    std::size_t StageForArchive(const std::filesystem::path& directory, const std::function<void()>& before_links);
 
     // What a WAL barrier still has to sync (see unsynced_files_).
     struct UnsyncedArtifacts {

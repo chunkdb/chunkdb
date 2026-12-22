@@ -180,9 +180,11 @@ struct WalStreamInfo {
 
 // Validate every whole frame in a measured WAL without retaining the file
 // or constructing chunk state. Empty WALs have zero first/last revisions.
+// checked_bytes receives the validated header and whole frames in file order.
 [[nodiscard]] WalStreamInfo InspectWalStream(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void()>& read_checkpoint = {});
+    const std::function<void()>& read_checkpoint = {},
+    const std::function<void(std::span<const std::uint8_t>)>& checked_bytes = {});
 // Same validation, with a borrowed frame for each validated revision.
 [[nodiscard]] WalStreamInfo VisitWalStream(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,

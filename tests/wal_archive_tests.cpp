@@ -816,6 +816,57 @@ void MixedExactSealChecksDeletionFloor() {
     assert(error.find("tombstone compaction boundary differs") != std::string::npos);
 }
 
+void ArchiveRejectsDamagedSegment() {
+    RevisionArchiveFixture fixture;
+    (void)fixture.catalog.BackupTo(fixture.backup, {});
+    Write(*fixture.table, 0, 0, 2U);
+    fixture.table->Acquire()->store().CheckpointForTests(0, 0);
+    const auto feed = fixture.data / "tables/default" / kFeedArchiveDirName;
+    const auto segments = Files(feed, ".wal");
+    assert(segments.size() == 1U);
+    const auto name = segments.front().filename();
+    const auto directory = WalArchiveTableDirName(fixture.table->store_id());
+    const auto staged = fixture.data / kWalArchiveStagingName / directory / name;
+    const auto original = LoadFile(segments.front());
+    auto damaged = original;
+    damaged.at(damaged.size() - kWalFrameTrailerSize - 1U) ^= 1U;
+    AtomicWrite(segments.front(), damaged, true, true);
+    const auto prior = Records(fixture.archive, fixture.directory);
+    const auto rejected = [&] {
+        Throws([&] { fixture.catalog.RunArchivePass(); });
+        const auto error = fixture.catalog.ArchiveStatus()->error;
+        assert(error && error->find(name.string()) != std::string::npos);
+        assert(Records(fixture.archive, fixture.directory) == prior);
+        assert(!std::filesystem::exists(fixture.archive / directory / name));
+    };
+    rejected();
+    assert(LoadFile(staged) == damaged);
+    // Retry a staged segment with a valid frame followed by an incomplete tail.
+    auto extended = original;
+    extended.push_back(0U);
+    AtomicWrite(staged, extended, true, true);
+    rejected();
+    // Intact frames and checksums still need to belong to this epoch, chunk and range.
+    const auto manifest = *ReadStoreManifest(fixture.data / "tables/default");
+    AtomicWrite(staged, RewriteWalStoreId(original, {0, 0}, manifest.store_id, NewStoreId(), manifest.features, 2U), true, true);
+    rejected();
+    auto misplaced = original;
+    const auto header = BuildWalHeader({1, 0}, manifest.store_id, manifest.features);
+    std::copy(header.begin(), header.end(), misplaced.begin());
+    AtomicWrite(staged, misplaced, true, true);
+    rejected();
+    const auto previous = Files(fixture.archive / directory, ".wal");
+    assert(previous.size() == 1U && previous.front().filename() != name);
+    AtomicWrite(staged, LoadFile(previous.front()), true, true);
+    rejected();
+    AtomicWrite(staged, original, true, true);
+    fixture.catalog.RunArchivePass();
+    const auto latest = Completed(*fixture.table);
+    assert(RestoreArchiveRevision(fixture.backup, fixture.root / "restored", fixture.archive, latest).revision == latest);
+    TableCatalog restored(Config(fixture.root / "restored"));
+    assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == Bits(2U));
+}
+
 void ArchiveRequiresPinnedReplayImage() {
     RevisionArchiveFixture fixture;
     Write(*fixture.table, 0, 0, 2U);
@@ -2352,6 +2403,95 @@ void CancelStalledArchiveCommand() {
     AtomicWrite(ready, {1U}, true, true);
 }
 
+void CommandArchiveRejectsChangedSegment() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-changed-command");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", copies = root / "copies";
+    const auto change = root / "change", stop_seal = root / "stop-seal";
+    auto config = Config(data);
+    config.wal_archive.interval = std::chrono::hours(24);
+    config.wal_archive.command = "case '%f' in *.wal) if test -f '" + change.string() +
+        "'; then printf x >> \"%p\"; fi;; */seal.*) if test -f '" + stop_seal.string() +
+        "'; then exit 1; fi;; esac; " + CopyArchiveCommand(copies);
+    TableCatalog catalog(config);
+    AwaitFirstPass(catalog);
+    WalArchiveTestAccess::Stop(catalog);
+    const auto table = CreateDefault(catalog);
+    const auto directory = ReadDataDirManifest(data)->data_dir_id;
+    const auto prior = Records(copies, directory);
+    Write(*table, 0, 0, 1U);
+    table->Acquire()->store().CheckpointForTests(0, 0);
+    const auto original = LoadFile(Files(data / "tables/default" / kFeedArchiveDirName, ".wal").at(0));
+    const auto staging = data / kWalArchiveStagingName;
+    AtomicWrite(change, {1U}, true, true);
+    Throws([&] { catalog.RunArchivePass(); });
+    assert(Records(copies, directory) == prior && Records(staging, directory).empty());
+    const auto wal = Files(staging / WalArchiveTableDirName(table->store_id()), ".wal").at(0);
+    const auto changed = LoadFile(wal);
+    assert(changed.size() == original.size() + 1U);
+    std::filesystem::remove(change);
+    AtomicWrite(wal, original, true, true);
+    // The next pass must also enforce the digest frozen in an outstanding seal.
+    AtomicWrite(stop_seal, {1U}, true, true);
+    Throws([&] { catalog.RunArchivePass(); });
+    assert(Records(staging, directory).size() == 1U);
+    std::filesystem::remove(stop_seal);
+    const auto replaced = RewriteWalStoreId(original, {}, table->store_id(), NewStoreId(), table->Acquire()->store().features());
+    assert(replaced != original && Crc32(replaced) == Crc32(original));
+    AtomicWrite(wal, replaced, true, true);
+    Throws([&] { catalog.RunArchivePass(); });
+    assert(Records(copies, directory) == prior && Records(staging, directory).size() == 1U);
+    assert(LoadFile(copies / WalArchiveTableDirName(table->store_id()) / wal.filename()) == original);
+    std::filesystem::rename(wal, root / "withheld.wal");
+    Throws([&] { catalog.RunArchivePass(); });
+    assert(Records(copies, directory) == prior && Records(staging, directory).size() == 1U);
+    AtomicWrite(wal, original, true, true);
+    catalog.RunArchivePass();
+    std::ostringstream findings;
+    assert(VerifyWalArchive(copies, findings).errors == 0U);
+}
+
+void CommandArchiveChecksDroppedTableSegments() {
+    // An activated feature keeps the schema version but changes the manifest.
+    for (const bool activate : {false, true}) {
+        test::ScopedTempDir temporary("chunkdb-wal-archive-dropped-command");
+        const auto root = std::filesystem::canonical(temporary.path());
+        const auto data = root / "data", copies = root / "copies", stop_seal = root / "stop-seal";
+        auto config = Config(data);
+        if (activate) {
+            { TableCatalog created(config); }
+            auto legacy = *ReadDataDirManifest(data);
+            legacy.features.incompat &= ~kFeatureWriteTags;
+            AtomicWrite(DataDirManifestPath(data), SerializeDataDirManifest(legacy), true, true);
+        }
+        config.wal_archive.interval = std::chrono::hours(24);
+        config.wal_archive.command = "case '%f' in */seal.*) if test -f '" + stop_seal.string() +
+            "'; then exit 1; fi;; esac; " + CopyArchiveCommand(copies);
+        TableCatalog catalog(config);
+        AwaitFirstPass(catalog);
+        WalArchiveTestAccess::Stop(catalog);
+        const auto table = CreateDefault(catalog);
+        const auto directory = ReadDataDirManifest(data)->data_dir_id;
+        const auto name = WalArchiveTableDirName(table->store_id());
+        const auto staging = data / kWalArchiveStagingName;
+        AtomicWrite(stop_seal, {1U}, true, true);
+        Write(*table, 0, 0, 1U);
+        Throws([&] { catalog.RunArchivePass(); });
+        assert(Records(staging, directory).size() == 1U && Files(staging / name, ".manifest").size() == 1U);
+        if (activate) assert(catalog.EnableFeature("write_tags"));
+        // The outstanding seal lists the manifest but not this segment.
+        Write(*table, 0, 0, 2U);
+        Throws([&] { catalog.RunArchivePass(); });
+        assert(Files(staging / name, ".wal").size() == 2U);
+        assert(Files(staging / name, ".manifest").size() == (activate ? 2U : 1U));
+        catalog.Drop("default");
+        std::filesystem::remove(stop_seal);
+        catalog.RunArchivePass();
+        assert(!catalog.ArchiveStatus()->error && !std::filesystem::exists(staging / name));
+        assert(Files(copies / name, ".wal").size() == 2U);
+    }
+}
+
 void CommandArchive() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-command");
     const auto root = std::filesystem::canonical(temporary.path());
@@ -2430,6 +2570,8 @@ int main() {
     SlotsKeepTheirSegments();
 #ifndef _WIN32
     CommandArchive();
+    CommandArchiveRejectsChangedSegment();
+    CommandArchiveChecksDroppedTableSegments();
     CancelStalledArchiveCommand();
 #endif
     ArchiveSessionCompatibility();
@@ -2437,6 +2579,7 @@ int main() {
     RestoreChainSelection();
     RestoreLegacyArchiveSealWithoutPinnedImages();
     MixedExactSealChecksDeletionFloor();
+    ArchiveRejectsDamagedSegment();
     ArchiveRequiresPinnedReplayImage();
     ArchiveCaptureSerializesCatalogChanges();
     RestoreRevisionSelection();
