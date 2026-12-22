@@ -902,8 +902,10 @@ void ACollectionSharesItsSyncs() {
     Session s(group.catalogs[0]);
     constexpr std::size_t kChunks = 96U;
     const auto until = std::to_string(4U * kChunks - 1U);
-    ExpectPart(group.Write(0U, 1U, s, "SET AREA 0 0 TO " + until + " 0 IN words n = 1"), "chunks");
-    ExpectPart(group.Write(0U, 1U, s, "DELETE AREA 0 0 TO " + until + " 0 FROM words"), "chunks");
+    for (std::size_t i = 0U; i < kChunks; ++i)
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK " + std::to_string(4U * i) + " 0 IN words n = 1"));
+    ExpectPart(group.Write(0U, 1U, s, "DELETE AREA 0 0 TO " + until + " 0 FROM words"),
+        "$6\r\nchunks\r\n:" + std::to_string(kChunks) + "\r\n");
     group.Writes(0U).MakeAppliedDurable();
     std::atomic<std::size_t> syncs{0U};
     SetFileSyncObserverForTests([&](const std::filesystem::path&) { ++syncs; });
