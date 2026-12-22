@@ -70,7 +70,8 @@ struct Server {
     explicit Server(const std::filesystem::path& dir, std::chrono::milliseconds expiry_interval = {})
         : Server(Config(dir, expiry_interval)) {}
     explicit Server(CatalogConfig config)
-        : catalog(std::make_shared<TableCatalog>(std::move(config))), engine({.require_auth = false}, catalog) {
+        : catalog(std::make_shared<TableCatalog>(std::move(config))),
+          engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog) {
         Expect(Run("HELLO 3"), "%");
     }
     std::string Run(const std::string& statement) { return engine.Execute(session, statement); }
