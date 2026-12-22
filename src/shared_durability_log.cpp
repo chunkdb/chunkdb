@@ -432,8 +432,8 @@ bool HasIntactFrame(SharedFileHandle& input, std::uint64_t at, std::uint64_t siz
     return ReadLe32(trailer, 0U) == checksum;
 }
 
-// A checked view of one WAL, backed by its native bytes and the log. Only
-// ranges that require repair are patched. The same view is used by verify.
+// A checked view of one WAL, backed by its native bytes and the log.
+// Verification patches differences. Writer recovery reapplies all redo.
 class RecoveryWal final : public std::istream {
   public:
     struct Patch {
@@ -528,7 +528,8 @@ class RecoveryWal final : public std::istream {
 
 std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
     const Geometry& geometry, const StoreId& epoch, FeatureFlags features, const ChunkCoord& coord,
-    const ChunkRedo& redo, std::uint64_t settled_revision, std::optional<std::uint64_t> rollback_cut) {
+    const ChunkRedo& redo, std::uint64_t settled_revision, std::optional<std::uint64_t> rollback_cut,
+    bool rewrite_redo) {
     const auto path = ChunkWalPath(table, geometry, coord);
     RequireNoPathLinks(table, path.lexically_relative(table));
     auto wal = std::make_unique<RecoveryWal>(path);
@@ -546,16 +547,19 @@ std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
     }
 
     if (!redo.frames.empty() && redo.frames.front().wal_at == header_size) {
-        const auto native_header = bytes.native
+        auto native_header = bytes.native
             ? bytes.native->ReadAt(0U, static_cast<std::size_t>(std::min<std::uint64_t>(header_size, bytes.native_bytes)))
             : std::vector<std::uint8_t>{};
         if (native_header.size() == header_size &&
             ReadLe32(native_header, header_size - kChecksumBytes) == Crc32(native_header.data(), header_size - kChecksumBytes)) {
             ValidateWalHeader(native_header, coord, epoch, features, geometry.dims());
+            if (rewrite_redo) bytes.header = std::move(native_header);
         } else {
             if (!IsInterruptedWalCreation(native_header, coord, epoch, geometry.dims()))
                 BadLog(path, "damaged native WAL header");
             bytes.header = BuildWalHeader(coord, epoch, features, geometry.dims());
+        }
+        if (!bytes.header.empty()) {
             bytes.patches.push_back({0U, header_size, 0U});
             bytes.extent = std::max<std::uint64_t>(bytes.extent, header_size);
         }
@@ -566,11 +570,14 @@ std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
         if (entry.wal_at > bytes.extent) BadLog(path, "missing native WAL prefix for redo");
         frame.resize(static_cast<std::size_t>(entry.end - entry.wal_at));
         ReadExact(**entry.segment, entry.log_at, frame, path);
-        if (bytes.native && entry.end <= bytes.native_bytes && FrameMatches(*bytes.native, entry.wal_at, frame, path))
-            continue;
-        if (bytes.native && entry.wal_at < bytes.native_bytes &&
-            HasIntactFrame(*bytes.native, entry.wal_at, bytes.native_bytes, path))
+        // A failed writeback can leave matching bytes in clean cache pages.
+        // Dirty them again from the checked log before retiring its prefix.
+        if (bytes.native && entry.end <= bytes.native_bytes && FrameMatches(*bytes.native, entry.wal_at, frame, path)) {
+            if (!rewrite_redo) continue;
+        } else if (bytes.native && entry.wal_at < bytes.native_bytes &&
+            HasIntactFrame(*bytes.native, entry.wal_at, bytes.native_bytes, path)) {
             BadLog(path, "different intact native WAL frame at the required redo boundary");
+        }
         bytes.patches.push_back({entry.wal_at, entry.end, entry.log_at, entry.segment});
         bytes.extent = std::max(bytes.extent, entry.end);
     }
@@ -586,7 +593,6 @@ std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
                 if (flags != kWalFrameSharedDurability || revision != redo.frames[matched_redo].revision)
                     BadLog(path, "checked WAL frame differs from its redo identity");
                 ++matched_redo;
-                wal->sync_native_prefix = true;
             } else if (flags == kWalFrameSharedDurability &&
                 revision > std::max(settled_revision, redo.covered_revision)) {
                 tentative_tail = at;
@@ -631,25 +637,26 @@ void RepairWal(const std::filesystem::path& table, RecoveryWal& wal) {
         }, true, true, nullptr, nullptr, false);
     } else {
         bytes.native.reset();
-        std::fstream output(path, std::ios::in | std::ios::out | std::ios::binary);
-        if (!output) BadLog(path, "cannot open native WAL for range repair");
-        for (const auto& patch : bytes.patches) {
-            output.seekp(static_cast<std::streamoff>(patch.at));
-            WriteRanges(bytes, patch.at, patch.end, [&](auto range) {
-                output.write(reinterpret_cast<const char*>(range.data()), static_cast<std::streamsize>(range.size()));
-                if (!output) BadLog(path, "cannot write native WAL repair range");
-            });
-            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SHARED_REDO_RANGE_ONCE")) {
-                output.flush();
-                ExitAbruptly(86);
+        RewriteAndSyncFile(path, [&] {
+            std::fstream output(path, std::ios::in | std::ios::out | std::ios::binary);
+            if (!output) BadLog(path, "cannot open native WAL for range repair");
+            for (const auto& patch : bytes.patches) {
+                output.seekp(static_cast<std::streamoff>(patch.at));
+                WriteRanges(bytes, patch.at, patch.end, [&](auto range) {
+                    output.write(reinterpret_cast<const char*>(range.data()), static_cast<std::streamsize>(range.size()));
+                    if (!output) BadLog(path, "cannot write native WAL repair range");
+                });
+                if (patch.at != 0U && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CRASH_SHARED_REDO_RANGE_ONCE")) {
+                    output.flush();
+                    ExitAbruptly(86);
+                }
             }
-        }
-        output.close();
-        if (!output) BadLog(path, "cannot close repaired native WAL");
-        // Extending writes already grew the file; a tail trim changes its extent.
-        if (!wal.pending_rollback && bytes.extent < bytes.native_bytes)
-            std::filesystem::resize_file(path, bytes.extent);
-        SyncFilePath(path);
+            output.close();
+            if (!output) BadLog(path, "cannot close repaired native WAL");
+            // Extending writes already grew the file; a tail trim changes its extent.
+            if (!wal.pending_rollback && bytes.extent < bytes.native_bytes)
+                std::filesystem::resize_file(path, bytes.extent);
+        });
         SyncDirectoryPath(parent);
     }
     SyncDirectoryPath(table);
@@ -759,11 +766,12 @@ struct SharedDurabilityRecovery::State {
             settled.segment == settled.active && settled.end == end && !torn;
     }
 
-    std::unique_ptr<RecoveryWal> Plan(const ChunkCoord& coord, std::optional<std::uint64_t> rollback_cut) {
+    std::unique_ptr<RecoveryWal> Plan(const ChunkCoord& coord, std::optional<std::uint64_t> rollback_cut,
+        bool rewrite_redo) {
         const auto it = redo.find(coord);
         const ChunkRedo no_redo;
         return PlanWal(table, geometry, epoch, features, coord, it == redo.end() ? no_redo : it->second,
-            use_settled_revision, rollback_cut);
+            use_settled_revision, rollback_cut, rewrite_redo);
     }
 
     const std::filesystem::path table;
@@ -798,7 +806,7 @@ std::vector<ChunkCoord> SharedDurabilityRecovery::RedoCoordinates() const {
 }
 
 SharedDurabilityWal SharedDurabilityRecovery::OpenWal(const ChunkCoord& coord, std::optional<std::uint64_t> rollback_cut) const {
-    auto view = state_->Plan(coord, rollback_cut);
+    auto view = state_->Plan(coord, rollback_cut, /*rewrite_redo=*/false);
     if (!view) return {};
     const auto bytes = view->buffer.extent;
     const auto pending = view->needs_repair();
@@ -852,7 +860,8 @@ std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding) {
 #ifdef CHUNKDB_FAILPOINTS
         if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->RecoveryWal(coord);
 #endif
-        auto wal = state.Plan(coord, cut == cuts.end() ? std::nullopt : std::optional{cut->second});
+        auto wal = state.Plan(coord, cut == cuts.end() ? std::nullopt : std::optional{cut->second},
+            /*rewrite_redo=*/true);
         if (!wal) continue;
         if (wal->needs_repair()) {
             RepairWal(state.table, *wal);

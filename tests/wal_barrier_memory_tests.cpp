@@ -66,6 +66,10 @@ struct UnsyncedTestAccess {
     static void Restore(ChunkStore& store, ChunkStore::UnsyncedArtifacts drained) {
         store.RestoreUnsynced(std::move(drained));
     }
+    static void CloseQuiescentChunks(ChunkStore& store) {
+        store.FlushAllPendingWalBatches();
+        assert(store.CloseAllWalStreams());
+    }
 };
 }  // namespace chunkdb
 
@@ -89,6 +93,20 @@ StoreConfig Config(const std::filesystem::path& data_dir) {
         .wal_group_commit_updates = 1,
         .max_loaded_chunks = 128,
     };
+}
+
+void TestShutdownWalksWithoutAllocating() {
+    test::ScopedTempDir dir("chunkdb-close-memory");
+    auto config = Config(dir.path());
+    config.background_maintenance = false;
+    ChunkStore store(config);
+    // Empty batches isolate the two noexcept registry walks from I/O.
+    for (const auto x : {0, 4, 8, 12}) store.SetBlockBits(x, 0, "10101");
+    assert(store.OpenWalStreamCountForTests() > 0U);
+    allocation::fail_after = 0;
+    Access::CloseQuiescentChunks(store);
+    const auto remaining = std::exchange(allocation::fail_after, -1L);
+    assert(remaining == 0 && store.OpenWalStreamCountForTests() == 0U);
 }
 
 // Records the files synced through SyncFilePath while it exists.
@@ -295,6 +313,7 @@ void TestEveryRestoreAllocationFailure() {
 }  // namespace
 
 int main() {
+    TestShutdownWalksWithoutAllocating();
     TestFailedDrainKeepsTrackedFiles();
     TestFailedDrainKeepsOverflow();
     TestEveryDrainAllocationFailure();

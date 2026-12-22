@@ -256,7 +256,10 @@ void PartialExtentMatchesReplayPolicy() {
     for (const bool partial_header : {false, true}) {
         auto first = frame;
         if (partial_header) {
-            first[22U] = 0U; first[23U] = 1U; // A cut 256-byte TLV area.
+            // Only the corrected length and the next header corroborate the
+            // boundary. Neither body checksum can establish it.
+            first[23U] = 1U;
+            first.back() ^= 1U;
         } else {
             for (unsigned i = 0U; i < 4U; ++i) first[28U + i] = i == 1U ? 1U : 0U;
             const auto crc = Crc32(first.data() + kWalFrameMagicSize, kWalFrameFixedHeaderSize - kWalFrameMagicSize);
@@ -266,8 +269,11 @@ void PartialExtentMatchesReplayPolicy() {
         auto bytes = header;
         bytes.insert(bytes.end(), first.begin(), first.end());
         bytes.insert(bytes.end(), frame.begin(), frame.end());
+        if (partial_header) bytes.back() ^= 1U;
         std::istringstream inspect_stream(std::string(bytes.begin(), bytes.end()), std::ios::binary);
-        assert(!InspectFirstWalFrameStream(inspect_stream, bytes.size(), geometry, coord, epoch, features));
+        const auto inspect = [&] { return InspectFirstWalFrameStream(inspect_stream, bytes.size(), geometry, coord, epoch, features); };
+        if (partial_header) Refuse([&] { (void)inspect(); });
+        else assert(!inspect());
         for (const bool stream : {false, true}) {
             Bytes payload, presence(ChunkPresenceBitmapBytes(geometry), 0U);
             ChunkVars vars;
@@ -275,7 +281,7 @@ void PartialExtentMatchesReplayPolicy() {
             const auto result = stream ? ReplayWalStream(input, bytes.size(), geometry, coord, epoch, features,
                 0U, 0U, &payload, &presence, &vars) : ReplayWal(bytes, geometry, coord, epoch, features,
                 0U, 0U, &payload, &presence, &vars);
-            assert(result.replayable && result.applied_frames == 0U && result.stopped_at_crash_tail);
+            assert(result.replayable && result.applied_frames == 0U && result.stopped_at_crash_tail == !partial_header);
             assert(result.stop_reason == (partial_header ? "partial_frame_header" : "partial_frame_body"));
         }
     }
