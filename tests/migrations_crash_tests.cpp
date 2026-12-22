@@ -381,7 +381,7 @@ int RecoverAddUntilManifestSync(const std::filesystem::path& root) {
 
 void RecoveryAfterUnsyncedDecision(const std::string& executable) {
     test::ScopedTempDir dir("chunkdb-migration-decision-recovery");
-    const auto& operation = Find("add");
+    const auto operation = Find("add");
     const auto before = Seed(dir.path(), operation);
     const auto manifest = StoreManifestPath(dir.path() / "tables/realm");
     const auto original = LoadFile(manifest);
