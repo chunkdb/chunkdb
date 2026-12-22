@@ -883,6 +883,8 @@ void TestDepthOneHandoffOptions() {
     for (const auto& flags : {
         std::vector<std::string>{"bench", "--request-gap-ms", "10", "--pipeline", "2"},
         std::vector<std::string>{"bench", "--request-gap-ms", "10", "--pipeline-burst"},
+        std::vector<std::string>{"bench", "--request-rate", "100", "--pipeline", "2"},
+        std::vector<std::string>{"bench", "--request-rate", "100", "--request-gap-ms", "10"},
         std::vector<std::string>{"bench", "--create-default", "--server-mode", "spawn"},
         std::vector<std::string>{"bench", "--uri", "chunks://127.0.0.1:4242/"},
         std::vector<std::string>{"bench", "--uri", "chunks://127.0.0.1:4242/", "--tls-ca-file", "ca.pem", "--pipeline", "2"},
@@ -933,6 +935,14 @@ void TestDepthOneHandoffWorkloads() {
         }
         const auto json = RenderJsonReport(report);
         assert(json.find(tls ? "\"tls_version\":\"1.3\"" : "\"request_gap_ms\":10") != std::string::npos);
+        if (!tls) {
+            const auto paced = Run(ParseArgs({"bench", "--uri", uri, "--clients", "2", "--requests", "20",
+                "--keyspace", "32", "--tests", "world", "--request-rate", "200"}));
+            assert(paced.request_rate == 200U && paced.results[0].completed_requests == 20U);
+            // The last of 20 requests is due 95 ms after the start.
+            assert(paced.results[0].duration_s >= 0.090);
+            assert(RenderJsonReport(paced).find("\"request_rate\":200") != std::string::npos);
+        }
     }
 }
 

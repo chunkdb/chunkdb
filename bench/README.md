@@ -21,6 +21,7 @@ Spawned-server reports include `chunk_lock_mode`, a boolean `failpoints` for com
 - The fixed chunk payload, `ceil(N * N * M / 8)` bytes, must fit in 64 MiB.
 - `--create-default` creates a `bits(16)` table with 16 × 16 chunks on a fresh external server before the timed workloads.
 - `--request-gap-ms N` puts a gap of at least N milliseconds between each client's validated reply and next depth-one request. The gap counts toward wall time and falls outside the latency sample.
+- `--request-rate N` sends N requests per second in all, spread evenly over the clients at pipeline depth one. A late request does not move the later ones, so the run keeps the rate as long as the server does.
 - An external `chunks://` URI uses TLS 1.3 and requires `--tls-ca-file PEM` to verify the certificate and endpoint name. Use depth one without burst, receive spin, watches or takeover.
 - In spawn mode, a `SET BLOCK` write uses a packed binary parameter when the inline bits literal would exceed the request-line limit.
 - `--server-recv-spin-us N` (spawn mode, Linux and macOS) and `--client-recv-spin-us N` set the receive spin from 0 to 200 microseconds, default 0. Client spin needs pipeline depth one without burst. Either option adds the `--report-cpu` fields.

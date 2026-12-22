@@ -1,0 +1,1 @@
+- `chunkdb_server_bench --request-rate N` sends N requests per second in all, spread evenly over the clients, and `scripts/bench/check_watch_lag.sh` takes the rate as a fifth argument, so the watch delay can be checked at a chosen write rate.
