@@ -1952,6 +1952,9 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     users.SetMigrationHealth(migration_health_);
     group->inventory = resources_->replication_genesis_;
     if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
+    // The election takes its lock before the tables lock, so it is not taken
+    // under it. Statements stay out until recovery_required is cleared.
+    tables_lock.unlock();
     group->election->FinishInstall();
     group->recovery_required = false;
     if (writes) {

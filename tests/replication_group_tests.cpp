@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -28,10 +29,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <sys/wait.h>
 #endif
 
+#include "child_process.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/crc32.hpp"
@@ -1760,17 +1760,12 @@ void StartupRefusesApplyDecisionWithoutLog() {
     RejectReplayWithoutChanges(fixture, "apply decision requires a committed directory log");
 }
 
-int Child(const std::string& command) {
-#ifdef _WIN32
-    return std::system(("\"" + command + "\"").c_str());
-#else
-    const auto result = std::system(command.c_str());
-    return result >= 0 && WIFEXITED(result) ? WEXITSTATUS(result) : -1;
-#endif
-}
-
-std::string Quoted(const std::filesystem::path& path) {
-    return '"' + path.string() + '"';
+int Child(const std::filesystem::path& binary, std::vector<std::string> arguments, std::string* output = nullptr) {
+    chunkdb::test::ChildProcess child(binary.string(), std::move(arguments));
+    const auto code = child.Wait();
+    if (output) *output = child.Output();
+    else std::cerr << child.Output();
+    return code;
 }
 
 void ReplicationTermVoteStorage() {
@@ -2037,8 +2032,7 @@ void ReplicationTermVoteCrashBoundaries(const std::filesystem::path& executable)
     for (const auto& point : points) {
         Fixture fixture;
         { TableCatalog member(fixture.Config(fixture.root, "a")); }
-        const auto child = Quoted(executable) + " --term-vote-child " + Quoted(fixture.root) + ' ' + point.point;
-        assert(Child(child) == 86);
+        assert(Child(executable, {"--term-vote-child", fixture.root.string(), point.point}) == 86);
         {
             TableCatalog restarted(fixture.Config(fixture.root));
             assert(restarted.replication_group()->term == (point.replaced ? 8U : 0U));
@@ -2064,9 +2058,9 @@ void ReplicationTermVoteCrashBoundaries(const std::filesystem::path& executable)
 
 void LegacyDirectOpen(const std::filesystem::path& root, bool allowed) {
     if (const auto* probe = std::getenv("CHUNKDB_LEGACY_REPLICATION_TABLE_PROBE")) {
-        const auto command = Quoted(probe) + ' ' + Quoted(root / "tables/blocks");
-        assert(Child(command) == (allowed ? 0 : 1));
-        if (!allowed) assert(Child(command + " --allow-multiple-processes") == 1);
+        const auto table = (root / "tables/blocks").string();
+        assert(Child(probe, {table}) == (allowed ? 0 : 1));
+        if (!allowed) assert(Child(probe, {table, "--allow-multiple-processes"}) == 1);
     }
 }
 
@@ -2099,11 +2093,9 @@ void LegacyOpen(const Fixture& fixture, bool allowed) {
     if (!server) return;
     const auto legacy_root = fixture.temp.path() / "legacy";
     std::filesystem::copy(fixture.root, legacy_root, std::filesystem::copy_options::recursive);
-    const auto log = fixture.temp.path() / "legacy.log";
-    assert(Child(Quoted(server) + " --auth none --data-dir " + Quoted(legacy_root) +
-        " --listen-uri chunks://127.0.0.1:0 --tls-cert unused --tls-key unused > " + Quoted(log) + " 2>&1") == 1);
-    std::ifstream input(log);
-    const std::string output{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    std::string output;
+    assert(Child(server, {"--auth", "none", "--data-dir", legacy_root.string(), "--listen-uri", "chunks://127.0.0.1:0",
+        "--tls-cert", "unused", "--tls-key", "unused"}, &output) == 1);
     if (allowed) assert(output.find("TLS requested but build does not include OpenSSL") != std::string::npos);
     else assert(output.find("unknown or directory-only feature") != std::string::npos ||
         output.find("uses features this build does not support") != std::string::npos ||
@@ -2182,8 +2174,7 @@ void CrashBoundaries(const std::filesystem::path& executable) {
     };
     for (const auto& point : points) {
         Fixture fixture;
-        assert(Child(Quoted(executable) + " --child " + Quoted(fixture.root) + ' ' + Quoted(fixture.bootstrap) +
-            " " + point.point) == 86);
+        assert(Child(executable, {"--child", fixture.root.string(), std::filesystem::path(fixture.bootstrap).string(), point.point}) == 86);
         const auto disk = *ReadDataDirManifest(fixture.root);
         const auto journal = ReadFeatureActivationJournal(fixture.root);
         assert((journal.has_value() || (disk.features.incompat & kFeatureQuorumFailover) != 0U) == point.activation);
@@ -2262,7 +2253,7 @@ void LogCrashBoundaries(const std::filesystem::path& executable) {
             auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
             assert(log.Append({}, local, 0U) == local.back().position);
         }
-        assert(Child(Quoted(executable) + " --log-child " + Quoted(fixture.root) + ' ' + point.point) == 86);
+        assert(Child(executable, {"--log-child", fixture.root.string(), point.point}) == 86);
         const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
         if (point.replaced) {
             assert(log.committed() == 2U && log.entries().size() == 2U);
@@ -2307,8 +2298,8 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         assert(log.Append({}, batch, base.index) == speculative.position);
     }
     const auto original_log = ReadTestFile(log_path);
-    const auto restart = Quoted(executable) + " --startup-child " + Quoted(fixture.root);
-    const auto crash = Quoted(executable) + " --apply-child " + Quoted(fixture.root) + ' ';
+    const auto restart = [&] { return Child(executable, {"--startup-child", fixture.root.string()}); };
+    const auto crash = [&](const char* point) { return Child(executable, {"--apply-child", fixture.root.string(), point}); };
     const auto temporary_count = [&] {
         return std::ranges::count_if(std::filesystem::directory_iterator(fixture.root), [&](const auto& entry) {
             return entry.path().filename().string().starts_with("chunkdb.replication.log.tmp.");
@@ -2326,7 +2317,7 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
             // boundary with the already durable catalog and applied record.
             AtomicWrite(log_path, original_log, true, true);
         }
-        assert(Child(crash + point.point) == 86);
+        assert(crash(point.point) == 86);
         const auto log = open();
         assert(log.snapshot().entry.position == (point.compacted ? base : DirectoryLogPosition{}));
         assert(log.applied() == base.index && log.committed() == base.index && log.last() == speculative.position);
@@ -2399,7 +2390,7 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
                 assert(open().snapshot().entry.position == base);
             }
         }
-        assert(Child(restart) == 0);
+        assert(restart() == 0);
         assert(ReadTestFile(applied_path) == applied);
         assert(open().snapshot().entry == batch[63U]);
     }
@@ -2450,12 +2441,12 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         assert(log.committed() == base.index && log.entries().front() == speculative);
         assert(log.Append(base, successor, 65U) == successor.front().position);
     }
-    assert(Child(crash + "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE") == 86);
+    assert(crash("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLY_USERS_SYNC_ONCE") == 86);
     assert(open().applied() == base.index);
     assert(std::filesystem::exists(fixture.root / kReplicationApplyName));
     assert(ReadUsersFileImage(fixture.root) == cut.after_users);
     assert(ReadCatalogRevision(fixture.root) == base_catalog);
-    assert(Child(restart) == 0);
+    assert(restart() == 0);
     assert(!std::filesystem::exists(fixture.root / kReplicationApplyName));
     assert(ReadUsersFileImage(fixture.root) == cut.after_users);
     assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
@@ -2467,7 +2458,7 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         assert(log.Append(base, successor, 64U) == successor.front().position);
         assert(log.committed() == 65U && log.entries().size() == 1U && log.snapshot().entry == batch[63U]);
     }
-    assert(Child(restart) == 0);
+    assert(restart() == 0);
     assert(ReadTestFile(applied_path) == after_suffix);
 
     const DirectoryLogPosition later_base{2U, 128U};
@@ -2479,7 +2470,7 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         auto log = open();
         assert(log.Append(successor.front().position, continuation, later_base.index) == later_base);
     }
-    assert(Child(restart) == 0);
+    assert(restart() == 0);
     assert(ReadCatalogRevision(fixture.root) == cut.after_catalog);
     {
         const ProcessLock lock(fixture.root);
@@ -2490,7 +2481,7 @@ void CatalogCompactionAndSuffixReplay(const std::filesystem::path& executable) {
         assert(!log.Append({base.term, later_base.index}, {}, later_base.index));
         assert(log.Append(later_base, {}, later_base.index) == later_base);
     }
-    assert(Child(restart) == 0);
+    assert(restart() == 0);
 }
 
 void StartupRefusesMismatchedPublishedCatalog(const Fixture& fixture, const ManagedCatalogEntry& entry) {
@@ -2543,7 +2534,7 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
         fixture.genesis = PrintReplicationGenesis(fixture.root);
         fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
         const auto history = CommitCatalogHistory(fixture);
-        assert(Child(Quoted(executable) + " --apply-child " + Quoted(fixture.root) + ' ' + point) == 86);
+        assert(Child(executable, {"--apply-child", fixture.root.string(), point}) == 86);
         const auto manifest = *ReadDataDirManifest(fixture.root);
         const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
         assert(log.applied() <= 1U && log.committed() == 2U);
