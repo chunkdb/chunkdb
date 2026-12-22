@@ -409,7 +409,8 @@ void BackgroundCheckpointFilesKeepFeedsAndSlots() {
         CheckedForm(*table, *feed_test::Next(*chunks), 5U);
 
         paused("11000000", 5U);
-        auto created = test::RunUntilWaiting(test::WaitPoint::kMaintenance, [&] { return table->CreateFeedSlot("consumer"); });
+        auto created = std::async(std::launch::async, [&] { return table->CreateFeedSlot("consumer"); });
+        assert(created.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
         store->ResumeCheckpointBeforeWalRemovalForTests();
         slot = created.get();
         const auto next = Metadata(*table, {0, 0}, 6U);

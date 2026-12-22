@@ -113,7 +113,7 @@ bool ReadAcknowledgements(int fd, std::size_t count) {
         const int ready = ::poll(&source, 1, static_cast<int>(remaining.count()));
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) return false;
-        const auto bytes = ::read(fd, acks.data() + received, std::min(acks.size(), count - received));
+        const auto bytes = ::read(fd, acks.data(), std::min(acks.size(), count - received));
         if (bytes < 0 && errno == EINTR) continue;
         if (bytes <= 0) return false;
         received += static_cast<std::size_t>(bytes);

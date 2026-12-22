@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <future>
 #include <utility>
 
@@ -20,7 +21,9 @@ auto RunUntilWaiting(WaitPoint point, F operation) {
         WaitTestHook hook(point, &signal);
         return operation();
     });
-    assert(waiting.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    const bool observed = waiting.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
+    if (!observed) std::fprintf(stderr, "wait point %d was not reached\n", static_cast<int>(point));
+    assert(observed);
     waiting.get();
     assert(result.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
     return result;

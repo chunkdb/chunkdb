@@ -11,7 +11,7 @@ namespace chunkdb {
 // or the predicate that releases the waiter.
 class WaitTestHook {
   public:
-    enum class Point { kStatementMutex, kTableBusy, kLeases, kWriterProbe, kCheckpointIo, kMaintenance, kWalCapacity };
+    enum class Point { kStatementMutex, kTableBusy, kLeases, kWriterProbe, kCheckpointIo, kWalCapacity };
 
     explicit WaitTestHook(Point point, std::promise<void>* reached = nullptr)
         : point_(point), reached_(reached), previous_(std::exchange(current_, this)) {}
