@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -367,23 +368,12 @@ std::error_code RenameByHandle(
     const std::filesystem::path& tmp_path,
     const std::filesystem::path& target_path,
     bool replace_if_exists) {
-    const std::wstring tmp_w = tmp_path.wstring();
-    HANDLE tmp_handle = CreateFileW(
-        tmp_w.c_str(),
-        DELETE | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (tmp_handle == INVALID_HANDLE_VALUE) {
-        return std::error_code(static_cast<int>(GetLastError()), std::system_category());
-    }
-
     // Preserve native absolute names: CRT absolute-path normalization can
     // damage UNC roots and extended namespace prefixes before rename.
     const std::wstring target_w = target_path.native().starts_with(L"\\\\") ?
         target_path.native() : std::filesystem::absolute(target_path).wstring();
+    if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_BUFFER_ALLOC_ONCE"))
+        throw std::bad_alloc();
     std::vector<std::uint8_t> rename_bytes(
         sizeof(FILE_RENAME_INFO) + target_w.size() * sizeof(wchar_t));
     auto* rename_info = reinterpret_cast<FILE_RENAME_INFO*>(rename_bytes.data());
@@ -399,9 +389,16 @@ std::error_code RenameByHandle(
     constexpr DWORD replace_with_posix_semantics = 0x00000001U | 0x00000002U;
     if (replace_if_exists)
         std::memcpy(rename_bytes.data(), &replace_with_posix_semantics, sizeof(DWORD));
+    const bool unsupported = replace_if_exists && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_INFO_EX_UNSUPPORTED_ONCE");
+    // Finish all fallible preparation before acquiring the handle. Keep
+    // the checked close below for both rename outcomes.
+    const HANDLE tmp_handle = CreateFileW(tmp_path.c_str(), DELETE | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (tmp_handle == INVALID_HANDLE_VALUE)
+        return std::error_code(static_cast<int>(GetLastError()), std::system_category());
     BOOL rename_ok = FALSE;
     DWORD rename_error = ERROR_SUCCESS;
-    if (replace_if_exists && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_INFO_EX_UNSUPPORTED_ONCE")) {
+    if (unsupported) {
         rename_error = ERROR_INVALID_PARAMETER;
     } else {
         rename_ok = SetFileInformationByHandle(

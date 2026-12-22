@@ -1135,7 +1135,7 @@ void PrepareBackupTarget(const std::filesystem::path& source, const std::filesys
         backup_directory.empty() ? backup_directory : CanonicalBackupPath(backup_directory));
     directory.RequireUnshared();
     if (!directory.Empty()) throw std::invalid_argument("backup destination must be absent or empty");
-    PublishSafeFile(directory, kBackupIncompleteName, {'C', 'K', 'B', 'I'});
+    PublishSafeFile(directory, kBackupIncompleteName, BackupGuardBytes(kBackupIncompleteName));
 }
 void EnsureBackupDirectory(const std::filesystem::path& path) {
     RequirePath(path); SafeDirectory directory; directory.Open(path, true); directory.Sync();
@@ -1460,7 +1460,7 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
             throw BackupPublicationUnknownError(std::string("publication outcome is unknown; installed restore was preserved: ") + completion.what());
         try {
             if (ConsumeFailpointEnv(reinstate_fail.c_str())) throw std::runtime_error("injected guard reinstatement failure");
-            PublishSafeFile(directory, guard, {'C', 'K', 'I', 'N'});
+            PublishSafeFile(directory, guard, BackupGuardBytes(guard));
         } catch (const std::exception& reinstatement) {
             throw BackupPublicationUnknownError(std::string("publication outcome is unknown: ") + completion.what() + "; guard reinstatement failed: " + reinstatement.what());
         }
@@ -1718,22 +1718,9 @@ std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root,
     return std::make_unique<BackupStreamEncoder>(std::move(root), std::move(record), cancelled, std::move(progress));
 }
 
-void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination) {
-    const auto source = CanonicalBackupPath(stream);
-    RequireRegular(source);
-    const auto target = CanonicalBackupPath(destination);
-    EnsureDirectoryPathExists(target.parent_path(), true);
-    const auto unpacked = target.parent_path() / (".chunkdb.backup-input." + StoreIdHex(NewStoreId()));
-    if (!CreateOwnerOnlyDirectory(unpacked)) throw std::runtime_error("backup stream temporary directory already exists");
-    struct Cleanup {
-        const std::filesystem::path& path;
-        ~Cleanup() { RemoveBackupStaging(path); }
-    } cleanup{unpacked};
+void UnpackBackupStreamFile(const std::filesystem::path& source, const std::filesystem::path& unpacked) {
     PrepareBackupTarget(source, unpacked);
-    {
-        SharedFileInput input(source);
-        UnpackBackupStream(input, unpacked);
-    }
-    RestoreBackup(unpacked, target);
+    SharedFileInput input(source);
+    UnpackBackupStream(input, unpacked);
 }
 } // namespace chunkdb

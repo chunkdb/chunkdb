@@ -2,6 +2,7 @@
 #include <map>
 #include <stop_token>
 #include "feed_phase_watchdog.hpp"
+#include "feed_test_utils.hpp"
 #include "admin.hpp"
 #include "backup_restore_test_utils.hpp"
 
@@ -294,6 +295,8 @@ void CompletionFailures() {
                 assert(Verify(published).errors == 0U); // Explicit unknown outcome may be fully committed.
             } else {
                 Throws(invoke); const auto guarded = phase == "RESTORE" ? target : fixture.backup;
+                if (phase == "RESTORE") assert(LoadFile(guarded / kRestoreIncompleteName) == (Bytes{'C', 'K', 'R', 'I'}));
+                else assert(LoadFile(guarded / kBackupIncompleteName) == (Bytes{'C', 'K', 'B', 'I'}));
                 assert(Verify(guarded).errors > 0U); Throws([&] { RequireNotBackupDirectory(guarded); });
                 RefusesOpen(guarded);
             }
@@ -543,27 +546,36 @@ void ReparseInventoryAndRestore() {
     std::filesystem::rename(original, fixture.Table());
     assert(Verify(fixture.backup).errors == 0U);
 }
-void BackupSourceDirectoryReplacement() {
-#ifdef _WIN32
-    Fixture fixture;
-    const auto source = fixture.root / "live-source", target = fixture.root / "source-swap-backup";
-    RestoreBackup(fixture.backup, source);
-    const auto outside = fixture.root / "source-swap-outside", moved = fixture.root / "source-swap-moved";
+void BackupSourceDirectoryReplacement(BackupTestHook::Point when = BackupTestHook::Point::kBeforeSourceDirectoryOpen) {
+    test::ScopedTempDir temporary("chunkdb-source-swap");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto source = root / "live-source", target = root / "source-swap-backup";
+    auto config = feed_test::Config(source);
+    config.background_maintenance = false;
+    {
+        TableCatalog writer(config);
+        const auto table = feed_test::CreateDefault(writer);
+        txn_test::WriteCounter(table->Acquire()->store(), {0, 0}, 11U);
+    }
+    const auto outside = root / "source-swap-outside", moved = root / "source-swap-moved";
     std::filesystem::create_directory(outside);
     Save(outside / "sentinel", Bytes{'s'});
     const auto shard = source / "tables/default/L_0_0";
+    assert(std::filesystem::exists(shard / "C_0_0.wal") && !std::filesystem::exists(shard / "C_0_0.chk"));
     struct Replace final : BackupTestHook {
+        Point when{};
         std::filesystem::path shard, moved, outside;
         std::unique_ptr<test::ScopedDirectoryAlias> alias;
         void Run(Point point, std::string_view, std::uint64_t) override {
-            if (point != Point::kBeforeSourceDirectoryOpen || alias) return;
+            if (point != when || alias) return;
             std::filesystem::rename(shard, moved);
             alias = std::make_unique<test::ScopedDirectoryAlias>(outside, shard);
         }
     } replace;
     replace.shard = shard; replace.moved = moved; replace.outside = outside;
-    CatalogConfig config; config.data_dir = source; config.background_maintenance = false;
+    replace.when = when;
     TableCatalog catalog(config);
+    assert(!catalog.Require("default")->Acquire()->store().IsChunkLoadedForTests(0, 0));
     catalog.SetBackupHookForTests(&replace);
     bool refused = false;
     try { (void)catalog.BackupTo(target, {}); }
@@ -576,10 +588,10 @@ void BackupSourceDirectoryReplacement() {
     for (const auto& entry : backup_detail::DirectoryEntries(outside)) assert(entry.path().filename() == "sentinel");
     assert(!replace.alias->Remove());
     std::filesystem::rename(moved, shard);
-    const auto recovered = fixture.root / "source-swap-recovered";
+    const auto recovered = root / "source-swap-recovered";
     (void)catalog.BackupTo(recovered, {});
     assert(Verify(recovered).errors == 0U);
-#endif
+    assert(std::filesystem::exists(recovered / "tables/default/L_0_0/C_0_0.wal"));
 }
 void DirectoryAncestorReplacement() {
 #ifdef _WIN32
@@ -827,7 +839,11 @@ int main(int argc, char** argv) {
     run("completion failures", CompletionFailures); run("temporary cleanup", RestoreTemporaryCleanup);
     run("cold WAL", CrashConsistentWal); run("root aliases", SymlinkedRootsAndStaging);
     run("rooted targets", RootedTargets); run("inventory paths", InventoryPathSpellings);
-    run("inventory reparse", ReparseInventoryAndRestore); run("source directory replacement", BackupSourceDirectoryReplacement);
+    run("inventory reparse", ReparseInventoryAndRestore);
+    run("source directory replacement", [] { BackupSourceDirectoryReplacement(); });
+#ifndef _WIN32
+    run("source directory changed after linking", [] { BackupSourceDirectoryReplacement(BackupTestHook::Point::kAfterFlush); });
+#endif
     run("directory ancestor replacement", DirectoryAncestorReplacement);
     run("extended roots", ExtendedRootPaths); run("configured backup roots", ConfiguredBackupDirectoryRoots);
     run("reset password refusal", ResetPasswordRefusesBackup);

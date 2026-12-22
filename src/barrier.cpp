@@ -934,31 +934,35 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     // without a sync and recorded as unsynced, so step 2 syncs it together
     // with every other file. A chunk whose WAL boundary this process already
     // made durable is synced here, so that boundary stays durable.
-    std::vector<std::shared_ptr<LargeChunk>> large_chunks;
-    {
-        std::lock_guard lock(large_chunks_mutex_);
-        large_chunks.reserve(large_chunks_.size());
-        for (const auto& [_, large_chunk] : large_chunks_) {
-            large_chunks.push_back(large_chunk);
+    const auto flush = [&](const ChunkCoord& coord, const std::shared_ptr<RegularChunk>& chunk) {
+        std::unique_lock chunk_lock(chunk->mutex);
+        AwaitChunkFilesLocked(chunk_lock, *chunk);
+        try {
+            FlushWalBatch(coord, chunk, /*force_sync=*/chunk->wal_boundary_durable);
+        } catch (const SyncFailedError& error) {
+            fail_sync(error);
         }
-    }
-    for (const auto& large_chunk : large_chunks) {
-        std::vector<std::pair<ChunkCoord, std::shared_ptr<RegularChunk>>> chunks;
+    };
+    if (mode == WalBarrierMode::kClose) {
+        // The store is quiescent. Retry any retained batch without first
+        // allocating a snapshot of the entire registry.
+        for (const auto& [_, large_chunk] : large_chunks_)
+            for (const auto& [coord, chunk] : large_chunk->chunks) flush(coord, chunk);
+    } else {
+        std::vector<std::shared_ptr<LargeChunk>> large_chunks;
         {
-            std::lock_guard lock(large_chunk->mutex);
-            chunks.reserve(large_chunk->chunks.size());
-            for (const auto& [coord, chunk] : large_chunk->chunks) {
-                chunks.emplace_back(coord, chunk);
-            }
+            std::lock_guard lock(large_chunks_mutex_);
+            large_chunks.reserve(large_chunks_.size());
+            for (const auto& [_, large_chunk] : large_chunks_) large_chunks.push_back(large_chunk);
         }
-        for (const auto& [coord, chunk] : chunks) {
-            std::unique_lock chunk_lock(chunk->mutex);
-            AwaitChunkFilesLocked(chunk_lock, *chunk);
-            try {
-                FlushWalBatch(coord, chunk, /*force_sync=*/chunk->wal_boundary_durable);
-            } catch (const SyncFailedError& error) {
-                fail_sync(error);
+        for (const auto& large_chunk : large_chunks) {
+            std::vector<std::pair<ChunkCoord, std::shared_ptr<RegularChunk>>> chunks;
+            {
+                std::lock_guard lock(large_chunk->mutex);
+                chunks.reserve(large_chunk->chunks.size());
+                for (const auto& [coord, chunk] : large_chunk->chunks) chunks.emplace_back(coord, chunk);
             }
+            for (const auto& [coord, chunk] : chunks) flush(coord, chunk);
         }
     }
 

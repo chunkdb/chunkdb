@@ -28,8 +28,10 @@
 #include "archive_base_format.hpp"
 #include "login_helpers.hpp"
 #include "migrations_records.hpp"
+#include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 #include "table_stats_test_access.hpp"
+#include "txn_block_allocation_guard.hpp"
 #include "feed_slot_records.hpp"
 #include "feed_slots.hpp"
 #include "users.hpp"
@@ -747,6 +749,51 @@ void ArchiveStagingRetryKeepsOriginalsUntilParentSync() {
     assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == Bits(2U));
 }
 
+void ArchiveCleanupKeepsRetryRecord() {
+    RevisionArchiveFixture fixture;
+    Write(*fixture.table, 0, 0, 2U);
+    const auto staging = fixture.data / kWalArchiveStagingName;
+    const auto relative = WalArchiveTableDirName(fixture.table->store_id());
+    const auto directory = staging / relative;
+    const auto feed = fixture.data / "tables/default" / kFeedArchiveDirName;
+    bool interrupted = false;
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == staging && !std::filesystem::exists(directory) && !Records(staging, fixture.directory).empty()) {
+            interrupted = true;
+            throw std::runtime_error("interrupt archive cleanup parent sync");
+        }
+    });
+    Throws([&] { fixture.catalog.RunArchivePass(); });
+    SetDirectorySyncObserverForTests({});
+    const auto pending = Records(staging, fixture.directory);
+    assert(interrupted && pending.size() == 1U && Files(feed, ".wal").empty() && Files(feed, ".base").empty());
+    // Simulate only the WAL unlink rolling back. No feed copy remains
+    // from which a later pass could recreate the missing descriptor.
+    std::filesystem::create_directory(directory);
+    for (const auto& file : pending.front().tables.front().files) {
+        if (file.name.ends_with(".wal"))
+            std::filesystem::copy_file(fixture.archive / relative / file.name, directory / file.name);
+    }
+    assert(Files(directory, ".wal").size() == 1U && Files(directory, ".base").empty());
+    const auto other = directory / ".unrelated";
+    AtomicWrite(other, {1U}, true, true);
+    bool synced = false;
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == directory && Files(directory, ".wal").empty()) {
+            assert(!Records(staging, fixture.directory).empty());
+            synced = true;
+            throw std::runtime_error("interrupt surviving epoch directory sync");
+        }
+    });
+    Throws([&] { fixture.catalog.RunArchivePass(); });
+    SetDirectorySyncObserverForTests({});
+    assert(synced && Records(staging, fixture.directory).size() == 1U);
+    std::filesystem::remove(other);
+    fixture.catalog.RunArchivePass();
+    assert(!fixture.catalog.ArchiveStatus()->error && Records(staging, fixture.directory).empty());
+    assert(!std::filesystem::exists(directory));
+}
+
 void RestoreLegacyArchiveSealWithoutPinnedImages() {
     RevisionArchiveFixture fixture;
     (void)fixture.catalog.BackupTo(fixture.backup, {});
@@ -928,6 +975,47 @@ void ArchiveSessionPreventsLegacyWriterRollback(CatalogConfig config, const std:
         const auto records = Records(archive, ReadDataDirManifest(config.data_dir)->data_dir_id);
         assert(!records.empty() && records.back().coverage && records.back().captured_ms == status->last_seal_ms);
     }
+}
+
+void ArchiveRecordReadLimits() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-limits");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto config = ArchiveConfig(root / "data", root / "archive");
+    const auto staging = config.data_dir / kWalArchiveStagingName;
+    {
+        TableCatalog catalog(config);
+        WalArchiveTestAccess::Stop(catalog);
+        catalog.RunArchivePass();
+    }
+    for (const auto& path : {staging / "session", staging / kWalArchiveChainName}) {
+        const auto original = LoadFile(path);
+        std::filesystem::resize_file(path, 32U << 20U);
+        try {
+            const txn_block_allocation::Guard bounded(4U << 20U);
+            TableCatalog rejected(config);
+            assert(false);
+        } catch (const FileSizeLimitError& error) {
+            assert(std::string_view(error.what()).find(path.filename().string()) != std::string_view::npos);
+        }
+        AtomicWrite(path, original, true, true);
+    }
+    TableCatalog catalog(config);
+    WalArchiveTestAccess::Stop(catalog);
+    const auto ledger = config.data_dir / kMigrationsFileName;
+    AtomicWrite(ledger, {0U}, true, true);
+    std::filesystem::resize_file(ledger, kMaxMigrationRecordsBytes + 1U);
+    try { catalog.RunArchivePass(); assert(false); }
+    catch (const FileSizeLimitError&) {}
+    std::filesystem::remove(ledger);
+    const auto table = CreateDefault(catalog);
+    const auto manifest = StoreManifestPath(table->Acquire()->store().data_dir());
+    const auto bytes = LoadFile(manifest);
+    std::filesystem::resize_file(manifest, kStoreManifestMaxSize + 1U);
+    Throws([&] { catalog.RunArchivePass(); });
+    const auto error = catalog.ArchiveStatus()->error;
+    assert(error && error->find("more than " + std::to_string(kStoreManifestMaxSize)) != std::string::npos);
+    AtomicWrite(manifest, bytes, true, true);
+    catalog.RunArchivePass();
 }
 
 void ArchiveSessionCompatibility() {
@@ -2433,7 +2521,9 @@ int main() {
     CancelStalledArchiveCommand();
 #endif
     ArchiveSessionCompatibility();
+    ArchiveRecordReadLimits();
     ArchiveStagingRetryKeepsOriginalsUntilParentSync();
+    ArchiveCleanupKeepsRetryRecord();
     RestoreChainSelection();
     RestoreLegacyArchiveSealWithoutPinnedImages();
     MixedExactSealChecksDeletionFloor();

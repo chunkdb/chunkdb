@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -223,26 +222,20 @@ WalArchiveFile CopySynced(const std::filesystem::path& source, const std::filesy
     if (!input) throw std::runtime_error("cannot open WAL archive file: " + source.string());
     WalArchiveFile file{source.filename().string(), 0U, 0U};
     crypto::Sha256 digest;
-    {
-        std::ofstream output(target, std::ios::binary | std::ios::trunc);
-        if (!output) throw std::runtime_error("cannot create WAL archive file: " + target.string());
+    WriteAtomicTempFile(target, [&](const AtomicFileSink& sink) {
         std::array<char, 65536> buffer{};
         for (;;) {
             input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const auto count = input.gcount();
             if (count <= 0) break;
-            output.write(buffer.data(), count);
-            if (!output) throw std::runtime_error("cannot write WAL archive file: " + target.string());
+            sink({reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(count)});
             digest.Update(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
             file.crc32 = Crc32Extend(file.crc32, reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(count));
             file.size += static_cast<std::uint64_t>(count);
             if (!input) break;
         }
         if (input.bad()) throw std::runtime_error("cannot read WAL archive file: " + source.string());
-        output.close();
-        if (!output) throw std::runtime_error("cannot close WAL archive file: " + target.string());
-    }
-    SyncFilePath(target);
+    }, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
     file.digest = digest.Finish();
     return file;
 }
@@ -806,7 +799,7 @@ std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, 
         const auto chain = staging / kWalArchiveChainName;
         std::uint64_t certified = 0U;
         if (std::filesystem::exists(chain))
-            (void)ParseWalArchiveChain(LoadFile(chain), directory, &certified);
+            (void)ParseWalArchiveChain(LoadFile(chain, kTimedChainBytes), directory, &certified);
         if (value < certified) throw std::runtime_error("WAL archive time floor is below the published certificate");
         for (const auto& path : SortedEntries(staging / WalArchiveDirectoryDirName(directory))) {
             if (!ParseWalArchiveRecordName(path.filename().string())) continue;
@@ -850,8 +843,8 @@ void WalArchiver::Start() {
     const auto session = staging_ / kSessionName;
     bool upgrade_session = true;
     if (std::filesystem::exists(session)) {
-        const auto bytes = LoadFile(session);
         const auto legacy_size = chain_id_.size() + fingerprint.size() + 8U;
+        const auto bytes = LoadFile(session, legacy_size + kCoveredSessionTag.size());
         const bool marked = bytes.size() == legacy_size + kCoveredSessionTag.size() &&
             std::equal(kCoveredSessionTag.begin(), kCoveredSessionTag.end(), bytes.end() - 8);
         if ((!marked && bytes.size() != legacy_size) ||
@@ -915,7 +908,7 @@ void WalArchiver::Start() {
     }
     const auto chain = staging_ / std::string(kWalArchiveChainName);
     if (std::filesystem::exists(chain)) {
-        predecessor_ms_ = ParseWalArchiveChain(LoadFile(chain), directory_id_);
+        predecessor_ms_ = ParseWalArchiveChain(LoadFile(chain, kTimedChainBytes), directory_id_);
     }
     const auto last = staging_ / kLastRecordName;
     if (predecessor_ms_ != 0U && std::filesystem::exists(last)) {
@@ -998,7 +991,7 @@ std::uint64_t WalArchiver::BackupSeal(bool* time_certified) const {
     const auto chain = staging_ / kWalArchiveChainName;
     if (!std::filesystem::exists(chain)) return 0U;
     std::uint64_t floor = 0U;
-    const auto capture = ParseWalArchiveChain(LoadFile(chain), directory_id_, &floor);
+    const auto capture = ParseWalArchiveChain(LoadFile(chain, kTimedChainBytes), directory_id_, &floor);
     *time_certified = floor != 0U;
     return capture;
 }
@@ -1197,7 +1190,7 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
         }
         std::vector<std::uint8_t> bytes;
         try {
-            bytes = LoadFile(StoreManifestPath(lease->store().data_dir()));
+            bytes = LoadFile(StoreManifestPath(lease->store().data_dir()), kStoreManifestMaxSize);
             entry.schema_version = ParseStoreManifest(bytes).schema.version;
         } catch (const std::runtime_error& error) {
             item.manifest_error = error.what();
@@ -1218,7 +1211,7 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
     }
     const auto ledger_path = catalog_.config_.data_dir / std::string(kMigrationsFileName);
     if (std::filesystem::exists(ledger_path)) {
-        auto bytes = LoadFile(ledger_path);
+        auto bytes = LoadFile(ledger_path, kMaxMigrationRecordsBytes);
         capture.ledger = WalArchiveContentName("migrations", bytes);
         if (capture.ledger != shipped_ledger_) staged.emplace_back(root, capture.ledger, std::move(bytes));
     }
@@ -1235,7 +1228,8 @@ void WalArchiver::StageBytes(const std::filesystem::path& directory, const std::
     if (!EnsureDirectoryPathExists(directory, true)) SyncParentDirectory(directory);
     const auto path = directory / name;
     if (std::filesystem::exists(path)) {
-        if (LoadFile(path) != bytes) throw std::runtime_error("staged WAL archive file has different bytes: " + path.string());
+        if (LoadFile(path, bytes.size()) != bytes)
+            throw std::runtime_error("staged WAL archive file has different bytes: " + path.string());
         SyncDirectoryPath(directory);
         return;
     }
@@ -1287,7 +1281,7 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     auto& store = lease->store();
     // The table may have reopened after the metadata gate was released.
     // Seal it only against the manifest this record names.
-    const auto bytes = LoadFile(StoreManifestPath(store.data_dir()));
+    const auto bytes = LoadFile(StoreManifestPath(store.data_dir()), kStoreManifestMaxSize);
     if (WalArchiveContentName("table." + std::to_string(entry.schema_version), bytes) + ".manifest" != entry.manifest)
         return;
     try {
@@ -1460,16 +1454,19 @@ void WalArchiver::RemoveShipped(const WalArchiveRecord& record) {
         const auto directory = staging_ / WalArchiveTableDirName(table.epoch);
         for (const auto& file : table.files) std::filesystem::remove(directory / file.name);
         if (destination_.empty() && !table.files.empty()) InvalidateUsage(table.epoch);
-        std::error_code ec;
-        if (std::filesystem::is_empty(directory, ec) && !ec) std::filesystem::remove(directory, ec);
+        if (!std::filesystem::exists(directory)) continue;
+        if (std::filesystem::is_empty(directory)) std::filesystem::remove(directory);
+        else SyncDirectoryPath(directory);
     }
     const auto root = staging_ / WalArchiveDirectoryDirName(directory_id_);
     if (!record.users.empty()) std::filesystem::remove(root / record.users);
     if (!record.ledger.empty()) std::filesystem::remove(root / record.ledger);
-    // The record goes last: until then a start finishes it again.
-    std::filesystem::remove(root / WalArchiveRecordName(record.captured_ms));
-    if (std::filesystem::exists(root)) SyncDirectoryPath(root);
+    // Keep the retry record until both the dependency unlinks and removal
+    // of any empty epoch directories are durable, including on retry.
+    SyncDirectoryPath(root);
     SyncDirectoryPath(staging_);
+    std::filesystem::remove(root / WalArchiveRecordName(record.captured_ms));
+    SyncDirectoryPath(root);
 }
 
 std::uint64_t WalArchiver::StagedBytes() const {
@@ -1634,7 +1631,7 @@ void WalArchiver::ResumeRetention() {
     if (destination_.empty()) throw std::runtime_error("archive retention requires its directory destination");
     if (std::filesystem::file_size(path) > kMaxBackupRecordBytes)
         throw std::runtime_error("WAL archive retention intent is oversized");
-    const auto intent = ParseBackupRecord(LoadFile(path));
+    const auto intent = ParseBackupRecord(LoadFile(path, kMaxBackupRecordBytes));
     std::vector<std::filesystem::path> records;
     std::map<std::filesystem::path, std::vector<std::filesystem::path>> files;
     for (const auto& file : intent.files) {

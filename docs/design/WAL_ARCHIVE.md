@@ -43,11 +43,11 @@ The lease is released before shipping, so a slow archive never delays DDL; stage
 ## Shipping and seal records
 
 The pass ships every staged file, then publishes its seal record, then removes the staged files the record lists.
-Publication has four steps: write the record to `.chunkdb.archive/directory.<id>/` and sync it, ship it, atomically replace `.chunkdb.archive/chain` with its name and sync, then remove the staged record and the files it lists.
+The writer syncs the record in `.chunkdb.archive/directory.<id>/`, ships it, then atomically replaces and syncs `.chunkdb.archive/chain`. Cleanup removes the listed dependencies, syncs surviving epoch directories and the catalog staging directory, and syncs the staging parent after removing empty directories. Only then does it unlink the staged record and sync its directory.
 The staged record is the intent: a writer start that finds one ships the same bytes again (equal bytes count as shipped), points `chain` at it and removes it before its first pass, so a record published before a crash stays the predecessor of the next one.
 Recovery validates the bound destination and the intent's dependencies before shipping the seal.
 For `--archive-command` the exact command and its success acknowledgements bind the destination; the operator must keep that command pointed at the same archive for the lifetime of the chain.
-`--archive-dir` copies to a `.`-prefixed temporary name, syncs it, renames it without replacing and syncs the directory; an existing file is compared byte for byte and synced along with its directory before it counts as shipped.
+`--archive-dir` creates an exclusive [owner-only](../storage-format/file-permissions.md) temporary file, streams and syncs its contents, renames it without replacing and syncs the directory. An existing file is compared byte for byte and synced along with its directory before it counts as shipped.
 `--archive-command` runs through the system shell with `%p` the local path, `%f` the archive-relative name and `%%` a `%`; exit status 0 means shipped, and the command must accept a file it already shipped with equal bytes.
 A failed pass is retried every interval; staged files stay in the data directory meanwhile, and SHOW STATUS shows `archive` with the error and the staged bytes.
 

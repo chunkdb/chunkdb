@@ -834,6 +834,25 @@ void TestShutdownWalFlushFailureIsLogged() {
     assert(logs.Contains("durability_mode=relaxed"));
     assert(logs.Contains("error=\"injected WAL open failure:"));
 
+    // A one-shot open failure is recoverable by the final WAL barrier.
+    {
+        chunkdb::ChunkStore store(config);
+        assert(store.GetBlockBits(0, 0) == "10101010");
+    }
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(8, 0, "11001100");
+#ifdef _WIN32
+        _putenv_s("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE", "1");
+        _putenv_s("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE", "1");
+#else
+        setenv("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE", "1", 1);
+        setenv("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE", "1", 1);
+#endif
+    }
+    std::uint64_t generation = 0U;
+    assert(chunkdb::TryParseSnapshotGenerationRecord(chunkdb::LoadFile(data_dir / "chunkdb.snapshot"), &generation));
+    assert((generation & 1U) != 0U);
     RemoveAllWithRetry(data_dir);
 }
 

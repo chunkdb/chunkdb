@@ -1407,6 +1407,78 @@ struct PrivateRestoreCleanup {
     ~PrivateRestoreCleanup() { if (!released) RemoveBackupStaging(path); }
 };
 
+// Keep ownership outside the strict backup inventory. A copied marker or
+// a directory moved from another target cannot authorize removal.
+std::vector<std::uint8_t> StreamInputOwner(const std::filesystem::path& scratch,
+    const crypto::Sha256Digest& target, const std::filesystem::path& input) {
+    std::vector<std::uint8_t> bytes{'C', 'K', 'B', 'U'};
+    bytes.insert(bytes.end(), target.begin(), target.end());
+    const auto operation = scratch.filename().string();
+    bytes.insert(bytes.end(), operation.begin(), operation.end());
+    for (const auto& path : {scratch, input}) {
+        RequirePlainPath(path, true);
+        const auto identity = RevisionRestoreIdentity(path);
+        WriteLe64(bytes, identity.volume);
+        bytes.insert(bytes.end(), identity.file.begin(), identity.file.end());
+    }
+    WriteLe32(bytes, Crc32(bytes));
+    return bytes;
+}
+
+void ReclaimStreamInputs(const std::filesystem::path& source, const std::filesystem::path& parent,
+    const std::string& prefix, const crypto::Sha256Digest& target) {
+    std::vector<std::filesystem::path> candidates;
+    for (const auto& entry : backup_detail::DirectoryEntries(parent)) {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with(prefix) && name.size() == prefix.size() + 32U &&
+            name.find_first_not_of("0123456789abcdef", prefix.size()) == std::string::npos)
+            candidates.push_back(entry.path());
+    }
+    for (const auto& scratch : candidates) {
+        RequireDisjointBackupPaths(source, scratch);
+        RequirePlainPath(scratch, true);
+        const auto owner = scratch / "owner";
+        const auto input = scratch / "input";
+        const auto removing = scratch / "removing";
+        const bool moved = std::filesystem::symlink_status(removing).type() != std::filesystem::file_type::not_found;
+        // A crash before publication of the owner or after deletion of
+        // the payload may leave a shell that cannot authorize any removal.
+        if (std::filesystem::symlink_status(owner).type() == std::filesystem::file_type::not_found ||
+            (!moved && std::filesystem::symlink_status(input).type() == std::filesystem::file_type::not_found)) {
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "unclaimed backup stream workspace retained",
+                {{"path", scratch.string()}});
+            continue;
+        }
+        const auto& payload = moved ? removing : input;
+        const auto expected = StreamInputOwner(scratch, target, payload);
+        if (LoadFile(owner, expected.size()) != expected)
+            throw std::runtime_error("unverified backup stream temporary copy retained: " + scratch.string());
+        {
+            // The creating restore holds this OS lock before the marker
+            // becomes visible. A live owner or an uncertain lock stops retry.
+            RequirePlainPath(scratch / kProcessLockDirName, true);
+            RequirePlainPath(scratch / kProcessLockDirName / "writer.lock");
+            ProcessLock lock(scratch);
+            if (StreamInputOwner(scratch, target, payload) != expected || LoadFile(owner, expected.size()) != expected)
+                throw std::runtime_error("backup stream temporary copy changed: " + scratch.string());
+            for (const auto& name : ListBackupSourceDirectory(scratch)) {
+                if (name != "owner" && name != payload.filename() && name != kProcessLockDirName)
+                    throw std::runtime_error("unexpected entry in backup stream temporary directory: " + scratch.string());
+            }
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "removing interrupted backup stream input",
+                {{"path", scratch.string()}});
+            if (!moved) ExclusiveMove(input, removing);
+            if (StreamInputOwner(scratch, target, removing) != expected)
+                throw std::runtime_error("backup stream temporary copy changed during cleanup: " + removing.string());
+            SyncDirectoryPath(scratch);
+            if (const auto error = RemoveBackupTemporaryTree(removing))
+                throw std::system_error(error, "cannot remove interrupted backup stream input " + scratch.string());
+            SyncDirectoryPath(scratch);
+        }
+        RemoveBackupStaging(scratch);
+    }
+}
+
 // Publish each newly created ancestor with its sync debt already in it.
 // On retry this stops at the first existing ancestor with no restore debt.
 void EnsureRestoreParent(const std::filesystem::path& directory) {
@@ -1515,7 +1587,7 @@ void StageRevisionRestore(const std::filesystem::path& target, const std::filesy
     const auto scratch = target.parent_path() / (".chunkdb.restore-work." + StoreIdHex(NewStoreId()));
     if (!CreateOwnerOnlyDirectory(scratch)) throw std::runtime_error("restore workspace directory already exists");
     PrivateRestoreCleanup cleanup{scratch};
-    if (!PublishNewFile(scratch / kRestoreIncompleteName, {'C', 'K', 'R', 'I'}))
+    if (!PublishNewFile(scratch / kRestoreIncompleteName, BackupGuardBytes(kRestoreIncompleteName)))
         throw std::runtime_error("restore workspace directory is already owned");
     claim.entries.emplace(private_copy.filename().string(), RevisionRestoreIdentity(scratch));
     WriteRevisionRestoreClaim(target, claim);
@@ -1565,17 +1637,23 @@ crypto::Sha256Digest InstalledArchiveRestoreOutput(const std::filesystem::path& 
     return digest.Finish();
 }
 
+void RequireNoInterruptedRestore(const std::filesystem::path& parent) {
+    for (const auto& entry : backup_detail::DirectoryEntries(parent))
+        if (entry.path().filename().string().rfind(".chunkdb.restore.", 0U) == 0U)
+            throw std::runtime_error("an interrupted restore temporary copy remains: " + entry.path().string());
+}
+
 BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const std::filesystem::path& destination,
     const std::filesystem::path& archive, const ArchiveRestorePoint& point) {
     const bool revision_restore = point.revision.has_value();
     const bool guarded_restore = revision_restore || point.until_ms.has_value();
-    if (guarded_restore) RequireDisjointBackupPaths(source, destination);
-    else RequireBackupTarget(source, destination);
     if (std::filesystem::is_regular_file(source)) {
         if (!archive.empty()) throw std::invalid_argument("archive restore requires a directory backup from BACKUP TO");
         RestoreBackupStream(source, destination);
         return {};
     }
+    if (guarded_restore) RequireDisjointBackupPaths(source, destination);
+    else RequireBackupTarget(source, destination);
 #ifdef _WIN32
     const auto backup = CanonicalBackupPath(source);
 #else
@@ -1637,9 +1715,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     const auto staging_parent = guarded_restore ? target : target.parent_path();
     if (!guarded_restore) {
         EnsureRestoreParent(staging_parent);
-        for (const auto& entry : backup_detail::DirectoryEntries(staging_parent))
-            if (entry.path().filename().string().rfind(".chunkdb.restore.", 0U) == 0U)
-                throw std::runtime_error("an interrupted restore temporary copy remains: " + entry.path().string());
+        RequireNoInterruptedRestore(staging_parent);
     }
     const auto temporary = staging_parent / (".chunkdb.restore." + StoreIdHex(NewStoreId()));
     if (guarded_restore) StageRevisionRestore(target, temporary, revision_destination.claim);
@@ -1647,7 +1723,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     bool moved = false;
     try {
         // The private store must also refuse opens while it is incomplete.
-        if (!guarded_restore && !PublishNewFile(temporary / kRestoreIncompleteName, {'C', 'K', 'R', 'I'}))
+        if (!guarded_restore && !PublishNewFile(temporary / kRestoreIncompleteName, BackupGuardBytes(kRestoreIncompleteName)))
             throw std::runtime_error("restore temporary directory is already owned");
         SyncDirectoryPath(staging_parent);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_GUARD_ONCE");
@@ -1804,6 +1880,39 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     return {.skipped = archive_plan ? std::move(archive_plan->skipped) : std::vector<std::string>{}};
 }
 } // namespace
+
+void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination) {
+    const auto source = CanonicalBackupPath(stream);
+    RequirePlainPath(source);
+    RequireDisjointBackupPaths(source, destination);
+    const auto target = CanonicalBackupPath(destination);
+    const auto parent = target.parent_path();
+    EnsureRestoreParent(parent);
+    crypto::Sha256 hash;
+    const auto spelling = target.generic_u8string();
+    hash.Update({reinterpret_cast<const std::uint8_t*>(spelling.data()), spelling.size()});
+    const auto digest = hash.Finish();
+    StoreId id{};
+    std::copy_n(digest.begin(), id.size(), id.begin());
+    // A short name leaves room for the unpacked paths. The owner record
+    // holds the full digest.
+    const auto prefix = ".chunkdb.backup-input." + StoreIdHex(id).substr(0U, 16U) + ".";
+    ReclaimStreamInputs(source, parent, prefix, digest);
+    RequireBackupTarget(source, target);
+    // Do not unpack another full input when an earlier installation
+    // already prevents restore. Recheck at installation after extraction.
+    RequireNoInterruptedRestore(parent);
+    const auto scratch = parent / (prefix + StoreIdHex(NewStoreId()));
+    if (!CreateOwnerOnlyDirectory(scratch)) throw std::runtime_error("backup stream temporary directory already exists");
+    PrivateRestoreCleanup cleanup{scratch};
+    ProcessLock lock(scratch);
+    const auto unpacked = scratch / "input";
+    if (!CreateOwnerOnlyDirectory(unpacked) || !PublishNewFile(scratch / "owner", StreamInputOwner(scratch, digest, unpacked)))
+        throw std::runtime_error("backup stream temporary copy is already owned");
+    SyncDirectoryPath(parent);
+    UnpackBackupStreamFile(source, unpacked);
+    RestoreBackup(unpacked, target);
+}
 
 void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination) {
     (void)RestoreBackupImpl(source, destination, {}, {});

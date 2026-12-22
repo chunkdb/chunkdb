@@ -1959,6 +1959,36 @@ void RecoveryUndecidedCutBase() {
     assert(RecoveryArtifactSnapshot(f.root) == deleted);
 }
 
+void RecoveryUndecidedDependencyOrder() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(PrepareRecoveryFixture(f.root, owner)));
+    const std::array epochs{kRecoveryEpoch, StoreId{9U}};
+    const CommitGroupId first{5U}, second{6U};
+    const auto publish = [&](std::size_t ordinal, bool reverse) {
+        auto manifest = RecoveryTable();
+        manifest.store_id = epochs[ordinal];
+        const Geometry geometry(manifest.geometry, manifest.schema);
+        const auto table = f.root / "tables" / (ordinal == 0U ? "alpha" : "beta");
+        const auto path = ChunkWalPath(table, geometry, {0, 0});
+        std::filesystem::create_directories(path.parent_path());
+        Save(StoreManifestPath(table), SerializeStoreManifest(manifest));
+        Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = manifest.store_id}));
+        auto wal = BuildWalHeader({0, 0}, manifest.store_id, manifest.features);
+        AppendRecoveryFrame(wal, {reverse ? second : first, 2U, ordinal}, 7U, 11U);
+        AppendRecoveryFrame(wal, {reverse ? first : second, 2U, ordinal}, 8U, 12U);
+        Save(path, wal);
+    };
+    publish(0U, false);
+    publish(1U, false);
+    RecoveryPlanFacts facts;
+    CollectRecoveryPlan(owner, facts);
+    assert(facts.membership.groups.size() == 2U && facts.cuts.size() == 2U);
+    publish(1U, true);
+    RejectWith("dependency cycle", [&] { CollectRecoveryPlan(owner, facts); });
+    assert(facts.membership.undecided.size() == 4U && facts.membership.groups.empty() && facts.cuts.empty());
+}
+
 void RecoveryPlanObservationRollback() {
     Fixture f;
     CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
@@ -5004,6 +5034,7 @@ int main(int argc, char** argv) {
         Case{"recovery-whole-group-classification", RecoveryWholeGroupClassification},
         Case{"recovery-plan-decision-and-observation-sources", RecoveryPlanDecisionAndObservationSources},
         Case{"recovery-undecided-cut-base", RecoveryUndecidedCutBase},
+        Case{"recovery-undecided-dependency-order", RecoveryUndecidedDependencyOrder},
         Case{"recovery-plan-observation-rollback", RecoveryPlanObservationRollback},
         Case{"recovery-plan-cut-conflicts-with-superseded-group", RecoveryPlanCutConflictsWithSupersededGroup},
         Case{"recovery-rollback-and-feed-owners", RecoveryRollbackAndFeedOwners},

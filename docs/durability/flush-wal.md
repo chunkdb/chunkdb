@@ -16,7 +16,7 @@ A successful barrier protects its state through later checkpoints. Changing a ta
 
 For a standalone writer with a shared durability log, a native WAL barrier supplies the durability proof that maintenance records before retiring a segment. Explicit `FLUSH WAL` completes independently of physical segment deletion.
 
-On a fenced table, orderly close, including RECOVER TABLE, attempts to append pending relaxed batches whose WALs can still accept them. It leaves unresolved WALs to recovery. A successful FLUSH WAL reply confirms that the barrier completed.
+On a fenced table, orderly close, including RECOVER TABLE, attempts to append pending relaxed batches whose WALs can still accept them. It leaves unresolved WALs to recovery. If a batch is still pending after the final drain, the table leaves the snapshot generation open and reports the failure to a replacement writer during a reopen. A successful FLUSH WAL reply confirms that the barrier completed.
 
 Barrier time grows with the files and directories written without sync since the preceding barrier. The server uses up to 16 sync threads per table and schedules table barriers on the shared maintenance pool. Above 65,536 tracked entries a table syncs the affected large-chunk directories and their files. Above 65,536 such directories it syncs the entire table. On Windows, checkpoint publication and WAL rollback that need the publication lock wait for the barrier's syncs.
 

@@ -32,10 +32,14 @@ RECOVER TABLE waits for backup metadata capture and pinning, so a backup copies 
 The multi-table capture keeps the catalog inventory stable through its cut. Tables created after capture are outside the copy.
 
 Resident pinning flushes staged frames under chunk locks; cold chunks are hard-linked without loading payloads, and file validation/copying occurs after the pin phase.
+On Linux and macOS, backup opens each large-chunk directory relative to the pinned table directory without following links. It lists and links files through the same descriptor and checks that the directory names still refer to the captured directories before finishing the table cut.
 Accepted frames above a table's cut are excluded; a cold WAL with no such frames preserves its captured whole file, including a recoverable interrupted tail.
-`.chunkdb.backup.incomplete` contains `CKBI`; `.chunkdb.restore.incomplete` contains `CKRI`; either guard takes precedence over a completed record.
+`.chunkdb.backup.incomplete` contains `CKBI` and the ordinary restore guard `.chunkdb.restore.incomplete` contains `CKRI`. Reinstating either guard after a failed completion sync preserves its original bytes. Either guard takes precedence over a completed record.
 Writer opening refuses these guards and the completed backup marker; read-only opening refuses the guards and opens a completed backup only after its inventory checks out.
 Verification checks inventory, checksums, identities, framing, and revision cuts.
+
+An offline stream restore unpacks into `input` inside a private sibling `.chunkdb.backup-input.<target>.<operation>`. The target component encodes the first 8 bytes of the SHA-256 digest of the canonical destination's generic UTF-8 path. The operation is a random 16-byte identifier. Both components use lowercase hex.
+The sibling's `owner` file contains `CKBU`, the full target digest, the sibling name, the volume and file identities of the sibling and input directories, and a trailing CRC32. Retry checks this record under the sibling's writer lock before moving `input` to `removing` and deleting the verified directory. These files stay outside the backup inventory.
 
 Backup staging names are `<data_dir_id hex32>.<nonce hex32>` under `.chunkdb.backups/`; their source identity records ownership even before writing `.chunkdb.backup.owner`.
 The owner record is exactly 56 bytes: `CKBS`, source ID (16 bytes), nonce (32 lowercase ASCII hex bytes), CRC32 over the first 52 bytes.
