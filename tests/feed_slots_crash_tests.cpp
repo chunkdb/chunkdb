@@ -12,8 +12,13 @@
 #include <mutex>
 #include <stdexcept>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <optional>
+#include <sstream>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -28,12 +33,17 @@
 #include <unistd.h>
 #endif
 
+#include "admin.hpp"
+#include "backup.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
+#include "store_manifest.hpp"
+#include "verify.hpp"
 #include "wal_replay.hpp"
 
 namespace {
@@ -646,6 +656,306 @@ void BlockBatchMessageFollowsCommitPoint(const std::string& executable) {
         assert(!reader.Next());
     }
 }
+
+CatalogConfig LiveCheckpointConfig(const std::filesystem::path& path) {
+    auto config = Config(path);
+    config.default_options.checkpoint_update_interval = 1U;
+    config.default_options.wal_group_commit_updates = 8U;
+    return config;
+}
+
+[[noreturn]] void CrashAfterLiveCheckpointDelivery(const std::filesystem::path& root, bool exhausted) {
+    const auto config = LiveCheckpointConfig(root / "primary");
+    constexpr auto last_ceiling = std::numeric_limits<std::uint64_t>::max();
+    if (exhausted) {
+        { TableCatalog catalog(config); (void)feed_test::CreateDefault(catalog); }
+        AtomicWrite(config.data_dir / "tables/default/chunkdb.version",
+            SerializeVersionClockRecord(last_ceiling - 65536U), true, true);
+    }
+    TableCatalog primary(config);
+    const auto table = exhausted ? primary.Require("default") : feed_test::CreateDefault(primary);
+    auto ordinary = table->SubscribeFeed();
+    auto replica = table->SubscribeFeed({.replication = true});
+    auto lease = table->Acquire();
+    auto& store = lease->store();
+
+    auto token = store.ReserveChunkVersionForTests();
+    const auto ceiling = store.VersionClockCeilingForTests();
+    if (exhausted) {
+        assert(ceiling == last_ceiling);
+    } else {
+        const auto extension_at = token + (ceiling - token) / 2U;
+        store.ArmVersionClockExtensionPauseForTests();
+        while (token < extension_at) token = store.ReserveChunkVersionForTests();
+        assert(store.WaitForVersionClockExtensionPauseForTests());
+    }
+    while (token < ceiling - 2U) token = store.ReserveChunkVersionForTests();
+
+    store.ArmCheckpointPublishAttemptForTests(/*pause=*/true);
+    std::thread writer([&] { store.SetBlockBits(0, 0, Bits(1U)); });
+    assert(store.WaitForCheckpointPublishAttemptForTests());
+    const auto change = Next(*ordinary);
+    assert(change->kind == FeedEntry::Kind::kChange && change->position.revision == ceiling - 1U);
+    assert(store.VersionClockCeilingForTests() == ceiling && store.RuntimeStats().wal_batch_flushes == 0U);
+
+    const auto replication = Next(*replica);
+    assert(replication->kind == FeedEntry::Kind::kReplication && replication->position == change->position);
+    auto follower = std::make_shared<TableCatalog>(Config(root / "follower"));
+    (void)follower->Create("default", [&] {
+        return TableDefinition{.geometry = store.geometry().config(), .options = follower->default_options(),
+            .schema = std::nullopt, .follower_epoch = table->store_id()};
+    });
+    if (exhausted) {
+        follower.reset();
+        AtomicWrite(root / "follower/tables/default/chunkdb.version", SerializeVersionClockRecord(last_ceiling), true, true);
+        follower = std::make_shared<TableCatalog>(Config(root / "follower"));
+    }
+    CommandEngine engine(EngineConfig{.require_auth = false}, follower);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(replication->protocol_frame);
+    const std::vector<std::optional<std::string>> parameters{*replication->protocol_frame};
+    assert(engine.Execute(session, "APPLY $1\r\n", parameters) == "+applied\r\n");
+    ExitAbruptly(kCrashExit);
+}
+
+void RecoverAfterLiveCheckpointDelivery(const std::string& executable, bool exhausted) {
+    test::ScopedTempDir directory("chunkdb-feed-live-checkpoint-crash");
+    const auto root = directory.path();
+    assert(RunChild(executable, {"--crash-live-checkpoint", root.string(), exhausted ? "exhausted" : "extendable"}) == kCrashExit);
+    const auto table_dir = root / "primary" / "tables" / "default";
+    std::uint64_t ceiling = 0U;
+    assert(TryParseVersionClockRecord(LoadFile(table_dir / "chunkdb.version"), &ceiling));
+    const auto manifest = ReadStoreManifest(table_dir);
+    assert(manifest);
+    const FeedPosition lost{manifest->store_id, ceiling - 1U};
+
+    for (const bool reopened : {false, true}) {
+        TableCatalog primary(LiveCheckpointConfig(root / "primary"));
+        const auto table = primary.Require("default");
+        {
+            const auto lease = table->Acquire();
+            assert(!lease->store().BlockExists(0, 0));
+            assert(lease->store().CompletedRevision() == lost.revision);
+        }
+        auto resumed = table->SubscribeFeed({.after = lost});
+        const auto resync = Next(*resumed);
+        assert(resync->kind == FeedEntry::Kind::kResync && resync->position == lost);
+        auto relay = table->SubscribeFeed({.after = lost, .replication = true});
+        assert(Next(*relay)->kind == FeedEntry::Kind::kResync);
+        assert(LoadFile(table_dir / "chunkdb.version") == SerializeVersionClockRecord(ceiling));
+        if (reopened && !exhausted) {
+            table->Acquire()->store().SetBlockBits(0, 0, Bits(2U));
+            const auto following = Next(*resumed);
+            assert(following->kind == FeedEntry::Kind::kChange && following->position.revision == ceiling);
+            assert(following->blocks.size() == 1U);
+            assert(!following->blocks[0].before && MatchesBitsRow(following->blocks[0].after, 2U));
+            auto rebuilding = table->SubscribeFeed({.after = following->position});
+            assert(!rebuilding->Next());
+        }
+    }
+
+    TableCatalog follower(Config(root / "follower"));
+    const auto mirrored = follower.Require("default")->Acquire();
+    assert(mirrored->store().GetChunkVersion(0, 0) == lost.revision);
+    assert(mirrored->store().GetBlockBits(0, 0) == Bits(1U));
+}
+
+[[noreturn]] void CrashAfterCreate(const std::filesystem::path& root) {
+    TableCatalog catalog(LiveCheckpointConfig(root));
+    (void)catalog.Create("old", txn_test::Config({}).geometry, catalog.default_options());
+    catalog.Require("old")->Acquire()->store().SetBlockBits(0, 0, Bits(1U));
+    catalog.Drop("old");  // The next table's clock starts above one.
+    (void)feed_test::CreateDefault(catalog);
+    ExitAbruptly(kCrashExit);
+}
+
+// The decision to store a synced mode is durable, and the relaxed session
+// that ran until then never closes.
+[[noreturn]] void CrashChangingMode(const std::filesystem::path& root) {
+    const auto catalog = std::make_shared<TableCatalog>(LiveCheckpointConfig(root));
+    feed_test::CreateDefault(*catalog)->Acquire()->store().SetBlockBits(0, 0, Bits(1U));
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    txn_test::ScopedEnv armed("CHUNKDB_FAILPOINT_CRASH_MIGRATION_AFTER_DECISION_ONCE", "1");
+    std::cerr << engine.Execute(session, "MIGRATE 'sync' ALTER TABLE default SET durability_mode = 'fsync-wal'\r\n");
+    ExitAbruptly(1);
+}
+
+// The last position the crashed session can have delivered.
+FeedPosition LastReserved(const std::filesystem::path& table_dir) {
+    std::uint64_t ceiling = 0U;
+    assert(TryParseVersionClockRecord(LoadFile(table_dir / "chunkdb.version"), &ceiling));
+    const auto manifest = ReadStoreManifest(table_dir);
+    assert(manifest);
+    return {manifest->store_id, ceiling - 1U};
+}
+
+void ExpectResync(TableCatalog& catalog, const FeedPosition& after) {
+    const auto table = catalog.Require("default");
+    auto ordinary = table->SubscribeFeed({.after = after});
+    assert(Next(*ordinary)->kind == FeedEntry::Kind::kResync);
+    auto replica = table->SubscribeFeed({.after = after, .replication = true});
+    assert(Next(*replica)->kind == FeedEntry::Kind::kResync);
+}
+
+std::string OpenError(const CatalogConfig& config) {
+    try { TableCatalog catalog(config); } catch (const std::exception& error) { return error.what(); }
+    return {};
+}
+
+void UncertainCutOutlivesTransitions(const std::string& executable) {
+    const auto crash = [&](const std::filesystem::path& root, bool exhausted) {
+        assert(RunChild(executable, {"--crash-live-checkpoint", root.string(), exhausted ? "exhausted" : "extendable"}) == kCrashExit);
+        return LastReserved(root / "primary/tables/default");
+    };
+    {
+        test::ScopedTempDir directory("chunkdb-feed-cut-alter");
+        const auto lost = crash(directory.path(), false);
+        const auto config = LiveCheckpointConfig(directory.path() / "primary");
+        TableOptionsUpdate synced;
+        synced.durability_mode = DurabilityMode::kFsyncWal;
+        {
+            TableCatalog catalog(config);
+            catalog.SetOptions("default", synced);
+            ExpectResync(catalog, lost);
+        }
+        TableCatalog reopened(config);
+        assert(reopened.Require("default")->Info().options.durability_mode == DurabilityMode::kFsyncWal);
+        ExpectResync(reopened, lost);
+    }
+    {
+        // A writer that cannot serve a watch still erases the crash evidence.
+        test::ScopedTempDir directory("chunkdb-feed-cut-shared");
+        const auto lost = crash(directory.path(), false);
+        const auto config = LiveCheckpointConfig(directory.path() / "primary");
+        {
+            auto shared = config;
+            shared.allow_multiple_processes = true;
+            TableCatalog catalog(shared);
+        }
+        TableCatalog reopened(config);
+        ExpectResync(reopened, lost);
+    }
+    {
+        test::ScopedTempDir directory("chunkdb-feed-cut-mode-crash");
+        assert(RunChild(executable, {"--crash-mode-change", directory.path().string()}) == kCrashExit);
+        const auto table_dir = directory.path() / "tables/default";
+        const auto last = LastReserved(table_dir);
+        assert(ReadFeedRecoveryCeiling(table_dir) == last.revision + 1U);
+        TableCatalog catalog(LiveCheckpointConfig(directory.path()));
+        assert(catalog.Require("default")->Info().options.durability_mode == DurabilityMode::kFsyncWal);
+        ExpectResync(catalog, last);
+    }
+}
+
+void RecoveryRecordGuardsTheClock(const std::string& executable, bool exhausted) {
+    test::ScopedTempDir directory("chunkdb-feed-cut-clock");
+    assert(RunChild(executable, {"--crash-live-checkpoint", directory.path().string(), exhausted ? "exhausted" : "extendable"}) == kCrashExit);
+    const auto config = LiveCheckpointConfig(directory.path() / "primary");
+    const auto table_dir = config.data_dir / "tables/default";
+    const auto lost = LastReserved(table_dir);
+    { TableCatalog recovered(config); }
+    const auto record_path = table_dir / kFeedRecoveryFileName;
+    const auto record = LoadFile(record_path);
+    const auto clock = LoadFile(table_dir / "chunkdb.version");
+    const auto verify = [&] {
+        std::ostringstream findings;
+        const auto errors = VerifyDataDirectory(config.data_dir, findings).errors;
+        assert((errors == 0U) == (findings.str().find("VERIFY error") == std::string::npos));
+        return findings.str();
+    };
+    assert(verify().find("VERIFY error") == std::string::npos);
+
+    // Damage stops the writer, the verifier and the rebuild alike.
+    assert(record.size() > 8U);
+    auto truncated = record, corrupt = record;
+    truncated.resize(record.size() - 1U);
+    auto& last = corrupt.at(record.size() - 1U);
+    last = static_cast<std::uint8_t>(last ^ 0xFFU);
+    for (const auto& damaged : {truncated, corrupt}) {
+        AtomicWrite(record_path, damaged, true, true);
+        assert(OpenError(config).find("invalid live watch recovery record") != std::string::npos);
+        assert(verify().find("feed_recovery_invalid") != std::string::npos);
+        std::ostringstream findings;
+        bool refused = false;
+        try { (void)RebuildVersionClock(config.data_dir, findings); }
+        catch (const std::runtime_error& error) {
+            refused = std::string(error.what()).find("no clock was changed") != std::string::npos;
+        }
+        assert(refused && LoadFile(table_dir / "chunkdb.version") == clock);
+    }
+    AtomicWrite(record_path, record, true, true);
+
+    // The record proves reservations the empty table's other files do not.
+    AtomicWrite(table_dir / "chunkdb.version", SerializeVersionClockRecord(2U), true, true);
+    assert(OpenError(config).find("live watch recovery record") != std::string::npos);
+    assert(verify().find("version_clock_invalid") != std::string::npos);
+    std::filesystem::remove(table_dir / "chunkdb.version");
+    std::filesystem::remove(table_dir / ".chunkdb.initialized");
+    assert(OpenError(config).find("rebuild-version-clock") != std::string::npos);
+    assert(verify().find("version_bookkeeping_missing") != std::string::npos);
+    std::ostringstream findings;
+    const auto rebuilt = RebuildVersionClock(config.data_dir, findings);
+    assert(rebuilt.size() == 1U && rebuilt.front().rewritten && rebuilt.front().highest_revision == lost.revision);
+    assert(rebuilt.front().ceiling == (exhausted ? std::numeric_limits<std::uint64_t>::max()
+                                                 : lost.revision + kRebuiltVersionClockMargin));
+    TableCatalog reopened(config);
+    ExpectResync(reopened, lost);
+}
+
+void BackupAfterRecoveryRejectsTheLostPosition(const std::string& executable, bool exhausted) {
+    test::ScopedTempDir directory("chunkdb-feed-cut-backup");
+    const auto root = std::filesystem::canonical(directory.path());
+    assert(RunChild(executable, {"--crash-live-checkpoint", root.string(), exhausted ? "exhausted" : "extendable"}) == kCrashExit);
+    const auto lost = LastReserved(root / "primary/tables/default");
+    FeedPosition fork{lost.epoch, 0U};
+    {
+        TableCatalog recovered(LiveCheckpointConfig(root / "primary"));
+        const auto backup = recovered.BackupTo(root / "directory", {});
+        assert(backup.tables.size() == 1U);
+        fork.revision = backup.tables.front().revision;
+        std::ofstream output(root / "stream", std::ios::binary);
+        const auto stream = recovered.BackupStream({});
+        for (auto fragment = stream->Next();; fragment = stream->Next()) {
+            output.write(reinterpret_cast<const char*>(fragment.bytes.data()), static_cast<std::streamsize>(fragment.bytes.size()));
+            if (fragment.last) break;
+        }
+        output.close();
+        assert(output);
+    }
+    assert(fork.revision == lost.revision + (exhausted ? 0U : 1U));
+    for (const std::string_view form : {"directory", "stream"}) {
+        const auto target = root / ("restored-" + std::string(form));
+        RestoreBackup(root / form, target);
+        TableCatalog restored(LiveCheckpointConfig(target));
+        assert(!restored.Require("default")->Acquire()->store().BlockExists(0, 0));
+        const auto table = restored.Require("default");
+        // No lost write can hold a reserved cut, so that fork stays usable.
+        auto resumed = table->SubscribeFeed({.after = fork});
+        if (exhausted) assert(Next(*resumed)->kind == FeedEntry::Kind::kResync);
+        else {
+            assert(!resumed->Next() && resumed->position().revision == fork.revision);
+            ExpectResync(restored, lost);
+        }
+    }
+}
+
+void EmptyBaselineSurvivesCrash(const std::string& executable) {
+    test::ScopedTempDir directory("chunkdb-feed-cut-empty");
+    assert(RunChild(executable, {"--crash-after-create", directory.path().string()}) == kCrashExit);
+    const auto last = LastReserved(directory.path() / "tables/default");
+    assert(last.revision > 0U);
+    TableCatalog catalog(LiveCheckpointConfig(directory.path()));
+    const auto table = catalog.Require("default");
+    auto replica = table->SubscribeFeed({.after = FeedPosition{last.epoch, 0U}, .replication = true});
+    assert(!replica->Next() && replica->position().revision == last.revision);
+    ExpectResync(catalog, last);
+    table->Acquire()->store().SetBlockBits(0, 0, Bits(1U));
+    const auto first = Next(*replica);
+    assert(first->kind == FeedEntry::Kind::kReplication && first->position.revision == last.revision + 1U);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -660,6 +970,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string_view(argv[1]) == "--exit-busy") ExitWhileBusy(argv[2]);
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--crash-live-checkpoint")
+            CrashAfterLiveCheckpointDelivery(argv[2], std::string_view(argv[3]) == "exhausted");
+        if (argc == 3 && std::string_view(argv[1]) == "--crash-after-create") CrashAfterCreate(argv[2]);
+        if (argc == 3 && std::string_view(argv[1]) == "--crash-mode-change") CrashChangingMode(argv[2]);
         if (argc == 6 && std::string_view(argv[1]) == "--crash")
             return Crash(argv[2], ParseDurabilityMode(argv[3]), argv[4], std::string_view(argv[5]) == "empty");
         if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
@@ -670,6 +984,13 @@ int main(int argc, char** argv) {
         if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
             return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
+        for (const bool exhausted : {false, true}) {
+            RecoverAfterLiveCheckpointDelivery(std::filesystem::absolute(argv[0]).string(), exhausted);
+            RecoveryRecordGuardsTheClock(std::filesystem::absolute(argv[0]).string(), exhausted);
+            BackupAfterRecoveryRejectsTheLostPosition(std::filesystem::absolute(argv[0]).string(), exhausted);
+        }
+        UncertainCutOutlivesTransitions(std::filesystem::absolute(argv[0]).string());
+        EmptyBaselineSurvivesCrash(std::filesystem::absolute(argv[0]).string());
         ChildDeadline(std::filesystem::absolute(argv[0]).string());
         ExitWhileBusyEnds(std::filesystem::absolute(argv[0]).string());
         std::size_t count = 0U;

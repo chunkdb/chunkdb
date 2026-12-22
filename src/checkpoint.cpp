@@ -346,7 +346,8 @@ void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,
 void ChunkStore::MaybeCheckpointChunk(
     const ChunkCoord& chunk_coord,
     const std::shared_ptr<RegularChunk>& chunk,
-    IndexCheckpoint flush_indexes) {
+    IndexCheckpoint flush_indexes,
+    FeedTestHook* write_hook) {
     // A background checkpoint owns the files; it schedules the next one for
     // the writes made meanwhile when it ends (RunBackgroundCheckpoint).
     if (chunk->checkpoint_io) {
@@ -371,6 +372,7 @@ void ChunkStore::MaybeCheckpointChunk(
     }
 
     // Foreground policy and legacy maintenance backpressure run in the caller.
+    const FeedWritePhaseTiming timing{write_hook, FeedTestHook::WritePhase::kInlineCheckpoint, chunk->version};
     try {
         (void)CheckpointChunk(chunk_coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes);
     } catch (const std::exception& error) {

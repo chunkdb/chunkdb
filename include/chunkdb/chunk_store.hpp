@@ -50,6 +50,8 @@ class NativeFilePath;
 class WalPathBuffer;
 
 class ChangeFeed;
+class FeedWriteGuard;
+struct FeedTestHook;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
 struct WriteMetadata;
@@ -1437,8 +1439,9 @@ class ChunkStore {
     // Threads waiting for another thread's preparation of the same WAL
     // directory.
     [[nodiscard]] std::size_t WalDirPrepareWaitersForTests() const;
-    void ArmCheckpointPublishAttemptForTests();
+    void ArmCheckpointPublishAttemptForTests(bool pause = false);
     [[nodiscard]] bool WaitForCheckpointPublishAttemptForTests();
+    void ResumeCheckpointPublishAttemptForTests();
     void ArmConditionalMutationPauseForTests(
         ConditionalMutationPausePoint point);
     [[nodiscard]] bool WaitForConditionalMutationPauseForTests();
@@ -1554,9 +1557,9 @@ class ChunkStore {
     // table dropped and created again under the same name).
     void RequireStoreStillOnDisk() const;
     void HandOverUnsyncedOnClose(std::shared_ptr<UnsyncedArtifacts> sink);
-    // Called by the destructor: a WALFLUSH-like sync, unless the store is
-    // handed over, read-only or fail-closed. Failures are logged.
-    void SyncUnsyncedOnClose() noexcept;
+    // Returns true when the close leaves no unsynced or unflushed writes.
+    // Hands over pending artifacts on an in-process reopen.
+    [[nodiscard]] bool SyncUnsyncedOnClose(bool flushed) noexcept;
     void AdoptUnsynced(const UnsyncedArtifacts& artifacts);
     // The drain and sync of what was written without a sync, shared by
     // WalBarrier and feed slot passes. The caller holds wal_barrier_mutex_,
@@ -1886,6 +1889,8 @@ class ChunkStore {
     // A fresh feed can use that interval while the clock is still untouched.
     std::uint64_t opened_clock_ = 0U;
     std::uint64_t first_version_clock_ = 0U;
+    // Explicit live resumes below this exclusive ceiling may include lost writes.
+    std::uint64_t feed_recovery_ceiling_ = 0U;
     // Latest commit time this store instance issued (Unix ms).
     std::atomic<std::uint64_t> last_commit_time_ms_{0};
     // Guards the extension state below; no ceiling write happens under it.
@@ -1976,6 +1981,7 @@ class ChunkStore {
     bool checkpoint_before_wal_remove_reached_ = false;
     bool checkpoint_before_wal_remove_resumed_ = false;
     bool checkpoint_publish_attempt_armed_ = false;
+    bool checkpoint_publish_attempt_paused_ = false;
     // Under durability_hook_mutex_, except the armed flag.
     std::atomic<bool> version_clock_pause_armed_{false};
     bool version_clock_pause_reached_ = false;
@@ -2288,7 +2294,7 @@ class ChunkStore {
     [[nodiscard]] std::size_t ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLayout::FixedColumn& column,
         std::uint64_t now_ms);
     // Issues the next version token; requires a read-write store.
-    [[nodiscard]] std::uint64_t NextChunkVersion();
+    [[nodiscard]] std::uint64_t NextChunkVersion(FeedWriteGuard* writer = nullptr);
     // Commit time for a mutation of `chunk`: the wall clock in Unix ms, never
     // below a time this store instance already issued or the chunk's own
     // last commit time. Requires the chunk's exclusive lock.
@@ -2344,6 +2350,19 @@ class ChunkStore {
     void RaiseVersionClockToFloor();
     void PrimeVersionClock();
     [[nodiscard]] std::uint64_t FeedStartClock(std::uint64_t clock) const noexcept;
+    [[nodiscard]] bool CanExposeRelaxedFeedRevisions() const noexcept;
+    // `table_relaxed`: the manifest stores relaxed, whatever this open uses.
+    void InitializeFeedRecoveryCut(std::uint64_t previous_snapshot, std::uint64_t previous_ceiling, bool table_relaxed);
+    void PreserveFeedRecoveryCut(std::uint64_t ceiling);
+    void WriteFeedRecoveryCeiling(std::uint64_t ceiling);
+    // Called with table leases drained and WAL batches flushed, before a
+    // manifest records mode `next`. A crash after that leaves no evidence that
+    // the session was relaxed.
+    void PreserveFeedRecoveryCutBeforeModeChange(DurabilityMode next);
+    // Called before sampling a cut for a backup or an archive seal. A cut still
+    // below the recovery ceiling can equal a lost revision that a client
+    // holds, so this reserves one revision past it. An exhausted clock stays.
+    void PassFeedRecoveryCut();
     // Called with table leases drained, before checking a name move's floor.
     [[nodiscard]] std::uint64_t VersionClockCeilingForNameMove();
     // An ordinary table taking a name needs room for a reservation above its name floor.
@@ -2568,7 +2587,7 @@ class ChunkStore {
     void ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& opening_chunk);
     void TouchWalStreamState(const std::shared_ptr<RegularChunk>& chunk) noexcept;
 
-    void FlushAllPendingWalBatches() noexcept;
+    [[nodiscard]] bool FlushAllPendingWalBatches() noexcept;
     // Closes the WAL append stream of every cached chunk (shutdown).
     [[nodiscard]] bool CloseAllWalStreams() noexcept;
     [[nodiscard]] bool IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noexcept;
@@ -2682,6 +2701,7 @@ class ChunkStore {
         std::size_t appended_bytes,
         std::uint64_t reserved_version,
         std::uint64_t commit_time_ms,
+        FeedWriteGuard& feed,
         TxnKeep* keep,
         std::optional<std::size_t> next_present_blocks = {},
         std::vector<std::uint8_t>* replaced_payload = nullptr,
@@ -2749,7 +2769,8 @@ class ChunkStore {
     void MaybeCheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
-        IndexCheckpoint flush_indexes);
+        IndexCheckpoint flush_indexes,
+        FeedTestHook* write_hook = nullptr);
     // A caller that fences a table can take responsibility for the diagnostic.
     enum class CheckpointFailureLog { kCheckpoint, kCaller };
     // Writes/removes the on-disk image for the chunk and drops the WAL. When

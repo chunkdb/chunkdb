@@ -29,6 +29,11 @@ Schema, progress, resync and terminal output follow the usual rules. WATCH AREA 
 Revisions have gaps and define order; timestamps do not.
 AFTER can resume at a progress revision within the retained prefix, including a gap without a change frame.
 
+An ordinary table watch can receive multiple complete pushes in one read or a single push across reads. If it falls behind live history or exhausts its output share, the server signals the gap with `resync`. On output overflow, the server can discard unsent pushes. It finishes a started push and preserves pending control replies before sending `resync`. Later changes follow the resync position on the same stream. [Rebuild after resync](../FEED_RESUME.md#rebuild-after-resync) before treating the consumer as current.
+
+On a `relaxed` table, ordinary WATCH can send a committed change while its WAL frame is still buffered in memory. The sender preserves revision order, so an earlier write with an unresolved outcome can delay later changes. An ordinary `change`, `chunks`, or `progress` push conveys a live position with no crash-survival guarantee for relaxed writes. A watch attached to a slot sends changes and progress only through the persisted durable frontier.
+After an unclean shutdown, a `relaxed` table sends `resync` for ordinary and replication AFTER positions that could include lost changes, including the last revision below the previous writer's reserved ceiling. The server can report that same revision as the current live position. Changing the durability mode does not clear those positions. `WATCH REPLICATION AFTER` at revision 0 still works on a table that recovered empty. A restored fork can continue when its prefix is provable.
+
 Only UNWATCH, WATCH AREA, and ACK on a slot watch are accepted while streaming; another statement receives PROTOCOL and closes.
 WATCH AREA replaces the areas of an ordinary table watch without SLOT and replies `{epoch, revision}` after the pushes sent with the old areas, including buffered CHUNKS pushes.
 Later pushes carry changes after that revision in the new areas, as described in [feed statements](../reference/feed/watch-and-slot-statements.md#returns).

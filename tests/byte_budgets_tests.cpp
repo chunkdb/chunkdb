@@ -695,7 +695,7 @@ void FeedsShareBudget(bool saturate) {
         const auto b_entry = b_watch->Next();
         assert(a_entry && a_entry->kind == FeedEntry::Kind::kChange);
         assert(b_entry && b_entry->kind == FeedEntry::Kind::kChange);
-        assert(budget.used() == raw_bytes + FeedEntryRetainedBytes(*a_entry) + FeedEntryRetainedBytes(*b_entry));
+        assert(budget.used() == raw_bytes + FeedTestAccess::LiveEntryBytes(*a_entry) + FeedTestAccess::LiveEntryBytes(*b_entry));
         assert(budget.used() <= budget.limit());
     }
     a_watch.reset();

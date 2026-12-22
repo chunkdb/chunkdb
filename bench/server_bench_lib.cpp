@@ -466,7 +466,7 @@ class Client {
             throw std::runtime_error("unexpected bulk header");
         }
         std::string payload;
-        ReadBulkBody(ParseBulkLength(header), payload);
+        ReadBulkBody(ParseBulkLength(header), &payload);
         return payload;
     }
 
@@ -506,13 +506,14 @@ class Client {
     }
 
     template <class String>
-    void ReadBulkBody(std::size_t size, String& payload) {
+    void ReadBulkBody(std::size_t size, String* payload) {
         CheckReadDeadline();
-        payload.clear();
-        payload.reserve(size);
-        while (payload.size() < size) {
+        if (payload) { payload->clear(); payload->reserve(size); }
+        while (size != 0U) {
             if (!Buffered()) ReceiveLineBytes<false, true>();
-            payload.append(Consume(std::min(size - payload.size(), pending_.size() - cursor_)));
+            const auto bytes = Consume(std::min(size, pending_.size() - cursor_));
+            if (payload) payload->append(bytes);
+            size -= bytes.size();
         }
         char term[2];
         for (auto& c : term) {
@@ -828,7 +829,12 @@ struct FrameBudget {
         nodes_left -= count;
     }
 };
-ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth, std::pmr::memory_resource* storage) {
+// A null destination validates and charges a subtree without constructing it.
+// Only WATCH change rows use this path. Their shape is checked as each child
+// returns, before the reader can record the push or advance its position.
+template <bool Watch>
+char ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth, std::pmr::memory_resource* storage,
+    ReplyValue* value, bool change_rows = false) {
     if (depth > 64U) throw std::runtime_error("reply nesting exceeds limit");
     const auto raw = [&] {
         try { return client.ReadLineView(); }
@@ -842,40 +848,64 @@ ReplyValue ReadFrameValue(Client& client, FrameBudget& budget, std::size_t depth
     if (line.empty()) throw std::runtime_error("empty reply");
     budget.Wire(client);
     budget.Allocation(raw.size());
-    ReplyValue value(storage); value.type = line.front(); value.text = line.substr(1);
-    if (value.type == '-') throw WireServerError(std::string(line));
-    if (value.type == '*' || value.type == '%' || value.type == '>') {
-        if (value.text == "-1" && value.type == '*') { value.type = '_'; value.text.clear(); return value; }
-        auto count = Unsigned(value.text);
+    const auto type = line.front();
+    const auto text = line.substr(1);
+    if (type == '-') throw WireServerError(std::string(line));
+    if (type == '*' || type == '%' || type == '>') {
+        if (text == "-1" && type == '*') return '_';
+        auto count = Unsigned(text);
         if (count > 1048576U) throw std::runtime_error("reply item count exceeds limit");
-        if (value.type == '%') count *= 2U;
+        if (type == '%') count *= 2U;
         budget.Children(static_cast<std::size_t>(count));
-        value.children.reserve(static_cast<std::size_t>(count));
-        for (std::uint64_t i = 0; i < count; ++i) value.children.push_back(ReadFrameValue(client, budget, depth + 1U, storage));
-    } else if (value.type == '$') {
-        if (value.text == "-1") { value.type = '_'; value.text.clear(); return value; }
-        const auto bytes = Unsigned(value.text);
+        if (change_rows && depth == 2U && (type != '*' || count != 4U))
+            throw std::runtime_error("invalid watch entry");
+        if (value && !change_rows) {
+            value->text = text;
+            value->children.reserve(static_cast<std::size_t>(count));
+        }
+        for (std::uint64_t i = 0; i < count; ++i) {
+            if (change_rows) {
+                const auto child = ReadFrameValue<Watch>(client, budget, depth + 1U, storage, nullptr, true);
+                if ((depth == 1U && child != '*') || (depth == 2U && i < 2U && child != ':'))
+                    throw std::runtime_error("invalid watch entry");
+                if (depth == 2U && i >= 2U && child != '*' && child != '_')
+                    throw std::runtime_error("invalid change row");
+            } else {
+                const bool rows = Watch && depth == 0U && i == 6U && type == '>' &&
+                    value->children.front().type == '$' && value->children.front().text == "change";
+                auto& child = value->children.emplace_back(storage);
+                child.type = ReadFrameValue<Watch>(client, budget, depth + 1U, storage, &child, rows);
+            }
+        }
+    } else if (type == '$') {
+        if (text == "-1") return '_';
+        const auto bytes = Unsigned(text);
         if (bytes > FrameBudget::kWireBytes) throw std::runtime_error("reply bulk exceeds limit");
         budget.Wire(client, static_cast<std::size_t>(bytes) + 2U);
         // Keep the existing frame allocation limit, including bulk headroom.
         budget.Allocation(static_cast<std::size_t>(bytes) * 2U);
-        client.ReadBulkBody(static_cast<std::size_t>(bytes), value.text);
-    } else if (value.type == ':' || value.type == '(') {
-        auto digits = std::string_view(value.text);
-        if (!digits.empty() && digits.front() == '-') digits.remove_prefix(1U);
-        if (digits.empty() || digits.find_first_not_of("0123456789") != std::string_view::npos)
-            throw std::runtime_error("invalid integer reply value");
-    } else if ((value.type == '_' && !value.text.empty()) ||
-               (value.type == '#' && value.text != "t" && value.text != "f") ||
-               (value.type != '_' && value.type != '#' && value.type != ',' && value.type != '+')) {
-        throw std::runtime_error("invalid reply scalar");
+        client.ReadBulkBody(static_cast<std::size_t>(bytes), value ? &value->text : nullptr);
+    } else {
+        if (type == ':' || type == '(') {
+            auto digits = text;
+            if (!digits.empty() && digits.front() == '-') digits.remove_prefix(1U);
+            if (digits.empty() || std::any_of(digits.begin(), digits.end(), [](char digit) { return digit < '0' || digit > '9'; }))
+                throw std::runtime_error("invalid integer reply value");
+        } else if ((type == '_' && !text.empty()) || (type == '#' && text != "t" && text != "f") ||
+                   (type != '_' && type != '#' && type != ',' && type != '+')) {
+            throw std::runtime_error("invalid reply scalar");
+        }
+        if (value) value->text = text;
     }
     budget.Wire(client);
-    return value;
+    return type;
 }
+template <bool Watch = false>
 ReplyValue ReadValue(Client& client, std::pmr::memory_resource* storage = std::pmr::new_delete_resource()) {
     FrameBudget budget; budget.start = client.consumed_bytes();
-    return ReadFrameValue(client, budget, 0U, storage);
+    ReplyValue result(storage);
+    result.type = ReadFrameValue<Watch>(client, budget, 0U, storage, &result);
+    return result;
 }
 const ReplyValue& Field(const ReplyValue& map, std::string_view key) {
     if (map.type != '%') throw std::runtime_error("expected reply map");
@@ -1028,18 +1058,40 @@ void DropWatchSlots(const Args& args, const std::vector<OwnedWatchSlot>& slots) 
 
 class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHook {
   public:
-    WatchStageObserver(std::size_t requests, Table& table) : table_(table), stages_(requests) {}
+    WatchStageObserver(std::size_t requests, Table& table, bool track_cpu)
+        : table_(table), stages_(requests), track_cpu_(track_cpu) {}
     void Arm(std::uint64_t baseline) {
         stages_.Arm(baseline);
         FeedTestAccess::SetHook(table_, this);
+        FeedTestAccess::SetWriteHook(table_, this);
     }
+    void StopWriters() { FeedTestAccess::SetWriteHook(table_, nullptr); }
     [[nodiscard]] const detail::WatchStageTrace& stages() const noexcept { return stages_; }
+    struct CpuSample {
+        std::optional<double> sender{}, feed_io{}, reader{};
+    };
+    [[nodiscard]] CpuSample SampleCpu() const noexcept {
+        return {sender_cpu_.Read(), feed_io_cpu_.Read(), reader_cpu_.Read()};
+    }
+    void TrackReaderCpu() noexcept { if (track_cpu_) reader_cpu_.TrackCurrent(); }
+    void AppendCpuWindow(std::vector<std::pair<std::string, std::string>>& stats, const CpuSample& start,
+        const CpuSample& end, std::string_view suffix) const {
+        const auto append = [&](std::string name, std::optional<double> delta) {
+            if (delta) stats.emplace_back(name + std::string(suffix), std::to_string(*delta));
+        };
+        append("watch_sender", sender_cpu_.Delta(start.sender, end.sender));
+        append("watch_feed_io", feed_io_cpu_.Delta(start.feed_io, end.feed_io));
+        append("watch_reader", reader_cpu_.Delta(start.reader, end.reader));
+    }
 
     void Run(FeedTestHook::Point point, std::uint64_t revision) override {
         using Point = FeedTestHook::Point;
         using Stage = detail::WatchStage;
         switch (point) {
-            case Point::kBeforeMergeDrain: cut_ = Clock::now(); break;
+            case Point::kBeforeMergeDrain:
+                if (track_cpu_) sender_cpu_.TrackCurrent();
+                cut_ = Clock::now();
+                break;
             case Point::kBeforeDecode:
                 stages_.Mark(Stage::kDecode, revision);
                 stages_.Mark(Stage::kCut, revision, cut_);
@@ -1050,7 +1102,24 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
             default: break;
         }
     }
-    void Run(FeedDeliveryTestHook::Point, std::size_t) override {}
+    void Run(FeedDeliveryTestHook::Point point, std::size_t) override {
+        if (track_cpu_ && point == FeedDeliveryTestHook::Point::kBeforeIoDrain) feed_io_cpu_.TrackCurrent();
+    }
+    void ObserveProducerCut(std::uint64_t clock, std::uint64_t producer) noexcept override {
+        stages_.RecordProducerCut(clock, producer);
+    }
+    void ObserveWritePhase(WritePhase phase, std::uint64_t revision, Clock::time_point start, Clock::time_point end) noexcept override {
+        using Stage = detail::WatchStage;
+        const auto record = [&](Stage first, Stage last) {
+            stages_.Mark(first, revision, start);
+            stages_.Mark(last, revision, end);
+        };
+        switch (phase) {
+            case WritePhase::kWalFlush: record(Stage::kWalFlushStart, Stage::kWalFlushEnd); break;
+            case WritePhase::kInlineCheckpoint: record(Stage::kCheckpointStart, Stage::kCheckpointEnd); break;
+            case WritePhase::kVersionClockWait: record(Stage::kVersionWaitStart, Stage::kVersionWaitEnd); break;
+        }
+    }
     bool ObserveOrdinaryFrames() const noexcept override { return true; }
     void ObserveOrdinaryFrame(OrdinaryFrameStage stage, std::uint64_t revision, Clock::time_point time) noexcept override {
         stages_.Mark(stage == OrdinaryFrameStage::kQueued ? detail::WatchStage::kQueued : detail::WatchStage::kSent, revision, time);
@@ -1060,6 +1129,8 @@ class WatchStageObserver final : public FeedTestHook, public FeedDeliveryTestHoo
     Table& table_;
     detail::WatchStageTrace stages_;
     Clock::time_point cut_{}; // Only the table sender reads or writes it.
+    const bool track_cpu_;
+    detail::ThreadCpuCounter sender_cpu_, feed_io_cpu_, reader_cpu_;
 };
 
 // Only the reader parses input; Unwatch sends UNWATCH and sets a bounded stop
@@ -1123,7 +1194,8 @@ class WatchingClient {
         initial_bytes_ = client_.consumed_bytes();
         start_ = watch_now(index_);
         client_.SetStopDeadline(&stop_deadline_);
-        reader_ = std::thread([this, &watch_now] {
+        reader_ = std::thread([this, &watch_now, observer] {
+            if (observer) observer->TrackReaderCpu();
             const bool stats = args_.system_stats && measure_ && !slot_.empty();
             const auto stamp = [stats] { return stats ? Clock::now() : Clock::time_point{}; };
             const auto elapsed = [](auto start) {
@@ -1149,7 +1221,7 @@ class WatchingClient {
                     if (!ready) continue;
                     const auto read_start = wait_for_input ? ready_at : stamp();
                     std::pmr::monotonic_buffer_resource storage(scratch.data(), scratch.size());
-                    const auto value = ReadValue(client_, &storage);
+                    const auto value = ReadValue<true>(client_, &storage);
                     if (stats) read_ns_ += elapsed(read_start);
                     if (value.type == '+' && value.text == "OK") {
                         if (stop_deadline_.load(std::memory_order_acquire) == 0)
@@ -1163,6 +1235,8 @@ class WatchingClient {
                         std::lock_guard lock(event_mutex_);
                         last_push_ = Clock::now();
                         ValidatePush(value);
+                        if (lag_.Advance(position_.revision, last_push_) && audit_ && args_.report_cpu)
+                            drained_ = Sample(last_push_, args_, observer);
                         read = ackable_;
                     }
                     event_cv_.notify_all();
@@ -1186,11 +1260,33 @@ class WatchingClient {
         });
     }
     ~WatchingClient() { client_.Shutdown(); if (reader_.joinable()) reader_.join(); }
-    // Records how far the watch trails completed writes at worker join.
-    void SampleLag(std::optional<std::uint64_t> write_frontier, Clock::time_point writes_end) {
-        if (args_.watch_table != "default" || !write_frontier) return;
+    struct Sample {
+        Clock::time_point at;
+        WatchStageObserver::CpuSample threads;
+        ProcessUsage process;
+        Sample(Clock::time_point time, const Args& args, WatchStageObserver* observer)
+            : at(time), threads(observer && args.report_cpu && args.system_stats
+                  ? observer->SampleCpu() : WatchStageObserver::CpuSample{}),
+              process(args.report_cpu ? SampleProcessUsage() : ProcessUsage{}) {}
+    };
+    static Sample EndWrites(const std::vector<std::unique_ptr<WatchingClient>>& watches,
+        std::optional<std::uint64_t> frontier, const Args& args, WatchStageObserver* observer) {
+        // Receipt timestamps and positions advance under these locks. No
+        // reader can cross the frontier between the timestamp and Sample.
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(watches.size());
+        for (const auto& watch : watches) locks.emplace_back(watch->event_mutex_);
+        const Sample end(Clock::now(), args, observer);
+        for (const auto& watch : watches) {
+            if (frontier && args.watch_table == "default")
+                watch->lag_.Sample(watch->position_.revision, *frontier, end.at);
+            if (watch->audit_ && args.report_cpu) watch->drained_ = end;
+        }
+        return end;
+    }
+    Sample TrackedDrain() {
         std::lock_guard lock(event_mutex_);
-        lag_.Sample(position_.revision, *write_frontier, writes_end);
+        return drained_.value();
     }
     // Waits until the watch has read what the scenario wrote.
     void Drain(std::optional<std::uint64_t> write_frontier) {
@@ -1220,7 +1316,7 @@ class WatchingClient {
         reader_.join();
     }
     // Adds this watch's counts to the result; the duration is the longest watch's.
-    void Finish(ScenarioResult* result) {
+    void Finish(ScenarioResult* result, Clock::time_point writes_start, Clock::time_point writes_end) {
         if (error_) std::rethrow_exception(error_);
         if (args_.report_cpu) result->watch_cpu_s += cpu_s_;
         result->watch_bytes += client_.consumed_bytes() - initial_bytes_;
@@ -1235,7 +1331,7 @@ class WatchingClient {
         watcher.lag_revisions_at_end = lag_.revisions();
         watcher.catch_up_s = lag_.catch_up_s();
         commit_lag_.Summarize(watcher);
-        if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_, trace_);
+        if (audit_) watcher.write_delivery = audit_->Summarize(start_revision_, trace_, writes_start, writes_end);
         watcher.slot_create_ms = slot_create_ms_;
         if (args_.system_stats && measure_ && watcher.slot) {
             watcher.delivery_stats = {{"client_readiness_calls", readiness_calls_}, {"client_readiness_ns", readiness_ns_},
@@ -1283,7 +1379,6 @@ class WatchingClient {
             const auto revision = Revision(value.children[2]);
             if (revision < position_.revision) throw std::runtime_error("watch resync went backwards");
             position_.revision = revision;
-            lag_.Advance(revision, last_push_);
             ++resyncs_;
             return;
         }
@@ -1306,23 +1401,17 @@ class WatchingClient {
         if (revision < position_.revision || (kind != "progress" && revision == position_.revision))
             throw std::runtime_error("watch revision went backwards");
         position_.revision = revision;
-        lag_.Advance(revision, last_push_);
         ackable_ = revision;
         if (kind == "progress") { ++progress_; return; }
         if (value.children[6].type != '*') throw std::runtime_error("invalid watch entries");
-        for (const auto& entry : value.children[6].children) {
+        // Change entries were validated in place by ReadFrameValue.
+        if (kind == "chunks") for (const auto& entry : value.children[6].children) {
             if (entry.type != '*' || entry.children.size() != 4U ||
                 entry.children[0].type != ':' || entry.children[1].type != ':')
                 throw std::runtime_error("invalid watch entry");
-            if (kind == "chunks") {
-                (void)Revision(entry.children[2]);
-                if (entry.children[3].type != '$' && entry.children[3].type != '_')
-                    throw std::runtime_error("invalid chunk form event");
-            } else {
-                for (std::size_t side = 2U; side <= 3U; ++side)
-                    if (entry.children[side].type != '*' && entry.children[side].type != '_')
-                        throw std::runtime_error("invalid change row");
-            }
+            (void)Revision(entry.children[2]);
+            if (entry.children[3].type != '$' && entry.children[3].type != '_')
+                throw std::runtime_error("invalid chunk form event");
         }
         if (kind == "change") {
             ++changes_;
@@ -1364,6 +1453,7 @@ class WatchingClient {
     std::uint64_t ackable_ = 0;
     // Sampled and advanced under event_mutex_.
     detail::WatchFrontierLag lag_;
+    std::optional<Sample> drained_;
     Clock::time_point last_push_{};
     detail::CommitLagSamples commit_lag_;
     double slot_create_ms_ = 0.0;
@@ -2135,7 +2225,7 @@ std::vector<RequestStageResult> SummarizeRequestTiming(const std::vector<ClientR
         std::sort(stage.begin(), stage.end());
         result.push_back({.name = names[i], .samples = stage.size(),
             .p50_us = PercentileFromSorted(stage, 50.0), .p99_us = PercentileFromSorted(stage, 99.0),
-            .max_us = stage.empty() ? 0.0 : stage.back()});
+            .max_us = stage.empty() ? std::nullopt : std::optional{stage.back()}});
     }
     return result;
 }
@@ -2144,19 +2234,20 @@ void WriteRequestStages(std::ostream& out, const std::vector<RequestStageResult>
     for (const auto& stage : stages) {
         out << stage.name << " samples=" << stage.samples;
         if (stage.samples) out << std::fixed << std::setprecision(3)
-            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us << " max_us=" << stage.max_us;
+            << " p50_us=" << stage.p50_us << " p99_us=" << stage.p99_us;
+        if (stage.max_us) out << " max_us=" << *stage.max_us;
         out << "\n";
     }
 }
 
-void WriteStagesJson(std::ostream& out, const std::vector<RequestStageResult>& stages, bool include_maximum = false) {
+void WriteStagesJson(std::ostream& out, const std::vector<RequestStageResult>& stages) {
     out << "{";
     for (std::size_t i = 0U; i < stages.size(); ++i) {
         const auto& stage = stages[i];
         out << (i ? "," : "") << "\"" << stage.name << "\":{\"samples\":" << stage.samples;
         if (stage.samples) out << std::fixed << std::setprecision(3)
             << ",\"p50_us\":" << stage.p50_us << ",\"p99_us\":" << stage.p99_us;
-        if (stage.samples && include_maximum) out << ",\"max_us\":" << stage.max_us;
+        if (stage.max_us) out << ",\"max_us\":" << *stage.max_us;
         out << "}";
     }
     out << "}";
@@ -2266,6 +2357,8 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     std::optional<SystemWindow> system_window;
     if (args.system_stats) system_window.emplace(engine_stats);
     const auto usage_start = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
+    const bool track_watch_cpu = observer && args.report_cpu && args.system_stats;
+    const auto watch_cpu_start = track_watch_cpu ? observer->SampleCpu() : WatchStageObserver::CpuSample{};
     const auto start = Clock::now();
     bench::WorkerPool workers(work_split.size(), cancellation);
     bench::WorkerPool failing(args.failed_logins, cancellation);
@@ -2537,9 +2630,9 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
         }, [&](auto worker) { return launch(detail::WorkerGroup::kFailedLogin, std::move(worker)); });
     }
     workers.Wait();
-    const auto end = Clock::now();
-    for (const auto& watch : watches) watch->SampleLag(write_frontier, end);
-    const auto usage_end = args.report_cpu ? SampleProcessUsage() : ProcessUsage{};
+    const auto writes_end = WatchingClient::EndWrites(watches, write_frontier, args, observer);
+    const auto end = writes_end.at;
+    const auto& usage_end = writes_end.process;
     for (auto& slot : slots)
         if (slot.metrics)
             for (std::size_t i = 0U; i < slot.metrics_at_writes_end.size(); ++i)
@@ -2637,13 +2730,22 @@ void WriteSystemStats(std::ostream& out, const std::vector<std::pair<std::string
     result.keepalive = true;
     for (const auto& watch : watches) watch->Drain(write_frontier);
     if (args.report_cpu && !watches.empty()) {
-        const auto drained = SampleProcessUsage();
-        if (usage_end.cpu_s && drained.cpu_s)
-            result.watch_drain_cpu_s = detail::CpuCounterDelta(usage_end.cpu_s, drained.cpu_s);
+        // Tracking has one reader. Use its first arrival, even if the
+        // coordinator was still collecting stats or sorting latencies.
+        const auto drained = audit ? watches.front()->TrackedDrain() : WatchingClient::Sample(Clock::now(), args, nullptr);
+        if (usage_end.cpu_s && drained.process.cpu_s)
+            result.watch_drain_cpu_s = detail::CpuCounterDelta(usage_end.cpu_s, drained.process.cpu_s);
+        if (track_watch_cpu) {
+            observer->AppendCpuWindow(result.system_stats, watch_cpu_start, writes_end.threads, "_cpu_s");
+            observer->AppendCpuWindow(result.system_stats, watch_cpu_start, drained.threads, "_through_drain_cpu_s");
+            if (drained.threads.sender || drained.threads.feed_io || drained.threads.reader)
+                result.system_stats.emplace_back("watch_through_drain_s",
+                    std::to_string(std::chrono::duration<double>(drained.at - start).count()));
+        }
     }
     for (const auto& watch : watches) watch->Unwatch();
     for (const auto& watch : watches) watch->WaitForUnwatch();
-    for (const auto& watch : watches) watch->Finish(&result);
+    for (const auto& watch : watches) watch->Finish(&result, start, end);
     return result;
 }
 
@@ -3463,12 +3565,13 @@ BenchmarkReport detail::RunWithWatchClock(const Args& requested, const WatchCloc
             WatchStageObserver* observer = nullptr;
             if (args.watch_stage_timing) {
                 observer = watch_observers.emplace_back(std::make_unique<WatchStageObserver>(args.requests,
-                    *stats_catalog->Require("default"))).get();
+                    *stats_catalog->Require("default"), args.report_cpu && args.system_stats)).get();
                 FeedDeliveryTestAccess::SetFeedIoObserverHook(*server, observer);
             }
             report.results.push_back(scenario == Scenario::kTakeover
                 ? RunTakeover(args) : RunScenario(scenario, args, geometry, engine_stats, watch_now, worker_launcher, timing, observer,
                     observe_slots ? &slot_observer : nullptr));
+            if (observer) observer->StopWriters();
         }
     };
 
@@ -3732,7 +3835,18 @@ std::string RenderHumanReport(const BenchmarkReport& report) {
                             << " send_lag_samples=" << d->send_lag_samples << " send_lag_p50_ms=" << d->send_lag_p50_ms
                             << " send_lag_p99_ms=" << d->send_lag_p99_ms;
                     out << '\n';
-                    if (const auto& d = w.write_delivery) WriteRequestStages(out, d->stages);
+                    if (const auto& d = w.write_delivery) {
+                        if (const auto& rates = d->rates)
+                            out << "  Delivery rate: changes_during_writes=" << rates->changes_during_writes
+                                << " changes_after_writes=" << rates->changes_after_writes
+                                << " changes_per_second_during_writes=" << rates->changes_per_second_during_writes
+                                << " changes_per_second_during_drain=" << rates->changes_per_second_during_drain << '\n';
+                        WriteRequestStages(out, d->stages);
+                        if (const auto& cut = d->producer_cut)
+                            out << "  Producer cuts: samples=" << cut->samples << " limited_samples=" << cut->limited_samples
+                                << " clock_at_largest_gap=" << cut->clock_at_largest_gap
+                                << " producer_at_largest_gap=" << cut->producer_at_largest_gap << '\n';
+                    }
                     if (!w.delivery_stats.empty()) {
                         out << "  Delivery:";
                         for (const auto& [name, value] : w.delivery_stats) out << ' ' << name << '=' << value;
@@ -3897,6 +4011,15 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
                             WriteStagesJson(out, d->stages);
                             out << std::setprecision(6);
                         }
+                        if (const auto& cut = d->producer_cut)
+                            out << ",\"producer_cut\":{\"samples\":" << cut->samples << ",\"limited_samples\":" << cut->limited_samples
+                                << ",\"clock_at_largest_gap\":" << cut->clock_at_largest_gap
+                                << ",\"producer_at_largest_gap\":" << cut->producer_at_largest_gap << '}';
+                        if (const auto& rates = d->rates)
+                            out << ",\"changes_during_writes\":" << rates->changes_during_writes
+                                << ",\"changes_after_writes\":" << rates->changes_after_writes
+                                << ",\"changes_per_second_during_writes\":" << rates->changes_per_second_during_writes
+                                << ",\"changes_per_second_during_drain\":" << rates->changes_per_second_during_drain;
                         out << "}";
                     }
                     if (!watcher.delivery_stats.empty()) {
@@ -3929,7 +4052,7 @@ std::string RenderJsonReport(const BenchmarkReport& report) {
         if (r.client_recv_spin) WriteSpinReport(out, "client_recv_spin", *r.client_recv_spin, true);
         if (!r.request_stages.empty()) {
             out << "\"request_stages\":";
-            WriteStagesJson(out, r.request_stages, /*include_maximum=*/true);
+            WriteStagesJson(out, r.request_stages);
             out << ",\"storage_phase_totals_us\":{";
             for (std::size_t j = 0; j < r.storage_phase_totals_us.size(); ++j) {
                 const auto& [phase, time] = r.storage_phase_totals_us[j];

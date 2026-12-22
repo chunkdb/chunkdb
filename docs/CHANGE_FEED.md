@@ -38,11 +38,19 @@ SET BLOCK 0 0 IN world kind = 1
 
 A change carries before and after rows, the writing user and the commit time. An absent or deleted row is null. Chunk-column changes carry their own before and after rows, including writes with no block changes. One transaction has one revision, and schema pushes precede changes that need that schema. Order by revision within an epoch because timestamps can move backward. A [write tag](protocol/write-tags.md#write-tags) travels with its commit in live delivery and in slot replay across restart while its history is retained.
 
+On a `relaxed` table, ordinary WATCH can report a committed change while it is still buffered in memory. A crash can lose changes that a live watch already delivered. Use a slot when delivery needs to wait for durability.
+
+## When a reader falls behind
+
+An ordinary watch shares a bounded live history with the table's other watches. The server also limits unsent data on each connection to its share of `feed_buffer_bytes`. If the next change no longer fits or the reader falls behind retained history, the server sends `resync` when the socket can make progress. Several changes may arrive together, each with its own revision. Revision gaps alone are normal.
+
+On `resync`, keep reading the same connection and [rebuild your state](FEED_RESUME.md#rebuild-after-resync) from the writer. A later `progress` cannot recover the skipped changes. Use a durable slot if you need to replay individual changes or messages across interruptions, and monitor its retention limit in SHOW SLOTS.
+
 ## Save and resume a position
 
 A position pairs a table epoch with an unsigned revision. Revisions can have gaps. Recreating or restoring a table gives it a new epoch. RENAME keeps the epoch, and SWAP moves it with the data. Pass the position of your last applied event to `WATCH world AFTER <epoch> <revision>`. The CLI uses `--after "$epoch:$revision"`.
 
-Ordinary watches replay only retained live history. After restart, the reopened table's completed position is the live resume point, with a restored fork eligible when the server can prove its prefix is complete. Backups preserve state at the cut and omit catch-up history. A resync push means the position cannot be continued. It carries the immediate parent epoch and fork revision when the table has lineage. If an area restore discarded chunk state or `SKIP DAMAGED` omitted chunks from that table, consumers from the backed-up epoch must rebuild.
+Ordinary watches replay only retained live history. After an unclean shutdown of a `relaxed` table, a position that might include lost writes requests resync even in the same epoch. The resync can report the same revision as the requested position. Keep the watch open while rebuilding. A restored fork remains eligible when the server can prove its prefix is complete. Backups preserve state at the cut and omit catch-up history. A resync push means the position cannot be continued. It carries the immediate parent epoch and fork revision when the table has lineage. If an area restore discarded chunk state or `SKIP DAMAGED` omitted chunks from that table, consumers from the backed-up epoch must rebuild.
 
 Create the slot before the changes you want to retain. Creating or dropping a slot requires table ADMIN. With SCRAM, the creator owns the slot by default. Watching another user's slot requires READ on the table and ADMIN on `*`.
 

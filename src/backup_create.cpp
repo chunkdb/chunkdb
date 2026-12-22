@@ -345,6 +345,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             catch (const TableNotFoundError&) { ThrowIfFenced(entry.table->name()); throw; }
             hook(BackupTestHook::Point::kBeforeMaintenanceWait, entry.table->name());
             entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
+            entry.pin->store().PassFeedRecoveryCut();
         };
         const bool common_cut = tables.size() > 1U;
         for (auto& entry : tables) pin_table(entry);
