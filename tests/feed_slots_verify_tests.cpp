@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"

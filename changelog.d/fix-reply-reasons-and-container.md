@@ -2,6 +2,7 @@
 - `--durability relaxed` no longer refuses a start while a table stores a synced mode. `fsync-wal` and `fsync-checkpoint` must still match every table. (#151)
 - WATCH REPLICATION carries each commit's write tag, and APPLY and APPLY GROUP keep it on the follower. A tagged push needs the follower's `write_tags` feature. (#151)
 - `chunkdb_admin quarantine` accepts tables with `shared_durability_log`. It settles the shared log into the chunk WALs and empties it before it moves the chunk's files. (#151)
+- `chunkdb_verify` warns `feed_archive_history_unchecked` instead of reporting an error when a table with slot history was left by an interrupted writer session. (#151)
 - DROP SLOT ends an open slot watch with `slot_reason=slot_dropped` instead of `retention_limit`. (#151)
 - New commits to several tables or with an ID after an unknown outcome return `INTERNAL reason=transaction_recovery`, and the text of OUTCOME_UNKNOWN names a restart where RECOVER TABLE is not enough. (#151)
 - COMMIT of several tables without the `commit_groups` feature returns `reason=feature_disabled feature=commit_groups`, as with an ID. (#151)

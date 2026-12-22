@@ -115,6 +115,12 @@ struct Fixture {
         output->assign(bytes.begin(), bytes.end());
         return ExitCode(status);
     }
+    // Whether the tool exits with `status`; prints its output otherwise.
+    [[nodiscard]] bool Exits(int status, const std::string& args, std::string* output) const {
+        const int actual = Run(args, output);
+        if (actual != status) std::cerr << args << ": exit " << actual << " instead of " << status << "\n" << *output;
+        return actual == status;
+    }
     [[nodiscard]] std::vector<std::filesystem::path> Entries() const {
         std::vector<std::filesystem::path> entries;
         const auto root = table_dir / kQuarantineDirName;
@@ -156,7 +162,7 @@ void QuarantinesDamagedImage(const std::string& admin, bool shared) {
     Damage(f.File(0, 0, false));
     assert(!f.Opens());
     std::string output;
-    assert(f.Run("quarantine --table t --chunk 0 0", &output) == 0);
+    assert(f.Exits(0, "quarantine --table t --chunk 0 0", &output));
     assert(Contains(output, "quarantined chunk 0 0 of table t in tables/t/.chunkdb.quarantine/C_0_0."));
     assert(Contains(output, "C_0_0.wal C_0_0.chk (chunk_image_invalid)") && Contains(output, "3 slots start their next watch"));
     assert(!std::filesystem::exists(f.File(0, 0, false)) && !std::filesystem::exists(f.File(0, 0, true)));
@@ -222,9 +228,7 @@ void SettlesSharedRedo(const std::string& admin) {
     std::filesystem::resize_file(f.File(1, 0, true), native_bytes);
     Damage(f.File(0, 0, false));
     std::string output;
-    const int status = f.Run("quarantine --table t --chunk 0 0", &output);
-    if (status != 0) std::cerr << "exit " << status << ": " << output << "\n";
-    assert(status == 0 && Contains(output, "chunk_image_invalid"));
+    assert(f.Exits(0, "quarantine --table t --chunk 0 0", &output) && Contains(output, "chunk_image_invalid"));
     assert(std::filesystem::file_size(f.File(1, 0, true)) > native_bytes);
     std::ostringstream findings;
     const auto errors = VerifyDataDirectory(f.data, findings).errors;
@@ -234,6 +238,20 @@ void SettlesSharedRedo(const std::string& admin) {
     assert(f.Block(2, 0) == "00000100" && f.Block(3, 0) == "00001010");
 }
 #endif
+
+// Settling leaves another chunk's damaged last frame to the writer start,
+// since it can be an acknowledged write.
+void KeepsDamagedTailOfAnotherChunk(const std::string& admin) {
+    Fixture f(admin, true);
+    Damage(f.File(0, 0, false));
+    assert(!f.Opens());
+    Damage(f.File(1, 0, true));
+    const auto wal = Load(f.File(1, 0, true));
+    std::string output;
+    (void)f.Run("quarantine --table t --chunk 0 0", &output);
+    if (!Contains(output, "quarantined chunk 0 0")) std::cerr << output;
+    assert(Contains(output, "quarantined chunk 0 0") && Load(f.File(1, 0, true)) == wal);
+}
 
 // Two damaged WALs under a shared log are quarantined one after the other,
 // also after a failed start.
@@ -250,10 +268,10 @@ void QuarantinesTwoDamagedSharedWals(const std::string& admin) {
     assert(!f.Opens());
     std::string output;
     // The remaining damage is reported with exit status 1.
-    assert(f.Run("quarantine --table t --chunk 0 0", &output) == 1);
+    assert(f.Exits(1, "quarantine --table t --chunk 0 0", &output));
     assert(Contains(output, "quarantined chunk 0 0") && Contains(output, "the table still has"));
     assert(std::filesystem::exists(f.File(2, 0, true)) && !f.Opens());
-    assert(f.Run("quarantine --table t --chunk 2 0", &output) == 0 && Contains(output, "quarantined chunk 2 0"));
+    assert(f.Exits(0, "quarantine --table t --chunk 2 0", &output) && Contains(output, "quarantined chunk 2 0"));
     assert(f.Opens() && f.Block(0, 0).empty() && f.Block(4, 0).empty() && f.Block(2, 0) == "00000100");
 }
 
@@ -262,20 +280,20 @@ void QuarantinesTwoDamagedSharedWals(const std::string& admin) {
 void Refusals(const std::string& admin) {
     Fixture f(admin);
     std::string output;
-    assert(f.Run("quarantine --table t --chunk 1 0", &output) == 1 && Contains(output, "give --force"));
+    assert(f.Exits(1, "quarantine --table t --chunk 1 0", &output) && Contains(output, "give --force"));
     assert(std::filesystem::exists(f.File(1, 0, true)) && f.Entries().empty());
-    assert(f.Run("quarantine --table t --chunk 5 5", &output) == 1 && Contains(output, "has no image or WAL"));
-    assert(f.Run("quarantine --table u --chunk 1 0", &output) == 1 && Contains(output, "has no table u"));
-    assert(f.Run("quarantine --table t --chunk 1 0 0", &output) == 1 && Contains(output, "has 2 dimensions"));
-    assert(f.Run("quarantine --table t --chunk 1", &output) == 2 && Contains(output, "Usage"));
-    assert(f.Run("quarantine --chunk 1 0", &output) == 2);
-    assert(f.Run("rebuild-version-clock --table t", &output) == 2);
+    assert(f.Exits(1, "quarantine --table t --chunk 5 5", &output) && Contains(output, "has no image or WAL"));
+    assert(f.Exits(1, "quarantine --table u --chunk 1 0", &output) && Contains(output, "has no table u"));
+    assert(f.Exits(1, "quarantine --table t --chunk 1 0 0", &output) && Contains(output, "has 2 dimensions"));
+    assert(f.Exits(2, "quarantine --table t --chunk 1", &output) && Contains(output, "Usage"));
+    assert(f.Exits(2, "quarantine --chunk 1 0", &output));
+    assert(f.Exits(2, "rebuild-version-clock --table t", &output));
     {
         TableCatalog running(f.Config());
-        assert(f.Run("quarantine --table t --chunk 1 0 --force", &output) == 1);
+        assert(f.Exits(1, "quarantine --table t --chunk 1 0 --force", &output));
         assert(std::filesystem::exists(f.File(1, 0, true)));
     }
-    assert(f.Run("quarantine --table t --chunk 1 0 --force", &output) == 0 && Contains(output, "quarantined chunk 1 0"));
+    assert(f.Exits(0, "quarantine --table t --chunk 1 0 --force", &output) && Contains(output, "quarantined chunk 1 0"));
     assert(!Contains(output, "(") && f.Entries().size() == 1U);
     assert(f.Block(2, 0).empty() && f.Block(0, 0) == "00000001");
 }
@@ -289,7 +307,7 @@ void RefusesPendingSwapAndFollower(const std::string& admin) {
         marker.put('x');
         assert(marker);
     }
-    assert(f.Run("quarantine --table t --chunk 1 0 --force", &output) == 1 && Contains(output, "pending swap"));
+    assert(f.Exits(1, "quarantine --table t --chunk 1 0 --force", &output) && Contains(output, "pending swap"));
     assert(std::filesystem::exists(f.File(1, 0, true)) && f.Entries().empty());
     assert(std::filesystem::remove(pending));
     {
@@ -304,7 +322,7 @@ void RefusesPendingSwapAndFollower(const std::string& admin) {
         };
         (void)catalog.Create("replica", follower);
     }
-    assert(f.Run("quarantine --table replica --chunk 0 0 --force", &output) == 1 && Contains(output, "follower"));
+    assert(f.Exits(1, "quarantine --table replica --chunk 0 0 --force", &output) && Contains(output, "follower"));
 }
 
 // A crash at each step leaves a table that opens or keeps the chunk whole,
@@ -320,7 +338,7 @@ void Crashes(const std::string& admin, bool shared) {
         const auto failpoint = "CHUNKDB_FAILPOINT_CRASH_QUARANTINE_" + std::string(point) + "_ONCE";
         {
             txn_test::ScopedEnv crash(failpoint.c_str(), "1");
-            assert(f.Run("quarantine --table t --chunk 0 0", &output) == 86);
+            assert(f.Exits(86, "quarantine --table t --chunk 0 0", &output));
         }
         const bool removed_wal = std::string_view(point) == "AFTER_REMOVE";
         assert(std::filesystem::exists(f.File(0, 0, true)) != removed_wal);
@@ -330,9 +348,7 @@ void Crashes(const std::string& admin, bool shared) {
         (void)VerifyDataDirectory(f.data, interrupted);
         assert(Contains(interrupted.str(), "quarantine_interrupted"));
         if (removed_wal) assert(f.Block(0, 0) == "00000001");
-        const int rerun = f.Run("quarantine --table t --chunk 0 0", &output);
-        if (rerun != 0) std::cerr << point << " exit " << rerun << ": " << output << "\n";
-        assert(rerun == 0);
+        assert(f.Exits(0, "quarantine --table t --chunk 0 0", &output));
         assert(Contains(output, std::string_view(point) == "BEFORE_RECORD" ? "quarantined chunk" : "finished quarantine of chunk"));
         assert(f.Entries().size() == 1U);
         assert(!std::filesystem::exists(f.File(0, 0, true)) && !std::filesystem::exists(f.File(0, 0, false)));
@@ -341,7 +357,7 @@ void Crashes(const std::string& admin, bool shared) {
         (void)VerifyDataDirectory(f.data, finished);
         assert(!Contains(finished.str(), "quarantine_interrupted"));
         // A run after a finished one changes nothing.
-        assert(f.Run("quarantine --table t --chunk 0 0", &output) == 0 && Contains(output, "is already quarantined in"));
+        assert(f.Exits(0, "quarantine --table t --chunk 0 0", &output) && Contains(output, "is already quarantined in"));
         assert(f.Entries().size() == 1U);
     }
 }
@@ -355,17 +371,17 @@ void RefusesResumeWithoutSavedFile(const std::string& admin) {
     constexpr auto command = "quarantine --table t --chunk 0 0";
     {
         txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_QUARANTINE_AFTER_RECORD_ONCE", "1");
-        assert(f.Run(command, &output) == 86);
+        assert(f.Exits(86, command, &output));
     }
     const auto entries = f.Entries();
     assert(entries.size() == 1U);
     const auto saved_wal = entries.front() / live_wal.filename();
     assert(std::filesystem::remove(saved_wal));
-    assert(f.Run(command, &output) == 1 && Contains(output, "quarantined copy is missing"));
+    assert(f.Exits(1, command, &output) && Contains(output, "quarantined copy is missing"));
     assert(std::filesystem::exists(live_wal) && std::filesystem::exists(live_image));
     assert(std::filesystem::copy_file(live_wal, saved_wal));
     Damage(saved_wal);
-    assert(f.Run(command, &output) == 1 && Contains(output, "quarantined copy differs from its record"));
+    assert(f.Exits(1, command, &output) && Contains(output, "quarantined copy differs from its record"));
     assert(std::filesystem::exists(live_wal) && std::filesystem::exists(live_image));
 }
 
@@ -382,7 +398,7 @@ void QuarantineEndsArchiveChain(const std::string& admin) {
     const auto staging = f.data / kWalArchiveStagingName;
     assert(std::filesystem::is_regular_file(staging / kWalArchiveChainName));
     std::string output;
-    assert(f.Run("quarantine --table t --chunk 0 0 --force", &output) == 0);
+    assert(f.Exits(0, "quarantine --table t --chunk 0 0 --force", &output));
     assert(!std::filesystem::exists(staging));
 }
 
@@ -401,6 +417,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     SettlesSharedRedo(admin);
 #endif
+    KeepsDamagedTailOfAnotherChunk(admin);
     QuarantinesTwoDamagedSharedWals(admin);
     Refusals(admin);
     RefusesPendingSwapAndFollower(admin);

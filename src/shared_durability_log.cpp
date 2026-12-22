@@ -520,6 +520,8 @@ class RecoveryWal final : public std::istream {
     Buffer buffer;
     bool sync_native_prefix = false;
     bool pending_rollback = false;
+    // The scan stopped at an incomplete or damaged last frame.
+    bool crash_tail = false;
 
     [[nodiscard]] bool needs_repair() const {
         return !buffer.patches.empty() || (!pending_rollback && buffer.extent != buffer.native_bytes);
@@ -601,6 +603,7 @@ std::unique_ptr<RecoveryWal> PlanWal(const std::filesystem::path& table,
             }
         });
     if (matched_redo != redo.frames.size()) BadLog(path, "redo does not start on checked native WAL boundaries");
+    wal->crash_tail = !tentative_tail && scan.complete_bytes != bytes.extent;
     bytes.extent = tentative_tail.value_or(scan.complete_bytes);
     if (rollback_cut && bytes.extent != *rollback_cut)
         BadLog(path, "pending rollback cut is not a checked native WAL boundary");
@@ -890,7 +893,14 @@ std::uint64_t SharedDurabilityRecovery::Recover(bool keep_padding, const ChunkCo
             continue;
         }
         if (!wal) continue;
-        if (wal->needs_repair()) {
+        if (removed != nullptr && wal->crash_tail && wal->buffer.patches.empty()) {
+            // Leave the tail for the writer start: a damaged frame there can
+            // be an acknowledged one, and this tool trims no other chunk.
+            const auto& path = wal->buffer.path;
+            SyncFilePath(path);
+            SyncDirectoryPath(path.parent_path());
+            SyncDirectoryPath(state.table);
+        } else if (wal->needs_repair()) {
             RepairWal(state.table, *wal);
         } else if (wal->sync_native_prefix && !wal->pending_rollback) {
             const auto& path = wal->buffer.path;

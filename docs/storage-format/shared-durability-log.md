@@ -86,7 +86,7 @@ A log can mix segment versions 2 and 3. Other segment versions are refused. A ma
 
 ## Offline settlement
 
-`chunkdb_admin quarantine` removes one chunk's native files, so no redo for them may stay. Under the exclusive writer lock it first runs writer recovery of the log, which brings every native WAL up to the accepted groups. A damaged WAL without uncovered redo stays as it is, and quarantine refuses a chunk whose uncovered redo cannot be applied. Before it removes the files, it publishes a cut at the active segment's logical end, with the last revision `chunkdb.version` covers and snapshot generation zero. A certified clean close keeps its revision and generation. If the segment holds groups, it then publishes a header-only successor and a cut at that successor's header, and unlinks the earlier segments. Each step leaves a state that writer recovery accepts.
+`chunkdb_admin quarantine` removes one chunk's native files, so no redo for them may stay. Under the exclusive writer lock it first runs writer recovery of the log, which brings every native WAL up to the accepted groups. A damaged WAL without uncovered redo, or one whose last frame is incomplete or damaged, stays as it is for the writer start, and quarantine refuses a chunk whose uncovered redo cannot be applied. Before it removes the files, it publishes a cut at the active segment's logical end, with the last revision `chunkdb.version` covers and snapshot generation zero. A certified clean close keeps its revision and generation. If the segment holds groups, it then publishes a header-only successor and a cut at that successor's header, and unlinks the earlier segments. Each step leaves a state that writer recovery accepts.
 
 ## Materialized backup cut
 
