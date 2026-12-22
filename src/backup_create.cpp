@@ -78,6 +78,8 @@ void CopyNativeImage(SharedFileHandle& input, std::uint64_t size, const ChunkFil
     CopyPinnedRange(input, header_size, size, sink);
 }
 
+}  // namespace
+
 void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
     const std::vector<WalFrameBoundary>& boundaries, const AtomicFileSink& sink) {
     auto position = static_cast<std::uint64_t>(ChunkWalHeaderBytes(source.dims));
@@ -90,16 +92,16 @@ void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileC
         if (boundary.end > size) break;
         const auto fixed = input.ReadAt(position, kWalFrameFixedHeaderSize);
         if (fixed.size() != kWalFrameFixedHeaderSize)
-            throw std::runtime_error("backup WAL frame header was shortened");
+            throw std::runtime_error("WAL frame header was shortened");
         const auto crc_at = kWalFrameFixedHeaderSize + ReadLe16(fixed, 22U);
         const auto header_bytes = crc_at + kWalFrameHeaderCrcSize;
         if (boundary.end < position || boundary.end - position < header_bytes)
-            throw std::runtime_error("invalid backup WAL frame boundary");
+            throw std::runtime_error("invalid WAL frame boundary");
         if ((ReadLe16(fixed, 20U) & kWalFrameSharedDurability) != 0U) {
             auto header = input.ReadAt(position, header_bytes);
             if (header.size() != header_bytes || ReadLe32(header, crc_at) !=
                 Crc32(header.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize))
-                throw std::runtime_error("backup WAL frame header changed");
+                throw std::runtime_error("WAL frame header changed");
             header[20U] &= static_cast<std::uint8_t>(~kWalFrameSharedDurability);
             auto crc = Crc32(header.data() + kWalFrameMagicSize, crc_at - kWalFrameMagicSize);
             for (std::size_t i = 0U; i < kWalFrameHeaderCrcSize; ++i) {
@@ -112,8 +114,10 @@ void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileC
         CopyPinnedRange(input, position, boundary.end, sink);
         position = boundary.end;
     }
-    if (position != size) throw std::runtime_error("backup WAL prefix lacks a checked frame boundary");
+    if (position != size) throw std::runtime_error("WAL prefix lacks a checked frame boundary");
 }
+
+namespace {
 struct StagingCleanup {
     std::filesystem::path path;
     const std::atomic<BackupTestHook*>* stream_hook = nullptr;

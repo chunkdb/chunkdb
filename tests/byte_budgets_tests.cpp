@@ -59,6 +59,7 @@ struct Fixture {
         config.feed_linger = 0ms;
         config.disk_check_interval = 1h;
         config.default_options.durability_mode = mode;
+        config.shared_durability_log_for_new_tables = false;
         config.default_options.checkpoint_update_interval = 1000000U;
         config.default_options.checkpoint_wal_bytes = 1000000U;
         config.default_options.wal_group_commit_updates = 1U;
@@ -66,7 +67,9 @@ struct Fixture {
     void Open() {
         catalog = std::make_shared<TableCatalog>(config);
         catalog->SetDiskSpaceProbeForTests([this](const std::filesystem::path&) { return available; });
-        engine = std::make_unique<CommandEngine>(EngineConfig{.require_auth = false, .backup_dir = backup_dir}, catalog);
+        engine = std::make_unique<CommandEngine>(
+            EngineConfig{.require_auth = false, .backup_dir = backup_dir, .txn_max_duration = txn_test::kTxnDuration},
+            catalog);
         session = {};
         assert(Run("HELLO 3").starts_with("%"));
     }

@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <tuple>
 
 #include "chunkdb/crc32.hpp"
 #include "chunk_file_header.hpp"
@@ -46,6 +47,11 @@ class Reader {
     }
     void ZeroBytes(std::size_t count) { Zeros(Take(count)); }
     void End() const { if (!bytes_.empty()) Bad("bytes after payload"); }
+    std::size_t Count(unsigned record_bytes) {
+        const auto count = UInt(4U);
+        if (count > bytes_.size() / record_bytes) Bad("recovery record count exceeds payload");
+        return static_cast<std::size_t>(count);
+    }
   private: Bytes bytes_;
 };
 class Writer {
@@ -82,6 +88,10 @@ Reader Payload(Bytes bytes, const CommitOwnerScope& scope, std::uint64_t selecti
 }
 void Ref(const CommitOwnerObjectRef& ref, CommitOwnerObjectKind kind) {
     if (ref.kind != kind) Bad("reference field kind");
+    if (kind == CommitOwnerObjectKind::kNone) {
+        if (ref.bytes != 0U || !Zero(ref.sha256)) Bad("absent reference");
+        return;
+    }
     Digest(ref.sha256);
     std::uint64_t low = 68U, high = kMaxCommitOwnerPageBytes;
     switch (kind) {
@@ -92,7 +102,8 @@ void Ref(const CommitOwnerObjectRef& ref, CommitOwnerObjectKind kind) {
         case CommitOwnerObjectKind::kJournalInventory: low = high = kCommitJournalInventoryBytes; break;
         case CommitOwnerObjectKind::kCoverageValue: case CommitOwnerObjectKind::kGroupValue:
         case CommitOwnerObjectKind::kObservation: case CommitOwnerObjectKind::kOwnerEdge:
-        case CommitOwnerObjectKind::kReplacementPlan: case CommitOwnerObjectKind::kRestoreProvenance: break;
+        case CommitOwnerObjectKind::kReplacementPlan: case CommitOwnerObjectKind::kRestoreProvenance:
+        case CommitOwnerObjectKind::kRecoveryInventory: case CommitOwnerObjectKind::kRestoreWitnessPage: break;
         default: Bad("reference kind");
     }
     if (ref.bytes < low || ref.bytes > high) Bad("reference extent");
@@ -448,6 +459,154 @@ void Counter(const CommitCounterRecord& value) {
     if (value.exclusive_ceiling < value.generation || (value.generation == 1U && value.exclusive_ceiling != 1U)) Bad("counter initial or reserved range");
 }
 }  // namespace
+
+std::vector<std::uint8_t> SerializeCommitOwnerRecoveryInventory(const CommitOwnerRecoveryInventory& value) {
+    if ((value.history.empty() && value.transitions.empty()) ||
+        (!value.history.empty() && value.scope.role != CommitOwnerRole::kCatalog) ||
+        value.history.size() > kMaxCommitOwnerPageBytes / 56U ||
+        value.transitions.size() > kMaxCommitOwnerPageBytes / kCommitOwnerReferenceBytes)
+        Bad("recovery inventory shape");
+    Writer out;
+    out.Header(value.scope, value.generation, CommitOwnerObjectKind::kRecoveryInventory);
+    out.UInt(value.history.size(), 4U);
+    CommitGroupId previous_epoch{};
+    for (const auto& epoch : value.history) {
+        if (epoch.epoch <= previous_epoch || epoch.manifest_bytes == 0U) Bad("history epoch order or manifest extent");
+        Digest(epoch.manifest_sha256);
+        out.Raw(epoch.epoch); out.UInt(epoch.manifest_bytes, 8U); out.Raw(epoch.manifest_sha256);
+        previous_epoch = epoch.epoch;
+    }
+    out.UInt(value.transitions.size(), 4U);
+    crypto::Sha256Digest previous_transition{};
+    for (const auto& transition : value.transitions) {
+        if ((transition.kind != CommitOwnerObjectKind::kReplacementPlan &&
+            transition.kind != CommitOwnerObjectKind::kRestoreProvenance) || transition.sha256 <= previous_transition)
+            Bad("recovery transition kind or order");
+        WriteRef(out, transition);
+        previous_transition = transition.sha256;
+    }
+    return out.Finish();
+}
+
+CommitOwnerRecoveryInventory ParseCommitOwnerRecoveryInventory(Bytes bytes, const CommitOwnerScope& scope,
+    std::uint64_t selecting) {
+    CommitOwnerHeader header;
+    auto in = Payload(bytes, scope, selecting, CommitOwnerObjectKind::kRecoveryInventory, header);
+    CommitOwnerRecoveryInventory value{scope, header.generation};
+    const auto epochs = in.Count(56U);
+    for (std::size_t i = 0U; i < epochs; ++i)
+        value.history.push_back({in.Array<16U>(), in.UInt(8U), in.Array<32U>()});
+    const auto transitions = in.Count(kCommitOwnerReferenceBytes);
+    for (std::size_t i = 0U; i < transitions; ++i) value.transitions.push_back(ReadRef(in));
+    in.End();
+    (void)SerializeCommitOwnerRecoveryInventory(value);
+    return value;
+}
+
+std::vector<std::uint8_t> SerializeCommitOwnerReplacementPlan(const CommitOwnerReplacementPlan& value) {
+    if (value.generation < 3U || value.generation == std::numeric_limits<std::uint64_t>::max() ||
+        value.participants.size() > kMaxCommitOwnerPageBytes / 193U)
+        Bad("replacement plan shape");
+    Ref(value.previous, CommitOwnerObjectKind::kRoot);
+    Ref(value.final, CommitOwnerObjectKind::kRoot);
+    Writer out;
+    out.Header(value.scope, value.generation, CommitOwnerObjectKind::kReplacementPlan);
+    WriteRef(out, value.previous); WriteRef(out, value.final);
+    out.UInt(value.participants.size(), 4U); out.ZeroBytes(4U);
+    std::pair<CommitGroupId, std::uint64_t> previous{};
+    for (const auto& participant : value.participants) {
+        const auto key = std::pair{participant.group, participant.ordinal};
+        Id(participant.group); Digest(participant.decision_sha256);
+        Ref(participant.before, participant.before.kind == CommitOwnerObjectKind::kNone ?
+            CommitOwnerObjectKind::kNone : CommitOwnerObjectKind::kCoverageValue);
+        Ref(participant.after, participant.after.kind == CommitOwnerObjectKind::kNone ?
+            CommitOwnerObjectKind::kNone : CommitOwnerObjectKind::kCoverageValue);
+        if (key <= previous || participant.before == participant.after) Bad("replacement participant order or unchanged leaf");
+        out.Raw(participant.group); out.Raw(participant.decision_sha256); out.UInt(participant.ordinal, 8U);
+        WriteKey(out, participant.coverage); WriteRef(out, participant.before); WriteRef(out, participant.after);
+        previous = key;
+    }
+    return out.Finish();
+}
+
+CommitOwnerReplacementPlan ParseCommitOwnerReplacementPlan(Bytes bytes, const CommitOwnerScope& scope,
+    std::uint64_t selecting) {
+    CommitOwnerHeader header;
+    auto in = Payload(bytes, scope, selecting, CommitOwnerObjectKind::kReplacementPlan, header);
+    CommitOwnerReplacementPlan value{scope, header.generation, ReadRef(in), ReadRef(in)};
+    const auto participants = in.Count(193U);
+    in.ZeroBytes(4U);
+    for (std::size_t i = 0U; i < participants; ++i)
+        value.participants.push_back({in.Array<16U>(), in.Array<32U>(), in.UInt(8U), ReadKey(in), ReadRef(in), ReadRef(in)});
+    in.End();
+    (void)SerializeCommitOwnerReplacementPlan(value);
+    return value;
+}
+
+std::vector<std::uint8_t> SerializeCommitOwnerRestoreProvenance(const CommitOwnerRestoreProvenance& value) {
+    if (value.backup_bytes == 0U || value.source_seal.bytes < kCommitRecordHeaderBytes ||
+        value.source_seal.bytes > kMaxCommitSealBytes) Bad("restore provenance extent");
+    Id(value.source_directory); Id(value.source_group); Id(value.destination_group);
+    if (value.source_directory == value.scope.directory_id) Bad("restore provenance source directory");
+    Digest(value.backup_sha256); Digest(value.source_seal.sha256); Digest(value.destination_decision_sha256);
+    Ref(value.witnesses, value.witnesses.kind == CommitOwnerObjectKind::kNone ?
+        CommitOwnerObjectKind::kNone : CommitOwnerObjectKind::kRestoreWitnessPage);
+    Writer out;
+    out.Header(value.scope, value.generation, CommitOwnerObjectKind::kRestoreProvenance);
+    out.UInt(value.backup_bytes, 8U); out.Raw(value.backup_sha256);
+    out.Raw(value.source_directory); out.Raw(value.source_group); out.Raw(value.destination_group);
+    out.UInt(value.source_seal.bytes, 8U); out.Raw(value.source_seal.sha256); out.Raw(value.destination_decision_sha256);
+    out.UInt(value.source_txn, 8U); out.UInt(value.destination_txn, 8U);
+    WriteRef(out, value.witnesses);
+    return out.Finish();
+}
+
+CommitOwnerRestoreProvenance ParseCommitOwnerRestoreProvenance(Bytes bytes, const CommitOwnerScope& scope,
+    std::uint64_t selecting) {
+    CommitOwnerHeader header;
+    auto in = Payload(bytes, scope, selecting, CommitOwnerObjectKind::kRestoreProvenance, header);
+    CommitOwnerRestoreProvenance value{scope, header.generation, in.UInt(8U), in.Array<32U>(),
+        in.Array<16U>(), in.Array<16U>(), in.Array<16U>(), {in.UInt(8U), in.Array<32U>()},
+        in.Array<32U>(), in.UInt(8U), in.UInt(8U), ReadRef(in)};
+    in.End();
+    (void)SerializeCommitOwnerRestoreProvenance(value);
+    return value;
+}
+
+std::vector<std::uint8_t> SerializeCommitOwnerRestoreWitnessPage(const CommitOwnerRestoreWitnessPage& value) {
+    if (value.witnesses.empty() || value.witnesses.size() > (kMaxCommitOwnerPageBytes - 132U) / 96U ||
+        value.first_source_ordinal > std::numeric_limits<std::uint64_t>::max() - value.witnesses.size())
+        Bad("restore witness page extent");
+    Ref(value.next, value.next.kind == CommitOwnerObjectKind::kNone ?
+        CommitOwnerObjectKind::kNone : CommitOwnerObjectKind::kRestoreWitnessPage);
+    Writer out;
+    out.Header(value.scope, value.generation, CommitOwnerObjectKind::kRestoreWitnessPage);
+    out.UInt(value.first_source_ordinal, 8U); WriteRef(out, value.next);
+    out.UInt(value.witnesses.size(), 4U); out.ZeroBytes(4U);
+    for (const auto& witness : value.witnesses) {
+        if (witness.manifest_bytes == 0U) Bad("restore witness manifest extent");
+        Digest(witness.manifest_sha256);
+        Ref(witness.coverage, witness.coverage.kind == CommitOwnerObjectKind::kNone ?
+            CommitOwnerObjectKind::kNone : CommitOwnerObjectKind::kCoverageValue);
+        out.UInt(witness.destination_ordinal, 8U); out.UInt(witness.manifest_bytes, 8U);
+        out.Raw(witness.manifest_sha256); WriteRef(out, witness.coverage);
+    }
+    return out.Finish();
+}
+
+CommitOwnerRestoreWitnessPage ParseCommitOwnerRestoreWitnessPage(Bytes bytes, const CommitOwnerScope& scope,
+    std::uint64_t selecting) {
+    CommitOwnerHeader header;
+    auto in = Payload(bytes, scope, selecting, CommitOwnerObjectKind::kRestoreWitnessPage, header);
+    CommitOwnerRestoreWitnessPage value{scope, header.generation, in.UInt(8U), ReadRef(in)};
+    const auto count = in.Count(96U);
+    in.ZeroBytes(4U);
+    for (std::size_t i = 0U; i < count; ++i)
+        value.witnesses.push_back({in.UInt(8U), in.UInt(8U), in.Array<32U>(), ReadRef(in)});
+    in.End();
+    (void)SerializeCommitOwnerRestoreWitnessPage(value);
+    return value;
+}
 
 std::vector<std::uint8_t> SerializeCommitOwnerCoverage(const CommitOwnerCoverageValue& value) {
     Coverage(value); Writer out; out.Header(value.scope, value.generation, CommitOwnerObjectKind::kCoverageValue);

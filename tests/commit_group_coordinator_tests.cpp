@@ -19,7 +19,9 @@
 #include <vector>
 
 #include "archive_base_format.hpp"
+#include "backup.hpp"
 #include "checkpoint.hpp"
+#include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunk_store_internal.hpp"
 #include "commit_group_coordinator.hpp"
@@ -572,6 +574,23 @@ MembershipFacts DiscoverEvidence(const CommitGroupCoordinator& owner, std::vecto
     return facts;
 }
 
+struct RecoveryPlanFacts {
+    MembershipFacts membership{};
+    std::vector<CommitGroupRecoveryCut> cuts{};
+};
+
+void CollectRecoveryPlan(const CommitGroupCoordinator& owner, RecoveryPlanFacts& facts) {
+    facts = {};
+    const auto inputs = owner.AdmitRecoveryPlan({
+        .group = [&](const auto& group) { facts.membership.groups.push_back(group); },
+        .member = [&](const auto& member) { facts.membership.members.push_back(member); },
+        .undecided_frame = [&](const auto& frame) { facts.membership.undecided.push_back(frame); },
+        .wal = [&](const auto& wal) { facts.membership.wals.push_back(wal); },
+        .cut = [&](const auto& cut) { facts.cuts.push_back(cut); },
+    });
+    owner.ValidateRecoveryInputs(inputs);
+}
+
 struct NativeProofFiles {
     Path table_path{};
     Path image_path{};
@@ -992,7 +1011,7 @@ struct RecoveryObservationFixture {
         CommitOwnerSetHasher hash(tree);
         CommitOwnerPage page;
         page.scope = kScope;
-        page.generation = selected.generation;
+        page.generation = std::max(first.generation, second.generation);
         page.tree = tree;
         page.node = CommitOwnerNodeKind::kBranch;
         const auto split = std::mismatch(first.prefix.begin(), first.prefix.end(), second.prefix.begin(), second.prefix.end());
@@ -1011,7 +1030,9 @@ struct RecoveryObservationFixture {
     CommitOwnerObjectRef GroupPage(CommitOwnerArtifactIo& io, const CommitOwnerGroupValue& value) const {
         const auto ref = SaveObject(CommitOwnerObjectKind::kGroupValue, SerializeCommitOwnerGroup(value));
         const auto key = EncodeCommitOwnerGroupKey(value.group_id);
-        return io.StagePage(LeafPage(CommitOwnerTreeKind::kGroups, key, ref)).reference;
+        auto page = LeafPage(CommitOwnerTreeKind::kGroups, key, ref);
+        page.generation = value.generation;
+        return io.StagePage(page).reference;
     }
 
     CommitOwnerObservation SelectFirstSource(CommitOwnerArtifactIo& io, const CommitOwnerObservationSource& source) const {
@@ -1567,7 +1588,7 @@ void RecoveryDirectoryCoverageOwnership() {
     group.owners = files.SetTwo(io, edge_first, transition_page);
     publish();
     verify();
-    RejectWith("owner edge requiring separate native admission", verify_all);
+    RejectWith("selected transition owner has no matching native participant", verify_all);
     f.Sentinel();
 }
 
@@ -1586,6 +1607,523 @@ std::map<Path, std::optional<Bytes>> RecoveryArtifactSnapshot(const Path& root) 
         contents.emplace(it->path(), std::move(bytes));
     }
     return contents;
+}
+
+void RecoveryWholeGroupClassification() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    auto root = PrepareRecoveryFixture(f.root, owner);
+    const auto manifest = RecoveryTable();
+    const Geometry geometry(manifest.geometry, manifest.schema);
+    const auto table = f.root / "tables" / "alpha";
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
+    const auto journal_path = Leaf(f.root, root.reference_context);
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+
+    std::array<Bytes, 5U> wals;
+    std::array<Path, 5U> paths;
+    for (std::size_t i = 0U; i < wals.size(); ++i) {
+        const ChunkCoord coord{static_cast<std::int64_t>(i), 0};
+        wals[i] = BuildWalHeader(coord, kRecoveryEpoch, manifest.features);
+        paths[i] = ChunkWalPath(table, geometry, coord);
+        std::filesystem::create_directories(paths[i].parent_path());
+    }
+    const auto append_group = [&](const CommitGroupId& id, std::uint64_t revision, std::initializer_list<std::size_t> chunks,
+        std::optional<std::size_t> certified_chunk = {}) {
+        CommitGroupDecision decision;
+        decision.directory_id = kScope.directory_id;
+        decision.id = id;
+        decision.versions.push_back({kRecoveryEpoch, revision, "alpha"});
+        for (const auto i : chunks) {
+            auto& wal = wals[i];
+            CommitGroupMember member;
+            member.table_epoch = kRecoveryEpoch;
+            member.coord = {static_cast<std::int64_t>(i), 0};
+            member.revision = revision;
+            member.commit_time_ms = 34U;
+            member.schema_version = 1U;
+            member.frame_offset = wal.size();
+            if (certified_chunk == i) {
+                member.wal_before_bytes = member.frame_offset;
+                member.certified_prefix = {member.frame_offset, crypto::Sha256Of(wal)};
+            } else if (member.frame_offset > ChunkWalHeaderBytes(geometry.dims())) {
+                member.wal_before_bytes = member.frame_offset;
+            }
+            AppendRecoveryFrame(wal, {id, chunks.size(), decision.members.size()}, 7U, revision);
+            member.frame_bytes = wal.size() - member.frame_offset;
+            member.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(static_cast<std::size_t>(member.frame_offset)));
+            decision.members.push_back(member);
+        }
+        Append(journal_path, SerializeCommitGroupDecision(decision));
+        return decision;
+    };
+    const auto first = append_group({4U}, 12U, {0U, 1U});
+    // The earlier member of WAL 2 supplies a certificate even though its
+    // group ID sorts after the group at the end of that WAL.
+    const auto second = append_group({6U}, 13U, {1U, 2U}, 2U);
+    const auto third = append_group({5U}, 14U, {2U, 3U});
+    const auto independent = append_group({7U}, 15U, {4U});
+    for (std::size_t i = 0U; i < wals.size(); ++i) Save(paths[i], wals[i]);
+    auto journal = LoadFile(journal_path);
+    std::map<CommitGroupId, CommitGroupRecoveryOutcome> outcomes;
+    std::vector<CommitGroupRecoveryCut> cuts;
+    std::vector<CommitGroupId> replay;
+    const auto admit = [&] {
+        outcomes.clear(); cuts.clear(); replay.clear();
+        const auto result = owner.AdmitRecoveryPlan({
+            .group = [&](const auto& value) { outcomes.emplace(value.id, value.outcome); },
+            .member = [&](const auto& member) { if (member.replay) replay.push_back(member.group); },
+            .undecided_frame = [](const auto&) {},
+            .wal = [](const auto&) {},
+            .cut = [&](const auto& cut) { cuts.push_back(cut); },
+        });
+        owner.ValidateRecoveryInputs(result);
+    };
+    admit();
+    assert(cuts.empty() && replay.size() == 7U && outcomes.at(first.id) == CommitGroupRecoveryOutcome::kComplete);
+    Save(paths[0], std::span(wals[0]).first(wals[0].size() - 1U));
+    const auto before = RecoveryArtifactSnapshot(f.root);
+    admit();
+    assert(outcomes.at(first.id) == CommitGroupRecoveryOutcome::kIncomplete);
+    assert(outcomes.at(second.id) == CommitGroupRecoveryOutcome::kIncomplete);
+    assert(outcomes.at(third.id) == CommitGroupRecoveryOutcome::kIncomplete);
+    assert(outcomes.at(independent.id) == CommitGroupRecoveryOutcome::kComplete);
+    assert(replay == std::vector<CommitGroupId>{independent.id} && cuts.size() == 4U);
+    // WAL 0 loses only the torn tail. Each dependent cut removes a complete frame.
+    constexpr std::array<std::uint64_t, 4U> first_removed{0U, 12U, 13U, 14U};
+    for (std::size_t i = 0U; i < cuts.size(); ++i) {
+        assert(cuts[i].coordinate.coord.x == static_cast<std::int64_t>(i));
+        assert(cuts[i].keep_bytes == ChunkWalHeaderBytes(geometry.dims()));
+        assert(cuts[i].first_removed_revision == first_removed[i]);
+    }
+    assert(RecoveryArtifactSnapshot(f.root) == before);
+
+    auto certified = journal;
+    const auto first_bytes = SerializeCommitGroupDecision(first);
+    const auto receipt = Receipt(first.id, first_bytes);
+    certified.insert(certified.end(), receipt.begin(), receipt.end());
+    Save(journal_path, certified);
+    root.journal_inventory = io.StageJournalInventory({root.reference_context, 2U,
+        {certified.size(), first.id, CommitRecordKind::kReceipt, crypto::Sha256Of(certified)}}).reference;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    const auto conflicting = RecoveryArtifactSnapshot(f.root);
+    RejectWith("conflicting whole-group recovery outcome", admit);
+    assert(outcomes.empty() && cuts.empty() && replay.empty());
+    assert(RecoveryArtifactSnapshot(f.root) == conflicting);
+
+    auto second_with_prefix = second;
+    auto& member = second_with_prefix.members.front();
+    member.certified_prefix = {member.frame_offset,
+        crypto::Sha256Of(std::span(wals[1]).first(static_cast<std::size_t>(member.frame_offset)))};
+    journal.resize(kCommitJournalHeaderBytes + first_bytes.size());
+    Save(journal_path, journal);
+    for (const auto* decision : std::array<const CommitGroupDecision*, 3U>{&second_with_prefix, &third, &independent})
+        Append(journal_path, SerializeCommitGroupDecision(*decision));
+    root.journal_inventory = io.StageJournalInventory({root.reference_context, 3U, root.reference_replay}).reference;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    const auto protected_cut = RecoveryArtifactSnapshot(f.root);
+    RejectWith("dependent rollback cut crosses a certified WAL prefix", admit);
+    assert(outcomes.empty() && cuts.empty() && replay.empty());
+    assert(RecoveryArtifactSnapshot(f.root) == protected_cut);
+}
+
+void RecoveryPlanDecisionAndObservationSources() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    auto root = files.empty;
+    root.generation = files.selected.generation;
+    const auto journal_path = Leaf(f.root, root.reference_context);
+    const auto header = SerializeCommitJournalHeader(root.reference_context);
+    const auto certify_journal = [&](const Bytes& bytes, const CommitGroupId& id) {
+        const CommitJournalCut cut{bytes.size(), id, CommitRecordKind::kDecision, crypto::Sha256Of(bytes)};
+        root.journal_inventory = io.StageJournalInventory({root.reference_context, 2U, cut}).reference;
+        return cut;
+    };
+    const auto publish = [&] { Save(f.root / kRoot, SerializeCommitOwnerRoot(root)); };
+    const auto plan = [&] {
+        MembershipFacts facts;
+        std::vector<CommitGroupRecoveryCut> cuts;
+        const auto inputs = owner.AdmitRecoveryPlan({
+            .group = [&](const auto& group) { facts.groups.push_back(group); },
+            .member = [&](const auto& member) { facts.members.push_back(member); },
+            .undecided_frame = [](const auto&) { assert(false); },
+            .wal = [](const auto&) {},
+            .cut = [&](const auto& cut) { cuts.push_back(cut); },
+        });
+        owner.ValidateRecoveryInputs(inputs);
+        return std::pair{facts, cuts};
+    };
+    const auto reject = [&](std::string_view reason) {
+        const auto before = RecoveryArtifactSnapshot(f.root);
+        RejectWith(reason, [&] { (void)plan(); });
+        assert(RecoveryArtifactSnapshot(f.root) == before);
+    };
+
+    CommitGroupDecision noop;
+    noop.directory_id = kScope.directory_id;
+    noop.id = {6U};
+    noop.durability = CommitGroupDurability::kSynced;
+    noop.versions.push_back({kRecoveryEpoch, 12U, "alpha"});
+    Save(journal_path, header);
+    Append(journal_path, SerializeCommitGroupDecision(noop));
+    (void)certify_journal(LoadFile(journal_path), noop.id);
+    noop.id = {7U};
+    noop.durability = CommitGroupDurability::kRelaxed;
+    Append(journal_path, SerializeCommitGroupDecision(noop));
+    publish();
+    const auto [noops, noop_cuts] = plan();
+    assert(noops.groups.size() == 2U && noops.members.empty() && noop_cuts.empty());
+    for (const auto& group : noops.groups) assert(group.outcome == CommitGroupRecoveryOutcome::kComplete);
+    assert(noops.groups.front().decision_certified && !noops.groups.back().decision_certified);
+
+    const auto manifest = RecoveryTable();
+    const auto table = f.root / "tables" / "alpha";
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
+    const RecoveryRecords records(f.root);
+    auto decision = ParseCommitGroupDecision(records.decision, kScope.directory_id);
+    decision.durability = CommitGroupDurability::kSynced;
+    const auto selected_group = [&](const CommitGroupDecision& current) {
+        auto group = files.group;
+        group.decision_sha256 = crypto::Sha256Of(SerializeCommitGroupDecision(current));
+        std::array<CommitOwnerObjectRef, 2U> refs{};
+        for (std::size_t i = 0U; i < refs.size(); ++i) {
+            const auto& member = current.members[i];
+            auto value = files.members[i];
+            value.decision_sha256 = group.decision_sha256;
+            value.kind = member.kind;
+            refs[i] = files.SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(value));
+        }
+        group.members = files.Set(io, CommitOwnerTreeKind::kMembers, refs);
+        group.observations = files.Set(io, CommitOwnerTreeKind::kObservations, {});
+        return group;
+    };
+    auto sealed_group = selected_group(decision);
+    const auto seal = SerializeCommitGroupSeal({decision, sealed_group.decision_sha256});
+    const auto seal_digest = crypto::Sha256Of(seal);
+    Save(files.ObjectPath(seal_digest), seal);
+    sealed_group.source = CommitOwnerSealSource{seal.size(), seal_digest};
+    sealed_group.durability = CommitOwnerDurabilityProof::kSyncedDecision;
+    Save(journal_path, header);
+    root.journal_inventory = files.empty.journal_inventory;
+    root.group_tree = files.GroupPage(io, sealed_group);
+    records.SaveWal(0U);
+    records.SaveWal(1U);
+    publish();
+    reject("conflicting whole-group recovery outcome");
+    std::filesystem::remove(records.paths[1]);
+    reject("conflicting whole-group recovery outcome");
+
+    auto& observed = decision.members.back();
+    observed.kind = CommitGroupMemberKind::kObserved;
+    observed.frame_offset = observed.frame_bytes = 0U;
+    observed.frame_sha256 = {};
+    const auto observation_wal = [&](std::uint8_t byte, bool corrupt_interior = false) {
+        auto bytes = BuildWalHeader(observed.coord, kRecoveryEpoch, manifest.features);
+        {
+            WalFrameBuilder first(&bytes, 1U);
+            const std::uint8_t previous = 4U;
+            first.AppendSpan(0U, &previous, 1U);
+            (void)first.Finish(observed.revision - 1U, observed.commit_time_ms);
+        }
+        if (corrupt_interior) bytes.back() ^= 1U;
+        WalFrameBuilder frame(&bytes, 1U);
+        frame.AppendSpan(0U, &byte, 1U);
+        (void)frame.Finish(observed.revision, observed.commit_time_ms);
+        return bytes;
+    };
+    const auto observed_bytes = observation_wal(6U);
+    Save(records.paths[1], observed_bytes);
+    auto capsule = files.capsules[1];
+    capsule.source = CommitOwnerObservationWal{CommitOwnerNeverWrittenBase{},
+        {CommitOwnerNativeKind::kWalPrefix, observed_bytes.size(), crypto::Sha256Of(observed_bytes)}};
+    auto raw = SerializeCommitGroupDecision(decision);
+    capsule.member.decision_sha256 = crypto::Sha256Of(raw);
+    Save(journal_path, header);
+    Append(journal_path, raw);
+    (void)certify_journal(LoadFile(journal_path), decision.id);
+    root.group_tree = files.empty.group_tree;
+    publish();
+    reject("conflicting whole-group recovery outcome");
+    auto named = files.ObjectPath(capsule.member.decision_sha256);
+    named += "-1.observation";
+    auto wrong_capsule = capsule;
+    wrong_capsule.member.decision_sha256.front() ^= 1U;
+    Save(named, SerializeCommitOwnerObservation(wrong_capsule));
+    reject("original observation membership binding");
+    Save(named, SerializeCommitOwnerObservation(capsule));
+    const auto [synced, synced_cuts] = plan();
+    assert(synced.groups.size() == 1U && synced.groups[0].outcome == CommitGroupRecoveryOutcome::kComplete &&
+        synced.members[0].replay && synced.members[1].native_observation && synced_cuts.empty());
+    Save(records.paths[1], std::span(observed_bytes).first(observed_bytes.size() - 1U));
+    reject("conflicting whole-group recovery outcome");
+    Save(records.paths[1], observation_wal(5U));
+    reject("observation WAL prefix digest differs");
+
+    decision.durability = CommitGroupDurability::kRelaxed;
+    raw = SerializeCommitGroupDecision(decision);
+    Save(journal_path, header);
+    Append(journal_path, raw);
+    root.reference_replay = certify_journal(LoadFile(journal_path), decision.id);
+    auto selected = selected_group(decision);
+    selected.source = CommitOwnerJournalRecord{root.reference_context, CommitRecordKind::kDecision,
+        header.size(), raw.size(), selected.decision_sha256};
+    capsule.member.decision_sha256 = selected.decision_sha256;
+    const auto capsule_ref = files.SaveObject(CommitOwnerObjectKind::kObservation, SerializeCommitOwnerObservation(capsule));
+    selected.observations = files.SetOne(io, files.LeafPage(CommitOwnerTreeKind::kObservations,
+        EncodeCommitOwnerMemberKey({decision.id, 1U}), capsule_ref));
+    root.group_tree = files.GroupPage(io, selected);
+    publish();
+    Save(records.paths[1], observation_wal(6U, true));
+    reject("frame_crc_mismatch");
+    Save(records.paths[1], std::span(observed_bytes).first(observed_bytes.size() - 1U));
+    const auto before = RecoveryArtifactSnapshot(f.root);
+    const auto [relaxed, relaxed_cuts] = plan();
+    assert(relaxed.groups.size() == 1U && relaxed.groups[0].outcome == CommitGroupRecoveryOutcome::kIncomplete &&
+        !relaxed.members[0].replay && !relaxed.members[1].native_observation && relaxed_cuts.size() == 2U);
+    assert(RecoveryArtifactSnapshot(f.root) == before);
+}
+
+void RecoveryUndecidedCutBase() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    const auto root = PrepareRecoveryFixture(f.root, owner);
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    const auto manifest = RecoveryTable();
+    const Geometry geometry(manifest.geometry, manifest.schema);
+    const auto table = f.root / "tables" / "alpha";
+    const auto coord = kRecoveryCoords.front();
+    const auto wal_path = ChunkWalPath(table, geometry, coord);
+    const auto image_path = ChunkDataPath(table, geometry, coord);
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
+    std::filesystem::create_directories(wal_path.parent_path());
+    auto wal = BuildWalHeader(coord, kRecoveryEpoch, manifest.features);
+    const std::uint8_t kept_value = 5U;
+    WalFrameBuilder prior(&wal, 1U);
+    prior.AppendSpan(0U, &kept_value, 1U);
+    (void)prior.Finish(5U, 34U);
+    const auto keep_bytes = wal.size();
+    // The peer append never reached disk and the directory has no decision.
+    AppendRecoveryFrame(wal, {kRecoveryGroup, 2U, 0U}, 6U, 6U);
+    Save(wal_path, wal);
+    const auto write_image = [&](std::uint64_t revision, std::uint8_t value) {
+        auto payload = Bytes(geometry.ChunkPayloadBytes(), kept_value);
+        payload.front() = value;
+        Save(image_path, SerializeChunkImage(geometry, coord, payload, FullPresenceBitmap(geometry),
+            CheckpointCompression::kNone, revision, 34U, kRecoveryEpoch));
+    };
+
+    RecoveryPlanFacts facts;
+    write_image(5U, kept_value);
+    const auto before = RecoveryArtifactSnapshot(f.root);
+    CollectRecoveryPlan(owner, facts);
+    assert(facts.membership.groups.size() == 1U && facts.membership.undecided.size() == 1U);
+    const auto& group = facts.membership.groups.front();
+    assert(group.id == kRecoveryGroup && group.decision_offset == 0U && group.member_count == 2U && group.live_frames == 1U);
+    assert(group.outcome == CommitGroupRecoveryOutcome::kIncomplete && facts.membership.members.empty());
+    assert(facts.cuts.size() == 1U && facts.cuts[0].coordinate.coord == coord && facts.cuts[0].keep_bytes == keep_bytes &&
+        !facts.cuts[0].remove && facts.cuts[0].first_removed_revision == 6U);
+    assert(RecoveryArtifactSnapshot(f.root) == before);
+
+    const auto conversion = table / kNativeWalConversionFileName;
+    Save(conversion, SerializeStoreManifest(manifest));
+    const auto pending = RecoveryArtifactSnapshot(f.root);
+    RejectWith("pending metadata requires completed writer recovery", [&] { CollectRecoveryPlan(owner, facts); });
+    assert(facts.membership.groups.empty() && facts.membership.members.empty() && facts.cuts.empty());
+    assert(RecoveryArtifactSnapshot(f.root) == pending);
+    std::filesystem::remove(conversion);
+
+    for (const auto revision : {6U, 7U}) {
+        write_image(revision, 6U);
+        const auto checkpointed = RecoveryArtifactSnapshot(f.root);
+        RejectWith("recovery cut would leave a durable base at or beyond the first removed WAL revision",
+            [&] { CollectRecoveryPlan(owner, facts); });
+        assert(facts.membership.groups.empty() && facts.membership.members.empty() && facts.cuts.empty());
+        assert(RecoveryArtifactSnapshot(f.root) == checkpointed);
+    }
+
+    std::filesystem::remove(image_path);
+    const auto large = geometry.ChunkToLarge(coord);
+    auto log = SerializeChunkIndexHeader({kRecoveryEpoch, geometry.dims(), large});
+    const auto record = SerializeChunkIndexRecord({ChunkIndexKind::kDeleted, coord, 6U, 34U, 1U}, geometry, large);
+    log.insert(log.end(), record.begin(), record.end());
+    Save(wal_path.parent_path() / "chunkdb.index", log);
+    const std::array entries{IndexInventoryEntry{.coord = large, .committed_bytes = log.size()}};
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}, entries));
+    const auto deleted = RecoveryArtifactSnapshot(f.root);
+    RejectWith("recovery cut would leave a durable base at or beyond the first removed WAL revision",
+        [&] { CollectRecoveryPlan(owner, facts); });
+    assert(facts.membership.groups.empty() && facts.membership.members.empty() && facts.cuts.empty());
+    assert(RecoveryArtifactSnapshot(f.root) == deleted);
+}
+
+void RecoveryPlanObservationRollback() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    auto root = files.empty;
+    root.generation = files.selected.generation;
+    const auto manifest = RecoveryTable();
+    const Geometry geometry(manifest.geometry, manifest.schema);
+    const auto table = f.root / "tables" / "alpha";
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
+    const RecoveryRecords earlier(f.root);
+    earlier.SaveWal(0U);
+    earlier.SaveWal(1U);
+
+    CommitGroupDecision later;
+    later.directory_id = kScope.directory_id;
+    later.id = {5U};
+    later.versions.push_back({kRecoveryEpoch, 13U, "alpha"});
+    CommitGroupMember observed;
+    observed.table_epoch = kRecoveryEpoch;
+    observed.coord = kRecoveryCoords.front();
+    observed.kind = CommitGroupMemberKind::kObserved;
+    observed.revision = 12U;
+    observed.commit_time_ms = 34U;
+    observed.schema_version = 1U;
+    later.members.push_back(observed);
+    CommitGroupMember changed;
+    changed.table_epoch = kRecoveryEpoch;
+    changed.coord = {2, 0};
+    changed.revision = 13U;
+    changed.commit_time_ms = 34U;
+    changed.schema_version = 1U;
+    auto wal = BuildWalHeader(changed.coord, kRecoveryEpoch, manifest.features);
+    changed.frame_offset = wal.size();
+    AppendRecoveryFrame(wal, {later.id, 2U, 1U}, 8U, changed.revision);
+    changed.frame_bytes = wal.size() - changed.frame_offset;
+    changed.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(static_cast<std::size_t>(changed.frame_offset)));
+    later.members.push_back(changed);
+    const auto changed_path = ChunkWalPath(table, geometry, changed.coord);
+    std::filesystem::create_directories(changed_path.parent_path());
+    Save(changed_path, wal);
+
+    const auto decision = SerializeCommitGroupDecision(later);
+    const auto digest = crypto::Sha256Of(decision);
+    const auto journal = Leaf(f.root, root.reference_context);
+    Save(journal, SerializeCommitJournalHeader(root.reference_context));
+    Append(journal, earlier.decision);
+    Append(journal, decision);
+    const CommitOwnerMemberValue member{kScope, root.generation, later.id, digest, 0U, 2U,
+        {kRecoveryEpoch, geometry.dims(), observed.coord}, observed.kind, observed.revision, observed.commit_time_ms, observed.schema_version};
+    const CommitOwnerObservation capsule{kScope, root.generation, member, CommitOwnerObservationWal{CommitOwnerNeverWrittenBase{},
+        {CommitOwnerNativeKind::kWalPrefix, earlier.wals[0].size(), crypto::Sha256Of(earlier.wals[0])}}};
+    auto capsule_path = files.ObjectPath(digest);
+    capsule_path += "-0.observation";
+    Save(capsule_path, SerializeCommitOwnerObservation(capsule));
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+
+    RecoveryPlanFacts facts;
+    CollectRecoveryPlan(owner, facts);
+    assert(facts.membership.groups.size() == 2U && facts.cuts.empty());
+    for (const auto& group : facts.membership.groups) assert(group.outcome == CommitGroupRecoveryOutcome::kComplete);
+    assert(facts.membership.members.size() == 4U && facts.membership.members[2].native_observation && facts.membership.members[3].replay);
+
+    // Only the observed group's other WAL is lost. The capsule and the
+    // dependent's own WAL still have complete native evidence.
+    std::filesystem::remove(earlier.paths[1]);
+    const auto before = RecoveryArtifactSnapshot(f.root);
+    CollectRecoveryPlan(owner, facts);
+    assert(facts.membership.groups.size() == 2U && facts.membership.members.size() == 4U);
+    assert(facts.membership.groups[0].id == kRecoveryGroup && facts.membership.groups[1].id == later.id);
+    for (const auto& group : facts.membership.groups) assert(group.outcome == CommitGroupRecoveryOutcome::kIncomplete);
+    assert(facts.membership.members[2].native_observation);
+    for (const auto& value : facts.membership.members) assert(!value.replay);
+    assert(facts.cuts.size() == 2U);
+    assert(facts.cuts[0].coordinate.coord == observed.coord && facts.cuts[0].first_removed_revision == observed.revision);
+    assert(facts.cuts[1].coordinate.coord == changed.coord && facts.cuts[1].first_removed_revision == changed.revision);
+    for (const auto& cut : facts.cuts) assert(cut.keep_bytes == ChunkWalHeaderBytes(geometry.dims()));
+    assert(RecoveryArtifactSnapshot(f.root) == before);
+}
+
+void RecoveryPlanCutConflictsWithSupersededGroup() {
+    Fixture f;
+    CommitGroupCoordinator owner(f.root, kScope, f.lock, false);
+    CommitOwnerArtifactIo io(f.root, kScope, f.lock, false);
+    const RecoveryObservationFixture files(f.root, PrepareRecoveryFixture(f.root, owner), io);
+    auto root = files.selected;
+    const auto manifest = RecoveryTable();
+    const Geometry geometry(manifest.geometry, manifest.schema);
+    const auto table = f.root / "tables" / "alpha";
+    const auto coord = kRecoveryCoords.front();
+    const CommitOwnerCoverageKey key{kRecoveryEpoch, geometry.dims(), coord};
+    const auto wal_path = ChunkWalPath(table, geometry, coord);
+    std::filesystem::create_directories(wal_path.parent_path());
+    Save(table / "chunkdb.index", RecoveryIndexInventory({.table_id = kRecoveryEpoch}));
+    const auto image = SerializeChunkImage(geometry, coord, Bytes(geometry.ChunkPayloadBytes(), 7U),
+        FullPresenceBitmap(geometry), CheckpointCompression::kNone, 12U, 34U, kRecoveryEpoch);
+    Save(ChunkDataPath(table, geometry, coord), image);
+
+    const CommitGroupId undecided{6U};
+    const auto publish = [&](bool prepend_undecided) {
+        auto wal = BuildWalHeader(coord, kRecoveryEpoch, manifest.features);
+        if (prepend_undecided) AppendRecoveryFrame(wal, {undecided, 2U, 0U}, 6U, 11U);
+        CommitGroupMember changed;
+        changed.table_epoch = kRecoveryEpoch;
+        changed.coord = coord;
+        changed.revision = 12U;
+        changed.commit_time_ms = 34U;
+        changed.schema_version = 1U;
+        changed.frame_offset = wal.size();
+        if (prepend_undecided) changed.wal_before_bytes = changed.frame_offset;
+        AppendRecoveryFrame(wal, {kRecoveryGroup, 1U, 0U});
+        changed.frame_bytes = wal.size() - changed.frame_offset;
+        changed.frame_sha256 = crypto::Sha256Of(std::span(wal).subspan(static_cast<std::size_t>(changed.frame_offset)));
+        Save(wal_path, wal);
+        CommitGroupDecision decision;
+        decision.directory_id = kScope.directory_id;
+        decision.id = kRecoveryGroup;
+        decision.members.push_back(changed);
+        decision.versions.push_back({kRecoveryEpoch, changed.revision, "alpha"});
+        const auto raw = SerializeCommitGroupDecision(decision);
+        const auto digest = crypto::Sha256Of(raw);
+        const auto journal = Leaf(f.root, root.reference_context);
+        Save(journal, SerializeCommitJournalHeader(root.reference_context));
+        Append(journal, raw);
+        root.reference_replay = {kCommitJournalHeaderBytes + raw.size(), decision.id,
+            CommitRecordKind::kDecision, crypto::Sha256Of(LoadFile(journal))};
+        root.journal_inventory = io.StageJournalInventory({root.reference_context, 2U, root.reference_replay}).reference;
+
+        const CommitOwnerMemberValue member{kScope, root.generation, decision.id, digest, 0U, 1U, key,
+            changed.kind, changed.revision, changed.commit_time_ms, changed.schema_version};
+        const auto members = files.SetOne(io, files.LeafPage(CommitOwnerTreeKind::kMembers, EncodeCommitOwnerMemberKey({decision.id, 0U}),
+            files.SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(member))));
+        const CommitOwnerCoverageValue coverage{kScope, root.generation, key, CommitOwnerCoverageState::kImage,
+            {changed.revision, changed.commit_time_ms, changed.schema_version},
+            CommitOwnerNativeRef{CommitOwnerNativeKind::kImage, image.size(), crypto::Sha256Of(image)},
+            {}, {}, members, {}};
+        const auto ref = files.SaveObject(CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(coverage));
+        root.coverage_tree = io.StagePage(files.LeafPage(CommitOwnerTreeKind::kCoverage, EncodeCommitOwnerCoverageKey(key), ref)).reference;
+        const CommitOwnerEdge edge{kScope, root.generation, decision.id, digest, CommitOwnerCoveredEdge{key, ref, 0U}};
+        auto group = files.group;
+        group.decision_sha256 = digest;
+        group.source = CommitOwnerJournalRecord{root.reference_context, CommitRecordKind::kDecision,
+            kCommitJournalHeaderBytes, raw.size(), digest};
+        group.durability = CommitOwnerDurabilityProof::kCompleteCoverage;
+        group.members = members;
+        group.observations = files.Set(io, CommitOwnerTreeKind::kObservations, {});
+        group.owners = files.SetOne(io, files.LeafPage(CommitOwnerTreeKind::kOwnerEdges, EncodeCommitOwnerEdgeKey(edge.source),
+            files.SaveObject(CommitOwnerObjectKind::kOwnerEdge, SerializeCommitOwnerEdge(edge))));
+        root.group_tree = files.GroupPage(io, group);
+        Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    };
+    RecoveryPlanFacts facts;
+    publish(false);
+    CollectRecoveryPlan(owner, facts);
+    assert(facts.membership.groups.size() == 1U && facts.membership.groups[0].outcome == CommitGroupRecoveryOutcome::kSuperseded);
+    assert(facts.membership.members.size() == 1U && facts.membership.members[0].live_frame &&
+        facts.membership.members[0].checkpoint && !facts.membership.members[0].replay && facts.cuts.empty());
+
+    publish(true);
+    const auto before = RecoveryArtifactSnapshot(f.root);
+    RejectWith("conflicting whole-group recovery outcome", [&] { CollectRecoveryPlan(owner, facts); });
+    assert(facts.membership.undecided.size() == 1U && facts.membership.undecided[0].group.id == undecided);
+    assert(facts.membership.groups.empty() && facts.membership.members.empty() && facts.cuts.empty());
+    assert(RecoveryArtifactSnapshot(f.root) == before);
 }
 
 void RecoveryRollbackAndFeedOwners() {
@@ -1711,10 +2249,40 @@ void RecoveryRollbackAndFeedOwners() {
     assert(evidence.members[1].native_rollback && evidence.members[1].live_frame);
     assert(RecoveryArtifactSnapshot(f.root) == before);
 
+    const auto full_root = root;
+    const auto full_target = target_group;
+    const auto dependent_offset = std::get<CommitOwnerJournalRecord>(dependent_group.source).offset;
+    root.reference_replay = {dependent_offset, target.id, CommitRecordKind::kDecision,
+        crypto::Sha256Of(std::span(journal).first(static_cast<std::size_t>(dependent_offset)))};
+    target_group.owners = files.SetOne(io, producer_leaf);
+    root.group_tree = io.StagePage(groups_leaf(target_group)).reference;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+    FeedSlotRecords suffix_slots;
+    suffix_slots.epoch = kRecoveryEpoch;
+    suffix_slots.durable_watermark = dependent.members.front().revision;
+    FeedSlotRecord suffix_slot;
+    suffix_slot.name = "suffix";
+    suffix_slot.written = target.members.front().revision;
+    suffix_slots.slots.push_back(suffix_slot);
+    const auto suffix_slots_path = table / kFeedSlotsFileName;
+    Save(suffix_slots_path, SerializeFeedSlotRecords(suffix_slots));
+    const auto suffix_before = RecoveryArtifactSnapshot(f.root);
+    const auto suffix = DiscoverEvidence(owner);
+    assert(suffix.members[1].implicit_rollback_owner == target.id && suffix.members[1].implicit_feed_owner);
+    assert(RecoveryArtifactSnapshot(f.root) == suffix_before);
+    const auto& suffix_member = dependent.members.front();
+    Save(live_path, std::span(live).first(static_cast<std::size_t>(suffix_member.frame_offset)));
+    reject("implicit feed owner lacks its live or archived GROUP frame");
+    Save(live_path, live);
+    std::filesystem::remove(suffix_slots_path);
+    root = full_root;
+    target_group = full_target;
+    Save(f.root / kRoot, SerializeCommitOwnerRoot(root));
+
     const auto alternate_image = SerializeChunkImage(geometry, coord, Bytes(geometry.ChunkPayloadBytes(), 8U),
         FullPresenceBitmap(geometry), CheckpointCompression::kNone, 12U, 34U, kRecoveryEpoch);
     assert(alternate_image.size() == image.size());
-    auto mutated = before;
+    auto mutated = RecoveryArtifactSnapshot(f.root);
     mutated.at(image_path) = alternate_image;
     std::size_t delivered = 0U;
     const CommitGroupRecoveryVisitors visitors{
@@ -2280,7 +2848,7 @@ void RecoveryRetainedIdOwnership() {
     }
     group.members = files.Set(io, CommitOwnerTreeKind::kMembers, member_refs);
     root.coverage_tree = files.SetTwo(io, coverage_pages[0], coverage_pages[1]).root;
-    const auto covered_edges = files.SetTwo(io, coverage_edges[0], coverage_edges[1]);
+    auto covered_edges = files.SetTwo(io, coverage_edges[0], coverage_edges[1]);
     const auto with_id_edge = [&](const CommitOwnerIdEdge& source) {
         const auto id = edge_page(source);
         CommitOwnerPage page;
@@ -2454,6 +3022,309 @@ void RecoveryRetainedIdOwnership() {
         sealed_facts.groups.front().live_frames == 1U && sealed_facts.undecided.empty());
     assert(sealed_facts.members[0].checkpoint && sealed_facts.members[1].live_frame && sealed_facts.members[1].checkpoint);
     assert(retained_entries.size() == 1U && retained_entries.front() == entry);
+
+    const auto historical_root = f.root / "chunkdb.groups.history";
+    const auto historical_peer = historical_root / "09000000000000000000000000000000";
+    std::filesystem::create_directory(historical_root);
+    std::filesystem::rename(f.root / "tables" / "renamed_beta", historical_peer);
+    const auto historical_manifest = LoadFile(StoreManifestPath(historical_peer));
+    const CommitOwnerHistoryEpoch epoch{peer.store_id, historical_manifest.size(), crypto::Sha256Of(historical_manifest)};
+    const auto saved_root = root;
+    const auto saved_group = group;
+    const auto save_inventory = [&](const std::vector<CommitOwnerObjectRef>& transitions) {
+        root.recovery_inventory = files.SaveObject(CommitOwnerObjectKind::kRecoveryInventory,
+            SerializeCommitOwnerRecoveryInventory({kScope, root.generation, {epoch}, transitions}));
+        publish();
+    };
+    reject("unclaimed history epoch entry");
+    save_inventory({});
+    const auto historical = DiscoverEvidence(owner);
+    assert(historical.members[1].checkpoint && historical.members[1].live_frame &&
+        historical.wals.size() == 1U && historical.wals[0].history_only);
+    auto wrong_schema = peer;
+    wrong_schema.schema = RenameColumn(wrong_schema.schema, "bits", "different");
+    Save(StoreManifestPath(historical_peer), SerializeStoreManifest(wrong_schema));
+    reject("history manifest");
+    Save(StoreManifestPath(historical_peer), historical_manifest);
+    const auto history_image_path = ChunkDataPath(historical_peer, peer_geometry, changed.coord);
+    const auto history_image = LoadFile(history_image_path);
+    auto corrupt_image = history_image;
+    corrupt_image.back() ^= 1U;
+    Save(history_image_path, corrupt_image);
+    reject("image");
+    Save(history_image_path, history_image);
+
+    // A completed replacement retains the exact previous and final leaves.
+    auto previous = root;
+    auto final = root;
+    final.generation += 2U;
+    const auto historical_key = CommitOwnerCoverageKey{peer.store_id, peer_geometry.dims(), changed.coord};
+    const auto prior_image = SerializeChunkImage(peer_geometry, changed.coord, Bytes(peer_geometry.ChunkPayloadBytes(), 5U),
+        FullPresenceBitmap(peer_geometry), CheckpointCompression::kNone, 11U, 33U, peer.store_id);
+    const CommitOwnerNativeRef prior_ref{CommitOwnerNativeKind::kImage, prior_image.size(), crypto::Sha256Of(prior_image)};
+    Save(files.ObjectPath(prior_ref.sha256), prior_image);
+    Save(files.ObjectPath(crypto::Sha256Of(history_image)), history_image);
+    const CommitOwnerCoverageValue old_leaf{kScope, root.generation, historical_key, CommitOwnerCoverageState::kImage,
+        {11U, 33U, 1U}, prior_ref, {}, {}, files.Set(io, CommitOwnerTreeKind::kMembers, {}), {}};
+    const auto old_page = object_leaf(CommitOwnerTreeKind::kCoverage, EncodeCommitOwnerCoverageKey(historical_key),
+        CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(old_leaf));
+    previous.coverage_tree = files.SetTwo(io, coverage_pages[0], old_page).root;
+    CommitOwnerReplacementPlan plan{kScope, previous.generation + 1U,
+        files.SaveObject(CommitOwnerObjectKind::kRoot, SerializeCommitOwnerRoot(previous)),
+        files.SaveObject(CommitOwnerObjectKind::kRoot, SerializeCommitOwnerRoot(final)),
+        {{group.group_id, group.decision_sha256, 1U, historical_key, *old_page.value, *coverage_pages[1].value}}};
+    auto plan_ref = files.SaveObject(CommitOwnerObjectKind::kReplacementPlan, SerializeCommitOwnerReplacementPlan(plan));
+    root.generation = final.generation + 1U;
+    root.id_inventory = io.StageIdInventory({root.reference_context, 4U, root.reference_replay, {}}).reference;
+    group.generation = root.generation;
+    const auto select_transition_edges = [&](const std::vector<CommitOwnerPage>& transition_pages) {
+        if (transition_pages.empty()) {
+            group.owners = covered_edges;
+            return;
+        }
+        CommitOwnerPage page;
+        page.scope = kScope;
+        page.generation = root.generation;
+        page.tree = CommitOwnerTreeKind::kOwnerEdges;
+        page.node = CommitOwnerNodeKind::kBranch;
+        const auto transitions = transition_pages.size() == 1U ? files.SetOne(io, transition_pages[0]) :
+            files.SetTwo(io, transition_pages[0], transition_pages[1]);
+        page.children = {{coverage_edges[0].prefix.front(), covered_edges.count, covered_edges.owned_bytes, covered_edges.root},
+            {transition_pages[0].prefix.front(), transitions.count, transitions.owned_bytes, transitions.root}};
+        page.subtree_keys = covered_edges.count + transitions.count;
+        page.subtree_bytes += 2U * 72U + covered_edges.owned_bytes + transitions.owned_bytes;
+        CommitOwnerSetHasher hash(page.tree);
+        for (const auto& edge : coverage_edges) hash.Add(edge.prefix, *edge.value);
+        for (const auto& edge : transition_pages) hash.Add(edge.prefix, *edge.value);
+        group.owners = {io.StagePage(page).reference, page.subtree_keys, page.subtree_bytes, hash.Finish()};
+    };
+    const auto transition_page = [&](const CommitOwnerObjectRef& ref, std::uint64_t generation, std::uint64_t ordinal) {
+        auto page = edge_page(CommitOwnerTransitionEdge{ref, generation, ordinal});
+        page.generation = root.generation;
+        return page;
+    };
+    select_transition_edges({transition_page(plan_ref, plan.generation, 0U)});
+    save_inventory({plan_ref});
+    reject("selected coverage owner edge has no source membership");
+
+    // The repaired predecessor owns only its two images. The final root
+    // introduces the two coverage links and the retained group and ID.
+    const auto& alpha = decision.members.front();
+    const CommitOwnerCoverageKey alpha_key{alpha.table_epoch, alpha.dims, alpha.coord};
+    const auto alpha_leaf = ParseCommitOwnerCoverage(LoadFile(files.ObjectPath(coverage_pages[0].value->sha256)),
+        kScope, previous.generation, alpha_key);
+    auto previous_alpha = alpha_leaf;
+    previous_alpha.covered = files.Set(io, CommitOwnerTreeKind::kMembers, {});
+    const auto prior_alpha_page = object_leaf(CommitOwnerTreeKind::kCoverage, EncodeCommitOwnerCoverageKey(alpha_key),
+        CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(previous_alpha));
+    const auto alpha_manifest = RecoveryTable();
+    const Geometry alpha_geometry(alpha_manifest.geometry, alpha_manifest.schema);
+    Save(files.ObjectPath(alpha_leaf.image->sha256),
+        LoadFile(ChunkDataPath(f.root / "tables" / "alpha", alpha_geometry, alpha.coord)));
+    previous.coverage_tree = files.SetTwo(io, prior_alpha_page, old_page).root;
+    previous.group_tree = files.empty.group_tree;
+    previous.id_inventory = root.id_inventory;
+    plan.previous = files.SaveObject(CommitOwnerObjectKind::kRoot, SerializeCommitOwnerRoot(previous));
+    plan.participants.insert(plan.participants.begin(),
+        {group.group_id, group.decision_sha256, 0U, alpha_key, *prior_alpha_page.value, *coverage_pages[0].value});
+    plan_ref = files.SaveObject(CommitOwnerObjectKind::kReplacementPlan, SerializeCommitOwnerReplacementPlan(plan));
+    select_transition_edges({transition_page(plan_ref, plan.generation, 0U), transition_page(plan_ref, plan.generation, 1U)});
+    save_inventory({plan_ref});
+    assert(DiscoverEvidence(owner).groups.size() == 1U);
+    auto wrong_image = prior_image;
+    wrong_image.back() ^= 1U;
+    Save(files.ObjectPath(prior_ref.sha256), wrong_image);
+    reject("image digest differs");
+    Save(files.ObjectPath(prior_ref.sha256), prior_image);
+    select_transition_edges({});
+    save_inventory({plan_ref});
+    reject("missing its selected owner edge");
+
+    auto metadata_final = final;
+    auto metadata_group = saved_group;
+    metadata_group.owners = covered_edges;
+    metadata_final.group_tree = files.GroupPage(io, metadata_group);
+    metadata_final.id_inventory = root.id_inventory;
+    auto metadata_before = final;
+    metadata_before.generation -= 2U;
+    const CommitOwnerReplacementPlan metadata{kScope, plan.generation,
+        files.SaveObject(CommitOwnerObjectKind::kRoot, SerializeCommitOwnerRoot(metadata_before)),
+        files.SaveObject(CommitOwnerObjectKind::kRoot, SerializeCommitOwnerRoot(metadata_final)), {}};
+    const auto metadata_ref = files.SaveObject(CommitOwnerObjectKind::kReplacementPlan, SerializeCommitOwnerReplacementPlan(metadata));
+    save_inventory({metadata_ref});
+    owner.VerifyRecoveryCheckpointCoverage();
+    auto no_change = metadata_before;
+    no_change.generation = metadata_final.generation;
+    auto empty_plan = metadata;
+    empty_plan.final = files.SaveObject(CommitOwnerObjectKind::kRoot, SerializeCommitOwnerRoot(no_change));
+    save_inventory({files.SaveObject(CommitOwnerObjectKind::kReplacementPlan, SerializeCommitOwnerReplacementPlan(empty_plan))});
+    reject("metadata-only replacement must change a journal, ID or reference selection");
+
+    auto source_decision = decision;
+    source_decision.directory_id = {31U};
+    source_decision.id = {32U};
+    source_decision.txn = 8U;
+    source_decision.members[0].table_epoch = {33U};
+    source_decision.members[1].table_epoch = {34U};
+    source_decision.versions[0].table_epoch = source_decision.members[0].table_epoch;
+    source_decision.versions[1].table_epoch = source_decision.members[1].table_epoch;
+    const auto full_pages = coverage_pages;
+    const auto full_edges = coverage_edges;
+    const auto full_covered_edges = covered_edges;
+    for (const bool split : {false, true}) {
+        if (split) {
+            auto omitted = source_decision.members.front();
+            omitted.table_epoch = {36U};
+            source_decision.members.push_back(omitted);
+            source_decision.versions.push_back({omitted.table_epoch, omitted.revision, "omitted"});
+            auto destination = decision;
+            destination.request.reset();
+            group.decision_sha256 = crypto::Sha256Of(SerializeCommitGroupDecision(destination));
+            const auto rewritten = SerializeCommitGroupSeal({destination, group.decision_sha256});
+            const auto digest = crypto::Sha256Of(rewritten);
+            Save(files.ObjectPath(digest), rewritten);
+            group.source = CommitOwnerSealSource{rewritten.size(), digest};
+            for (std::size_t i = 0U; i < destination.members.size(); ++i) {
+                const auto& member = destination.members[i];
+                const CommitOwnerCoverageKey key{member.table_epoch, member.dims, member.coord};
+                auto coverage = ParseCommitOwnerCoverage(LoadFile(files.ObjectPath(full_pages[i].value->sha256)),
+                    kScope, root.generation, key);
+                const CommitOwnerMemberKey member_key{group.group_id, i};
+                const CommitOwnerMemberValue value{kScope, files.selected.generation, group.group_id, group.decision_sha256,
+                    i, destination.members.size(), key, member.kind, member.revision, member.commit_time_ms, member.schema_version};
+                member_refs[i] = files.SaveObject(CommitOwnerObjectKind::kMemberValue, SerializeCommitOwnerMember(value));
+                coverage.covered = files.SetOne(io, files.LeafPage(CommitOwnerTreeKind::kMembers,
+                    EncodeCommitOwnerMemberKey(member_key), member_refs[i]));
+                coverage_pages[i] = object_leaf(CommitOwnerTreeKind::kCoverage, EncodeCommitOwnerCoverageKey(key),
+                    CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(coverage));
+                coverage_edges[i] = edge_page(CommitOwnerCoveredEdge{key, *coverage_pages[i].value, i});
+                coverage_edges[i].generation = root.generation;
+                if (member.kind == CommitGroupMemberKind::kObserved) {
+                    const CommitOwnerObservation capsule{kScope, files.selected.generation, value, *coverage.image};
+                    group.observations = files.SetOne(io, object_leaf(CommitOwnerTreeKind::kObservations,
+                        EncodeCommitOwnerMemberKey(member_key), CommitOwnerObjectKind::kObservation, SerializeCommitOwnerObservation(capsule)));
+                }
+            }
+            group.members = files.Set(io, CommitOwnerTreeKind::kMembers, member_refs);
+            root.coverage_tree = files.SetTwo(io, coverage_pages[0], coverage_pages[1]).root;
+            covered_edges = files.SetTwo(io, coverage_edges[0], coverage_edges[1]);
+        }
+        auto source_wal = BuildWalHeader(changed.coord, source_decision.members[1].table_epoch, peer.features, changed.dims);
+        AppendRecoveryFrame(source_wal, {source_decision.id, source_decision.members.size(), 1U});
+        source_decision.members[1].frame_sha256 = crypto::Sha256Of(std::span(source_wal).subspan(static_cast<std::size_t>(changed.frame_offset)));
+        const auto source_decision_digest = crypto::Sha256Of(SerializeCommitGroupDecision(source_decision));
+        const auto source_seal = SerializeCommitGroupSeal({source_decision, source_decision_digest});
+        const auto source_seal_digest = crypto::Sha256Of(source_seal);
+        Save(files.ObjectPath(source_seal_digest), source_seal);
+        BackupRecord source_backup;
+        for (std::size_t i = 0U; i < decision.versions.size(); ++i) {
+            const auto& result = source_decision.versions[i];
+            source_backup.tables.push_back({result.table_name, result.table_epoch, result.revision});
+        }
+        source_backup.files.push_back({Path(kObjects) / files.ObjectPath(source_seal_digest).filename(), source_seal.size(), Crc32(source_seal)});
+        const auto seal_only = SerializeBackupRecord(source_backup);
+        const CommitOwnerScope source_scope{source_decision.directory_id, {35U}, CommitOwnerRole::kCatalog};
+        std::vector<CommitOwnerRestoreWitness> witnesses(source_decision.members.size());
+        for (std::size_t i = 0U; i < witnesses.size(); ++i) {
+            const auto& from = source_decision.members[i];
+            auto source_manifest = RecoveryTable();
+            source_manifest.commit_owner = source_scope;
+            source_manifest.store_id = from.table_epoch;
+            const auto manifest = SerializeStoreManifest(source_manifest);
+            const auto manifest_digest = crypto::Sha256Of(manifest);
+            Save(files.ObjectPath(manifest_digest), manifest);
+            const bool omitted = i >= decision.members.size();
+            const auto manifest_path = omitted ? Path("chunkdb.groups.history") / "24000000000000000000000000000000" / kStoreManifestFileName :
+                Path("tables") / source_decision.versions[i].table_name / kStoreManifestFileName;
+            source_backup.files.push_back({manifest_path, manifest.size(), Crc32(manifest)});
+            const Geometry geometry(source_manifest.geometry, source_manifest.schema);
+            const auto image = SerializeChunkImage(geometry, from.coord, Bytes(geometry.ChunkPayloadBytes(), 7U),
+                FullPresenceBitmap(geometry), CheckpointCompression::kNone, from.revision, from.commit_time_ms, from.table_epoch);
+            const CommitOwnerNativeRef image_ref{CommitOwnerNativeKind::kImage, image.size(), crypto::Sha256Of(image)};
+            const auto save_proof = [&](CommitOwnerObjectKind kind, const Bytes& bytes) {
+                const auto measured = files.SaveObject(kind, bytes);
+                source_backup.files.push_back({Path(kObjects) / files.ObjectPath(measured.sha256).filename(), bytes.size(), Crc32(bytes)});
+                return measured;
+            };
+            Save(files.ObjectPath(image_ref.sha256), image);
+            source_backup.files.push_back({Path(kObjects) / files.ObjectPath(image_ref.sha256).filename(), image.size(), Crc32(image)});
+            const CommitOwnerCoverageKey key{from.table_epoch, from.dims, from.coord};
+            const CommitOwnerMemberValue original{source_scope, 1U, source_decision.id, source_decision_digest, i, source_decision.members.size(),
+                key, from.kind, from.revision, from.commit_time_ms, from.schema_version};
+            const auto raw_member = SerializeCommitOwnerMember(original);
+            const auto member_ref = save_proof(CommitOwnerObjectKind::kMemberValue, Bytes(raw_member.begin(), raw_member.end()));
+            const auto member_key = EncodeCommitOwnerMemberKey({source_decision.id, i});
+            auto page = files.LeafPage(CommitOwnerTreeKind::kMembers, member_key, member_ref);
+            page.scope = source_scope;
+            page.generation = 1U;
+            CommitOwnerSetHasher hasher(page.tree);
+            hasher.Add(member_key, member_ref);
+            const CommitOwnerSet covered{save_proof(CommitOwnerObjectKind::kPage, SerializeCommitOwnerPage(page)),
+                1U, page.subtree_bytes, hasher.Finish()};
+            const CommitOwnerCoverageValue coverage{source_scope, 1U, key, CommitOwnerCoverageState::kImage,
+                {from.revision, from.commit_time_ms, from.schema_version}, image_ref, {}, {}, covered, {}};
+            witnesses[i] = {omitted ? kOmittedRestoreOrdinal : i, manifest.size(), manifest_digest,
+                save_proof(CommitOwnerObjectKind::kCoverageValue, SerializeCommitOwnerCoverage(coverage))};
+        }
+        const auto backup = SerializeBackupRecord(source_backup);
+        const auto backup_digest = crypto::Sha256Of(backup);
+        Save(files.ObjectPath(backup_digest), backup);
+        CommitOwnerRestoreProvenance provenance{kScope, plan.generation, backup.size(), backup_digest,
+            source_decision.directory_id, source_decision.id, decision.id, {source_seal.size(), source_seal_digest},
+            group.decision_sha256, source_decision.txn, decision.txn, {}};
+        const auto select_provenance = [&] {
+            const auto page = [&](std::size_t ordinal, const CommitOwnerObjectRef& next) {
+                return files.SaveObject(CommitOwnerObjectKind::kRestoreWitnessPage, SerializeCommitOwnerRestoreWitnessPage(
+                    {kScope, provenance.generation, ordinal, next, {witnesses[ordinal]}}));
+            };
+            provenance.witnesses = {};
+            for (std::size_t i = witnesses.size(); i != 0U; --i) provenance.witnesses = page(i - 1U, provenance.witnesses);
+            const auto ref = files.SaveObject(CommitOwnerObjectKind::kRestoreProvenance, SerializeCommitOwnerRestoreProvenance(provenance));
+            select_transition_edges({transition_page(ref, provenance.generation, 0U), transition_page(ref, provenance.generation, 1U)});
+            save_inventory({ref});
+        };
+        provenance.backup_bytes = seal_only.size();
+        provenance.backup_sha256 = crypto::Sha256Of(seal_only);
+        Save(files.ObjectPath(provenance.backup_sha256), seal_only);
+        select_provenance();
+        reject("restore witness is absent from or differs from the backup inventory");
+        provenance.backup_bytes = backup.size();
+        provenance.backup_sha256 = backup_digest;
+        select_provenance();
+        std::size_t superseded = 0U;
+        const auto admitted = owner.AdmitRecoveryPlan({
+            .group = [&](const auto& value) { superseded += value.outcome == CommitGroupRecoveryOutcome::kSuperseded ? 1U : 0U; },
+            .member = [](const auto& member) { assert(member.checkpoint && !member.replay); },
+            .undecided_frame = [](const auto&) { assert(false); },
+            .wal = [](const auto&) {},
+            .cut = [](const auto&) { assert(false); },
+        });
+        owner.ValidateRecoveryInputs(admitted);
+        assert(superseded == 1U);
+        auto wrong_backup = backup;
+        wrong_backup.back() ^= 1U;
+        Save(files.ObjectPath(backup_digest), wrong_backup);
+        reject("restore backup inventory raw digest differs");
+        Save(files.ObjectPath(backup_digest), backup);
+        if (split) {
+            witnesses.back().coverage = {};
+            select_provenance();
+            reject("restore source member lacks a coverage witness");
+        } else {
+            std::swap(witnesses[0].destination_ordinal, witnesses[1].destination_ordinal);
+            select_provenance();
+            reject("restore provenance member or epoch mapping differs");
+        }
+    }
+
+    coverage_pages = full_pages;
+    coverage_edges = full_edges;
+    covered_edges = full_covered_edges;
+    group = saved_group;
+    root = saved_root;
+    publish();
+    std::filesystem::rename(historical_peer, f.root / "tables" / "renamed_beta");
+    std::filesystem::remove(historical_root);
 
     auto conflicting_frame = BuildWalHeader(changed.coord, peer.store_id, peer.features, changed.dims);
     AppendRecoveryFrame(conflicting_frame, {decision.id, decision.members.size(), 1U}, 8U);
@@ -4130,6 +5001,11 @@ int main(int argc, char** argv) {
         Case{"recovery-checkpoint-coverage", RecoveryCheckpointCoverage},
         Case{"recovery-checkpoint-owners", RecoveryCheckpointOwners},
         Case{"recovery-directory-coverage-ownership", RecoveryDirectoryCoverageOwnership},
+        Case{"recovery-whole-group-classification", RecoveryWholeGroupClassification},
+        Case{"recovery-plan-decision-and-observation-sources", RecoveryPlanDecisionAndObservationSources},
+        Case{"recovery-undecided-cut-base", RecoveryUndecidedCutBase},
+        Case{"recovery-plan-observation-rollback", RecoveryPlanObservationRollback},
+        Case{"recovery-plan-cut-conflicts-with-superseded-group", RecoveryPlanCutConflictsWithSupersededGroup},
         Case{"recovery-rollback-and-feed-owners", RecoveryRollbackAndFeedOwners},
         Case{"recovery-rollback-and-feed-owners-across-tables", RecoveryRollbackAndFeedOwnersAcrossTables},
         Case{"recovery-retained-id-replay-cut", RecoveryRetainedIdReplayCut},

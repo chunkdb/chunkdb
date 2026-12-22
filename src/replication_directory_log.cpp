@@ -44,16 +44,6 @@ constexpr std::size_t kCompactBytes = 32U * 1024U * 1024U;
     throw std::runtime_error(std::string("replication directory log: ") + detail);
 }
 
-bool IsLogSpaceExhausted(const std::error_code& error) {
-    if (error == std::errc::no_space_on_device) return true;
-#ifdef _WIN32
-    return error == std::error_code(ERROR_DISK_QUOTA_EXCEEDED, std::system_category());
-#else
-    return error == std::error_code(EDQUOT, std::generic_category()) ||
-        error == std::error_code(EDQUOT, std::system_category());
-#endif
-}
-
 }  // namespace
 
 crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
@@ -300,7 +290,7 @@ void ReplicationDirectoryLog::CompactApplied(const DirectoryLogCatalogGenesis& g
     try {
         Publish(replacement, suffix, committed_, /*optional_compaction=*/true);
     } catch (const std::system_error& error) {
-        if (uncertain_ || !IsLogSpaceExhausted(error.code())) throw;
+        if (uncertain_ || !IsDiskSpaceExhausted(error.code())) throw;
         LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "directory log compaction deferred due to storage limits",
             {{"path", path_.string()}, {"error", error.what()}});
         return;

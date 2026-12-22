@@ -140,12 +140,16 @@ void PrintUsage() {
         << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
         << "  --replication-catch-up-timeout-ms <ms>\n"
         << "      Fetch the pinned member's committed catalog log before serving reads.\n"
+        << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
+        << "      Convert the stopped directory's shared-log tables to native WAL before printing genesis.\n"
         << "  --read-only\n"
         << "      Serve a live directory or a completed backup with data changes disabled.\n"
         << "      A live directory requires a shared serving lease.\n"
         << "  --shared-durability-log | --no-shared-durability-log\n"
         << "      Choose shared durability or native WAL for eligible new fsync-wal tables.\n"
-        << "      Native WAL is the default.\n"
+        << "      Shared durability is the default for eligible tables.\n"
+        << "  --shared-durability-segment-bytes <n>\n"
+        << "      Shared log rotation target and reservation per segment (default 16777216).\n"
         << "  --backup-dir <path>\n"
         << "      BACKUP destinations must be relative to this directory; unset disables BACKUP.\n"
         << "  --archive-dir <path>\n"
@@ -191,7 +195,8 @@ int main(int argc, char** argv) {
         std::string replication_member;
         chunkdb::ReplicationCatchUpOptions catch_up;
         bool print_replication_genesis = false;
-        bool shared_durability_log_for_new_tables = false;
+        bool convert_shared_logs = false;
+        std::optional<bool> shared_durability_log_for_new_tables;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
         std::size_t disk_check_ms = 1000U;
@@ -363,12 +368,17 @@ int main(int argc, char** argv) {
             } else if (arg == "--replication-peer-ca-file") {
                 catch_up.ca_file = require_value("--replication-peer-ca-file");
                 if (catch_up.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
+            } else if (arg == "--convert-shared-durability-log") {
+                convert_shared_logs = true;
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
             } else if (arg == "--shared-durability-log") {
                 shared_durability_log_for_new_tables = true;
             } else if (arg == "--no-shared-durability-log") {
                 shared_durability_log_for_new_tables = false;
+            } else if (arg == "--shared-durability-segment-bytes") {
+                store_config.shared_durability_segment_bytes = number(chunkdb::kMinSharedDurabilitySegmentBytes,
+                    chunkdb::kMaxSharedDurabilitySegmentBytes);
             } else if (arg == "--archive-dir") {
                 wal_archive.directory = require_value("--archive-dir");
                 if (wal_archive.directory.empty()) throw std::invalid_argument("--archive-dir must not be empty");
@@ -445,12 +455,16 @@ int main(int argc, char** argv) {
             !catch_up.password_file.empty() || !catch_up.ca_file.empty() || catch_up.timeout.has_value();
         if (receive_replication && (catch_up.source.empty() || catch_up.term == 0U || catch_up.password_file.empty()))
             throw std::invalid_argument("replication catch-up requires a source member, term and peer password file");
+        if (convert_shared_logs && !print_replication_genesis)
+            throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");
+        if (convert_shared_logs && store_config.access_mode == chunkdb::AccessMode::kReadOnly)
+            throw std::invalid_argument("--convert-shared-durability-log requires write access");
         if (print_replication_genesis) {
             if (receive_replication) throw std::invalid_argument("print the replication genesis before catch-up");
             if (!replication_bootstrap.empty() || !replication_member.empty())
                 throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
             chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
-            const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir);
+            const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir, convert_shared_logs);
             std::cout << digest << '\n';
             return 0;
         }
@@ -614,8 +628,9 @@ int main(int argc, char** argv) {
             store_config);
 
         auto catalog_config = chunkdb::CatalogConfigFromStoreConfig(store_config, option_fields);
-        catalog_config.shared_durability_log_for_new_tables = shared_durability_log_for_new_tables;
         catalog_config.prime_relaxed_clock = true;
+        if (shared_durability_log_for_new_tables.has_value())
+            catalog_config.shared_durability_log_for_new_tables = *shared_durability_log_for_new_tables;
         catalog_config.feed_buffer_bytes = server_config.feed_buffer_bytes;
         catalog_config.feed_linger = std::chrono::milliseconds(server_config.feed_linger_ms);
         catalog_config.min_free_disk_bytes = min_free_disk_bytes;

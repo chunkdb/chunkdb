@@ -129,8 +129,7 @@ Resp ReadCommit(const FeedEntry& entry, std::size_t dims, std::string_view table
 }
 
 struct Fixture {
-    explicit Fixture(std::string name, std::chrono::milliseconds linger = {}, std::size_t feed_total_bytes = 0U,
-        std::chrono::milliseconds txn_duration = txn_test::kTxnDuration)
+    explicit Fixture(std::string name, std::chrono::milliseconds linger = {}, std::size_t feed_total_bytes = 0U)
         : dir(std::move(name)),
         catalog([&] {
             auto config = feed_test::Config(dir.path());
@@ -139,7 +138,7 @@ struct Fixture {
             config.expiry_interval = std::chrono::milliseconds{0};
             return std::make_shared<TableCatalog>(config);
         }()),
-        engine({.require_auth = false, .txn_max_duration = txn_duration}, catalog) {
+        engine({.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog) {
         assert(Run("HELLO 3").find("replication_watch") != std::string::npos);
     }
     std::string Run(std::string_view line, std::span<const std::optional<std::string>> arguments = {}) {
@@ -283,8 +282,8 @@ void TransactionsAndSchema() {
 }
 
 void ExpiredTransactionDoesNotPublish() {
-    const auto duration = EngineConfig{}.txn_max_duration;
-    Fixture f("chunkdb-replication-txn-expired", {}, 0U, duration);
+    constexpr auto duration = txn_test::kTxnDuration;
+    Fixture f("chunkdb-replication-txn-expired");
     f.Ok("CREATE TABLE t (n u8) CHUNK 2 x 2");
     auto table = f.catalog->Require("t");
     auto replica = table->SubscribeFeed(Replication());
