@@ -26,6 +26,7 @@
 #include "migrations_records.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 
 namespace {
 
@@ -301,6 +302,7 @@ struct Engine {
         catalog = std::make_shared<chunkdb::TableCatalog>(config);
         chunkdb::EngineConfig engine_config;
         engine_config.require_auth = false;
+        engine_config.txn_max_duration = chunkdb::txn_test::kTxnDuration;
         engine = std::make_unique<chunkdb::CommandEngine>(engine_config, catalog);
         Expect(engine->Execute(session, "HELLO 3").front() == '%', "hello");
     }
