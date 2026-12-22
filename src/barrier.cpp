@@ -394,8 +394,11 @@ void ChunkStore::HandOverUnsyncedOnClose(std::shared_ptr<UnsyncedArtifacts> sink
 }
 
 void ChunkStore::AdoptUnsynced(const UnsyncedArtifacts& artifacts) {
+    std::lock_guard barrier_lock(wal_barrier_mutex_);
     std::lock_guard lock(unsynced_mutex_);
     InsertUnsyncedLocked(artifacts);
+    // The previous store included any outstanding sweep in the handover.
+    recovery_sweep_pending_ = false;
 }
 
 void ChunkStore::RestoreUnsynced(UnsyncedArtifacts drained) {
@@ -1010,6 +1013,10 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     std::unique_lock<std::mutex> publish_lock(checkpoint_publish_mutex_);
     barrier_durability_floor_.store(true, std::memory_order_release);
     auto drained = TakeUnsynced();
+    // Only an explicit barrier promises durability for writes made before
+    // this store opened. Reclamation relies on what recovery synced, and a
+    // close leaves the sweep to the next open, which requires it again.
+    if (mode == WalBarrierMode::kExplicit && recovery_sweep_pending_) drained.overflow = true;
 
     // Deterministic coordination hooks: pause after draining, while still
     // holding the publish lock, so a test can prove a concurrent checkpoint
@@ -1071,7 +1078,10 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
         }
         (void)SyncUnsynced(drained);
         const auto boundary_syncs = LockWalBoundarySyncCompletion();
-        if (drained.overflow) stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
+        if (drained.overflow) {
+            recovery_sweep_pending_ = false;
+            stats_wal_barrier_full_syncs_.fetch_add(1, std::memory_order_relaxed);
+        }
     } catch (const SyncFailedError& error) {
         fail_sync(error, &drained);
     } catch (const std::exception&) {

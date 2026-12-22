@@ -1002,6 +1002,8 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_
 #endif
     }
     synced_ = true;
+    // The first pass covers the native files left by the previous writer.
+    store_.recovery_sweep_pending_ = false;
     const auto synced = now();
     timing.sync = synced - flushed;
     if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforePersist, completed);

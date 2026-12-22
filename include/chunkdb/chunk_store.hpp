@@ -1914,6 +1914,10 @@ class ChunkStore {
     // Serializes concurrent WalBarrier callers so each caller's guarantee
     // covers everything acknowledged before its own call began.
     mutable std::mutex wal_barrier_mutex_;
+    // Under wal_barrier_mutex_. Until a full sync or a complete handover,
+    // the tracked paths cover only writes since this store opened, so the
+    // next explicit barrier syncs the whole data directory.
+    bool recovery_sweep_pending_ = false;
     // Boundaries hold a shared lock until their native sync result is known.
     // A barrier or slot pass takes it exclusively at its completion point.
     detail::CheckedSharedMutex wal_boundary_sync_mutex_ =
