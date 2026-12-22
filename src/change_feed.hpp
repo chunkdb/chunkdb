@@ -55,6 +55,8 @@ struct FeedTestAccess {
     static void SetWriteHook(ChunkStore& store, FeedTestHook* hook);
     static std::uint64_t Watermark(Table& table);
     static std::size_t BufferedBytes(Table& table);
+    // What the budget holds for an entry a live watch delivered.
+    static std::size_t LiveEntryBytes(const FeedEntry& entry);
     // The ring mutex, for tests that check whether a free happens under it.
     static std::mutex& RingMutex(Table& table);
     static bool WaitLingerExpired(Table& table, std::chrono::milliseconds timeout);

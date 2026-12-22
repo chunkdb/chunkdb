@@ -1715,6 +1715,9 @@ std::uint64_t FeedTestAccess::Watermark(Table& table) {
     std::lock_guard feed_lock(table.feed_->mutex_);
     return table.feed_->Watermark();
 }
+std::size_t FeedTestAccess::LiveEntryBytes(const FeedEntry& entry) {
+    return EntryBytes(static_cast<const LiveFeedEntry&>(entry));
+}
 std::size_t FeedTestAccess::BufferedBytes(Table& table) {
     std::lock_guard lock(table.mutex_);
     return table.feed_->bytes_.load();
