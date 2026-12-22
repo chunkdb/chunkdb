@@ -255,9 +255,9 @@ void FeedSlotTestAccess::SetHook(Table& table, FeedSlotTestHook* hook) {
 FeedSlots::FeedSlots(ChunkStore& store, std::size_t max_bytes, std::chrono::milliseconds interval,
     bool interval_explicit, bool wal_archive)
     : store_(store), max_bytes_(max_bytes),
-      fast_frontier_(!interval_explicit && interval == kDefaultSlotSyncInterval &&
-          store.durability_mode_ == DurabilityMode::kFsyncWal &&
-          !store.follower() && !store.shared_durability_log_),
+      skip_periodic_flush_(!interval_explicit && interval == kDefaultSlotSyncInterval &&
+          store.durability_mode_ == DurabilityMode::kFsyncWal && !store.follower()),
+      fast_frontier_(skip_periodic_flush_ && !store.shared_durability_log_),
       interval_(fast_frontier_ ? kFsyncWalSlotSyncInterval : interval),
       records_(ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims()).value_or(
           FeedSlotRecords{store.store_id_, 0U, {}, false, store.geometry_.dims()})),
@@ -442,7 +442,7 @@ void FeedSlots::Run() {
         lock.unlock();
         try {
             if (sync_due) {
-                Sync(feed_->CompletedWatermark(), fast_frontier_);
+                Sync(feed_->CompletedWatermark(), /*periodic=*/true);
                 next_sync_ = sync_time(Clock::now()) + interval_;
             }
             if (!ack_due && fast_frontier_) {
@@ -873,12 +873,12 @@ struct FeedSlots::SyncTiming {
 };
 
 void FeedSlots::Sync(std::uint64_t completed) {
-    Sync(completed, false);
+    Sync(completed, /*periodic=*/false);
 }
-void FeedSlots::Sync(std::uint64_t completed, bool fast_pass) {
+void FeedSlots::Sync(std::uint64_t completed, bool periodic) {
     SyncTiming timing;
     bool advanced;
-    try { advanced = SyncImpl(completed, timing, fast_pass); }
+    try { advanced = SyncImpl(completed, timing, periodic); }
     catch (const std::exception& error) {
         store_.PoisonDurability("feed slot synchronization failed: " + std::string(error.what()));
         throw;
@@ -898,7 +898,7 @@ void FeedSlots::Sync(std::uint64_t completed, bool fast_pass) {
              {"whole_directory", timing.whole_directory ? "true" : "false"}});
     });
 }
-bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_pass) {
+bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool periodic) {
     store_.ThrowIfDurabilityPoisoned();
     const auto now = [hook = hook_.load(std::memory_order_acquire)] {
         const auto time = std::chrono::steady_clock::now();
@@ -907,15 +907,16 @@ bool FeedSlots::SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_
     const auto began = now();
     std::unique_lock barrier_lock(store_.wal_barrier_mutex_);
     store_.ThrowIfDurabilityPoisoned();
+    const bool fast_pass = periodic && fast_frontier_;
     if (fast_pass && synced_) {
         std::lock_guard lock(mutex_);
         if (completed <= records_.durable_watermark) return false;
     }
     const ScopedDurabilitySync sync_scope(store_.durability_sync_state_.get());
-    // Native fsync-wal writes flush before clearing their producer bounds.
-    // After the first pass the periodic cut therefore has no buffered WAL
-    // to flush. Keep the artifact drain and the rollback-boundary fence.
-    if (!fast_pass || !synced_) {
+    // Both fsync-wal paths flush the native batch before clearing the
+    // producer bound. Shared-log writes still need the native file and
+    // directory syncs from the artifact drain below.
+    if (!periodic || !skip_periodic_flush_ || !synced_) {
         if (auto* hook = hook_.load(std::memory_order_acquire)) hook->Run(FeedSlotTestHook::Point::kBeforeFlush, completed);
         std::vector<std::shared_ptr<ChunkStore::LargeChunk>> large_chunks;
         {

@@ -153,13 +153,14 @@ class FeedSlots {
     void StageAckLocked(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     bool Persist(FeedSlotRecords next, bool rebuild_index = false, bool defer_unpublished = false);
     void Run();
-    void Sync(std::uint64_t completed, bool fast_pass);
-    bool SyncImpl(std::uint64_t completed, SyncTiming& timing, bool fast_pass);
+    void Sync(std::uint64_t completed, bool periodic);
+    bool SyncImpl(std::uint64_t completed, SyncTiming& timing, bool periodic);
     void RecoverAliases();
     // Archive bytes retained after each written position, from one listing.
     [[nodiscard]] std::vector<std::uint64_t> RetainedBytes(const std::vector<std::uint64_t>& positions) const;
     ChunkStore& store_;
     const std::size_t max_bytes_;
+    const bool skip_periodic_flush_;
     bool fast_frontier_;
     std::chrono::milliseconds interval_;
     mutable std::mutex mutex_;
