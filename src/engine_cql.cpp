@@ -2897,20 +2897,11 @@ std::string CommandEngine::ExecuteStatement(
                     const auto columns = ColumnsOf(layout, get.columns);
                     const auto count = columns.empty() ? layout.schema().columns.size() : columns.size();
                     const auto column_at = [&](std::size_t slot) { return columns.empty() ? slot : columns[slot]; };
-                    std::optional<std::vector<ColumnValue>> values;
                     if (reserve_reply) (*reserve_reply)(BlockReplyCaptureBound(layout, columns, columns.empty()));
-                    std::optional<std::uint64_t> version;
-                    if (session.transaction != nullptr) {
-                        auto& txn = *session.transaction;
-                        auto read = TxnGetBlock(txn, TxnTable(txn, get.table), store, get.x, get.y, get.z);
-                        values = std::move(read.values);
-                        version = read.version;
-                    } else if (get.with_version) {
-                        auto read = get.dims == 3U ? store.GetBlockWithVersion3D(get.x, get.y, get.z)
-                                                  : store.GetBlockWithVersion(get.x, get.y);
-                        values = std::move(read.values);
-                        version = read.version;
-                    } else values = get.dims == 3U ? store.GetBlock3D(get.x, get.y, get.z) : store.GetBlock(get.x, get.y);
+                    auto* txn = session.transaction.get();
+                    const auto [version, values] = txn != nullptr
+                        ? TxnGetBlock(*txn, TxnTable(*txn, get.table), store, get.x, get.y, get.z)
+                        : store.ReadBlockForReply(get.x, get.y, get.z, get.with_version);
                     std::string reply;
                     if (get.with_version || get.with_schema) {
                         Protocol::AppendArrayHeader(reply, 1U + (get.with_version ? 1U : 0U) + (get.with_schema ? 1U : 0U));
@@ -2950,7 +2941,6 @@ std::string CommandEngine::ExecuteStatement(
                     const auto& geometry = store.geometry();
                     const auto& layout = geometry.layout();
                     RequireDimensions(geometry, get.dims);
-                    const bool three_axes = get.dims == 3U;
                     const auto columns = ColumnsOf(layout, get.columns);
                     const auto count = columns.empty() ? layout.schema().columns.size() : columns.size();
                     const auto column_at = [&](std::size_t slot) { return columns.empty() ? slot : columns[slot]; };
@@ -2980,11 +2970,7 @@ std::string CommandEngine::ExecuteStatement(
                             const auto coord = BlockCoord(geometry, x, y, z);
                             if (!txn->read_only) covered.push_back(coord);
                             read = TxnGetBlock(*txn, *table, store, x, y, z, /*observe=*/false);
-                        } else if (get.with_version) {
-                            read = three_axes ? store.GetBlockWithVersion3D(x, y, z) : store.GetBlockWithVersion(x, y);
-                        } else {
-                            read.values = three_axes ? store.GetBlock3D(x, y, z) : store.GetBlock(x, y);
-                        }
+                        } else read = store.ReadBlockForReply(x, y, z, get.with_version);
                         prefix.clear();
                         if (get.with_version) {
                             Protocol::AppendArrayHeader(prefix, 2U);
