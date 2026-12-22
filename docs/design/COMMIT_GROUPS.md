@@ -151,7 +151,10 @@ An explicit LIMIT selects a page reply, and AFTER resumes that page in coordinat
 Pages bound both visited requested cells and encoded reply bytes, and one chunk that cannot fit produces an error rather than an empty advancing loop.
 Paging does not imply an unchanged snapshot across independent requests.
 
-An ID is at most 64 bytes and is scoped to the authenticated user.
+[Request IDs](../protocol/request-ids.md) are implemented on the synced transaction slot, without the retained journal: the slot's decision carries the request binding, and a [checked inventory](../storage-format/request-ids.md) takes the result before the decision retires.
+Every commit with an ID is a synced group, also in relaxed mode and for one table, so no ID depends on WAL frames, their checkpoints or their archives, and no start has to search WALs for IDs.
+In exchange such commits serialize in their directory. The rules below that mention seals, a replay cursor, relaxed incarnations or durable retirement cuts belong to the retained journal. Without it, a record that left memory by age or bytes can be admitted again after a restart if it still fits both bounds, and a newer record of the same key always replaces it.
+An ID is at most 64 bytes and is scoped to the authenticated user. The implementation refuses an empty ID, and commits an unchanged write with a frame so that its result names a revision.
 Its fingerprint binds the command text, length-framed parameter bytes and effective tag, so a different payload cannot reuse a known ID.
 The fingerprint hashes a fixed domain followed by ordered statement records containing little-endian unsigned 64-bit text length, exact text bytes and parameter count.
 Each parameter binds a NULL-or-present marker, followed only for present values by its length and exact bytes, so NULL differs from present empty bytes.

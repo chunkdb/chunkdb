@@ -23,6 +23,8 @@ class CommitRequestFingerprint {
     void BeginStatement(std::string_view text, std::size_t parameter_count);
     void BeginParameter(std::optional<std::size_t> bytes);
     void ParameterBytes(std::span<const std::uint8_t> bytes);
+    // Every begun statement has all its parameters and their bytes.
+    [[nodiscard]] bool complete() const noexcept { return !invalid_ && parameters_left_ == 0U && bytes_left_ == 0U; }
     [[nodiscard]] crypto::Sha256Digest Finish(
         std::optional<std::span<const std::uint8_t>> tag = {}) const;
 

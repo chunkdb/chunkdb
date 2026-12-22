@@ -1,6 +1,7 @@
 #include "request_framing.hpp"
 
 #include "chunkdb/protocol.hpp"
+#include "commit_request_fingerprint.hpp"
 
 namespace chunkdb::server_detail {
 
@@ -50,6 +51,7 @@ bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_
             const auto length = Protocol::ParseFrameHeader(*header);
             pending.discard_bytes(header->size());
             ++pieces_;
+            if (rules_.transcript != nullptr) rules_.transcript->BeginParameter(length);
             if (!length) {
                 if (!rules_.discard) parameters_.emplace_back(std::nullopt);
                 ++frame_;
@@ -85,6 +87,8 @@ bool ParameterFrameDecoder::Consume(PendingLineBuffer& pending, std::size_t max_
                 if (arrived > value_.capacity())
                     value_.reserve(std::min(value_.size() + remaining_, std::max(arrived, value_.capacity() * 2U)));
             }
+            if (rules_.transcript != nullptr)
+                rules_.transcript->ParameterBytes(crypto::Bytes(pending.peek_bytes(remaining_)));
             const auto consumed = opaque_ ? pending.discard_bytes(remaining_) : pending.extract_bytes(remaining_, &value_);
             remaining_ -= consumed;
             if (remaining_ != 0U) return false;

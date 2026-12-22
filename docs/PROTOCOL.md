@@ -36,6 +36,7 @@ Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-
 - <a name="block-lookups-by-value"></a>[Block lookups by value, including transactions and read-only servers](protocol/secondary-indexes.md#block-lookups-by-value)
 - <a name="returning"></a>[RETURNING](protocol/returning.md)
 - <a name="write-tags"></a>[Write tags](protocol/write-tags.md)
+- [Request IDs and SHOW COMMIT](protocol/request-ids.md)
 - <a name="messages"></a>[Messages](protocol/messages.md)
 - <a name="chunk-form"></a>[Chunk form](protocol/chunk-form.md)
 - <a name="reply-encoding"></a>[Reply encoding](protocol/reply-encoding.md)

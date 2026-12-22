@@ -10,6 +10,7 @@
 | INVALID_ARGUMENT | The geometry, values, or arguments are invalid. | Check the table and syntax. |
 | INVALID_ARGUMENT | WHERE names an unknown column, mixes types, has a parameter with no column to take its type from or of the wrong size, or divides an integer by zero. | Check DESCRIBE and the condition. |
 | INVALID_ARGUMENT | You run SET CHUNK on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
+| INVALID_ARGUMENT reason=id_reused | The ID names an earlier commit with another request. Nothing changed. | See [Request IDs](../../protocol/request-ids.md). |
 | NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
 | OUT_OF_RANGE | The encoded area reply exceeds its limit, or the first scan candidate exceeds the scan's data budget. | Read a smaller area or scan with a narrower result. |
 | OUT_OF_RANGE reason=area_entry_too_large | One chunk cannot fit the response limit. | Read it with GET CHUNK or fewer COLUMNS; continue AFTER it. |

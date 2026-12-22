@@ -39,6 +39,7 @@
 #include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "table_swap_guard.hpp"
+#include "txn_requests.hpp"
 #include "migrations_records.hpp"
 #include "user_registry.hpp"
 #include "maintenance_pool.hpp"
@@ -1456,6 +1457,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (config_.slot_max_bytes == 0U) throw std::invalid_argument("slot_max_bytes must be positive");
     if (config_.disk_check_interval.count() <= 0)
         throw std::invalid_argument("disk_check_interval must be positive");
+    if (config_.request_id_window.count() <= 0 || config_.request_id_max_bytes == 0U)
+        throw std::invalid_argument("request_id_window and request_id_max_bytes must be positive");
     if (config_.feed_linger.count() < 0 || config_.feed_linger.count() > std::numeric_limits<std::int32_t>::max())
         throw std::invalid_argument("feed_linger must be 0..2147483647 milliseconds");
     RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
@@ -1606,6 +1609,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     last_txn_.store(TxnGroupJournal::Open(config_.data_dir, directory.commit_owner,
         !process_lock_ ? (config_.access_mode == AccessMode::kReadOnly ? TxnGroupOpen::kObserve : TxnGroupOpen::kSettled)
         : config_.access_mode == AccessMode::kReadWrite ? TxnGroupOpen::kRecover : TxnGroupOpen::kSettled));
+    if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) {
+        requests_ = std::make_shared<TxnRequestLedger>(
+            config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
+        if (directory.commit_owner) requests_->Load(directory.commit_owner->directory_id);
+    }
     if (writable) CleanupAtomicTmpArtifacts(DataDirManifestPath(config_.data_dir));
     if (config_.access_mode == AccessMode::kReadWrite && process_lock_)
         (void)CleanupAtomicTmpArtifacts(config_.data_dir / kAppliedCatalogFileName);

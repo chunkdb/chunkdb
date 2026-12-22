@@ -498,12 +498,14 @@ void TestQueryLimitFlags(const std::string& binary) {
         assert(!std::filesystem::exists(data));
     }
     ServerProcess server(binary, dir.path() / "positive", {"--auth", "none", "--max-area-chunks", "2",
-        "--max-area-response-bytes", "12345", "--txn-max-written-chunks", "3", "--txn-max-read-chunks", "5"});
+        "--max-area-response-bytes", "12345", "--txn-max-written-chunks", "3", "--txn-max-read-chunks", "5",
+        "--request-id-window-ms", "7000", "--request-id-max-bytes", "70000"});
     std::string hello;
     assert(Command(server.port(), "PING", &hello) == "+PONG\r\n");
     for (const auto& [name, value] : {std::pair{"max_area_chunks", "2"},
         {"max_response_bytes", "12345"}, {"max_area_response_bytes", "12345"},
-        {"txn_max_written_chunks", "3"}, {"txn_max_read_chunks", "5"}}) {
+        {"txn_max_written_chunks", "3"}, {"txn_max_read_chunks", "5"},
+        {"request_id_window_ms", "7000"}, {"request_id_max_bytes", "70000"}}) {
         const auto field = "$" + std::to_string(std::string_view(name).size()) + "\r\n" + name + "\r\n:" + value + "\r\n";
         assert(hello.find(field) != std::string::npos);
     }
@@ -700,6 +702,7 @@ void TestUnsignedNumericFlags(const std::string& binary) {
              {"--txn-max-duration-ms", "-1"}, {"--txn-max-duration-ms", "9223372036854775808"},
              {"--max-open-wal-streams", "-1"}, {"--wal-group-commit-updates", "+1"},
              {"--maintenance-workers", "1 "}, {"--slot-sync-ms", "2147483648"},
+             {"--request-id-window-ms", "0"}, {"--request-id-window-ms", "86400001"}, {"--request-id-max-bytes", "65535"},
              {"--client-io-timeout-ms", "86400001"}, {"--idle-connection-timeout-ms", "0"}}) {
         // --help skips startup, so a failure here has to come from flag parsing.
         const auto error = RunToExit(binary, log, {flag, value, "--help"});

@@ -281,6 +281,8 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | `--txn-total-bytes` | `268435456` | The same memory across transactions. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
 | `--txn-history-bytes` | `67108864` | Earlier chunk states retained per table for open snapshots, also of BEGIN READ ONLY; overflow cancels oldest transactions. `chunkdb_txn_history_bytes` reports the retained bytes. |
 | `--txn-history-total-bytes` | `0` | Earlier chunk states retained across all tables; `0` sets no limit beyond `--txn-history-bytes`. |
+| `--request-id-window-ms` | `600000` | 1–86400000 ms. How long the result of a commit with an ID stays known, so that a repeat is answered instead of applied. See [Request IDs](protocol/request-ids.md). |
+| `--request-id-max-bytes` | `67108864` | 65536–1073741824 bytes of retained results across users. The oldest leave first, also before the window ends. |
 | `--feed-buffer-bytes` | `67108864` | Default live feed budget for tables without an explicit `feed_buffer_bytes` option, shared among watches. |
 | `--feed-total-bytes` | `0` | Live feed history and capture buffers across all tables; `0` sets no limit beyond each table's budget. |
 | `--tcp-keepalive-ms` | `60000` | Set TCP idle and repeat probe intervals, 1–32767000 ms, for every accepted connection. |
@@ -291,7 +293,7 @@ With `--auth scram` the directory must already have users, because `--read-only`
 | `--slot-sync-ms` | `5` for native `fsync-wal` writer tables, `100` otherwise | Durable frontier pass interval in ms, 1–2147483647. An explicit value applies to every table. See [Feed statements](reference/feed/watch-and-slot-statements.md#notes). |
 
 Watches release workers and have no idle timeout.
-The four area and chunk-count limits must be positive and are reported by HELLO.
+The four area and chunk-count limits must be positive and are reported by HELLO, as are the two request ID limits.
 Past `--txn-history-total-bytes`, a write that must keep an earlier state ends the oldest transactions of its own table, whichever tables hold the bytes.
 Past `--feed-total-bytes`, a table's capture evicts that table's oldest live history; a change that still does not fit makes that table's watches resync. One table holds at most its own `feed_buffer_bytes` of the total.
 See [Transactions](TRANSACTIONS.md) and [Change feed](CHANGE_FEED.md) for outcomes at limits.

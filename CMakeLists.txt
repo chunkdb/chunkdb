@@ -171,6 +171,7 @@ add_library(chunkdb_core STATIC
     src/uri.cpp
     src/txn_commit.cpp
     src/txn_group.cpp
+    src/txn_requests.cpp
     src/txn_block_rows.cpp
     src/txn_block_memory.cpp
     src/txn_block_deltas.cpp
@@ -550,6 +551,7 @@ if(CHUNKDB_BUILD_TESTS)
         table_chunk_columns
         table_tombstones
         txn_intent_format
+        txn_requests
         typed_chunk_form
         wal_barrier_memory
         wal_durability_pin
@@ -1681,6 +1683,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_intent_format_test
         chunkdb_txn_kill_test
         chunkdb_txn_read_only_test
+        chunkdb_txn_requests_test
         chunkdb_txn_snapshot_test
         chunkdb_typed_chunk_form_size_test
         chunkdb_typed_chunk_form_test

@@ -190,6 +190,125 @@ void TestGroupCrash(const std::string& executable) {
     }
 }
 
+constexpr std::string_view kOneWrite = "one";
+constexpr const char* kIdWrite = "SET BLOCK 0 0 IN a n = n + 5 ID $1\r\n";
+
+// The commit with ID "second": one computed write, or a group of two tables.
+std::string CommitSecond(chunkdb::CommandEngine& engine, chunkdb::SessionState& session, std::string_view kind) {
+    const std::vector<std::optional<std::string>> id{"second"};
+    if (kind == kOneWrite) return engine.Execute(session, kIdWrite, id);
+    assert(engine.Execute(session, "BEGIN ID $1\r\n", id) == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 6\r\n") == "_\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN b n = 6\r\n") == "_\r\n");
+    return engine.Execute(session, "COMMIT\r\n");
+}
+
+int RunIdChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value,
+    std::string_view kind) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(engine.Execute(session, "CREATE TABLE a (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "CREATE TABLE b (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    const std::vector<std::optional<std::string>> first{"first"};
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 1 ID $1\r\n", first).starts_with(':'));
+    chunkdb::txn_test::ScopedEnv armed(failpoint, value);
+    const auto reply = CommitSecond(engine, session, kind);
+    std::fprintf(stderr, "a commit with an ID unexpectedly returned %s\n", reply.c_str());
+    return 3;
+}
+
+// After a crash an ID is known exactly when its write is there, and its repeat
+// applies the write once.
+void TestIdCrash(const std::string& executable) {
+    enum class Tail { kKept, kTorn, kLost };
+    struct Case {
+        const char* failpoint;
+        const char* value;
+        bool committed;
+        Tail tail;
+    };
+    const Case cases[] = {
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true, Tail::kTorn},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE", "1", true, Tail::kLost},
+    };
+    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
+        for (const auto& item : cases) {
+            for (const std::string_view kind : {kOneWrite, std::string_view("group")}) {
+                ScopedTempDir dir("chunkdb-txn-id-crash");
+                assert(RunChild(executable, {"--id-child", dir.path().string(), ModeArg(mode), item.failpoint,
+                    item.value, std::string(kind)}) == kCrashExit);
+                // An append the crash cut short, before or after its sync.
+                const auto requests = dir.path() / "chunkdb.requests";
+                if (item.tail == Tail::kTorn)
+                    std::ofstream(requests, std::ios::binary | std::ios::app) << "CKGR and half a record";
+                if (item.tail == Tail::kLost)
+                    std::filesystem::resize_file(requests, std::filesystem::file_size(requests) - 5U);
+                std::ostringstream report;
+                const auto checked = chunkdb::VerifyDataDirectory(dir.path(), report);
+                if (checked.errors != 0U) std::fprintf(stderr, "%s: %s\n", item.failpoint, report.str().c_str());
+                assert(checked.errors == 0U && report.str().find("transaction_group_pending") != std::string::npos);
+
+                (void)OpenSparseCatalog(dir.path(), mode);
+                assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors == 0U);
+                const auto catalog = OpenSparseCatalog(dir.path(), mode);
+                chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+                chunkdb::SessionState session;
+                const auto run = [&](const std::string& line, const std::vector<std::optional<std::string>>& parameters = {}) {
+                    return engine.Execute(session, line + "\r\n", parameters);
+                };
+                assert(run("HELLO 3").starts_with("%"));
+                assert(run("SHOW COMMIT $1", {"first"}).starts_with("%3\r\n$3\r\ntxn\r\n:1\r\n"));
+                assert(run("GET BLOCK 0 0 FROM a") == (item.committed ? "*1\r\n:6\r\n" : "*1\r\n:1\r\n"));
+                const auto known = run("SHOW COMMIT $1", {"second"});
+                assert(item.committed ? known.starts_with("%3\r\n$3\r\ntxn\r\n:2\r\n") : known == "_\r\n");
+                const auto reply = CommitSecond(engine, session, kind);
+                assert(reply.starts_with(kind == kOneWrite ? ":" : "%2\r\n$3\r\ntxn\r\n:"));
+                assert(run("GET BLOCK 0 0 FROM a") == "*1\r\n:6\r\n");
+                if (kind != kOneWrite) assert(run("GET BLOCK 0 0 FROM b") == "*1\r\n:6\r\n");
+                if (item.committed) assert(run("SHOW COMMIT $1", {"second"}) == known);
+                assert(CommitSecond(engine, session, kind) == reply);
+            }
+        }
+    }
+}
+
+// An ID whose decision could not be confirmed answers after the restart only.
+void TestUncertainId() {
+    ScopedTempDir dir("chunkdb-txn-id-uncertain");
+    constexpr auto mode = DurabilityMode::kFsyncWal;
+    const std::vector<std::optional<std::string>> id{"w"};
+    const std::string write = "SET BLOCK 0 0 IN a n = n + 1 ID $1\r\n";
+    {
+        const auto catalog = OpenSparseCatalog(dir.path(), mode);
+        chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+        chunkdb::SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(engine.Execute(session, "CREATE TABLE a (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 1\r\n").starts_with(':'));
+        {
+            chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+            assert(engine.Execute(session, write, id).starts_with("-ERR OUTCOME_UNKNOWN "));
+        }
+        assert(engine.Execute(session, write, id).starts_with("-ERR OUTCOME_UNKNOWN "));
+        assert(engine.Execute(session, "SHOW COMMIT $1\r\n", id).starts_with("-ERR OUTCOME_UNKNOWN "));
+    }
+    const auto catalog = OpenSparseCatalog(dir.path(), mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(engine.Execute(session, write, id).starts_with(':'));
+    assert(engine.Execute(session, "GET BLOCK 0 0 FROM a\r\n") == "*1\r\n:2\r\n");
+}
+
 void TestUncertainGroup() {
     ScopedTempDir dir("chunkdb-txn-group-uncertain");
     constexpr auto mode = DurabilityMode::kFsyncWal;
@@ -798,6 +917,8 @@ int main(int argc, char** argv) {
         (void)OpenSparseCatalog(argv[2], ParseMode(argv[3]));
         return 3;
     }
+    if (argc == 7 && std::string_view(argv[1]) == "--id-child")
+        return RunIdChild(argv[2], ParseMode(argv[3]), argv[4], argv[5], argv[6]);
     if (argc == 6 && std::string(argv[1]) == "--sparse-commit-crash-child") {
         return RunSparseCommitChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
     }
@@ -826,6 +947,8 @@ int main(int argc, char** argv) {
     TestCrashAtEveryFailpoint(argv[0]);
     TestSparseCommitCrash(argv[0]);
     TestGroupCrash(argv[0]);
+    TestIdCrash(argv[0]);
+    TestUncertainId();
     TestUncertainGroup();
     TestGroupDamage(argv[0]);
     TestSparseCommitAppendFailure();

@@ -39,6 +39,8 @@
 #include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "txn_group.hpp"
+#include "txn_requests.hpp"
 #include "wal_replay.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "shared_file_input.hpp"
@@ -722,7 +724,8 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
         const auto relative = file.relative_path.generic_string();
         // Reject unrecognized root artifacts before opening any of them.
         // The root owner, if present, is checked against the manifest below.
-        if (!file.relative_path.has_parent_path() && !allowed.contains(relative) && relative != "chunkdb.groups.owner")
+        if (!file.relative_path.has_parent_path() && !allowed.contains(relative) && relative != "chunkdb.groups.owner" &&
+            !IsTxnGroupFile(relative))
             throw std::runtime_error("unknown backup inventory artifact: " + relative);
         expected_files.insert(relative);
         auto parent = file.relative_path.parent_path();
@@ -753,6 +756,8 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
         (void)CommitOwnerBootstrap::ReadInactiveRoot(root, *directory_manifest->commit_owner);
         allowed.insert("chunkdb.groups.owner");
     } else if (Present(root / "chunkdb.groups.owner")) throw std::runtime_error("unclaimed canonical commit owner exists");
+    if (CheckTxnGroupFiles(root, directory_manifest->commit_owner))
+        for (const auto* name : {kTxnGroupFile, kTxnGroupOwner, kTxnRequestsFile}) allowed.insert(name);
     std::set<StoreId> epochs;
     // Admit all table scopes before reading any chunk, including for checksums.
     for (const auto& cut : record.tables) {
@@ -1514,7 +1519,7 @@ std::vector<std::uint8_t> ReadStreamDescriptor(SharedFileInput& input, std::size
 std::filesystem::path StreamInventoryPath(const std::string& spelling, const std::set<std::string>& tables) {
     const auto path = ParseInventoryPath(spelling);
     if (spelling == "chunkdb.manifest" || spelling == kUsersFileName ||
-        spelling == kMigrationsFileName || spelling == "chunkdb.groups.owner") return path;
+        spelling == kMigrationsFileName || spelling == "chunkdb.groups.owner" || IsTxnGroupFile(spelling)) return path;
     auto it = path.begin();
     if (*it++ == "tables" && it != path.end() && tables.contains((it++)->string()) && it != path.end()) {
         const auto part = *it++;

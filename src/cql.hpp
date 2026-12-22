@@ -136,6 +136,8 @@ struct SetBlock {
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 struct DeleteBlock {
     std::int64_t x = 0;
@@ -151,6 +153,8 @@ struct DeleteBlock {
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 struct GetChunk {
     std::int64_t chunk_x = 0;
@@ -180,6 +184,8 @@ struct SetChunk {
     std::shared_ptr<const Publish> publish;
     std::vector<ChunkBlockEdit> blocks{};
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 // A chunk range or ball, or with `blocks` a range of block coordinates
 // (BLOCKS); dims selects whether z0 and z1 participate.
@@ -501,9 +507,15 @@ struct ShowUsers {};
 struct Begin {
     bool read_only = false;
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 struct Commit {};
 struct Rollback {};
+// SHOW COMMIT $1: the retained result of the session user's commit with that ID.
+struct ShowCommit {
+    Parameter id{};
+};
 // Inclusive BLOCKS endpoints in block coordinates.
 struct ScanBlockRange {
     ChunkCoord first{};
@@ -612,7 +624,8 @@ using Statement = std::variant<
     CreateIndex,
     DropIndex,
     PromoteTable,
-    ShowAppliedCatalog>;
+    ShowAppliedCatalog,
+    ShowCommit>;
 
 struct Parsed {
     Statement statement;

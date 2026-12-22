@@ -12,12 +12,15 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
+#include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_group_wal.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "feature_flags.hpp"
 #include "populated_index_format.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
+#include "txn_requests.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
@@ -27,7 +30,7 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 namespace fs = std::filesystem;
 constexpr std::size_t kGroupBytes = kWalTlvHeaderSize + kWalGroupRefBytes;
-constexpr std::size_t kSlotHeader = kCommitCounterBytes + 16U;
+constexpr std::size_t kSlotHeader = kCommitCounterBytes + 24U;
 enum class Phase : std::uint8_t { kIdle, kPrepared, kCommitted };
 
 [[noreturn]] void Damage(const char* reason) {
@@ -37,11 +40,13 @@ enum class Phase : std::uint8_t { kIdle, kPrepared, kCommitted };
 struct Slot {
     CommitCounterRecord counter;
     std::uint64_t previous = 0U;
+    // The transaction of the last record in the retained-ID inventory.
+    std::uint64_t last_request = 0U;
     Phase phase = Phase::kIdle;
     CommitGroupDecision decision;
 };
 
-Bytes Encode(const CommitCounterRecord& counter, std::uint64_t previous, Phase phase,
+Bytes Encode(const CommitCounterRecord& counter, std::uint64_t previous, std::uint64_t last_request, Phase phase,
     std::span<const std::uint8_t> record = {}) {
     const auto reservation = SerializeCommitCounter(counter);
     Bytes bytes;
@@ -49,7 +54,8 @@ Bytes Encode(const CommitCounterRecord& counter, std::uint64_t previous, Phase p
     bytes.insert(bytes.end(), reservation.begin(), reservation.end());
     WriteLe64(bytes, previous);
     bytes.push_back(static_cast<std::uint8_t>(phase));
-    bytes.resize(kSlotHeader, 0U);
+    bytes.resize(kSlotHeader - 8U, 0U);
+    WriteLe64(bytes, last_request);
     bytes.insert(bytes.end(), record.begin(), record.end());
     WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
     return bytes;
@@ -79,9 +85,11 @@ std::optional<Slot> ReadSlot(const fs::path& path, const std::optional<CommitOwn
     if (!owner && slot.counter.generation != 1U) Damage("missing transaction owner");
     slot.previous = ReadLe64(bytes, kCommitCounterBytes);
     slot.phase = static_cast<Phase>(bytes[kCommitCounterBytes + 8U]);
+    slot.last_request = ReadLe64(bytes, kSlotHeader - 8U);
     if (slot.counter.counter_owner != scope->owner_id || slot.counter.generation != slot.counter.exclusive_ceiling ||
-        slot.previous >= slot.counter.exclusive_ceiling || slot.phase > Phase::kCommitted ||
-        std::any_of(bytes.begin() + kCommitCounterBytes + 9U, bytes.begin() + kSlotHeader,
+        slot.previous >= slot.counter.exclusive_ceiling || slot.last_request > slot.previous ||
+        slot.phase > Phase::kCommitted ||
+        std::any_of(bytes.begin() + kCommitCounterBytes + 9U, bytes.begin() + kSlotHeader - 8U,
             [](auto value) { return value != 0U; })) Damage("invalid counter or phase");
     if (slot.phase == Phase::kIdle) {
         if (bytes.size() != kSlotHeader + 4U) Damage("unexpected idle record");
@@ -91,9 +99,28 @@ std::optional<Slot> ReadSlot(const fs::path& path, const std::optional<CommitOwn
         scope->directory_id);
     const auto& decision = slot.decision;
     if (decision.txn <= slot.previous || decision.txn != slot.counter.exclusive_ceiling - 1U ||
-        decision.durability != CommitGroupDurability::kSynced || decision.request ||
-        decision.versions.size() < 2U || decision.members.empty()) Damage("invalid group decision");
+        decision.durability != CommitGroupDurability::kSynced ||
+        decision.versions.size() < (decision.request ? 1U : 2U) || decision.members.empty())
+        Damage("invalid group decision");
     return slot;
+}
+
+// The inventory ends at the slot's last retained transaction, except that a
+// committed group with an ID may have added its own record, whole or in part.
+std::optional<TxnRequestsExtent> CheckRequests(const fs::path& root, const std::optional<Slot>& slot) {
+    const auto path = root / kTxnRequestsFile;
+    if (!slot) {
+        if (fs::exists(fs::symlink_status(path))) Damage("missing transaction journal for retained IDs");
+        return {};
+    }
+    auto requests = ReadTxnRequests(path, slot->counter.scope.directory_id);
+    const auto last = requests ? requests->last_txn : 0U;
+    const bool adding = slot->phase == Phase::kCommitted && slot->decision.request.has_value();
+    if (last != slot->last_request && !(adding && last == slot->decision.txn))
+        Damage("retained IDs are missing or damaged");
+    if (requests && requests->file_bytes != requests->bytes && !(adding && last == slot->last_request))
+        Damage("retained IDs have an invalid last record");
+    return requests;
 }
 
 // A grouped frame is the native frame with a final GROUP TLV. Only the
@@ -365,7 +392,10 @@ std::uint64_t TxnGroupJournal::Open(const fs::path& root, const std::optional<Co
     if (mode == TxnGroupOpen::kRecover && !verified) {
         CleanupAtomicTmpArtifacts(path);
         CleanupAtomicTmpArtifacts(root / kTxnGroupOwner);
+        CleanupAtomicTmpArtifacts(root / kTxnRequestsFile);
     }
+    // A live writer can be adding a record, and a reader serves no ID.
+    auto requests = mode == TxnGroupOpen::kObserve && !verified ? std::nullopt : CheckRequests(root, slot);
     if (!slot) return 0U;
     if (slot->phase == Phase::kIdle) return slot->previous;
     const auto& decision = slot->decision;
@@ -404,12 +434,24 @@ std::uint64_t TxnGroupJournal::Open(const fs::path& root, const std::optional<Co
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_RECOVERY_AFTER_MEMBER_ONCE");
     }
-    AtomicWrite(path, Encode(slot->counter, last, Phase::kIdle), true, true);
+    if (slot->phase == Phase::kCommitted && decision.request) {
+        // The decision keeps the result until the inventory durably has it.
+        // A record that is there already is written again: after a failed
+        // sync, another sync alone can succeed without storing its bytes.
+        const auto file = root / kTxnRequestsFile;
+        if (requests && requests->last_txn == decision.txn) requests->bytes = requests->last_offset;
+        AppendTxnRequest(file, decision.directory_id, requests,
+            SerializeCommitGroupDecision(RetainedTxnRequest(decision)));
+        SyncDirectoryPath(root);
+        slot->last_request = decision.txn;
+    }
+    AtomicWrite(path, Encode(slot->counter, last, slot->last_request, Phase::kIdle), true, true);
     return last;
 }
 
-TxnGroupJournal::TxnGroupJournal(TableCatalog& catalog)
-    : catalog_(catalog), path_(catalog.data_dir() / kTxnGroupFile), previous_(catalog.last_txn_.load()) {
+TxnGroupJournal::TxnGroupJournal(TableCatalog& catalog, const CommitRequestBinding* request)
+    : catalog_(catalog), requests_(request ? &catalog.Requests() : nullptr),
+      path_(catalog.data_dir() / kTxnGroupFile), previous_(catalog.last_txn_.load()) {
     if (!catalog.process_lock_ || !catalog.commit_owner_context_)
         throw std::invalid_argument("cross-table transactions require an exclusive commit_groups directory");
     catalog.commit_owner_context_->RequireInactive();
@@ -417,6 +459,8 @@ TxnGroupJournal::TxnGroupJournal(TableCatalog& catalog)
     const auto slot = ReadSlot(path_, scope);
     if (slot && (slot->phase != Phase::kIdle || slot->previous != previous_)) Damage("unsettled or changed journal");
     if (!slot && previous_ != 0U) Damage("missing transaction counter");
+    if (request) decision.request = *request;
+    if (slot) last_request_ = slot->last_request;
     counter_ = slot ? slot->counter : CommitCounterRecord{scope, scope.owner_id};
     if (counter_.exclusive_ceiling == std::numeric_limits<std::uint64_t>::max())
         Damage("transaction counter exhausted");
@@ -432,17 +476,18 @@ TxnGroupJournal::TxnGroupJournal(TableCatalog& catalog)
 }
 
 void TxnGroupJournal::Prepare(bool& visible) {
+    if (requests_) requests_->Begin(decision);
     const auto record = SerializeCommitGroupDecision(decision);
-    committed_ = Encode(counter_, previous_, Phase::kCommitted, record);
+    committed_ = Encode(counter_, previous_, last_request_, Phase::kCommitted, record);
     if (decision.txn == 1U) {
         // The only valid slot without its owner is this empty first-use
         // state. A lost journal after any reservation must stop startup.
         const CommitCounterRecord initial{counter_.scope, counter_.scope.owner_id};
-        AtomicWrite(path_, Encode(initial, 0U, Phase::kIdle), true, true);
+        AtomicWrite(path_, Encode(initial, 0U, 0U, Phase::kIdle), true, true);
         const auto bytes = SerializeCommitCounter(initial);
         AtomicWrite(path_.parent_path() / kTxnGroupOwner, Bytes(bytes.begin(), bytes.end()), true, true);
     }
-    AtomicWrite(path_, Encode(counter_, previous_, Phase::kPrepared, record), true, true, &visible);
+    AtomicWrite(path_, Encode(counter_, previous_, last_request_, Phase::kPrepared, record), true, true, &visible);
 }
 
 void TxnGroupJournal::Decide(bool& visible, std::chrono::steady_clock::time_point deadline) {
@@ -455,17 +500,97 @@ void TxnGroupJournal::Decide(bool& visible, std::chrono::steady_clock::time_poin
 }
 
 void TxnGroupJournal::Retire(bool committed) {
-    AtomicWrite(path_, Encode(counter_, committed ? decision.txn : previous_, Phase::kIdle), true, true);
+    if (committed && requests_) {
+        // While the slot still holds the decision, so that no crash leaves
+        // the write without its ID.
+        requests_->Append();
+        last_request_ = decision.txn;
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE");
+    }
+    AtomicWrite(path_, Encode(counter_, committed ? decision.txn : previous_, last_request_, Phase::kIdle), true, true);
 }
 
 void TxnGroupJournal::Published() noexcept { catalog_.last_txn_.store(decision.txn); }
-void TxnGroupJournal::Fence() noexcept { catalog_.txn_group_failed_.store(true); }
+void TxnGroupJournal::Fence() noexcept {
+    catalog_.txn_group_failed_.store(true);
+    if (requests_) requests_->Fail();
+}
 
-std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining) {
+std::string TxnGroupReply(const CommitGroupDecision& decision) {
+    std::string reply;
+    Protocol::AppendMapHeader(reply, 2U);
+    Protocol::AppendBulk(reply, "txn");
+    Protocol::AppendInteger(reply, decision.txn);
+    Protocol::AppendBulk(reply, "versions");
+    AppendTxnVersions(reply, decision);
+    return reply;
+}
+
+void AppendTxnVersions(std::string& reply, const CommitGroupDecision& decision) {
+    Protocol::AppendMapHeader(reply, decision.versions.size());
+    for (const auto& result : decision.versions) {
+        Protocol::AppendBulk(reply, result.table_name);
+        if (result.revision) Protocol::AppendInteger(reply, result.revision);
+        else Protocol::AppendNull(reply);
+    }
+}
+
+TxnGroupFiles BuildTxnGroupFiles(const CommitOwnerScope& scope, std::uint64_t last_txn, std::uint64_t last_request,
+    const std::vector<std::vector<std::uint8_t>>& records) {
+    if (last_request == 0U || last_request > last_txn || records.empty() ||
+        last_txn == std::numeric_limits<std::uint64_t>::max())
+        throw std::logic_error("retained IDs without their transactions");
+    CommitCounterRecord counter{scope, scope.owner_id};
+    const auto owner = SerializeCommitCounter(counter);
+    counter.exclusive_ceiling = last_txn + 1U;
+    counter.generation = counter.exclusive_ceiling;
+    return {.slot = Encode(counter, last_txn, last_request, Phase::kIdle), .owner = Bytes(owner.begin(), owner.end()),
+        .requests = EncodeTxnRequests(scope.directory_id, records)};
+}
+
+bool IsTxnGroupFile(std::string_view name) noexcept {
+    return name == kTxnGroupFile || name == kTxnGroupOwner || name == kTxnRequestsFile;
+}
+
+bool CheckTxnGroupFiles(const fs::path& root, const std::optional<CommitOwnerScope>& scope) {
+    const auto slot = ReadSlot(root / kTxnGroupFile, scope);
+    if (slot && slot->phase != Phase::kIdle) Damage("a backup has an unsettled decision");
+    (void)CheckRequests(root, slot);
+    return slot.has_value();
+}
+
+void RebindTxnGroupFiles(const fs::path& root, const CommitOwnerScope& source, const CommitOwnerScope& target) {
+    const auto slot = ReadSlot(root / kTxnGroupFile, source);
+    if (!slot) return;
+    std::vector<Bytes> records;
+    const auto extent = ReadTxnRequests(root / kTxnRequestsFile, source.directory_id,
+        [&](Bytes&&, CommitGroupDecision&& result) {
+            result.directory_id = target.directory_id;
+            records.push_back(SerializeCommitGroupDecision(result));
+        });
+    if (!extent) Damage("a backup has no retained IDs");
+    const auto files = BuildTxnGroupFiles(target, slot->previous, extent->last_txn, records);
+    AtomicWrite(root / kTxnRequestsFile, files.requests, true, true);
+    AtomicWrite(root / kTxnGroupOwner, files.owner, true, true);
+    AtomicWrite(root / kTxnGroupFile, files.slot, true, true);
+}
+
+TxnRequestLedger& TableCatalog::Requests() const {
+    if (!requests_) throw std::invalid_argument("an ID needs the exclusive writer of the data directory");
+    return *requests_;
+}
+
+std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
+    const CommitRequestBinding* request) {
+    const auto deadline = std::chrono::steady_clock::now() + remaining;
     // Archive seals and time restore choose per-table frontiers. They cannot
-    // retain the directory decision once the slot has been retired.
+    // retain the directory decision once the slot has been retired, and a
+    // time restore can start from an archived image, which holds no ID.
     if (config_.wal_archive.enabled())
-        throw TableArgumentError("archive_enabled", "cross-table writes require WAL archiving to be off");
+        throw TableArgumentError("archive_enabled", "cross-table writes and IDs require WAL archiving to be off");
+    if (request && !commit_owner_context_)
+        throw FeatureAdmissionError("feature_disabled", "commit_groups",
+            "feature 'commit_groups' is disabled; use ENABLE FEATURE 'commit_groups'");
     const auto stop = StatementStopToken();
     {
         std::unique_lock lock(txn_group_mutex_);
@@ -488,8 +613,8 @@ std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std:
         }
     } release{*this};
     CheckStatementCancellation();
-    TxnGroupJournal journal(*this);
-    return ChunkStore::CommitTransactionGroup(journal, std::move(tables));
+    TxnGroupJournal journal(*this, request);
+    return ChunkStore::CommitTransactionGroup(journal, std::move(tables), deadline);
 }
 
 }  // namespace chunkdb
