@@ -185,37 +185,106 @@ jobs:
           chmod +x scripts/test/quick.sh
           BUILD_DIR=build CHUNKDB_WITH_TLS=ON CHUNKDB_WERROR=ON scripts/test/quick.sh
 
-      - name: TLS Server Startup Smoke Test
+      - name: Verify TLS smoke coverage
         run: |
-          mkdir -p tls-smoke
-          openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes \
-            -keyout tls-smoke/key.pem \
-            -out tls-smoke/cert.pem \
-            -subj "/CN=127.0.0.1"
+          for suite in server_tls_smoke server_channel_binding exporter_tls; do
+            grep -F "$suite passed" build/Testing/Temporary/LastTest.log
+          done
 
-          ./build/chunkdb_server \
-            --listen-uri chunks://127.0.0.1:4542/ \
-            --auth none \
-            --tls-cert tls-smoke/cert.pem \
-            --tls-key tls-smoke/key.pem \
-            --data-dir ./tls-smoke/data \
-            --durability relaxed \
-            --workers 2 &
-
-          server_pid=$!
-          sleep 2
-
-          if ! kill -0 "$server_pid"; then
-            echo "chunkdb_server failed to stay up in TLS mode"
-            wait "$server_pid"
-            exit 1
-          fi
-
-          kill "$server_pid"
-          wait "$server_pid" || true
+      - name: Share the tested server with client suites
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v6
+        with:
+          name: client-test-server
+          path: build/chunkdb_server
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats
+
+  client-compatibility:
+    name: Client compatibility (${{ matrix.client }})
+    needs: build-and-test-tls-ubuntu
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [chunkdb-go, chunkdb-js, chunk-cli]
+    env:
+      CHUNKDB_REPO_ROOT: ${{ github.workspace }}
+      CHUNKDB_SERVER_BIN: ${{ github.workspace }}/build/chunkdb_server
+      CHUNKDB_SERVER_BIN_TLS: ${{ github.workspace }}/build/chunkdb_server
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Resolve client branch
+        id: sibling
+        env:
+          SIBLING_BRANCH: ${{ github.head_ref }}
+        run: bash scripts/ci/resolve-sibling-ref.sh https://github.com/chunkdb/${{ matrix.client }}.git "$SIBLING_BRANCH" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          repository: chunkdb/${{ matrix.client }}
+          ref: ${{ steps.sibling.outputs.ref }}
+          path: client
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: client-test-server
+          path: build
+      - name: Record server and client revisions
+        run: |
+          chmod +x "$CHUNKDB_SERVER_BIN"
+          echo "chunkdb $(git rev-parse HEAD), ${{ matrix.client }} $(git -C client rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum "$CHUNKDB_SERVER_BIN"
+      - uses: actions/setup-go@v6
+        if: matrix.client != 'chunkdb-js'
+        with:
+          go-version-file: ${{ matrix.client == 'chunkdb-go' && 'client/v2/go.mod' || 'client/go.mod' }}
+          cache: false
+      - name: Go integration and closing replies
+        if: matrix.client == 'chunkdb-go'
+        working-directory: client/v2
+        shell: bash
+        env:
+          CHUNKDB_GO_REQUIRE_CHECKOUT_DOCS: '1'
+        run: |
+          go test -count=1 -v -run '^(TestIntegration.*|TestClientRequestsBehindAClosingReplyWereNotExecuted)$' . ./internal/integration 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
+          for name in TestIntegrationServerInfo TestIntegrationTLS TestIntegrationChannelBinding TestIntegrationSchemaChanges TestIntegrationCatalogAfterRestart TestIntegrationUserLimits TestIntegrationFoundationFramingPipeline TestClientRequestsBehindAClosingReplyWereNotExecuted; do
+            grep -F -- "--- PASS: $name " "$RUNNER_TEMP/go-tests.log"
+          done
+          if grep -E '^[[:space:]]*--- SKIP:' "$RUNNER_TEMP/go-tests.log"; then exit 1; fi
+      - name: CLI suite
+        if: matrix.client == 'chunk-cli'
+        working-directory: client
+        shell: bash
+        env:
+          CHUNKDB_REQUIRE_SERVER: '1'
+        run: |
+          go test -count=1 -timeout=10m -json ./... | tee "$RUNNER_TEMP/cli-tests.jsonl"
+          go run ./internal/ci/testresults "$RUNNER_TEMP/cli-tests.jsonl" TestCLIDocExamples,TestCLIWorldExample,TestCLIConnection,TestCLIBackupStatement,TestCLIWatchTLS
+      - uses: actions/setup-node@v6
+        if: matrix.client == 'chunkdb-js'
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - name: Node.js integration
+        if: matrix.client == 'chunkdb-js'
+        working-directory: client
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+          npm run test:integration 2>&1 | tee "$RUNNER_TEMP/js-tests.log"
+          grep -Eq '^# pass [1-9][0-9]*$' "$RUNNER_TEMP/js-tests.log"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/js-tests.log"
+          if grep -E '^# (skipped|cancelled) [1-9]' "$RUNNER_TEMP/js-tests.log"; then exit 1; fi
 
   # Five more runs of server_integration catch rare timing failures. They take
   # about 10 minutes, which in the build-and-test jobs left the TLS job at its
@@ -535,72 +604,13 @@ jobs:
           grep -F 'PASS TestSteadyReaderRenewsReplyProgressDeadline' build-tls/Testing/Temporary/LastTest.log
           grep -F 'steady reader: send_buffer=' build-tls/Testing/Temporary/LastTest.log
 
-      - name: Verify OpenSSL Was Linked
-        shell: msys2 {0}
-        # CMake only warns when OpenSSL is missing and builds the server without
-        # TLS, which would make the smoke test below a false pass.
-        run: |
-          if ! grep -q '^FIND_PACKAGE_MESSAGE_DETAILS_OpenSSL:INTERNAL=\[' build-tls/CMakeCache.txt; then
-            echo "OpenSSL was not found by CMake; the server was built without TLS"
-            grep -i openssl build-tls/CMakeCache.txt || true
-            exit 1
-          fi
-
-      - name: TLS Server HELLO + PING Smoke Test
+      - name: Verify TLS smoke coverage
         shell: msys2 {0}
         run: |
-          mkdir -p tls-smoke
-          # MSYS2 rewrites arguments that look like Unix paths ("/CN=..." and
-          # URIs) into Windows paths; disable that for these two commands.
-          MSYS2_ARG_CONV_EXCL="*" openssl req -x509 -newkey rsa:2048 -sha256 -days 1 -nodes \
-            -keyout tls-smoke/key.pem \
-            -out tls-smoke/cert.pem \
-            -subj "/CN=127.0.0.1"
-
-          MSYS2_ARG_CONV_EXCL="*" ./build-tls/chunkdb_server \
-            --listen-uri chunks://127.0.0.1:4542/ \
-            --auth none \
-            --tls-cert tls-smoke/cert.pem \
-            --tls-key tls-smoke/key.pem \
-            --data-dir ./tls-smoke/data \
-            --durability relaxed \
-            --workers 2 \
-            > tls-smoke/server.log 2>&1 &
-
-          server_pid=$!
-          sleep 3
-
-          if ! kill -0 "$server_pid"; then
-            echo "chunkdb_server failed to stay up in TLS mode"
-            cat tls-smoke/server.log
-            wait "$server_pid"
-            exit 1
-          fi
-
-          { printf 'HELLO 3\r\nPING\r\n'; sleep 2; } \
-            | openssl s_client -connect 127.0.0.1:4542 -quiet 2>tls-smoke/s_client.err \
-            | tr -d '\r' > tls-smoke/s_client.out || true
-
-          echo "---- s_client output ----"
-          cat tls-smoke/s_client.out
-
-          kill "$server_pid"
-          wait "$server_pid" || true
-
-          if ! grep -q 'tls=on' tls-smoke/server.log; then
-            echo "server did not report tls=on in its effective config"
-            cat tls-smoke/server.log
-            exit 1
-          fi
-
-          if ! grep -qx 'protocol' tls-smoke/s_client.out || ! grep -qx ':3' tls-smoke/s_client.out || ! grep -qx '+PONG' tls-smoke/s_client.out; then
-            echo "expected the HELLO reply and +PONG over TLS"
-            echo "---- s_client stderr ----"
-            cat tls-smoke/s_client.err
-            echo "---- server log ----"
-            cat tls-smoke/server.log
-            exit 1
-          fi
+          set -e
+          for suite in server_tls_smoke server_channel_binding exporter_tls; do
+            grep -F "$suite passed" build-tls/Testing/Temporary/LastTest.log
+          done
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats

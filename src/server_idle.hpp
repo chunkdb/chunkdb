@@ -129,6 +129,7 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     friend class ChunkServer;
     friend struct FeedDeliveryTestAccess;
     friend struct IdleTransportTestAccess;
+    static std::chrono::steady_clock::time_point NextDeadline(const ServerConnection& connection, bool delayed);
     template <bool Measure> void Run();
     void ClaimTiming(ServerConnection& connection);
     bool Initialize(ServerConnection& connection);

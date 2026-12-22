@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cerrno>
@@ -5,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -102,18 +102,18 @@ std::pair<std::int64_t, std::int64_t> BlockForWrite(std::size_t i) {
     }
 }
 
-bool ReadAcknowledgements(int fd) {
+bool ReadAcknowledgements(int fd, std::size_t count) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     std::array<char, kAcknowledgedWrites> acks{};
     std::size_t received = 0;
-    while (received < acks.size()) {
+    while (received < count) {
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
         if (remaining.count() <= 0) return false;
         pollfd source{.fd = fd, .events = POLLIN, .revents = 0};
         const int ready = ::poll(&source, 1, static_cast<int>(remaining.count()));
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) return false;
-        const auto bytes = ::read(fd, acks.data() + received, acks.size() - received);
+        const auto bytes = ::read(fd, acks.data() + received, std::min(acks.size(), count - received));
         if (bytes < 0 && errno == EINTR) continue;
         if (bytes <= 0) return false;
         received += static_cast<std::size_t>(bytes);
@@ -132,7 +132,7 @@ const chunkdb::GeometryConfig kTerrainGeometry{
     .block_bits = 5,
 };
 constexpr std::array<const char*, 3> kDefaultValues{{"00000000", "11110000", "00001111"}};
-constexpr std::array<const char*, 3> kTerrainValues{{"00000", "10101", "01010"}};
+const char* TerrainValue(std::size_t index) { return index % 2U == 0U ? "01010" : "10101"; }
 constexpr std::int64_t kTableWriteSpan = 120;  // chunks touched per table
 
 // `default` is relaxed (fast, so the writes go far past the cache budget);
@@ -144,15 +144,13 @@ chunkdb::CatalogConfig BuildCatalogConfig(const std::filesystem::path& data_dir)
     return config;
 }
 
-[[noreturn]] void ChildTablesLoop(const std::filesystem::path& data_dir) {
+[[noreturn]] void ChildTablesLoop(const std::filesystem::path& data_dir, int acknowledgements, std::size_t prefix) {
     chunkdb::TableCatalog catalog(BuildCatalogConfig(data_dir));
     (void)chunkdb::test::CreateBitsTable(catalog, BuildConfig(data_dir, chunkdb::DurabilityMode::kRelaxed).geometry);
     auto options = catalog.default_options();
     options.durability_mode = chunkdb::DurabilityMode::kFsyncWal;
     const auto terrain = catalog.Create("terrain", kTerrainGeometry, options);
     const auto table = catalog.Find("default");
-    // Tells the parent that both tables exist; the kill comes after this.
-    std::ofstream(data_dir.string() + ".ready") << "ready";
 
     std::thread churn([&catalog, options]() {
         for (std::uint64_t i = 0;; ++i) {
@@ -172,10 +170,13 @@ chunkdb::CatalogConfig BuildCatalogConfig(const std::filesystem::path& data_dir)
             auto lease = table->Acquire();
             lease->store().SetBlockBits(k * 4, 0, kDefaultValues[i % kDefaultValues.size()]);
         }
-        if (i % 8 == 0) {
+        // Each durable chunk is written once. Only the next write can be
+        // in flight when the parent has received the entire prefix.
+        const auto index = static_cast<std::size_t>(i / 8U);
+        if (i % 8U == 0U && index <= prefix && index < kTableWriteSpan) {
             auto lease = terrain->Acquire();
-            const auto j = static_cast<std::int64_t>((i / 8) % kTableWriteSpan);
-            lease->store().SetBlockBits(j * 8, 1, kTerrainValues[(i / 8) % kTerrainValues.size()]);
+            lease->store().SetBlockBits(static_cast<std::int64_t>(index) * 8, 1, TerrainValue(index));
+            if (index < prefix && ::write(acknowledgements, "1", 1) != 1) _exit(126);
         }
     }
 }
@@ -189,7 +190,7 @@ bool OneOf(const std::string& value, const std::array<const char*, 3>& allowed) 
     return false;
 }
 
-void ValidateRecoveredTables(const std::filesystem::path& data_dir) {
+void ValidateRecoveredTables(const std::filesystem::path& data_dir, std::size_t prefix) {
     chunkdb::TableCatalog catalog(BuildCatalogConfig(data_dir));
     // Interrupted creates and drops are gone; `scratch` exists completely
     // or not at all.
@@ -216,7 +217,11 @@ void ValidateRecoveredTables(const std::filesystem::path& data_dir) {
     assert(geometry.chunk_width_blocks == kTerrainGeometry.chunk_width_blocks);
     for (std::int64_t k = 0; k < kTableWriteSpan; ++k) {
         assert(OneOf(table.store().GetBlockBits(k * 4, 0), kDefaultValues));
-        assert(OneOf(terrain.store().GetBlockBits(k * 8, 1), kTerrainValues));
+        const auto index = static_cast<std::size_t>(k);
+        const auto value = terrain.store().GetBlockBits(k * 8, 1);
+        if (index < prefix) assert(value == TerrainValue(index));
+        else if (index == prefix) assert(value == "00000" || value == TerrainValue(index));
+        else assert(value == "00000");
     }
     // Reading both tables went through the shared budget of 64 chunks.
     assert(table.store().RuntimeStats().evictions > 0U);
@@ -256,12 +261,12 @@ int main(int argc, char** argv) {
     if (argc == 5 && std::string(argv[1]) == "--child") {
         ChildLoop(argv[2], ParseModeArg(argv[3]), std::stoi(argv[4]));
     }
-    if (argc == 3 && std::string(argv[1]) == "--tables-child") {
-        ChildTablesLoop(argv[2]);
+    if (argc == 5 && std::string(argv[1]) == "--tables-child") {
+        ChildTablesLoop(argv[2], std::stoi(argv[3]), std::stoul(argv[4]));
     }
 
-    for (const auto mode : {chunkdb::DurabilityMode::kFsyncWal, chunkdb::DurabilityMode::kFsyncCheckpoint}) {
-        const auto data_dir = TempDataDir(ModeName(mode));
+    const auto run = [&](const std::filesystem::path& data_dir, chunkdb::DurabilityMode mode, std::size_t prefix) {
+        const auto count = std::to_string(prefix);
         int acks[2];
         assert(::pipe(acks) == 0);
         const auto write_fd = std::to_string(acks[1]);
@@ -271,12 +276,15 @@ int main(int argc, char** argv) {
 
         if (child == 0) {
             ::close(acks[0]);
-            execl(argv[0], argv[0], "--child", data_dir.c_str(), ModeName(mode), write_fd.c_str(), nullptr);
+            if (prefix == 0U)
+                execl(argv[0], argv[0], "--child", data_dir.c_str(), ModeName(mode), write_fd.c_str(), nullptr);
+            else
+                execl(argv[0], argv[0], "--tables-child", data_dir.c_str(), write_fd.c_str(), count.c_str(), nullptr);
             _exit(127);
         }
 
         ::close(acks[1]);
-        const bool acknowledged = ReadAcknowledgements(acks[0]);
+        const bool acknowledged = ReadAcknowledgements(acks[0], prefix == 0U ? kAcknowledgedWrites : prefix);
         const int killed = ::kill(child, SIGKILL);
         assert(killed == 0 || errno == ESRCH);
         ::close(acks[0]);
@@ -289,36 +297,14 @@ int main(int argc, char** argv) {
         assert(acknowledged);
         assert(waited == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 
-        ValidateRecoveredWritable(data_dir, mode);
+        if (prefix == 0U) ValidateRecoveredWritable(data_dir, mode);
+        else ValidateRecoveredTables(data_dir, prefix);
         std::filesystem::remove_all(data_dir);
-    }
-
-    // Several kills at different points of the table workload, timed from
-    // the moment the child has created both tables.
-    for (const int run_ms : {150, 400, 900}) {
-        const auto data_dir = TempDataDir("tables-" + std::to_string(run_ms));
-        const std::filesystem::path ready = data_dir.string() + ".ready";
-        const pid_t child = fork();
-        assert(child >= 0);
-        if (child == 0) {
-            execl(argv[0], argv[0], "--tables-child", data_dir.c_str(), nullptr);
-            _exit(127);
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (!std::filesystem::exists(ready)) {
-            assert(std::chrono::steady_clock::now() < deadline);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(run_ms));
-        kill(child, SIGKILL);
-        int status = 0;
-        waitpid(child, &status, 0);
-        assert(WIFSIGNALED(status));
-        ValidateRecoveredTables(data_dir);
-        std::filesystem::remove_all(data_dir);
-        std::filesystem::remove(ready);
-    }
-
+    };
+    for (const auto mode : {chunkdb::DurabilityMode::kFsyncWal, chunkdb::DurabilityMode::kFsyncCheckpoint})
+        run(TempDataDir(ModeName(mode)), mode, 0U);
+    for (const auto prefix : {64U, 96U, 120U})
+        run(TempDataDir("tables-" + std::to_string(prefix)), chunkdb::DurabilityMode::kRelaxed, prefix);
     return 0;
 #endif
 }

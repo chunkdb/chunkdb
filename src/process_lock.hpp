@@ -74,6 +74,9 @@ class ProcessLock {
 };
 
 #if defined(CHUNKDB_FAILPOINTS)
+// Only the diagnostic archival decision after obtaining the OS lock.
+using WriterPidProbe = bool (*)(std::int64_t);
+void SetWriterPidProbeForTests(WriterPidProbe probe) noexcept;
 // Runs before an asynchronous heartbeat replaces writer.meta.
 void SetWriterHeartbeatBeforeReplaceHookForTests(const std::function<void()>* hook) noexcept;
 #endif

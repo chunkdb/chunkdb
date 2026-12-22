@@ -20,6 +20,8 @@
 #endif
 
 #include "migrations_test_utils.hpp"
+#include "backup_metadata_test_access.hpp"
+#include "wait_test_utils.hpp"
 #include "../src/audit_log.hpp"
 #include "../src/backup.hpp"
 #include "../src/change_feed.hpp"
@@ -287,8 +289,7 @@ void ExcludesCommands() {
     const auto table = e.catalog->Find("realm");
     auto lease = table->Acquire();
     assert(lease);
-    auto recovery = std::async(std::launch::async, [&] { e.catalog->RecoverTable("realm"); });
-    assert(recovery.wait_for(100ms) == std::future_status::timeout);
+    auto recovery = test::RunUntilWaiting(test::WaitPoint::kLeases, [&] { e.catalog->RecoverTable("realm"); });
     SessionState other;
     assert(test::LoginOnEngine(*e.engine, other, "admin", "admin-password").front() == '%');
     assert(e.engine->Execute(other, "GET BLOCK 0 0 FROM other").find(":5\r\n") != std::string::npos);
@@ -316,15 +317,13 @@ void ConcurrentRecovery() {
     Fence(e, "durability");
     const auto table = e.catalog->Find("realm");
     auto lease = table->Acquire();
-    auto first = std::async(std::launch::async, [&] { e.catalog->RecoverTable("realm"); });
-    assert(FeedTestAccess::WaitLingerDraining(*table, 5s));
-    auto second = std::async(std::launch::async, [&] {
+    auto first = test::RunUntilWaiting(test::WaitPoint::kLeases, [&] { e.catalog->RecoverTable("realm"); });
+    auto second = test::RunUntilWaiting(test::WaitPoint::kStatementMutex, [&] {
         try { e.catalog->RecoverTable("realm"); }
         catch (const std::invalid_argument& error) { return std::string(error.what()); }
         catch (const std::exception& error) { return std::string("unexpected: ") + error.what(); }
         return std::string("recovered twice");
     });
-    assert(second.wait_for(100ms) == std::future_status::timeout);
     lease.reset();
     first.get();
     Same(second.get(), "table 'realm' is not fenced");
@@ -397,7 +396,8 @@ void BackupDuringRecovery() {
         });
         hook.WaitReached();
         auto recovery = std::async(std::launch::async, [&] { e.catalog->RecoverTable("realm"); });
-        assert(recovery.wait_for(200ms) == std::future_status::timeout);
+        // The two-table backup holds exclusive feature admission for its common cut.
+        BackupTestAccess::WaitFeatureMetadataReader(*e.catalog);
         hook.Release();
         assert(backup.get() != "missing");
         recovery.get();

@@ -551,22 +551,21 @@ void TestChunkStatements() {
     ExpectReply(f.Run(f.b, "GET BLOCK 1 0 FROM t"), "_\r\n");
 }
 
-// A short --txn-max-duration-ms, and a wait well past it.
-constexpr std::chrono::milliseconds kShortDuration{200};
-constexpr std::chrono::milliseconds kPastShortDuration{400};
+// Expire only the chosen transaction, leaving time for setup and other sessions.
+constexpr auto kDuration = chunkdb::txn_test::kTxnDuration;
 
 void TestDurationLimit() {
-    Fixture f(chunkdb::EngineConfig{.txn_max_duration = kShortDuration});
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = kDuration});
     // BEGIN alone holds no snapshot. PING is an executable statement and
     // checks the duration before capturing.
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
-    std::this_thread::sleep_for(kPastShortDuration);
+    f.a.transaction->started -= kDuration;
     ExpectError(f.Run(f.a, "PING"), "CONFLICT reason=duration");
     ExpectError(f.Run(f.a, "BEGIN"), "CONFLICT reason=duration");
     ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=duration");
     // The limit counts from BEGIN.
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
-    std::this_thread::sleep_for(kPastShortDuration);
+    f.a.transaction->started -= kDuration;
     ExpectError(f.Run(f.a, "GET BLOCK 0 0 FROM t"), "CONFLICT reason=duration");
     // Ended: every statement answers the conflict, and none runs outside
     // the transaction, until ROLLBACK or COMMIT closes it.
@@ -580,7 +579,7 @@ void TestDurationLimit() {
 
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"), "_\r\n");
-    std::this_thread::sleep_for(kPastShortDuration);
+    f.a.transaction->started -= kDuration;
     ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=duration");
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(2));
     assert(f.RegisteredSnapshots() == 0);
@@ -594,7 +593,7 @@ void TestDurationLimit() {
     const std::string not_cancelled = "%1\r\n$9\r\ncancelled\r\n#f\r\n";
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(2));
-    std::this_thread::sleep_for(kPastShortDuration);
+    f.a.transaction->started -= kDuration;
     ExpectReply(f.Run(f.a, "CANCEL 999"), not_cancelled);
     assert(f.RegisteredSnapshots() == 0);
     ExpectError(f.Run(f.a, "PING"), "CONFLICT reason=duration");
@@ -604,7 +603,7 @@ void TestDurationLimit() {
 
 
 // --txn-total-bytes that holds one private copy of a chunk of t, not two.
-chunkdb::EngineConfig OneCopyBudget(std::chrono::milliseconds duration = kShortDuration) {
+chunkdb::EngineConfig OneCopyBudget(std::chrono::milliseconds duration = kDuration) {
     using chunkdb::SessionTransaction;
     constexpr auto vector_bytes = SessionTransaction::SnapshotTableBytes("t") + SessionTransaction::SnapshotTableBytes("other");
     return chunkdb::EngineConfig{.txn_max_duration = duration, .txn_total_bytes = 2U * vector_bytes + 50U};
@@ -642,7 +641,7 @@ void TestExpiredTransactionReleasesBudget() {
     ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
     // a sends nothing after its duration; b's write ends a's transaction.
-    std::this_thread::sleep_for(kPastShortDuration);
+    f.a.transaction->started -= kDuration;
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.b, "GET CHUNK 1 0 FROM t"), "_\r\n");
     ExpectReply(f.Run(f.b, "SET BLOCK 4 0 IN t n = 2"), "_\r\n");
@@ -661,7 +660,7 @@ void TestExpiredTransactionReleasesBudget() {
         ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(f.a, "GET CHUNK 0 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 3"), "_\r\n");
-        std::this_thread::sleep_for(kPastShortDuration);
+        f.a.transaction->started -= kDuration;
         ExpectError(f.Run(f.a, statement), "CONFLICT reason=duration");
         assert(f.RegisteredSnapshots() == 0);
         ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
@@ -700,7 +699,7 @@ void TestExpiredDimensionalTransactionReleasesBudget() {
     using chunkdb::SessionTransaction;
     constexpr auto vector_bytes = SessionTransaction::SnapshotTableBytes("t") + SessionTransaction::SnapshotTableBytes("other") +
         SessionTransaction::SnapshotTableBytes("v");
-    Fixture f(chunkdb::EngineConfig{.txn_max_duration = kShortDuration, .txn_total_bytes = 2U * vector_bytes + 300U});
+    Fixture f(chunkdb::EngineConfig{.txn_max_duration = kDuration, .txn_total_bytes = 2U * vector_bytes + 300U});
     ExpectReply(f.Run(f.a, "CREATE TABLE v (n u8) CHUNK 2 x 2 x 2 CHUNK COLUMNS (note text(255) NULL)"), "+OK\r\n");
     const std::string note(200U, 'm');
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
@@ -710,7 +709,7 @@ void TestExpiredDimensionalTransactionReleasesBudget() {
     ExpectError(f.Run(f.b, "SET CHUNK 1 0 1 IN v META note = '" + note + "'"),
         "INVALID_ARGUMENT open transactions hold more than --txn-total-bytes");
     ExpectReply(f.Run(f.b, "ROLLBACK"), "+OK\r\n");
-    std::this_thread::sleep_for(kPastShortDuration);
+    f.a.transaction->started -= kDuration;
     ExpectReply(f.Run(f.b, "BEGIN"), "+OK\r\n");
     ExpectReply(f.Run(f.b, "SET CHUNK 1 0 1 IN v META note = '" + note + "'"), "_\r\n");
     ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=duration");
@@ -754,7 +753,7 @@ void TestExpiredTransactionEndsDuringSessionClose() {
         ExpectReply(f.Run(*holder, "BEGIN"), "+OK\r\n");
         ExpectReply(f.Run(*holder, "GET CHUNK 0 0 FROM t"), "_\r\n");
         ExpectReply(f.Run(*holder, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
-        std::this_thread::sleep_for(kPastShortDuration);
+        holder->transaction->started -= kDuration;
 
         OnReclaim hook;
         hook.mode = mode;

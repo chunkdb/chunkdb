@@ -1,4 +1,5 @@
 #include "maintenance_pool.hpp"
+#include "wait_test_hook.hpp"
 #include "chunk_store_internal.hpp"
 
 #include <atomic>
@@ -127,6 +128,9 @@ std::exception_ptr MaintenancePool::CancelAndWait(const std::shared_ptr<Maintena
         task->queued_ = false;
     }
     cv_.notify_all();
+#ifdef CHUNKDB_FAILPOINTS
+    if (task->running_) WaitTestHook::Notify(WaitTestHook::Point::kMaintenance);
+#endif
     cv_.wait(lock, [&] { return !task->running_; });
     return task->failure_;
 }
