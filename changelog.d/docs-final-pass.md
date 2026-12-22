@@ -1,4 +1,0 @@
-- Align limits, defaults, error reasons, rights and recovery steps with the server and across the documentation pages. (#151)
-- Add pages for server logs, disk space limits, cache and memory, read-only servers, TLS and PROXY protocol, SHOW STATUS, rights by statement, password rotation, slot delivery, and each kind of restore. (#151)
-- Document the reasons that end a table or catalog watch, and which unknown outcomes need a writer restart. (#151)
-- Shorten the design notes and state for each one whether the server runs it. (#151)

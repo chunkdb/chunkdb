@@ -1,5 +1,0 @@
-- Carry the directory transaction ID and the changed tables of a cross-table commit in change, chunks and replication pushes, live and from slots after a restart (#136)
-- Apply a cross-table transaction to several followers as one durable commit with APPLY GROUP, keeping the source transaction ID, revisions and commit times (#146)
-- Accept schema, collection and compaction pushes in APPLY, so ALTER TABLE on a populated table reaches its follower (#146)
-- Report cross-table transactions split by restoring one table and require `--allow-split` in `chunkdb_restore` or ALLOW SPLIT in RESTORE TABLE (#136)
-- Give the `compact` push of WATCH REPLICATION the last revision of the reopened table, so a follower that applied it reports the revision of its source without waiting for a `progress` push (#146)

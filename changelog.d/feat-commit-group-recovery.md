@@ -1,1 +1,0 @@
-- Add bounded live WAL discovery across managed tables with native binding revalidation and exact decision-member checks for commit group recovery (#136)

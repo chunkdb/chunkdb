@@ -1,2 +1,0 @@
-- Bound memory for repeated RETURNING columns while preserving their order and counting each occurrence toward the reply limit. (#145)
-- Count retained variable values and offsets in private chunks against both transaction memory limits. Report evicted snapshots on private chunk access and expired transactions on COMMIT even before the first snapshot. Cancelled and oversized GET BLOCK replies no longer consume read quota or add commit conflicts. (#136)

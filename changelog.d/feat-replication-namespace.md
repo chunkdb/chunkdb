@@ -1,3 +1,0 @@
-- Replicate created, dropped, renamed, swapped and replaced tables to managed members, through log entries and snapshots. A name that gets another table changes in one step for readers. (#155)
-- Move managed table trees in checked pieces of at most 1 MiB instead of inside the directory log, so tables can exceed 64 MiB. An interrupted transfer continues from the pieces already on disk, and equal local files are reused. (#155)
-- Let a provisioned learner with an older catalog join while elections run. It takes the users, catalog, tables and voter configuration from the leader. (#155)

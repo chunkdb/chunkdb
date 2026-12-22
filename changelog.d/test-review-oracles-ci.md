@@ -1,4 +1,0 @@
-- Verify exact acknowledged values after multi-table and transaction crash tests, and run the transaction crash test on Windows (#130)
-- Order lock, deadline and transaction duration tests by observed waits and controlled times instead of sleeps (#130)
-- Run TLS, exporter and channel binding tests as separate tests on Linux and Windows, and run the Go, Node.js and CLI client suites against the server built by each pull request (#130)
-- Fix the links to the Go world and journal examples (#130)

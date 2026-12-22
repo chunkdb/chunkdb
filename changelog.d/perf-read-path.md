@@ -1,1 +1,0 @@
-- Keep wide bits(N) values packed for GET BLOCK and point-list GET BLOCKS outside transactions. Compact text and bytes values in one pass when filtering GET AREA, rectangular GET BLOCKS and SCAN CHUNKS. Reply bytes are unchanged (#138).

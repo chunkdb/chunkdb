@@ -1,1 +1,0 @@
-- A client that has received a whole BACKUP STREAM can start another backup at once. The server released the backup only after it had cleaned up, so the next BACKUP could be refused with BUSY.

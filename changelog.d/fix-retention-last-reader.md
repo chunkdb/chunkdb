@@ -1,1 +1,0 @@
-- Feed history of a dropped slot is removed even when its last reader ends while the slot worker finishes a retention pass. (#130)

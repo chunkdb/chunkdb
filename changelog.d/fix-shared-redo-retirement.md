@@ -1,1 +1,0 @@
-- Keep acknowledged shared-log writes recoverable after a failed native WAL sync and prevent stale WALs from blocking recovery after an interrupted checkpoint. (#430)
