@@ -232,7 +232,7 @@ The two archive flags exclude each other, and `--read-only` refuses them.
 A server with either archive flag creates tables without `shared_durability_log` and refuses to open or restore a marked table. WAL archive seals require native WAL ranges and do not carry shared-log redo.
 A pass also runs when the server starts and at clean shutdown; see [WAL archive](durability/wal-archive.md#wal-archive) for what a seal record guarantees.
 Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
-`--archive-command` must succeed again for a file it already archived with the same bytes.
+`--archive-command` must leave the source file unchanged and succeed again for a file it already archived with the same bytes.
 Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
 If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
 A table needs the `feed_slots` feature. It is enabled by default in a fresh directory. If it is disabled, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.

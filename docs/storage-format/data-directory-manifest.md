@@ -21,6 +21,9 @@ Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_gro
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
 Type 3 stores the published group and local member, genesis digest and bootstrap identities when `quorum_failover` is set and membership has been published. Versions 2 through 4 require the checked directory log. Versions 3 and 4 also carry the local term and vote. Version 4 records election admission. [Replication membership](replication-membership.md)
 
+When creating a catalog or standalone store, the writer syncs each new directory's parent before creating the next directory or publishing the manifest.
+On retry it also syncs the parent of the deepest existing directory, whose creation may have been interrupted before that sync.
+If the writer has no permission to open that parent, it logs a warning and uses the directory. Whoever prepared the directory must then make its entry durable.
 A writer starts fresh catalog creation only when its lock is the sole chunkdb-owned entry.
 A checked creation decision permits recovery of its matching manifest temporary files.
 Foreign entries such as `lost+found` are preserved.

@@ -20,7 +20,7 @@ using group_scratch::Store;
 constexpr std::size_t kIdBytes = CommitGroupId{}.size();
 constexpr std::size_t kMemberBytes = kCommitGroupMemberBytes + kIdBytes + 1U;
 constexpr auto kCoverageKeyBytes = decltype(EncodeCommitOwnerCoverageKey(CommitOwnerCoverageKey{})){}.size();
-using GroupIndex = group_scratch::Index<kIdBytes, 134U>;
+using GroupIndex = group_scratch::Index<kIdBytes, 142U>;
 using OrdinalIndex = group_scratch::Index<kIdBytes + 8U, 1U>;
 using ObservationRefs = group_scratch::Index<kIdBytes + 8U, 8U + crypto::Sha256Digest{}.size()>;
 using CoordinateIndex = group_scratch::Index<2U * kIdBytes + 24U, 1U>;
@@ -45,6 +45,7 @@ struct Group {
     crypto::Sha256Digest receipt_sha256{};
     bool selected = false;
     std::uint64_t frames = 0U;
+    std::uint64_t predecessors = 0U;
 
     bool HasDecision() const noexcept { return evidence.decision_offset != 0U || evidence.selected_seal; }
 };
@@ -69,6 +70,7 @@ GroupIndex::Value EncodeGroup(const Group& group) {
         (value.selected_seal ? 2U : 0U) | (value.complete_checkpoint ? 4U : 0U));
     bytes[125] = static_cast<std::uint8_t>(value.outcome);
     Store(bytes, 126U, group.frames);
+    Store(bytes, 134U, group.predecessors);
     return bytes;
 }
 
@@ -94,6 +96,7 @@ Group DecodeGroup(const CommitGroupId& id, const GroupIndex::Value& bytes) {
     value.complete_checkpoint = (bytes[124] & 4U) != 0U;
     value.outcome = static_cast<CommitGroupRecoveryOutcome>(bytes[125]);
     group.frames = Load<std::uint64_t>(bytes, 126U);
+    group.predecessors = Load<std::uint64_t>(bytes, 134U);
     return group;
 }
 
@@ -323,6 +326,8 @@ class Membership {
     // immediate-successor links. Observation prefixes add cross-WAL links.
     void Classify() {
         using Outcome = CommitGroupRecoveryOutcome;
+        if (needs_cycle_check_) CheckDependencyOrder();
+        std::uint64_t rollback_pending = 0U;
         groups_.VisitLeaves([&](const CommitGroupId& id, const GroupIndex::Value& raw) {
             auto group = DecodeGroup(id, raw);
             bool missing = !group.HasDecision();
@@ -356,18 +361,15 @@ class Membership {
                 group.evidence.outcome = Outcome::kConflicting;
             } else if (missing) {
                 group.evidence.outcome = Outcome::kIncomplete;
-                QueueRollback(id);
+                PushGroup(rollback_pending, id);
             } else {
                 group.evidence.outcome = checkpoint && !replay && !observed ? Outcome::kSuperseded : Outcome::kComplete;
             }
             groups_.Put(id, EncodeGroup(group));
         });
 
-        while (rollback_pending_ != 0U) {
-            const auto next = records_.Read<8U + kIdBytes>(rollback_pending_);
-            rollback_pending_ = Load<std::uint64_t>(next, 0U);
-            CommitGroupId id{};
-            std::copy_n(next.begin() + 8U, kIdBytes, id.begin());
+        while (rollback_pending != 0U) {
+            const auto id = PopGroup(rollback_pending);
             const auto group = FindGroup(id);
             for (auto link = group.frames; link != 0U;) {
                 const auto frame = records_.Read<kRollbackFrameBytes>(link);
@@ -383,17 +385,15 @@ class Membership {
                 }
                 link = Load<std::uint64_t>(frame, kRollbackFrameNext);
             }
-            for (auto link = dependents_.Find(id).value_or(GroupLinks::Value{}); Load<std::uint64_t>(link, 0U) != 0U;) {
-                const auto dependent = records_.Read<8U + kIdBytes>(Load<std::uint64_t>(link, 0U));
-                CommitGroupId child{};
-                std::copy_n(dependent.begin() + 8U, kIdBytes, child.begin());
+            auto link = FirstDependent(id);
+            while (link != 0U) {
+                const auto child = PopGroup(link);
                 auto rejected = FindGroup(child);
                 if (rejected.evidence.outcome == Outcome::kComplete || rejected.evidence.outcome == Outcome::kSuperseded) {
                     rejected.evidence.outcome = Protected(rejected) ? Outcome::kConflicting : Outcome::kIncomplete;
                     groups_.Put(child, EncodeGroup(rejected));
-                    if (rejected.evidence.outcome == Outcome::kIncomplete) QueueRollback(child);
+                    if (rejected.evidence.outcome == Outcome::kIncomplete) PushGroup(rollback_pending, child);
                 }
-                Store(link, 0U, Load<std::uint64_t>(dependent, 0U));
             }
         }
         groups_.VisitLeaves([&](const CommitGroupId& id, const GroupIndex::Value& raw) {
@@ -658,11 +658,45 @@ class Membership {
         return group.evidence.outcome == CommitGroupRecoveryOutcome::kComplete && live && (Proofs(key) & kCheckpoint) == 0U;
     }
 
-    void QueueRollback(const CommitGroupId& id) {
+    void PushGroup(std::uint64_t& head, const CommitGroupId& id) {
         std::array<std::uint8_t, 8U + kIdBytes> entry{};
-        Store(entry, 0U, rollback_pending_);
+        Store(entry, 0U, head);
         std::copy(id.begin(), id.end(), entry.begin() + 8U);
-        rollback_pending_ = records_.Append(entry);
+        head = records_.Append(entry);
+    }
+
+    CommitGroupId PopGroup(std::uint64_t& head) const {
+        const auto entry = records_.Read<8U + kIdBytes>(head);
+        head = Load<std::uint64_t>(entry, 0U);
+        CommitGroupId id{};
+        std::copy_n(entry.begin() + 8U, kIdBytes, id.begin());
+        return id;
+    }
+
+    std::uint64_t FirstDependent(const CommitGroupId& id) const {
+        return Load<std::uint64_t>(dependents_.Find(id).value_or(GroupLinks::Value{}), 0U);
+    }
+
+    // Decision offsets alone cannot order a path through an undecided
+    // group. Topologically drain the whole graph, including the suffix
+    // slated for rollback. Both counts and the work list live in scratch.
+    void CheckDependencyOrder() {
+        std::uint64_t ready = 0U, remaining = 0U;
+        groups_.VisitLeaves([&](const CommitGroupId& id, const GroupIndex::Value& raw) {
+            ++remaining;
+            if (DecodeGroup(id, raw).predecessors == 0U) PushGroup(ready, id);
+        });
+        while (ready != 0U) {
+            auto link = FirstDependent(PopGroup(ready));
+            --remaining;
+            while (link != 0U) {
+                const auto child = PopGroup(link);
+                auto group = FindGroup(child);
+                if (--group.predecessors == 0U) PushGroup(ready, child);
+                groups_.Put(child, EncodeGroup(group));
+            }
+        }
+        if (remaining != 0U) Bad("dependency cycle in WAL group history");
     }
 
     void RecordDependency(const CommitGroupId& earlier, Group& dependent) {
@@ -677,12 +711,12 @@ class Membership {
             (durable != 0U && (earlier_durable == 0U || earlier_durable >= durable))) {
             dependent.live_mismatch = true;
         }
-        std::array<std::uint8_t, 8U + kIdBytes> entry{};
-        const auto head = dependents_.Find(earlier).value_or(GroupLinks::Value{});
-        Store(entry, 0U, Load<std::uint64_t>(head, 0U));
-        std::copy(dependent_evidence.id.begin(), dependent_evidence.id.end(), entry.begin() + 8U);
+        if (!earlier_evidence.decision_offset || !dependent_evidence.decision_offset) needs_cycle_check_ = true;
+        ++dependent.predecessors;
+        auto head = FirstDependent(earlier);
+        PushGroup(head, dependent_evidence.id);
         GroupLinks::Value link{};
-        Store(link, 0U, records_.Append(entry));
+        Store(link, 0U, head);
         dependents_.Put(earlier, link);
     }
 
@@ -877,7 +911,7 @@ class Membership {
     RetainedGroups retained_;
     ImplicitRollback implicit_rollback_;
     std::uint64_t pending_ = 0U;
-    std::uint64_t rollback_pending_ = 0U;
+    bool needs_cycle_check_ = false;
     bool replay_complete_ = false;
     bool joined_ = false;
     bool classify_ = false;
