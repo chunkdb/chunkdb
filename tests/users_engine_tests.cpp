@@ -25,6 +25,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_test_utils.hpp"
+#include "wait_test_utils.hpp"
 #include "checkpoint.hpp"
 #include "audit_log.hpp"
 #include "scram.hpp"
@@ -712,17 +713,16 @@ void TestRenameGrantFailures() {
 
     PauseAtGrantJournal hook;
     hook.table = "archive";
-    bool revoked_inside = false;
     std::future<std::string> revoke;
     hook.at_journal = [&] {
-        revoke = std::async(std::launch::async, [&] { return server.Run(other_admin, "REVOKE WRITE ON archive FROM bot"); });
-        revoked_inside = revoke.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready;
+        revoke = chunkdb::test::RunUntilWaiting(chunkdb::test::WaitPoint::kStatementMutex, [&] {
+            return server.Run(other_admin, "REVOKE WRITE ON archive FROM bot");
+        });
     };
     server.catalog->SetMigrationTestHook(&hook);
     ExpectReply(server.Run(admin, "ALTER TABLE archive RENAME TO store"), "+OK\r\n");
     ExpectReply(revoke.get(), "+OK\r\n");
     server.catalog->SetMigrationTestHook(nullptr);
-    assert(!revoked_inside);
     // The REVOKE came after the rename, when the old name had no grants.
     assert(grants().size() == 1U && grants().at("store") == chunkdb::Right::kWrite);
 

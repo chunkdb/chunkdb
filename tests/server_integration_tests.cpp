@@ -81,6 +81,16 @@
 #endif
 
 namespace chunkdb {
+struct IdleTransportTestAccess {
+    static auto Deadline(const ServerConnection& connection) {
+        return IdleIo::NextDeadline(connection, false);
+    }
+    static void FinishReply(ChunkServer& server, ServerConnection& connection, std::chrono::steady_clock::time_point now) {
+        IdleIo io(server);
+        connection.phase = ServerConnection::Phase::kReply;
+        assert(io.Write(connection, false, now));
+    }
+};
 void SetServerSocketConfigFailpointForTests(
     std::size_t send_failures,
     std::size_t nonblocking_failures) noexcept;
@@ -3995,8 +4005,7 @@ void TestHandshakeIsBounded() {
         assert(client.WaitForClose(std::chrono::milliseconds(1000)));
     }
     {
-        // HELLOs paced below the I/O timeout, never enough to reach
-        // max_auth_failures: the connection still ends at the deadline.
+        // A failed HELLO leaves the original handshake deadline in force.
         auto engine_cfg = chunkdb::EngineConfig{.require_auth = true, .max_auth_failures = 1000};
         auto server_cfg = BaseServerConfig();
         server_cfg.client_io_timeout_ms = 800;
@@ -4014,26 +4023,12 @@ void TestHandshakeIsBounded() {
         const auto server_key = chunkdb::crypto::HmacSha256(salted, chunkdb::crypto::Bytes("Server Key"));
         assert(stored_key == verifier.stored_key && server_key == verifier.server_key);
         RawClient client("127.0.0.1", harness.port);
-        const auto started = std::chrono::steady_clock::now();
-        bool closed = false;
+        client.SendLine("HELLO 3");
+        assert(client.ReadLine().starts_with("-ERR AUTH_REQUIRED"));
         std::string last;
-        while (!closed && std::chrono::steady_clock::now() - started < std::chrono::seconds(4)) {
-            try {
-                client.SendLine("HELLO 3");
-                last = client.ReadLine();
-            } catch (const std::exception&) {
-                closed = true;
-                break;
-            }
-            if (last.rfind("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed", 0) == 0) {
-                closed = client.WaitForClose(std::chrono::seconds(1));
-                break;
-            }
-            assert(last.rfind("-ERR AUTH_REQUIRED", 0) == 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        }
-        assert(closed);
-        assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2500));
+        assert(client.ReadLineWithin(std::chrono::seconds(10), &last));
+        assert(last.starts_with("-ERR PROTOCOL reason=hello_timeout"));
+        assert(client.WaitForClose(std::chrono::seconds(10)));
         const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
         RawClient ok("127.0.0.1", harness.port);
         ok.SendBytes(chunkdb::test::HelloUserBytes(login, kAdminUser));
@@ -4070,16 +4065,13 @@ void TestHandshakeIsBounded() {
         server_cfg.client_io_timeout_ms = 800;
         ServerHarness harness("handshake-scram-deadline", BaseStoreConfig(), engine_cfg, server_cfg);
         RawClient stalled("127.0.0.1", harness.port);
-        const auto started = std::chrono::steady_clock::now();
         const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
         stalled.SendBytes(chunkdb::test::HelloUserBytes(login, kAdminUser));
         assert(stalled.ReadLine().rfind("+SCRAM r=", 0) == 0);
         std::string line;
-        if (stalled.ReadLineWithin(std::chrono::seconds(3), &line)) {
-            assert(line.rfind("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed", 0) == 0);
-        }
-        assert(stalled.WaitForClose(std::chrono::seconds(1)));
-        assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2500));
+        assert(stalled.ReadLineWithin(std::chrono::seconds(10), &line));
+        assert(line.starts_with("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed"));
+        assert(stalled.WaitForClose(std::chrono::seconds(10)));
     }
 }
 
@@ -4093,27 +4085,33 @@ void TestHelloDeadlineEndsAPartialLine() {
     ServerHarness harness("hello-partial", BaseStoreConfig(), engine_cfg, server_cfg);
     const std::string refused = "-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed within the I/O timeout\r\n";
     {
-        // The line starts half way to the deadline; a line deadline of its
-        // own would end it 500 ms after the HELLO deadline.
+        // A partial line and a failed login both leave the original HELLO
+        // deadline in force, even when the new I/O deadline is later.
+        using namespace std::chrono_literals;
+        const Clock::time_point start{};
+        chunkdb::ServerConnection connection;
+        connection.phase = chunkdb::ServerConnection::Phase::kInput;
+        connection.handshake_deadline = start + 1s;
+        connection.idle_deadline = start + 10s;
+        connection.input_deadline = start + 1500ms;
+        assert(chunkdb::IdleTransportTestAccess::Deadline(connection) == start + 1s);
+        connection.input_deadline.reset();
+        chunkdb::IdleTransportTestAccess::FinishReply(*harness.server, connection, start + 700ms);
+        assert(chunkdb::IdleTransportTestAccess::Deadline(connection) == start + 1s);
+
         RawClient slow("127.0.0.1", harness.port);
-        const auto start = Clock::now();
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        slow.SendBytes("HELLO");
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        slow.SendBytes(" 3");
+        slow.SendBytes("HELLO 3");
         std::string reply;
-        assert(slow.ReadLineWithin(std::chrono::milliseconds(2500), &reply));
+        assert(slow.ReadLineWithin(10s, &reply));
         assert(reply == refused);
-        assert(Clock::now() - start < std::chrono::milliseconds(1350));
-        assert(slow.WaitForClose(std::chrono::seconds(1)));
+        assert(slow.WaitForClose(10s));
     }
     {
         RawClient silent("127.0.0.1", harness.port);
-        const auto start = Clock::now();
         std::string reply;
-        assert(silent.ReadLineWithin(std::chrono::milliseconds(2500), &reply));
+        assert(silent.ReadLineWithin(std::chrono::seconds(10), &reply));
         assert(reply == refused);
-        assert(Clock::now() - start < std::chrono::milliseconds(1350));
+        assert(silent.WaitForClose(std::chrono::seconds(10)));
     }
 }
 
@@ -7226,18 +7224,20 @@ void TestIdleClientRemainsConnectedBetweenCommands() {
     };
     auto server_cfg = BaseServerConfig();
     server_cfg.worker_threads = 1;
-    server_cfg.client_io_timeout_ms = 150;
-    server_cfg.idle_connection_timeout_ms = 1000;
-
     ServerHarness harness("idle-client-kept-alive", store_cfg, engine_cfg, server_cfg);
+    chunkdb::ServerConnection connection;
+    connection.session.greeted = true;
+    const Clock::time_point replied{};
+    chunkdb::IdleTransportTestAccess::FinishReply(*harness.server, connection, replied);
+    const auto idle = chunkdb::IdleTransportTestAccess::Deadline(connection);
+    assert(idle == replied + std::chrono::milliseconds(server_cfg.idle_connection_timeout_ms));
+    assert(idle > replied + std::chrono::milliseconds(server_cfg.client_io_timeout_ms));
     RawClient client("127.0.0.1", harness.port);
 
     client.Hello();
 
     client.SendLine("PING");
     assert(client.ReadLine() == "+PONG\r\n");
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
 
     client.SendLine("PING");
     assert(client.ReadLine() == "+PONG\r\n");

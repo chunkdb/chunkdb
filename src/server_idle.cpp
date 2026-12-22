@@ -1530,6 +1530,19 @@ void IdleIo::Abandon(std::shared_ptr<ServerConnection>& connection, const std::e
         "connection closed after an internal error", {{"error", error.what()}});
 }
 
+std::chrono::steady_clock::time_point IdleIo::NextDeadline(const ServerConnection& connection, bool delayed) {
+    using Clock = std::chrono::steady_clock;
+    auto due = Clock::time_point::max();
+    const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
+    if (delayed) until(connection.session.reply_not_before);
+    if (!connection.session.greeted && !DelayedLoginReply(connection)) until(connection.handshake_deadline);
+    if (connection.input_deadline) until(*connection.input_deadline);
+    if (connection.output_deadline) until(*connection.output_deadline);
+    if (connection.waiting_credit && connection.credit_deadline) until(*connection.credit_deadline);
+    else if (connection.phase == ServerConnection::Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
+    return due;
+}
+
 template <bool Measure>
 void IdleIo::Run() {
     using Clock = std::chrono::steady_clock;
@@ -1694,15 +1707,7 @@ void IdleIo::Run() {
                 timing ? timing->InputPollerChange(events == 0) : nullptr);
             if (timing && (events & POLLIN) != 0) timing->InputArmed();
         } else poller_.Set(token, connection.socket, events);
-        auto due = Clock::time_point::max();
-        const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
-        if (delayed) until(connection.session.reply_not_before);
-        if (!connection.session.greeted && !DelayedLoginReply(connection)) until(connection.handshake_deadline);
-        if (connection.input_deadline) until(*connection.input_deadline);
-        if (connection.output_deadline) until(*connection.output_deadline);
-        if (connection.waiting_credit && connection.credit_deadline) until(*connection.credit_deadline);
-        else if (connection.phase == Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
-        deadlines.Set(owned.deadline, due);
+        deadlines.Set(owned.deadline, NextDeadline(connection, delayed));
         if (parked) waiting.push_back(token);
         if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput) {
             immediate.push_back(token);

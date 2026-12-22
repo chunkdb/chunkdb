@@ -33,6 +33,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "test_utils.hpp"
+#include "wait_test_utils.hpp"
 #include "catalog_test_utils.hpp"
 #include "maintenance_pool.hpp"
 
@@ -462,23 +463,13 @@ void TestDropWaitsForRunningCommands() {
     TableCatalog catalog(Config(dir.path()));
     (void)catalog.Create("busy", kTerrainGeometry, {});
     const auto handle = catalog.Find("busy");
-    std::atomic<bool> dropped{false};
-    std::thread dropper;
-    {
-        auto lease = handle->Acquire();
-        assert(lease.has_value());
-        dropper = std::thread([&] {
-            catalog.Drop("busy");
-            dropped.store(true);
-        });
-        // The drop cannot finish while the command holds its lease, and the
-        // store stays usable until the command ends.
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        assert(!dropped.load());
-        lease->store().SetBlockBits(0, 0, "101010101");
-    }
-    dropper.join();
-    assert(dropped.load());
+    auto lease = handle->Acquire();
+    assert(lease.has_value());
+    auto drop = chunkdb::test::RunUntilWaiting(chunkdb::test::WaitPoint::kLeases, [&] { catalog.Drop("busy"); });
+    // The store stays usable until the command ends.
+    lease->store().SetBlockBits(0, 0, "101010101");
+    lease.reset();
+    drop.get();
     assert(!handle->Acquire().has_value());
 }
 
@@ -489,25 +480,13 @@ void TestAcquireDuringDropWaitsThenFails() {
     TableCatalog catalog(Config(dir.path()));
     (void)catalog.Create("busy", kTerrainGeometry, {});
     const auto handle = catalog.Find("busy");
-    std::atomic<int> late_result{-1};  // -1 pending, 0 gone, 1 leased
-    std::thread dropper;
-    std::thread late;
-    {
-        auto lease = handle->Acquire();
-        dropper = std::thread([&] { catalog.Drop("busy"); });
-        // Give the drop time to mark the table busy (it then blocks on this
-        // lease), then start a command.
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        late = std::thread([&] {
-            auto late_lease = handle->Acquire();
-            late_result.store(late_lease.has_value() ? 1 : 0);
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        assert(late_result.load() == -1);
-    }
-    dropper.join();
-    late.join();
-    assert(late_result.load() == 0);
+    auto lease = handle->Acquire();
+    assert(lease.has_value());
+    auto drop = chunkdb::test::RunUntilWaiting(chunkdb::test::WaitPoint::kLeases, [&] { catalog.Drop("busy"); });
+    auto late = chunkdb::test::RunUntilWaiting(chunkdb::test::WaitPoint::kTableBusy, [&] { return handle->Acquire(); });
+    lease.reset();
+    drop.get();
+    assert(!late.get());
 }
 
 // Option changes and drops never leave a table busy: whatever fails, the

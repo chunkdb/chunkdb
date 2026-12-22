@@ -1,4 +1,5 @@
 #include "wal_stream_pool.hpp"
+#include "wait_test_hook.hpp"
 #include "request_storage_timing.hpp"
 
 #include <atomic>
@@ -810,6 +811,9 @@ void ChunkStore::ReserveWalStreamSlot(const std::shared_ptr<RegularChunk>& openi
         ++pool.wal_stream_waiters_;
         {
             const RequestStorageTimer capacity(RequestStoragePhase::kWalStreamWait);
+#ifdef CHUNKDB_FAILPOINTS
+            WaitTestHook::Notify(WaitTestHook::Point::kWalCapacity);
+#endif
             pool.wal_stream_cv_.wait_for(lock, wait);
         }
         --pool.wal_stream_waiters_;

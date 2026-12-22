@@ -887,6 +887,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     add_executable(chunkdb_recover_table_test tests/recover_table_tests.cpp)
     target_link_libraries(chunkdb_recover_table_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_recover_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     chunkdb_add_crash_test(recover_table chunkdb_recover_table_test)
     set_tests_properties(recover_table PROPERTIES TIMEOUT 600)
 
@@ -985,6 +986,9 @@ if(CHUNKDB_BUILD_TESTS)
             $<TARGET_FILE:chunkdb_verify>
     )
     set_tests_properties(store_manifest PROPERTIES TIMEOUT 300)
+    add_test(NAME store_manifest_unreadable_directory
+        COMMAND chunkdb_store_manifest_test --unreadable-directory $<TARGET_FILE:chunkdb_verify>)
+    set_tests_properties(store_manifest_unreadable_directory PROPERTIES LABELS "smoke" SKIP_RETURN_CODE 77)
 
     add_executable(chunkdb_wal_checkpoint_cycle_test tests/wal_checkpoint_cycle_tests.cpp)
     target_link_libraries(chunkdb_wal_checkpoint_cycle_test PRIVATE chunkdb_core)
@@ -1092,19 +1096,21 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME metrics_http COMMAND chunkdb_metrics_http_test)
     set_tests_properties(metrics_http PROPERTIES TIMEOUT 60 LABELS "smoke")
 
-    if(NOT WIN32)
-        add_executable(chunkdb_exporter_test tests/exporter_tests.cpp src/exporter_client.cpp src/chunk_connection.cpp src/metrics_http.cpp
-            src/server_socket.cpp src/server_poller.cpp)
-        target_link_libraries(chunkdb_exporter_test PRIVATE chunkdb_core)
-        target_include_directories(chunkdb_exporter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
-            target_link_libraries(chunkdb_exporter_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-            target_compile_definitions(chunkdb_exporter_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
-        endif()
-        add_dependencies(chunkdb_exporter_test chunkdb_exporter chunkdb_server)
-        add_test(NAME exporter COMMAND chunkdb_exporter_test $<TARGET_FILE:chunkdb_exporter> $<TARGET_FILE:chunkdb_server>)
-        set_tests_properties(exporter PROPERTIES TIMEOUT 300 LABELS "smoke")
+    add_executable(chunkdb_exporter_test tests/exporter_tests.cpp src/exporter_client.cpp src/chunk_connection.cpp src/metrics_http.cpp
+        src/server_socket.cpp src/server_poller.cpp)
+    target_link_libraries(chunkdb_exporter_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_exporter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    set(CHUNKDB_EXPORTER_TESTS exporter)
+    if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
+        target_link_libraries(chunkdb_exporter_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(chunkdb_exporter_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        list(APPEND CHUNKDB_EXPORTER_TESTS exporter_tls server_tls_smoke)
     endif()
+    add_dependencies(chunkdb_exporter_test chunkdb_exporter chunkdb_server)
+    foreach(suite IN LISTS CHUNKDB_EXPORTER_TESTS)
+        add_test(NAME ${suite} COMMAND chunkdb_exporter_test $<TARGET_FILE:chunkdb_exporter> $<TARGET_FILE:chunkdb_server> ${suite})
+        set_tests_properties(${suite} PROPERTIES TIMEOUT 300 LABELS "smoke")
+    endforeach()
 
     if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
         add_executable(chunkdb_server_tls_error_queue_test tests/server_tls_error_queue_tests.cpp
@@ -1189,23 +1195,23 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME server_chunk_model_protocol COMMAND chunkdb_server_chunk_model_protocol_test)
     set_tests_properties(server_chunk_model_protocol PROPERTIES TIMEOUT 120 LABELS "smoke")
 
-    add_executable(chunkdb_server_channel_binding_test
-        tests/server_channel_binding_tests.cpp
-        src/server.cpp src/server_socket.cpp src/server_tls.cpp
-        src/server_poller.cpp
-        src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
-    )
-    target_link_libraries(chunkdb_server_channel_binding_test PRIVATE chunkdb_core)
-    target_include_directories(chunkdb_server_channel_binding_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    if(WIN32)
-        target_link_libraries(chunkdb_server_channel_binding_test PRIVATE ws2_32)
-    endif()
     if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
+        add_executable(chunkdb_server_channel_binding_test
+            tests/server_channel_binding_tests.cpp
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp
+            src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
+        )
+        target_link_libraries(chunkdb_server_channel_binding_test PRIVATE chunkdb_core)
+        target_include_directories(chunkdb_server_channel_binding_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_link_libraries(chunkdb_server_channel_binding_test PRIVATE ws2_32)
+        endif()
         target_link_libraries(chunkdb_server_channel_binding_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
         target_compile_definitions(chunkdb_server_channel_binding_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        add_test(NAME server_channel_binding COMMAND chunkdb_server_channel_binding_test)
+        set_tests_properties(server_channel_binding PROPERTIES TIMEOUT 120 LABELS "smoke")
     endif()
-    add_test(NAME server_channel_binding COMMAND chunkdb_server_channel_binding_test)
-    set_tests_properties(server_channel_binding PROPERTIES TIMEOUT 120 LABELS "smoke")
 
     add_executable(chunkdb_server_migrations_protocol_test
         tests/server_migrations_protocol_tests.cpp
@@ -1594,6 +1600,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_durability_test
         chunkdb_error_test
         chunkdb_expiry_test
+        chunkdb_exporter_test
         chunkdb_expr_test
         chunkdb_feature_activation_records_test
         chunkdb_replication_group_test
@@ -1646,7 +1653,6 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_security_regression_test
         chunkdb_server_backup_protocol_test
         chunkdb_server_bench_test
-        chunkdb_server_channel_binding_test
         chunkdb_server_chunk_model_protocol_test
         chunkdb_server_defaults_test
         chunkdb_server_framing_test
@@ -1711,10 +1717,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_large_world_bench_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
-        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test)
-    endif()
-    if(NOT WIN32)
-        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_exporter_test)
+        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test)
     endif()
     list(SORT CHUNKDB_TEST_TARGETS)
     if(MSVC)
