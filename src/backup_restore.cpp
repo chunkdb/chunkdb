@@ -313,9 +313,8 @@ StoreId RebindRestoredTable(const std::filesystem::path& directory, const Backup
         }
         WriteFeedSlotRecords(directory, *slots);
     }
-    // The verified backup contains every committed image/WAL/slot at
-    // or below this cut. Reservations above it belonged to the old
-    // epoch, so publish its checked successor before the new identity.
+    // Reservations above the cut belonged to the old epoch. Publish the
+    // cut's checked successor before the new identity, even for a partial restore.
     AtomicWrite(directory / "chunkdb.version", SerializeVersionClockRecord(cut.revision + 1U), true, true);
     if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
         const auto log = BuildMaterializedDurabilityCut(new_epoch, geometry.dims(), cut.revision, 2U);
@@ -744,8 +743,7 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
             return table.epoch == entry.epoch;
         });
         if (base != backup.tables.end()) {
-            if (std::any_of(backup.skipped.begin(), backup.skipped.end(),
-                    [&](const auto& chunk) { return chunk.table == base->name; }))
+            if (backup.HasSkippedChunks(base->name))
                 throw std::runtime_error("WAL archive restore requires a complete backup of table '" + base->name + "'");
             if (*entry.revision < base->revision) throw std::runtime_error("archive seal predates backup cut of '" + entry.name + "'");
             plan.source_names.emplace(base->name, entry.name);
@@ -1030,7 +1028,7 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
     if (remaining != 0U) throw std::runtime_error("WAL archive lost a selected time certificate");
     for (auto& entry : plan.seal.tables) {
         const auto& base = base_for(entry.epoch);
-        if (std::any_of(backup.skipped.begin(), backup.skipped.end(), [&](const auto& chunk) { return chunk.table == base.cut.name; }))
+        if (backup.HasSkippedChunks(base.cut.name))
             throw std::runtime_error("WAL archive restore requires a complete backup of table '" + base.cut.name + "'");
         if (!base.cut.name.empty()) plan.source_names.emplace(base.cut.name, entry.name);
         const auto& bound = plan.scan_tables.at(entry.epoch);
@@ -1477,8 +1475,7 @@ void RemoveOwnedRestoreEntry(const std::filesystem::path& path, const RevisionRe
 RevisionRestoreDestination GuardRevisionRestore(const std::filesystem::path& backup, const std::filesystem::path& target,
     BackupTestHook* hook) {
     if (!ReadRevisionRestoreClaim(target)) {
-        RequireBackupTarget(backup, target);
-        const bool was_empty = std::filesystem::exists(target);
+        const bool was_empty = RequireBackupTarget(backup, target);
         EnsureRestoreParent(target.parent_path());
         const auto claim = target.parent_path() / (".chunkdb.restore-claim." + StoreIdHex(NewStoreId()));
         if (!CreateOwnerOnlyDirectory(claim)) throw std::runtime_error("restore claim directory already exists");
@@ -1569,19 +1566,28 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     const std::filesystem::path& archive, const ArchiveRestorePoint& point) {
     const bool revision_restore = point.revision.has_value();
     const bool guarded_restore = revision_restore || point.until_ms.has_value();
+    bool was_empty = false;
     if (guarded_restore) RequireDisjointBackupPaths(source, destination);
-    else RequireBackupTarget(source, destination);
-    if (std::filesystem::is_regular_file(source)) {
-        if (!archive.empty()) throw std::invalid_argument("archive restore requires a directory backup from BACKUP TO");
-        RestoreBackupStream(source, destination);
-        return {};
-    }
+    else was_empty = RequireBackupTarget(source, destination);
 #ifdef _WIN32
-    const auto backup = CanonicalBackupPath(source);
+    const auto input = CanonicalBackupPath(source);
 #else
-    const auto backup = std::filesystem::canonical(source);
+    const auto input = std::filesystem::canonical(source);
 #endif
     const auto target = CanonicalBackupPath(destination);
+    // Keep the original destination decision across stream extraction.
+    const bool stream = std::filesystem::is_regular_file(input);
+    const auto backup = stream ? target.parent_path() / (".chunkdb.backup-input." + StoreIdHex(NewStoreId())) : input;
+    if (stream) {
+        if (!archive.empty()) throw std::invalid_argument("archive restore requires a directory backup from BACKUP TO");
+        EnsureDirectoryPathExists(target.parent_path(), true);
+        if (!CreateOwnerOnlyDirectory(backup)) throw std::runtime_error("backup stream temporary directory already exists");
+    }
+    PrivateRestoreCleanup unpacked{backup, !stream};
+    if (stream) {
+        ExtractBackupStream(input, backup);
+        RequireBackupTarget(backup, target);
+    }
     const auto source_record = ReadBackupRecord(backup);
     if (!archive.empty()) {
         for (const auto& cut : source_record.tables) {
@@ -1733,7 +1739,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
                 if (!relative.empty() && relative.begin()->string() != "..") files.push_back(std::move(relative));
             }
             cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner, {},
-                (archived_directory_features & kFeatureWriteTags) != 0U);
+                (archived_directory_features & kFeatureWriteTags) != 0U, record.HasSkippedChunks(cut.name));
         }
         std::erase_if(record.files, [&](const auto& file) { return !std::filesystem::exists(temporary / file.relative_path); });
         for (auto& file : record.files) file = InspectBackupFile(temporary, file.relative_path);
@@ -1768,11 +1774,10 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
             claim.identity = installed;
             WriteRevisionRestoreClaim(target, claim);
         } else {
-            // The final exclusive rename never overwrites a competing entry.
-            RequireBackupTarget(backup, target);
-            if (std::filesystem::exists(target) && !std::filesystem::remove(target))
-                throw std::runtime_error("restore destination ceased to be empty");
-            ExclusiveMove(temporary, target);
+            // A new destination must still be absent at the rename.
+            const bool still_empty = RequireBackupTarget(backup, target);
+            if (point.hook) point.hook->Run(BackupTestHook::Point::kAfterTargetValidation, {}, 0U);
+            PublishFreshTableRestore(temporary, target, was_empty && still_empty);
             moved = true;
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE");
@@ -1805,8 +1810,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
 }
 } // namespace
 
-void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination) {
-    (void)RestoreBackupImpl(source, destination, {}, {});
+void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination, BackupTestHook* hook) {
+    (void)RestoreBackupImpl(source, destination, {}, {.hook = hook});
 }
 
 std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup, const std::filesystem::path& target,

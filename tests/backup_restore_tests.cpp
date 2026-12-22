@@ -241,6 +241,55 @@ void StrictInventory() {
 }
 void TargetsAndCopies() {
     Fixture fixture;
+    struct CompetingWriter final : BackupTestHook {
+        std::filesystem::path target;
+        bool directory = false;
+        bool published = false;
+        void Run(Point point, std::string_view, std::uint64_t) override {
+            if (point != Point::kAfterTargetValidation) return;
+            if (std::filesystem::exists(target)) assert(std::filesystem::remove(target));
+            if (directory) assert(std::filesystem::create_directory(target));
+            else Save(target, {1U, 2U, 3U});
+            published = true;
+        }
+    } writer;
+    for (const bool empty : {false, true}) {
+        writer.target = fixture.root / (empty ? "initially-empty" : "initially-absent");
+        if (empty) assert(std::filesystem::create_directory(writer.target));
+        writer.published = false;
+        Throws([&] { RestoreBackup(fixture.backup, writer.target, &writer); });
+        assert(writer.published && LoadFile(writer.target) == (Bytes{1U, 2U, 3U}));
+    }
+    writer.target = fixture.root / "competing-directory";
+    writer.directory = true;
+    writer.published = false;
+    Throws([&] { RestoreBackup(fixture.backup, writer.target, &writer); });
+    assert(writer.published && std::filesystem::is_empty(writer.target));
+    const auto stream = OpenBackupStream(fixture.backup, fixture.record, {}, {});
+    Bytes bytes;
+    for (;;) {
+        const auto fragment = stream->Next();
+        bytes.insert(bytes.end(), fragment.bytes.begin(), fragment.bytes.end());
+        if (fragment.last) break;
+    }
+    const auto container = fixture.root / "snapshot.ckstream";
+    Save(container, bytes);
+    writer.target = fixture.root / "stream-target";
+    writer.directory = false;
+    writer.published = false;
+    Throws([&] { RestoreBackup(container, writer.target, &writer); });
+    assert(writer.published && LoadFile(writer.target) == (Bytes{1U, 2U, 3U}));
+    // A destination that appeared while unpacking was never ours to replace,
+    // even if it is still empty at the final check.
+    const auto concurrent = fixture.root / "created-during-unpack";
+    bool created = false;
+    SetDirectorySyncObserverForTests([&](const auto& directory) {
+        if (!created && directory.filename().string().starts_with(".chunkdb.backup-input."))
+            created = std::filesystem::create_directory(concurrent);
+    });
+    Throws([&] { RestoreBackup(container, concurrent); });
+    SetDirectorySyncObserverForTests({});
+    assert(created && std::filesystem::is_empty(concurrent));
     const auto occupied = fixture.root / "occupied"; Save(occupied / "keep", {4U});
     Throws([&] { RestoreBackup(fixture.backup, occupied); }); assert(LoadFile(occupied / "keep") == Bytes{4U});
     Throws([&] { RestoreBackup(fixture.backup, fixture.backup / "child"); });

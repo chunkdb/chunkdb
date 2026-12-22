@@ -235,10 +235,12 @@ namespace {
 template <typename Visit>
 WalStreamInfo InspectWalStreamImpl(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void()>& read_checkpoint, const Visit& visit) {
+    const std::function<void()>& read_checkpoint, const Visit& visit,
+    const std::function<void(std::span<const std::uint8_t>)>& checked_bytes = {}) {
     StreamSource source(input, measured_bytes, geometry.dims(), read_checkpoint);
     const auto& header = source.Header();
     ValidateWalHeader(header, coord, table_id, features, geometry.dims());
+    if (checked_bytes) checked_bytes(header);
     features = UnionFeatures(features,
         {.incompat = ReadLe32(header, 16U), .ro_compat = ReadLe32(header, 20U), .compat = ReadLe32(header, 24U)});
     WalStreamInfo result;
@@ -248,6 +250,7 @@ WalStreamInfo InspectWalStreamImpl(std::istream& input, std::uint64_t measured_b
         if (info.revision <= result.last) throw std::runtime_error("archive WAL revisions do not increase");
         if (result.first == 0U) { result.first = info.revision; result.first_schema = info.schema_version; }
         result.last = info.revision;
+        if (checked_bytes) checked_bytes(window.bytes);
         visit(info, window.bytes);
         position += window.bytes.size();
     }
@@ -257,9 +260,10 @@ WalStreamInfo InspectWalStreamImpl(std::istream& input, std::uint64_t measured_b
 
 WalStreamInfo InspectWalStream(std::istream& input, std::uint64_t measured_bytes,
     const Geometry& geometry, const ChunkCoord& coord, const StoreId& table_id, FeatureFlags features,
-    const std::function<void()>& read_checkpoint) {
+    const std::function<void()>& read_checkpoint,
+    const std::function<void(std::span<const std::uint8_t>)>& checked_bytes) {
     return InspectWalStreamImpl(input, measured_bytes, geometry, coord, table_id, features, read_checkpoint,
-        [](const FeedFrameInfo&, std::span<const std::uint8_t>) {});
+        [](const FeedFrameInfo&, std::span<const std::uint8_t>) {}, checked_bytes);
 }
 
 WalStreamInfo VisitWalStream(std::istream& input, std::uint64_t measured_bytes,

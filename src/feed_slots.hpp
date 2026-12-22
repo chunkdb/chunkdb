@@ -139,8 +139,9 @@ class FeedSlots {
     void Retain();
     // Hard-links each archived segment and its base descriptor not staged
     // yet into `directory` and syncs it; the segments then count as staged.
-    // Returns how many segments it staged.
-    std::size_t StageForArchive(const std::filesystem::path& directory);
+    // Returns how many segments it staged. `before_links` runs before the
+    // first link, once `directory` exists.
+    std::size_t StageForArchive(const std::filesystem::path& directory, const std::function<void()>& before_links);
 
   private:
     friend class Table;

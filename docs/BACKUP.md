@@ -58,6 +58,7 @@ Verification checks inventory, checksums, table cuts, and storage integrity with
 The backup includes both column domains, coordinate-index boundaries, retained tombstones, and their deletion floors.
 The restored table rebuilds present-block counts from the backed-up images and WAL. The per-chunk count files are derived from that state and are omitted from the backup.
 Restore needs an absent or empty destination that does not overlap its source.
+If another process creates a file at the destination during restore, publication fails and the file stays in place.
 Stop any server intended to use that destination first.
 A server started without `--read-only` refuses a backup directory.
 
@@ -245,7 +246,7 @@ BACKUP TO 'without-damage' SKIP DAMAGED
 ```
 
 The reply's `skipped` list and the backup's completion record name each chunk left out; `chunkdb_verify` reports each as warning `backup_chunk_skipped`.
-An ordinary restore of that backup has no data for those chunks. Rebuild consumer state for each table with skipped chunks after restoring it.
+Rebuild consumer state for each restored table with skipped chunks. A watch with or without a slot receives `resync` for an AFTER position from that table's parent epoch, even at the exact backup cut. Tables with no skipped chunks follow the usual resume rules.
 
 A damaged chunk can keep the server from starting.
 Stop the server and set the chunk aside:
