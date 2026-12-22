@@ -223,9 +223,9 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     std::vector<TrackedStatement> statements_;
     std::vector<TrackedStatement> incoming_statements_;
     std::vector<std::shared_ptr<ServerConnection>> clients_returned_;
-    // This thread only: connections that PumpCredits granted credit, and
+    // This thread only: connections whose credit wait ended or expired, and
     // those CheckStatements answered without returning them, to be served.
-    std::vector<std::shared_ptr<ServerConnection>> granted_, touched_;
+    std::vector<std::shared_ptr<ServerConnection>> credit_ready_, touched_;
     // During the cut a worker owns the connection, and IdleIo only checks for
     // peer input. On success the same poller registration goes to the stream.
     std::vector<std::shared_ptr<BackupInput>> incoming_backup_inputs_;

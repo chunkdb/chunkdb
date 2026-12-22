@@ -13,6 +13,7 @@
 #include <iostream>
 #include <latch>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -26,7 +27,9 @@
 #endif
 
 #include "chunkdb/engine.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "change_feed.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_protocol.hpp"
@@ -936,6 +939,42 @@ void CheckpointNoSpace(DurabilityMode mode) {
     assert(f.Run("GET BLOCK 1 0 FROM t") == "*1\r\n:2\r\n");
 }
 
+// One WAL frame reaches the hard bound. Losing the failure log line and the
+// saved diagnostic to failed allocations must leave the next write's
+// disk-full reply and the acknowledged revision intact.
+void CheckpointNoSpaceWithoutDiagnostic() {
+    Fixture f;
+    f.config.background_relaxed_checkpoints = true;
+    f.config.default_options.checkpoint_wal_bytes = 1U;
+    f.Open();
+    assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4") == "+OK\r\n");
+    const auto lease = f.catalog->Require("t")->Acquire();
+    assert(lease);
+    auto& store = lease->store();
+    {
+        constexpr const char* allocation = "CHUNKDB_FAILPOINT_CHECKPOINT_ERROR_ALLOC_FAIL_ONCE";
+        txn_test::ScopedEnv full("CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE", "1");
+        txn_test::ScopedEnv fail_capture(allocation, "1");
+        bool log_failed = false;
+        SetLogSinkForTests([&](const std::string& line) {
+            if (line.find(" image_committed=") == std::string::npos) return;
+            log_failed = true;
+            throw std::bad_alloc();
+        });
+        Expect(f.Run("SET BLOCK 0 0 IN t n=1"), ":");
+        BackupTestAccess::WaitForMaintenance(store);
+        ResetLogSinkForTests();
+        assert(log_failed);
+        const char* left = std::getenv(allocation);
+        assert(left == nullptr || left[0] == '\0');
+    }
+    const auto version = store.GetChunkVersion(0, 0);
+    Expect(f.Run("SET BLOCK 0 0 IN t n=2"), "-ERR DISK_FULL reason=disk_full ");
+    BackupTestAccess::WaitForMaintenance(store);
+    assert(store.GetChunkVersion(0, 0) == version);
+    assert(f.Run("GET BLOCK 0 0 FROM t") == "*1\r\n:1\r\n");
+}
+
 // An append failure before COMMIT's decision leaves both chunks unchanged
 // and permits another write after the rollback completes.
 void TxnCommitAppendFailure(DurabilityMode mode, const char* failpoint, std::string_view reply) {
@@ -993,6 +1032,7 @@ int main() {
     IncompleteDiskScanKeepsRefusal();
     SharedLogBytesCountAgainstTableLimit();
     BarrierFailureBeforePauseKeepsAcknowledgedWrite();
+    CheckpointNoSpaceWithoutDiagnostic();
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint}) {
         WalAppendNoSpace(mode);
         CheckpointNoSpace(mode);

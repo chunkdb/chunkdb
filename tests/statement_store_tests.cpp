@@ -1002,6 +1002,20 @@ void ChunkModelStatementsStop() {
         stops([&] { (void)store.GetBlockWithVersion3DAt(*snapshot, 0, 0, 0); });
         resident->mutex.unlock();
         assert(store.GetBlockBits3D(0, 0, 0) == "1000");
+        // A later delete removed this cached coordinate from the population
+        // index. The snapshot reader must wait for the writer before looking up history.
+        store.UnsetBlock3D(0, 0, 0);
+        const auto completed = store.CompletedRevision();
+        assert(completed && *completed >= snapshot->version());
+        assert(store.PopulatedChunkCount() == 0U);
+        resident->mutex.lock();
+        stops([&] {
+            (void)store.VisitChunkArea({.dims = 3U}, {}, 1U,
+                [](const ChunkCoord&, std::optional<ChunkRangeEntry>&&, bool) { return true; }, true, snapshot.get());
+        });
+        resident->mutex.unlock();
+        assert(store.ReadChunkRange3DAt(*snapshot, 0, 0, 0, 0, 0, 0).size() == 1U);
+        store.SetBlockBits3D(0, 0, 0, "1000");
         StatementControl control(StatementControl::Clock::now(), 0U);
         StartStopped(control);
         ScopedStatementControl scope(&control);

@@ -11,7 +11,7 @@ Temporary files use `<target>.tmp.<pid>.<thread>.<clock>.<sequence>` names; writ
 It checks the owner scopes of a `commit_groups` catalog and its tables before replaying chunks.
 For `chunkdb.replication.pending`, it checks the decision's checksum, directory identity, owning feature bit, agreement with any published membership, and the sealed genesis cut. A valid decision and matching cut yield `replication_recovery_pending`. Invalid evidence yields `replication_pending_invalid`.
 For a quiescent marked standalone table, it checks the [shared durability log](shared-durability-log.md) and replays the merged native WAL and redo view in memory without repairing either file.
-For a managed directory, it checks the [directory log, genesis inventory, and applied position](replication-membership.md#managed-directory-log). Valid committed catalog entries awaiting replay or an outstanding apply decision yield `replication_apply_pending`. Failure to verify the log or its associated records yields `replication_log_invalid`.
+For a managed directory, it checks the [directory log, inventory and applied position](replication-membership.md#managed-directory-log). Committed entries awaiting replay or an outstanding apply decision yield `replication_apply_pending`. Failure to verify the log or its associated records yields `replication_log_invalid`. During a guarded switch it checks the guard and both sides of the pending moves and reports `replication_install_pending` or `replication_install_invalid`. Complete recovery before checking the resulting directory as a whole.
 Its exit status is 0 without warnings/errors, 1 with warnings/errors, and 2 for invalid arguments or an unreadable target.
 
 Findings carry stable codes and relative paths.
