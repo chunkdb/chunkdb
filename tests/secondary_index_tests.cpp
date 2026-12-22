@@ -903,7 +903,7 @@ struct TableFixture {
 
     explicit TableFixture(const CatalogConfig& config)
         : catalog(std::make_shared<TableCatalog>(config)),
-          engine(EngineConfig{.require_auth = false}, catalog) {
+          engine(EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog) {
         assert(engine.Execute(session, "HELLO 3 WITH block_value_lookup=true\r\n").starts_with("%"));
         if ((ReadDataDirManifest(config.data_dir)->features.incompat & kFeatureSecondaryIndexes) == 0U)
             assert(Run("ENABLE FEATURE 'secondary_indexes'") == "+OK\r\n");
