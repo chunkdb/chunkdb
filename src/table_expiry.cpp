@@ -204,10 +204,14 @@ void TableCatalog::StopExpiryTicker() noexcept {
     expiry_ticker_.join();
 }
 
+void ExpiryTestAccess::QueueSweep(Table& table, const std::shared_ptr<MaintenancePool>& pool) {
+    table.RequestExpiry(pool, {}, /*now=*/true);
+}
+
 void ExpiryTestAccess::RunSweep(TableCatalog& catalog, std::string_view name) {
     const auto table = catalog.Find(name);
     if (!table) throw TableNotFoundError("no table " + std::string(name));
-    table->RequestExpiry(catalog.resources_->MaintenanceWorkers(), catalog.config_.expiry_interval, /*now=*/true);
+    QueueSweep(*table, catalog.resources_->MaintenanceWorkers());
     std::shared_ptr<MaintenancePool> pool;
     std::shared_ptr<MaintenanceTask> task;
     {

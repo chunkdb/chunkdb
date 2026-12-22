@@ -1,4 +1,5 @@
 #include "wal_writer.hpp"
+#include "request_storage_timing.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -529,6 +530,8 @@ void ChunkStore::FlushWalBatch(
     if (chunk->wal_batch.empty()) {
         return;
     }
+    const RequestStorageTimer wal_timing(RequestStoragePhase::kWalDrain);
+    const ScopedIoPhaseTimer timing(measure_io_phases_ ? &stats_wal_batch_flush_us_ : nullptr);
     if (mode == WalFlushMode::kLive || mode == WalFlushMode::kOrdinary || mode == WalFlushMode::kConditional)
         ThrowIfDurabilityPoisoned();
     if (mode == WalFlushMode::kEviction &&
@@ -595,7 +598,10 @@ void ChunkStore::FlushWalBatch(
             output = chunk->wal_append_stream.get();
         }
         batch_write_started = true;
-        AppendWalRecords(*output, wal_path, chunk->wal_batch, kind);
+        {
+            const ScopedIoPhaseTimer append_timing(measure_io_phases_ ? &stats_wal_batch_append_us_ : nullptr);
+            AppendWalRecords(*output, wal_path, chunk->wal_batch, kind);
+        }
 
         // A new WAL's directory's own entry, or bytes written without a
         // sync, are not known durable.

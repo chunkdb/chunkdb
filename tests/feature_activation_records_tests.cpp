@@ -19,6 +19,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
+#include "process_lock.hpp"
 #include "shared_durability_log.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
@@ -459,6 +460,7 @@ void SharedDurabilityActivation(const std::string& executable) {
         test::ScopedTempDir dir("chunkdb-shared-log-feature");
         CatalogConfig config;
         config.data_dir = dir.path();
+        config.shared_durability_log_for_new_tables = false;
         const GeometryConfig geometry{1U, 1U, 2U, 2U, 8U};
         TableOptions synced;
         synced.durability_mode = DurabilityMode::kFsyncWal;
@@ -548,7 +550,7 @@ void SharedDurabilityPreparationAndDecisionSync(bool obstruct_preparation) {
             Save(obstruction, {1U});
             Reject([&] { (void)catalog.EnableFeature("shared_durability_log"); }, kSharedDurabilityDirectory);
             assert(!std::filesystem::exists(decision));
-            assert(std::filesystem::exists(alpha / kSharedDurabilityDirectory / kSharedDurabilitySegment));
+            assert(!std::filesystem::exists(alpha / kSharedDurabilityDirectory));
             assert((ReadStoreManifest(alpha)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
             assert((ReadStoreManifest(beta)->features.incompat & kFeatureSharedDurabilityLog) == 0U);
             assert(std::filesystem::remove(obstruction));
@@ -589,6 +591,44 @@ void SharedDurabilityPreparationAndDecisionSync(bool obstruct_preparation) {
         assert((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
         assert(lease->store().GetBlockBits(0, 0) == "10101010");
     }
+}
+
+void PendingSharedDurabilityRefusesDirectOpenOfUngroupedTable() {
+    test::ScopedTempDir dir("chunkdb-shared-log-ungrouped-pending");
+    auto journal = Seed(dir.path());
+    journal.feature = kFeatureSharedDurabilityLog;
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.shared_durability_segment_bytes = kMinSharedDurabilitySegmentBytes;
+    {
+        TableCatalog catalog(config);
+        TableOptionsUpdate update;
+        update.durability_mode = DurabilityMode::kFsyncWal;
+        catalog.SetOptions("alpha", update);
+    }
+    const auto alpha = dir.path() / "tables" / "alpha";
+    const auto manifest = ReadStoreManifest(alpha);
+    assert(manifest && !manifest->commit_owner);
+    assert((manifest->features.incompat & (kFeatureCommitGroups | kFeatureSharedDurabilityLog)) == 0U);
+    {
+        const ProcessLock lock(dir.path());
+        WriteFeatureActivationJournal(dir.path(), journal, nullptr, config.shared_durability_segment_bytes);
+    }
+    const auto segment = alpha / kSharedDurabilityDirectory / kSharedDurabilitySegment;
+    assert(std::filesystem::file_size(segment) == config.shared_durability_segment_bytes);
+
+    StoreConfig standalone;
+    standalone.data_dir = alpha;
+    standalone.geometry_fields = 0U;
+    standalone.durability_mode = DurabilityMode::kFsyncWal;
+    Reject([&] { ChunkStore store(standalone); }, "shared durability feature activation recovery requires a catalog writer open");
+    assert(std::filesystem::file_size(segment) == config.shared_durability_segment_bytes);
+    assert(ReadFeatureActivationJournal(dir.path()) == std::optional{journal});
+
+    TableCatalog recovered(config);
+    assert(!ReadFeatureActivationJournal(dir.path()));
+    assert((recovered.Require("alpha")->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) != 0U);
+    assert((recovered.Require("beta")->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) == 0U);
 }
 
 void BootstrapCrashRecovery(const std::string& executable) {
@@ -730,4 +770,5 @@ int main(int argc, char** argv) {
     SharedDurabilityActivation(argv[0]);
     SharedDurabilityPreparationAndDecisionSync(false);
     SharedDurabilityPreparationAndDecisionSync(true);
+    PendingSharedDurabilityRefusesDirectOpenOfUngroupedTable();
 }

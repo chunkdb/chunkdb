@@ -174,6 +174,8 @@ Calibrate the same binary at the start of each window and retain every raw sampl
 
 Select `--profiles fsync-wal-world-shared` on both commands to check shared durability regressions. The comparator opts into shared durability for the control and both compared builds and checks the reported path. Use `fsync-wal-world` to measure the improvement over native WAL. That profile uses native WAL for the control and before runs and opts into shared durability after. It requires at least four changed writes per sync, twice the median paired throughput and p99 at or below the baseline median. The achievable improvement depends on the storage device's flush cost. [Calibration and paired commands](docs/design/WAL_FLUSH_SHARING.md#remeasurement)
 
+Run the [relaxed world latency budget](bench/README.md#relaxed-world-latency-budget) on the paired benchmark machine for changes to storage on the request path. It checks each candidate run's maximum so rare stalls also fail the gate.
+
 Baseline (2026-10-07, Apple M1 Pro, macOS 27.0, APFS, Release; [summary](bench/artifacts/manual-runs/budgets-20261007-macos-summary.txt)), medians of 15 runs:
 
 | Profile | `world` req/s (p99 ms) | `canvas` req/s (p99 ms) | `simulation` req/s (p99 ms) |
@@ -231,7 +233,7 @@ Watches beyond 64 raise the spawned server's watch limit; an external server nee
 
 ### Single-subscriber lag
 
-Run `world` with 16 clients and workers and pipeline depth 1. The relaxed profile uses one ordinary watch with a 5 ms p50 and 20 ms p99 budget from request send to push receipt. The fsync-wal profile uses one durable slot watch with a p50 budget under 10 ms. The lag check saves the tagged watched and unwatched JSON reports. Both profiles require an absolute requests/s floor, at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. The reports include end lag in revisions and watch CPU time. The ordinary watch also reports commit-to-receipt diagnostics.
+Run `world` with 16 clients and workers and pipeline depth 1. The relaxed profile uses one ordinary watch with a 5 ms p50 and 20 ms p99 budget from request send to push receipt. The fsync-wal profile uses one durable slot watch on a native WAL table with a p50 budget under 10 ms. The lag check saves the tagged watched and unwatched JSON reports. Both profiles require an absolute requests/s floor, at least 85% of the matched unwatched rate, zero resyncs, a matching push for every committed revision and less than one second of catch-up. The reports include end lag in revisions and watch CPU time. The ordinary watch also reports commit-to-receipt diagnostics.
 
 Pass the benchmark binary, durability profile, minimum requests/s, and output prefix in that order. Calibrate the minimum rate per machine and profile from repeated baseline runs, then keep it fixed for the paired comparison. The lag targets in milliseconds apply independently of the machine's rate floor.
 

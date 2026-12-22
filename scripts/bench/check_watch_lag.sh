@@ -19,6 +19,8 @@ esac
 args=(--server-mode spawn --port 0 --tests world --keyspace 2048 --clients 16
       --server-workers 16 --pipeline 1 --durability-mode "$profile" --requests "$requests"
       --track-write-delivery --system-stats --report-cpu --output json)
+# The slot budget covers the 5 ms frontier interval of native WAL tables.
+if [[ "$profile" == fsync-wal ]]; then args+=(--no-shared-durability-log); fi
 "$bench" "${args[@]}" > "$out.control.json"
 "$bench" "${args[@]}" --watch "$watch" --watch-delivery measure > "$out.watch.json"
 

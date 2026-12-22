@@ -464,14 +464,15 @@ void DropGrantPreparationAllocationFailure() {
     assert(catalog.Fences().empty() && catalog.Require("t")->store_id() == source.epoch);
 }
 
-void RefusedDropDiscardsJournalAndKeepsDurabilityFence() {
-    Source source(DurabilityMode::kFsyncWal);
+void RefusedDropDiscardsJournalAndKeepsDurabilityFence(bool shared_log) {
+    Source source(DurabilityMode::kFsyncWal, true, shared_log);
     TableCatalog catalog(source.Config());
     const auto users = OpenUsers(source.data);
     users->Grant("admin", "t", Right::kWrite);
     {
         auto lease = catalog.Require("t")->Acquire();
-        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
+        txn_test::ScopedEnv fail(shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" :
+            "CHUNKDB_FAILPOINT_WAL_BATCH_FSYNC_EIO_ONCE", "1");
         Throws([&] { lease->store().SetBlockBits(8, 0, "00000010"); });
     }
     {
@@ -920,6 +921,27 @@ void ReopenedLiveWatchAtCeiling(DurabilityMode mode, bool exhausted) {
     assert(!resumed->Next());
     assert(LoadFile(clock_path) == clock);
     assert(!std::filesystem::exists(table_dir / "chunkdb.feed-recovery"));
+}
+
+void PrimedOpenKeepsTheCrashedCeiling() {
+    test::ScopedTempDir dir("chunkdb-watch-cut-primed-open");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.default_options.durability_mode = DurabilityMode::kRelaxed;
+    config.prime_relaxed_clock = true;
+    {
+        TableCatalog catalog(config);
+        const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
+        table->Acquire()->store().SetBlockBits(0, 0, "00000011");
+    }
+    const auto table_dir = dir.path() / "tables/t";
+    const auto clock_path = table_dir / "chunkdb.version";
+    const auto crashed = LoadFile(clock_path);
+    AtomicWrite(table_dir / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(3U), true, true);
+    TableCatalog recovered(config);
+    // Opening reserves a new range. The cut covers only the crashed session.
+    assert(LoadFile(clock_path) != crashed);
+    assert(LoadFile(table_dir / "chunkdb.feed-recovery") == crashed);
 }
 
 void FailedCloseSyncRequiresLiveWatchResync() {
@@ -1569,6 +1591,7 @@ int main() {
     ExhaustedNameFloor();
     ReopenedLiveWatchAtCeiling(DurabilityMode::kRelaxed, false);
     ReopenedLiveWatchAtCeiling(DurabilityMode::kFsyncWal, true);
+    PrimedOpenKeepsTheCrashedCeiling();
     FailedCloseSyncRequiresLiveWatchResync();
     RefusesNameMoveAfterEarlyExtension();
     SwapRefusesStaleVersions();
@@ -1586,7 +1609,8 @@ int main() {
     RenameGrantJournalOnNameFloorFailure();
     SharedWriterRefusesGrantJournal();
     DropGrantPreparationAllocationFailure();
-    RefusedDropDiscardsJournalAndKeepsDurabilityFence();
+    RefusedDropDiscardsJournalAndKeepsDurabilityFence(false);
+    RefusedDropDiscardsJournalAndKeepsDurabilityFence(true);
     RefusesShardRedirectedAfterInventoryWalk();
     std::cout << "restore table tests passed\n";
 }

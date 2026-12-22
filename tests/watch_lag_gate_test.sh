@@ -12,21 +12,24 @@ watch=
 tagged=false
 mode=
 requests=
+native=false
 while (($#)); do
     case "$1" in
         --watch) watch=$2; shift ;;
         --durability-mode) mode=$2; shift ;;
         --requests) requests=$2; shift ;;
         --track-write-delivery) tagged=true ;;
+        --no-shared-durability-log) native=true ;;
     esac
     shift
 done
 "$tagged"
 [[ "$mode" == "$WATCH_LAG_PROFILE" ]]
 case "$mode" in
-    relaxed) [[ "$requests" == 200000 ]]; expected_watch=default:1; slot=false; control_rate=120000; rate=106000 ;;
-    fsync-wal) [[ "$requests" == 5000 ]]; expected_watch=default:1:slots; slot=true; control_rate=8000; rate=7500 ;;
+    relaxed) [[ "$requests" == 200000 ]]; expected_watch=default:1; slot=false; expected_native=false; control_rate=120000; rate=106000 ;;
+    fsync-wal) [[ "$requests" == 5000 ]]; expected_watch=default:1:slots; slot=true; expected_native=true; control_rate=8000; rate=7500 ;;
 esac
+[[ "$native" == "$expected_native" ]]
 if [[ -z "$watch" ]]; then
     case "$WATCH_LAG_CASE" in
         low) control_rate=40000 ;;

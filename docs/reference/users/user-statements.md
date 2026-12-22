@@ -29,6 +29,7 @@ LIMIT requires MANAGES USERS and accepts either setting once, in either order.
 Both limits default to zero, which disables them. `max_connections` is an unsigned 64-bit integer and `statements_per_sec` is at most 65536.
 Lowering `max_connections` leaves existing connections open and refuses new logins until their count falls below the limit.
 A rolling one-second statement window retains unexpired admissions when a rate limit is lowered.
+The server allocates statement history as a user spends credits. If it cannot grow that history, the statement receives `BUSY reason=user_admission_memory` before execution and uses no credit.
 CANCEL, KILL and ROLLBACK remain available when the statement limit is reached.
 Limit refusals return `RATE_LIMITED` with `reason=max_connections` for login or `reason=statements_per_sec` for statements, and `retry_after_ms`. A statement refused at admission leaves its transaction unchanged.
 Dropping and recreating a user does not transfer the old user's authenticated sessions to the new identity.

@@ -7,15 +7,22 @@
 #include <system_error>
 #include <utility>
 
+#include "backup.hpp"
 #include "checkpoint.hpp"
+#include "chunk_check.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "feed_slot_records.hpp"
+#include "feed_slots.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
+#include "shared_durability_log.hpp"
 #include "shared_file_input.hpp"
+#include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
 #include "txn_history.hpp"
+#include "wal_replay.hpp"
 
 namespace chunkdb {
 namespace {
@@ -59,8 +66,12 @@ std::vector<CutName> CutNames(const std::filesystem::path& root) {
             it != std::filesystem::recursive_directory_iterator(); ++it) {
         const auto relative = it->path().lexically_relative(root);
         const auto type = it->symlink_status().type();
-        if (relative.filename() == ".chunkdb.durability" && relative.parent_path().parent_path() == "tables")
-            BadCut("managed replication requires native WAL tables without shared_durability_log", it->path());
+        if (relative.parent_path().parent_path() == "tables") {
+            if (relative.filename() == kNativeWalConversionFileName)
+                BadCut("native WAL conversion is pending; rerun with --convert-shared-durability-log", it->path());
+            if (relative.filename() == kSharedDurabilityDirectory)
+                BadCut("managed replication requires native WAL tables without shared_durability_log; use --convert-shared-durability-log", it->path());
+        }
         if (Excluded(relative)) {
             it.disable_recursion_pending();
             continue;
@@ -171,7 +182,158 @@ crypto::Sha256Digest HashGenesis(const std::filesystem::path& root, std::span<co
     return hash.Finish();
 }
 
+void ConvertFeedArchive(const std::filesystem::path& table, const Geometry& geometry, const StoreManifest& manifest) {
+    const auto directory = table / kFeedArchiveDirName;
+    if (std::filesystem::symlink_status(directory).type() == std::filesystem::file_type::not_found) return;
+    RequirePlainPath(directory, true);
+    std::vector<std::filesystem::path> archives;
+    for (const auto& file : std::filesystem::directory_iterator(directory))
+        if (file.path().extension() == ".wal") archives.push_back(file.path());
+    for (const auto& path : archives) {
+        RequirePlainPath(path);
+        const auto name = ParseFeedArchiveWalName(path.filename().string(), geometry.dims());
+        if (!name) BadCut("invalid feed archive WAL name", path);
+        const auto [coord, first, last] = *name;
+        (void)CleanupAtomicTmpArtifacts(path, /*exclusively_owned=*/true);
+        const ChunkFileContext context{geometry.dims(), manifest.store_id, coord, manifest.features};
+        std::vector<WalFrameBoundary> boundaries;
+        bool marked_frame = false;
+        bool marked_header = false;
+        std::uint64_t size = 0U;
+        {
+            SharedFileInput input(path);
+            size = input.Size();
+            auto end = ChunkWalHeaderBytes(geometry.dims());
+            const auto info = VisitWalStream(input, size, geometry, coord, manifest.store_id, manifest.features,
+                [&](const FeedFrameInfo& frame, std::span<const std::uint8_t> bytes) {
+                    end += bytes.size();
+                    boundaries.push_back({frame.revision, end});
+                    marked_frame |= (bytes[20U] & kWalFrameSharedDurability) != 0U;
+                });
+            if (end != size || info.first != first || info.last != last)
+                BadCut("feed archive WAL has an incomplete or mismatched revision range", path);
+            std::vector<std::uint8_t> header(ChunkWalHeaderBytes(geometry.dims()));
+            input.Reposition(0U);
+            if (input.ReadSome(header) != header.size()) BadCut("feed archive WAL header was shortened", path);
+            marked_header = (ParseChunkWalHeader(header, context).incompat & kFeatureSharedDurabilityLog) != 0U;
+        }
+        if (marked_header || marked_frame) {
+            AtomicWriteStream(path, [&](const AtomicFileSink& sink) {
+                SharedFileHandle input(path);
+                CopyNativeWal(input, size, context, boundaries, sink);
+            }, true, true, nullptr, nullptr, false);
+        } else {
+            // A prior attempt may have replaced this name just before a crash.
+            SyncFilePath(path);
+        }
+    }
+    SyncDirectoryPath(directory);
+    SyncDirectoryPath(table);
+}
+
 }  // namespace
+
+void ReplicationGenesis::ConvertSharedLogs(const std::filesystem::path& root, const ProcessLock& writer) {
+    const auto owner = CommitOwnerBootstrap::AdmitDirectory(root, AccessMode::kReadWrite);
+    const auto tables = root / "tables";
+    RequirePlainPath(tables, true);
+    std::vector<std::filesystem::path> paths;
+    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
+        if (!IsValidTableName(entry.path().filename().string()) ||
+            entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        RequirePlainPath(entry.path(), true);
+        paths.push_back(entry.path());
+    }
+    std::ranges::sort(paths);
+    for (const auto& path : paths) {
+        const auto manifest = ReadStoreManifest(path);
+        if (!manifest) BadCut("table manifest is missing", path);
+        const auto pending = path / kNativeWalConversionFileName;
+        const auto decision = ReadOptionalRegularFile(pending, kStoreManifestMaxSize, "native WAL conversion decision");
+        const bool marked = (manifest->features.incompat & kFeatureSharedDurabilityLog) != 0U;
+        if (!marked && !decision) {
+            RemoveSharedDurabilityPreparation(path, manifest->store_id, manifest->geometry.dims);
+            continue;
+        }
+        auto native = *manifest;
+        native.features.incompat &= ~kFeatureSharedDurabilityLog;
+        const auto replacement = SerializeStoreManifest(native);
+        if (decision && *decision != replacement) BadCut("native WAL conversion decision does not match table manifest", pending);
+        if (manifest->schema.pending) BadCut("finish pending table schema recovery before conversion", path);
+        (void)CleanupAtomicTmpArtifacts(pending, /*exclusively_owned=*/true);
+        if (!decision) {
+            const auto options = DecodeTableOptions(manifest->options);
+            {
+                StoreConfig config;
+                config.data_dir = path;
+                config.geometry_fields = 0U;
+                config.durability_mode = options.durability_mode;
+                config.checkpoint_update_interval = options.checkpoint_update_interval;
+                config.checkpoint_wal_bytes = options.checkpoint_wal_bytes;
+                config.wal_group_commit_updates = options.wal_group_commit_updates;
+                config.checkpoint_compression = options.checkpoint_compression;
+                config.var_max_chunk_bytes = options.var_max_chunk_bytes;
+                config.slot_max_bytes = options.slot_max_bytes.value_or(config.slot_max_bytes);
+                config.acquire_process_lock = false;
+                config.bootstrap_process_lock = &writer;
+                if (owner) config.commit_owner_context = owner->ForTable(path.filename().string());
+                ChunkStore store(config);
+                store.feed_slots_->Stop();
+                store.StopMaintenanceThread();
+                store.WalBarrier();
+                const auto& geometry = store.geometry();
+                for (const auto& coord : ChunkFileCoordinates(path, geometry, [] {})) {
+                    const auto wal = ChunkWalPath(path, geometry, coord);
+                    const auto image = ChunkDataPath(path, geometry, coord);
+                    RequireNoPathLinks(path, wal.lexically_relative(path));
+                    RequireNoPathLinks(path, image.lexically_relative(path));
+                    // The persisted image may predate the current schema and
+                    // the WAL may still be needed for retained feed history.
+                    const auto chunk = store.GetOrLoadRegularChunk(coord);
+                    std::unique_lock lock(chunk->mutex);
+                    store.AwaitChunkFilesLocked(lock, *chunk);
+                    if (!store.CheckpointChunk(coord, chunk)) BadCut("could not checkpoint chunk during conversion", image);
+                    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_CHECKPOINT_ONCE");
+                }
+                store.WalBarrier();
+                ConvertFeedArchive(path, geometry, *manifest);
+            }
+            const auto snapshot = path / "chunkdb.snapshot";
+            const auto generation = StableSnapshotGeneration(snapshot, /*record_required=*/true);
+            if (!generation || (generation->first & 1U) != 0U) BadCut("could not close the converted table snapshot", snapshot);
+            SyncFilePath(snapshot);
+            SyncDirectoryPath(path);
+            const auto current = ReadStoreManifest(path);
+            if (!current || SerializeStoreManifest(*current) != SerializeStoreManifest(*manifest))
+                BadCut("table manifest changed during conversion preparation", path);
+        }
+        const Geometry geometry(manifest->geometry, manifest->schema, *manifest->chunk_schema);
+        for (const auto& coord : ChunkFileCoordinates(path, geometry, [] {})) {
+            const auto wal = ChunkWalPath(path, geometry, coord);
+            if (std::filesystem::symlink_status(wal).type() != std::filesystem::file_type::not_found)
+                BadCut("conversion requires every live WAL to be checkpointed", wal);
+        }
+        if (!decision) {
+            // Only a closed store with durable native files can authorize
+            // removing the log. Keep the decision until that removal is durable.
+            AtomicWrite(pending, replacement, true, true);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_DECISION_ONCE");
+        }
+        SyncFilePath(pending);
+        SyncDirectoryPath(path);
+        const auto manifest_path = StoreManifestPath(path);
+        (void)CleanupAtomicTmpArtifacts(manifest_path, /*exclusively_owned=*/true);
+        if (marked)
+            AtomicWrite(manifest_path, replacement, true, true, nullptr, nullptr, false, {},
+                "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_MANIFEST_RENAME_ONCE");
+        SyncFilePath(manifest_path);
+        SyncDirectoryPath(path);
+        RetireConvertedSharedDurabilityLog(path);
+        SyncDirectoryPath(path);
+        std::filesystem::remove(pending);
+        SyncDirectoryPath(path);
+    }
+}
 
 crypto::Sha256Digest ReplicationGenesis::Digest(const std::filesystem::path& root,
     const DataDirManifest& manifest, bool sync) {

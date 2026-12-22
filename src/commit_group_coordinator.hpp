@@ -35,6 +35,7 @@ struct CommitGroupSelection {
 struct CommitGroupLiveWalInventory {
     CommitOwnerObjectRef owner{};
     crypto::Sha256Digest bindings{};
+    bool includes_history = false;
 };
 
 struct CommitGroupRecoveryInputs {
@@ -103,6 +104,11 @@ class CommitGroupCoordinator {
     // facts are provisional until the enclosing admission returns.
     [[nodiscard]] CommitGroupRecoveryInputs DiscoverRecoveryEvidence(const CommitGroupRecoveryVisitors& visits) const;
 
+    // Admit replay membership and rollback cuts as one private observation.
+    // The exclusive writer and its quiescence must extend through use, and
+    // the returned native bindings must be checked again before use.
+    [[nodiscard]] CommitGroupRecoveryInputs AdmitRecoveryPlan(const CommitGroupRecoveryVisitors& visits) const;
+
     // Under the same exclusive quiescence as discovery, verify the selected
     // changed member's canonical rollback anchor and any certified WAL prefix.
     // The caller supplies a managed table name from the native inventory (or
@@ -156,6 +162,7 @@ class CommitGroupCoordinator {
     void ValidateActivation(const CommitGroupActivation& candidate) const;
 
   private:
+    [[nodiscard]] CommitGroupRecoveryInputs JoinRecovery(const CommitGroupRecoveryVisitors& visits, bool classify) const;
     [[nodiscard]] std::optional<CommitOwnerObservation> FindRecoveryObservation(
         const CommitOwnerMemberKey& key, std::optional<std::string_view> proof_table) const;
     void RecheckObservationJournal(const CommitJournalContext& context, const crypto::Sha256Digest& binding) const;
@@ -164,13 +171,15 @@ class CommitGroupCoordinator {
         const std::function<void(const CommitOwnerDecisionProof&)>& verify,
         const CommitIdInventoryHeader* checkpoint_ids = nullptr,
         const CommitJournalVisitor& visit = {}, CommitGroupRecoveryInputs* inputs = nullptr,
-        CommitOwnerProofBindings* bindings = nullptr) const;
+        CommitOwnerProofBindings* bindings = nullptr, bool historical = false) const;
+    void WithHistoricalRecoveryRoots(CommitOwnerProofBindings* bindings,
+        const std::function<void(const CommitOwnerHistoricalRootVisitor&)>& verify) const;
     void VerifyObservationPrefix(std::string_view table, const CommitOwnerRootArtifact& owner,
         const CommitOwnerObservation& capsule, std::uint64_t observation_offset, std::optional<std::uint64_t> durable_before,
         const crypto::Sha256Digest& journal_binding, const CommitOwnerCounterProof& counter) const;
     [[nodiscard]] CommitGroupSelection AdmitJournalSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding,
-        const CommitIdInventoryHeader* checkpoint_ids = nullptr) const;
+        const CommitIdInventoryHeader* checkpoint_ids = nullptr, bool historical = false) const;
     [[nodiscard]] CommitGroupSelection AdmitSelection(const CommitOwnerRoot& root,
         const CommitJournalVisitor& visit, crypto::Sha256Digest* binding) const;
     CommitOwnerScope scope_;

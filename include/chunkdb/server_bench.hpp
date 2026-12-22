@@ -44,6 +44,7 @@ struct Args {
     bool pipeline_burst = false;
     // Spawned depth-one benchmark: one timing sample per N requests per client.
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     std::size_t requests = 5000;
@@ -95,7 +96,9 @@ struct Args {
     // Report-only: process, machine and engine counters of each measured
     // window (except takeover) and the spawned server's close time.
     bool system_stats = false;
-    bool shared_durability_log_for_new_tables = false;
+    // An explicit spawn-mode override of the catalog's WAL path default.
+    std::optional<bool> shared_durability_log_for_new_tables{};
+    std::optional<std::uint64_t> shared_durability_segment_bytes{};
     bool wal_durability_timing = false;
     // Report-only: process, client and watch CPU time of each timed run.
     bool report_cpu = false;
@@ -108,6 +111,8 @@ struct Args {
     std::string tls_ca_file{};
     bool create_default = false;
     bool show_help = false;
+    bool background_maintenance = false;
+    bool foreground_relaxed_checkpoints = false;
 };
 
 struct RequestStageResult {
@@ -172,6 +177,15 @@ struct WatcherResult {
     std::vector<std::pair<std::string, std::uint64_t>> delivery_stats{};
 };
 
+struct SlowRequestStorage {
+    std::size_t client = 0U;
+    std::size_t request = 0U;
+    double latency_us = 0.0;
+    double execution_us = 0.0;
+    std::string kind{};
+    std::vector<std::pair<std::string, double>> phases{};
+};
+
 struct ReceiveSpinReport {
     std::uint64_t attempts = 0U;
     std::uint64_t probes = 0U;
@@ -224,6 +238,8 @@ struct ScenarioResult {
     double latency_max_ms = 0.0;
     std::vector<std::pair<double, double>> percentiles_ms;
     std::vector<RequestStageResult> request_stages{};
+    std::vector<std::pair<std::string, double>> storage_phase_totals_us{};
+    std::vector<SlowRequestStorage> slow_request_storage{};
     std::optional<ReceiveSpinReport> client_recv_spin{};
     std::size_t payload_bytes = 0;
     std::string payload_label;
@@ -241,6 +257,7 @@ struct BenchmarkReport {
     std::size_t active_clients = 0;
     std::size_t pipeline = 0;
     std::size_t request_timing_every = 0U;
+    bool request_timing_fifo = false;
     std::size_t server_recv_spin_us = 0U;
     std::size_t client_recv_spin_us = 0U;
     // The whole spawned-server lifetime, including setup and teardown.
@@ -283,6 +300,8 @@ struct BenchmarkReport {
     // --system-stats in spawn mode: seconds from Stop until the store closed.
     std::optional<double> server_close_s;
     bool report_cpu = false;
+    bool background_maintenance = false;
+    bool background_relaxed_checkpoints = false;
     // The --idle-connections value.
     std::size_t idle_connections = 0;
     std::size_t request_gap_ms = 0;

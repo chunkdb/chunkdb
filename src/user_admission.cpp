@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -22,7 +23,7 @@ std::uint64_t NewIncarnation() {
 
 UserAdmissionState::UserAdmissionState(std::uint64_t id, const User& user, UserAdmissionClock now)
     : incarnation(id), max_connections(user.max_connections), statements_per_sec(user.statements_per_sec),
-      history(static_cast<std::size_t>(user.statements_per_sec)), clock(std::move(now)) {}
+      clock(std::move(now)) {}
 
 UserConnectionTicket::~UserConnectionTicket() {
     if (!admitted_) return;
@@ -73,12 +74,6 @@ UserPublication UserRegistry::PreparePublication(std::shared_ptr<const Users> ne
                     throw std::runtime_error("user verifier generation space exhausted");
                 ++update.verifier_generation;
             }
-            if (user.statements_per_sec > state->history.size()) {
-#ifdef CHUNKDB_FAILPOINTS
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_USER_ADMISSION_HISTORY_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
-#endif
-                update.grown_history.resize(static_cast<std::size_t>(user.statements_per_sec));
-            }
         }
         update.max_connections = user.max_connections;
         update.statements_per_sec = user.statements_per_sec;
@@ -114,16 +109,10 @@ void UserRegistry::Publish(UserPublication next) noexcept {
         if (update.retire) {
             state.live.store(false, std::memory_order_release);
             state.connections = 0U;
-            state.history.swap(update.grown_history);
+            std::vector<UserAdmissionTime>().swap(state.history);
             state.history_head = state.history_size = 0U;
             state.statements_per_sec.store(0U, std::memory_order_release);
             continue;
-        }
-        if (!update.grown_history.empty()) {
-            for (std::size_t i = 0U; i < state.history_size; ++i)
-                update.grown_history[i] = state.history[(state.history_head + i) % state.history.size()];
-            state.history.swap(update.grown_history);
-            state.history_head = 0U;
         }
         state.verifier_generation = update.verifier_generation;
         state.max_connections = update.max_connections;
@@ -212,6 +201,24 @@ UserAdmissionResult UserRegistry::AdmitStatement(const std::shared_ptr<UserConne
         const auto remaining = window - (now - state.history[index]);
         const auto retry = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
         return {.status = UserAdmissionStatus::kRateLimit, .retry_after_ms = static_cast<std::uint64_t>(retry)};
+    }
+    if (state.history_size == state.history.size()) {
+        // Grow only as the user spends credits. Keep the old ring and
+        // charge no admission if allocation fails.
+        std::vector<UserAdmissionTime> grown;
+        try {
+#ifdef CHUNKDB_FAILPOINTS
+            if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_USER_ADMISSION_HISTORY_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
+#endif
+            const auto capacity = std::max<std::size_t>(1U, state.history.size() * 2U);
+            grown.resize(std::min(capacity, static_cast<std::size_t>(rate)));
+        } catch (const std::bad_alloc&) {
+            return {.status = UserAdmissionStatus::kHistoryMemory};
+        }
+        for (std::size_t i = 0U; i < state.history_size; ++i)
+            grown[i] = state.history[(state.history_head + i) % state.history.size()];
+        state.history.swap(grown);
+        state.history_head = 0U;
     }
     state.history[(state.history_head + state.history_size) % state.history.size()] = now;
     ++state.history_size;

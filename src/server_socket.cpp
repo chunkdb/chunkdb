@@ -186,13 +186,6 @@ bool SocketTimeoutFailureIsPeerClose(SocketHandle socket_fd, int socket_error_co
     return result == 0 || (result < 0 && IsSocketPeerCloseError(CurrentSocketErrorCode()));
 }
 
-bool PendingClientExpired(
-    std::chrono::steady_clock::time_point accepted_at,
-    std::chrono::steady_clock::time_point now,
-    std::size_t timeout_ms) {
-    return now - accepted_at >= std::chrono::milliseconds(timeout_ms);
-}
-
 std::string SocketErrorText() {
 #ifdef _WIN32
     const int code = WSAGetLastError();

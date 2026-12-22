@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,6 +51,44 @@ void NotificationDuringFinalTurn() {
     assert(pool.Notify(task));
     release.set_value();
     assert(!pool.Wait(task) && turns == 2);
+}
+
+void CancelQueuedTurnsPreservesOtherTasks() {
+    MaintenancePool pool(1);
+    std::promise<void> entered, release;
+    const auto released = release.get_future();
+    auto blocker = pool.MakeTask([&] { entered.set_value(); released.wait(); return false; });
+    assert(pool.Notify(blocker));
+    assert(entered.get_future().wait_for(5s) == std::future_status::ready);
+    std::vector<int> order;
+    auto head = pool.MakeTask([&] { order.push_back(1); return false; });
+    auto keep = pool.MakeTask([&] { order.push_back(2); return false; });
+    auto middle = pool.MakeTask([&] { order.push_back(3); return false; });
+    auto next = pool.MakeTask([&] { order.push_back(4); return false; });
+    auto tail = pool.MakeTask([&] { order.push_back(5); return false; });
+    auto last = pool.MakeTask([&] { order.push_back(6); return false; });
+    auto delayed = pool.MakeTask([] { assert(false); return false; });
+    const std::weak_ptr<MaintenanceTask> delayed_owner = delayed;
+    const auto due = std::chrono::steady_clock::now() + 1h;
+    assert(pool.NotifyAt(delayed, due));
+    for (const auto& task : {head, keep, middle, next, tail}) assert(pool.Notify(task));
+
+    auto cancel = std::async(std::launch::async, [&] {
+        for (const auto& task : {head, middle, tail}) {
+            assert(!pool.CancelAndWait(task));
+            assert(!pool.Notify(task));
+        }
+        assert(!pool.CancelAndWait(delayed));
+        assert(!pool.NotifyAt(delayed, due));
+        delayed.reset();
+        assert(delayed_owner.expired());
+        assert(pool.Notify(last));
+    });
+    const bool cancelled_while_queued = cancel.wait_for(5s) == std::future_status::ready;
+    release.set_value();
+    cancel.get();
+    assert(!pool.Wait(last) && cancelled_while_queued);
+    assert((order == std::vector<int>{2, 4, 6}));
 }
 
 void ParallelWorkersAndFailure() {
@@ -103,6 +142,7 @@ void PartialStartupAllocationFailure() {
 int main() {
     FairTurnsAndCoalescing();
     NotificationDuringFinalTurn();
+    CancelQueuedTurnsPreservesOtherTasks();
     ParallelWorkersAndFailure();
     ShutdownDrainsAcceptedTurns();
     PartialStartupAllocationFailure();

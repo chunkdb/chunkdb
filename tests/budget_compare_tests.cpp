@@ -187,7 +187,17 @@ struct Profile {
 const std::vector<Profile> kProfiles = {{"relaxed", "relaxed", 200000, 4, 2048, true},
                                         {"fsync-wal", "fsync-wal", 5000, 16, 256, false},
                                         {"fsync-wal-world", "fsync-wal", 5000, 16, 2048, true},
-                                        {std::string(kSharedWalWorld), "fsync-wal", 5000, 16, 2048, true}};
+                                        {std::string(kSharedWalWorld), "fsync-wal", 5000, 16, 2048, true},
+                                        {"relaxed-world-tail", "relaxed", 200000, 16, 2048, false},
+                                        {"relaxed-world-sustained", "relaxed", 1600000, 16, 2048, false}};
+
+void TailReport(Value& report, std::string_view profile, const Value& maximum, std::int64_t extensions) {
+    if (profile != "relaxed-world-tail" && profile != "relaxed-world-sustained") return;
+    At(report, "results").Items().resize(1);
+    auto& world = Row(report, 0);
+    At(world, "latency_ms").Set("max", maximum);
+    world.Set("system", Obj({{"engine_version_clock_extensions", I(extensions)}}));
+}
 
 Value Samples(const std::vector<Value>& before, const std::vector<Value>& after) {
     return Obj({{"before", Value::Array(before)}, {"after", Value::Array(after)}});
@@ -207,12 +217,14 @@ Value Control(const std::vector<std::string>& wanted, std::int64_t runs, std::in
             for (std::int64_t i = 0; i < runs; ++i) {
                 Value sample = Sample("before", profile.mode, profile.requests, clients, profile.keyspace, 1337 + i,
                                       I(100), profile.name);
+                TailReport(At(sample, "report"), profile.name, I(100), 1);
                 sample.Set("order", I(((i + 1) % 2 == 1) == (side == "before") ? 1 : 2));
                 At(samples, side).Append(sample);
             }
         }
         profiles.Append(bc::SummarizeProfile(S(profile.name), S(profile.mode), I(profile.requests), I(clients),
-                                             I(profile.keyspace), Value::Bool(profile.gates), samples, I(5), Value()));
+                                             I(profile.keyspace), Value::Bool(profile.gates), samples, I(5), Value(),
+                                             false, false, /*gate_shared_durability=*/false, /*noise_floor=*/true));
     }
     return Obj({{"schema_version", I(2)},
                 {"window_id", S(window)},
@@ -247,6 +259,7 @@ bc::Hooks FakeHooks(MainResult& result, const Value& after_rate) {
         result.calls.emplace_back(request.build_dir, request.seed, request.watch.value_or("<none>"));
         auto sample = Sample(request.build_dir, request.mode, request.requests, request.clients, request.keyspace,
                              request.seed, request.build_dir == "after" ? after_rate : I(100), request.profile);
+        TailReport(At(sample, "report"), request.profile, I(100), 1);
         At(sample, "report").Set("watch", S(request.watch.value_or("")));
         return sample;
     };
@@ -576,6 +589,37 @@ void TestMeasuredWalWorldRegression() {
     assert(!At(targets, "at_least_double_throughput").AsBool() && !At(targets, "p99_no_worse").AsBool());
     assert(At(At(row, "paired"), "regression").AsBool());
     assert(At(row, "verdict").AsString() == "OVER BUDGET" && !At(report, "passed").AsBool());
+}
+
+void TestWorldTailGateAndNoiseControl() {
+    const std::vector<std::string> tail{"--runs", "1", "--profiles", "relaxed-world-tail"};
+    const auto boundary = RunMain(tail);
+    assert(boundary.status == 0 && Contains(boundary.out, "worst after 100.000 ms. PASS."));
+    const auto over = RunMain(tail, I(100), {}, false, [](const bc::RunRequest& request, Value& report) {
+        if (request.build_dir == "after") TailReport(report, request.profile, F(100.125), 1);
+    });
+    assert(over.status == 1 && Contains(over.out, "worst after 100.125 ms. OVER BUDGET."));
+
+    const std::vector<std::string> sustained{"--runs", "1", "--profiles", "relaxed-world-sustained"};
+    assert(RunMain(sustained).status == 0);
+    const auto missing_extension = RunMain(sustained, I(100), {}, false, [](const bc::RunRequest& request, Value& report) {
+        if (request.build_dir == "after") TailReport(report, request.profile, I(100), 0);
+    });
+    assert(missing_extension.status == 1 && Contains(missing_extension.err, "completed no revision extension"));
+
+    MainResult control;
+    auto hooks = FakeHooks(control, I(100));
+    auto sample = hooks.run_once;
+    hooks.run_once = [&](const bc::RunRequest& request) {
+        auto result = sample(request);
+        // Both sides use the same binary, but only the first run is slow.
+        if (control.calls.size() == 1U) TailReport(At(result, "report"), request.profile, I(150), 1);
+        return result;
+    };
+    std::ostringstream out, err;
+    assert(bc::Main({"before", "before", "--profiles", "relaxed-world-tail", "--runs", "1",
+        "--window-id", "fixture", "--noise-floor"}, hooks, out, err) == 1);
+    assert(Contains(out.str(), "Worst before 150.000 ms") && Contains(out.str(), "OVER BUDGET."));
 }
 
 void TestDefaultFifteenAlternatingPairsAndWatch() {
@@ -915,6 +959,29 @@ bc::RunEnvironment FakeEnvironment(std::shared_ptr<FakeRun> run, std::vector<std
     return environment;
 }
 
+void TestNativeWorldTailCommand() {
+    const auto directory = TempDir();
+    auto run = std::make_shared<FakeRun>();
+    bc::RunRequest request;
+    request.build_dir = "before";
+    request.mode = "relaxed";
+    request.requests = 1600000;
+    request.clients = 16;
+    request.keyspace = 2048;
+    request.seed = 1337;
+    request.profile = "relaxed-world-sustained";
+    request.record_prefix = (directory / "sustained").string();
+    auto sample = Sample("before", "relaxed", request.requests, request.clients, request.keyspace, request.seed);
+    TailReport(At(sample, "report"), request.profile, I(123), 1);
+    run->stdout_text = bc::DumpJson(At(sample, "report"));
+    const auto measured = bc::RunOnce(request, FakeEnvironment(run, {Hex64('b')}, {}));
+    assert(Option(run->command, "--tests", "") == "world");
+    assert(Option(run->command, "--requests", "") == "1600000");
+    assert(std::find(run->command.begin(), run->command.end(), "--system-stats") != run->command.end());
+    assert(At(At(At(measured, "report"), "results").Items().front(), "test").AsString() == "world");
+    std::filesystem::remove_all(directory);
+}
+
 void TestRunOncePreservesRawOutputAndDetectsBinaryChanges() {
     const Value report = At(Sample(), "report");
     const auto directory = TempDir();
@@ -1132,6 +1199,7 @@ int main() {
     TestWalWorldProfileGatesThroughput();
     TestSharedWalWorldProfileGatesRegressions();
     TestMeasuredWalWorldRegression();
+    TestWorldTailGateAndNoiseControl();
     TestDefaultFifteenAlternatingPairsAndWatch();
     TestSubscriberBudgetUsesMatchedWatchesAndControl();
     TestJsonAndMarkdownUseOneMeasurementSet();
@@ -1146,6 +1214,7 @@ int main() {
     TestNoiseFloorPreflightAndMissingReferenceDoNotMeasure();
     TestRunOncePreservesRawOutputAndDetectsBinaryChanges();
     TestRunOnceWalWorldCommandAndValidation();
+    TestNativeWorldTailCommand();
     TestInvalidArgumentsFailBeforeMachineOrMeasurement();
     TestPythonRandomStream();
     TestStatisticsMatchPython();

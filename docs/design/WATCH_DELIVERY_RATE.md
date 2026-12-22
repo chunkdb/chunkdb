@@ -68,7 +68,7 @@ Use `--watch-stage-timing` with `--track-write-delivery` in spawn mode to measur
 | `write_reply_to_cut` | Validated write reply to the start of the merge drain that includes its revision. Includes waiting for the next sampled completed watermark and any earlier drain. |
 | `cut_to_decode` | Start of that merge drain to this write's decode. Includes collection, producer selection, and work on earlier revisions in the same cut. |
 | `wal_batch_flush` | Duration of an ordinary mutation's threshold append or synced WAL batch flush. Samples include only matched writes that ran the flush in the request. |
-| `inline_checkpoint` | Duration of an ordinary mutation's inline checkpoint attempt, including time waiting for publication. Samples include only matched writes that reached the inline checkpoint. |
+| `inline_checkpoint` | Duration of an ordinary mutation's inline checkpoint attempt, including time waiting for publication. Samples include only matched writes that reached the inline checkpoint. Relaxed tables on a spawned server checkpoint in the background, so pass `--foreground-relaxed-checkpoints` to sample this stage. |
 | `version_clock_wait` | From a matched writer's entry to the ceiling-extension path until it obtains a token. Other writes contribute no sample. |
 | `decode` and `encode` | Raw WAL replay and change expansion, then ordinary RESP encoding. |
 | `encode_to_ring` | Encoded frame to ring insertion, including the ring lock and eviction. |
@@ -207,12 +207,12 @@ The old worker checked frontier work on its ACK and retention schedule. With the
 
 For native fsync-wal tables with the default interval, the frontier now has its own 5 ms interval after each completed pass. ACK checks and retention run every 100 ms on the same worker. After the initial pass, completed writes already have their native WAL batches flushed, so a periodic pass skips the resident-chunk walk. It takes the completed producer cut, syncs outstanding tracked artifacts, and waits for overlapping WAL boundary work. Once the cut is durable, the worker releases the WAL-boundary lock and, on Windows, the checkpoint publication mutex, before replacing and syncing the slot file. A strict checkpoint or a later rollback boundary preserves the certified prefix. A pass with no advance after the initial sync does no storage work. An explicit interval schedules the full pass directly. The pending frontier deadline survives a same-store worker restart. An active slot can cause more frequent slot-record file and directory syncs.
 
-Measure fsync-wal with an actual slot. The tagged slot benchmark matches each received change by write tag and revision and reports the send-to-receipt percentiles. The 5 ms interval starts after each pass. A prior slot-record sync or a retention scan on the same worker can add delay. The under-10 ms p50 and its write rate still need a paired measurement under load.
+Measure fsync-wal with an actual slot. Use native WAL tables, because tables with `shared_durability_log` keep the 100 ms default interval. The tagged slot benchmark matches each received change by write tag and revision and reports the send-to-receipt percentiles. The 5 ms interval starts after each pass. A prior slot-record sync or a retention scan on the same worker can add delay. The under-10 ms p50 and its write rate still need a paired measurement under load.
 
 ```bash
 "$AFTER_BUILD_DIR/chunkdb_server_bench" --server-mode spawn --port 0 --tests world \
   --keyspace 2048 --clients 16 --server-workers 16 --pipeline 1 \
-  --durability-mode fsync-wal --requests 5000 --watch default:1:slots \
+  --durability-mode fsync-wal --no-shared-durability-log --requests 5000 --watch default:1:slots \
   --watch-delivery measure --track-write-delivery --system-stats --report-cpu --output json > watch-fsync-wal.slot.json
 ```
 
@@ -261,7 +261,7 @@ tagged=(--server-mode external --host 127.0.0.1 --port 4242 --tests world --keys
 
 Retain both reports and the calibrated minimum rate across the comparison. Compare watch CPU seconds per change, request rate, first catch-up to the write frontier, delivery counts, resyncs and send-to-receipt p50 and p99. Commit-to-receipt lag is a separate diagnostic for a wall-clock build on the same host. Tagging adds request and feed metadata, so the tagged measurements use tagged controls.
 
-For the paired fsync-wal measurement, use the external server setup above with `--durability fsync-wal` on both builds. Leave the slot interval unspecified to compare the defaults. Create the same table on each fresh directory with `write_tags` and `feed_slots` enabled. Use the same updated benchmark driver on each server. Set `SAMPLE` to `control` or `slot`, restart with a fresh directory for each trial, and alternate build order between repetitions.
+For the paired fsync-wal measurement, use the external server setup above with `--durability fsync-wal --no-shared-durability-log` on both builds. Leave the slot interval unspecified to compare the defaults. Create the same table on each fresh directory with `write_tags` and `feed_slots` enabled. Use the same updated benchmark driver on each server. Set `SAMPLE` to `control` or `slot`, restart with a fresh directory for each trial, and alternate build order between repetitions.
 
 ```bash
 case "$SAMPLE" in

@@ -13,6 +13,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -34,10 +35,16 @@ using namespace std::chrono_literals;
 
 // Table changes that fail to reopen the table, failed drops and creates,
 // a fail-closed store, a failed snapshot generation and a failed feed cleanup.
-const char* const kStates[] = {"reopen", "narrow", "drop", "create", "durability", "snapshot", "feed"};
+const char* const kStates[] = {"reopen", "narrow", "drop", "create", "durability", "native durability", "snapshot", "feed"};
+
+bool DurabilityFailure(std::string_view state) { return state == "durability" || state == "native durability"; }
+
+const char* SyncFailure(bool shared_log) {
+    return shared_log ? "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONCE" : "CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE";
+}
 
 // Out of service, rather than serving reads.
-bool Retired(const std::string& state) { return state != "durability" && state != "snapshot" && state != "feed"; }
+bool Retired(const std::string& state) { return !DurabilityFailure(state) && state != "snapshot" && state != "feed"; }
 
 constexpr const char* kFenced = "-ERR INTERNAL reason=internal table 'realm' is fenced: ";
 
@@ -101,8 +108,8 @@ void Fence(Engine& e, const std::string& state) {
         txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_TABLE_CREATE_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv undo("CHUNKDB_FAILPOINT_TABLE_CREATE_UNDO_FAIL_ONCE", "1");
         Error(e.Run("CREATE TABLE realm (v u16) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "INTERNAL");
-    } else if (state == "durability") {
-        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+    } else if (DurabilityFailure(state)) {
+        txn_test::ScopedEnv sync(SyncFailure(state != "native durability"), "1");
         txn_test::ScopedEnv rollback("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN stage=wal_append_repair");
     } else if (state == "snapshot") {
@@ -151,7 +158,7 @@ void WhileFenced(Engine& e, const std::string& state) {
     assert(status.rfind("%8\r\n$7\r\nversion\r\n", 0U) == 0U && status.find("$7\r\nenabled\r\n_\r\n") == std::string::npos);
     assert(status.find("$4\r\nname\r\n$5\r\nother\r\n$5\r\nstate\r\n$2\r\nok\r\n$6\r\nreason\r\n_\r\n$7\r\nenabled\r\n*") != std::string::npos);
     // A table that refuses leases has no features to report: `fenced` lists it.
-    const bool open = state == "durability" || state == "snapshot";
+    const bool open = DurabilityFailure(state) || state == "snapshot";
     assert((status.find("$4\r\nname\r\n$5\r\nrealm\r\n$5\r\nstate\r\n$6\r\nfenced\r\n$6\r\nreason\r\n$") != std::string::npos) == open);
     if (open) assert(status.find("$6\r\nfenced\r\n*0\r\n") != std::string::npos);
     else assert(status.find("$6\r\ntables\r\n*1\r\n") != std::string::npos &&
@@ -185,7 +192,7 @@ void WhileFenced(Engine& e, const std::string& state) {
         try { (void)e.catalog->BackupTo(std::filesystem::canonical(target.path()), {}); }
         catch (const TableFencedError&) { refused = true; }
         assert(refused);
-    } else if (state == "durability" || state == "snapshot") {
+    } else if (DurabilityFailure(state) || state == "snapshot") {
         assert(read.find(":2\r\n") != std::string::npos || read.find(":7\r\n") != std::string::npos);
         Error(e.Run("SET BLOCK 0 0 IN realm v=3"), "INTERNAL");
     } else {
@@ -252,7 +259,7 @@ void Matrix(const std::string& executable) {
             restarted("chunkdb-recover-table-restart"), interrupted("chunkdb-recover-table-interrupted");
         std::string recovered;
         {
-            Engine e(online.path(), true);
+            Engine e(online.path(), true, state != "native durability");
             Seed(e, state); Fence(e, state); WhileFenced(e, state);
             Reply(e.Run("RECOVER TABLE realm"), "+OK\r\n");
             recovered = Snapshot(e);
@@ -262,7 +269,7 @@ void Matrix(const std::string& executable) {
         assert(RunChild(executable, {"--crash", crashed.path().string(), state}) == 86);
         Same(Observe(crashed.path()), recovered);
         {
-            Engine e(restarted.path(), true);
+            Engine e(restarted.path(), true, state != "native durability");
             Seed(e, state); Fence(e, state); WhileFenced(e, state);
         }
         Same(Observe(restarted.path()), recovered);
@@ -325,9 +332,10 @@ void ConcurrentRecovery() {
 
 // A recovery that opening would refuse leaves a fail-closed store serving
 // reads, and says that only a restart with other flags opens it.
-void OptionMismatchKeepsStore() {
+void OptionMismatchKeepsStore(bool shared_log) {
     test::ScopedTempDir dir("chunkdb-recover-table-options");
     auto config = Config(dir.path());
+    config.shared_durability_log_for_new_tables = shared_log;
     config.default_option_fields = kOptionFieldCheckpointUpdates;
     auto catalog = std::make_shared<TableCatalog>(config);
     EngineConfig engine_config;
@@ -339,7 +347,7 @@ void OptionMismatchKeepsStore() {
     Reply(run("CREATE TABLE realm (v u16) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'"), "+OK\r\n");
     assert(run("SET BLOCK 0 0 IN realm v=7").front() == ':');
     {
-        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync(SyncFailure(shared_log), "1");
         txn_test::ScopedEnv rollback("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN stage=wal_append_repair");
     }
@@ -471,7 +479,7 @@ void AppliedMigrationWhileFenced() {
 // A table with a slot whose store fails closed has a frozen slot frontier
 // until RECOVER TABLE, in SHOW STATUS and SHOW METRICS; a table without a
 // slot never has one.
-void FrozenSlotFrontier() {
+void FrozenSlotFrontier(bool shared_log) {
     const auto state = [](Engine& e, const std::string& table) {
         const auto status = e.Run("SHOW STATUS");
         const auto name = "$4\r\nname\r\n$" + std::to_string(table.size()) + "\r\n" + table + "\r\n$5\r\nstate\r\n";
@@ -482,7 +490,7 @@ void FrozenSlotFrontier() {
         return rest.substr(0, rest.find("$7\r\nenabled\r\n"));
     };
     test::ScopedTempDir dir("chunkdb-recover-table-frozen-frontier");
-    Engine e(dir.path(), true);
+    Engine e(dir.path(), true, shared_log);
     Seed(e, "durability");
     Reply(e.Run("CREATE SLOT 'consumer' ON realm"), "+OK\r\n");
     Reply(state(e, "realm"), "$2\r\nok\r\n$6\r\nreason\r\n_\r\n");
@@ -493,7 +501,7 @@ void FrozenSlotFrontier() {
     // the WAL, whose failure fails the store closed.
     assert(e.Run("SET BLOCK 1 1 IN realm v=9").front() == ':');
     {
-        txn_test::ScopedEnv sync("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv sync(SyncFailure(shared_log), "1");
         txn_test::ScopedEnv rollback("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         Error(e.Run("SET BLOCK 0 0 IN realm v=2"), "OUTCOME_UNKNOWN stage=wal_append_repair");
     }
@@ -623,7 +631,7 @@ void Audited() {
 
 int main(int argc, char** argv) {
     if (argc == 4 && (std::string(argv[1]) == "--crash" || std::string(argv[1]) == "--crash-recovering")) {
-        Engine e(argv[2], true);
+        Engine e(argv[2], true, std::string_view(argv[3]) != "native durability");
         Seed(e, argv[3]); Fence(e, argv[3]); WhileFenced(e, argv[3]);
         if (std::string(argv[1]) == "--crash") ExitAbruptly(86);
         txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_RECOVER_TABLE_AFTER_CLOSE_ONCE", "1");
@@ -634,10 +642,12 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "matrix") Matrix(argv[0]);
     for (const auto& [name, run] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"excludes commands", ExcludesCommands}, {"concurrent recovery", ConcurrentRecovery},
-             {"option mismatch", OptionMismatchKeepsStore}, {"backup during recovery", BackupDuringRecovery},
+             {"option mismatch", [] { OptionMismatchKeepsStore(false); OptionMismatchKeepsStore(true); }},
+             {"backup during recovery", BackupDuringRecovery},
              {"retried FLUSH WAL", RetriedFlushWalRequiresRecovery},
              {"watches end", WatchesEnd}, {"leftover filter", LeftoverFilter},
-             {"applied migration", AppliedMigrationWhileFenced}, {"frozen slot frontier", FrozenSlotFrontier},
+             {"applied migration", AppliedMigrationWhileFenced},
+             {"frozen slot frontier", [] { FrozenSlotFrontier(false); FrozenSlotFrontier(true); }},
              {"failed recovery", FailedRecoveryStaysFenced},
              {"refused recovery", RefusedRecovery}, {"audited", Audited}}) {
         if (!only.empty() && only != name) continue;

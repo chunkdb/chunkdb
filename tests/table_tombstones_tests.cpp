@@ -17,9 +17,11 @@
 #include "chunk_coordinate_index.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
+#include "feature_flags.hpp"
 #include "feed_slots.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 #include "verify.hpp"
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -401,6 +403,8 @@ constexpr std::array<const char*, 3U> kCollectionPoints{
 CatalogConfig CollectionConfig(const std::filesystem::path& root, std::string_view mode) {
     auto config = Config(root / "data");
     config.default_options.durability_mode = mode == "relaxed" ? DurabilityMode::kRelaxed : DurabilityMode::kFsyncWal;
+    // The crash child uses the same explicit path as the parent.
+    config.shared_durability_log_for_new_tables = mode == "fsync";
     return config;
 }
 // With `append`, both an older image for (0,0) and a tombstone for (1,0)
@@ -456,7 +460,8 @@ void RequireCollectionState(TableCatalog& catalog, std::uint64_t live, std::uint
 }
 void CrashCollection(const char* executable) {
     if (!kFailpointsCompiled) return;
-    for (const auto* mode : {"relaxed", "fsync"}) for (const bool append : {false, true}) for (const auto* point : kCollectionPoints) {
+    for (const auto* mode : {"relaxed", "fsync-native", "fsync"})
+    for (const bool append : {false, true}) for (const auto* point : kCollectionPoints) {
         test::ScopedTempDir directory("chunkdb-collection-crash");
         const auto root = std::filesystem::canonical(directory.path());
         const auto command = Quote(std::filesystem::absolute(executable).string()) + " --collection-crash " +
@@ -624,22 +629,20 @@ void ForeignCountFileDoesNotBlockStartup() {
     assert(lease->store().CoordinateStats().present_blocks == 1U && LoadFile(note) == std::vector<std::uint8_t>{'n'});
 }
 
-void CountPublicationFailuresKeepWriterUsable() {
+void CountPublicationFailuresKeepWriterUsable(std::string_view mode) {
     if (!kFailpointsCompiled) return;
     test::ScopedTempDir directory("chunkdb-count-enospc");
-    TableCatalog catalog(CollectionConfig(directory.path(), "fsync"));
+    TableCatalog catalog(CollectionConfig(directory.path(), mode));
     auto lease = catalog.Create("t", {2U, 2U, 2U, 2U, 8U}, catalog.default_options())->Acquire();
     auto& store = lease->store();
+    assert(((store.features().incompat & kFeatureSharedDurabilityLog) != 0U) == (mode == "fsync"));
     store.SetBlockBits(0, 0, "00000001");
-    constexpr auto point = "CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE";
-#ifdef _WIN32
-    assert(_putenv_s(point, "1") == 0);
-#else
-    assert(setenv(point, "1", 1) == 0);
-#endif
     bool full = false;
-    try { store.CheckpointForTests(0, 0); }
-    catch (const std::system_error& error) { full = error.code() == std::errc::no_space_on_device; }
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE", "1");
+        try { store.CheckpointForTests(0, 0); }
+        catch (const std::system_error& error) { full = error.code() == std::errc::no_space_on_device; }
+    }
     assert(full);
     assert(std::filesystem::is_regular_file(ChunkDataPath(store.data_dir(), store.geometry(), {})));
     assert(std::filesystem::is_regular_file(ChunkWalPath(store.data_dir(), store.geometry(), {})));
@@ -650,26 +653,14 @@ void CountPublicationFailuresKeepWriterUsable() {
     assert(PublishedCountRecord(store, {}).present_blocks == 1U);
 
     store.SetBlockBits(1, 0, "00000010");
-    const auto shard = ChunkCountPath(store.data_dir(), store.geometry(), {}).parent_path();
-    bool armed = false;
-    SetDirectorySyncObserverForTests([&](const std::filesystem::path& synced) {
-        if (armed || synced != shard) return;
-        // The changed image has synced. The next directory sync publishes the count.
-        constexpr auto fail = "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE";
-#ifdef _WIN32
-        assert(_putenv_s(fail, "1") == 0);
-#else
-        assert(setenv(fail, "1", 1) == 0);
-#endif
-        armed = true;
-    });
     bool sync_failed = false;
-    try { store.CheckpointForTests(0, 0); }
-    catch (const SyncFailedError& error) {
-        sync_failed = !error.fenced_table();
+    {
+        // The shared path syncs a WAL boundary before publishing the image.
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_COUNT_DIR_SYNC_EIO_ONCE", "1");
+        try { store.CheckpointForTests(0, 0); }
+        catch (const SyncFailedError& error) { sync_failed = !error.fenced_table(); }
     }
-    SetDirectorySyncObserverForTests({});
-    assert(armed && sync_failed && std::filesystem::is_regular_file(ChunkWalPath(store.data_dir(), store.geometry(), {})));
+    assert(sync_failed && std::filesystem::is_regular_file(ChunkWalPath(store.data_dir(), store.geometry(), {})));
     assert(PublishedCountRecord(store, {}).present_blocks == 2U);
     store.SetBlockBits(4, 0, "00000100");
     store.UnsetBlock(1, 0);
@@ -680,8 +671,8 @@ void CountPublicationFailuresKeepWriterUsable() {
     assert(!std::filesystem::exists(ChunkWalPath(store.data_dir(), store.geometry(), {})));
 }
 
-int CrashDuringCountCheckpoint(const std::filesystem::path& root, const char* point) {
-    TableCatalog catalog(CollectionConfig(root, "fsync"));
+int CrashDuringCountCheckpoint(const std::filesystem::path& root, const char* point, std::string_view mode) {
+    TableCatalog catalog(CollectionConfig(root, mode));
     auto lease = catalog.Require("t")->Acquire();
     auto& store = lease->store();
     store.SetBlockBits(1, 0, "00000010");
@@ -698,11 +689,12 @@ int CrashDuringCountCheckpoint(const std::filesystem::path& root, const char* po
 void CrashCheckpointCount(const char* executable) {
     if (!kFailpointsCompiled) return;
     constexpr auto after = "CHUNKDB_FAILPOINT_CRASH_COUNT_AFTER_PUBLISH_ONCE";
+    for (const auto* mode : {"fsync-native", "fsync"})
     for (const bool first : {false, true}) for (const auto* point : {"wal-only",
         "CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE", after}) {
         test::ScopedTempDir directory("chunkdb-count-checkpoint-crash");
         const auto root = std::filesystem::canonical(directory.path());
-        const auto config = CollectionConfig(root, "fsync");
+        const auto config = CollectionConfig(root, mode);
         {
             TableCatalog catalog(config);
             auto lease = catalog.Create("t", {2U, 2U, 2U, 2U, 8U}, catalog.default_options())->Acquire();
@@ -714,7 +706,7 @@ void CrashCheckpointCount(const char* executable) {
             }
         }
         const auto command = Quote(std::filesystem::absolute(executable).string()) + " --count-crash " +
-            Quote(root.string()) + " " + Quote(point);
+            Quote(root.string()) + " " + Quote(point) + " " + mode;
 #ifdef _WIN32
         assert(std::system(('"' + command + '"').c_str()) == 86);
 #else
@@ -816,10 +808,11 @@ int main(int argc, char** argv) {
         PrepareCollection(argv[2], argv[4], std::string_view(argv[5]) == "append", argv[3]);
         return 1;
     }
-    if (argc == 4 && std::string_view(argv[1]) == "--count-crash") return CrashDuringCountCheckpoint(argv[2], argv[3]);
+    if (argc == 5 && std::string_view(argv[1]) == "--count-crash") return CrashDuringCountCheckpoint(argv[2], argv[3], argv[4]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash-children") {
         CrashRequiredResurrection(argv[0]); CrashCollection(argv[0]); CrashCheckpointCount(argv[0]);
-        CountPublicationFailuresKeepWriterUsable(); return 0;
+        for (const auto* mode : {"fsync-native", "fsync"}) CountPublicationFailuresKeepWriterUsable(mode);
+        return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--required-replay") { RequiredResurrectionSurvivesCompaction(); return 0; }
     if (argc == 1) {

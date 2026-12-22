@@ -21,6 +21,7 @@ struct StatementProgress {
 class StatementMutex {
   public:
     void lock();
+    [[nodiscard]] bool try_lock();
     void unlock() noexcept;
   private:
     friend struct CatalogFeedTestAccess;

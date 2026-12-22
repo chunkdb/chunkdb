@@ -47,6 +47,7 @@ inline constexpr std::string_view kStoreManifestFileName = "table.manifest";
 inline constexpr std::uint16_t kStoreManifestVersion = 5;
 inline constexpr std::size_t kStoreManifestMinSize = 80;
 inline constexpr std::size_t kStoreManifestMaxSize = 1024U * 1024U;
+inline constexpr std::string_view kNativeWalConversionFileName = "chunkdb.native-wal.pending";
 
 // Option TLV types of a table manifest. Each appears at most once; an absent
 // one takes its TableOptions default.
@@ -123,6 +124,7 @@ void RequireCompatibleTableOptions(FeatureFlags features, const TableOptions& op
 void RequireValidExpireColumn(const TableOptions& options, const TableSchema& schema);
 
 [[nodiscard]] std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir);
+void RequireNoPendingNativeWalConversion(const std::filesystem::path& data_dir);
 [[nodiscard]] std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest);
 // Advance the unchanged companion of one column-domain change, then validate
 // both complete histories before the caller publishes a replacement manifest.

@@ -79,6 +79,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
     // WAL can be gone after a power loss, leaving an intent that cannot be
     // applied. A relaxed write, or a process that crashed, may also have
     // left the image this frame's value records apply over without a sync.
+    if (BackgroundRelaxedCheckpoints()) CheckChunkCheckpointFailureLocked(chunk_coord, chunk);
     const ScopedDurabilitySync sync_scope(durability_sync_state_.get());
     const WalPathBuffer wal_buffer(data_dir_, geometry_, chunk_coord);
     const auto wal_path = WalPathName(wal_buffer);
@@ -312,7 +313,7 @@ bool ChunkStore::ApplyFullChunkStateLocked(
         MaybeCheckpointChunk(chunk_coord, chunk, flush_indexes);
     } catch (...) {
         log_committed(
-            "conditional mutation committed in WAL but inline checkpoint failed; "
+            "conditional mutation committed in WAL but checkpoint handling failed; "
             "retaining committed mutation for retry");
     }
     try {
@@ -381,7 +382,7 @@ ChunkMutationResult ChunkStore::CasChunkStateBytes(
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        AwaitIntentChunkFilesLocked(lock, chunk_coord, *regular_chunk);
 
         if (ReportedVersion(regular_chunk->version) != expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
@@ -438,7 +439,7 @@ ChunkMutationResult ChunkStore::ApplyChunkBatch(
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        AwaitIntentChunkFilesLocked(lock, chunk_coord, *regular_chunk);
 
         if (has_expected_version && ReportedVersion(regular_chunk->version) != expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
@@ -518,7 +519,11 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto regular_chunk = GetOrLoadRegularChunk(chunk_coord);
         auto lock = LockStatementChunk(regular_chunk->mutex);
-        AwaitStatementChunkFilesLocked(lock, *regular_chunk);
+        if (expected_version || if_absent) {
+            AwaitIntentChunkFilesLocked(lock, chunk_coord, *regular_chunk);
+        } else {
+            AwaitChunkBacklogLocked(lock, chunk_coord, regular_chunk);
+        }
         if (expected_version.has_value() && ReportedVersion(regular_chunk->version) != *expected_version) {
             return ChunkMutationResult{.ok = false, .version = ReportedVersion(regular_chunk->version)};
         }
@@ -575,8 +580,11 @@ ChunkMutationResult ChunkStore::TransformChunkStateImpl(const ChunkCoord& coord,
     return WithSecondaryIndexMutation([&]<bool Indexed>() -> ChunkMutationResult {
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);
-        // Whole-state writes wait for the checkpoint that owns these files.
-        AwaitStatementChunkFilesLocked(lock, *chunk);
+        if (conditional) {
+            AwaitIntentChunkFilesLocked(lock, coord, *chunk);
+        } else {
+            AwaitChunkBacklogLocked(lock, coord, chunk);
+        }
         if (expected_version && ReportedVersion(chunk->version) != *expected_version)
             return {.ok = false, .version = ReportedVersion(chunk->version)};
         if (if_absent && ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))

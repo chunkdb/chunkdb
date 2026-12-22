@@ -917,7 +917,7 @@ void ChunkCoordinateIndex::PublishCheckpointCount(ChunkCoordinateNode& node, con
                 if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_COUNT_BEFORE_REPLACE_ENOSPC_ONCE"))
                     throw std::system_error(ENOSPC, std::generic_category(), "coordinate count publication");
                 CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_COUNT_BEFORE_REPLACE_ONCE");
-            });
+            }, nullptr, true, {}, "CHUNKDB_FAILPOINT_COUNT_DIR_SYNC_EIO_ONCE");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_COUNT_AFTER_PUBLISH_ONCE");
     } catch (const std::exception&) {
         if (replaced) {

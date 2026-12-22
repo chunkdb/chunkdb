@@ -13,6 +13,7 @@
 
 namespace chunkdb {
 class MaintenancePool;
+inline constexpr char kMaintenanceThreadName[] = "chunkdb-maint";
 
 class MaintenanceTask {
   private:
@@ -26,10 +27,11 @@ class MaintenanceTask {
     bool queued_ = false;
     bool running_ = false;
     bool again_ = false;
+    bool cancelled_ = false;
 };
 
 // A callback completes one bounded turn and returns whether work remains.
-// Callers close their own admission before Wait and retain callback owners.
+// Callers close their own admission before cancelling and retain callback owners.
 // A worker drops its task reference before waiters can see the turn end.
 class MaintenancePool {
   public:
@@ -45,6 +47,8 @@ class MaintenancePool {
     [[nodiscard]] bool NotifyAt(const std::shared_ptr<MaintenanceTask>& task, std::chrono::steady_clock::time_point due);
     void CancelDelayed(const std::shared_ptr<MaintenanceTask>& task);
     [[nodiscard]] std::exception_ptr Wait(const std::shared_ptr<MaintenanceTask>& task);
+    // Unlink a pending turn and wait only for a turn that has started.
+    [[nodiscard]] std::exception_ptr CancelAndWait(const std::shared_ptr<MaintenanceTask>& task);
 #ifdef CHUNKDB_FAILPOINTS
     // Runs on a worker after waiters can see the end of a turn.
     static void SetTurnEndHookForTests(void (*hook)()) noexcept;

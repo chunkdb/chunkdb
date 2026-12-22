@@ -22,6 +22,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -44,6 +45,7 @@
 #include "../src/chunk_store_internal.hpp"
 #include "chunk_file_header.hpp"
 #include "checkpoint.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "test_utils.hpp"
 
 #ifndef _WIN32
@@ -2101,6 +2103,227 @@ void TestWritesDoNotWaitForBackgroundCheckpointSyncs() {
     assert(reopened.GetBlockBits(0, 1) == "11011");
 }
 
+void TestRelaxedServerQueuesOrdinaryCheckpoints(std::size_t wal_threshold) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-checkpoint");
+    auto config = BaseConfig(dir.path());
+    config.checkpoint_update_interval = 1U;
+    config.checkpoint_wal_bytes = wal_threshold;
+    config.background_checkpoint_queue_limit = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    const auto width = static_cast<std::int64_t>(config.geometry.chunk_width_blocks);
+    constexpr std::int64_t queued_chunks = 12;
+    {
+        chunkdb::ChunkStore store(config);
+        store.WalBarrier();
+        store.ArmCheckpointBeforeWalRemovalPauseForTests();
+        auto trigger = std::async(std::launch::async, [&] { store.SetBlockBits(0, 0, "10101"); });
+        const bool checkpoint_started = store.WaitForCheckpointBeforeWalRemovalForTests();
+        const bool trigger_returned = trigger.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        const auto checkpoint_stats = store.RuntimeStats();
+        assert(checkpoint_stats.background_checkpoint_attempts == 1U && checkpoint_stats.background_checkpoints == 0U);
+        auto other = std::async(std::launch::async, [&] {
+            store.SetBlockBits(1, 0, "11111");  // The active checkpoint's suffix fits in the backlog.
+            for (std::int64_t x = 1; x <= queued_chunks; ++x)
+                for (const auto bits : {"11111", "00001", "10001", "01010"})
+                    store.SetBlockBits(x * width, 0, bits);
+        });
+        assert(other.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        other.get();
+        assert(store.RuntimeStats().background_queue_depth == static_cast<std::size_t>(queued_chunks));
+
+        // None of these four chunks can accept a fifth write while their
+        // jobs are still behind the paused checkpoint.
+        std::vector<std::future<void>> blocked;
+        for (std::int64_t x = 1; x <= 4; ++x)
+            blocked.push_back(std::async(std::launch::async, [&, x] { store.SetBlockBits(x * width, 0, "11100"); }));
+        chunkdb::BackupTestAccess::WaitForQueuedWriters(store, blocked.size());
+        for (std::int64_t x = 1; x <= 4; ++x) assert(store.GetBlockBits(x * width, 0) == "01010");
+
+        // A transaction reads an earlier queued chunk and writes a later
+        // one. It must release the earlier lock before waiting on the queue.
+        auto transaction = std::async(std::launch::async, [&] {
+            auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+            auto state = store.ReadChunkStateAt(*snapshot, {queued_chunks, 0});
+            chunkdb::BitCodec::WriteBits(state.payload, 0, "10101");
+            return store.CommitTransaction(*snapshot, {{5, 0}, {queued_chunks, 0}},
+                {{.coord = {queued_chunks, 0}, .state = std::move(state)}});
+        });
+        chunkdb::BackupTestAccess::WaitForQueuedWriters(store, blocked.size() + 1U);
+        store.ResumeCheckpointBeforeWalRemovalForTests();
+        trigger.get();
+        for (auto& writer : blocked) writer.get();
+        assert(transaction.get() != 0U);
+        assert(checkpoint_started && trigger_returned);
+        store.WalBarrier();
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+        assert(store.RuntimeStats().background_queue_full_inline == 0U);
+        assert(store.RuntimeStats().inline_checkpoint_us == 0U);
+    }
+    // The live worker advanced every queued chunk, including the idle ones.
+    const chunkdb::Geometry geometry(config.geometry);
+    for (std::int64_t x = 0; x <= queued_chunks; ++x)
+        assert(std::filesystem::exists(chunkdb::ChunkDataPath(dir.path(), geometry, {x, 0})));
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+    assert(reopened.GetBlockBits(1, 0) == "11111");
+    for (std::int64_t x = 1; x <= queued_chunks; ++x)
+        assert(reopened.GetBlockBits(x * width, 0) == (x <= 4 ? "11100" : x == queued_chunks ? "10101" : "01010"));
+}
+
+void TestMaintenancePauseAndCloseKeepQueuedWal() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-pause-queued-checkpoint");
+    auto config = BaseConfig(dir.path());
+    config.maintenance_workers = 1;
+    config.background_relaxed_checkpoints = true;
+    config.checkpoint_update_interval = 1;
+    config.wal_group_commit_updates = 100;
+    const auto width = config.geometry.chunk_width_blocks;
+    auto store = std::make_unique<chunkdb::ChunkStore>(config);
+    const auto pool = chunkdb::BackupTestAccess::MaintenanceWorkers(*store);
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto image = chunkdb::ChunkDataPath(dir.path(), geometry, {0, 0});
+
+    // Keep the table's job queued behind an unrelated task. Pausing the
+    // table must complete while that other task still occupies the worker.
+    std::promise<void> first_entered, first_release;
+    const auto first_released = first_release.get_future();
+    const auto first = pool->MakeTask([&] {
+        first_entered.set_value();
+        first_released.wait();
+        return false;
+    });
+    assert(pool->Notify(first));
+    assert(first_entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    store->SetBlockBits(0, 0, "10101");
+    auto stopped = std::async(std::launch::async, [&] { chunkdb::BackupTestAccess::StopMaintenance(*store); });
+    const bool stopped_while_queued = stopped.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    first_release.set_value();
+    stopped.get();
+    assert(stopped_while_queued);
+    assert(store->RuntimeStats().background_queue_depth == 1U && !std::filesystem::exists(image));
+    chunkdb::BackupTestAccess::StartMaintenance(*store);
+    chunkdb::BackupTestAccess::WaitForMaintenance(*store);
+    assert(std::filesystem::exists(image));
+
+    // Closing a store with another queued checkpoint flushes its pending
+    // batch into the WAL without waiting for the image to be written.
+    std::promise<void> second_entered, second_release;
+    const auto second_released = second_release.get_future();
+    const auto second = pool->MakeTask([&] {
+        second_entered.set_value();
+        second_released.wait();
+        return false;
+    });
+    assert(pool->Notify(second));
+    assert(second_entered.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    store->SetBlockBits(width, 0, "01010");
+    auto closed = std::async(std::launch::async, [&] { store.reset(); });
+    const bool closed_while_queued = closed.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    second_release.set_value();
+    closed.get();
+    assert(!pool->Wait(second));
+    assert(closed_while_queued);
+    assert(!std::filesystem::exists(chunkdb::ChunkDataPath(dir.path(), geometry, {1, 0})));
+    assert(std::filesystem::exists(chunkdb::ChunkWalPath(dir.path(), geometry, {1, 0})));
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+    assert(reopened.GetBlockBits(width, 0) == "01010");
+}
+
+void TestRelaxedServerDefersCompactionOnEviction() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-relaxed-server-eviction");
+    auto config = BaseConfig(dir.path());
+    {
+        chunkdb::ChunkStore store(config);
+        store.SetBlockBits(0, 0, "10101");
+        store.WalBarrier();
+    }
+    const chunkdb::Geometry geometry(config.geometry);
+    const auto image = chunkdb::ChunkDataPath(dir.path(), geometry, {0, 0});
+    assert(!std::filesystem::exists(image));
+    config.checkpoint_wal_bytes = 1U;
+    config.background_relaxed_checkpoints = true;
+    config.measure_io_phases = true;
+    {
+        chunkdb::ChunkStore store(config);
+        assert(store.GetBlockBits(0, 0) == "10101");
+        chunkdb::BackupTestAccess::Evict(store, {0, 0});
+        chunkdb::BackupTestAccess::WaitForMaintenance(store);
+        const auto stats = store.RuntimeStats();
+        assert(stats.background_checkpoints == 1U && stats.inline_checkpoint_us == 0U);
+        assert(std::filesystem::exists(image));
+    }
+    chunkdb::ChunkStore reopened(config);
+    assert(reopened.GetBlockBits(0, 0) == "10101");
+}
+
+void TestReportsPersistentRelaxedCheckpointError(bool background) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-reg-bg-checkpoint-error");
+    auto config = BaseConfig(dir.path());
+    config.background_maintenance = !background;
+    config.background_relaxed_checkpoints = background;
+    config.checkpoint_update_interval = 1U;
+    config.measure_io_phases = true;
+    chunkdb::ChunkStore store(config);
+    constexpr const char* failpoint = "CHUNKDB_FAILPOINT_CHECKPOINT_IMAGE_ENOSPC_ONCE";
+    for (const auto bits : {"11111", "00001", "10001", "01010"}) {
+        ScopedEnv fail(failpoint, "1");
+        store.SetBlockBits(0, 0, bits);
+        if (background) chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    }
+    const auto version = store.GetChunkVersion(0, 0);
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    const auto wal_bytes = ReadFileBytes(wal);
+    assert(!wal_bytes.empty());
+    const auto expect_disk_error = [&](const auto& mutate) {
+        bool refused = false;
+        try {
+            mutate();
+        } catch (const std::system_error& error) {
+            refused = error.code() == std::errc::no_space_on_device;
+        }
+        assert(refused && store.GetChunkVersion(0, 0) == version && store.GetBlockBits(0, 0) == "01010");
+        if (background) chunkdb::BackupTestAccess::WaitForMaintenance(store);
+    };
+    const auto expect_persistent_error = [&](const auto& mutate) {
+        ScopedEnv fail(failpoint, "1");
+        const auto before = store.RuntimeStats();
+        expect_disk_error(mutate);
+        assert(ReadFileBytes(wal) == wal_bytes);
+        if (background) {
+            const auto after = store.RuntimeStats();
+            assert(after.background_checkpoint_attempts == before.background_checkpoint_attempts + 1U);
+            assert(after.background_checkpoint_failures == before.background_checkpoint_failures + 1U);
+            assert(after.inline_checkpoint_us == 0U);
+        }
+    };
+    const auto ordinary_write = [&] { store.SetBlockBits(0, 0, "10011"); };
+    expect_persistent_error(ordinary_write);
+    if (background) {
+        const auto change = [](chunkdb::ChunkState& state) { chunkdb::BitCodec::WriteBits(state.payload, 0, "10011"); };
+        auto changed = store.ReadChunkState(0, 0);
+        change(changed);
+        expect_persistent_error([&] {
+            (void)store.CasChunkStateBytes(0, 0, version, changed.payload, changed.presence_bitmap);
+        });
+        expect_persistent_error([&] {
+            (void)store.ApplyChunkBatch(0, 0, true, version, {{.set = true, .x = 0, .y = 0, .bits = "10011"}});
+        });
+        expect_persistent_error([&] { (void)store.WriteChunkState({0, 0}, changed, version); });
+        expect_persistent_error([&] { (void)store.TransformChunkState({0, 0}, version, false, change); });
+        expect_persistent_error([&] {
+            auto snapshot = store.BeginTxnSnapshot(std::chrono::seconds(30));
+            auto state = store.ReadChunkStateAt(*snapshot, {0, 0});
+            change(state);
+            (void)store.CommitTransaction(*snapshot, {{0, 0}}, {{.coord = {0, 0}, .state = std::move(state)}});
+        });
+        expect_disk_error(ordinary_write);  // This request schedules a successful retry.
+    }
+    ordinary_write();
+    assert(store.GetBlockBits(0, 0) == "10011");
+}
+
 // A background checkpoint that fails after taking its image, with the WAL
 // kept or already removed, keeps the writes made while it synced; a barrier
 // issued meanwhile waits for it and every write survives a reopen.
@@ -2484,6 +2707,12 @@ int main() {
     TestScanContentionFallbackCachesTheChunk();
     TestBackgroundCheckpointFailureRetriesAndRecovers();
     TestWritesDoNotWaitForBackgroundCheckpointSyncs();
+    TestRelaxedServerQueuesOrdinaryCheckpoints(1U << 20U);
+    TestRelaxedServerQueuesOrdinaryCheckpoints(std::numeric_limits<std::size_t>::max() / 4U + 1U);
+    TestMaintenancePauseAndCloseKeepQueuedWal();
+    TestRelaxedServerDefersCompactionOnEviction();
+    TestReportsPersistentRelaxedCheckpointError(false);
+    TestReportsPersistentRelaxedCheckpointError(true);
     TestBackgroundCheckpointFailureKeepsWritesMadeDuringSyncs();
     TestBackgroundCheckpointsKeepConcurrentWrites();
     TestEmptyChunkGcOrderingAndRecovery();
