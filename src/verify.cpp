@@ -1392,12 +1392,18 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 throw std::runtime_error("apply decision requires a committed directory log");
             if (!log && !manifest->replication_membership && !replication_pending)
                 throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
-            if (log)
-                chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
-            else
+            // After the first synchronous write the tables no longer equal the
+            // genesis. Reading the log checked every batch of it.
+            const bool written = manifest->replication_term_vote && manifest->replication_term_vote->synchronous;
+            if (log) {
+                if (!written) chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
+            } else
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
-            if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
+            if (log && written && log->committed() != log->applied()) {
+                Report(counters, false, "replication_apply_pending", replication_log_path,
+                    "the next start applies the replicated writes that the tables miss");
+            } else if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
                 Report(counters, false, "replication_apply_pending", replication_log_path,
                     "managed server startup must finish committed catalog replay");
             }
@@ -1412,7 +1418,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == chunkdb::kMigrationsFileName || name == chunkdb::kMigrationPendingFileName || name == chunkdb::kFeaturePendingFileName ||
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
             name == chunkdb::kTableSwapPendingFileName || name == chunkdb::kReplicationGenesisFileName ||
-            name == chunkdb::kReplicationDirectoryLogName ||
+            name == chunkdb::kReplicationDirectoryLogName || name == chunkdb::kReplicationSegmentsName ||
             name == chunkdb::kReplicationInventoryName || name == chunkdb::kReplicationApplyName ||
             name == chunkdb::kReplicationAppliedName ||
             name.rfind(".chunkdb.lock", 0) == 0) {

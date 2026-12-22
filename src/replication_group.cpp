@@ -38,7 +38,9 @@
 #include "replication_directory_log.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
+#include "replication_log_segments.hpp"
 #include "replication_transfer.hpp"
+#include "replication_writes.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -195,7 +197,7 @@ void RequireSettledCut(const std::filesystem::path& root) {
 }
 
 void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
-    for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName,
+    for (const auto name : {kReplicationDirectoryLogName, kReplicationSegmentsName, kReplicationInventoryName, kReplicationApplyName,
             kReplicationAppliedName, kReplicationInstallName}) {
         if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
             Bad("replication artifact has no bootstrap or membership owner");
@@ -226,7 +228,8 @@ std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembershi
     if (term_vote) {
         if (!requires_log) Bad("term and vote require a directory log");
         CheckTermVote(membership, distinct, *term_vote);
-        version = term_vote->participating ? 4U : 3U;
+        if (term_vote->synchronous && !term_vote->participating) Bad("synchronous writes require elections");
+        version = term_vote->synchronous ? 5U : term_vote->participating ? 4U : 3U;
     }
     if (membership.initial_learners) version |= 0x10U;
     std::vector<std::uint8_t> bytes{version};
@@ -248,7 +251,7 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     const auto tag = reader.Take(1U).front();
     const auto version = tag & 0xefU;
     const bool supported = version == 1U || (version == 2U && requires_log) ||
-        ((version == 3U || version == 4U) && requires_log && term_vote);
+        (version >= 3U && version <= 5U && requires_log && term_vote);
     if (!supported) Bad("unknown membership version");
     ReplicationMembership membership;
     reader.Copy(membership.group);
@@ -266,7 +269,7 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     const bool distinct = CheckMembership(membership);
     std::optional<ReplicationTermVote> state;
     if (version >= 3U) {
-        state = ReplicationTermVote{reader.Term(), reader.Text(), version == 4U};
+        state = ReplicationTermVote{reader.Term(), reader.Text(), version >= 4U, version == 5U};
         CheckTermVote(membership, distinct, *state);
     }
     if (!reader.End()) Bad("trailing membership bytes");
@@ -449,6 +452,7 @@ void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManife
         Bad("replication term and vote changed since admission; restart required");
     if (current) {
         if (current->participating && !next.participating) Bad("cannot disable election participation");
+        next.synchronous = next.synchronous || current->synchronous;
         if (next.term < current->term) Bad("replication term cannot regress");
         if (next.term == current->term && !current->voted_for.empty() && next.voted_for != current->voted_for)
             Bad("replication vote already recorded for this term");
@@ -762,7 +766,8 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
     return reply;
 }
 
-std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request) {
+std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request,
+    std::optional<std::vector<std::uint8_t>>* parameter) {
     std::string line = request.vote ? "REPLICATION VOTE '" : "REPLICATION APPEND '";
     line += instance + "' " + std::to_string(request.term) + " " + std::to_string(request.previous.term) +
         " " + std::to_string(request.previous.index) + " '" + ReplicationDigestHex(request.prefix) + "'";
@@ -779,19 +784,28 @@ std::string ReplicationRpcStatement(const std::string& instance, const ElectionR
     if (request.snapshot) {
         line += " SNAPSHOT '" + ReplicationDigestHex(request.snapshot->preceding) + "'";
         payload(request.snapshot->payload);
-    } else if (request.entry) {
-        line += " ENTRY " + std::to_string(request.entry->position.term);
-        payload(request.entry->payload);
+    } else if (!request.entries.empty() && parameter) {
+        line += " ENTRIES $1";
+        *parameter = ReplicationLogSegments::EncodeBatch(request.previous.index, request.commit, request.entries);
+    } else if (!request.entries.empty()) {
+        line += " ENTRY " + std::to_string(request.entries.front().position.term);
+        payload(request.entries.front().payload);
     }
     return line;
 }
 
-std::string HandleReplicationRpc(ReplicationElection& election, std::string_view member, const cql::ReplicationRpc& rpc) {
+std::string HandleReplicationRpc(ReplicationElection& election, std::string_view member, const cql::ReplicationRpc& rpc,
+    std::span<const std::optional<std::string>> parameters) {
     ElectionRequest request{rpc.vote, rpc.term, {rpc.previous_term, rpc.previous_index},
         ParseHex<32U>(rpc.prefix), rpc.commit};
     if (rpc.entry_term) {
         const auto payload = ParseHex<96U>(rpc.payload);
-        request.entry = DirectoryLogEntry{{rpc.entry_term, rpc.previous_index + 1U}, {payload.begin(), payload.end()}};
+        request.entries.push_back({{rpc.entry_term, rpc.previous_index + 1U}, {payload.begin(), payload.end()}});
+    } else if (rpc.entries.index != 0U) {
+        const auto& bytes = parameters[rpc.entries.index - 1U];
+        if (!bytes) Bad("ENTRIES must not be NULL");
+        const auto raw = crypto::Bytes(*bytes);
+        request.entries = ReplicationLogSegments::DecodeBatch({raw.begin(), raw.end()}, rpc.previous_index);
     } else if (!rpc.snapshot.empty()) {
         const auto payload = ParseHex<96U>(rpc.payload);
         request.snapshot = ElectionSnapshot{ParseHex<32U>(rpc.snapshot), {payload.begin(), payload.end()}};
@@ -831,7 +845,8 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     const auto term = status ? status->state.term : group->term.value_or(0U);
     Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U) +
         (offer_fetch ? 1U : 0U) + (show_cut ? 2U : 0U) + (show_term ? 1U : 0U) +
-        (status ? 3U + (peer ? 2U : 0U) + (include_voters ? 4U : 0U) : 0U) + (sets ? 2U : 0U));
+        (status ? 4U + (peer ? 3U : 0U) + (include_voters ? 4U : 0U) : 0U) + (sets ? 2U : 0U) +
+        (include_voters && status && status->synchronous ? 3U : 0U));
     text("state", membership ? "bootstrapped" : "bootstrap_required");
     Protocol::AppendBulk(reply, "writes_fenced");
     Protocol::AppendBoolean(reply, !status || !status->serving);
@@ -856,7 +871,10 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         text("leader_id", status->leader);
         const auto leader = std::ranges::find(membership->voters, status->leader, &ReplicationVoter::member);
         text("leader_endpoint", leader == membership->voters.end() ? std::string_view{} : leader->endpoint);
+        text("mode", status->synchronous ? "synchronous" : "membership");
         if (peer) {
+            Protocol::AppendBulk(reply, "sync_writes");
+            Protocol::AppendBoolean(reply, status->synchronous);
             text("instance_id", group->election->instance);
             text("catalog_cut", group->election->CatalogCut());
         }
@@ -867,7 +885,23 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
             Protocol::AppendBulk(reply, "last_index");
             Protocol::AppendInteger(reply, status->last.index);
             Protocol::AppendBulk(reply, "applied_index");
-            Protocol::AppendInteger(reply, status->committed.index);
+            Protocol::AppendInteger(reply, group->writes ? group->writes->Applied() : status->committed.index);
+        }
+        if (include_voters && status->synchronous) {
+            Protocol::AppendBulk(reply, "durable_index");
+            Protocol::AppendInteger(reply, status->durable);
+            Protocol::AppendBulk(reply, "applied_durable_index");
+            Protocol::AppendInteger(reply, status->applied_durable);
+            Protocol::AppendBulk(reply, "progress");
+            Protocol::AppendArrayHeader(reply, status->peers.size());
+            for (const auto& progress : status->peers) {
+                Protocol::AppendMapHeader(reply, 3U);
+                text("member_id", progress.member);
+                Protocol::AppendBulk(reply, "matched_index");
+                Protocol::AppendInteger(reply, progress.matched);
+                Protocol::AppendBulk(reply, "needs_snapshot");
+                Protocol::AppendBoolean(reply, progress.needs_snapshot);
+            }
         }
     }
     if (show_cut) {

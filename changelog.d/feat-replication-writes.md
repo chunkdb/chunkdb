@@ -1,0 +1,3 @@
+- Take writes on the elected leader of a replication group with `--replication-sync-writes on` and acknowledge them only after a majority of voters has them durable (#155)
+- Apply single writes, transactions over several tables, conditions, messages, tags, request IDs and expiry on every member from one log, with the same epochs, revisions and feed events (#155)
+- Store the replication log of such a group in append-only segments, so that concurrent writes share one sync and one network round (#155)

@@ -201,6 +201,10 @@ add_library(chunkdb_core STATIC
     src/table_indexes.cpp
     src/table_stats.cpp
     src/replication_directory_log.cpp
+    src/replication_log_segments.cpp
+    src/replication_write_entry.cpp
+    src/replication_writes.cpp
+    src/managed_commit.cpp
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
     src/replication_snapshot.cpp
@@ -885,6 +889,13 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_election_crash chunkdb_replication_election_test --crash)
     set_tests_properties(replication_election replication_election_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
+    target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_writes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_writes COMMAND chunkdb_replication_writes_test)
+    chunkdb_add_crash_test(replication_writes_crash chunkdb_replication_writes_test --crash)
+    set_tests_properties(replication_writes replication_writes_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -979,6 +990,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_election_process COMMAND chunkdb_server_process_test --replication-elections
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_election_process PROPERTIES TIMEOUT 120)
+            add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-sync-writes
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_writes_process PROPERTIES TIMEOUT 180)
             chunkdb_add_crash_test(replication_catch_up_crash chunkdb_server_process_test --replication-catch-up-crash
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_catch_up_crash PROPERTIES TIMEOUT 180)
@@ -1616,6 +1630,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_feature_activation_records_test
         chunkdb_replication_group_test
         chunkdb_replication_election_test
+        chunkdb_replication_writes_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1776,6 +1791,7 @@ if(CHUNKDB_BUILD_TESTS)
         feature_activation_records
         replication_group
         replication_election
+        replication_writes
         migrations_engine
         feed_slot_records
         feed_archive_reader

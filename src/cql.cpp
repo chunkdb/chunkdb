@@ -1779,6 +1779,8 @@ class Parser {
                         rpc.payload = text();
                         if (rpc.snapshot.size() != 64U || rpc.payload.size() != 192U)
                             Fail(Peek().column, "expected a 32-byte digest and 96-byte election entry in hex");
+                    } else if (Accept("entries")) {
+                        rpc.entries = IdParameter("ENTRIES");
                     }
                 }
                 return rpc;

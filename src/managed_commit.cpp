@@ -1,0 +1,310 @@
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "checkpoint.hpp"
+#include "chunk_store_internal.hpp"
+#include "chunkdb/change_feed.hpp"
+#include "chunkdb/chunk_store.hpp"
+#include "chunkdb/file_layout.hpp"
+#include "chunkdb/logging.hpp"
+#include "feature_flags.hpp"
+#include "replication_writes.hpp"
+#include "statement_control.hpp"
+#include "txn_block_rows.hpp"
+#include "txn_stage.hpp"
+#include "wal_replay.hpp"
+#include "wal_writer.hpp"
+
+// Commits of a replication group with synchronous writes
+// (docs/design/FAILOVER.md). A commit is one native WAL frame for each
+// changed chunk, decided on the leader and applied unchanged by every member.
+namespace chunkdb {
+namespace {
+
+// A frame without its revision, which only the log order gives.
+struct ManagedFrame {
+    std::size_t table = 0U;
+    std::unique_ptr<WalFrameBuilder> builder{};
+};
+
+// A chunk without content has revision 0 here. Members can remember its
+// deletion differently, but they agree that it is empty.
+template <class Chunk>
+std::uint64_t ContentRevision(const Geometry& geometry, const Chunk& chunk) {
+    return ChunkPopulated(geometry, chunk.presence_bitmap, chunk.chunk_columns.get()) ? chunk.version : 0U;
+}
+
+template <class Chunk>
+ChunkState CopyChunk(const Chunk& chunk) {
+    return {.version = chunk.version, .payload = chunk.payload, .presence_bitmap = chunk.presence_bitmap,
+        .vars = chunk.vars, .written = chunk.written, .commit_time_ms = chunk.commit_time_ms,
+        .chunk_columns = chunk.chunk_columns};
+}
+
+[[noreturn]] void Diverged(const ChunkStore& store, const ChunkCoord& coord, const std::string& detail) {
+    throw std::runtime_error("table " + store.data_dir().filename().string() + ", chunk (" + std::to_string(coord.x) +
+        "," + std::to_string(coord.y) + "," + std::to_string(coord.z) +
+        ") differs from the replication log: " + detail);
+}
+
+}  // namespace
+
+std::uint64_t ChunkStore::ManagedRevisionFloor() const noexcept {
+    return std::max(managed_clock_floor_, version_clock_.load(std::memory_order_seq_cst));
+}
+
+void ChunkStore::StageManagedCommit(ReplicationWrites& writes, ManagedCommit& commit) {
+    auto& tables = commit.tables;
+    const auto* metadata = CurrentWriteMetadata();
+    TxnGroupPlan planned(tables);
+    if (!PlanTransactionGroup(planned, tables, commit.deadline, metadata, commit.request != nullptr, nullptr,
+            /*managed=*/true))
+        return;
+    if (planned.member_count == 0U) {
+        // Nothing to replicate: the current revision is the answer.
+        for (auto& table : tables)
+            if (table.edit) table.edit->applied = true;
+        return;
+    }
+
+    const auto writers = std::count_if(tables.begin(), tables.end(), [](const TxnGroupTable& table) { return table.writer; });
+    std::unique_lock order(writes.order_mutex_, std::defer_lock);
+    WriteEntry entry{.txn = 0U, .created_ms = UnixMillisNow(), .user = std::string(CurrentWriteUser())};
+    if (writers > 1 || commit.request) {
+        // The frames name the transaction, so its number comes first.
+        order.lock();
+        entry.txn = writes.NextTxn();
+    }
+    if (commit.request) entry.request = *commit.request;
+    const auto identity = TransactionGroupIdentity(planned, tables, entry.txn);
+
+    // The frames keep pointers into the entry until they are finished.
+    entry.tables.reserve(tables.size());
+    std::vector<ManagedFrame> frames;
+    frames.reserve(planned.member_count);
+    for (std::size_t i = 0U; i < tables.size(); ++i) {
+        if (!tables[i].writer) continue;
+        auto& store = *tables[i].store;
+        auto& part = *planned.parts[i];
+        auto& plan = part.plan;
+        auto& output = entry.tables.emplace_back();
+        output.epoch = store.store_id_;
+        output.name = tables[i].name;
+        output.chunks.reserve(plan.changes.size());
+        const auto& layout = store.geometry_.layout();
+        const auto user = (store.features_.incompat & kFeatureFeedSlots) != 0U
+            ? std::optional<std::string_view>(entry.user) : std::nullopt;
+        // A stamped or timed write took its time before its checks.
+        const bool timed = plan.commit_time_ms != 0U;
+        for (const auto& change : plan.changes) {
+            const auto& chunk = *change.target->chunk;
+            if (!timed) plan.commit_time_ms = store.NextCommitTimeMs(chunk);
+            auto& member = output.chunks.emplace_back();
+            member.coord = change.target->coord;
+            member.before_revision = ContentRevision(store.geometry_, chunk);
+            std::optional<ChunkState> rows;
+            if (change.write == nullptr) {
+                // The rows of an open transaction, on the chunk as it is now.
+                rows = CopyChunk(chunk);
+                for (const auto& row : plan.rebase->rows)
+                    if (row.key.chunk == member.coord) OverlayTxnBlockRow(layout, *rows, row.key.index, row.after);
+                rows->written = true;
+                if (!rows->chunk_columns) rows->chunk_columns = store.geometry_.default_chunk_columns();
+            }
+            const auto& state = change.write != nullptr ? change.write->state : *rows;
+            const bool first = &change == &plan.changes.front();
+            auto builder = std::make_unique<WalFrameBuilder>(&member.frame, layout.schema().version,
+                std::vector<std::uint8_t>{}, user, false, first ? part.metadata.message : nullptr,
+                first ? part.metadata.tag : nullptr, first ? std::span<const std::uint8_t>(identity) : std::span<const std::uint8_t>{});
+            AppendDiffSpans(builder.get(), 0U, chunk.payload, state.payload);
+            AppendDiffSpans(builder.get(), store.geometry_.ChunkPayloadBytes(), chunk.presence_bitmap, state.presence_bitmap);
+            AppendVarDiff(builder.get(), chunk.vars, state.vars);
+            // A member can hold an empty chunk without its columns.
+            const auto* columns = state.chunk_columns.get();
+            if (columns != nullptr && (member.before_revision == 0U || !chunk.chunk_columns ||
+                    columns->bytes != chunk.chunk_columns->bytes))
+                builder->AppendChunkColumns(*columns);
+            if (builder->record_count() == 0U)
+                builder->AppendSpan(static_cast<std::uint32_t>(store.geometry_.ChunkPayloadBytes()),
+                    state.presence_bitmap.data(), state.presence_bitmap.size());
+            frames.push_back({entry.tables.size() - 1U, std::move(builder)});
+        }
+        output.commit_time_ms = plan.changes.empty() ? 0U : plan.commit_time_ms;
+    }
+
+    if (!order.owns_lock()) order.lock();
+    std::size_t written = 0U;
+    for (const auto& table : tables) {
+        if (!table.writer) continue;
+        auto& output = entry.tables[written++];
+        if (!output.chunks.empty()) output.revision = writes.NextRevision(*table.store);
+    }
+    for (auto& frame : frames) {
+        const auto& table = entry.tables[frame.table];
+        (void)frame.builder->Finish(table.revision, table.commit_time_ms);
+    }
+    writes.Stage(commit, entry);
+}
+
+void ChunkStore::ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo) {
+    const ScopedWriteUser user(entry.user);
+    const auto count = entry.tables.size();
+    if (stores.size() != count) throw std::logic_error("a replicated write has another number of tables");
+    std::vector<std::unique_lock<StatementMutex>> admissions;
+    std::pmr::vector<TxnStage::Target> targets;
+    std::vector<std::vector<TxnChunkWrite>> writes(count);
+    std::size_t chunks = 0U;
+    for (std::size_t i = 0U; i < count; ++i) {
+        const auto& table = entry.tables[i];
+        if (table.chunks.empty()) continue;
+        auto& store = *stores[i];
+        if (!store.managed_ || store.access_mode_ != AccessMode::kReadWrite || store.store_id_ != table.epoch)
+            throw std::logic_error("a replicated write names a table this member does not manage");
+        store.ThrowIfDurabilityPoisoned();
+        if (store.secondary_indexes_) admissions.push_back(LockSecondaryIndexMutation(*store.secondary_indexes_));
+        writes[i].resize(table.chunks.size());
+        for (std::size_t c = 0U; c < table.chunks.size(); ++c)
+            targets.push_back(TxnStage::Target{.coord = table.chunks[c].coord, .write = c, .chunk = nullptr, .store = &store});
+        chunks += table.chunks.size();
+    }
+    TxnStage::HeldLocks locks(std::pmr::get_default_resource());
+    TxnStage::Lock(targets, locks, std::chrono::steady_clock::now() + std::chrono::hours(24));
+
+    // Every frame is validated and applied to a private state first.
+    std::vector<std::unique_ptr<TxnStage>> plans(count);
+    std::vector<std::optional<PreparedTableIndexes>> indexes(count);
+    std::size_t offset = 0U;
+    for (std::size_t i = 0U; i < count; ++i) {
+        const auto& table = entry.tables[i];
+        if (table.chunks.empty()) continue;
+        auto& store = *stores[i];
+        auto& plan = *(plans[i] = std::make_unique<TxnStage>(std::pmr::get_default_resource()));
+        plan.targets = std::span(targets).subspan(offset, table.chunks.size());
+        offset += table.chunks.size();
+        plan.changes.reserve(table.chunks.size());
+        for (std::size_t c = 0U; c < table.chunks.size(); ++c) {
+            const auto& target = plan.targets[c];
+            const auto& chunk = *target.chunk;
+            const auto& member = table.chunks[c];
+            if (target.store != &store || target.coord != member.coord) throw std::logic_error("unordered replicated write");
+            if (redo && chunk.version >= table.revision) {
+                // The stopped process may have left this frame without a
+                // sync, and the applied position will cover it.
+                store.NoteUnsyncedFile(ChunkWalPath(store.data_dir_, store.geometry_, member.coord));
+                store.NoteUnsyncedDir(ChunkWalPath(store.data_dir_, store.geometry_, member.coord).parent_path());
+                continue;
+            }
+            if (const auto held = ContentRevision(store.geometry_, chunk); held != member.before_revision)
+                Diverged(store, member.coord, "it has revision " + std::to_string(held) + ", the write follows " +
+                    std::to_string(member.before_revision));
+            auto& write = writes[i][c];
+            write.coord = member.coord;
+            write.state = CopyChunk(chunk);
+            const auto frame = ReplayFeedFrame(member.frame, store.geometry_, &write.state, store.features_);
+            if (frame.revision != table.revision || frame.commit_time_ms != table.commit_time_ms)
+                Diverged(store, member.coord, "its frame has another identity");
+            plan.changes.push_back(TxnStage::Change{.target = &target, .write = &write});
+            plan.changes.back().bytes = member.frame;
+        }
+        if (plan.changes.empty()) continue;
+
+        // Everything that can fail without touching a file.
+        const ScopedDurabilitySync sync(store.durability_sync_state_.get());
+        store.ReserveReplicatedRevision(table.revision);
+        plan.version = table.revision;
+        plan.commit_time_ms = table.commit_time_ms;
+        // A snapshot can still open at the old clock.
+        plan.keep_states = true;
+        plan.feed.emplace(store);
+        plan.feed->Version(plan.version);
+        for (auto& change : plan.changes) {
+            auto& chunk = *change.target->chunk;
+            change.before_count = chunk.present_blocks;
+            change.native_bytes = change.bytes.size() +
+                (chunk.wal_header_written ? 0U : ChunkWalHeaderBytes(store.geometry_.dims()));
+            change.keep.coordinate = store.coordinate_index_->Prepare(change.target->coord, &chunk.coordinate_node);
+            plan.feed->Before(change.target->coord, chunk.payload, chunk.presence_bitmap, chunk.vars,
+                chunk.chunk_columns.get(), chunk.written);
+            plan.feed->Capture(change.bytes, change.bytes.size());
+            change.keep.node = TxnHistory::Reserve(change.target->coord, plan.version, ChunkState{});
+        }
+        if (store.secondary_indexes_)
+            store.PrepareSecondaryIndexes(plan.version, [&](const auto& visit) { plan.VisitIndexes(visit); },
+                indexes[i].emplace());
+    }
+
+    // The log holds the decision, so no intent is needed: a restart finds the
+    // chunks that have the revision and applies the rest again. The frames
+    // go out without a sync for the same reason.
+    for (std::size_t i = 0U; i < count; ++i) {
+        if (!plans[i]) continue;
+        auto& store = *stores[i];
+        const ScopedDurabilitySync sync(store.durability_sync_state_.get());
+        for (auto& change : plans[i]->changes) {
+            auto& chunk = change.target->chunk;
+            if (!chunk->wal_batch.empty()) throw std::logic_error("a managed chunk has a staged local write");
+            chunk->wal_batch = std::move(change.bytes);
+            chunk->pending_wal_flush_updates = 1U;
+            try {
+                store.FlushWalBatch(change.target->coord, chunk, /*force_sync=*/false, /*allow_pool=*/chunks == 1U);
+            } catch (const std::exception&) {
+                chunk->wal_batch.clear();
+                chunk->pending_wal_flush_updates = 0U;
+                throw;
+            }
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_WRITE_AFTER_FRAME_ONCE");
+        }
+    }
+
+    // As for a follower's group: the clocks first, every producer bound held
+    // until all tables have published.
+    for (std::size_t i = 0U; i < count; ++i) {
+        if (!plans[i]) continue;
+        auto& store = *stores[i];
+        const auto next = entry.tables[i].revision + 1U;
+        if (store.version_clock_.load(std::memory_order_seq_cst) < next)
+            store.version_clock_.store(next, std::memory_order_seq_cst);
+        // A later leader must not give a commit an earlier time.
+        auto last = store.last_commit_time_ms_.load(std::memory_order_relaxed);
+        while (last < entry.tables[i].commit_time_ms && !store.last_commit_time_ms_.compare_exchange_weak(
+                last, entry.tables[i].commit_time_ms, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+        plans[i]->keep_states = store.txn_history_->OpenCount() > 0U;
+    }
+    for (std::size_t i = 0U; i < count; ++i) {
+        if (!plans[i] || plans[i]->changes.empty()) continue;
+        if (indexes[i]) indexes[i]->Publish();
+        stores[i]->PublishTxnStage(*plans[i], nullptr);
+    }
+    for (const auto& plan : plans)
+        if (plan && plan->feed) plan->feed->Commit();
+    locks.Release();
+    for (const auto& plan : plans)
+        if (plan) plan->feed.reset();
+    admissions.clear();
+
+    for (std::size_t i = 0U; i < count; ++i) {
+        if (!plans[i]) continue;
+        auto& store = *stores[i];
+        const ScopedDurabilitySync sync(store.durability_sync_state_.get());
+        for (const auto& change : plans[i]->changes) {
+            try {
+                const auto& chunk = change.target->chunk;
+                std::unique_lock lock(chunk->mutex);
+                if (!store.BackgroundRelaxedCheckpoints()) store.AwaitChunkFilesLocked(lock, *chunk);
+                store.MaybeCheckpointChunk(change.target->coord, chunk, &ChunkStore::FlushSecondaryIndexes);
+            } catch (const std::exception& error) {
+                LogMessage(LogLevel::kWarn, LogComponent::kRecovery,
+                    "replicated write kept its WAL after a checkpoint failure", {{"error", error.what()}});
+            }
+        }
+    }
+}
+
+}  // namespace chunkdb

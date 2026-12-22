@@ -40,6 +40,7 @@ It waits for a running commit with that ID as a repeat does.
 
 A commit with an ID is durable in every durability mode, and its ID is recorded with it: after a crash both are known or neither is. It costs several file syncs, and commits with an ID and cross-table commits of one data directory run one at a time.
 If the commit's outcome could not be confirmed, the write, its repeats and SHOW COMMIT return OUTCOME_UNKNOWN until the writer restarts and settles it.
+In a group with [synchronous writes](replication-group.md#synchronous-writes) no restart is needed. A repeat and SHOW COMMIT on the serving leader wait for the pending commit. Null from another member only means that it has not applied such a commit yet.
 Results stay known for `limits.request_id_window_ms` and within `limits.request_id_max_bytes` together, 10 minutes and 64 MiB by default. The oldest leave first. After that the same ID is a new request, so stop repeating within the window.
 A result larger than the whole bound returns `INVALID_ARGUMENT reason=id_result_too_large` before anything is written.
 IDs need the exclusive writer of a data directory with `commit_groups` and WAL archiving off. With archiving on, results already known are still returned and a new ID returns `INVALID_ARGUMENT reason=archive_enabled`.

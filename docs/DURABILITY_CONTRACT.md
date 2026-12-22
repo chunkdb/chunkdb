@@ -30,6 +30,7 @@ The internal commit-group planner distinguishes an incomplete relaxed observatio
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
 - [Replication group bootstrap, directory replay, guarded snapshot installation, log compaction and running catch-up](durability/replication-group.md)
 - [Local replication term and vote durability](durability/replication-group.md#local-term-and-vote-durability)
+- [Synchronous writes of a replication group](durability/replication-group.md#synchronous-writes)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)

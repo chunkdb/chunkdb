@@ -539,7 +539,7 @@ void ChangeFeed::EnableReplication(ChunkStore& store) {
     // populated primary needs a new cut. Followers do not collect locally
     // and take their revisions only through APPLY.
     const auto clock = store.version_clock_.load(std::memory_order_seq_cst);
-    const auto start = store.follower() ? clock - 1U :
+    const auto start = store.RevisionsFromLog() ? clock - 1U :
         empty ? store.FeedStartClock(clock) - 1U : store.NextChunkVersion();
     std::lock_guard lock(mutex_);
     replication_started_empty_ = empty;

@@ -97,6 +97,20 @@ ALTER REPLICATION GROUP REMOVE MEMBER 'c'
 
 Keep majorities of both rosters reachable during the transition. Removing a leader causes it to step down and can leave the result unknown to that session. Check the committed roster on the new leader. Retire a removed identity permanently. Editing the bootstrap file cannot grant voting rights or introduce an unprovisioned identity.
 
+## Take writes with a quorum
+
+Create the tables, indexes and users before bootstrapping the group, and drop feed slots. Later changes to them are refused. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
+
+```sh
+chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-password-file ./peer-password --replication-sync-writes on
+```
+
+The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
+
+Send writes to the leader. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
+
+Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away. `needs_snapshot` in the leader's `progress` marks a member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps.
+
 ## Inspect membership
 
 Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. During a committed joint change, both `voters` and `incoming_voters` are populated. Use `commit_term` for pinned catch-up before election admission. [All fields and error reasons](../../protocol/replication-group.md)

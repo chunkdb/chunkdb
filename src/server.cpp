@@ -635,7 +635,7 @@ void ChunkServer::Stop() {
         pending_count = pending_clients_.size();
         // Tracked statements retain their connection until the transport
         // claims queued cancellation or the running worker returns it.
-        while (!pending_clients_.empty()) pending_clients_.pop();
+        pending_clients_.clear();
         PublishWorkerAvailabilityLocked();
     }
 
@@ -727,7 +727,7 @@ void ChunkServer::RunWorker(std::size_t worker_index) {
             } else {
                 if (pending_clients_.empty()) return;
                 client = std::move(pending_clients_.front());
-                pending_clients_.pop();
+                pending_clients_.pop_front();
                 --free_workers_;
                 PublishWorkerAvailabilityLocked();
                 // A refused dispatch stays with IdleIo until a FIFO pop.

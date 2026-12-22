@@ -55,10 +55,14 @@ class ChunkCoordinateIndex;
 struct WriteMetadata;
 struct CommitTxn;
 struct TxnGroupTable;
+struct TxnGroupEdit;
 class TxnGroupJournal;
 struct PreparedTableIndexes;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
+struct WriteEntry;
+struct ManagedCommit;
+class ReplicationWrites;
 struct VersionClockWaitTestHook;
 class DurabilitySyncState;
 class SharedDurabilityLog;
@@ -498,6 +502,8 @@ struct StoreConfig {
     // background_maintenance unless they choose a policy explicitly.
     std::optional<bool> background_relaxed_checkpoints{};
     std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
+    // The table changes only by applying entries of the replication log.
+    bool managed = false;
 };
 
 // Defaults for world-oriented reads; request admission uses QueryLimits.
@@ -718,7 +724,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
   public:
     enum class Stage {
         kPublication, kWalAppendRepair, kTransactionCommitSync,
-        kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest, kTablePromotion
+        kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest, kTablePromotion, kReplicationQuorum
     };
     explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication)
         : std::runtime_error(std::move(message)), stage_(stage) {}
@@ -734,6 +740,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
             case Stage::kBarrierSync: return "barrier_sync";
             case Stage::kIndexManifest: return "index_manifest";
             case Stage::kTablePromotion: return "table_promotion";
+            case Stage::kReplicationQuorum: return "replication_quorum";
             case Stage::kPublication: return "write_publication";
         }
         return "write_publication";
@@ -1512,6 +1519,7 @@ class ChunkStore {
   private:
     friend class StoreResources;
     friend class TableCatalog;
+    friend class ReplicationWrites;
     friend class ReplicationGenesis;
     friend struct TableIndexBuild;
     friend class Table;
@@ -1796,6 +1804,9 @@ class ChunkStore {
     std::optional<TableLineage> lineage_;
     // The follower option's base revision; std::nullopt for an ordinary table.
     std::optional<std::uint64_t> follower_base_;
+    // A table of a replication group with synchronous writes.
+    bool managed_ = false;
+    std::uint64_t managed_clock_floor_ = 0U;
     // Serializes APPLY on a follower.
     std::mutex replication_apply_mutex_;
     // The effective name floor (ReportedVersion); 0 for followers or when absent.
@@ -2324,6 +2335,25 @@ class ChunkStore {
     // identity, the tables' source revisions and commit times.
     static std::string CommitTransactionGroup(TxnGroupJournal& journal, std::vector<TxnGroupTable> tables,
         std::chrono::steady_clock::time_point deadline, const CommitTxn* source);
+    struct TxnGroupPlan;
+    [[nodiscard]] static bool PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupTable>& tables,
+        std::chrono::steady_clock::time_point deadline, const WriteMetadata* metadata, bool force_change,
+        const CommitTxn* source, bool managed);
+    // The encoded TXN value of a commit over several tables, or empty.
+    [[nodiscard]] static std::vector<std::uint8_t> TransactionGroupIdentity(const TxnGroupPlan& group,
+        const std::vector<TxnGroupTable>& tables, std::uint64_t txn);
+    // Commits of a replication group (managed_commit.cpp). The leader plans a
+    // write and puts its whole effect in the log. Every member, the leader
+    // included, then changes its tables only by applying the entry.
+    static void StageManagedCommit(ReplicationWrites& writes, ManagedCommit& commit);
+    // `redo` skips chunks that already have the entry's revision, after a
+    // restart that kept part of it. An error leaves the tables unusable.
+    static void ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo);
+    // The lowest revision a leader can give next, above every one this table
+    // or an earlier owner of its name ever reported.
+    [[nodiscard]] std::uint64_t ManagedRevisionFloor() const noexcept;
+    // Whether the revisions of this table come from a log or a primary.
+    [[nodiscard]] bool RevisionsFromLog() const noexcept { return managed_ || follower_base_.has_value(); }
     // SET BLOCK and SET CHUNK on a copy of the chunk a commit with an ID holds
     // locked, with the checks WriteBlockDecided and TransformChunkState make.
     [[nodiscard]] bool DecideBlockInState(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z,
@@ -2836,13 +2866,25 @@ class StoreResources {
     friend struct TableIndexTestAccess;
 
     [[nodiscard]] std::shared_ptr<MaintenancePool> MaintenanceWorkers();
+    // Where expiry sweeps run. With synchronous writes a deletion waits for
+    // its application, which can wait for a checkpoint queued on the shared
+    // workers. Sweeps then have a worker of their own.
+    [[nodiscard]] std::shared_ptr<MaintenancePool> ExpiryWorkers();
     const std::size_t maintenance_workers_;
     std::mutex maintenance_pool_mutex_;
     std::shared_ptr<MaintenancePool> maintenance_pool_;
+    std::shared_ptr<MaintenancePool> expiry_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
     // Set during managed catalog admission, before the process serves reads.
     std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
+    // How background work writes in a directory with synchronous writes. Set
+    // by the catalog before it starts any.
+    struct ManagedHooks {
+        std::function<bool()> leading{};
+        std::function<void(ChunkStore&, TxnGroupEdit&)> commit{};
+    };
+    std::shared_ptr<const ManagedHooks> managed_hooks_{};
 
     struct WalStreamState {
         std::weak_ptr<ChunkStore::RegularChunk> chunk;

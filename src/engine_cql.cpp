@@ -68,6 +68,8 @@
 #include "replication_push.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
+#include "replication_write_entry.hpp"
+#include "replication_writes.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_block_memory.hpp"
 #include "txn_group.hpp"
@@ -1468,6 +1470,28 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::Unwatch>(statement) || std::holds_alternative<cql::Ack>(statement);
 }
 
+// What a connection between members of a replication group runs.
+[[nodiscard]] bool PeerStatement(const cql::Statement& statement) {
+    return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ReplicationHello>(statement) ||
+           std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationFetch>(statement);
+}
+
+[[nodiscard]] bool WritesBlocks(const cql::Statement& statement) {
+    return std::holds_alternative<cql::SetBlock>(statement) || std::holds_alternative<cql::DeleteBlock>(statement) ||
+           std::holds_alternative<cql::SetChunk>(statement);
+}
+
+// What every member of a group with synchronous writes runs besides writes:
+// it reads the member's applied cut or changes only the connection. The rest
+// changes state that the replication log does not carry yet, or that a new
+// leader would not have.
+[[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
+    return (AvailableReadOnly(statement) && !std::holds_alternative<cql::Ack>(statement)) ||
+           std::holds_alternative<cql::Begin>(statement) || std::holds_alternative<cql::Watch>(statement) ||
+           std::holds_alternative<cql::ShowCommit>(statement) || std::holds_alternative<cql::FlushWal>(statement) ||
+           std::holds_alternative<cql::CheckTable>(statement);
+}
+
 [[nodiscard]] std::size_t StateBytes(const ChunkState& state) {
     return state.payload.size() + state.presence_bitmap.size() + state.vars.encoded_size() +
         (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
@@ -2449,6 +2473,19 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         request.plan = PayloadPlan::kParameters;
         return request;
     }
+    if (const auto* rpc = std::get_if<cql::ReplicationRpc>(&parsed.statement)) {
+        if (!session.replication_peer)
+            return reject(Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
+                {{"reason", "peer_required"}}));
+        // A larger entry travels alone. The slack covers the batch framing.
+        const auto limit = std::max(kReplicationAppendBytes, kMaxWriteEntryBytes) + 64U * 1024U;
+        if (rpc->entries.index != 1U || parsed.parameters != 1U)
+            return reject(Protocol::Error("SYNTAX", "ENTRIES takes $1"));
+        request.parameter_limits = {limit};
+        request.parameter_bytes_limit = limit;
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
     if (std::holds_alternative<cql::Apply>(parsed.statement)) {
         // Only REPLICATION sends a push that large.
         if (!HasServerRight(session, ServerRight::kReplication))
@@ -2586,10 +2623,7 @@ std::string CommandEngine::ExecuteStatement(
                     std::to_string(parameters.size()));
         }
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
-            if (session.replication_peer && !std::holds_alternative<cql::Ping>(parsed.statement) &&
-                !std::holds_alternative<cql::ReplicationHello>(parsed.statement) &&
-                !std::holds_alternative<cql::ReplicationRpc>(parsed.statement) &&
-                !std::holds_alternative<cql::ReplicationFetch>(parsed.statement)) {
+            if (session.replication_peer && !PeerStatement(parsed.statement)) {
                 return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
                     {{"reason", "peer_connection"}});
             }
@@ -2606,6 +2640,15 @@ std::string CommandEngine::ExecuteStatement(
                     "INVALID_ARGUMENT",
                     std::string(described.verb) + " is not available: the server opened its data directory read-only");
             }
+        }
+        if (const auto* writes = ManagedWrites()) {
+            if (session.replication_peer && !PeerStatement(parsed.statement))
+                return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
+                    {{"reason", "peer_connection"}});
+            if (WritesBlocks(parsed.statement)) writes->RequireLeader(session.replication_term);
+            else if (!ManagedMember(parsed.statement))
+                return Protocol::Error("INVALID_ARGUMENT", "this statement has no replicated form yet",
+                    {{"reason", "replication_fenced"}});
         }
         if (session.transaction != nullptr && session.transaction->aborted.has_value() && !SessionControl(parsed.statement)) {
             // Ended by a conflict: only COMMIT or ROLLBACK closes it.
@@ -2706,6 +2749,9 @@ std::string CommandEngine::ExecuteStatement(
         // Admitted before the table is leased, so a repeated write waits for
         // the first one without holding anything it needs.
         std::optional<TxnRequestHold> once;
+        // Such a write takes the same form as one with an ID. A statement of
+        // a transaction stays local until COMMIT.
+        const bool managed = session.transaction == nullptr && ManagedWrites() != nullptr;
         if (const auto write = WriteWithIdOf(parsed.statement)) [[unlikely]] {
             command_class = write->chunk ? MetricsRegistry::CommandClass::kChunkWrite : MetricsRegistry::CommandClass::kPointWrite;
             RequireRight(session, *write->table, Right::kWrite);
@@ -3325,14 +3371,14 @@ std::string CommandEngine::ExecuteStatement(
                     std::optional<ScopedWriteMetadata> write_metadata;
                     if (message || tag != nullptr)
                         write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
-                    if (once) [[unlikely]] {
+                    if (once || managed) [[unlikely]] {
                         TxnGroupEdit edit{.coord = BlockCoord(store.geometry(), set.x, set.y, set.z),
                             .apply = [&](ChunkState& state, std::uint64_t) {
                                 if (set.if_version && store.ReportedVersion(state.version) != *set.if_version) return false;
                                 store.SetBlockInStateByIndex(state, set.x, set.y, set.z, values);
                                 return true;
                             }};
-                        CommitEdit(store, set.table, *once, message.has_value(), edit);
+                        CommitEdit(session, store, set.table, once ? &*once : nullptr, message.has_value(), edit);
                         return VersionReply({.ok = edit.applied, .version = edit.revision});
                     }
                     return VersionReply(store.SetBlockByIndex(set.x, set.y, set.z, values, set.if_version));
@@ -3365,7 +3411,7 @@ std::string CommandEngine::ExecuteStatement(
                     std::optional<ScopedWriteMetadata> write_metadata;
                     if (message || tag != nullptr)
                         write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
-                    if (once) [[unlikely]] {
+                    if (once || managed) [[unlikely]] {
                         ChunkStore& store = lease.store();
                         TxnGroupEdit edit{.coord = BlockCoord(store.geometry(), del.x, del.y, del.z),
                             .apply = [&](ChunkState& state, std::uint64_t) {
@@ -3374,7 +3420,7 @@ std::string CommandEngine::ExecuteStatement(
                                 else store.UnsetBlockInState(state, del.x, del.y);
                                 return true;
                             }};
-                        CommitEdit(store, del.table, *once, message.has_value(), edit);
+                        CommitEdit(session, store, del.table, once ? &*once : nullptr, message.has_value(), edit);
                         return VersionReply({.ok = edit.applied, .version = edit.revision});
                     }
                     return VersionReply(del.dims == 3U
@@ -3444,11 +3490,11 @@ std::string CommandEngine::ExecuteStatement(
                             store.TransformTxnChunkState(state, transform);
                             return true;
                         }};
-                        CommitEdit(store, set.table, *once, message.has_value(), edit);
+                        CommitEdit(session, store, set.table, once ? &*once : nullptr, message.has_value(), edit);
                         return VersionReply({.ok = edit.applied, .version = edit.revision});
                     };
                     const auto change = [&](const std::function<void(ChunkState&)>& transform) {
-                        if (once) [[unlikely]] return change_once(transform);
+                        if (once || managed) [[unlikely]] return change_once(transform);
                         if (session.transaction == nullptr)
                             return VersionReply(store.TransformChunkState(coord, set.if_version, set.if_absent, transform));
                         TxnWrite(*session.transaction, TxnTable(*session.transaction, set.table), store, coord, [&](ChunkState& state) {
@@ -3512,7 +3558,7 @@ std::string CommandEngine::ExecuteStatement(
                                 }
                             }
                         };
-                        if (once) [[unlikely]] return change_once(edit_blocks);
+                        if (once || managed) [[unlikely]] return change_once(edit_blocks);
                         if (session.transaction == nullptr)
                             return VersionReply(store.EditChunkBlocks(coord, set.if_version, set.if_absent, edit_blocks));
                         auto& txn = *session.transaction;
@@ -3569,7 +3615,7 @@ std::string CommandEngine::ExecuteStatement(
                             throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
                         state = MergeProjectedChunkState(geometry, state, next, columns, store.var_max_chunk_bytes());
                     });
-                    if (session.transaction == nullptr && !once)
+                    if (session.transaction == nullptr && !once && !managed)
                         return VersionReply(store.WriteChunkState(coord, std::move(next), set.if_version, set.if_absent));
                     return change([&](ChunkState& state) {
                         const auto version = state.version;
@@ -4300,7 +4346,8 @@ std::string CommandEngine::ExecuteStatement(
                         throw PermissionDeniedError("WRITE", {}, "WRITE on a table");
                     }
                     // Every table: a connection may have written to several.
-                    catalog_->WalBarrier();
+                    if (auto* writes = ManagedWrites()) writes->MakeAppliedDurable();
+                    else catalog_->WalBarrier();
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::Ping&) {
@@ -4528,8 +4575,14 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowCommit& show) {
                     command_class = MetricsRegistry::CommandClass::kOther;
-                    const auto found = catalog_->Requests().Find({RequestUser(session), RequestIdParameter(show.id, parameters)},
-                        std::chrono::steady_clock::now() + config_.txn_max_duration, StatementStopToken());
+                    const TxnRequestHold::Key key{RequestUser(session), RequestIdParameter(show.id, parameters)};
+                    const auto deadline = std::chrono::steady_clock::now() + config_.txn_max_duration;
+                    auto found = catalog_->Requests().Find(key, deadline, StatementStopToken());
+                    if (auto* writes = ManagedWrites(); writes && !found) {
+                        // Its statement can have ended before its entry was decided.
+                        writes->AwaitRequest(key, deadline);
+                        found = catalog_->Requests().Find(key, deadline, StatementStopToken());
+                    }
                     if (!found) return NullReply();
                     std::string reply;
                     Protocol::AppendMapHeader(reply, 3U);
@@ -4797,7 +4850,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group || !group->election || !group->election->Status().enabled)
                         return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
                             {{"reason", "replication_fenced"}});
-                    return HandleReplicationRpc(*group->election, session.replication_peer->member, rpc);
+                    return HandleReplicationRpc(*group->election, session.replication_peer->member, rpc, parameters);
                 },
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
@@ -5113,12 +5166,20 @@ TxnRequestHold CommandEngine::AdmitCommit(const SessionState& session, const Ses
         std::chrono::steady_clock::now() + config_.txn_max_duration, StatementStopToken());
 }
 
-void CommandEngine::CommitEdit(ChunkStore& store, const std::string& table, const TxnRequestHold& once,
-    bool publishes_message, TxnGroupEdit& edit) {
+ReplicationWrites* CommandEngine::ManagedWrites() const noexcept {
+    const auto* group = catalog_->replication_group();
+    return group ? group->writes.get() : nullptr;
+}
+
+void CommandEngine::CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table,
+    const TxnRequestHold* once, bool publishes_message, TxnGroupEdit& edit) {
     std::vector<TxnGroupTable> tables;
     tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr, .name = table, .reads = {}, .writer = true,
         .publishes_message = publishes_message, .edit = &edit});
-    (void)catalog_->CommitTxnGroup(std::move(tables), config_.txn_max_duration, &once.request());
+    const auto* request = once ? &once->request() : nullptr;
+    if (auto* writes = ManagedWrites())
+        (void)writes->Commit(std::move(tables), config_.txn_max_duration, request, session.replication_term);
+    else (void)catalog_->CommitTxnGroup(std::move(tables), config_.txn_max_duration, request);
 }
 
 std::string CommandEngine::TxnBegin(SessionState& session, bool read_only, const std::string* tag,
@@ -6145,17 +6206,25 @@ std::string CommandEngine::BlockWriteWithExpressions(
         std::optional<ScopedWriteMetadata> write_metadata;
         if (message || tag != nullptr)
             write_metadata.emplace(WriteMetadata{.message = message ? &*message : nullptr, .tag = tag});
+        bool repeated = false;
         const auto result = [&]() -> ChunkMutationResult {
-            if (once == nullptr) [[likely]]
+            if (once == nullptr && ManagedWrites() == nullptr) [[likely]]
                 return store.WriteBlockDecided(x, y, z, del != nullptr, plan.block_slots, plan.reads_chunk_columns, decide);
             TxnGroupEdit edit{.coord = BlockCoord(geometry, x, y, z), .apply = [&](ChunkState& state, std::uint64_t now) {
                 return store.DecideBlockInState(state, x, y, z, del != nullptr, plan.block_slots, plan.reads_chunk_columns,
                     now, decide);
             }};
-            CommitEdit(store, table, *once, message.has_value(), edit);
+            CommitEdit(session, store, table, once, message.has_value(), edit);
+            repeated = edit.repeated;
             return {.ok = edit.applied, .version = edit.revision};
         }();
         write_metadata.reset();
+        if (rows && repeated) {
+            // As for any repeat: the rows were not retained.
+            std::string reply = ReturningPrefix(true, true, result.version);
+            Protocol::AppendNull(reply);
+            return reply;
+        }
         // With RETURNING, a refused write answers applied false (E4); a
         // never-written chunk has no version, as for GET BLOCK WITH VERSION.
         if (rows) {
@@ -6242,7 +6311,8 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     const auto* tag = txn->tag ? &*txn->tag : nullptr;
     if (txn->message || tag != nullptr)
         write_metadata.emplace(WriteMetadata{.message = txn->message ? &*txn->message : nullptr, .tag = tag});
-    if (txn->multiple_writers || once) {
+    auto* const replicated = ManagedWrites();
+    if (txn->multiple_writers || once || replicated) {
         // The complete lease cohort excludes name changes through publication.
         std::vector<TxnGroupTable> tables;
         tables.reserve(leases.size());
@@ -6263,7 +6333,14 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
             for (auto& [coord, state] : table.writes)
                 participant.writes.push_back({.coord = coord, .state = std::move(state)});
         }
-        return catalog_->CommitTxnGroup(std::move(tables), TxnRemaining(*txn), once ? &once->request() : nullptr);
+        const auto* request = once ? &once->request() : nullptr;
+        if (replicated == nullptr) return catalog_->CommitTxnGroup(std::move(tables), TxnRemaining(*txn), request);
+        const auto decision = replicated->Commit(std::move(tables), TxnRemaining(*txn), request, session.replication_term);
+        if (!decision) return NullReply();
+        if (txn->multiple_writers || request) return TxnGroupReply(*decision);
+        std::string reply;
+        Protocol::AppendInteger(reply, decision->versions.front().revision);
+        return reply;
     }
     auto& writer = *txn->writer;
     RequireRight(session, writer.table->name(), Right::kWrite);

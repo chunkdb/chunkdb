@@ -1,0 +1,222 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "commit_group_format.hpp"
+#include "replication_election.hpp"
+#include "replication_write_entry.hpp"
+#include "txn_group.hpp"
+
+namespace chunkdb {
+
+class TableCatalog;
+
+struct ReplicationWriteOptions {
+    // The longest wait for a claim, and then for the quorum.
+    std::chrono::milliseconds quorum_timeout{5000};
+    // Payload of log entries kept for members that are away.
+    std::uint64_t retain_bytes = 256ULL * 1024ULL * 1024ULL;
+};
+
+// A staged write whose decision this statement did not see.
+class ReplicationOutcomeUnknownError : public WriteOutcomeUnknownError {
+  public:
+    ReplicationOutcomeUnknownError(std::string message, std::string_view reason)
+        : WriteOutcomeUnknownError(std::move(message), Stage::kReplicationQuorum), reason_(reason) {}
+    // quorum_timeout, leader_changed or storage: string literals.
+    [[nodiscard]] std::string_view reason() const noexcept { return reason_; }
+
+  private:
+    std::string_view reason_;
+};
+
+// A write that was not applied: the group refuses it here and now.
+class ReplicationWriteRefused : public std::runtime_error {
+  public:
+    ReplicationWriteRefused(std::string_view reason, std::string leader, std::string endpoint);
+    [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+    [[nodiscard]] const std::string& leader() const noexcept { return leader_; }
+    [[nodiscard]] const std::string& endpoint() const noexcept { return endpoint_; }
+
+  private:
+    std::string reason_;
+    std::string leader_;
+    std::string endpoint_;
+};
+
+// Who may write or read-validate a chunk, from planning until the entry is
+// applied or cut. A chunk mutex cannot say that: a waiting thread would block
+// readers, and could not hand the lock over after a timeout. A request enters
+// all its queues at once, so requests are served in one order and never wait
+// in a circle. The owner's mutex guards every call.
+class WriteClaims {
+  public:
+    using Key = std::pair<StoreId, ChunkCoord>;
+    struct Request {
+        // Whether the chunk is written; one that is only read shares it.
+        std::map<Key, bool> chunks{};
+        // Notified when an earlier request of a shared queue left.
+        std::condition_variable_any changed{};
+        bool discarded = false;
+    };
+    void Enter(const std::shared_ptr<Request>& request);
+    [[nodiscard]] bool Granted(const Request& request) const;
+    // Leaves every queue, or only those of chunks that are read.
+    void Leave(const Request& request, bool reads_only = false) noexcept;
+    // The leadership the claims belong to is over.
+    void Discard() noexcept;
+
+  private:
+    std::map<Key, std::deque<std::shared_ptr<Request>>> queues_{};
+};
+
+// One staged entry and the statement that waits for it. It owns its claims,
+// so they outlive a statement that stopped waiting.
+struct PendingWrite {
+    enum class State { kWaiting, kApplied, kUnknown };
+    DirectoryLogPosition position{};
+    std::shared_ptr<WriteClaims::Request> claims{};
+    std::optional<std::pair<std::string, std::string>> request{};
+    std::size_t bytes = 0U;
+    State state = State::kWaiting;
+    std::string_view reason{};
+    std::condition_variable done{};
+};
+
+// The input and the outcome of planning one write.
+struct ManagedCommit {
+    std::vector<TxnGroupTable> tables{};
+    std::chrono::steady_clock::time_point deadline{};
+    const CommitRequestBinding* request = nullptr;
+    std::uint64_t session_term = 0U;
+    std::shared_ptr<WriteClaims::Request> claims{};
+    // Unset when an edit refused the write or nothing changed.
+    std::shared_ptr<PendingWrite> pending{};
+    CommitGroupDecision decision{};
+};
+
+// Synchronous writes of a replication group (docs/design/FAILOVER.md). The
+// leader's statements plan, stage an entry and wait. One thread on every
+// member applies committed entries in log order.
+//
+// Lock order: table leases, claims, chunk locks, the order mutex, this
+// object's mutex, the election's mutex. No disk or network wait holds any of
+// them but claims and leases.
+class ReplicationWrites {
+  public:
+    ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
+        ReplicationWriteOptions options, DirectoryLogPosition applied);
+    ~ReplicationWrites();
+    ReplicationWrites(const ReplicationWrites&) = delete;
+    ReplicationWrites& operator=(const ReplicationWrites&) = delete;
+
+    // The threads that write the log, apply entries and make tables durable.
+    // Tests leave them out and call SyncLog on the election and Step here.
+    void Start();
+    void Stop() noexcept;
+
+    // Throws unless this session may write here now.
+    void RequireLeader(std::uint64_t session_term) const;
+    // The committed and applied result, or nothing when the write changed
+    // nothing. An edit has its own outcome. Throws ReplicationWriteRefused
+    // for a write that is not applied and WriteOutcomeUnknownError after a
+    // wait without a decision.
+    [[nodiscard]] std::optional<CommitGroupDecision> Commit(std::vector<TxnGroupTable> tables,
+        std::chrono::milliseconds remaining, const CommitRequestBinding* request, std::uint64_t session_term);
+    // Waits for the decision of a staged commit with this ID.
+    void AwaitRequest(const std::pair<std::string, std::string>& key, std::chrono::steady_clock::time_point deadline);
+
+    // Applies what is ready and follows leadership. Whether it did anything.
+    bool Step();
+    // Makes every applied entry durable in the tables and lets the log drop
+    // what it no longer needs.
+    void MakeAppliedDurable();
+    [[nodiscard]] std::uint64_t Applied() const noexcept { return applied_.load(std::memory_order_acquire); }
+    // This member could not apply or store an entry and needs a restart.
+    [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+    // The entries that are staged and not decided yet.
+    [[nodiscard]] std::size_t Pending() const;
+    // The term this member accepts writes in, 0 while it does not.
+    [[nodiscard]] std::uint64_t ServingTerm() const;
+
+    // Startup, before the election exists. Cuts native WAL tails that a power
+    // loss can leave in chunks of entries after the applied position.
+    static void RepairTables(const std::filesystem::path& root, const ReplicationDirectoryLog& log);
+    // Startup, with open tables: applies the committed entries the tables
+    // miss, makes them durable and records the new applied position.
+    static void Recover(TableCatalog& catalog, ReplicationDirectoryLog& log);
+
+  private:
+    friend class ChunkStore;
+    // The identity of the next commit. The order mutex is held from the first
+    // of these until Stage, so log order is revision order in each table.
+    [[nodiscard]] std::uint64_t NextTxn() noexcept { return next_txn_++; }
+    [[nodiscard]] std::uint64_t NextRevision(const ChunkStore& store);
+    void Stage(ManagedCommit& commit, const WriteEntry& entry);
+
+    [[noreturn]] void Refuse(std::string_view reason) const;
+    void Apply(const DirectoryLogEntry& entry);
+    static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo);
+    static void MakeTablesDurable(TableCatalog& catalog, const std::set<std::string>& tables);
+    void OpenSequence(std::uint64_t term);
+    void LoseLeadership(std::string_view reason) noexcept;
+    void Fail(const std::exception& error) noexcept;
+    void Finish(PendingWrite& pending, PendingWrite::State state, std::string_view reason) noexcept;
+    void RunLog(std::stop_token stop);
+    void RunApply(std::stop_token stop);
+    void RunDurable(std::stop_token stop);
+
+    TableCatalog& catalog_;
+    const std::shared_ptr<ReplicationElection> election_;
+    const ReplicationWriteOptions options_;
+
+    // Chooses transaction IDs and revisions; nothing waits under it.
+    std::mutex order_mutex_;
+    std::uint64_t next_txn_ = 1U;
+    std::map<StoreId, std::uint64_t> next_revision_{};
+
+    mutable std::mutex mutex_;
+    WriteClaims claims_{};
+    std::map<std::uint64_t, std::shared_ptr<PendingWrite>> pending_{};
+    std::set<std::pair<std::string, std::string>> pending_requests_{};
+    std::condition_variable_any requests_changed_{};
+    // An entry was decided, so another can be staged.
+    std::condition_variable_any room_{};
+    std::size_t pending_bytes_ = 0U;
+    // The term this member accepts writes in, 0 while it does not.
+    std::uint64_t serving_term_ = 0U;
+
+    // The applying thread's own.
+    std::uint64_t applied_term_ = 0U;
+    std::atomic<std::uint64_t> applied_{0U};
+    std::atomic<bool> failed_{false};
+
+    std::mutex durable_mutex_;
+    std::mutex dirty_mutex_;
+    std::condition_variable_any dirty_changed_{};
+    std::set<std::string> dirty_{};
+    std::size_t dirty_bytes_ = 0U;
+    std::size_t dirty_entries_ = 0U;
+    std::chrono::steady_clock::time_point dirty_since_{};
+
+    std::vector<std::jthread> threads_{};
+    bool stopped_ = false;
+};
+
+}  // namespace chunkdb

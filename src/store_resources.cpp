@@ -110,6 +110,13 @@ std::shared_ptr<MaintenancePool> StoreResources::MaintenanceWorkers() {
     return maintenance_pool_;
 }
 
+std::shared_ptr<MaintenancePool> StoreResources::ExpiryWorkers() {
+    if (!managed_hooks_) return MaintenanceWorkers();
+    std::lock_guard lock(maintenance_pool_mutex_);
+    if (!expiry_pool_) expiry_pool_ = std::make_shared<MaintenancePool>(1U);
+    return expiry_pool_;
+}
+
 ChunkStore::LargeChunkReservation::LargeChunkReservation(std::shared_ptr<StoreResources> owner)
     : owner_(std::move(owner)) {
     auto count = owner_->large_chunks_count_.load(std::memory_order_relaxed);

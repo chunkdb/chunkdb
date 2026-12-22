@@ -583,6 +583,7 @@ void ChunkStore::ReserveReplicatedRevision(std::uint64_t revision) {
 
 std::uint64_t ChunkStore::NextChunkVersion() {
     if (follower_base_) throw std::invalid_argument("a follower takes its revisions only through APPLY");
+    if (managed_) throw std::logic_error("a managed table takes its revisions from the replication log");
     if (access_mode_ == AccessMode::kReadOnly) {
         return NewChunkVersionToken();
     }
@@ -692,14 +693,17 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
 }
 
 void ChunkStore::StartFollowerClock() {
-    if (!follower_base_ || access_mode_ == AccessMode::kReadOnly) return;
+    if (!RevisionsFromLog() || access_mode_ == AccessMode::kReadOnly) return;
+    // The persisted ceiling is above every token this table ever reported.
+    managed_clock_floor_ = std::max(version_clock_.load(std::memory_order_relaxed),
+        OpeningVersionFloor(initial_version_floor_, name_floor_));
     // A follower takes its versions from the primary: its revision is the
     // highest one its data holds (every applied commit, collection and
     // compaction left one in the coordinate index) or its base. Progress
     // applied before the start is not kept. The clock may start below its
     // persisted ceiling, which only bounds tokens; the directory's version
     // floor does not apply.
-    const std::uint64_t position = std::max(*follower_base_, coordinate_index_->maximum_recovered_revision());
+    const std::uint64_t position = std::max(follower_base_.value_or(0U), coordinate_index_->maximum_recovered_revision());
     ReserveReplicatedRevision(position);
     version_clock_.store(position + 1U, std::memory_order_seq_cst);
 }

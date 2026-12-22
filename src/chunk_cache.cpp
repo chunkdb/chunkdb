@@ -329,7 +329,7 @@ std::shared_ptr<ChunkStore::RegularChunk> ChunkStore::GetOrLoadRegularChunk(cons
             // A follower recovers its frontier at open and advances it only
             // through APPLY. Local tables still admit persisted revisions on load.
             if (loaded.revision != 0) {
-                if (!follower_base_) {
+                if (!RevisionsFromLog()) {
                     RaiseVersionClockAbove(loaded.revision);
                 } else if (access_mode_ != AccessMode::kReadOnly &&
                            loaded.revision >= version_clock_.load(std::memory_order_acquire)) {

@@ -40,7 +40,7 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 
 ## Managed directory log
 
-`chunkdb.replication.log` is one checked file, at most 64 MiB. Integers are little-endian.
+`chunkdb.replication.log` is one checked file, at most 64 MiB. Integers are little-endian. A member with synchronous writes uses a [segmented log](replication-log.md) instead.
 
 | Order | Field |
 |---|---|
@@ -55,7 +55,7 @@ Startup checks the set of names, types and file sizes and the normalized manifes
 
 Genesis is term 0 and index 0. Entries start at index 1 and are contiguous. Terms are nonzero and nondecreasing. The last durable index is the entry count. The committed index cannot exceed the entry count. Startup recognizes the managed catalog and table payloads below.
 
-Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published membership versions 2 through 4 require a valid log, including at genesis. Appends require membership version 2 or later, a valid log, a retired bootstrap decision and distinct normalized peer endpoints.
+Version 1 membership can have a missing log or an empty log from an interrupted upgrade. New bootstrap recovery can have an empty log alongside its checked genesis decision. Published membership versions 2 through 5 require a valid log, including at genesis. Appends require membership version 2 or later, a valid log, a retired bootstrap decision and distinct normalized peer endpoints.
 
 ### Compacted catalog snapshot base
 

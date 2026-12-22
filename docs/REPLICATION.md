@@ -4,6 +4,8 @@ Chunkdb replicates individual tables asynchronously. A relay reads `WATCH REPLIC
 
 For a managed directory, [catch up a member](reference/server/replication-group.md#catch-up-before-serving-reads) from a trusted roster member using the source's committed term. A lagging member requests a snapshot automatically when the source has compacted its log. Use [running catch-up](reference/server/replication-group.md#keep-a-running-member-caught-up) for repeated transfers. Keep the [install guard and staging directory](reference/server/replication-group.md#recover-an-interrupted-transfer) intact after an interruption. Once the members hold the same cut, they can [elect a leader and change voters](reference/server/replication-group.md#elect-a-leader-and-change-voters). Managed tables remain read-only.
 
+A replication group can also take writes synchronously: the elected leader acknowledges a write once a majority of members has it durable, and another member takes over when it fails. [Take writes with a quorum](reference/server/replication-group.md#take-writes-with-a-quorum)
+
 ## Set up a follower
 
 Use two running servers with separate data directories and exclusive writer access. Set the connection URIs for your servers. This example uses two loopback listeners and an administrator on each.

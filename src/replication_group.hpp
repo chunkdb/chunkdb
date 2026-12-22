@@ -26,6 +26,7 @@ struct DataDirManifest;
 struct DirectoryLogEntry;
 class ReplicationDirectoryLog;
 class ReplicationElection;
+class ReplicationWrites;
 struct ElectionRequest;
 struct ReplicationLogFetchView;
 struct ReplicationTransfer;
@@ -56,6 +57,9 @@ struct ReplicationTermVote {
     std::uint64_t term = 0U;
     std::string voted_for{};
     bool participating = false;
+    // Synchronous writes changed the tables, so the genesis inventory no
+    // longer describes them. Set once, for good.
+    bool synchronous = false;
     friend bool operator==(const ReplicationTermVote&, const ReplicationTermVote&) = default;
 };
 
@@ -123,6 +127,8 @@ class ReplicationGroup {
     std::shared_ptr<const ReplicationLogFetchView> fetch_view;
     std::optional<std::uint64_t> term;
     std::shared_ptr<ReplicationElection> election{};
+    // Set for a directory with synchronous writes.
+    std::shared_ptr<ReplicationWrites> writes{};
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
@@ -150,8 +156,10 @@ enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
 // Returns the session term from the very same snapshot as the greeting.
 std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
 // The control statement for one election request, and its execution by the peer.
-[[nodiscard]] std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request);
+// A member with synchronous writes sends its entries as one parameter.
+[[nodiscard]] std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request,
+    std::optional<std::vector<std::uint8_t>>* parameter = nullptr);
 [[nodiscard]] std::string HandleReplicationRpc(ReplicationElection& election, std::string_view member,
-    const cql::ReplicationRpc& rpc);
+    const cql::ReplicationRpc& rpc, std::span<const std::optional<std::string>> parameters = {});
 
 }  // namespace chunkdb

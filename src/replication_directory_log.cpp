@@ -15,6 +15,7 @@
 #include "chunkdb/logging.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_write_entry.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 
@@ -35,6 +36,7 @@ constexpr std::size_t kAppliedIndexOffset = 96U;
 constexpr std::size_t kHeaderBytes = 108U;
 constexpr std::size_t kSnapshotHeaderBytes = kHeaderBytes + 8U + 1U + 3U * crypto::Sha256Digest{}.size() + 4U;
 constexpr std::size_t kCrcBytes = 4U;
+constexpr std::size_t kSegmentedHeaderBytes = kSnapshotHeaderBytes + 1U + crypto::Sha256Digest{}.size() + 8U;
 constexpr std::size_t kEntryHeaderBytes = 20U;
 constexpr auto kMaxLogBytes = kReplicationLogMaxBytes;
 constexpr auto kMaxEntries = kReplicationLogMaxEntries;
@@ -47,7 +49,24 @@ constexpr std::size_t kCompactBytes = 32U * 1024U * 1024U;
 
 }  // namespace
 
+crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix, DirectoryLogPosition position,
+    std::size_t payload_bytes, const crypto::Sha256Digest& payload_digest) {
+    std::vector<std::uint8_t> header;
+    header.reserve(kEntryHeaderBytes);
+    WriteLe64(header, position.term);
+    WriteLe64(header, position.index);
+    WriteLe32(header, static_cast<std::uint32_t>(payload_bytes));
+    crypto::Sha256 hash;
+    hash.Update("chunkdb replication applied prefix v2");
+    hash.Update(prefix);
+    hash.Update(header);
+    hash.Update(payload_digest);
+    return hash.Finish();
+}
+
 crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
+    if (IsWriteEntry(entry))
+        return ExtendDirectoryLogPrefix(prefix, entry.position, entry.payload.size(), crypto::Sha256Of(entry.payload));
     std::vector<std::uint8_t> header;
     header.reserve(kEntryHeaderBytes);
     WriteLe64(header, entry.position.term);
@@ -126,6 +145,13 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
         ReadLe16(bytes, 6U) != 0U)
         InvalidLog("invalid header");
     const auto version = ReadLe16(bytes, 4U);
+    if (version == 4U) {
+        if (!manifest.replication_term_vote || !manifest.replication_term_vote->synchronous || pending)
+            InvalidLog("a segmented log requires synchronous writes");
+        log.can_append_ = HasDistinctReplicationEndpoints(*membership);
+        log.ReadSegmented(bytes);
+        return log;
+    }
     if (version != 2U && version != 3U) InvalidLog("unknown log version");
     const auto header_bytes = version == 3U ? kSnapshotHeaderBytes : kHeaderBytes;
     const auto end = bytes.size() - kCrcBytes;
@@ -225,6 +251,7 @@ const DirectoryLogSnapshot& ReplicationDirectoryLog::snapshot() const {
 
 ReplicationLogFetchView ReplicationDirectoryLog::TakeFetchView() && {
     RequireUsable();
+    if (segments_) InvalidLog("a segmented log is served by the elected leader");
     if (!confirmed_ || applied_ != committed_) InvalidLog("fetch requires a confirmed, applied log");
     const auto base = snapshot_.entry.position;
     const auto count = static_cast<std::ptrdiff_t>(committed_ - base.index);
@@ -244,7 +271,7 @@ void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const
     const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const {
     RequireUsable();
     ReplicationDirectoryLog staged(stage / kReplicationDirectoryLogName, directory_, membership);
-    if (!confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
+    if (segments_ || !confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
         InvalidLog("installation requires a confirmed local membership");
     staged.inventory_digest_ = inventory;
     auto suffix = entries();
@@ -293,6 +320,7 @@ const crypto::Sha256Digest& ReplicationDirectoryLog::inventory_digest() const {
 void ReplicationDirectoryLog::Confirm() {
     RequireUsable();
     if (confirmed_) return;
+    if (segments_) segments_->Repair();
     SyncFilePath(path_);
     if (applied_ != 0U) SyncFilePath(path_.parent_path() / kReplicationAppliedName);
     SyncParentDirectory(path_);
@@ -318,7 +346,7 @@ void ReplicationDirectoryLog::AdvanceApplied(DirectoryLogPosition position) {
 
 void ReplicationDirectoryLog::CompactApplied(const DirectoryLogCatalogGenesis& genesis) {
     RequireUsable();
-    if (!can_append_ || applied_ == snapshot_.entry.position.index) return;
+    if (segments_ || !can_append_ || applied_ == snapshot_.entry.position.index) return;
     if (!confirmed_ || applied_ != committed_) InvalidLog("compaction requires a confirmed, applied cut");
     const auto count = static_cast<std::size_t>(applied_ - snapshot_.entry.position.index);
     const auto applied = std::span(entries_).first(count);
@@ -373,6 +401,7 @@ void ReplicationDirectoryLog::ReadApplied() {
         prior_applied_prefix_ = snapshot_.preceding_prefix;
         applied_prefix_ = ExtendDirectoryLogPrefix(prior_applied_prefix_, snapshot_.entry);
     }
+    if (covers_writes_) prior_applied_prefix_ = applied_prefix_ = base_prefix_;
     const auto prefix = std::span(entries_).first(static_cast<std::size_t>(index - base.index));
     for (const auto& entry : prefix) {
         prior_applied_prefix_ = applied_prefix_;
@@ -427,6 +456,25 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
     }
 
     const auto commit = std::max(committed_, std::min(leader_commit, matched.index));
+    if (segments_) {
+        // The hint in the next batch is enough: a restart finds the commit
+        // index again from the leader, or from the tables.
+        if (durable_ != last().index) InvalidLog("append would overtake staged entries");
+        if (changed != entries.size()) {
+            const auto suffix = entries.subspan(changed);
+            const auto preceding = previous.index + changed;
+            std::vector<DirectoryLogEntry> copy(suffix.begin(), suffix.end());
+            entries_.reserve(retained + changed + copy.size());
+            uncertain_ = true;
+            segments_->Append(preceding, ReplicationLogSegments::EncodeBatch(preceding, commit, suffix));
+            uncertain_ = false;
+            entries_.resize(retained + changed);
+            std::ranges::move(copy, std::back_inserter(entries_));
+            durable_ = matched.index;
+        }
+        committed_ = commit;
+        return matched;
+    }
     if (changed == entries.size()) {
         if (commit != committed_) Publish(snapshot_, entries_, commit);
         else Confirm();
@@ -516,6 +564,171 @@ void ReplicationDirectoryLog::Publish(const DirectoryLogSnapshot& snapshot, std:
     uncertain_ = false;
     confirmed_ = true;
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_SYNC_ONCE");
+}
+
+
+crypto::Sha256Digest ReplicationDirectoryLog::base_prefix() const {
+    RequireUsable();
+    if (covers_writes_) return base_prefix_;
+    return snapshot_.entry.position.index == 0U ? crypto::Sha256Digest{}
+        : ExtendDirectoryLogPrefix(snapshot_.preceding_prefix, snapshot_.entry);
+}
+
+void ReplicationDirectoryLog::ReadSegmented(const std::vector<std::uint8_t>& bytes) {
+    // The fixed header and the snapshot fields of version 3, then the state
+    // of the base, the first segment and the snapshot payload.
+    if (bytes.size() < kSegmentedHeaderBytes + kCrcBytes) InvalidLog("truncated segmented header");
+    const auto end = bytes.size() - kCrcBytes;
+    if (ReadLe32(bytes, end) != Crc32(bytes.data(), end)) InvalidLog("checksum mismatch");
+    if (!std::ranges::equal(directory_, std::span(bytes).subspan(8U, 16U)) ||
+        !std::ranges::equal(membership_digest_, std::span(bytes).subspan(24U, 32U)))
+        InvalidLog("file belongs to another directory or membership");
+    std::ranges::copy(std::span(bytes).subspan(56U, 32U), inventory_digest_.begin());
+    snapshot_.entry.position = {ReadLe64(bytes, kHeaderBytes), ReadLe64(bytes, 96U)};
+    const auto base = snapshot_.entry.position;
+    std::size_t field = kHeaderBytes + 8U;
+    snapshot_.preceding_prefix = TakeDigest(bytes, field);
+    snapshot_.genesis.users = TakeDigest(bytes, field);
+    const auto present = bytes[field++];
+    const auto catalog = TakeDigest(bytes, field);
+    if (present == 1U) snapshot_.genesis.catalog = catalog;
+    const auto size = ReadLe32(bytes, field);
+    field += 4U;
+    const auto covers = bytes[field++];
+    base_prefix_ = TakeDigest(bytes, field);
+    const auto first_segment = ReadLe64(bytes, field);
+    if (ReadLe64(bytes, 88U) != base.index || ReadLe32(bytes, 104U) != 0U || (base.term == 0U) != (base.index == 0U) ||
+        present > 1U || covers > 1U || (covers == 1U && base.index == 0U) || first_segment == 0U ||
+        size != end - kSegmentedHeaderBytes)
+        InvalidLog("invalid segmented header");
+    covers_writes_ = covers == 1U;
+    const auto payload = std::span(bytes).subspan(kSegmentedHeaderBytes, size);
+    snapshot_.entry.payload.assign(payload.begin(), payload.end());
+    if (covers_writes_ && !IsElectionEntry(snapshot_.entry)) InvalidLog("the base has no voter configuration");
+    if (base_prefix() != base_prefix_) InvalidLog("the base differs from its prefix digest");
+    segments_ = std::make_unique<ReplicationLogSegments>(path_.parent_path(), directory_, membership_digest_);
+    auto contents = segments_->Load(first_segment, base.index);
+    if (!contents.entries.empty() && contents.entries.front().position.term < base.term)
+        InvalidLog("entry terms go backwards after the base");
+    entries_ = std::move(contents.entries);
+    durable_ = last().index;
+    committed_ = durable_;
+    ReadApplied();
+    committed_ = std::max(contents.commit, applied_);
+}
+
+void ReplicationDirectoryLog::PublishHeader(std::uint64_t first_segment) {
+    std::vector<std::uint8_t> bytes(kMagic.begin(), kMagic.end());
+    bytes.reserve(kSegmentedHeaderBytes + snapshot_.entry.payload.size() + kCrcBytes);
+    WriteLe16(bytes, 4U);
+    WriteLe16(bytes, 0U);
+    bytes.insert(bytes.end(), directory_.begin(), directory_.end());
+    bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
+    bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
+    WriteLe64(bytes, snapshot_.entry.position.index);
+    WriteLe64(bytes, snapshot_.entry.position.index);
+    WriteLe32(bytes, 0U);
+    WriteLe64(bytes, snapshot_.entry.position.term);
+    bytes.insert(bytes.end(), snapshot_.preceding_prefix.begin(), snapshot_.preceding_prefix.end());
+    bytes.insert(bytes.end(), snapshot_.genesis.users.begin(), snapshot_.genesis.users.end());
+    bytes.push_back(snapshot_.genesis.catalog ? 1U : 0U);
+    const auto catalog = snapshot_.genesis.catalog.value_or(crypto::Sha256Digest{});
+    bytes.insert(bytes.end(), catalog.begin(), catalog.end());
+    WriteLe32(bytes, static_cast<std::uint32_t>(snapshot_.entry.payload.size()));
+    bytes.push_back(covers_writes_ ? 1U : 0U);
+    bytes.insert(bytes.end(), base_prefix_.begin(), base_prefix_.end());
+    WriteLe64(bytes, first_segment);
+    bytes.insert(bytes.end(), snapshot_.entry.payload.begin(), snapshot_.entry.payload.end());
+    WriteLe32(bytes, Crc32(bytes));
+    AtomicWrite(path_, bytes, true, true, nullptr, nullptr, false, [] {
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_BEFORE_RENAME_ONCE");
+    }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_AFTER_RENAME_ONCE");
+}
+
+void ReplicationDirectoryLog::ConvertToSegments() {
+    RequireUsable();
+    if (segments_) return;
+    if (!confirmed_ || !can_append_ || applied_ != committed_)
+        InvalidLog("conversion requires a confirmed, applied log");
+    auto segments = std::make_unique<ReplicationLogSegments>(path_.parent_path(), directory_, membership_digest_);
+    // Until the header names them, the segments have no owner and version 3
+    // stays in force.
+    segments->Create(snapshot_.entry.position.index, entries_);
+    base_prefix_ = base_prefix();
+    uncertain_ = true;
+    PublishHeader(1U);
+    segments_ = std::move(segments);
+    uncertain_ = false;
+    durable_ = last().index;
+}
+
+void ReplicationDirectoryLog::Stage(DirectoryLogEntry entry) {
+    RequireUsable();
+    const auto previous = last();
+    if (!segments_ || entry.position.index != previous.index + 1U || entry.position.term < previous.term)
+        InvalidLog("staged entry is out of order");
+    entries_.push_back(std::move(entry));
+}
+
+ReplicationDirectoryLog::PendingBatch ReplicationDirectoryLog::EncodePending() const {
+    RequireUsable();
+    const auto offset = static_cast<std::size_t>(durable_ - snapshot_.entry.position.index);
+    const auto pending = std::span(entries_).subspan(offset);
+    return {.previous = durable_, .through = last().index,
+        .bytes = ReplicationLogSegments::EncodeBatch(durable_, committed_, pending)};
+}
+
+void ReplicationDirectoryLog::FinishPending(const PendingBatch& batch, bool written) {
+    if (!written) {
+        uncertain_ = true;
+        return;
+    }
+    durable_ = batch.through;
+}
+
+void ReplicationDirectoryLog::DropStaged(std::uint64_t index) {
+    RequireUsable();
+    if (index < durable_) InvalidLog("durable entries cannot be dropped");
+    const auto keep = static_cast<std::size_t>(index - snapshot_.entry.position.index);
+    if (keep < entries_.size()) entries_.resize(keep);
+}
+
+void ReplicationDirectoryLog::Commit(std::uint64_t index) {
+    RequireUsable();
+    if (index > last().index) InvalidLog("commit index is above the log");
+    committed_ = std::max(committed_, index);
+}
+
+void ReplicationDirectoryLog::RecordApplied(DirectoryLogPosition position, const crypto::Sha256Digest& prefix) {
+    RequireUsable();
+    if (position.index <= applied_) return;
+    if (!segments_ || position.index > committed_ || position.index > durable_)
+        InvalidLog("applied position is outside the durable committed prefix");
+    AtomicWrite(path_.parent_path() / kReplicationAppliedName, EncodeApplied(position, prefix), true, true,
+        &uncertain_, nullptr, false, [] {
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_BEFORE_RENAME_ONCE");
+        }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_APPLIED_AFTER_RENAME_ONCE");
+    uncertain_ = false;
+    applied_ = position.index;
+    applied_prefix_ = prefix;
+}
+
+void ReplicationDirectoryLog::MoveBase(DirectoryLogPosition position, const crypto::Sha256Digest& prefix,
+    std::vector<std::uint8_t> record) {
+    RequireUsable();
+    const auto base = snapshot_.entry.position;
+    if (position.index <= base.index) return;
+    if (!segments_ || position.index > applied_) InvalidLog("only applied entries can leave the log");
+    uncertain_ = true;
+    snapshot_.entry = {position, std::move(record)};
+    snapshot_.preceding_prefix = {};
+    base_prefix_ = prefix;
+    covers_writes_ = true;
+    const auto first = segments_->FirstFor(position.index);
+    PublishHeader(first);
+    entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(position.index - base.index));
+    segments_->Retire(first);
+    uncertain_ = false;
 }
 
 }  // namespace chunkdb

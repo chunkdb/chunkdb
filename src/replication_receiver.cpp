@@ -64,10 +64,10 @@ std::optional<std::chrono::milliseconds> StatementRetryDelay(std::string_view re
 }
 
 ChunkReplyMap QueryPeer(ChunkConnection& peer, std::string_view statement, Clock::time_point deadline,
-    std::stop_token stop) {
+    std::stop_token stop, const std::vector<std::uint8_t>* parameter = nullptr) {
     for (;;) {
         try {
-            return peer.QueryMap(statement, deadline, stop);
+            return peer.QueryMap(statement, deadline, stop, parameter);
         } catch (const ServerReplyError& error) {
             const auto delay = StatementRetryDelay(error.reply());
             if (!delay) throw;
@@ -133,22 +133,32 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const Replicat
                     Field(greeting, "catalog_cut", '$') != election.CatalogCut() ||
                     Field(greeting, "elections_fenced", '#') != "f" || !ParseEpochHex(instance))
                 throw std::runtime_error("election peer identity or admission mismatch");
-            election.SetPeerInstance(destination.member, instance);
+            const auto mode = greeting.find("sync_writes");
+            const bool synchronous = mode != greeting.end() && mode->second.text == "t";
+            election.SetPeerInstance(destination.member, instance, synchronous);
             election.Observe(destination.member, {}, {.term = Number(greeting, "term")});
             disconnected = false;
             while (!stop.stop_requested() && election.Status().enabled) {
                 const auto start = Clock::now();
-                const auto until = start + 4 * kReplicationHeartbeat;
+                auto until = start + 4 * kReplicationHeartbeat;
                 if (const auto request = election.Request(destination.member)) {
-                    const auto fields = peer.QueryMap(ReplicationRpcStatement(election.instance, *request), until, stop);
+                    // The peer answers entries after its own log sync.
+                    if (!request->entries.empty()) until = start + 10 * kReplicationHeartbeat;
+                    std::optional<std::vector<std::uint8_t>> entries;
+                    const auto statement = ReplicationRpcStatement(election.instance, *request,
+                        election.synchronous() && synchronous ? &entries : nullptr);
+                    const auto fields = QueryPeer(peer, statement, until, stop, entries ? &*entries : nullptr);
                     const auto receipt = ParseReceipt(fields, request->vote);
                     election.Observe(destination.member, *request, receipt);
                     // Stream a retained suffix without a heartbeat delay per entry.
-                    if ((request->entry || request->snapshot) && receipt.accepted) continue;
+                    if ((!request->entries.empty() || request->snapshot) && receipt.accepted) continue;
                 } else if (peer.Query("PING", until, stop) != "PONG") {
                     throw std::runtime_error("invalid peer heartbeat");
                 }
-                WaitUntil(stop, start + kReplicationHeartbeat);
+                if (election.synchronous())
+                    election.WaitForPeerWork(destination.member, start + kReplicationHeartbeat, stop);
+                else
+                    WaitUntil(stop, start + kReplicationHeartbeat);
             }
         } catch (const std::exception& error) {
             election.SetPeerInstance(destination.member, {});

@@ -15,7 +15,8 @@ data_dir/
   chunkdb.requests                    retained results of commits with an ID, from the first of them
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 4
+  chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 5
+  chunkdb.replication.segments/       entries of a version 4 directory log, from the first start with synchronous writes
   chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut
   chunkdb.replication.install         checked snapshot, table or log installation decision
   chunkdb.replication.apply           checked managed catalog apply decision, until replay settles

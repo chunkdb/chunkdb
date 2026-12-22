@@ -433,6 +433,8 @@ struct ReplicationRpc {
     // The digest preceding the leader's base. `payload` is then the base.
     std::string snapshot{};
     std::string payload{};
+    // A checked batch of entries after the preceding position.
+    Parameter entries{};
 };
 struct ReplicationHello {
     std::string group;

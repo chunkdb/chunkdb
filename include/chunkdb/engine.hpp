@@ -161,6 +161,7 @@ struct SessionTxnRequest;
 class CommitRequestFingerprint;
 struct CommitRequestBinding;
 class TxnRequestHold;
+class ReplicationWrites;
 struct TxnGroupEdit;
 class TxnOverlayCharge;
 enum class TxnBlockAction;
@@ -643,8 +644,8 @@ class CommandEngine {
     // The same for COMMIT, from the transaction's statements.
     [[nodiscard]] TxnRequestHold AdmitCommit(const SessionState& session, const SessionTransaction& txn) const;
     // Commits one write with its ID on a leased store.
-    void CommitEdit(ChunkStore& store, const std::string& table, const TxnRequestHold& once, bool publishes_message,
-        TxnGroupEdit& edit);
+    void CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
+        bool publishes_message, TxnGroupEdit& edit);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
     // Whether the transaction is --txn-max-duration-ms old.
@@ -728,6 +729,8 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
         const std::function<void(std::size_t)>* reserve_reply = nullptr,
         const TxnRequestHold* once = nullptr);
+    // Writes of a directory with synchronous replication, or null.
+    [[nodiscard]] ReplicationWrites* ManagedWrites() const noexcept;
 };
 
 #ifdef CHUNKDB_FAILPOINTS

@@ -32,9 +32,12 @@
 #include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
+#include "replication_catalog_replay.hpp"
+#include "replication_directory_log.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_transfer.hpp"
+#include "replication_writes.hpp"
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
 #include "store_manifest.hpp"
@@ -1244,6 +1247,23 @@ std::optional<Table::Lease> Table::TryAcquire() {
     return std::nullopt;
 }
 
+std::optional<Table::Lease> Table::AcquireForApply() {
+    // Without the mutex, which the snapshot of a new transaction only tries.
+    if (auto lease = TryAcquire()) return lease;
+    std::unique_lock lock(mutex_);
+    // An exclusive statement takes store_ in the same critical section in
+    // which it sees the last lease end. Until then another lease is safe:
+    // its wait checks the count again under this mutex.
+    cv_.wait(lock, [this] {
+        const auto state = state_.load(std::memory_order_seq_cst);
+        return (state != State::kBusy || store_ != nullptr) || feed_cleanup_failed_.load(std::memory_order_acquire);
+    });
+    const auto state = state_.load(std::memory_order_seq_cst);
+    if (!store_ || state == State::kGone || state == State::kFailed) return std::nullopt;
+    active_leases_.fetch_add(1U, std::memory_order_seq_cst);
+    return Lease(this, store_.get());
+}
+
 std::optional<Table::Lease> Table::TryAcquireForArchive(const char** fence_reason) {
     // The archiver must make progress on other tables while an exclusive
     // operation holds this table, including while it is draining its feed.
@@ -1470,6 +1490,21 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         throw std::invalid_argument("data_dir must not be empty");
     }
     config_.data_dir = std::filesystem::weakly_canonical(config_.data_dir);
+    if (config_.replication_sync_writes) {
+        if (!config_.replication_elections)
+            throw std::invalid_argument("synchronous replicated writes require elections");
+        if (config_.replication_sync_writes->quorum_timeout.count() <= 0 || config_.replication_sync_writes->retain_bytes == 0U)
+            throw std::invalid_argument("the replication quorum timeout and retained log bytes must be positive");
+        const auto manifest = ReadDataDirManifest(config_.data_dir);
+        if (!manifest || !manifest->replication_term_vote || !manifest->replication_term_vote->synchronous) {
+            // The first start admits the directory as a member without the
+            // mode, which verifies its tables against the common genesis.
+            auto admission = config_;
+            admission.replication_sync_writes = {};
+            TableCatalog admitted(std::move(admission), nullptr);
+            admitted.EnableSynchronousWrites();
+        }
+    }
     // Validate existing users before a writer creates lock or recovery records.
     if (config_.access_mode == AccessMode::kReadWrite) {
         if (const auto users = ReadUsersFileImage(config_.data_dir)) ValidateUsersImage(*users);
@@ -1615,7 +1650,10 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get(), config_.shared_durability_segment_bytes);
     if (activation) directory = read_directory();
     const bool managed = (directory.features.incompat & kFeatureQuorumFailover) != 0U;
-    if (managed || bootstrap_group) {
+    managed_writes_ = managed && directory.replication_term_vote && directory.replication_term_vote->synchronous;
+    if (managed_writes_ && !config_.replication_elections)
+        throw std::invalid_argument("this directory has synchronous replicated writes; start it with --replication-elections on");
+    if ((managed || bootstrap_group) && !managed_writes_) {
         // Only the managed log can admit group writes. Keep table stores
         // read-only under the exclusive process lock.
         config_.access_mode = AccessMode::kReadOnly;
@@ -1637,6 +1675,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         }
     }
     commit_owner_context_ = CommitOwnerBootstrap::AdmitDirectory(config_.data_dir, config_.access_mode);
+    if (managed_writes_ && directory.commit_owner) SettleManagedTxnFiles(config_.data_dir, *directory.commit_owner);
     last_txn_.store(TxnGroupJournal::Open(config_.data_dir, directory.commit_owner,
         !process_lock_ ? (config_.access_mode == AccessMode::kReadOnly ? TxnGroupOpen::kObserve : TxnGroupOpen::kSettled)
         : config_.access_mode == AccessMode::kReadWrite ? TxnGroupOpen::kRecover : TxnGroupOpen::kSettled));
@@ -1680,14 +1719,36 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         }
         const bool reopen = !open_after_replay && config_.replication_transfer;
         if (reopen) tables_.clear();
-        auto admitted = AdmitReplicationMembership(
-            config_.data_dir, directory, requested_membership, group_decision, config_.replication_transfer);
+        AdmittedReplicationMembership admitted;
+        std::optional<ReplicationDirectoryLog> log;
+        if (managed_writes_) {
+            // The log is authoritative. The tables hold a durable prefix of
+            // it and any part of what follows.
+            if (requested_membership && requested_membership != directory.replication_membership)
+                throw std::invalid_argument("replication group: startup membership differs from the recorded bootstrap");
+            CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
+            CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationAppliedName, /*exclusively_owned=*/true);
+            log = ReplicationDirectoryLog::Read(config_.data_dir, directory, std::nullopt);
+            if (!log) throw std::runtime_error("synchronous writes require the replication directory log");
+            log->Confirm();
+            log->ConvertToSegments();
+            ReplicationWrites::RepairTables(config_.data_dir, *log);
+        } else {
+            admitted = AdmitReplicationMembership(
+                config_.data_dir, directory, requested_membership, group_decision, config_.replication_transfer);
+        }
         config_.replication_transfer = {};
         resources_->replication_genesis_ = std::move(admitted.inventory);
         if (open_after_replay || reopen) OpenExistingTables();
         if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
-        if (!tables_.empty() && !commit_owner_context_)
+        if ((!tables_.empty() || managed_writes_) && !commit_owner_context_)
             throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
+        DirectoryLogPosition applied{};
+        if (log) {
+            ReplicationWrites::Recover(*this, *log);
+            applied = log->applied_position();
+            log.reset();
+        }
         std::shared_ptr<ReplicationElection> election;
         if (config_.replication_elections ||
                 (directory.replication_term_vote && directory.replication_term_vote->participating)) {
@@ -1698,6 +1759,20 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         replication_group_ = std::make_unique<ReplicationGroup>(
             std::move(directory.replication_membership), std::move(admitted.fetch_view),
             directory.replication_term_vote ? std::optional{directory.replication_term_vote->term} : std::nullopt);
+        if (managed_writes_) {
+            replication_group_->writes = std::make_shared<ReplicationWrites>(*this, election,
+                config_.replication_sync_writes ? *config_.replication_sync_writes : ReplicationWriteOptions{}, applied);
+            auto* const writes = replication_group_->writes.get();
+            auto hooks = std::make_shared<StoreResources::ManagedHooks>();
+            hooks->leading = [writes] { return writes->ServingTerm() != 0U; };
+            hooks->commit = [writes](ChunkStore& store, TxnGroupEdit& edit) {
+                std::vector<TxnGroupTable> tables;
+                tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr,
+                    .name = store.data_dir().filename().string(), .reads = {}, .writer = true, .edit = &edit});
+                (void)writes->Commit(std::move(tables), kMaxTxnDuration, nullptr, writes->ServingTerm());
+            };
+            resources_->managed_hooks_ = std::move(hooks);
+        }
         replication_group_->election = std::move(election);
     }
     if (!writable) {
@@ -1730,6 +1805,31 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         archiver_ = std::make_unique<WalArchiver>(*this, config_.wal_archive);
         archiver_->Start();
     }
+}
+
+void TableCatalog::EnableSynchronousWrites() {
+    auto manifest = ReadDataDirManifest(config_.data_dir).value();
+    const auto log = ReplicationDirectoryLog::Read(config_.data_dir, manifest, std::nullopt);
+    if (!log || !replication_group_ || !replication_group_->election || !manifest.replication_term_vote ||
+            !commit_owner_context_)
+        throw std::invalid_argument("synchronous writes require an elected member with commit_groups");
+    for (const auto& [name, table] : tables_) {
+        if (table->follower())
+            throw std::invalid_argument("synchronous writes: table '" + name + "' is a follower");
+        // A slot's cursor and archive are local. A new leader would not have
+        // them, and no statement could advance them here.
+        const auto lease = table->Acquire();
+        if (!lease || !lease->store().feed_slots_->List().empty())
+            throw std::invalid_argument("synchronous writes: drop the feed slots of table '" + name + "' before bootstrapping");
+    }
+    // Reads defer the content of chunk files. After the first write nothing
+    // can compare them with the genesis, so check every byte now.
+    VerifyManagedCatalog(config_.data_dir, manifest, *log);
+    auto state = *manifest.replication_term_vote;
+    state.synchronous = true;
+    PersistReplicationTermVote(config_.data_dir, manifest, std::move(state));
+    LogMessage(LogLevel::kInfo, LogComponent::kStore, "synchronous replicated writes enabled",
+        {{"data_dir", config_.data_dir.string()}});
 }
 
 void TableCatalog::CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users) {
@@ -1793,6 +1893,8 @@ void TableCatalog::CatchUpReplication(const ReplicationFetch& fetch, UserRegistr
 }
 
 TableCatalog::~TableCatalog() {
+    // Statements and sweeps that wait for a quorum end here.
+    if (replication_group_ && replication_group_->writes) replication_group_->writes->Stop();
     table_stats_sampler_.request_stop();
     if (table_stats_sampler_.joinable()) table_stats_sampler_.join();
     // The sampler reads the tables; it stops before they close.
@@ -2145,6 +2247,7 @@ std::shared_ptr<ChunkStore> TableCatalog::OpenStore(
     store_config.resources = resources_;
     store_config.acquire_process_lock = false;
     store_config.bootstrap_process_lock = process_lock_.get();
+    store_config.managed = managed_writes_;
     store_config.initial_version_floor = admitted_version_floor ? *admitted_version_floor : version_floor_;
     store_config.commit_owner_context = owner_admission ? std::move(owner_admission) :
         (commit_owner_context_ ? commit_owner_context_->ForTable(name) : nullptr);

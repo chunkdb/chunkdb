@@ -39,6 +39,7 @@ class WalArchiver;
 struct StoreManifest;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
+struct ReplicationWriteOptions;
 class ReplicationDirectoryLog;
 struct ReplicationMembership;
 struct ReplicationTransfer;
@@ -167,6 +168,9 @@ struct CatalogConfig {
     ReplicationFetch replication_transfer{};
     // Excludes `replication_transfer`. The election owns the directory log.
     std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
+    // Switches a managed directory to synchronous writes for good, and holds
+    // their limits afterwards. Requires elections.
+    std::shared_ptr<const ReplicationWriteOptions> replication_sync_writes{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = true;
@@ -359,6 +363,10 @@ class Table : public std::enable_shared_from_this<Table> {
     // exclusive statement holds or waits for it, after a failure (its feed
     // cleanup included), or once it was dropped.
     [[nodiscard]] std::optional<Lease> TryAcquire();
+    // For the thread that applies the replication log. It enters even while
+    // an exclusive statement waits for the leases of writers, which wait for
+    // this very application. It waits once that statement has the table.
+    [[nodiscard]] std::optional<Lease> AcquireForApply();
     // Waits until no backup owns the table's files. The caller holds no
     // lease: the backup may be draining them.
     void AwaitBackupFiles();
@@ -656,6 +664,7 @@ struct CatalogTxnLease {
 // all of them.
 class TableCatalog {
     friend class CommandEngine;
+    friend class ReplicationWrites;
     friend class TxnGroupJournal;
     // With `request`, which the caller holds admitted, one table is enough and
     // the result stays known under its ID. With `source`, APPLY GROUP commits
@@ -1088,7 +1097,11 @@ class TableCatalog {
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
     std::unique_ptr<ProcessLock> replication_serving_lease_;
+    // The managed directory is verified and settled. Makes the mode durable.
+    void EnableSynchronousWrites();
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
+    // Tables change only by applying the replication log.
+    bool managed_writes_ = false;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
     // Topology operations otherwise retain their existing admission order.

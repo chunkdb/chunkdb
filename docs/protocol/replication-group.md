@@ -23,6 +23,9 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 | `voted_for` | SHOW only. Member ID of the durable choice in `term`, or an empty string. |
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
 | `applied_index` | SHOW only. Unsigned index of the last applied entry. |
+| `mode` | `membership`, or `synchronous` when the leader also takes writes to tables. |
+| `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. |
+| `progress` | SHOW with `synchronous` only. On the leader an array with a map for each other member: `member_id`, unsigned `matched_index` and boolean `needs_snapshot`. Empty elsewhere. |
 
 ## Membership writes
 
@@ -39,6 +42,23 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 | `INVALID_ARGUMENT reason=learner_behind` | Wait for the learner to confirm the leader's committed cut. |
 | `INVALID_ARGUMENT reason=log_exhausted` | The remaining index space cannot hold a joint and final entry. |
 | `OUTCOME_UNKNOWN stage=replication_membership` | A proposal may survive a timeout or leadership change. Inspect the committed roster on the next serving leader before making another change. |
+
+## Synchronous writes
+
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes need the leader and a session that logged in during its term.
+
+| Error | Meaning |
+|---|---|
+| `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
+| `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, still applies inherited entries, or could not claim the chunks within the wait limit. |
+| `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit exceeds 20 MiB. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, or this member failed and needs a restart. |
+| `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
+| `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
+| `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |
+
+A write with an [ID](request-ids.md) can be repeated on the serving leader after any of these. The leader answers the retained result, or performs the write if its entry was replaced. A repeat on the same leader waits for the pending entry.
 
 ## Peer sessions
 
@@ -60,12 +80,14 @@ Election peers verify the same immutable identities in both directions. Their pe
 
 ```sql
 REPLICATION VOTE 'instance' <term> <last-term> <last-index> 'prefix'
-REPLICATION APPEND 'instance' <term> <previous-term> <previous-index> 'prefix' <commit-index> [ENTRY <entry-term> 'payload' | SNAPSHOT 'preceding-prefix' 'payload']
+REPLICATION APPEND 'instance' <term> <previous-term> <previous-index> 'prefix' <commit-index> [ENTRY <entry-term> 'payload' | ENTRIES $1 | SNAPSHOT 'preceding-prefix' 'payload']
 ```
 
 Send these statements only on admitted election connections. The numbers are unsigned decimal integers. The prefix is the 64-digit lowercase hex digest through the named position, all zeros at genesis. A heartbeat omits ENTRY and SNAPSHOT. The payload is one [election catalog record](../storage-format/replication-membership.md#election-catalog-records) in lowercase hex. With ENTRY it is at the next index. The sender's current term can exceed the entry term during reconciliation.
 
 A leader sends SNAPSHOT after a refusal shows that the peer ends below the leader's compacted base or conflicts there. The payload is then the record at the named position itself, and the preceding prefix is the digest just before it. A receiver that already holds the position treats the statement as a heartbeat. Otherwise it checks the record against the prefix, its applied catalog and its committed configuration, makes the base durable and reports a match. It refuses a base at or below its committed index, above the advertised commit index, or without a voter or retirement that it has committed. A base that is a catalog or table entry is never sent this way.
+
+A member with synchronous writes sends ENTRIES instead of ENTRY. The parameter is one checked [batch](../storage-format/replication-log.md#segments) that follows the named position, with up to 1 MiB of entries or a single larger one. The receiver syncs the whole batch before it reports a match. It refuses a write entry unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`.
 
 Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 

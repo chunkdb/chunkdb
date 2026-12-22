@@ -599,7 +599,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         // odd recovery generation, preserving read-only inspection on refusal.
         if (!recover_shared_log) prepare_native_recovery();
         InitializeVersionClock(store_preexisting, startup_scan.scan_error);
-        if (prime_relaxed_clock_ && access_mode_ == AccessMode::kReadWrite && !follower()) {
+        if (prime_relaxed_clock_ && access_mode_ == AccessMode::kReadWrite && !RevisionsFromLog()) {
             // Reserving tokens changes no chunk artifacts. Do it before an
             // I/O failure could strand a clean table in an odd session.
             PrimeVersionClock();
@@ -614,7 +614,9 @@ ChunkStore::ChunkStore(StoreConfig config)
                 !DecodeTableOptions(manifest.options).max_disk_bytes, config.shared_durability_segment_bytes);
             prepare_native_recovery();
         }
-        if (access_mode_ == AccessMode::kReadWrite && store_preexisting) {
+        // A managed table writes its WAL without a sync, and the log can
+        // redo it only from a durable image.
+        if (access_mode_ == AccessMode::kReadWrite && (store_preexisting || managed_)) {
             // Persist the barrier durability floor conservatively across
             // restart without another fragile bookkeeping file: every
             // previously initialized store uses durable checkpoint
@@ -632,7 +634,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         InitializeCoordinateIndex();
         // Recover the primary's exact position on a follower. Ordinary tables
         // raise their clocks to the local floors after recovering all revisions.
-        if (follower()) {
+        if (RevisionsFromLog()) {
             StartFollowerClock();
         } else {
             RaiseVersionClockToFloor();
@@ -746,6 +748,7 @@ StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_o
     store_id_ = manifest->store_id;
     lineage_ = manifest->lineage;
     follower_base_ = manifest->follower;
+    managed_ = config.managed;
     name_floor_ = follower() ? 0U : manifest->name_floor;
     features_ = manifest->features;
     return std::move(*manifest);

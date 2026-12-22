@@ -16,9 +16,10 @@ inline constexpr std::size_t kExpiryPassChunks = 64U;
 struct ExpiryTestAccess {
     // Queue a sweep without waiting for the pool, to control turn ordering.
     static void QueueSweep(Table& table, const std::shared_ptr<MaintenancePool>& pool);
-    // Starts an expiry sweep of `table` on the shared maintenance pool, as
-    // the catalog's ticker does, and waits until its turns end.
+    // Starts an expiry sweep of `table` on the pool the catalog's ticker
+    // uses, and waits until its turns end.
     static void RunSweep(TableCatalog& catalog, std::string_view table);
+    [[nodiscard]] static std::shared_ptr<MaintenancePool> SharedWorkers(TableCatalog& catalog);
 };
 
 }  // namespace chunkdb

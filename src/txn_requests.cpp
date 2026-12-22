@@ -221,6 +221,13 @@ std::optional<CommitGroupDecision> TxnRequestLedger::Find(const Key& key, Deadli
     return FindLocked(key);
 }
 
+namespace {
+TableArgumentError ResultTooLarge(std::size_t max_bytes) {
+    return TableArgumentError("id_result_too_large",
+        "the result this ID retains exceeds --request-id-max-bytes (" + std::to_string(max_bytes) + ")");
+}
+}  // namespace
+
 void TxnRequestLedger::Begin(const CommitGroupDecision& decision) {
     Entry entry{.key = KeyOf(decision.request.value()),
         .record = SerializeCommitGroupDecision(RetainedTxnRequest(decision)), .created_ms = decision.created_ms,
@@ -231,8 +238,7 @@ void TxnRequestLedger::Begin(const CommitGroupDecision& decision) {
     if (pending_.front().charged > max_bytes_) {
         pending_index_.clear();
         pending_.clear();
-        throw TableArgumentError("id_result_too_large",
-            "the result this ID retains exceeds --request-id-max-bytes (" + std::to_string(max_bytes_) + ")");
+        throw ResultTooLarge(max_bytes_);
     }
 }
 
@@ -265,6 +271,32 @@ void TxnRequestLedger::Append() {
     AdoptLocked();
 }
 
+void TxnRequestLedger::RequireRoom(const CommitGroupDecision& decision) const {
+    const auto& request = decision.request.value();
+    if (SerializeCommitGroupDecision(RetainedTxnRequest(decision)).size() + request.user.size() + request.id.size() +
+            kTxnRequestOverheadBytes > max_bytes_)
+        throw ResultTooLarge(max_bytes_);
+}
+
+void TxnRequestLedger::Retain(const CommitGroupDecision& decision) {
+    Entry entry{.key = KeyOf(decision.request.value()),
+        .record = SerializeCommitGroupDecision(RetainedTxnRequest(decision)), .created_ms = decision.created_ms,
+        .txn = decision.txn};
+    std::lock_guard lock(mutex_);
+    directory_id_ = decision.directory_id;
+    Stage(std::move(entry));
+    AdoptLocked();
+    ExpireLocked(UnixMillisNow());
+}
+
+std::optional<CommitGroupDecision> TxnRequestLedger::Retained(const CommitRequestBinding& request) {
+    std::lock_guard lock(mutex_);
+    auto retained = FindLocked(KeyOf(request));
+    if (retained && retained->request->fingerprint != request.fingerprint)
+        throw TableArgumentError("id_reused", "the ID was used by a commit with other statements, parameters or tag");
+    return retained;
+}
+
 void TxnRequestLedger::Fail() noexcept {
     std::lock_guard lock(mutex_);
     uncertain_ = true;
@@ -278,6 +310,8 @@ std::uint64_t TxnRequestLedger::LastTxn() const {
 std::vector<std::vector<std::uint8_t>> TxnRequestLedger::Records() {
     std::lock_guard lock(mutex_);
     ExpireLocked(UnixMillisNow());
+    // A log replayed from an older position adds results behind newer ones.
+    entries_.sort([](const Entry& lhs, const Entry& rhs) { return lhs.txn < rhs.txn; });
     std::vector<Bytes> records;
     records.reserve(entries_.size());
     for (const auto& entry : entries_) records.push_back(entry.record);

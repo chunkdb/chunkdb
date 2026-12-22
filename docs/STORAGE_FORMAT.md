@@ -53,4 +53,5 @@ See [Live-WAL recovery](storage-format/wal-recovery.md) for checkpoint replay, i
 - [Managed directory log and applied position](storage-format/replication-membership.md#managed-directory-log), used by [committed peer fetch and catch-up](protocol/replication-group.md#fetch-committed-log-entries)
 - [Table payloads and guarded directory installation](storage-format/replication-membership.md#guarded-directory-installation)
 - [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
+- [Segmented replication log and write entries](storage-format/replication-log.md)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

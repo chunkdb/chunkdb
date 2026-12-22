@@ -407,7 +407,7 @@ void CompactedLeaderRestoresALaggingMember() {
     group.LeadWithBAndD();
     assert(!group.Deliver(0, 2).accepted && group[2].Status().last.index == 1);
     const auto base = group[0].Request("c").value();
-    assert(base.snapshot && !base.entry && base.previous.index == 64 && base.commit == 64);
+    assert(base.snapshot && base.entries.empty() && base.previous.index == 64 && base.commit == 64);
     const auto membership = group.catalogs[2]->replication_group()->membership.value();
     const auto record = DecodeElectionEntry({base.previous, base.snapshot->payload}, membership);
     assert(record.configuration.voters == 15);

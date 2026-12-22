@@ -52,4 +52,16 @@ Adding a caught-up learner or removing a voter first commits a joint configurati
 
 A leader whose log is compacted sends its base to a member that ends below it or conflicts there. The base is a committed election record. The member accepts it only from the current leader of its term, above its own committed position, with a matching prefix proof and catalog, and with every committed voter and retirement it already knows. An election changes neither the catalog nor the tables, so the member replaces only its log and applied position under a [log install guard](../storage-format/replication-membership.md#guarded-directory-installation). A crash leaves the previous cut or finishes the switch on restart. A failure during the switch fences participation until recovery.
 
-Success requires the serving term to match the session again and a quorum to confirm the committed final cut. A minority cannot acknowledge the change. A lost term, interrupted response or expired wait after staging leaves an unknown outcome. Check the committed roster after recovery. These guarantees cover the membership log. Table data remains read-only in a managed group.
+Success requires the serving term to match the session again and a quorum to confirm the committed final cut. A minority cannot acknowledge the change. A lost term, interrupted response or expired wait after staging leaves an unknown outcome. Check the committed roster after recovery. These guarantees cover the membership log. Table data remains read-only in a managed group without synchronous writes.
+
+## Synchronous writes
+
+A member with [synchronous writes](../reference/server/replication-group.md#take-writes-with-a-quorum) puts the complete effect of a write in the directory log before any table changes. The leader acknowledges a write after a majority of the latest voter configuration has synced its log entry and the leader has applied it. A table's own durability mode does not weaken this. An acknowledged write survives the loss of any minority of members, and every later leader has it.
+
+An entry without a majority stays invisible to reads and feeds on every member. A later leader commits it or replaces it, and a replaced entry leaves nothing to undo. The client learns `OUTCOME_UNKNOWN stage=replication_quorum` when the wait limit passes or the leadership changes first.
+
+Members apply committed entries in log order and write their native WALs without a sync. The log keeps each entry until every table has it durably, so a crash can lose no applied change. Startup drops an interrupted log append, cuts unsynced WAL tails of the chunks that later entries name, and applies the committed entries that the tables miss before it serves reads. A transaction that was applied in part is always completed. A chunk at or above an entry's revision proves that the entry was committed.
+
+A failed log write or an entry that cannot be applied fences the member and stops the server. The next start reads the log again. A chunk that differs from the revision an entry follows is divergence. Replace such a member with a fresh copy.
+
+FLUSH WAL makes the applied entries of the member it runs on durable in its tables. It says nothing about other members. `chunkdb_verify` checks every batch of the log and reports entries that the next start applies.

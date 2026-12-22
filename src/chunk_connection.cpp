@@ -555,10 +555,20 @@ std::string ChunkConnection::Query(std::string_view statement, Clock::time_point
     return reply.text;
 }
 
-ChunkReplyMap ChunkConnection::QueryMap(std::string_view statement, Clock::time_point deadline, std::stop_token stop) {
+ChunkReplyMap ChunkConnection::QueryMap(std::string_view statement, Clock::time_point deadline, std::stop_token stop,
+    const std::vector<std::uint8_t>* parameter) {
     state_->deadline = deadline;
     state_->stop = std::move(stop);
-    state_->Send(std::string(statement) + "\r\n");
+    if (parameter == nullptr) {
+        state_->Send(std::string(statement) + "\r\n");
+    } else {
+        std::string request(statement);
+        request.reserve(request.size() + parameter->size() + 32U);
+        request += "\r\n$" + std::to_string(parameter->size()) + "\r\n";
+        request.append(reinterpret_cast<const char*>(parameter->data()), parameter->size());
+        request += "\r\n";
+        state_->Send(request);
+    }
     auto reply = state_->Read();
     state_->CheckDeadline();
     state_->Compact();

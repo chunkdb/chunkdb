@@ -35,6 +35,7 @@
 #include "table_indexes.hpp"
 #include "returning.hpp"
 #include "replication_group.hpp"
+#include "replication_writes.hpp"
 #include "txn_requests.hpp"
 
 #ifdef _WIN32
@@ -309,8 +310,10 @@ CommandEngine::CommandEngine(
     // The catalog revision is durable when the directory has catalog_revision
     // and this process changes it alone (docs/design/CATALOG_REVISION.md).
     const auto root = ReadDataDirManifest(catalog_->data_dir());
+    // The catalog of a replication group is part of what its members agree
+    // on, so no member settles it alone.
     const bool durable = root && (root->features.incompat & kFeatureCatalogRevision) != 0U &&
-        catalog_->access_mode() == AccessMode::kReadWrite;
+        catalog_->access_mode() == AccessMode::kReadWrite && !catalog_->replication_group();
     const auto mode = !durable ? CatalogClock::Mode::kMemory
         : catalog_->allow_multiple_processes() ? CatalogClock::Mode::kShared : CatalogClock::Mode::kDurable;
     catalog_feed_ = std::make_shared<CatalogFeed>(
@@ -1081,6 +1084,14 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     }
     if (dynamic_cast<const UsersOutcomeUnknownError*>(&error))
         return Protocol::Error("OUTCOME_UNKNOWN", error.what(), {{"stage", "users_record"}});
+    if (const auto* refused = dynamic_cast<const ReplicationWriteRefused*>(&error)) {
+        if (refused->reason() == "not_leader")
+            return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()},
+                {"leader_id", refused->leader()}, {"leader_endpoint", refused->endpoint()}});
+        return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()}});
+    }
+    if (const auto* outcome = dynamic_cast<const ReplicationOutcomeUnknownError*>(&error))
+        return Protocol::Error("OUTCOME_UNKNOWN", error.what(), {{"stage", outcome->stage()}, {"reason", outcome->reason()}});
     if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error)) {
         LogMessage(
             LogLevel::kError,
@@ -1338,9 +1349,11 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         const auto features = in_wire_order(std::to_array<Feature>({{"zulu"}, {"middle", 0}, {"alpha"}}));
         return features[0].name == "middle" && features[1].name == "alpha" && features[2].name == "zulu";
     }(), "unnumbered HELLO features must follow the frozen prefix in name order");
-    Protocol::AppendArrayHeader(reply, kFeatures.size() + (group ? 1U : 0U));
+    const bool synchronous = group && group->writes;
+    Protocol::AppendArrayHeader(reply, kFeatures.size() + (group ? 1U : 0U) + (synchronous ? 1U : 0U));
     for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
     if (group) Protocol::AppendBulk(reply, "quorum_failover");
+    if (synchronous) Protocol::AppendBulk(reply, "sync_replication");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
         (session.hello_options.default_tag && !defer_tag ? 1U : 0U) +
@@ -1387,9 +1400,10 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendBulk(reply, "replication");
     Protocol::AppendMapHeader(reply, group ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");
-    Protocol::AppendBulk(reply, catalog_->ReplicationRole());
+    const bool leads = synchronous && group->writes->ServingTerm() != 0U;
+    Protocol::AppendBulk(reply, synchronous ? std::string_view(leads ? "primary" : "follower") : catalog_->ReplicationRole());
     Protocol::AppendBulk(reply, "read_only");
-    Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
+    Protocol::AppendBoolean(reply, synchronous ? !leads : catalog_->access_mode() == AccessMode::kReadOnly);
     if (group) {
         Protocol::AppendBulk(reply, "group");
         session.replication_term = AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);

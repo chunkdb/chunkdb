@@ -156,7 +156,7 @@ void ChunkStore::InitializeCoordinateIndex() {
             .commit_time_ms = loaded.commit_time_ms, .chunk_columns = std::move(loaded.chunk_columns)});
     }
     coordinate_index_->CompleteRecovery();
-    if (const auto highest = coordinate_index_->maximum_recovered_revision(); highest != 0U && !follower_base_)
+    if (const auto highest = coordinate_index_->maximum_recovered_revision(); highest != 0U && !RevisionsFromLog())
         RaiseVersionClockAbove(highest);
     coordinate_index_complete_ = true;
     std::vector<ChunkCoord>{}.swap(coordinate_startup_candidates_);

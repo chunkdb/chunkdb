@@ -38,4 +38,4 @@ The HELLO reply advertises the following capabilities.
 - `write_tags`
 - `block_value_lookup`
 
-Managed directories also advertise `quorum_failover` and include a group map in `replication`. [Replication group protocol](replication-group.md)
+Managed directories also advertise `quorum_failover` and include a group map in `replication`. A directory with synchronous writes adds `sync_replication`. [Replication group protocol](replication-group.md)

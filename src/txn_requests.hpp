@@ -118,6 +118,14 @@ class TxnRequestLedger {
     void Append();
     void Fail() noexcept;
 
+    // A replication group's results come from its log. RequireRoom refuses one
+    // over the byte bound before it is staged. Retain adds an applied one,
+    // which the log keeps until the inventory file is published. Retained
+    // answers an ID without waiting for the caller's own hold on it.
+    void RequireRoom(const CommitGroupDecision& decision) const;
+    void Retain(const CommitGroupDecision& decision);
+    [[nodiscard]] std::optional<CommitGroupDecision> Retained(const CommitRequestBinding& request);
+
     // The newest retained transaction, and the live records, oldest first.
     [[nodiscard]] std::uint64_t LastTxn() const;
     [[nodiscard]] std::vector<std::vector<std::uint8_t>> Records();

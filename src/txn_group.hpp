@@ -25,6 +25,9 @@ struct TxnGroupEdit {
     // the write: nothing is logged and the ID stays free.
     std::function<bool(ChunkState& state, std::uint64_t commit_time_ms)> apply{};
     bool applied = false;
+    // An earlier commit with the same ID was applied while this one waited,
+    // so `apply` never ran.
+    bool repeated = false;
     // The commit's revision, or the chunk's reported version when refused.
     std::uint64_t revision = 0U;
 };
@@ -108,6 +111,13 @@ struct TxnGroupFiles {
 // of them `last_request`, which is at most `last_txn`.
 [[nodiscard]] TxnGroupFiles BuildTxnGroupFiles(const CommitOwnerScope& scope, std::uint64_t last_txn,
     std::uint64_t last_request, const std::vector<std::vector<std::uint8_t>>& records);
+// A replication group settles its transactions in the log, so these files are
+// only a durable copy: the counter and the retained results. Several files
+// change, and SettleManagedTxnFiles finishes an interrupted publication before
+// anything else reads them. `records` can hold a result above `last_txn`.
+void PublishManagedTxnFiles(const std::filesystem::path& root, const CommitOwnerScope& scope, std::uint64_t last_txn,
+    const std::vector<std::vector<std::uint8_t>>& records);
+void SettleManagedTxnFiles(const std::filesystem::path& root, const CommitOwnerScope& scope);
 // Whether `name` is one of these files in a data directory.
 [[nodiscard]] bool IsTxnGroupFile(std::string_view name) noexcept;
 // Checks the settled files of a backup or restored copy; false when it has none.

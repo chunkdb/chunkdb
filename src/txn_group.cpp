@@ -18,6 +18,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "feature_flags.hpp"
 #include "populated_index_format.hpp"
+#include "replication_group.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "txn_requests.hpp"
@@ -548,6 +549,44 @@ TxnGroupFiles BuildTxnGroupFiles(const CommitOwnerScope& scope, std::uint64_t la
         .requests = EncodeTxnRequests(scope.directory_id, records)};
 }
 
+namespace {
+void PublishIdleSlot(const fs::path& root, const CommitOwnerScope& scope, std::uint64_t last_txn,
+    std::uint64_t last_request) {
+    CommitCounterRecord counter{scope, scope.owner_id};
+    if (!fs::exists(fs::symlink_status(root / kTxnGroupOwner))) {
+        // As for a first transaction: only this empty state has no owner.
+        AtomicWrite(root / kTxnGroupFile, Encode(counter, 0U, 0U, Phase::kIdle), true, true);
+        const auto owner = SerializeCommitCounter(counter);
+        AtomicWrite(root / kTxnGroupOwner, Bytes(owner.begin(), owner.end()), true, true);
+    }
+    counter.exclusive_ceiling = last_txn + 1U;
+    counter.generation = counter.exclusive_ceiling;
+    AtomicWrite(root / kTxnGroupFile, Encode(counter, last_txn, last_request, Phase::kIdle), true, true);
+}
+}  // namespace
+
+void PublishManagedTxnFiles(const fs::path& root, const CommitOwnerScope& scope, std::uint64_t last_txn,
+    const std::vector<Bytes>& records) {
+    std::uint64_t last_request = 0U;
+    if (!records.empty()) last_request = ParseCommitGroupDecision(records.back(), scope.directory_id).txn;
+    // Application goes on meanwhile and adds a result before its counter.
+    last_txn = std::max(last_txn, last_request);
+    AtomicWrite(root / kTxnRequestsFile, EncodeTxnRequests(scope.directory_id, records), true, true);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_REQUESTS_AFTER_PUBLISH_ONCE");
+    PublishIdleSlot(root, scope, last_txn, last_request);
+}
+
+void SettleManagedTxnFiles(const fs::path& root, const CommitOwnerScope& scope) {
+    CleanupAtomicTmpArtifacts(root / kTxnRequestsFile);
+    const auto requests = ReadTxnRequests(root / kTxnRequestsFile, scope.directory_id);
+    if (!requests) return;
+    if (requests->file_bytes != requests->bytes) Damage("retained IDs have an invalid last record");
+    const auto slot = ReadSlot(root / kTxnGroupFile, scope);
+    if (slot && slot->phase != Phase::kIdle) Damage("a replication group has an unsettled local decision");
+    if (slot && slot->last_request == requests->last_txn) return;
+    PublishIdleSlot(root, scope, std::max(slot ? slot->previous : 0U, requests->last_txn), requests->last_txn);
+}
+
 bool IsTxnGroupFile(std::string_view name) noexcept {
     return name == kTxnGroupFile || name == kTxnGroupOwner || name == kTxnRequestsFile;
 }
@@ -583,6 +622,8 @@ TxnRequestLedger& TableCatalog::Requests() const {
 std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
     const CommitRequestBinding* request, const CommitTxn* source) {
     if (request && source) throw std::logic_error("a replicated group takes no local ID");
+    if (replication_group_ && replication_group_->writes)
+        throw std::logic_error("a managed directory commits through its replication log");
     const auto deadline = std::chrono::steady_clock::now() + remaining;
     // Archive seals and time restore choose per-table frontiers. They cannot
     // retain the directory decision once the slot has been retired, and a

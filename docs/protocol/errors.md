@@ -5,7 +5,7 @@ PROTOCOL, AUTH_REQUIRED and AUTH_FAILED describe greeting/authentication failure
 UNKNOWN_COMMAND identifies an unavailable statement.
 SYNTAX, INVALID_ARGUMENT and OUT_OF_RANGE describe parsing, validation and response/ledger limits.
 INVALID_ARGUMENT also refuses a statement the server configuration rules out, such as a write on a server started with `--read-only`.
-Managed members return `reason=not_leader`, `stale_term` or `no_quorum` for a leadership refusal. An unresolved membership write returns `OUTCOME_UNKNOWN stage=replication_membership`. [Replication group errors](replication-group.md#membership-writes)
+Managed members return `reason=not_leader`, `stale_term` or `no_quorum` for a leadership refusal. An unresolved membership write returns `OUTCOME_UNKNOWN stage=replication_membership`, and an unresolved data write `stage=replication_quorum`, which needs no writer recovery. [Replication group errors](replication-group.md#membership-writes) and [synchronous writes](replication-group.md#synchronous-writes)
 RESTORE TABLE returns INVALID_ARGUMENT naming the requested backup if its path under `--backup-dir` is missing.
 DROP TABLE returns INTERNAL if the file system refuses to move the table directory.
 PERMISSION_DENIED includes `right` and `table`. The decoded `right` names the required grant, such as `WRITE` or `MANAGES USERS`. Alternatives use ` or `. Combined requirements use ` and ` with parentheses for grouping.

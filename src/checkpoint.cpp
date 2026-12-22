@@ -462,10 +462,10 @@ bool ChunkStore::CheckpointChunk(
         // A follower never collects on its own: its empty chunks keep an
         // image until the primary's collection arrives through APPLY. One
         // whose tombstone is durable already only has its files left.
-        const auto retained = !chunk_populated && follower_base_ && !collect
+        const auto retained = !chunk_populated && RevisionsFromLog() && !collect
             ? coordinate_index_->EmptyBoundary(chunk_coord) : std::optional<ChunkIndexRecord>{};
         const bool collected = retained && retained->kind == ChunkIndexKind::kDeleted && retained->revision == chunk->version;
-        if (!chunk_populated && (!follower_base_ || collect || collected)) {
+        if (!chunk_populated && (!RevisionsFromLog() || collect || collected)) {
             if (chunk->version != 0U) {
                 if (std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
                 PublishCollectionLocked(chunk_coord, *chunk, collect);

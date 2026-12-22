@@ -14,6 +14,7 @@ A ready job appears once in a FIFO queue and runs on at most one worker.
 One turn processes one checkpoint or one eviction pass, then joins the queue tail if work remains.
 A busy table therefore cannot repeatedly run ahead of another ready table.
 A table with an `expire_column` also has an expiry job, whether or not background maintenance is enabled; the catalog requests a sweep of it about a second after the previous one ended, never two at once, and one turn is one pass over at most 64 populated chunks.
+In a directory with synchronous writes these jobs have a one-worker pool of their own, because each deletion waits for its application, which can wait for a queued checkpoint.
 An expiry turn takes its table lease without waiting and skips the table while it is busy, so a sweep never waits for a schema change, drop or reopen; they wait at most for the lease of the running turn, a pass over at most 64 chunks.
 The queue limit governs synced paths that can fall back to an inline checkpoint and compaction requests for evicted chunks. Relaxed writes using the default server policy retain one queued entry per resident chunk even when that queue is full. The chunk remembers its queued entry under its own lock, so later writes skip queue admission. Eviction removes the queued entry after draining the chunk's WAL batch.
 Ready-queue publication allocates no memory after job registration.

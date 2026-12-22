@@ -5,11 +5,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <queue>
 #include <string>
 #include <unordered_map>
 #include <thread>
@@ -133,10 +133,10 @@ class ChunkServer {
     std::mutex tls_context_mutex_;
 
 #ifdef _WIN32
-    std::queue<PendingClient> pending_clients_;
+    std::deque<PendingClient> pending_clients_;
     std::vector<std::uintptr_t> active_clients_;
 #else
-    std::queue<PendingClient> pending_clients_;
+    std::deque<PendingClient> pending_clients_;
     std::vector<int> active_clients_;
 #endif
     std::mutex lifecycle_mutex_;

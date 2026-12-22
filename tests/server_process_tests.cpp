@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -1523,6 +1524,115 @@ void TestLiveElections(const std::string& binary) {
     assert(Boolean(Field(restarted, "writes_fenced")));
 }
 
+// Three servers over real sockets: concurrent writers on the leader, its
+// death, and its return as a follower with everything acknowledged.
+void TestSynchronousWrites(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    test::ScopedTempDir temp{"chunkdb-writes-process"};
+    const auto seed = temp.path() / "seed";
+    const auto roster = temp.path() / "roster";
+    const auto cert = temp.path() / "cert.pem";
+    const auto key = temp.path() / "key.pem";
+    test::WriteTestTlsFiles(cert, key);
+    constexpr std::array names{"a", "b", "c"};
+    std::array<RosterListener, 3> listeners;
+    {
+        auto tables = std::make_shared<TableCatalog>(ReplicationCatchUpFixture::Config(seed));
+        {
+            CommandEngine engine(EngineConfig{.require_auth = false}, tables);
+            SessionState session;
+            assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+            assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
+        }
+        const auto users = test::MakeUsers(seed, "admin", "secret");
+        for (const auto* id : names) {
+            const auto user = "peer_" + std::string(id);
+            users->Create(user, test::PrepareLoginVerifier(user, crypto::RandomBytes(16U),
+                scram::kMinIterations), false);
+            WriteFile(temp.path() / user, user + "\n");
+            std::filesystem::permissions(temp.path() / user, std::filesystem::perms::owner_read);
+        }
+    }
+    std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
+    for (std::size_t i = 0; i < names.size(); ++i)
+        contents += "voter " + std::string(names[i]) + " chunks://127.0.0.1:" +
+            std::to_string(listeners[i].port()) + "/ peer_" + names[i] + "\n";
+    WriteFile(roster, contents);
+    std::array<std::unique_ptr<ServerProcess>, 3> servers;
+    std::array<std::vector<std::unique_ptr<RosterRelay>>, 3> relays;
+    const auto start = [&](std::size_t i, bool bootstrap) {
+        const auto directory = temp.path() / names[i];
+        if (bootstrap) {
+            std::filesystem::copy(seed, directory, std::filesystem::copy_options::recursive);
+            ReplicationCatchUpFixture::Bootstrap(directory, roster, names[i]);
+        }
+        const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
+            "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
+            "--replication-sync-writes", "on",
+            "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
+            "--replication-peer-ca-file", cert.string()};
+        servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
+        for (std::size_t j = 1; j < names.size(); ++j)
+            relays[i].push_back(std::make_unique<RosterRelay>(listeners[i], servers[i]->port()));
+    };
+    const auto connect = [&](std::size_t i) {
+        auto client = std::make_unique<Client>(servers[i]->port(), true);
+        client->Login();
+        return client;
+    };
+    for (std::size_t i = 0; i < names.size(); ++i) start(i, true);
+    // A session belongs to the term it logged in under, so ask a new one.
+    const auto leader = [&] {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < until) {
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                if (!servers[i]) continue;
+                auto client = connect(i);
+                if (client->Command("SET BLOCK 1000 0 IN t n = 1").type == ':') return i;
+            }
+        }
+        throw std::runtime_error("no leader accepted a synchronous write");
+    };
+    const auto write = [&](std::size_t server, std::uint64_t base) {
+        std::vector<std::thread> writers;
+        std::atomic<unsigned int> failed{0U};
+        for (std::uint64_t w = 0U; w < 4U; ++w)
+            writers.emplace_back([&, w] {
+                const auto client = connect(server);
+                for (std::uint64_t n = 0U; n < 16U; ++n) {
+                    const auto x = std::to_string(4U * (w * 16U + n));
+                    if (client->Command("SET BLOCK " + x + " 0 IN t n = " + std::to_string(base + n)).type != ':') ++failed;
+                }
+            });
+        for (auto& writer : writers) writer.join();
+        assert(failed.load() == 0U);
+    };
+    const auto check = [&](std::size_t server, std::uint64_t base) {
+        const auto client = connect(server);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        const auto complete = [&] {
+            for (std::uint64_t i = 0U; i < 64U; ++i) {
+                const auto row = client->Command("GET BLOCK " + std::to_string(4U * i) + " 0 FROM t");
+                if (row.items.size() != 1U || Number(row.items[0]) != base + i % 16U) return false;
+            }
+            return true;
+        };
+        while (!complete()) assert(std::chrono::steady_clock::now() < until);
+    };
+    const auto first = leader();
+    write(first, 100U);
+    servers[first]->Kill();
+    servers[first].reset();
+    relays[first].clear();
+    const auto second = leader();
+    assert(second != first);
+    check(second, 100U);
+    write(second, 200U);
+    start(first, false);
+    for (std::size_t i = 0; i < names.size(); ++i) check(i, 200U);
+}
+
 void TestReplicationCatchUp(const std::string& binary) {
     using namespace chunkdb;
     ReplicationCatchUpFixture fixture;
@@ -2595,6 +2705,11 @@ int main(int argc, char** argv) {
 #ifdef CHUNKDB_WITH_OPENSSL
     if (argc == 3 && std::string_view(argv[1]) == "--replication-elections") {
         TestLiveElections(argv[2]);
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-sync-writes") {
+        TestSynchronousWrites(argv[2]);
+        std::puts("synchronous replicated write test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-catch-up-crash") {
