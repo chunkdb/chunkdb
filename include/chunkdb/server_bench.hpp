@@ -107,6 +107,7 @@ struct Args {
     std::size_t idle_connections = 0;
     // Timed depth-one requests wait this long after validating the previous reply.
     std::size_t request_gap_ms = 0;
+    std::size_t request_rate = 0;
     bool tls = false;
     std::string tls_ca_file{};
     bool create_default = false;
@@ -305,6 +306,7 @@ struct BenchmarkReport {
     // The --idle-connections value.
     std::size_t idle_connections = 0;
     std::size_t request_gap_ms = 0;
+    std::size_t request_rate = 0;
     bool tls = false;
     std::vector<ScenarioResult> results;
 };
