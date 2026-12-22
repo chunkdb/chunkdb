@@ -23,9 +23,9 @@ struct ReplicationElectionOptions {
     std::optional<std::uint64_t> seed{};
 };
 
-// The leader's compacted base at the request's preceding position. The payload
-// is a committed election record, so it carries the voter configuration and
-// the digests of the catalog that every member of the election has applied.
+// A committed election record of the leader at the request's preceding
+// position. It carries the voter configuration and the digests of the applied
+// catalog. A receiver with another catalog needs the leader's directory.
 struct ElectionSnapshot {
     crypto::Sha256Digest preceding{};
     std::vector<std::uint8_t> payload{};
@@ -45,6 +45,14 @@ struct ElectionRequest {
     // Local only. A delayed reply cannot refresh a newer probe's deadline.
     std::uint64_t sequence = 0;
     ElectionClock::time_point sent{};
+};
+
+// A member of the election whose catalog is older than the leader's asks for
+// the complete directory of that leader, at `position` or above.
+struct ElectionDirectory {
+    std::string leader{};
+    std::uint64_t term = 0;
+    DirectoryLogPosition position{};
 };
 
 struct ElectionReply {
@@ -84,6 +92,9 @@ class ReplicationElection {
 
     const std::string instance;
     [[nodiscard]] std::string CatalogCut() const;
+    // Whether the two ends may differ in their catalog cut: one of them is
+    // not a voter in this member's latest configuration.
+    [[nodiscard]] bool MayHoldAnotherCatalog(std::string_view peer) const;
     [[nodiscard]] ElectionStatus Status() const;
     void Tick();
 
@@ -94,6 +105,17 @@ class ReplicationElection {
     [[nodiscard]] ElectionReply Receive(std::string_view peer, std::string_view instance_id,
         const ElectionRequest& request);
     void Observe(std::string_view peer, const ElectionRequest& request, const ElectionReply& reply);
+
+    // The last committed record while this member leads and serves its term.
+    [[nodiscard]] std::optional<DirectoryLogSnapshot> CommittedCut() const;
+    [[nodiscard]] std::optional<ElectionDirectory> WantedDirectory() const;
+    // Replace the whole directory with a snapshot from `source`. Staging runs
+    // without the lock. `admit` then takes exclusive publication admission,
+    // and `begin` closes the table stores once the snapshot is still valid. An
+    // error before `begin` changes nothing. A later one fences this member.
+    [[nodiscard]] std::shared_ptr<const ReplicationGenesis> InstallDirectory(const ElectionDirectory& source,
+        ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage, const std::function<void()>& admit,
+        const std::function<void()>& begin);
 
     [[nodiscard]] std::string_view WriteFence(std::uint64_t session_term) const;
     [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, bool add, std::string_view member);

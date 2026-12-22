@@ -123,6 +123,8 @@ class ReplicationGroup {
     std::shared_ptr<const ReplicationLogFetchView> fetch_view;
     std::optional<std::uint64_t> term;
     std::shared_ptr<ReplicationElection> election{};
+    // Describes the live tables for transfer. Replaced with them.
+    std::shared_ptr<const ReplicationGenesis> inventory{};
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
@@ -134,10 +136,15 @@ class ReplicationGroup {
     [[nodiscard]] std::string FetchLog(std::uint64_t log_term, std::uint64_t index, std::uint64_t offset) const;
     [[nodiscard]] std::string FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
         std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const;
+    // One piece of the live table tree, by its digest in hex: its records, or
+    // the contents from the file that the record at `record` names.
+    [[nodiscard]] std::string FetchTree(const std::filesystem::path& root, std::string_view digest,
+        std::optional<std::uint64_t> record, std::uint64_t offset, std::uint64_t limit) const;
 
   private:
     mutable std::mutex mutex_;
     mutable std::vector<std::weak_ptr<const ReplicationVoter>> live_;
+    mutable std::weak_ptr<const ReplicationSnapshotStream> snapshot_;
 #ifdef CHUNKDB_FAILPOINTS
     mutable std::atomic<bool> fail_fetch_entry_bound_{false};
     mutable std::atomic<bool> fail_fetch_first_entry_byte_bound_{false};

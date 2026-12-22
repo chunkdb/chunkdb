@@ -33,6 +33,7 @@
 #include "process_lock.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
+#include "replication_genesis.hpp"
 #include "replication_transfer.hpp"
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
@@ -1652,7 +1653,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         auto admitted = AdmitReplicationMembership(
             config_.data_dir, directory, requested_membership, group_decision, config_.replication_transfer);
         config_.replication_transfer = {};
-        resources_->replication_genesis_ = std::move(admitted.inventory);
+        SetReplicatedInventory(std::move(admitted.inventory));
         if (open_after_replay || reopen) OpenExistingTables();
         if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
         if (!tables_.empty() && !commit_owner_context_)
@@ -1668,6 +1669,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             std::move(directory.replication_membership), std::move(admitted.fetch_view),
             directory.replication_term_vote ? std::optional{directory.replication_term_vote->term} : std::nullopt);
         replication_group_->election = std::move(election);
+        replication_group_->inventory = resources_->replication_genesis_;
     }
     if (!writable) {
         RequireNoPendingTableSwap(config_.data_dir);
@@ -1725,31 +1727,28 @@ void TableCatalog::CatchUpReplication(const ReplicationFetch& fetch, UserRegistr
     if (!batch.snapshot && batch.entries.empty()) return;
 
     log.Confirm();
-    bool replace_tables = batch.snapshot.has_value();
-    for (const auto& entry : batch.entries) {
-        std::span<const std::uint8_t> catalog;
-        if (DecodeManagedTables(entry, catalog)) replace_tables = true;
-    }
+    bool replace_tables = false;
     std::unique_lock<BackupMaintenanceGate> publish;
     std::unique_lock<detail::CheckedSharedMutex> tables_lock;
-    resources_->replication_genesis_ = ApplyReplicationTransfer(config_.data_dir, manifest, log, batch, [&] {
+    SetReplicatedInventory(ApplyReplicationTransfer(config_.data_dir, manifest, log, batch, [&] {
         publish = std::unique_lock(group->publication);
         // An error after draining stores or beginning durable publication must
         // fence every later command until startup has confirmed the surviving cut.
         group->recovery_required = true;
         tables_lock = std::unique_lock(tables_mutex_);
-        if (!replace_tables) return;
-        for (auto& [_, table] : tables_) {
-            const auto options = table->Info().options;
-            auto store = table->BeginExclusive(/*closing=*/true);
-            store.reset();
-            table->EndExclusive(nullptr, options);
+        // Only now is the batch final: a moving source can extend it or
+        // replace it with a snapshot.
+        replace_tables = batch.snapshot.has_value();
+        for (const auto& entry : batch.entries) {
+            std::span<const std::uint8_t> catalog;
+            if (DecodeManagedTables(entry, catalog)) replace_tables = true;
         }
-        tables_.clear();
-    });
+        if (replace_tables) CloseReplicatedTables();
+    }));
     if (replace_tables) OpenExistingTables();
     if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
     users.SetMigrationHealth(migration_health_);
+    group->inventory = resources_->replication_genesis_;
     // The imported entries raise the local term, as they do at startup. A
     // crash before this point leaves startup to adopt the same term.
     if (const auto term = log.last().term;
@@ -1759,6 +1758,48 @@ void TableCatalog::CatchUpReplication(const ReplicationFetch& fetch, UserRegistr
     }
     group->fetch_view = std::make_shared<const ReplicationLogFetchView>(std::move(log).TakeFetchView());
     group->recovery_required = false;
+}
+
+void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
+    const ReplicationTreeStager& stage, UserRegistry& users) {
+    auto* group = replication_group_.get();
+    if (!group || !group->election || !process_lock_ || !replication_serving_lease_ ||
+        std::filesystem::weakly_canonical(users.data_dir()) != config_.data_dir)
+        throw std::invalid_argument("an election snapshot requires a participating member and its user registry");
+    const std::lock_guard round(group->receiving);
+    std::unique_lock<BackupMaintenanceGate> publish;
+    std::unique_lock<detail::CheckedSharedMutex> tables_lock;
+    // Peer messages take shared publication before the election's lock, and so
+    // does this install. A superseded snapshot releases both without a change.
+    SetReplicatedInventory(group->election->InstallDirectory(source, snapshot, stage,
+        [&] { publish = std::unique_lock(group->publication); },
+        [&] {
+            group->recovery_required = true;
+            tables_lock = std::unique_lock(tables_mutex_);
+            CloseReplicatedTables();
+        }));
+    OpenExistingTables();
+    if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
+    users.SetMigrationHealth(migration_health_);
+    group->inventory = resources_->replication_genesis_;
+    group->recovery_required = false;
+}
+
+void TableCatalog::CloseReplicatedTables() {
+    for (auto& [_, table] : tables_) {
+        const auto options = table->Info().options;
+        auto store = table->BeginExclusive(/*closing=*/true);
+        store.reset();
+        table->EndExclusive(nullptr, options);
+    }
+    tables_.clear();
+}
+
+void TableCatalog::SetReplicatedInventory(std::shared_ptr<const ReplicationGenesis> inventory) {
+    // The cut's floor covers names that tables gave up after the sealed
+    // genesis, which the root manifest does not know.
+    if (inventory) version_floor_ = std::max(version_floor_, inventory->tables().version_floor);
+    resources_->replication_genesis_ = std::move(inventory);
 }
 
 TableCatalog::~TableCatalog() {

@@ -54,7 +54,7 @@ An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=
 
 An accepted cancellation or timeout with `applied=false` leaves the member unreserved by that statement. Once admission enters its decision, cancellation cannot replace the admission reply.
 
-Election peers verify the same immutable identities in both directions. Their peer HELLO includes the group election fields, a random per-process `instance_id` of 32 lowercase hexadecimal digits and `catalog_cut`. The latter is the lowercase hex SHA-256 of the concatenated binary SHA-256 digests of the settled users and catalog revision files. Verify that it matches the local cut. An inbound RPC must carry the instance ID observed on the live outbound connection to that sender's registered TLS endpoint. Closing that connection invalidates the binding. Only the authenticated destination's reply can count for that member.
+Election peers verify the same immutable identities in both directions. Their peer HELLO includes the group election fields, a random per-process `instance_id` of 32 lowercase hexadecimal digits and `catalog_cut`. The latter is the lowercase hex SHA-256 of the concatenated binary SHA-256 digests of the settled users and catalog revision files. Verify that it matches the local cut between two voters. The cuts may differ when either end has no vote, because the leader can replace the directory of such a member. An inbound RPC must carry the instance ID observed on the live outbound connection to that sender's registered TLS endpoint. Closing that connection invalidates the binding. Only the authenticated destination's reply can count for that member.
 
 ## Votes and appends
 
@@ -65,9 +65,11 @@ REPLICATION APPEND 'instance' <term> <previous-term> <previous-index> 'prefix' <
 
 Send these statements only on admitted election connections. The numbers are unsigned decimal integers. The prefix is the 64-digit lowercase hex digest through the named position, all zeros at genesis. A heartbeat omits ENTRY and SNAPSHOT. The payload is one [election catalog record](../storage-format/replication-membership.md#election-catalog-records) in lowercase hex. With ENTRY it is at the next index. The sender's current term can exceed the entry term during reconciliation.
 
-A leader sends SNAPSHOT after a refusal shows that the peer ends below the leader's compacted base or conflicts there. The payload is then the record at the named position itself, and the preceding prefix is the digest just before it. A receiver that already holds the position treats the statement as a heartbeat. Otherwise it checks the record against the prefix, its applied catalog and its committed configuration, makes the base durable and reports a match. It refuses a base at or below its committed index, above the advertised commit index, or without a voter or retirement that it has committed. A base that is a catalog or table entry is never sent this way.
+A leader sends SNAPSHOT after a refusal shows that the peer ends below the leader's compacted base or conflicts there. The payload is then the record at the named position itself, and the preceding prefix is the digest just before it. A receiver that already holds the position treats the statement as a heartbeat. Otherwise it checks the record against the prefix, its applied catalog and its committed configuration, makes the base durable and reports a match. It refuses a base at or below its committed index, above the advertised commit index, or without a voter or retirement that it has committed. A catalog or table entry is never sent this way. If one lies at the base or above it, the leader names its last committed election record instead.
 
-Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+A receiver whose applied catalog differs from the record refuses the statement and needs the leader's directory. It opens another peer session to the leader and [fetches a snapshot](#fetch-a-snapshot) at the named position or above.
+
+Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
 ## Fetch committed log entries
 
@@ -94,7 +96,7 @@ Only `entry` adds the unsigned fields `entry_term`, `entry_index`, `entry_size` 
 
 The receiver selects an explicitly configured roster member and committed-end term. It authenticates with TLS certificate verification and channel-bound SCRAM, including verification of the server signature, then checks the source's peer admission fields. Every reply must report the pinned term and a nondecreasing committed end. A round targets the first advertised commit index. A matching `caught_up` or `entry` reply must prove the prefix through that index before publication. A later round can fetch new commits. A reply is limited to 64 KiB and a batch is subject to the local directory log bounds.
 
-Pinned catch-up is refused before connecting after election admission, with a stored vote, or when the stored term exceeds the last durable log term. Participating members use authenticated appends and omit `log_fetch`. They refuse both fetch statements with `INVALID_ARGUMENT reason=replication_fenced`.
+Pinned catch-up is refused before connecting after election admission, with a stored vote, or when the stored term exceeds the last durable log term. Participating members use authenticated appends and omit `log_fetch`. They refuse log fetches with `INVALID_ARGUMENT reason=replication_fenced`. Only the serving leader answers a snapshot fetch during elections.
 
 On `RATE_LIMITED reason=statements_per_sec`, the receiver resends the same peer statement after the advertised `retry_after_ms` if the wait fits its overall transfer deadline.
 
@@ -106,6 +108,24 @@ After `snapshot_required`, discard the incomplete batch and request a snapshot o
 REPLICATION FETCH SNAPSHOT <term> <index> [OFFSET <bytes>]
 ```
 
-Offset zero pins the source's complete applied cut for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero.
+A snapshot holds the metadata of the source's complete applied cut and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero.
 
-The receiver checks the common digest, lengths, offsets, group, genesis, roster and snapshot position. After staging, it requests a log fetch at the snapshot position to recheck the term and applied-prefix proof before publishing the guard. A missing proof, unsupported snapshot request or changed term aborts installation. `commit_term` identifies a committed log entry. An entry or snapshot fetched this way cannot carry election records. [Managed directory log durability](../durability/replication-group.md)
+The receiver checks the common digest, lengths, offsets, group, genesis, roster and snapshot position. After staging, it requests a log fetch at the snapshot position to recheck the term and applied-prefix proof before publishing the guard. A missing proof, unsupported snapshot request or changed term aborts installation. `commit_term` identifies a committed log entry. A pinned transfer cannot carry election records.
+
+During elections, send the leader's current term. The snapshot then ends at the leader's last committed election record and carries the users and catalog that the record names. The receiver installs it only while it still follows that leader in that term and its own committed index is lower. No further exchange with the leader is needed. [Managed directory log durability](../durability/replication-group.md)
+
+## Fetch a table tree
+
+A table entry and a snapshot name their tables by a [tree digest](../storage-format/replication-membership.md#guarded-directory-installation). Request the tree in pieces on an admitted connection.
+
+```sql
+REPLICATION FETCH TREE 'tree-sha256' [FILE <record-offset>] [OFFSET <bytes>] [LIMIT <bytes>]
+```
+
+The digest is 64 lowercase hexadecimal digits. Without `FILE` the piece comes from the encoded records of the tree. With `FILE` it comes from the file whose record starts at that offset among the records, and it continues through the files that follow. `OFFSET` counts bytes in the records or in the first file and defaults to zero. The server returns at most 1 MiB and at most `LIMIT` bytes.
+
+Every reply is a map with bulk-string `state` and unsigned `commit_term` and `commit_index`. State `tree` adds the unsigned `offset` and the binary bulk strings `sha256` and `data`. The digest covers this piece alone. State `no_tree` means that the source holds other tables now. Read its log or snapshot again to learn the new tree. A position outside the tree receives `INVALID_ARGUMENT`.
+
+Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. A source without election service refuses that session with `duplicate_peer` until it has closed the lost one, so repeat the HELLO within the deadline. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The serving member reads each piece from its live files and keeps no copy for the receiver.
+
+A source serves only the tree of its current applied cut. When a received log suffix has several table entries, only the tree of the last one is needed. The earlier digests link the history.

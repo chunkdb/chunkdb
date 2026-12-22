@@ -200,6 +200,7 @@ add_library(chunkdb_core STATIC
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
     src/replication_snapshot.cpp
+    src/replication_tree.cpp
     src/replication_transfer.cpp
 )
 
@@ -973,7 +974,7 @@ if(CHUNKDB_BUILD_TESTS)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
             add_test(NAME replication_election_process COMMAND chunkdb_server_process_test --replication-elections
                 $<TARGET_FILE:chunkdb_server>)
-            set_tests_properties(replication_election_process PROPERTIES TIMEOUT 120)
+            set_tests_properties(replication_election_process PROPERTIES TIMEOUT 240)
             chunkdb_add_crash_test(replication_catch_up_crash chunkdb_server_process_test --replication-catch-up-crash
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_catch_up_crash PROPERTIES TIMEOUT 180)

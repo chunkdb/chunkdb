@@ -68,6 +68,7 @@
 #include "replication_push.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
+#include "replication_tree.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_block_memory.hpp"
 #include "txn_block_rows.hpp"
@@ -4512,6 +4513,12 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
                             {{"reason", "replication_fenced"}});
+                    if (!fetch.tree.empty()) {
+                        const auto limit = std::min<std::uint64_t>(fetch.limit, kReplicationPieceBytes);
+                        // Admit the piece before reading it.
+                        if (reserve_reply) (*reserve_reply)(static_cast<std::size_t>(limit) + 512U);
+                        return group->FetchTree(catalog_->data_dir(), fetch.tree, fetch.record, fetch.offset, limit);
+                    }
                     if (fetch.snapshot)
                         return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
                             session.replication_snapshot);

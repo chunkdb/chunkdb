@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "chunkdb/logging.hpp"
+#include "replication_snapshot.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "users.hpp"
@@ -76,6 +77,8 @@ struct ReplicationElection::State {
     Mask votes = 0;
     Mask contacts = 0;
     bool enabled;
+    // The leader's last offer that appends alone cannot satisfy.
+    std::optional<ElectionDirectory> wanted{};
 
     State(const std::filesystem::path& directory, const DataDirManifest& admitted,
         const ReplicationElectionOptions* options)
@@ -213,33 +216,58 @@ struct ReplicationElection::State {
         changed.notify_all();
     }
 
-    // Replace local history with the leader's committed base. The caller has
-    // checked the sender's term and that this log lacks the position. Neither
-    // the catalog nor the tables change after election admission, so the
-    // record, checked against the applied catalog, completes the cut.
-    bool Install(const ElectionRequest& request) {
-        const auto position = request.previous;
+    // Whether a committed record of the leader can replace local history. The
+    // caller has checked the sender's term.
+    std::optional<ElectionCatalogEntry> CheckBase(const DirectoryLogSnapshot& base, std::uint64_t commit) const {
+        const auto position = base.entry.position;
         const auto& held = At(committed);
-        DirectoryLogSnapshot base{.entry = {position, request.snapshot->payload},
-            .preceding_prefix = request.snapshot->preceding};
-        if (position.index <= committed || request.commit < position.index || position.term < held.position.term ||
-                !IsElectionEntry(base.entry) ||
-                ExtendDirectoryLogPrefix(base.preceding_prefix, base.entry) != request.prefix ||
+        if (position.index <= committed || commit < position.index || position.term < held.position.term ||
+                position.term > Hard().term || !IsElectionEntry(base.entry) ||
                 (position.index == committed + 1U && base.preceding_prefix != held.prefix))
-            return false;
+            return std::nullopt;
         // A committed member never leaves this record: a voter stays one or
         // retires, and a retired identity cannot return. A committed joint
         // change can still be pending there, but it cannot disappear.
-        const auto configuration = Decode(base.entry).configuration;
+        const auto record = DecodeElectionEntry(base.entry, membership);
+        const auto& configuration = record.configuration;
         const auto& known = held.configuration;
         const auto settled = configuration.voters | configuration.retired;
         if (((known.voters | known.retired) & ~settled) || (known.incoming & ~(settled | configuration.incoming)) ||
                 (known.retired & ~configuration.retired))
+            return std::nullopt;
+        return record;
+    }
+
+    void Rebase(DirectoryLogPosition position, const crypto::Sha256Digest& prefix, VoterConfiguration configuration) {
+        boundaries.assign(1U, Boundary{position, prefix, configuration});
+        // A private suffix that matches the new base stays in the log.
+        for (const auto& entry : log.entries()) {
+            const auto extended = ExtendDirectoryLogPrefix(boundaries.back().prefix, entry);
+            boundaries.push_back({entry.position, extended, DecodeElectionEntry(entry, membership).configuration});
+        }
+        committed = log.committed();
+        legacy_end = 0;
+        wanted.reset();
+    }
+
+    // Replace local history with the leader's committed base. The caller has
+    // checked the sender's term and that this log lacks the position. If the
+    // record names the applied catalog, it completes the cut. Otherwise this
+    // member needs the leader's whole directory, which arrives separately.
+    bool Install(const ElectionRequest& request) {
+        const auto position = request.previous;
+        DirectoryLogSnapshot base{.entry = {position, request.snapshot->payload},
+            .preceding_prefix = request.snapshot->preceding};
+        const auto record = CheckBase(base, request.commit);
+        if (!record || ExtendDirectoryLogPrefix(base.preceding_prefix, base.entry) != request.prefix) return false;
+        if (record->users != users || record->catalog != catalog) {
+            wanted = ElectionDirectory{leader, Hard().term, position};
             return false;
+        }
+        (void)Decode(base.entry);
         Publish([&] {
             InstallElectionBase(root, manifest, log, std::move(base));
-            boundaries.assign(1U, Boundary{position, request.prefix, configuration});
-            committed = log.committed();
+            Rebase(position, request.prefix, record->configuration);
         });
         // Slow storage must not count as silence of the leader.
         ResetDeadline();
@@ -340,10 +368,76 @@ ReplicationElection::~ReplicationElection() = default;
 std::string ReplicationElection::CatalogCut() const {
     // Legacy pinned receivers can share genesis but differ in the catalog
     // they installed. Only identical settled metadata can enter one election.
+    std::lock_guard lock(state_->mutex);
     crypto::Sha256 digest;
     digest.Update(state_->users);
     digest.Update(state_->catalog);
     return ReplicationDigestHex(digest.Finish());
+}
+
+bool ReplicationElection::MayHoldAnotherCatalog(std::string_view name) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    // Voters must start from one settled catalog. A member without a vote can
+    // take a newer one from the leader.
+    return !s.Eligible(s.local) || !s.Eligible(s.Index(name));
+}
+
+std::optional<DirectoryLogSnapshot> ReplicationElection::CommittedCut() const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    const auto& boundary = s.At(s.committed);
+    if (!s.enabled || s.role != Role::kLeader || boundary.position.term != s.Hard().term) return std::nullopt;
+    const auto& base = s.log.snapshot();
+    if (base.entry.position.index == s.committed) return base;
+    const auto offset = static_cast<std::size_t>(s.committed - base.entry.position.index - 1U);
+    return DirectoryLogSnapshot{.entry = s.log.entries()[offset], .preceding_prefix = s.At(s.committed - 1U).prefix};
+}
+
+std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    if (!s.enabled || !s.wanted || s.wanted->leader != s.leader || s.wanted->term != s.Hard().term ||
+            s.wanted->position.index <= s.committed) return std::nullopt;
+    return s.wanted;
+}
+
+std::shared_ptr<const ReplicationGenesis> ReplicationElection::InstallDirectory(const ElectionDirectory& source,
+    ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage, const std::function<void()>& admit,
+    const std::function<void()>& begin) {
+    auto& s = *state_;
+    const auto position = snapshot.boundary.entry.position;
+    // A new term, another leader or a newer local cut can overtake a slow
+    // transfer. Check under the lock that serializes all three with the guard.
+    const auto check = [&] {
+        std::optional<ElectionCatalogEntry> record;
+        if (s.enabled && s.role == Role::kFollower && s.leader == source.leader && s.Hard().term == source.term)
+            record = s.CheckBase(snapshot.boundary, position.index);
+        if (!record) throw std::runtime_error("replication election: the directory snapshot is superseded");
+        return *record;
+    };
+    DataDirManifest admitted;
+    {
+        std::lock_guard lock(s.mutex);
+        (void)check();
+        admitted = s.manifest;
+        PruneManagedTables(s.root, s.log, snapshot.tree.digest, /*reuse=*/true);
+    }
+    StageElectionDirectory(s.root, admitted, snapshot, stage);
+    admit();
+    std::lock_guard lock(s.mutex);
+    const auto record = check();
+    begin();
+    std::shared_ptr<const ReplicationGenesis> inventory;
+    s.Publish([&] {
+        inventory = chunkdb::InstallElectionDirectory(s.root, s.manifest, s.log, snapshot);
+        s.users = record.users;
+        s.catalog = record.catalog;
+        s.Rebase(position, s.log.applied_prefix(), record.configuration);
+    });
+    s.ResetDeadline();
+    s.changed.notify_all();
+    return inventory;
 }
 
 ElectionStatus ReplicationElection::Status() const {
@@ -382,17 +476,28 @@ std::optional<ElectionRequest> ReplicationElection::Request(std::string_view nam
             (s.role == Role::kCandidate && (!s.Eligible(id) || (s.votes & Bit(id)))))
         return std::nullopt;
     const bool vote = s.role == Role::kCandidate;
-    // Legacy after-images require pinned startup import. Only election
-    // records are eligible for live transfer on this connection.
+    // Only election records are eligible for live transfer on this connection.
+    // Older after-images reach a member inside the leader's directory.
     const auto previous = vote ? s.Last().index :
         std::max({peer.probe, s.boundaries.front().position.index, s.legacy_end});
     const auto& boundary = s.At(previous);
     ElectionRequest request{vote, s.Hard().term, boundary.position, boundary.prefix, vote ? 0U : s.committed};
     const auto base = s.boundaries.front().position.index;
-    if (!vote && peer.probe < base && s.legacy_end < base) {
+    if (!vote && peer.probe < std::max(base, s.legacy_end)) {
         // The peer ends below the retained suffix or conflicts at the base.
-        const auto& snapshot = s.log.snapshot();
-        request.snapshot = ElectionSnapshot{snapshot.preceding_prefix, snapshot.entry.payload};
+        // An older after-image at the base cannot be sent, so name the last
+        // committed record instead.
+        const auto offered = s.legacy_end < base ? base : s.committed;
+        if (offered > s.legacy_end) {
+            const auto& snapshot = s.log.snapshot();
+            const auto& record = s.At(offered);
+            request.previous = record.position;
+            request.prefix = record.prefix;
+            request.snapshot = offered == base
+                ? ElectionSnapshot{snapshot.preceding_prefix, snapshot.entry.payload}
+                : ElectionSnapshot{s.At(offered - 1U).prefix,
+                    s.log.entries()[static_cast<std::size_t>(offered - base - 1U)].payload};
+        }
     } else if (!vote && previous < s.Last().index) {
         request.entry = s.log.entries()[static_cast<std::size_t>(previous - base)];
     }
@@ -437,6 +542,12 @@ ElectionReply ReplicationElection::Receive(std::string_view name, std::string_vi
         s.At(previous.index).position == previous;
     if (!present && request.snapshot && s.Install(request))
         return {s.Hard().term, true, previous.index, request.prefix};
+    if (previous.index < s.boundaries.front().position.index) {
+        // The entry is compacted here. Prove the committed cut instead, so
+        // that the leader can continue above it.
+        const auto& held = s.At(s.committed);
+        return {s.Hard().term, false, held.position.index, held.prefix};
+    }
     if (!present || s.At(previous.index).prefix != request.prefix) return reject();
     auto configuration = s.At(previous.index).configuration;
     auto matched = previous;
@@ -486,7 +597,12 @@ void ReplicationElection::Observe(std::string_view name, const ElectionRequest& 
     }
     if (s.role != Role::kLeader) return;
     if (!reply.accepted) {
-        if (peer.probe) peer.probe = std::min(peer.probe - 1U, reply.index);
+        const bool held = reply.index > request.previous.index &&
+            reply.index >= s.boundaries.front().position.index && reply.index <= s.Last().index &&
+            reply.prefix == s.At(reply.index).prefix;
+        // This is still only a hint. The next append checks the position.
+        if (held) peer.probe = reply.index;
+        else if (peer.probe) peer.probe = std::min(peer.probe - 1U, reply.index);
         return;
     }
     const auto matched = request.entry ? request.entry->position : request.previous;

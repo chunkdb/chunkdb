@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "crypto.hpp"
+#include "replication_tree.hpp"
 
 namespace chunkdb {
 
@@ -18,6 +19,16 @@ struct DataDirManifest;
 class ProcessLock;
 
 inline constexpr std::string_view kReplicationInventoryName = "chunkdb.replication.inventory";
+
+// The table records of an inventory and the version floor of its cut. Every
+// version token of a table that gave up its name is below the floor.
+struct ReplicationInventoryTables {
+    ReplicationTreeRecords records{};
+    std::uint64_t version_floor = 0U;
+};
+
+// Payloads that a managed start checks on load or offline, not at open.
+[[nodiscard]] bool DeferredReplicationPayload(const std::filesystem::path& relative);
 
 struct ReplicationMetadataCut {
     std::string_view name{};
@@ -42,7 +53,12 @@ class ReplicationGenesis {
         std::span<const ReplicationMetadataCut> metadata = {});
     // Preserve the original metadata and all non-table inventory records.
     [[nodiscard]] static crypto::Sha256Digest StageTableInventory(const std::filesystem::path& root,
-        const std::filesystem::path& stage, const crypto::Sha256Digest& expected);
+        const std::filesystem::path& stage, const crypto::Sha256Digest& expected,
+        const ReplicationInventoryTables& tables);
+    // Stream an inventory with the expected digest, without reading the tables.
+    [[nodiscard]] static ReplicationInventoryTables ReadTables(const std::filesystem::path& path,
+        const crypto::Sha256Digest& expected);
+    [[nodiscard]] const ReplicationInventoryTables& tables() const noexcept { return tables_; }
 
     // Check the very bytes the chunk reader will use, including absence.
     void CheckArtifact(const std::filesystem::path& path, bool present, std::span<const std::uint8_t> bytes) const;
@@ -57,6 +73,7 @@ class ReplicationGenesis {
     };
     [[nodiscard]] const Artifact* FindArtifact(const std::filesystem::path& path) const;
     std::filesystem::path root_;
+    ReplicationInventoryTables tables_{};
     // Sorted by pathname. Each pathname starts at the previous entry's end.
     std::vector<Artifact> artifacts_;
     std::string artifact_names_;

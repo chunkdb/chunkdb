@@ -1736,18 +1736,27 @@ class Parser {
         }
         if (Accept("replication")) {
             constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
+            const auto text = [&] {
+                if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted peer identity field");
+                return Take().text;
+            };
             if (Accept("fetch")) {
                 ReplicationFetch fetch;
+                if (Accept("tree")) {
+                    const auto column = Peek().column;
+                    fetch.tree = text();
+                    if (fetch.tree.size() != 64U) Fail(column, "expected a 32-byte table tree digest in hex");
+                    if (Accept("file")) fetch.record = Unsigned("a table record position", limit);
+                    if (Accept("offset")) fetch.offset = Unsigned("a byte offset", limit);
+                    if (Accept("limit")) fetch.limit = Unsigned("a piece length", limit);
+                    return fetch;
+                }
                 fetch.snapshot = Accept("snapshot");
                 fetch.term = Unsigned("a preceding log term", limit);
                 fetch.index = Unsigned("a preceding log index", limit);
                 if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", limit);
                 return fetch;
             }
-            const auto text = [&] {
-                if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted peer identity field");
-                return Take().text;
-            };
             const bool vote = Accept("vote");
             if (vote || Accept("append")) {
                 ReplicationRpc rpc;
