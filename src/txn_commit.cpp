@@ -1086,7 +1086,7 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     SnapshotGenerationWriteGuard snapshot_write(this, changed_coordinates);
     bool intent_visible = false;
     try {
-        EnsureDirectoryPathExists(intent_dir, /*durable_sync=*/true);
+        EnsureIntentDirectoryPrepared(intent_dir);
         AtomicWrite(intent_path, rollback_record, /*fsync_file=*/true, /*fsync_directory=*/true, &intent_visible);
     } catch (const std::exception&) {
         bool cleaned = true;

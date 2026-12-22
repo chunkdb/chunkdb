@@ -40,7 +40,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
   The owner replacing its own watch needs READ; replacing another user additionally needs ADMIN on `*`.
 - `ACK TIMEOUT` takes positive milliseconds and requires SLOT. The connection closes when its oldest fully sent, unacknowledged mutation expires.
 - `SLOT`: retain history for this named consumer across restarts; only one watcher can hold each partition at a time. After RESTORE TABLE, an offline restore or SWAP TABLES, its next watch without AFTER starts with resync until you acknowledge a later revision.
-  After an offline area restore that discards chunk state, a watch with or without SLOT must rebuild if its AFTER position is from the backed-up epoch, even at the backup cut.
+  If an area restore discarded chunk state or `SKIP DAMAGED` omitted chunks from the restored table, a watch with or without SLOT receives `resync` for an AFTER position from the backed-up epoch, even at the backup cut.
   Its owner needs READ; another user also needs ADMIN on `*`, with or without AFTER or TAKEOVER, for as long as the watch lasts.
 - `CHANNEL` accepts up to 64 quoted channel names of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`. A change qualifies when its commit publishes on any of these channels.
 - `MEMBER` joins a partitioned slot's group under a quoted worker name. It requires ACK TIMEOUT and disallows PARTITION, AFTER and TAKEOVER. See [Member groups](member-groups.md#member-groups).

@@ -1258,8 +1258,8 @@ void TestWalBarrierLeavesNoDroppedTableOnWorker() {
 }
 
 // TABLESET and a failed TABLEDROP replace the table's store. Acknowledged
-// writes still in a group-commit batch are flushed first (a failure fails
-// TABLESET and leaves the table as it was), and what the old store wrote
+// writes still in a group-commit batch are flushed first (a failed drain
+// leaves the original store serving), and what the old store wrote
 // without a sync is still synced by the next WALFLUSH.
 void TestReopenKeepsAcknowledgedWrites() {
     chunkdb::test::ScopedTempDir dir("chunkdb-catalog-reopen-batch");
@@ -1312,12 +1312,37 @@ void TestReopenKeepsAcknowledgedWrites() {
         TableCatalog catalog(Config(dir.path()));
         assert(ReadBits(catalog, "t", 0, 0) == "0011");
         assert(ReadBits(catalog, "t", 1, 0) == "0101");
-        // A drop goes ahead when the batch cannot be written: the table is
-        // being deleted, and a full disk is a reason to delete one.
-        WriteBits(catalog, "t", 2, 0, "1111");  // batch only
+        // A fresh chunk has no WAL. Closing on the first failure would lose
+        // the batch if the close drain and the directory move both failed.
+        WriteBits(catalog, "t", 8, 0, "1111");
         SetFailpoint("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
-        catalog.Drop("t");
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        SetFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+        const auto failure = ErrorOf([&] { catalog.Drop("t"); });
         ClearFailpoint("CHUNKDB_FAILPOINT_WAL_OPEN_ONCE");
+        assert(ReadBits(catalog, "t", 8, 0) == "1111");
+        assert(Contains(failure, "injected WAL open failure"));
+        assert(Contains(ErrorOf([&] { catalog.Drop("t"); }), "injected WAL failure after open"));
+        ClearFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        assert(ReadBits(catalog, "t", 8, 0) == "1111");
+        assert(Contains(ErrorOf([&] { catalog.Drop("t"); }), "injected failure before moving a dropped table"));
+        ClearFailpoint("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE");
+        catalog.WalBarrier();
+    }
+    {
+        TableCatalog catalog(Config(dir.path()));
+        assert(ReadBits(catalog, "t", 8, 0) == "1111");
+        // A failed repair of the drain fences the store. This drop is
+        // refused with a definite outcome, and the fenced table can go.
+        WriteBits(catalog, "t", 64, 0, "1111");
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        SetFailpoint("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE");
+        const auto refused = ErrorOf([&] { catalog.Drop("t"); });
+        ClearFailpoint("CHUNKDB_FAILPOINT_WAL_AFTER_OPEN_FAIL_ONCE");
+        ClearFailpoint("CHUNKDB_FAILPOINT_WAL_REMOVE_FAIL_ONCE");
+        assert(refused.starts_with("table 't' was not dropped: "));
+        assert(catalog.Find("t") != nullptr);
+        catalog.Drop("t");
         assert(catalog.Find("t") == nullptr);
     }
 }

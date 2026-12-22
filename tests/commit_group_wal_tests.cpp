@@ -486,18 +486,46 @@ void TornPublishContainingFrame() {
         return wal;
     };
 
-    const auto accepts_tail = [&](std::span<const std::uint8_t> payload) {
-        const auto found = Scan(interrupted(payload), geometry, features);
+    const auto replay = [&](const Bytes& bytes, bool crash_tail) {
+        for (const bool stream : {false, true}) {
+            ChunkState state;
+            state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);
+            std::istringstream input(std::string(bytes.begin(), bytes.end()), std::ios::binary);
+            const auto result = stream
+                ? ReplayWalStream(input, bytes.size(), geometry, kCoord, kTable, features, 0U, 0U,
+                    &state.payload, &state.presence_bitmap, &state.vars)
+                : ReplayWal(bytes, geometry, kCoord, kTable, features, 0U, 0U,
+                    &state.payload, &state.presence_bitmap, &state.vars);
+            assert(result.stopped_at_crash_tail == crash_tail && result.valid_end == cut && result.revision == 1U);
+            assert(result.applied_frames == 1U && state.payload.front() == 7U);
+        }
+    };
+    const auto accepts_tail = [&](const Bytes& bytes) {
+        replay(bytes, true);
+        const auto found = Scan(bytes, geometry, features);
         assert(found.frames.empty() && found.scan.end == CommitGroupWalEnd::kCrashTail && found.scan.complete_bytes == cut);
     };
-    accepts_tail(std::span(embedded).first(FrameBodyOffset(embedded)));
+    accepts_tail(interrupted(std::span(embedded).first(FrameBodyOffset(embedded))));
     auto damaged = embedded;
     damaged.back() ^= 1U;
-    accepts_tail(damaged);
+    accepts_tail(interrupted(damaged));
     const auto wal = interrupted(embedded);
+    // Both halves of the revision can spell FRM2. This short cut cannot
+    // contain another complete frame, even with an empty body.
+    auto short_cut = wal;
+    short_cut.resize(cut + kWalFrameFixedHeaderSize + kWalFrameHeaderCrcSize + kWalFrameTrailerSize);
+    for (const auto at : {4U, 8U}) std::copy_n(kWalFrameMagic, kWalFrameMagicSize, short_cut.data() + cut + at);
+    accepts_tail(short_cut);
+    // A real cut inside the message leaves the embedded frame incomplete.
+    accepts_tail(Bytes(wal.begin(), wal.end() - 1));
     RejectWith("partial_frame_header", [&] { (void)Scan(wal, geometry, features); });
-    const auto checked = Scan(interrupted(embedded, 1U), geometry, features);
-    assert(checked.frames.empty() && checked.scan.end == CommitGroupWalEnd::kCrashTail && checked.scan.complete_bytes == cut);
+    replay(wal, false);
+    for (const auto surviving : {1U, 2U, 3U}) {
+        auto tail = interrupted(embedded, surviving);
+        accepts_tail(tail);
+        tail.back() ^= 1U;
+        replay(tail, false);
+    }
     auto separate = wal;
     Append(separate, embedded);
     RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(separate, geometry, features); });
@@ -515,18 +543,6 @@ void TornPublishContainingFrame() {
     auto claimed = prefix;
     Append(claimed, swallowed);
     RejectWith("frame_header_crc_mismatch", [&] { (void)Scan(claimed, geometry, features); });
-    for (const bool stream : {false, true}) {
-        ChunkState state;
-        state.presence_bitmap.assign(ChunkPresenceBitmapBytes(geometry), 0U);
-        std::istringstream input(std::string(wal.begin(), wal.end()), std::ios::binary);
-        const auto result = stream
-            ? ReplayWalStream(input, wal.size(), geometry, kCoord, kTable, features, 0U, 0U,
-                &state.payload, &state.presence_bitmap, &state.vars)
-            : ReplayWal(wal, geometry, kCoord, kTable, features, 0U, 0U,
-                &state.payload, &state.presence_bitmap, &state.vars);
-        assert(result.stopped_at_crash_tail && result.valid_end == cut && result.revision == 1U);
-        assert(result.applied_frames == 1U && state.payload.front() == 7U);
-    }
 }
 
 void LongSchemaHistoryUsesCompactShapes() {

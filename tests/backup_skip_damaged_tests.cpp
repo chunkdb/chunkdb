@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -16,6 +17,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "slot_watch.hpp"
 #include "test_utils.hpp"
 #include "verify.hpp"
 
@@ -170,6 +172,58 @@ void SkipsAndListsDamagedChunks() {
     ValidateBackupInventory(backup, ReadBackupRecord(backup));
 }
 
+void ResumeAtSkippedCut() {
+    Fixture f;
+    for (const std::string name : {"t", "peer"}) {
+        Reply(f.Run("CREATE TABLE " + name + " (a u8 DEFAULT 0) CHUNK 2 x 2"), "+OK\r\n");
+        (void)f.catalog->Require(name)->CreateFeedSlot("consumer");
+        assert(f.Run("SET BLOCK 0 0 IN " + name + " a = 1").starts_with(":"));
+    }
+    assert(f.Run("SET BLOCK 2 0 IN t a = 2").starts_with(":"));
+    f.catalog->Require("t")->Acquire()->store().CheckpointForTests(1, 0);
+    f.Open();
+    Damage(f.File(1, 0, false));
+    const auto backup = f.backups / "partial";
+    const auto result = f.catalog->BackupTo(backup, {.skip_damaged = true});
+    assert(result.tables.size() == 2U && result.skipped.size() == 1U && result.skipped.front().table == "t");
+    CatalogConfig config;
+    config.data_dir = f.root / "restored";
+    RestoreBackup(backup, config.data_dir);
+    TableCatalog catalog(config);
+    for (const auto& cut : result.tables) {
+        const auto check = [&](const std::string& name) {
+            const auto table = catalog.Require(name);
+            FeedOptions options;
+            options.after = FeedPosition{cut.epoch, cut.revision};
+            auto watch = table->SubscribeFeed(options);
+            const auto push = watch->Next(std::chrono::milliseconds(0));
+            auto slot = SlotWatch::Create(table, "consumer", options);
+            slot->Activate();
+            slot->WorkStep();
+            const auto frame = slot->Take(4096U);
+            if (cut.name == "t") {
+                assert(push && push->kind == FeedEntry::Kind::kResync);
+                assert(frame && *frame->bytes == *push->protocol_frame);
+            } else {
+                assert(!push && !frame);
+                assert(watch->position() == (FeedPosition{table->store_id(), cut.revision}));
+            }
+            assert(table->lineage() == (TableLineage{cut.epoch, cut.revision, cut.name == "t"}));
+            slot->Cancel();
+            slot->WorkStep();
+        };
+        check(cut.name);
+        TableRestoreRequest request{.backup = backup, .table = cut.name, .name = cut.name + "_copy"};
+        (void)catalog.RestoreTable(request);
+        check(request.name);
+        // Keeping every coordinate in the copy cannot bring a skipped chunk back.
+        request.name = cut.name + "_area";
+        request.area = ChunkAreaSelector{.last = {1, 0}};
+        (void)catalog.RestoreTable(request);
+        check(request.name);
+    }
+}
+
 // Without damage, SKIP DAMAGED lists nothing and writes a version 1 record.
 void NothingToSkip() {
     Fixture f;
@@ -217,6 +271,7 @@ void RecordFormat() {
 
 int main() {
     SkipsAndListsDamagedChunks();
+    ResumeAtSkippedCut();
     NothingToSkip();
     RecordFormat();
     std::cout << "backup_skip_damaged tests passed\n";

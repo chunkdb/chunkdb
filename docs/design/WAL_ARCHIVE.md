@@ -29,7 +29,7 @@ One archiver thread serves the server and runs a pass at start, every `--archive
 3. Flush and sync the staged WAL batches up to S, as a slot synchronization does.
 4. Checkpoint every chunk whose live WAL holds a frame at or below S; each such frame is now in a sealed segment.
 5. Hard-link every sealed segment, its descriptor and any pinned base image not staged yet into `.chunkdb.archive/table.<epoch>/`. Sync that directory and its parent before feed retention can remove the `.chunkdb.feed/` names, including on retry.
-6. Stage the table manifest when its bytes differ from the last staged one.
+6. Stage the table manifest when it changes. A new segment is linked only after its manifest is durable in the same directory, so a retry can check pending segments even after DROP TABLE.
 
 A checkpoint deferred by a running backup leaves the table without a seal point in this pass; its staged files still ship.
 Capture samples names, epochs, manifests, users, the migrations ledger and the catalog timestamp under the backup metadata gate and catalog operations mutex. This keeps table DDL and grant changes on one side of the same decision. Capture releases both locks before staging the bytes. The seal's capture timestamp advances past its predecessor and any assigned attempt even when the wall clock moves backwards.
@@ -42,12 +42,13 @@ The lease is released before shipping, so a slow archive never delays DDL; stage
 
 ## Shipping and seal records
 
-The pass ships every staged file, then publishes its seal record, then removes the staged files the record lists.
-Publication has four steps: write the record to `.chunkdb.archive/directory.<id>/` and sync it, ship it, atomically replace `.chunkdb.archive/chain` with its name and sync, then remove the staged record and the files it lists.
+The pass verifies each staged WAL against the table manifest and segment name. It computes the inventory checksums over the validated header and complete frames. Shipment must match those bytes, including when reusing a destination file or retrying a staged seal. For `--archive-command` the writer checks the local segment before and after the command.
+The pass ships the required files, then publishes its seal record, then removes the staged files the record lists. A listed manifest stays while segments staged after the record are pending.
+The writer syncs the record in `.chunkdb.archive/directory.<id>/`, ships it, then atomically replaces and syncs `.chunkdb.archive/chain`. Cleanup removes the listed dependencies, syncs surviving epoch directories and the catalog staging directory, and syncs the staging parent after removing empty directories. Only then does it unlink the staged record and sync its directory.
 The staged record is the intent: a writer start that finds one ships the same bytes again (equal bytes count as shipped), points `chain` at it and removes it before its first pass, so a record published before a crash stays the predecessor of the next one.
 Recovery validates the bound destination and the intent's dependencies before shipping the seal.
 For `--archive-command` the exact command and its success acknowledgements bind the destination; the operator must keep that command pointed at the same archive for the lifetime of the chain.
-`--archive-dir` copies to a `.`-prefixed temporary name, syncs it, renames it without replacing and syncs the directory; an existing file is compared byte for byte and synced along with its directory before it counts as shipped.
+`--archive-dir` creates an exclusive [owner-only](../storage-format/file-permissions.md) temporary file, streams and syncs its contents, renames it without replacing and syncs the directory. An existing file is compared byte for byte and synced along with its directory before it counts as shipped.
 `--archive-command` runs through the system shell with `%p` the local path, `%f` the archive-relative name and `%%` a `%`; exit status 0 means shipped, and the command must accept a file it already shipped with equal bytes.
 A failed pass is retried every interval; staged files stay in the data directory meanwhile, and SHOW STATUS shows `archive` with the error and the staged bytes.
 

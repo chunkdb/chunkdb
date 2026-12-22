@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_archive.hpp"
 #include "txn_test_utils.hpp"
@@ -710,6 +712,83 @@ void TestCrashDuringRecovery(const std::string& executable) {
     }
 }
 
+// Keep the last synced name outside the table, then stop after the live
+// rollback has repaired the WAL and unlinked its intent, before the sync.
+int RunRollbackUnlinkChild(const std::filesystem::path& root) {
+    ChunkStore store(CrashConfig(root / "table", DurabilityMode::kFsyncWal));
+    const auto intents = chunkdb::ConditionalIntentDirectory(store.data_dir());
+    chunkdb::SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == intents) std::filesystem::copy(intents, root / "durable");
+    });
+    chunkdb::SetBeforeDirectorySyncHookForTests([&](const auto& path) {
+        if (path == intents && std::filesystem::is_empty(intents)) chunkdb::ExitAbruptly(kCrashExit);
+    });
+    chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
+    (void)Transfer(store, kA, kB, 1U);
+    return 3;
+}
+
+constexpr int kUnsyncedUnlinkExit = 87;
+
+void RunWriteAfterUnlinkChild(const std::filesystem::path& table) {
+    const auto intents = chunkdb::ConditionalIntentDirectory(std::filesystem::canonical(table));
+    bool synced = false;
+    chunkdb::SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == intents) synced = true;
+    });
+    ChunkStore store(CrashConfig(table, DurabilityMode::kFsyncWal));
+    chunkdb::SetDirectorySyncObserverForTests({});
+    assert(ReadCounter(store, kA) == 1U);
+    WriteCounter(store, kA, 77U);
+    chunkdb::ExitAbruptly(synced ? kCrashExit : kUnsyncedUnlinkExit);
+}
+
+void TestCrashAfterRollbackUnlink(const std::string& executable) {
+    ScopedTempDir dir("chunkdb-rollback-unlink");
+    const auto table = dir.path() / "table";
+    const auto intents = chunkdb::ConditionalIntentDirectory(table);
+    const auto durable = dir.path() / "durable";
+    Seed(table, DurabilityMode::kFsyncWal);
+    assert(RunChild(executable, {"--rollback-unlink-child", dir.path().string()}) == kCrashExit);
+    assert(std::filesystem::is_empty(intents) && !std::filesystem::is_empty(durable));
+
+    const int code = RunChild(executable, {"--write-after-unlink-child", table.string()});
+    assert(code == kCrashExit || code == kUnsyncedUnlinkExit);
+    // Power loss can restore the old directory entry only if the first
+    // reopen left the unlink unconfirmed.
+    if (code == kUnsyncedUnlinkExit) std::filesystem::copy(durable, intents);
+    ChunkStore recovered(CrashConfig(table, DurabilityMode::kFsyncWal));
+    assert(ReadCounter(recovered, kA) == 77U);
+    assert(ReadCounter(recovered, kB) == 2U);
+    assert(code == kCrashExit);
+}
+
+void TestEmptyIntentSyncFailureRefusesWriter() {
+    ScopedTempDir dir("chunkdb-empty-intents");
+    Seed(dir.path(), DurabilityMode::kFsyncWal);
+    const auto intents = chunkdb::ConditionalIntentDirectory(std::filesystem::canonical(dir.path()));
+    std::filesystem::create_directories(intents);
+    chunkdb::SetBeforeDirectorySyncHookForTests([&](const auto& path) {
+        if (path == intents) throw std::runtime_error("injected intent directory sync failure");
+    });
+    auto config = CrashConfig(dir.path(), DurabilityMode::kFsyncWal);
+    {
+        config.access_mode = chunkdb::AccessMode::kReadOnly;
+        ChunkStore reader(config);
+        assert(ReadCounter(reader, kA) == 1U);
+    }
+    config.access_mode = chunkdb::AccessMode::kReadWrite;
+    bool refused = false;
+    try { ChunkStore writer(config); }
+    catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()) == "injected intent directory sync failure";
+    }
+    chunkdb::SetBeforeDirectorySyncHookForTests({});
+    assert(refused);
+    ChunkStore recovered(config);
+    assert(ReadCounter(recovered, kA) == 1U);
+}
+
 // A three-dimensional table with a chunk column: the transaction intent
 // names three-axis chunks, and each commit frame carries metadata as well as
 // blocks. A crash leaves both all-or-none.
@@ -1001,6 +1080,12 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--recovery-crash-child") {
         return RunRecoveryChild(argv[2], ParseMode(argv[3]));
     }
+    if (argc == 3 && std::string(argv[1]) == "--rollback-unlink-child") {
+        return RunRollbackUnlinkChild(argv[2]);
+    }
+    if (argc == 3 && std::string(argv[1]) == "--write-after-unlink-child") {
+        RunWriteAfterUnlinkChild(argv[2]);
+    }
     if (argc == 4 && std::string(argv[1]) == "--relaxed-input-child") {
         RunRelaxedInputChild(argv[2], std::string(argv[3]) == "flush");
         return 3;
@@ -1018,6 +1103,8 @@ int main(int argc, char** argv) {
     TestGroupDamage(argv[0]);
     TestSparseCommitAppendFailure();
     TestCrashDuringRecovery(argv[0]);
+    TestCrashAfterRollbackUnlink(argv[0]);
+    TestEmptyIntentSyncFailureRefusesWriter();
     TestDimensionalMetadataCrash(argv[0]);
     TestDimensionalAutocommitMetadataCrash(argv[0]);
     TestUnconditionalWholeStateCrash(argv[0]);
