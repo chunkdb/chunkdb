@@ -756,11 +756,24 @@ int main(int argc, char** argv) {
             std::signal(SIGHUP, OnHangup);
         }
 #endif
+        std::atomic<bool> catch_up_failed{false};
         std::vector<std::jthread> election_workers;
         auto* const replicated_writes = elections ? catalog->replication_group()->writes.get() : nullptr;
         if (replicated_writes) replicated_writes->Start();
-        if (elections) election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), catch_up);
-        bool catch_up_failed = false;
+        if (elections)
+            election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), catch_up, store_config.data_dir,
+                [&](const auto& source, auto& snapshot, const auto& stage) {
+                    try {
+                        catalog->InstallElectionDirectory(source, snapshot, stage, *engine_config.users);
+                    } catch (const std::exception&) {
+                        // Statements are fenced now. Only a restart recovers.
+                        if (catalog->replication_group()->RecoveryRequired()) {
+                            catch_up_failed.store(true);
+                            g_shutdown_requested.store(true);
+                        }
+                        throw;
+                    }
+                });
         std::jthread receiver;
         if (catch_up_interval) {
             receiver = std::jthread([&](std::stop_token stop) {
@@ -797,7 +810,7 @@ int main(int argc, char** argv) {
                             pause = std::max(*catch_up_interval, std::min(pause * 2, kLongestRetry));
                             continue;
                         }
-                        catch_up_failed = true;
+                        catch_up_failed.store(true);
                         g_shutdown_requested.store(true);
                         return;
                     }
@@ -845,11 +858,12 @@ int main(int argc, char** argv) {
         g_shutdown_requested.store(true);
         signal_watcher.join();
         for (auto& worker : election_workers) worker.request_stop();
+        election_workers.clear();
         if (receiver.joinable()) {
             receiver.request_stop();
             receiver.join();
         }
-        return catch_up_failed || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;
+        return catch_up_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;
     } catch (const std::exception& e) {
         chunkdb::SetLogLevel(log_level);
         chunkdb::LogMessage(

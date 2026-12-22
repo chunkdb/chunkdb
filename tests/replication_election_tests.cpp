@@ -5,10 +5,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -19,8 +21,10 @@
 #include "durability_io.hpp"
 #include "process_lock.hpp"
 #include "replication_election.hpp"
+#include "replication_push.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_transfer.hpp"
+#include "replication_tree.hpp"
 #include "scram.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
@@ -40,7 +44,9 @@ struct Cluster {
     ElectionClock::time_point now{};
     std::array<std::shared_ptr<TableCatalog>, 4> catalogs{};
 
-    Cluster() {
+    // With `advanced`, the voters have applied a table and a catalog change
+    // before their election. D keeps the sealed cut, as from an old backup.
+    explicit Cluster(bool advanced = false) {
         const auto seed = temp.path() / "seed";
         {
             CatalogConfig config;
@@ -50,6 +56,8 @@ struct Cluster {
             UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
             for (const auto* name : names) users.Create("peer_" + std::string(name), verifier, false);
         }
+        const auto prepared = temp.path() / "prepared";
+        if (advanced) Write(seed, {"CREATE TABLE blocks (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN blocks n = 42"});
         std::ofstream roster(temp.path() / "roster");
         roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
         for (const auto* name : names)
@@ -57,10 +65,66 @@ struct Cluster {
                 " chunks://" << name << ".example:4242/ peer_" << name << '\n';
         roster.close();
         assert(roster);
+        if (advanced) {
+            std::filesystem::copy(seed, prepared, std::filesystem::copy_options::recursive);
+            Write(prepared, {"DROP TABLE blocks", "CREATE TABLE blocks (n u8) CHUNK 2 x 2",
+                "SET BLOCK 0 0 IN blocks n = 91"});
+        }
         for (std::size_t i = 0; i < names.size(); ++i) {
             std::filesystem::copy(seed, Path(i), std::filesystem::copy_options::recursive);
-            Open(i, true);
+            if (advanced && i != 3U) Advance(i, prepared);
         }
+        for (std::size_t i = 0; i < names.size(); ++i) Open(i, true);
+    }
+
+    static void Write(const std::filesystem::path& root, const std::vector<std::string>& statements) {
+        CatalogConfig config;
+        config.data_dir = root;
+        CommandEngine engine(EngineConfig{.require_auth = false}, std::make_shared<TableCatalog>(config));
+        SessionState session;
+        (void)engine.Execute(session, "HELLO 3\r\n");
+        for (const auto& statement : statements) assert(!engine.Execute(session, statement + "\r\n").starts_with('-'));
+        assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
+    }
+
+    // Commit the prepared tables and one more catalog entry before elections.
+    void Advance(std::size_t i, const std::filesystem::path& prepared) const {
+        const auto root = Path(i);
+        {
+            CatalogConfig config;
+            config.data_dir = root;
+            config.replication_bootstrap = temp.path() / "roster";
+            config.replication_member = names[i];
+            TableCatalog member(config);
+        }
+        const auto users = ReadUsersFileImage(root).value();
+        const auto catalog = ReadCatalogRevision(root).value();
+        ManagedCatalogEntry change{.before_users = crypto::Sha256Of(users), .before_catalog = catalog,
+            .after_catalog = catalog, .after_users = users};
+        ++change.after_catalog.revision;
+        std::vector<DirectoryLogEntry> entries;
+        entries.push_back({{1U, 1U}, PrepareManagedTableEntry(root, root / "tables", prepared / "tables",
+            DataDirVersionFloor(ReadDataDirManifest(prepared).value()), EncodeManagedCatalogEntry(change))});
+        change.before_catalog = change.after_catalog;
+        ++change.after_catalog.revision;
+        entries.push_back({{1U, 2U}, EncodeManagedCatalogEntry(change)});
+        const ProcessLock writer(root);
+        auto log = ReplicationDirectoryLog::Read(root, ReadDataDirManifest(root).value(), std::nullopt).value();
+        assert(log.Append({}, entries, 2U) == entries.back().position);
+    }
+
+    std::string Read(std::size_t i, const std::string& table) const {
+        CommandEngine engine(EngineConfig{.require_auth = false}, catalogs[i]);
+        SessionState session;
+        (void)engine.Execute(session, "HELLO 3\r\n");
+        return engine.Execute(session, "GET BLOCK 0 0 FROM " + table + "\r\n");
+    }
+
+    // A wins the first term with B. Nothing reaches C or D yet.
+    void LeadWithB() {
+        Expire(0);
+        assert(Deliver(0, 1).accepted && Deliver(0, 1).accepted && Deliver(0, 1).accepted);
+        assert((*this)[0].Status().serving);
     }
 
     std::filesystem::path Path(std::size_t i) const { return temp.path() / names[i]; }
@@ -483,6 +547,158 @@ void RunningCatchUpIsRefusedDuringElections() {
     assert(!source.fetch_view && source.FetchLog(0, 0, 0).find("replication_fenced") != std::string::npos);
 }
 
+// The admitted peer session of D at another member.
+struct PeerSession {
+    CommandEngine engine;
+    SessionState session{};
+
+    PeerSession(const Cluster& group, std::size_t source)
+        : engine(EngineConfig{.require_auth = false}, group.catalogs[source]) {
+        (void)engine.Execute(session, "HELLO 3\r\n");
+        session.replication_peer = std::make_shared<const ReplicationVoter>(
+            group.catalogs[source]->replication_group()->membership->voters.back());
+    }
+    ChunkReplyMap Query(std::string_view statement) {
+        const auto wire = engine.Execute(session, std::string(statement) + "\r\n");
+        const auto reply = DecodeReplicationValue(wire);
+        assert(reply.type == '%');
+        ChunkReplyMap fields;
+        for (std::size_t i = 0U; i < reply.items.size(); i += 2U) {
+            const auto& field = reply.items[i + 1U];
+            fields.emplace(std::string(reply.items[i].text), ChunkReplyField{field.type,
+                field.type == '$' ? std::string(field.text) : std::to_string(field.unsigned_value)});
+        }
+        return fields;
+    }
+};
+
+// D fetches the committed directory of `source` and installs it. `staged`
+// runs after the last transfer and before D checks the snapshot again.
+void TakeDirectory(const Cluster& group, std::size_t source, const ElectionDirectory& wanted,
+    const std::function<void()>& staged = {}) {
+    PeerSession peer(group, source);
+    const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
+    auto observed = wanted.position.index;
+    auto snapshot = ReceiveReplicationSnapshot(*group.catalogs[3]->replication_group()->membership, query,
+        wanted.term, observed);
+    UserRegistry users(group.Path(3), std::nullopt, std::array<std::uint8_t, 32>{}, true);
+    group.catalogs[3]->InstallElectionDirectory(wanted, snapshot,
+        [&](const ReplicationTree& tree, const TableNamespace& names) {
+            StageTreeFromPeer(group.Path(3), query, tree, names);
+            if (staged) staged();
+        }, users);
+}
+
+template <class Action>
+void RequireSuperseded(Action action) {
+    bool superseded = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        superseded = std::string_view(error.what()).find("snapshot is superseded") != std::string_view::npos;
+    }
+    assert(superseded);
+}
+
+ElectionDirectory OfferDirectory(const Cluster& group, std::size_t leader) {
+    for (unsigned int i = 0; i < 3U && !group[3].WantedDirectory(); ++i) assert(!group.Deliver(leader, 3).accepted);
+    return group[3].WantedDirectory().value();
+}
+
+// D starts from the old sealed cut under its own fresh identity. It takes the
+// place of C, whose directory is lost, and then keeps the group available.
+void RestoredLearnerReplacesALostVoter() {
+    Cluster group(true);
+    std::ostringstream backup;
+    assert(VerifyDataDirectory(group.temp.path() / "seed", backup).errors == 0);
+    assert(group[0].CatalogCut() == group[2].CatalogCut() && group[0].CatalogCut() != group[3].CatalogCut());
+    assert(group[0].MayHoldAnotherCatalog("d") && group[3].MayHoldAnotherCatalog("a"));
+    assert(!group[0].MayHoldAnotherCatalog("b"));
+    group.catalogs[2].reset();
+    std::filesystem::remove_all(group.Path(2));
+    group.LeadWithB();
+    const auto wanted = OfferDirectory(group, 0);
+    const auto term = group[0].Status().state.term;
+    assert(wanted.leader == "a" && wanted.term == term && wanted.position == group[0].Status().committed);
+    assert(group.Read(3, "blocks") == "*1\r\n:42\r\n");
+    TakeDirectory(group, 0, wanted);
+    assert(!group[3].WantedDirectory() && group[3].Status().role == "learner");
+    assert(group[3].Status().committed == wanted.position && group[3].CatalogCut() == group[0].CatalogCut());
+    assert(group.Read(3, "blocks") == "*1\r\n:91\r\n");
+    const auto installed = group[3].Receive("a", group[0].instance,
+        ElectionRequest{.term = term, .previous = {1, 2}, .commit = wanted.position.index});
+    // The entry is compacted on D, which names its committed cut instead.
+    assert(!installed.accepted && installed.index == wanted.position.index);
+    assert(installed.prefix != crypto::Sha256Digest{});
+
+    assert(group.Deliver(0, 3).accepted);
+    const auto add = group[0].Propose(term, true, "d");
+    assert(add.refusal.empty());
+    for (unsigned int i = 0; i < 3; ++i) assert(group.Deliver(0, 1).accepted && group.Deliver(0, 3).accepted);
+    assert(group[0].Result(add, false).empty());
+    const auto remove = group[0].Propose(term, false, "c");
+    assert(remove.refusal.empty());
+    for (unsigned int i = 0; i < 3; ++i) assert(group.Deliver(0, 1).accepted && group.Deliver(0, 3).accepted);
+    assert(group[0].Result(remove, false).empty());
+    assert(group[0].Propose(term, true, "c").refusal == "invalid_membership");
+    // A is lost as well. B and the restored member still form a majority.
+    group.Open(3);
+    group.catalogs[0].reset();
+    group.Expire(3);
+    assert(group.Deliver(3, 1).accepted && group.Deliver(3, 1).accepted);
+    assert(group[3].Status().serving && group[3].Status().configuration.voters == 11);
+    assert(group.Read(3, "blocks") == "*1\r\n:91\r\n");
+    group.catalogs[3].reset();
+    std::ostringstream report;
+    assert(VerifyDataDirectory(group.Path(3), report).errors == 0);
+}
+
+// The leader's term ends while its snapshot waits in private storage.
+void SnapshotOfAnOldTermIsRefused() {
+    Cluster group(true);
+    group.LeadWithB();
+    const auto wanted = OfferDirectory(group, 0);
+    RequireSuperseded([&] {
+        TakeDirectory(group, 0, wanted, [&] {
+            group.Expire(1);
+            assert(group.Deliver(1, 2).accepted);
+            group.CatchUp(1, 2);
+            (void)group.Deliver(1, 3);
+            assert(group[3].Status().state.term == wanted.term + 1 && group[3].Status().leader == "b");
+        });
+    });
+    // The refusal changed nothing, and the member still serves its old cut.
+    assert(!group.catalogs[3]->replication_group()->RecoveryRequired());
+    assert(group[3].Status().enabled && group[3].Status().committed.index == 0);
+    assert(group.Read(3, "blocks") == "*1\r\n:42\r\n");
+    TakeDirectory(group, 1, OfferDirectory(group, 1));
+    assert(group[3].Status().committed == group[1].Status().committed);
+    assert(group.Read(3, "blocks") == "*1\r\n:91\r\n");
+}
+
+// D applies entries past the snapshot while the transfer is paused.
+void SnapshotBelowTheAppliedCutIsRefused() {
+    Cluster group;
+    group.LeadWithB();
+    const auto first = group[0].Status().committed;
+    // D knows its leader but lacks every entry of the log.
+    assert(!group[3].Receive("a", group[0].instance, ElectionRequest{.term = 1, .previous = {1, 9}}).accepted);
+    assert(first.index == 1 && group[3].Status().committed.index == 0);
+    RequireSuperseded([&] {
+        TakeDirectory(group, 0, {.leader = "a", .term = 1, .position = first}, [&] {
+            assert(group[0].Propose(1, false, "c").refusal.empty());
+            for (unsigned int i = 0; i < 3; ++i) assert(group.Deliver(0, 1).accepted);
+            group.CatchUp(0, 3);
+            assert(group[3].Status().committed.index == 3);
+        });
+    });
+    const auto status = group[3].Status();
+    assert(status.enabled && status.committed.index == 3 && status.configuration.retired == 4);
+    assert(!group.catalogs[3]->replication_group()->RecoveryRequired());
+    group.Open(3);
+    assert(group[3].Status().committed.index == 3 && group[3].Status().configuration.voters == 3);
+}
+
 int Child(const std::string& command) {
 #ifdef _WIN32
     return std::system(("\"" + command + "\"").c_str());
@@ -524,6 +740,55 @@ void ElectionBaseCrashBoundaries(const std::string& executable) {
             const auto status = member.replication_group()->election->Status();
             assert(status.committed.index == (before ? 1U : 64U) && status.last == status.committed);
             assert(status.configuration.voters == (before ? 7U : 15U));
+        }
+        assert(!std::filesystem::exists(root / kReplicationInstallName));
+        assert(!std::filesystem::exists(root / ".chunkdb.lock" / "replication.stage"));
+        std::ostringstream output;
+        assert(VerifyDataDirectory(root, output).errors == 0);
+    }
+}
+
+// D stops at each step of replacing its old directory with the leader's.
+void ElectionDirectoryCrashBoundaries(const std::string& executable) {
+    Cluster group(true);
+    group.LeadWithB();
+    const auto committed = group[0].Status().committed;
+    for (auto& catalog : group.catalogs) catalog.reset();
+    for (const auto* point : {
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_STAGED_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_RENAME_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_SYNC_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_PARK_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_TABLES_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_LOG_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_APPLIED_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_RETIRED_ONCE"}) {
+        const auto root = group.temp.path() / "crashed";
+        std::filesystem::remove_all(root);
+        std::filesystem::copy(group.Path(3), root, std::filesystem::copy_options::recursive);
+        const auto quoted = [](const std::string& text) { return '"' + text + '"'; };
+        assert(Child(quoted(executable) + " --directory-child " + quoted(root.string()) + ' ' +
+            quoted(group.Path(0).string()) + ' ' + point) == 86);
+        const bool before = std::string_view(point).ends_with("STAGED_ONCE") ||
+            std::string_view(point).ends_with("BEFORE_GUARD_ONCE");
+        const bool retired = std::string_view(point).ends_with("RETIRED_ONCE");
+        assert(std::filesystem::exists(root / kReplicationInstallName) == (!before && !retired));
+        std::ostringstream pending;
+        assert(VerifyDataDirectory(root, pending).errors == 0);
+        CatalogConfig config;
+        config.data_dir = root;
+        {
+            const auto member = std::make_shared<TableCatalog>(config);
+            const auto status = member->replication_group()->election->Status();
+            assert(status.committed == (before ? DirectoryLogPosition{} : committed) && status.last == status.committed);
+            assert(status.configuration.voters == 7U && status.state.term == committed.term);
+            assert(member->replication_group()->membership->local_member == "d");
+            CommandEngine engine(EngineConfig{.require_auth = false}, member);
+            SessionState session;
+            (void)engine.Execute(session, "HELLO 3\r\n");
+            assert(engine.Execute(session, "GET BLOCK 0 0 FROM blocks\r\n") ==
+                (before ? "*1\r\n:42\r\n" : "*1\r\n:91\r\n"));
         }
         assert(!std::filesystem::exists(root / kReplicationInstallName));
         assert(!std::filesystem::exists(root / ".chunkdb.lock" / "replication.stage"));
@@ -671,8 +936,36 @@ int main(int argc, char** argv) {
         InstallElectionBase(root, manifest, log, source.snapshot());
         return 3;
     }
+    if (argc == 5 && std::string_view(argv[1]) == "--directory-child") {
+        const std::filesystem::path root(argv[2]);
+        const std::filesystem::path leader(argv[3]);
+        const ProcessLock writer(root);
+        const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+        auto manifest = ReadDataDirManifest(root).value();
+        auto log = ReplicationDirectoryLog::Read(root, manifest, std::nullopt).value();
+        log.Confirm();
+        const auto source_manifest = ReadDataDirManifest(leader).value();
+        const auto source = ReplicationDirectoryLog::Read(leader, source_manifest, std::nullopt).value();
+        assert(source.snapshot().entry.position.index == 0U && source.applied() == source.entries().size());
+        DirectoryLogSnapshot boundary{.entry = source.entries().back()};
+        for (const auto& entry : source.entries().first(source.entries().size() - 1U))
+            boundary.preceding_prefix = ExtendDirectoryLogPrefix(boundary.preceding_prefix, entry);
+        auto snapshot = DecodeReplicationSnapshot(EncodeReplicationSnapshot(leader,
+            source_manifest.replication_membership.value(), boundary,
+            ReplicationGenesis::ReadTables(leader / kReplicationInventoryName, source.inventory_digest())),
+            manifest.replication_membership.value(), boundary.entry.position);
+        PersistReplicationTermVote(root, manifest, {.term = boundary.entry.position.term, .participating = true});
+        txn_test::ScopedEnv failpoint(argv[4], "1");
+        StageElectionDirectory(root, manifest, snapshot, [&](const ReplicationTree& tree, const TableNamespace&) {
+            const auto staged = StageLocalReplicationTree(root, leader / "tables");
+            assert(staged == tree);
+        });
+        (void)InstallElectionDirectory(root, manifest, log, snapshot);
+        return 3;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         ElectionBaseCrashBoundaries(argv[0]);
+        ElectionDirectoryCrashBoundaries(argv[0]);
         return 0;
     }
     SplitVote();
@@ -685,6 +978,9 @@ int main(int argc, char** argv) {
     CompactedMembership();
     CompactedLeaderRestoresALaggingMember();
     RunningCatchUpIsRefusedDuringElections();
+    RestoredLearnerReplacesALostVoter();
+    SnapshotOfAnOldTermIsRefused();
+    SnapshotBelowTheAppliedCutIsRefused();
     UncertainMembershipAppendFencesTheLeader();
     NewVoterLeadsMembersMissingItsAdmission();
     LearnerVotesBeforeReceivingItsAdmission();

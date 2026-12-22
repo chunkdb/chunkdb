@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -14,6 +16,7 @@
 #include "decimal.hpp"
 #include "replication_election.hpp"
 #include "replication_push.hpp"
+#include "replication_tree.hpp"
 #include "server_socket.hpp"
 #include "store_manifest.hpp"
 
@@ -130,7 +133,8 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const Replicat
             if (Field(greeting, "state", '$') != "bootstrapped" || Field(greeting, "group_id", '$') != id ||
                     Field(greeting, "member_id", '$') != destination.member || Field(greeting, "genesis", '$') != genesis ||
                     Field(greeting, "roster_digest", '$') != group.roster_digest ||
-                    Field(greeting, "catalog_cut", '$') != election.CatalogCut() ||
+                    (Field(greeting, "catalog_cut", '$') != election.CatalogCut() &&
+                        !election.MayHoldAnotherCatalog(destination.member)) ||
                     Field(greeting, "elections_fenced", '#') != "f" || !ParseEpochHex(instance))
                 throw std::runtime_error("election peer identity or admission mismatch");
             const auto mode = greeting.find("sync_writes");
@@ -182,10 +186,159 @@ struct PeerSession {
         : connection(options, deadline, stop) {}
 };
 
+// One authenticated source. The timeout covers the connection and the log or
+// snapshot metadata together. Table pieces are independent of a connection,
+// so each one gets the timeout anew and can move to another connection.
+class PeerSource {
+  public:
+    PeerSource(ChunkConnectionOptions options, std::string hello, std::function<void(const ChunkReplyMap&)> check,
+        std::chrono::milliseconds timeout, std::stop_token stop)
+        : options_(std::move(options)), hello_(std::move(hello)), check_(std::move(check)), timeout_(timeout),
+          stop_(std::move(stop)) {
+        Connect();
+    }
+
+    ChunkReplyMap Query(std::string_view statement) {
+        // A long staging can precede the exchange that follows the metadata.
+        const bool metadata = statement.starts_with("REPLICATION FETCH SNAPSHOT ");
+        pieces_ = pieces_ || (snapshot_ && !metadata) || statement.starts_with("REPLICATION FETCH TREE ");
+        snapshot_ = snapshot_ || metadata;
+        if (pieces_) deadline_ = Clock::now() + timeout_;
+        for (;;) {
+            try {
+                auto reply = QueryPeer(session_->connection, statement, deadline_, stop_);
+                answered_ = true;
+                return reply;
+            } catch (const ServerReplyError&) {
+                throw;
+            } catch (const ChunkConnectionStopped&) {
+                throw;
+            } catch (const std::runtime_error& error) {
+                // Reconnect only after an exchange on the lost connection. A
+                // source that answers nothing ends the round instead.
+                if (!pieces_ || !answered_) throw;
+                LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "replication source connection lost; resuming",
+                    {{"error", error.what()}});
+                Connect(/*resuming=*/true);
+            }
+        }
+    }
+
+  private:
+    void Connect(bool resuming = false) {
+        session_.reset();
+        answered_ = false;
+        deadline_ = Clock::now() + timeout_;
+        session_ = std::make_unique<PeerSession>(options_, deadline_, stop_);
+        for (;;) {
+            try {
+                check_(QueryPeer(session_->connection, hello_, deadline_, stop_));
+                return;
+            } catch (const ServerReplyError& error) {
+                // A source without elections admits one session per member. It
+                // keeps the lost one until it notices that it has closed.
+                const auto retry = Clock::now() + kReplicationHeartbeat;
+                if (!resuming || retry >= deadline_ ||
+                    error.reply().find("reason=duplicate_peer") == std::string_view::npos) throw;
+                WaitUntil(stop_, retry);
+            }
+        }
+    }
+
+    const ChunkConnectionOptions options_;
+    const std::string hello_;
+    const std::function<void(const ChunkReplyMap&)> check_;
+    const std::chrono::milliseconds timeout_;
+    const std::stop_token stop_;
+    std::unique_ptr<PeerSession> session_{};
+    Clock::time_point deadline_{};
+    bool snapshot_ = false;
+    bool pieces_ = false;
+    bool answered_ = false;
+};
+
+ChunkConnectionOptions SourceOptions(const ReplicationMembership& membership, const ReplicationVoter& source,
+    const ReplicationCatchUpOptions& credentials) {
+    const auto local = std::ranges::find(membership.voters, membership.local_member, &ReplicationVoter::member);
+    auto uri = ParseConnectionUri(source.endpoint);
+    uri.user = local->user;
+    return {.uri = std::move(uri), .password_file = credentials.password_file, .tls_ca_file = credentials.ca_file,
+        .channel_binding = true, .max_reply_bytes = kReplicationPieceBytes + 65536U, .bound_resolution = true};
+}
+
+std::string PeerHelloStatement(const ReplicationMembership& membership) {
+    return "REPLICATION HELLO '" + StoreIdHex(membership.group) + "' '" + membership.local_member + "' '" +
+        ReplicationDigestHex(membership.genesis) + "' '" + ReplicationRosterDigest(membership) + "'";
+}
+
+bool SamePeer(const ChunkReplyMap& greeting, const ReplicationMembership& membership, const ReplicationVoter& source) {
+    return Field(greeting, "state", '$') == "bootstrapped" &&
+        Field(greeting, "group_id", '$') == StoreIdHex(membership.group) &&
+        Field(greeting, "member_id", '$') == source.member &&
+        Field(greeting, "genesis", '$') == ReplicationDigestHex(membership.genesis) &&
+        Field(greeting, "roster_digest", '$') == ReplicationRosterDigest(membership);
+}
+
+// Fetch the leader's directory when appends cannot bring this member up to
+// date. The control connections continue on their own sessions meanwhile.
+void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
+    const ReplicationCatchUpOptions& credentials, const std::filesystem::path& root,
+    const ElectionDirectoryInstall& install) {
+    constexpr std::chrono::milliseconds kFirstRetry{1000};
+    constexpr std::chrono::milliseconds kLongestRetry{60000};
+    const auto& membership = *group.membership;
+    auto& election = *group.election;
+    auto pause = kFirstRetry;
+    std::string reported;
+    while (!stop.stop_requested() && election.Status().enabled) {
+        const auto wanted = election.WantedDirectory();
+        if (!wanted) {
+            WaitUntil(stop, Clock::now() + kReplicationHeartbeat);
+            continue;
+        }
+        try {
+#ifdef _WIN32
+            const WinsockSession sockets;
+#endif
+            const auto leader = std::ranges::find(membership.voters, wanted->leader, &ReplicationVoter::member);
+            if (leader == membership.voters.end()) Refuse("the leader is not in the roster");
+            PeerSource source(SourceOptions(membership, *leader, credentials), PeerHelloStatement(membership),
+                [&](const ChunkReplyMap& greeting) {
+                    if (!SamePeer(greeting, membership, *leader) || Field(greeting, "elections_fenced", '#') != "f")
+                        Refuse("the leader's identity or admission differs from the local roster");
+                }, credentials.timeout.value_or(std::chrono::seconds(30)), stop);
+            const ReplicationQuery query = [&](std::string_view statement) { return source.Query(statement); };
+            auto observed = wanted->position.index;
+            auto snapshot = ReceiveReplicationSnapshot(membership, query, wanted->term, observed);
+            install(*wanted, snapshot, [&](const ReplicationTree& tree, const TableNamespace& names) {
+                StageTreeFromPeer(root, query, tree, names);
+            });
+            LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "installed the leader's directory",
+                {{"leader", wanted->leader}, {"index", std::to_string(snapshot.boundary.entry.position.index)}});
+            pause = kFirstRetry;
+            reported.clear();
+        } catch (const ChunkConnectionStopped&) {
+            return;
+        } catch (const std::exception& error) {
+            const bool fenced = group.RecoveryRequired();
+            if (fenced || reported != error.what()) {
+                reported = error.what();
+                LogMessage(LogLevel::kError, LogComponent::kRecovery,
+                    fenced ? "replication publication failed; restart to recover the local cut"
+                           : "directory transfer from the leader failed; serving the previous cut and retrying",
+                    {{"leader", wanted->leader}, {"error", reported}});
+            }
+            if (fenced) return;
+            WaitUntil(stop, Clock::now() + pause);
+            pause = std::min(pause * 2, kLongestRetry);
+        }
+    }
+}
+
 }  // namespace
 
 std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
-    const ReplicationCatchUpOptions& credentials) {
+    const ReplicationCatchUpOptions& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install) {
     const auto& roster = *group.membership;
     const auto local = std::ranges::find(roster.voters, roster.local_member, &ReplicationVoter::member);
     std::vector<std::jthread> workers;
@@ -210,6 +363,9 @@ std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
             WaitUntil(stop, Clock::now() + kReplicationHeartbeat / 10);
         }
     });
+    workers.emplace_back([&group, credentials, root, install = std::move(install)](std::stop_token stop) {
+        RunDirectoryInstalls(std::move(stop), group, credentials, root, install);
+    });
     return workers;
 }
 
@@ -224,26 +380,14 @@ ReplicationTransfer FetchReplicationCut(const ReplicationCatchUpOptions& options
     const auto local = std::ranges::find(membership.voters, membership.local_member, &ReplicationVoter::member);
     if (source == membership.voters.end() || local == membership.voters.end() || source == local)
         Refuse("source must be a different member in the local roster");
-    auto uri = ParseConnectionUri(source->endpoint);
-    uri.user = local->user;
-    const auto deadline = Clock::now() + options.timeout.value_or(std::chrono::seconds(30));
-    auto peer = std::make_shared<PeerSession>(ChunkConnectionOptions{.uri = std::move(uri),
-        .password_file = options.password_file, .tls_ca_file = options.ca_file, .channel_binding = true,
-        .max_reply_bytes = 64U * 1024U, .bound_resolution = true}, deadline, stop);
-    const auto group = StoreIdHex(membership.group);
-    const auto genesis = ReplicationDigestHex(membership.genesis);
-    const auto roster = ReplicationRosterDigest(membership);
-    const auto greeting = QueryPeer(peer->connection, "REPLICATION HELLO '" + group + "' '" + membership.local_member +
-        "' '" + genesis + "' '" + roster + "'", deadline, stop);
-    if (Field(greeting, "state", '$') != "bootstrapped" || Field(greeting, "group_id", '$') != group ||
-        Field(greeting, "member_id", '$') != source->member || Field(greeting, "genesis", '$') != genesis ||
-        Field(greeting, "roster_digest", '$') != roster || Field(greeting, "writes_fenced", '#') != "t" ||
-        Field(greeting, "elections_fenced", '#') != "t" || Field(greeting, "log_fetch", '#') != "t")
-        Refuse("peer identity, lineage or fetch admission differs from the local roster");
-
-    return ReceiveReplicationTransfer(membership, log, options.term, [peer, deadline, stop](std::string_view statement) {
-        return QueryPeer(peer->connection, statement, deadline, stop);
-    });
+    const auto peer = std::make_shared<PeerSource>(SourceOptions(membership, *source, options),
+        PeerHelloStatement(membership), [&membership, voter = *source](const ChunkReplyMap& greeting) {
+            if (!SamePeer(greeting, membership, voter) || Field(greeting, "writes_fenced", '#') != "t" ||
+                Field(greeting, "elections_fenced", '#') != "t" || Field(greeting, "log_fetch", '#') != "t")
+                Refuse("peer identity, lineage or fetch admission differs from the local roster");
+        }, options.timeout.value_or(std::chrono::seconds(30)), std::move(stop));
+    return ReceiveReplicationTransfer(membership, log, options.term,
+        [peer](std::string_view statement) { return peer->Query(statement); });
 }
 
 }  // namespace chunkdb

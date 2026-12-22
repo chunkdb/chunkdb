@@ -4,47 +4,90 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
+#include "replication_tree.hpp"
 
 namespace chunkdb {
 
 inline constexpr std::string_view kReplicationInstallName = "chunkdb.replication.install";
+// A snapshot holds metadata and names its table tree. Two user registries at
+// their size limit fit: one in the boundary entry, one beside it.
 inline constexpr std::size_t kReplicationSnapshotBytes = 2U * kReplicationLogMaxBytes + 1024U;
 
-// Prepared table changes contain the complete successor tables tree. The
-// digest of the preceding tree prevents splicing a change onto another cut.
-struct ManagedTableImage {
-    crypto::Sha256Digest before{};
-    std::span<const std::uint8_t> image{};
+// One change of the table namespace. An empty `from` creates a table and an
+// empty `to` drops one. Equal epochs rename a table. Equal names replace it
+// with another epoch. All changes of an entry take effect together, so two
+// renames can exchange names.
+struct TableNameChange {
+    std::string from{};
+    StoreId from_epoch{};
+    std::string to{};
+    StoreId to_epoch{};
+    friend bool operator==(const TableNameChange&, const TableNameChange&) = default;
 };
 
-[[nodiscard]] std::vector<std::uint8_t> CaptureReplicationTables(const std::filesystem::path& tables);
-[[nodiscard]] std::vector<std::uint8_t> EncodeManagedTableEntry(const std::filesystem::path& before,
-    const std::filesystem::path& after, std::span<const std::uint8_t> catalog);
-[[nodiscard]] std::optional<ManagedTableImage> DecodeManagedTables(const DirectoryLogEntry& entry,
+// A prepared table change names the complete successor tree. The digest of
+// the preceding tree prevents splicing the change onto another cut.
+struct ManagedTableChange {
+    crypto::Sha256Digest before{};
+    ReplicationTree tree{};
+    std::uint64_t version_floor = 0U;
+    std::vector<TableNameChange> names{};
+};
+
+[[nodiscard]] TableNamespace ReadTableNamespace(const std::filesystem::path& tables);
+void ApplyTableNames(TableNamespace& tables, std::span<const TableNameChange> changes);
+
+// Stage the `after` tree in the member at `root` and describe its difference
+// from `before`. The version floor covers every table that gives up its name.
+// `catalog` is the encoded catalog entry which commits with the tables.
+[[nodiscard]] std::vector<std::uint8_t> PrepareManagedTableEntry(const std::filesystem::path& root,
+    const std::filesystem::path& before, const std::filesystem::path& after, std::uint64_t version_floor,
+    std::span<const std::uint8_t> catalog);
+[[nodiscard]] std::vector<std::uint8_t> EncodeManagedTableEntry(const ManagedTableChange& change,
+    std::span<const std::uint8_t> catalog);
+[[nodiscard]] std::optional<ManagedTableChange> DecodeManagedTables(const DirectoryLogEntry& entry,
     std::span<const std::uint8_t>& catalog);
 
 struct ReceivedSnapshot {
     DirectoryLogSnapshot boundary{};
-    std::vector<std::uint8_t> tables{};
+    ReplicationTree tree{};
+    std::uint64_t version_floor = 0U;
+    TableNamespace tables{};
+    // Present only when the boundary is an election record, which names both
+    // files by digest. Other boundary entries carry their after-images.
+    std::vector<std::uint8_t> users{};
+    std::vector<std::uint8_t> catalog{};
 };
 
+// The caller holds publication admission for the cut that `boundary` ends.
 [[nodiscard]] std::vector<std::uint8_t> EncodeReplicationSnapshot(const std::filesystem::path& root,
-    const ReplicationMembership& membership, const ReplicationLogFetchView& view);
+    const ReplicationMembership& membership, const DirectoryLogSnapshot& boundary,
+    const ReplicationInventoryTables& tables);
 [[nodiscard]] ReceivedSnapshot DecodeReplicationSnapshot(const std::vector<std::uint8_t>& bytes,
     const ReplicationMembership& membership, DirectoryLogPosition expected);
 
 // One receiver stages at a time. Managed stores are read-only, so staging can
-// run while they serve. `recheck` runs just before the guard rename and leaves
-// the caller with exclusive publication admission and closed table stores. An
-// install that has passed that rename must finish before opening stores.
-void StageReplicationTables(const std::filesystem::path& root, const DataDirManifest& manifest,
-    std::span<const std::uint8_t> image);
+// run while they serve. Checks the staged tree against the names it must
+// hold and against the tables it replaces.
+void CheckStagedTables(const std::filesystem::path& root, const DataDirManifest& manifest,
+    const ReplicationTree& tree, const TableNamespace& expected, std::uint64_t version_floor);
+
+struct ReplicationCut {
+    ReplicationTree tree{};
+    std::uint64_t version_floor = 0U;
+    std::span<const std::uint8_t> users{};
+    std::span<const std::uint8_t> catalog{};
+};
+// `recheck` runs just before the guard rename and leaves the caller with
+// exclusive publication admission and closed table stores. An install that has
+// passed that rename must finish before opening stores.
 void PublishReplicationCut(const std::filesystem::path& root, const DataDirManifest& manifest,
-    ReplicationDirectoryLog& log, const DirectoryLogSnapshot* received,
-    std::span<const std::uint8_t> users, const std::vector<std::uint8_t>& catalog,
+    ReplicationDirectoryLog& log, const DirectoryLogSnapshot* received, const ReplicationCut& cut,
     const std::function<void()>& recheck);
 // Switch only the log and its applied proof to a base from the elected
 // leader. The catalog and tables must already match the base entry.

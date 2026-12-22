@@ -40,6 +40,7 @@
 #include "replication_genesis.hpp"
 #include "replication_log_segments.hpp"
 #include "replication_transfer.hpp"
+#include "replication_tree.hpp"
 #include "replication_writes.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
@@ -550,6 +551,11 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     }
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
     CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
+    // Only a member that can still receive tables keeps staged files.
+    const bool receives = startup_fetch ||
+        (manifest.replication_term_vote && manifest.replication_term_vote->participating);
+    PruneManagedTables(root, *log, std::nullopt, receives);
+    if (!receives) DiscardUnfinishedReplicationTree(root);
     const bool distinct = HasDistinctReplicationEndpoints(*selected);
     if (startup_fetch) {
         if (!distinct) Bad("catch-up requires distinct peer endpoints");
@@ -726,18 +732,34 @@ struct ReplicationSnapshotStream {
 
 std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
     std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const {
-    if (!fetch_view || !membership || fetch_view->base.index == 0U || log_term != fetch_view->committed().term ||
-        index > fetch_view->committed().index)
+    // A log view serves pinned receivers of a compacted log. During an
+    // election only the serving leader supplies its last committed record.
+    const auto elected = election ? election->CommittedCut() : std::nullopt;
+    DirectoryLogPosition committed;
+    if (elected) committed = elected->entry.position;
+    else if (!election && fetch_view && fetch_view->base.index != 0U) committed = fetch_view->committed();
+    if (!membership || !inventory || !committed.index || log_term != committed.term || index > committed.index)
         return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
             {{"reason", "replication_fenced"}});
-    const auto committed = fetch_view->committed();
     if (offset == 0U) {
         stream.reset();
-        auto cut = std::make_shared<ReplicationSnapshotStream>();
-        cut->position = committed;
-        cut->bytes = EncodeReplicationSnapshot(root, *membership, *fetch_view);
-        cut->digest = crypto::Sha256Of(cut->bytes);
-        stream = std::move(cut);
+        std::lock_guard lock(mutex_);
+        // Peers that ask for one cut share its bytes.
+        stream = snapshot_.lock();
+        if (!stream || stream->position != committed) {
+            auto cut = std::make_shared<ReplicationSnapshotStream>();
+            cut->position = committed;
+            const auto encode = [&](const DirectoryLogSnapshot& boundary) {
+                cut->bytes = EncodeReplicationSnapshot(root, *membership, boundary, inventory->tables());
+            };
+            if (elected) encode(*elected);
+            else if (fetch_view->entries.empty()) encode(fetch_view->snapshot);
+            else encode({.entry = fetch_view->entries.back(),
+                .preceding_prefix = fetch_view->prefixes[fetch_view->entries.size() - 1U]});
+            cut->digest = crypto::Sha256Of(cut->bytes);
+            stream = std::move(cut);
+            snapshot_ = stream;
+        }
     }
     if (!stream || stream->position.term != log_term || index > stream->position.index || offset >= stream->bytes.size())
         return Protocol::Error("INVALID_ARGUMENT", "invalid snapshot offset", {{"reason", "replication_offset"}});
@@ -763,6 +785,40 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
     Protocol::AppendBulk(reply, "data");
     Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->bytes.data() + start), size});
     if (start + size == stream->bytes.size()) stream.reset();
+    return reply;
+}
+
+std::string ReplicationGroup::FetchTree(const std::filesystem::path& root, std::string_view digest,
+    std::optional<std::uint64_t> record, std::uint64_t offset, std::uint64_t limit) const {
+    if (!inventory || (!fetch_view && !election))
+        return Protocol::Error("INVALID_ARGUMENT", "table fetch is fenced", {{"reason", "replication_fenced"}});
+    const auto committed = election ? election->Status().committed : fetch_view->committed();
+    const auto& records = inventory->tables().records;
+    const bool served = digest == ReplicationDigestHex(records.tree.digest);
+    std::vector<std::uint8_t> data;
+    if (served) {
+        const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(limit, kReplicationPieceBytes));
+        data = record ? ReadTreeContent(records, root / "tables", *record, offset, size)
+            : ReadTreeRecords(records, offset, size);
+    }
+    std::string reply;
+    reply.reserve(512U + data.size());
+    const auto number = [&](std::string_view key, std::uint64_t value) {
+        Protocol::AppendBulk(reply, key);
+        Protocol::AppendInteger(reply, value);
+    };
+    Protocol::AppendMapHeader(reply, served ? 6U : 3U);
+    Protocol::AppendBulk(reply, "state");
+    Protocol::AppendBulk(reply, served ? "tree" : "no_tree");
+    number("commit_term", committed.term);
+    number("commit_index", committed.index);
+    if (!served) return reply;
+    number("offset", offset);
+    const auto checksum = crypto::Sha256Of(data);
+    Protocol::AppendBulk(reply, "sha256");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(checksum.data()), checksum.size()});
+    Protocol::AppendBulk(reply, "data");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(data.data()), data.size()});
     return reply;
 }
 

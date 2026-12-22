@@ -1,6 +1,7 @@
 #include "replication_transfer.hpp"
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -72,7 +73,9 @@ void CheckCompaction(const ChunkReplyMap& reply, DirectoryLogPosition preceding,
         Refuse("invalid compacted base");
 }
 
-ReceivedSnapshot FetchSnapshot(const ReplicationMembership& membership, const ReplicationQuery& query,
+}  // namespace
+
+ReceivedSnapshot ReceiveReplicationSnapshot(const ReplicationMembership& membership, const ReplicationQuery& query,
     std::uint64_t term, std::uint64_t& observed) {
     const auto statement = "REPLICATION FETCH SNAPSHOT " + std::to_string(term) + " " +
         std::to_string(observed) + " OFFSET ";
@@ -104,6 +107,42 @@ ReceivedSnapshot FetchSnapshot(const ReplicationMembership& membership, const Re
     return DecodeReplicationSnapshot(bytes, membership, position);
 }
 
+void StageTreeFromPeer(const std::filesystem::path& root, const ReplicationQuery& query,
+    const ReplicationTree& tree, const TableNamespace& names,
+    const std::function<void(const ChunkReplyMap&)>& authority) {
+    const auto base = "REPLICATION FETCH TREE '" + ReplicationDigestHex(tree.digest) + "'";
+    const auto fetch = [&](const std::string& statement, std::uint64_t offset, std::size_t limit) {
+        const auto reply = query(statement + " OFFSET " + std::to_string(offset) + " LIMIT " + std::to_string(limit));
+        if (authority) authority(reply);
+        const auto& state = Field(reply, "state");
+        if (state == "no_tree") throw ReplacedReplicationTree();
+        const auto data = crypto::Bytes(Field(reply, "data"));
+        if (state != "tree" || Number(reply, "offset") != offset || data.size() != limit)
+            Refuse("invalid table piece");
+        if (!std::ranges::equal(crypto::Bytes(Field(reply, "sha256")), crypto::Sha256Of(data)))
+            Refuse("table piece checksum mismatch");
+        return std::vector<std::uint8_t>(data.begin(), data.end());
+    };
+    const ReplicationTreeSource source{
+        .records = [&](std::uint64_t offset, std::size_t limit) { return fetch(base, offset, limit); },
+        .content = [&](std::uint64_t position, std::uint64_t offset, std::size_t limit) {
+            return fetch(base + " FILE " + std::to_string(position), offset, limit);
+        }};
+    std::map<StoreId, std::string> local;
+    for (const auto& [name, epoch] : ReadTableNamespace(root / "tables")) local.emplace(epoch, name);
+    StageReplicationTree(root, tree, source, [&](std::string_view name) -> std::filesystem::path {
+        name.remove_prefix(kReplicationTreePrefix.size());
+        const auto slash = name.find('/');
+        const auto table = names.find(name.substr(0U, slash));
+        if (slash == std::string_view::npos || table == names.end()) return {};
+        const auto held = local.find(table->second);
+        if (held == local.end()) return {};
+        return root / "tables" / held->second / std::filesystem::path(name.substr(slash + 1U));
+    });
+}
+
+namespace {
+
 class CompactedDuringInstall final : public std::runtime_error {
   public:
     CompactedDuringInstall() : std::runtime_error("source compacted beyond the staged snapshot") {}
@@ -111,14 +150,21 @@ class CompactedDuringInstall final : public std::runtime_error {
 
 void InstallFromPeer(const std::filesystem::path& root, const DataDirManifest& manifest,
     ReplicationDirectoryLog& log, ReplicationTransfer& transfer, const std::function<void()>& admit) {
-    if (!transfer.entries.empty() || !transfer.confirm ||
+    if (!transfer.confirm ||
         transfer.snapshot->boundary.entry.position.term != transfer.term) Refuse("invalid snapshot authority");
+    const auto authority = [&](const ChunkReplyMap& reply) {
+        transfer.observed = CheckEnd(reply, transfer.term, transfer.observed);
+    };
+    const ReplicationTreeStager stage = [&](const ReplicationTree& tree, const TableNamespace& names) {
+        PruneManagedTables(root, log, tree.digest, /*reuse=*/true);
+        StageTreeFromPeer(root, transfer.confirm, tree, names, authority);
+    };
     for (;;) {
         const auto& boundary = transfer.snapshot->boundary;
         const auto position = boundary.entry.position;
         const auto proof = ExtendDirectoryLogPrefix(boundary.preceding_prefix, boundary.entry);
         try {
-            InstallManagedSnapshot(root, manifest, log, *transfer.snapshot, [&] {
+            InstallManagedSnapshot(root, manifest, log, *transfer.snapshot, stage, [&] {
                 const auto result = transfer.confirm(Fetch(position, 0U));
                 transfer.observed = CheckEnd(result, position.term, transfer.observed);
                 if (Field(result, "state") == "snapshot_required") {
@@ -131,44 +177,47 @@ void InstallFromPeer(const std::filesystem::path& root, const DataDirManifest& m
             return;
         } catch (const CompactedDuringInstall&) {
             // Only a strictly newer base permits replacing the unpublished
-            // candidate. The same authenticated connection and deadline apply.
-            transfer.snapshot.reset();
-            transfer.snapshot = FetchSnapshot(manifest.replication_membership.value(), transfer.confirm,
-                transfer.term, transfer.observed);
+            // candidate, from the same authenticated source.
+        } catch (const ReplacedReplicationTree&) {
+            // A source changes its tables only by committing beyond the cut.
+            if (transfer.observed <= position.index) throw;
         }
+        transfer.snapshot.reset();
+        transfer.snapshot = ReceiveReplicationSnapshot(manifest.replication_membership.value(), transfer.confirm,
+            transfer.term, transfer.observed);
+        if (transfer.snapshot->boundary.entry.position.index <= position.index)
+            Refuse("source replaced its snapshot without a newer cut");
     }
 }
 
-}  // namespace
-
-ReplicationTransfer ReceiveReplicationTransfer(const ReplicationMembership& membership,
-    const ReplicationDirectoryLog& log, std::uint64_t term, ReplicationQuery query) {
-    if (!term || term < log.last().term) Refuse("source term is older than the local log");
-    if (log.applied() != log.committed()) Refuse("local committed history requires replay");
-    auto preceding = log.applied_position();
-    auto prefix = log.applied_prefix();
-    ReplicationTransfer batch{.previous = preceding, .prefix = prefix, .term = term};
+// Extend a batch through the source's committed end as first observed here.
+void ExtendTransfer(const ReplicationMembership& membership, ReplicationTransfer& batch) {
+    auto preceding = batch.previous;
+    auto prefix = batch.prefix;
     std::size_t payload_bytes = 0U;
+    for (const auto& entry : batch.entries) {
+        preceding = entry.position;
+        prefix = ExtendDirectoryLogPrefix(prefix, entry);
+        payload_bytes += entry.payload.size();
+    }
+    const auto term = batch.term;
     auto& observed = batch.observed;
+    const auto& query = batch.confirm;
     std::optional<std::uint64_t> target;
     const auto snapshot = [&](const ChunkReplyMap& reply) {
         CheckCompaction(reply, preceding, term, observed);
         batch.entries.clear();
-        batch.snapshot = FetchSnapshot(membership, query, term, observed);
-        batch.confirm = std::move(query);
+        batch.snapshot = ReceiveReplicationSnapshot(membership, query, term, observed);
     };
     for (;;) {
         auto reply = query(Fetch(preceding, 0U));
         observed = CheckEnd(reply, term, observed);
-        if (Field(reply, "state") == "snapshot_required") {
-            snapshot(reply);
-            return batch;
-        }
+        if (Field(reply, "state") == "snapshot_required") return snapshot(reply);
         CheckPrefix(reply, preceding, prefix);
         if (!target) target = observed;
         if (preceding.index == *target) {
             if (preceding.term != term) Refuse("invalid caught-up position");
-            return batch;
+            return;
         }
         if (preceding.index > *target || *target - preceding.index > kReplicationLogMaxEntries ||
             batch.entries.size() == kReplicationLogMaxEntries)
@@ -188,10 +237,7 @@ ReplicationTransfer ReceiveReplicationTransfer(const ReplicationMembership& memb
             if (entry.payload.size() == size) break;
             reply = query(Fetch(preceding, entry.payload.size()));
             observed = CheckEnd(reply, term, observed);
-            if (Field(reply, "state") == "snapshot_required") {
-                snapshot(reply);
-                return batch;
-            }
+            if (Field(reply, "state") == "snapshot_required") return snapshot(reply);
             CheckPrefix(reply, preceding, prefix);
         }
         preceding = entry.position;
@@ -201,24 +247,65 @@ ReplicationTransfer ReceiveReplicationTransfer(const ReplicationMembership& memb
     }
 }
 
+// Check the suffix and stage its last table tree. The source can commit
+// another table change meanwhile. The batch then grows through that change.
+void PrepareSuffix(const std::filesystem::path& root, const DataDirManifest& manifest,
+    const ReplicationDirectoryLog& log, ReplicationTransfer& transfer) {
+    const auto authority = [&](const ChunkReplyMap& reply) {
+        transfer.observed = CheckEnd(reply, transfer.term, transfer.observed);
+    };
+    ReplicationTreeStager stage;
+    if (transfer.confirm)
+        stage = [&](const ReplicationTree& tree, const TableNamespace& names) {
+            PruneManagedTables(root, log, tree.digest, /*reuse=*/true);
+            StageTreeFromPeer(root, transfer.confirm, tree, names, authority);
+        };
+    while (!transfer.snapshot) {
+        if (transfer.entries.back().position.term != transfer.term)
+            Refuse("source committed term differs from the pinned term");
+        try {
+            ValidateManagedCatalogAppend(root, manifest, log, transfer.entries, stage);
+            return;
+        } catch (const ReplacedReplicationTree&) {
+            const auto count = transfer.entries.size();
+            ExtendTransfer(manifest.replication_membership.value(), transfer);
+            if (!transfer.snapshot && transfer.entries.size() == count) throw;
+        }
+    }
+}
+
+}  // namespace
+
+ReplicationTransfer ReceiveReplicationTransfer(const ReplicationMembership& membership,
+    const ReplicationDirectoryLog& log, std::uint64_t term, ReplicationQuery query) {
+    if (!term || term < log.last().term) Refuse("source term is older than the local log");
+    if (log.applied() != log.committed()) Refuse("local committed history requires replay");
+    ReplicationTransfer batch{.previous = log.applied_position(), .prefix = log.applied_prefix(), .term = term,
+        .confirm = std::move(query)};
+    ExtendTransfer(membership, batch);
+    return batch;
+}
+
 std::shared_ptr<const ReplicationGenesis> ApplyReplicationTransfer(const std::filesystem::path& root,
     const DataDirManifest& manifest, ReplicationDirectoryLog& log, ReplicationTransfer& transfer,
     const std::function<void()>& admit) {
     if (transfer.previous != log.applied_position() || transfer.prefix != log.applied_prefix() ||
         log.applied() != log.committed() || !transfer.term || transfer.term < log.last().term)
         Refuse("local term or cut changed during transfer");
+    if (!transfer.snapshot && !transfer.entries.empty()) PrepareSuffix(root, manifest, log, transfer);
     if (transfer.snapshot) {
         InstallFromPeer(root, manifest, log, transfer, admit);
     } else if (!transfer.entries.empty()) {
         const auto position = transfer.entries.back().position;
-        if (position.term != transfer.term) Refuse("source committed term differs from the pinned term");
-        ValidateManagedCatalogAppend(root, manifest, transfer.entries);
         if (admit) admit();
         if (log.Append(transfer.previous, transfer.entries, position.index) != position)
             Refuse("catch-up no longer matches the local applied cut");
         transfer.entries.clear();
     }
-    return ReplayManagedCatalog(root, manifest, log);
+    auto inventory = ReplayManagedCatalog(root, manifest, log, /*tables_checked=*/true);
+    PruneManagedTables(root, log);
+    DiscardUnfinishedReplicationTree(root);
+    return inventory;
 }
 
 }  // namespace chunkdb

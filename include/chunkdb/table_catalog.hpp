@@ -43,6 +43,10 @@ struct ReplicationWriteOptions;
 class ReplicationDirectoryLog;
 struct ReplicationMembership;
 struct ReplicationTransfer;
+struct ReplicationTree;
+struct ElectionDirectory;
+struct ReceivedSnapshot;
+class ReplicationGenesis;
 using ReplicationFetch = std::function<ReplicationTransfer(
     const ReplicationMembership&, const ReplicationDirectoryLog&)>;
 struct DirectoryLogEntry;
@@ -755,6 +759,11 @@ class TableCatalog {
     // under exclusive admission. A failure before that leaves the member
     // serving. A later one fences statements until a restart recovers the cut.
     void CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users);
+    // The same two phases for a complete directory from the elected leader,
+    // while this member takes part in the election.
+    void InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
+        const std::function<void(const ReplicationTree&, const std::map<std::string, StoreId, std::less<>>&)>& stage,
+        UserRegistry& users);
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -956,6 +965,9 @@ class TableCatalog {
     std::unique_ptr<ReplicationGroup> replication_group_{};
     // Raises the data directory's version floor (chunkdb.manifest) durably.
     void RaiseVersionFloor(std::uint64_t floor);
+    // Both need exclusive publication and table admission, or startup.
+    void CloseReplicatedTables();
+    void SetReplicatedInventory(std::shared_ptr<const ReplicationGenesis> inventory);
     // Records the version floor as the name floor of the ordinary table in `dir`
     // (ChunkStore::ReportedVersion) durably, when it is higher, before the
     // table takes a name another table may have held. On failure, uncertain
