@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -70,9 +72,34 @@ class SharedDurabilityRecovery {
 
   private:
     friend class SharedDurabilityLog;
-    [[nodiscard]] std::uint64_t Recover(bool keep_padding);
+    friend class SharedDurabilitySettlement;
+    // `removed` names a chunk whose files the caller takes out of the table.
+    // It and other chunks may then have a damaged native WAL that no redo
+    // needs; those WALs stay as they are.
+    [[nodiscard]] std::uint64_t Recover(bool keep_padding, const ChunkCoord* removed = nullptr);
     struct State;
     std::unique_ptr<State> state_;
+};
+
+// Empties the log of a stopped table for an offline tool that takes one
+// chunk's native files away. The caller holds the exclusive writer lock.
+class SharedDurabilitySettlement {
+  public:
+    // Brings every native WAL up to the log, as a writer start does. Throws
+    // when the log holds writes of `removed` that its WAL cannot take.
+    // `snapshot` is the table's persisted snapshot generation.
+    SharedDurabilitySettlement(const std::filesystem::path& table, const Geometry& geometry, const StoreId& epoch,
+        FeatureFlags features, std::uint64_t snapshot, const ChunkCoord& removed);
+    // Certifies the native files and retires all redo, before the chunk's
+    // files go: redo left behind would bring the chunk back or refuse to
+    // open. `issued_revision` is at or above every revision the table issued.
+    void Publish(std::uint64_t issued_revision);
+
+  private:
+    const StoreId epoch_;
+    const std::uint8_t dims_;
+    std::optional<SharedDurabilityRecovery> recovery_;
+    std::uint64_t end_ = 0U;
 };
 
 class SharedDurabilityLog {
@@ -114,6 +141,7 @@ class SharedDurabilityLog {
     };
 
     void Submit(Request& request);
+    void WakePending() noexcept;
     [[nodiscard]] bool WriteGroup(Request* first, std::chrono::steady_clock::time_point detached_at);
     void PublishSettled(std::uint64_t end, std::uint64_t revision, std::uint64_t snapshot);
     void RemoveRetiredSegments(bool sync_cut);
@@ -146,7 +174,12 @@ class SharedDurabilityLog {
     bool recovery_needs_publication_ = true;
 
     std::mutex mutex_;
-    std::condition_variable completed_;
+    // The detached group and the pending list have separate waiters. Flip
+    // on detach. A completed request never waits again, even if the next
+    // group finishes before it reacquires mutex_.
+    std::array<std::condition_variable, 2> groups_;
+    std::size_t pending_group_ = 0U;
+    std::condition_variable rotation_;
     Request* pending_ = nullptr;
     Request** pending_end_ = &pending_;
     bool leader_active_ = false;
@@ -166,6 +199,8 @@ struct SharedDurabilityLogTestHook {
     virtual void BeforeReadOnlyCertificate() {}
     virtual void RecoveryWal(const ChunkCoord&) {}
     virtual void BeforeSuccessorPadding() {}
+    // RotationWaiting runs with the queue lock held.
+    virtual void RotationWaiting() noexcept {}
     virtual std::uint64_t SegmentTargetBytes(std::uint64_t target) const noexcept { return target; }
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;

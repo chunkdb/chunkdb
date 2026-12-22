@@ -72,6 +72,8 @@ struct ReplicationPush {
     std::uint64_t commit_time_ms = 0U;
     std::optional<std::string> user;
     std::uint64_t schema_version = 0U;
+    // The commit's write tag.
+    std::optional<std::string> tag{};
     std::vector<ReplicatedChunk> chunks;
     // The source transaction of a cross-table commit; null for another one.
     std::shared_ptr<const CommitTxn> txn{};

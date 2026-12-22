@@ -112,6 +112,15 @@ class TableFencedError : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// A commit of several tables or with an ID left its directory decision
+// unsettled, so the directory takes no further one until a writer restart.
+class TransactionRecoveryRequiredError : public std::runtime_error {
+  public:
+    TransactionRecoveryRequiredError()
+        : std::runtime_error("an earlier commit of several tables or with an ID has an unknown outcome; restart the "
+              "server to settle it before another such commit") {}
+};
+
 class IndexDdlCommittedError : public std::runtime_error {
   public:
     IndexDdlCommittedError()
@@ -134,7 +143,8 @@ struct CatalogConfig {
 
     // Defaults the server offers for new tables. Existing tables keep their stored
     // options; a field named in default_option_fields must equal every
-    // existing table's stored value, or the catalog refuses to open.
+    // existing table's stored value, or the catalog refuses to open. A relaxed
+    // durability mode is the exception: it accepts every stored mode.
     TableOptions default_options;
     std::uint32_t default_option_fields = 0;
 
@@ -280,6 +290,13 @@ class TableArgumentError : public std::invalid_argument {
     [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
   private:
     std::string reason_;
+};
+
+// RESTORE TABLE found the backup incomplete, damaged or of an unsupported
+// format before it published anything. what() can name files on the server.
+class InvalidBackupError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
 };
 
 // RESTORE TABLE (docs/design/RESTORE_TABLE.md).

@@ -129,7 +129,7 @@ void TestLengthsChecksumsAndDevelopmentRefusal() {
             Reject([&] { parse(extra); }, "length");
             auto earlier = bytes; At(&earlier, 8, 1, 2);
             earlier.resize(10); // No old header/directory is consumed or allocated.
-            Reject([&] { parse(earlier); }, "created by an earlier development build of 2.0; recreate it");
+            Reject([&] { parse(earlier); }, "written in an earlier format that this build does not read; recreate it");
             for (const auto version : {0U, 3U, 65535U}) {
                 auto unknown = bytes; At(&unknown, 8, version, 2); Checksum(&unknown);
                 Reject([&] { parse(unknown); }, "unsupported");

@@ -179,5 +179,5 @@
 - Use checked extensible images/WALs, immutable table geometry and persisted equality versions; refuse unsupported layouts rather than converting them in place.
 - Preserve durable state across WAL/checkpoint replacement, barriers, rollback and recovery; report ambiguous decisions explicitly and fence affected stores/catalogs until restart.
 
-Earlier released notes and superseded development entries are retained as [history](docs/releases/CHANGELOG_HISTORY.md).
+Earlier released notes and superseded development entries are retained as [history](docs/history/CHANGELOG_HISTORY.md).
 The current [protocol](docs/PROTOCOL.md), [storage](docs/STORAGE_FORMAT.md) and [compatibility policy](docs/COMPATIBILITY.md) define the 2.0 surface.

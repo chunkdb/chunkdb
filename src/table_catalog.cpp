@@ -15,6 +15,7 @@
 
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
+#include "wait_test_hook.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "file_permissions.hpp"
 #include "change_feed.hpp"
@@ -1041,7 +1042,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     const auto found = slot_claims_.find(std::string(name));
     if (!replacement->valid.load(std::memory_order_acquire) || !old->valid.load(std::memory_order_acquire) ||
         found == slot_claims_.end())
-        throw FeedSlotLostError("feed slot was removed during takeover");
+        throw FeedSlotLostError("feed slot was removed during takeover", "slot_dropped");
     auto slot = FeedSlotPartitionView(validate(*store), replacement->partitions);
     old->valid.store(false, std::memory_order_release);
     std::erase_if(found->second, [&](const auto& claim) { return claim.lock() == old; });
@@ -1054,7 +1055,7 @@ std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>
     const std::function<void(std::string_view)>& authorize_owner) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
 
@@ -1069,14 +1070,14 @@ FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotCl
         return Acquire();
     }();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     return lease->store().feed_slots_->GetStatus(claim->name, claim->partitions);
 }
 
 FeedSlot Table::ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& slots = *lease->store().feed_slots_;
     if (auto* hook = slots.hook_.load(std::memory_order_acquire))
         hook->Run(FeedSlotTestHook::Point::kAfterMemberClaim, 0U);
@@ -1089,7 +1090,7 @@ FeedSlot Table::ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& clai
 void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& store = lease->store();
     (void)store.feed_slots_->GetStatus(claim->name);
     store.feed_slots_->Sync(feed_->CompletedWatermark());
@@ -1104,21 +1105,21 @@ FeedArchiveReader Table::ReadFeedArchiveForSlot(std::string_view name, FeedPosit
 void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions);
 }
 
 bool Table::TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     return lease->store().feed_slots_->TryStageAck(claim->name, position, claim->partitions);
 }
 
 void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& slots = *lease->store().feed_slots_;
     if (slots.PersistMemberAck(claim->name, position, claim->partitions)) {
         // The records already cover this ACK. A later archive-cleanup
@@ -1131,7 +1132,7 @@ void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim,
 void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force) {
     auto lease = Acquire();
     if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
-    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed");
+    if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& slots = *lease->store().feed_slots_;
     (void)slots.GetStatus(claim->name);
     if (slots.FlushAcks(force) == FeedSlots::AckFlush::kPublished) slots.Retain();
@@ -1233,6 +1234,9 @@ std::optional<Table::Lease> Table::Acquire() {
         if (state == State::kFailed || feed_cleanup_failed_.load(std::memory_order_acquire))
             throw FeedRecoveryRequiredError();
         std::unique_lock lock(mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+        if (state_.load(std::memory_order_seq_cst) == State::kBusy) WaitTestHook::Notify(WaitTestHook::Point::kTableBusy);
+#endif
         const bool ready = cv_.wait(lock, StatementStopToken(), [this]() {
             return state_.load(std::memory_order_seq_cst) != State::kBusy || feed_cleanup_failed_.load(std::memory_order_acquire);
         });
@@ -1365,6 +1369,9 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
     if (cancelled.stop_possible()) cv_.notify_all();
     bool drained;
     try {
+#ifdef CHUNKDB_FAILPOINTS
+        if (active_leases_.load(std::memory_order_seq_cst) != 0) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
+#endif
         drained = cv_.wait(lock, cancelled, [this]() { return active_leases_.load(std::memory_order_seq_cst) == 0; });
     } catch (const std::exception&) {
         state_.store(feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen, std::memory_order_seq_cst);
@@ -2355,8 +2362,11 @@ std::string TableCatalog::OptionFlagMismatches(
                    stored_value + ")";
         }
     };
-    check(kOptionFieldDurabilityMode, "--durability", DurabilityModeName(given.durability_mode),
-          DurabilityModeName(stored.durability_mode));
+    // Relaxed asks for no guarantee, so every stored mode meets it. A synced
+    // mode must not open a table that gives less than the flag promises.
+    if (given.durability_mode != DurabilityMode::kRelaxed)
+        check(kOptionFieldDurabilityMode, "--durability", DurabilityModeName(given.durability_mode),
+              DurabilityModeName(stored.durability_mode));
     check(kOptionFieldCheckpointUpdates, "--checkpoint-updates",
           std::to_string(given.checkpoint_update_interval),
           std::to_string(stored.checkpoint_update_interval));
@@ -3343,6 +3353,8 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
     if (table->index_build_) {
         if (if_not_exists && table->index_build_->definition.name == name && !table->index_build_->stop.stop_requested())
             return;
+        // A server runs every CREATE INDEX on one worker, so only a direct
+        // caller of the catalog can start a second build.
         throw TableArgumentError("index_build_in_progress", "another index build is active on table '" + info.name + "'");
     }
     const auto directory = ReadDataDirManifest(config_.data_dir);
@@ -4273,7 +4285,7 @@ bool TableCatalog::EnableFeature(std::string_view name) {
             "feature activation completion failed; restart the server to recover"));
         for (auto& participant : participants) participant.table->FailFeed(fenced);
         throw WriteOutcomeUnknownError("feature activation may be applied: " + std::string(error.what()),
-            WriteOutcomeUnknownError::Stage::kFeatureActivation);
+            WriteOutcomeUnknownError::Stage::kFeatureActivation, /*restart_required=*/true);
     }
     return true;
 }

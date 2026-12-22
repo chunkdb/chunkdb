@@ -1,9 +1,11 @@
 #include "block_selection.hpp"
 
 #include <array>
+#include <cstring>
 #include <stdexcept>
 
 #include "chunk_store_internal.hpp"
+#include "chunk_vars_storage.hpp"
 #include "statement_control.hpp"
 
 namespace chunkdb {
@@ -76,13 +78,29 @@ std::size_t ClipToBox(const Geometry& geometry, const BlockBox& box, const Chunk
     return kept;
 }
 
+void detail::ChunkVarsStorageAccess::KeepPresent(ChunkVars& vars, std::span<const std::uint8_t> presence) noexcept {
+    std::size_t kept = 0U;
+    std::size_t bytes = 0U;
+    for (const auto offset : vars.offsets_) {
+        if (!BlockPresent(presence, vars.KeyAt(offset).block_index)) continue;
+        const auto length = vars.EntryBytesAt(offset);
+        // A kept entry may be longer than the gap in front of it. Neither
+        // destination reaches past the current entry into unread storage.
+        if (bytes != offset) {
+            std::memmove(vars.data_.data() + bytes, vars.data_.data() + offset, length);
+            vars.offsets_[kept] = static_cast<std::uint32_t>(bytes);
+        }
+        ++kept;
+        bytes += length;
+    }
+    vars.offsets_.resize(kept);
+    vars.data_.resize(bytes);
+}
+
 void DropAbsentBlocks(const Geometry& geometry, const std::vector<std::uint8_t>& presence,
     std::vector<std::uint8_t>* payload, ChunkVars* vars) {
     CanonicalizeAbsentBlocks(geometry, presence, payload);
-    std::vector<VarKey> absent;
-    for (const auto value : *vars)
-        if (!BlockPresent(presence, value.key.block_index)) absent.push_back(value.key);
-    for (const auto& key : absent) (void)vars->Remove(key);
+    detail::ChunkVarsStorageAccess::KeepPresent(*vars, presence);
 }
 
 }  // namespace chunkdb

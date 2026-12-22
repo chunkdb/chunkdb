@@ -5,6 +5,7 @@
 #include "eviction.hpp"
 #include "feature_flags.hpp"
 #include "process_lock.hpp"
+#include "wait_test_hook.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
 #include "wal_writer.hpp"
@@ -239,6 +240,9 @@ class SnapshotWriterLease {
                 Close();
                 throw std::system_error(error, std::generic_category(), "lock snapshot writer lease");
             }
+#endif
+#ifdef CHUNKDB_FAILPOINTS
+            WaitTestHook::Notify(WaitTestHook::Point::kWriterProbe);
 #endif
             const auto waited = std::chrono::steady_clock::now() - started;
             if (waited >= kLimit) {

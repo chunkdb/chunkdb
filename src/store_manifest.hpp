@@ -22,7 +22,7 @@ namespace chunkdb {
 class EarlierDevelopmentFormatError : public std::runtime_error {
   public:
     EarlierDevelopmentFormatError()
-        : std::runtime_error("created by an earlier development build; recreate the data directory") {}
+        : std::runtime_error("written in an earlier format that this build does not read; recreate the data directory") {}
 };
 
 // `table.manifest` records what a table directory (a store) is: its feature

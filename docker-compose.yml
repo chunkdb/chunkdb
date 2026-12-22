@@ -7,6 +7,9 @@ services:
       target: runtime
       args:
         CHUNKDB_WITH_TLS: "ON"
+    # The server refuses a volume whose last writer had another host name, and
+    # a recreated container gets a new one unless it is fixed.
+    hostname: chunkdb
     # Published on loopback only. Exposing the database to other hosts must be an
     # explicit operator decision: change this to "0.0.0.0:4242:4242" (and prefer
     # building with CHUNKDB_WITH_TLS=ON so data does not travel in cleartext).
@@ -17,7 +20,9 @@ services:
     environment:
       CHUNKDB_ADMIN_USER: ${CHUNKDB_ADMIN_USER:-}
       CHUNKDB_ADMIN_PASSWORD: ${CHUNKDB_ADMIN_PASSWORD:-}
-      CHUNKDB_DURABILITY: ${CHUNKDB_DURABILITY:-relaxed}
+      # Set only to change the default of new tables. fsync-wal and
+      # fsync-checkpoint must then match every existing table.
+      CHUNKDB_DURABILITY: ${CHUNKDB_DURABILITY:-}
       CHUNKDB_WORKERS: ${CHUNKDB_WORKERS:-4}
       CHUNKDB_DATA_DIR: ${CHUNKDB_DATA_DIR:-/var/lib/chunkdb/data}
       CHUNKDB_NOFILE_SOFT: ${CHUNKDB_NOFILE_SOFT:-65536}
@@ -33,8 +38,6 @@ services:
       - "${CHUNKDB_DATA_DIR:-/var/lib/chunkdb/data}"
       - "--backup-dir"
       - "/var/lib/chunkdb/backups"
-      - "--durability"
-      - "${CHUNKDB_DURABILITY:-relaxed}"
       - "--workers"
       - "${CHUNKDB_WORKERS:-4}"
     restart: unless-stopped

@@ -97,7 +97,7 @@ class FeedSlotNotFoundError : public std::runtime_error {
 
 class FeedSlotLostError : public std::runtime_error {
   public:
-    explicit FeedSlotLostError(const std::string& message, std::string reason = "retention_limit")
+    FeedSlotLostError(const std::string& message, std::string reason)
         : std::runtime_error(message), reason_(std::move(reason)) {}
     [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
   private:

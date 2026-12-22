@@ -89,8 +89,8 @@ The `slot_filters` feature advertises filters on slots, `slot_takeover` advertis
 
 SLOT_BUSY also reports [member group conflicts](slot-members.md). SLOT_LOST identifies unavailable retained history, a dropped projected column or a slot removed during a watch.
 
-`schema_filter` identifies a lost stable-ID projection, and `retention_limit` identifies retained-history overflow.
-SLOT_LOST reports these values in `reason` when opening a watch or in `slot_reason` when ending an open watch. `slot_reason` does not identify a slot dropped during its watch. Check SHOW SLOTS for that case.
+`schema_filter` identifies a lost stable-ID projection, `retention_limit` identifies retained-history overflow, and `slot_dropped` a slot that was dropped while a watch opened or held it.
+SLOT_LOST reports these values in `reason` when opening a watch or in `slot_reason` when ending an open watch.
 SHOW SLOTS adds `lost_reason` (null while healthy), a `filters` map, and `owner` (shown to that user and to MANAGES USERS; null otherwise or for a slot without a recorded owner).
 
 ## Slot filter map

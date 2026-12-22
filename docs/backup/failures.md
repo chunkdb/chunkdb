@@ -19,6 +19,7 @@ Stopping the server aborts an unfinished backup. BACKUP TO continues after a cli
 - `TABLE_EXISTS`: restore under another name with AS.
 - `INVALID_ARGUMENT` naming a missing backup: check its name relative to `--backup-dir`.
 - `INVALID_ARGUMENT` naming features or options: restore offline with `chunkdb_restore`, or enable the feature on this server first.
+- `INVALID_ARGUMENT reason=backup_invalid`: the backup is incomplete, damaged or of an unsupported version. The server log names the cause. Check the backup with `chunkdb_verify` and use another one.
 - `INVALID_ARGUMENT reason=split_transactions`: restore the whole backup, or add `ALLOW SPLIT`.
 - A failure after publication can leave the new name fenced if the server could not undo it. Check DESCRIBE and [RECOVER TABLE](../reference/tables/recovery.md) before retrying.
 

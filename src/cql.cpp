@@ -1895,7 +1895,8 @@ class Parser {
             if (Accept("metrics")) {
                 return ShowMetrics{};
             }
-            Fail(Peek().column, "expected TABLES, METRICS, STATUS, CONNECTIONS, MIGRATIONS, USERS or SLOTS, got " + Quote(Peek()));
+            Fail(Peek().column, "expected TABLES, TABLE STATS, STATUS, METRICS, CONNECTIONS, COMMIT, MIGRATIONS, SLOTS, USERS, "
+                "REPLICATION GROUP or APPLIED CATALOG, got " + Quote(Peek()));
         }
         if (Accept("cancel")) return Cancel{Unsigned("a connection id", std::numeric_limits<std::uint64_t>::max())};
         if (Accept("kill")) {
@@ -2082,8 +2083,6 @@ class Parser {
                     Expect("to");
                     if (Point(area.last.x, area.last.y, area.last.z, true) != area.dims)
                         Fail(1, "AREA endpoints have different dimensions");
-                    if (area.first.x > area.last.x || area.first.y > area.last.y || area.first.z > area.last.z)
-                        Fail(1, "AREA bounds are reversed");
                 }
             }
             while (true) {

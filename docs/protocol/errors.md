@@ -20,7 +20,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | CONDITION_FAILED | The IF condition refused a block write. | `current` is the chunk version. |
 | CONFLICT | The transaction ended without writing. | `chunk_changed`, `duration`, `history_limit`, `snapshot_busy`, `table_changed` |
 | DISK_FULL | There is no room for the write. | `min_free_disk`, `max_disk_bytes`, `disk_full`; see [Disk-full replies](disk-full.md) |
-| INTERNAL | The server could not run the statement. The server log has the cause. | `index_ddl_committed`, `index_recovery_required`, `slot_watch_failed`, `watch_feed_failed` |
+| INTERNAL | The server could not run the statement. The server log has the cause. | `index_ddl_committed`, `index_recovery_required`, `slot_watch_failed`, `transaction_recovery`, `watch_feed_failed` |
 | INVALID_ARGUMENT | The statement cannot run as sent, or the server's configuration rules it out. | See [INVALID_ARGUMENT reasons](#invalid_argument-reasons). |
 | KILLED | Another connection took over the slot. | `slot_takeover` |
 | MIGRATION_MISMATCH | The migration name is recorded with other text. | |
@@ -33,7 +33,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | RESYNC_REQUIRED | The history after SINCE is gone. | `history_lost` with `floor`, `epoch` and, when known, `current` |
 | SCHEMA_MISMATCH | The form or push has another schema version. | `current`, `actual`, `table` |
 | SLOT_BUSY | The slot, partition or member name is held. | `slot_attached`, `takeover_pending`, `group_active`, `group_full`, `member_busy` |
-| SLOT_LOST | The slot's history is unavailable. | `retention_limit`, `schema_filter`, `slot_watch_failed` |
+| SLOT_LOST | The slot's history is unavailable. | `retention_limit`, `schema_filter`, `slot_dropped`, `slot_watch_failed` |
 | SYNTAX | The statement does not parse. | |
 | TABLE_EXISTS | The table name is taken. | |
 | TIMEOUT | A statement or slot ACK reached its deadline. | `ack_timeout`; a statement timeout has `applied=false` |
@@ -47,7 +47,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | BUSY, DISK_FULL, RATE_LIMITED | Wait for capacity or free space. Honor `retry_after_ms` when present. |
 | CONDITION_FAILED, SCHEMA_MISMATCH, VERSION_MISMATCH | Read the rows, version or schema again before you retry. |
 | CONFLICT | Run the whole transaction again. |
-| OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered. |
+| OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered, or at once on the leader of a [replication group](replication-group.md#synchronous-writes). |
 | INVALID_ARGUMENT with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. [Find the leader or wait](replication-group.md#synchronous-writes), then send it again. |
 | All other and unknown codes | Correct the request or resolve the reported condition. |
 
@@ -58,18 +58,18 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | [Login options](transport-and-greeting.md) | `option_value` and `duplicate_option`, with `option` |
 | [Directory features](../reference/tables/feature-activation.md) | `feature_disabled`, `feature_required`, `feature_unavailable`, `startup_required` and `unknown_feature`, with `feature` |
 | [Transactions](transactions.md) and [request IDs](request-ids.md) | `archive_enabled`, `transaction_recovery`, `id_reused`, `id_transcript`, `id_result_too_large` |
-| [Indexes and lookups](secondary-indexes.md) | `index_exists`, `index_not_found`, `index_build_in_progress`, `index_build_cancelled`, `index_candidate_limit`, `index_unavailable`, and `no_index` with `columns` |
+| [Indexes and lookups](secondary-indexes.md) | `index_exists`, `index_not_found`, `index_build_cancelled`, `index_candidate_limit`, `index_unavailable`, and `no_index` with `columns` |
 | [Slots](watch-and-durable-slots.md) | `slot_filters`, `slot_generation` |
 | [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
-| [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `split_transactions`, `backup_stream_pipeline` |
+| [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
 | [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `unknown_member`, `invalid_membership`, `learner_behind`, `log_exhausted`, `entry_too_large`, `table_grants` |
 | [Parameters](parameters.md) | `statement_parameter_limit` |
 
 ## Unknown outcomes
 
 `stage` is one of `barrier_sync`, `feature_activation`, `index_manifest`, `migration_completion`, `publication_guard_reinstatement`, `replication_membership`, `replication_quorum`, `slot_records`, `table_promotion`, `transaction_commit_sync`, `users_record`, `wal_append_repair` and `write_publication`.
-The stage `replication_quorum` needs no recovery: [the group settles the write](replication-group.md#synchronous-writes).
-For the other stages recover the table or restart the writer before you check the result. Only a writer restart settles `feature_activation`, `migration_completion`, and a `transaction_commit_sync` of several tables or with an ID. See [Durability](../DURABILITY_CONTRACT.md) and [WAL barrier and repair errors](barrier-errors.md).
+The stage `replication_quorum` needs no recovery: [the group settles the write](replication-group.md#synchronous-writes). It adds `reason`, and its text asks you to read the data or repeat the write with its ID.
+For the other stages recover the table or restart the writer before you check the result. The reply's text says when RECOVER TABLE is not enough. Only a writer restart settles `feature_activation`, `migration_completion`, and a `transaction_commit_sync` of several tables or with an ID. See [Durability](../DURABILITY_CONTRACT.md) and [WAL barrier and repair errors](barrier-errors.md).
 
 ## Rights
 

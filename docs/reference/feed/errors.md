@@ -31,7 +31,7 @@
 | RATE_LIMITED reason=statements_per_sec | An ACK, UNWATCH or WATCH AREA exceeds the user's statement limit. It has no effect and the watch stays open. | Send it again after `retry_after_ms`. Acknowledge less often. |
 | SLOT_BUSY | `reason=group_active` means a manual watch conflicts with a member group. `reason=member_busy` means the member name already has a watch or reservation. `reason=group_full` means no unreserved partition is available to a new member. | Release the conflicting watch or wait for its reservation to expire. |
 | SLOT_BUSY | `reason=slot_attached` means a member join conflicts with a manual watch, a requested partition already has a watcher or several watches hold the requested partitions during TAKEOVER. `reason=takeover_pending` means a handoff is in progress. | Close the existing watcher, watch other partitions, or let the handoff finish. |
-| SLOT_LOST | `retention_limit` means retained history is unavailable, and `schema_filter` means a projected column was dropped. An open watch ends with `reason=slot_watch_failed` and reports the underlying loss in `slot_reason` when known. Dropping the slot also ends its watch with SLOT_LOST, whatever `slot_reason` says. | Check SHOW SLOTS, rebuild state and recreate the slot. |
+| SLOT_LOST | `retention_limit` means retained history is unavailable, and `schema_filter` means a projected column was dropped. `slot_dropped` means the slot was dropped. An open watch ends with `reason=slot_watch_failed` and reports the underlying loss in `slot_reason`. | Rebuild state and recreate the slot. |
 | TIMEOUT reason=ack_timeout | At a clean frame boundary, the slot watch reports an expired ACK deadline before closing. | Resume from the last applied position. |
 
 [Feed reference index](../FEED.md)

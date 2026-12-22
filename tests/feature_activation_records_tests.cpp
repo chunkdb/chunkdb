@@ -194,6 +194,27 @@ void CommitGroupOwnership() {
     assert(!ReadFeatureActivationJournal(dir.path()));
 }
 
+// COMMIT of several tables names the missing feature with and without an ID.
+void CrossTableCommitNeedsCommitGroups() {
+    test::ScopedTempDir dir("chunkdb-commit-group-disabled");
+    (void)Seed(dir.path());
+    CatalogConfig config; config.data_dir = dir.path();
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    const std::vector<std::optional<std::string>> id{"request"};
+    for (const bool with_id : {false, true}) {
+        const auto begin = with_id ? engine.Execute(session, "BEGIN ID $1\r\n", id) : engine.Execute(session, "BEGIN\r\n");
+        assert(begin == "+OK\r\n");
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN alpha bits=b'00000001'\r\n") == "_\r\n");
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN beta bits=b'00000001'\r\n") == "_\r\n");
+        assert(engine.Execute(session, "COMMIT\r\n").starts_with(
+            "-ERR INVALID_ARGUMENT reason=feature_disabled feature=commit_groups "));
+    }
+    assert(engine.Execute(session, "GET BLOCK 0 0 FROM alpha\r\n") == "_\r\n");
+}
+
 void RuntimeAdmissionAndRecovery() {
     test::ScopedTempDir dir("chunkdb-feature-admission");
     auto journal = Seed(dir.path());
@@ -240,7 +261,9 @@ void RuntimePublishedFailure() {
         auto subscriber = catalog->Find("alpha")->SubscribeFeed();
         txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_FEATURE_ROOT_SYNC_FAIL_ONCE", "1");
         try { (void)catalog->EnableFeature("slot_filters"); assert(false); }
-        catch (const WriteOutcomeUnknownError& error) { assert(error.stage() == "feature_activation"); }
+        catch (const WriteOutcomeUnknownError& error) {
+            assert(error.stage() == "feature_activation" && error.restart_required());
+        }
         assert(ReadFeatureActivationJournal(dir.path()));
         assert(!FeatureActivationTestAccess::MaintenanceRunning(*catalog->Find("alpha")));
         Reject([&] { (void)subscriber->Next(std::chrono::milliseconds(0)); }, "feature activation completion");
@@ -766,7 +789,7 @@ int main(int argc, char** argv) {
         return 3;
     }
     assert(argc == 1);
-    RuntimeActivation(); CommitGroupOwnership(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); WriteTagsActivation(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
+    RuntimeActivation(); CommitGroupOwnership(); CrossTableCommitNeedsCommitGroups(); RuntimeAdmissionAndRecovery(); RuntimePublishedFailure(); WriteTagsActivation(); MetadataAdmission(); Codec(); ValidationBeforePublication(); RecoveryPreservesCurrentMetadata(); DirectoryOnlyActivation(); BootstrapCrashRecovery(argv[0]); CrashRecovery(argv[0]); CommitGroupCrashRecovery(argv[0]);
     SharedDurabilityActivation(argv[0]);
     SharedDurabilityPreparationAndDecisionSync(false);
     SharedDurabilityPreparationAndDecisionSync(true);

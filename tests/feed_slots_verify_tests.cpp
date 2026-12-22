@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -155,6 +156,19 @@ void ArchiveValidation() {
     assert(counts.errors == 0U && output.find("feed_archive_wal_invalid") == std::string::npos);
     assert(output.find("foreign_entry") != std::string::npos && LoadFile(foreign) == std::vector<std::uint8_t>{1U});
     assert(LoadFile(fixture.Wal()) == bytes);
+    // An interrupted writer session is pending recovery, not archive damage.
+    // Damage of an archived WAL is still an error then.
+    const auto snapshot = fixture.table / "chunkdb.snapshot";
+    const auto closed = LoadFile(snapshot);
+    Save(snapshot, SerializeSnapshotGenerationRecord(3U));
+    auto [interrupted, unchecked] = fixture.Verify();
+    assert(interrupted.errors == 0U && unchecked.find("feed_archive_history_unchecked") != std::string::npos);
+    auto broken = bytes;
+    broken.back() ^= 1U;
+    Save(fixture.Wal(), broken);
+    assert(fixture.Verify().second.find("feed_archive_wal_invalid") != std::string::npos);
+    Save(fixture.Wal(), bytes);
+    Save(snapshot, closed);
     std::filesystem::rename(fixture.Wal(), fixture.Wal("C_0_0.02-04.wal"));
     assert(fixture.Verify().second.find("feed_archive_name_invalid") != std::string::npos);
     std::filesystem::rename(fixture.Wal("C_0_0.02-04.wal"), fixture.Wal());
@@ -209,7 +223,7 @@ void OwnedAndEarlierRecords() {
         Save(path, earlier);
         const auto [counts, output] = fixture.Verify();
         assert(counts.errors > 0U && output.find("feed_slots_invalid") != std::string::npos);
-        assert(output.find("earlier development") != std::string::npos && LoadFile(path) == earlier);
+        assert(output.find("written in an earlier format") != std::string::npos && LoadFile(path) == earlier);
     }
     WriteFeedSlotRecords(fixture.table, {fixture.manifest.store_id, 4U, {owned}, false, 3U});
     assert(fixture.Verify().second.find("feed_slots_invalid") != std::string::npos);

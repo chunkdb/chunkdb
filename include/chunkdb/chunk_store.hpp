@@ -727,10 +727,13 @@ class WriteOutcomeUnknownError : public std::runtime_error {
         kPublication, kWalAppendRepair, kTransactionCommitSync,
         kSlotRecords, kFeatureActivation, kBarrierSync, kIndexManifest, kTablePromotion, kReplicationQuorum
     };
-    explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication)
-        : std::runtime_error(std::move(message)), stage_(stage) {}
+    explicit WriteOutcomeUnknownError(std::string message, Stage stage = Stage::kPublication, bool restart_required = false)
+        : std::runtime_error(std::move(message)), stage_(stage), restart_required_(restart_required) {}
     WriteOutcomeUnknownError(const WriteOutcomeUnknownError& error, std::shared_ptr<const std::string> table) noexcept
-        : std::runtime_error(error), stage_(error.stage_), table_(std::move(table)) {}
+        : std::runtime_error(error), stage_(error.stage_), restart_required_(error.restart_required_), table_(std::move(table)) {}
+    // Whether only a writer restart settles the outcome. RECOVER TABLE is
+    // enough otherwise.
+    [[nodiscard]] bool restart_required() const noexcept { return restart_required_; }
     [[nodiscard]] std::string_view table() const noexcept { return table_ ? std::string_view(*table_) : std::string_view{}; }
     [[nodiscard]] std::string_view stage() const noexcept {
         switch (stage_) {
@@ -749,6 +752,7 @@ class WriteOutcomeUnknownError : public std::runtime_error {
   private:
     friend class ChunkStore;
     Stage stage_;
+    bool restart_required_;
     // Copies of a prepared outcome error after publication must never allocate.
     std::shared_ptr<const std::string> table_{};
 };
@@ -1314,10 +1318,11 @@ class ChunkStore {
     // Apply admission rejects fenced stores before checking that revision.
     [[nodiscard]] std::unique_lock<std::mutex> LockReplicationApply();
     // `txn` keeps the identity of a cross-table commit whose other tables
-    // this directory does not hold.
+    // this directory does not hold. `tag` is the source commit's write tag
+    // and needs the table's `write_tags` feature.
     [[nodiscard]] bool ApplyReplicatedCommit(
         std::uint64_t revision, std::uint64_t commit_time_ms, std::vector<TxnChunkWrite> writes,
-        const CommitTxn* txn = nullptr);
+        const CommitTxn* txn = nullptr, const std::string* tag = nullptr);
     [[nodiscard]] bool ApplyReplicatedProgress(std::uint64_t revision);
     // Follower tables only, under LockReplicationApply(): retires the files of
     // an empty chunk behind its tombstone, as the primary's checkpoint did,
@@ -2358,6 +2363,9 @@ class ChunkStore {
         std::uint64_t commit_time_ms = 0U;
         // The encoded identity of the source's cross-table commit, or empty.
         std::span<const std::uint8_t> txn{};
+        // The source commit's write tag; a commit of several tables passes it
+        // with the group instead.
+        const std::string* tag = nullptr;
     };
     friend class CommandEngine;
     struct TxnStage;
@@ -2692,8 +2700,10 @@ class ChunkStore {
     template <typename Assignment>
     [[nodiscard]] ChunkMutationResult SetBlockAtAddress(const ChunkCoord& coord, std::size_t index,
         const std::vector<Assignment>& values, std::optional<std::uint64_t> expected_version);
+    // The reply encoder can consume wide bits(N) as BytesValue. Typed callers get BitsValue.
+    [[nodiscard]] BlockReadMetadata ReadBlockForReply(std::int64_t x, std::int64_t y, std::int64_t z, bool with_version);
     [[nodiscard]] BlockReadMetadata ReadBlockAtAddress(const ChunkCoord& coord, std::size_t index,
-        bool with_version, const TxnSnapshot* snapshot = nullptr);
+        bool with_version, const TxnSnapshot* snapshot = nullptr, bool packed_bits = false);
     // With `coord`, the table has checks: the block must pass them, and a
     // block that fails leaves `state` as it was.
     template <typename Assignment>

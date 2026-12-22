@@ -31,6 +31,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunk_store_internal.hpp"
+#include "feature_flags.hpp"
 #include "feed_slots.hpp"
 #include "feed_test_utils.hpp"
 #include "wal_replay.hpp"
@@ -287,14 +288,14 @@ int PartitionCrash(const std::filesystem::path& path, const char* point, std::st
     return 3;
 }
 
-int CrashPublishingFastFrontier(const std::filesystem::path& path, const char* point) {
+int CrashPublishingFastFrontier(const std::filesystem::path& path, const char* point, bool shared_log) {
     struct NoBatchSweep final : FeedSlotTestHook {
         void Run(Point phase, std::uint64_t) override {
             assert(phase != Point::kBeforeFlush && "periodic fsync-wal pass swept resident chunks");
         }
     } hook;
     auto config = Config(path);
-    config.shared_durability_log_for_new_tables = false;
+    config.shared_durability_log_for_new_tables = shared_log;
     config.default_options.durability_mode = DurabilityMode::kFsyncWal;
     TableCatalog catalog(config);
     auto table = CreateDefault(catalog);
@@ -405,9 +406,10 @@ std::vector<FeedPosition> Rows(Table& table, FeedPosition start, const std::vect
     return positions;
 }
 
-void FastFrontierRecordCrash(const std::string& executable, const char* point, bool replaced) {
+void FastFrontierRecordCrash(const std::string& executable, const char* point, bool replaced, bool shared_log) {
     test::ScopedTempDir directory("chunkdb-fast-frontier-crash");
-    const auto exit_code = RunChild(executable, {"--crash-fast-frontier", directory.path().string(), point});
+    const auto exit_code = RunChild(executable,
+        {"--crash-fast-frontier", directory.path().string(), point, shared_log ? "shared" : "native"});
     if (exit_code != kCrashExit)
         throw std::runtime_error("fast frontier child did not reach " + std::string(point) + " exit=" + std::to_string(exit_code));
     // Leave the recovered frontier untouched while checking its replay.
@@ -419,6 +421,7 @@ void FastFrontierRecordCrash(const std::string& executable, const char* point, b
     std::uint64_t revision;
     {
         const auto lease = table->Acquire();
+        assert(((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U) == shared_log);
         const auto state = lease->store().ReadChunkState(0, 0);
         assert(txn_test::CounterOf(state) == 11U);
         revision = state.version;
@@ -662,8 +665,8 @@ int main(int argc, char** argv) {
         if (argc == 5 && std::string_view(argv[1]) == "--crash-publish")
             return CrashPublishingTransaction(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         if (argc == 5 && std::string_view(argv[1]) == "--partition-crash") return PartitionCrash(argv[2], argv[3], argv[4]);
-        if (argc == 4 && std::string_view(argv[1]) == "--crash-fast-frontier")
-            return CrashPublishingFastFrontier(argv[2], argv[3]);
+        if (argc == 5 && std::string_view(argv[1]) == "--crash-fast-frontier")
+            return CrashPublishingFastFrontier(argv[2], argv[3], std::string_view(argv[4]) == "shared");
         if (argc == 5 && std::string_view(argv[1]) == "--crash-block-batch")
             return CrashPublishingBlockBatch(argv[2], ParseDurabilityMode(argv[3]), argv[4]);
         assert(argc == 1);
@@ -680,8 +683,10 @@ int main(int argc, char** argv) {
         for (const auto* point : kRecordPoints)
             for (const std::string_view step : {"create", "ack"}) PartitionCase(std::filesystem::absolute(argv[0]).string(), point, step);
         std::cout << "partition record crash scenarios passed\n";
-        FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[0], false);
-        FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[1], true);
+        for (const bool shared_log : {false, true}) {
+            FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[0], false, shared_log);
+            FastFrontierRecordCrash(std::filesystem::absolute(argv[0]).string(), kRecordPoints[1], true, shared_log);
+        }
         BlockBatchMessageFollowsCommitPoint(std::filesystem::absolute(argv[0]).string());
     } catch (const std::exception& error) {
         std::cerr << "FAIL feed_slots_crash: " << error.what() << '\n';

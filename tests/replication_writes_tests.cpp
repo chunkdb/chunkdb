@@ -594,6 +594,33 @@ void EveryKindOfWrite() {
 }
 
 // The same chunk as a parameter of SET CHUNKS.
+// The log carries a write's tag in its frame, so watches on every member see
+// it, for a single write and for every table of a transaction.
+void WriteTagsReachEveryMember() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    std::vector<std::unique_ptr<FeedSubscription>> watches;
+    for (std::size_t i = 0U; i < 2U; ++i)
+        for (const auto* table : {"t", "other"}) watches.push_back(group.catalogs[i]->Require(table)->SubscribeFeed());
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 2 TAG $1", {"single"}));
+    Expect(s.Run("BEGIN TAG $1", {"group"}), "+OK\r\n");
+    Expect(s.Run("SET BLOCK 0 0 IN t n = 3"), "_\r\n");
+    Expect(s.Run("SET BLOCK 0 0 IN other n = 3"), "_\r\n");
+    ExpectPart(group.Write(0U, 1U, s, "COMMIT"), "versions");
+    group.CatchUp(0U, 1U);
+    const auto tagged = [](FeedSubscription& watch, std::string_view tag) {
+        const auto event = watch.Next(30s);
+        assert(event && event->kind == FeedEntry::Kind::kChange && event->tag && *event->tag == tag);
+    };
+    for (std::size_t i = 0U; i < 2U; ++i) {
+        tagged(*watches[2U * i], "single");
+        tagged(*watches[2U * i], "group");
+        tagged(*watches[2U * i + 1U], "group");
+    }
+}
+
 std::string ChunkForm(Session& session, const std::string& line) {
     const auto reply = session.Run(line);
     assert(reply.starts_with('$') && reply.ends_with("\r\n"));
@@ -1057,7 +1084,11 @@ void ATimedOutWriteIsDecidedLater() {
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
     Session s(group.catalogs[0]);
-    ExpectPart(s.Run("SET BLOCK 0 0 IN t n = 60 ID $1", {"late"}), "stage=replication_quorum reason=quorum_timeout");
+    const auto unknown = s.Run("SET BLOCK 0 0 IN t n = 60 ID $1", {"late"});
+    ExpectPart(unknown, "stage=replication_quorum reason=quorum_timeout");
+    // The group settles it, so no recovery is asked for.
+    ExpectPart(unknown, "read the data or repeat the write with its ID");
+    assert(unknown.find("RECOVER") == std::string::npos && unknown.find("restart") == std::string::npos);
     // It keeps its chunk and its ID, and blocks nothing else.
     assert(group.Writes(0U).Pending() == 1U);
     ExpectPart(s.Run("SET BLOCK 1 0 IN t n = 61"), "INVALID_ARGUMENT reason=no_quorum");
@@ -1690,6 +1721,7 @@ int main(int argc, char** argv) {
     CommitNeedsAQuorum();
     WritersShareOneRound();
     EveryKindOfWrite();
+    WriteTagsReachEveryMember();
     AreaAndBatchWritesAreOneEntry();
     DeletedChunksAreCollectedThroughTheLog();
     TableDefinitionsReachEveryMember();

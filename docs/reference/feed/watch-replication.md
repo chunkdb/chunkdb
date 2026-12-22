@@ -10,7 +10,7 @@ Starting a new replication capture on a populated primary establishes a fresh cu
 
 | Push | Payload |
 | --- | --- |
-| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag` is null. `txn` and `txn_tables` are null except for a cross-table transaction. |
+| `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]` | Every commit that took a revision, including one with no value changes. `tag` is the commit's [write tag](../../protocol/write-tags.md) or null. `txn` and `txn_tables` are null except for a cross-table transaction. |
 | `[schema, map]` | The ordinary schema map plus `checks`, `step`, `block_schema` and `chunk_schema`, before commits at that schema version. |
 | `[collect, epoch, revision, chunks]` | The empty chunk boundary recorded by checkpoint collection. Each item is `[cx, cy, version, commit_time_ms]` in 2D and `[cx, cy, cz, version, commit_time_ms]` in 3D. |
 | `[compact, epoch, revision, before]` | Tombstone compaction's effective exclusive version bound. |

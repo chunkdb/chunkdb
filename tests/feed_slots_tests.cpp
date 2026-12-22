@@ -5,6 +5,7 @@
 #include <barrier>
 #include <condition_variable>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <future>
 #include <thread>
@@ -738,6 +739,47 @@ void FinalPinReleasesHistory() {
     assert(Archives(dir.path()) == 0U);
 }
 
+void ReaderEndingDuringRetentionReleasesHistory() {
+    ScopedTempDir dir("chunkdb-feed-slots-pin-during-retention");
+    auto config = SlotsConfig(dir.path());
+    config.slot_sync_interval = std::chrono::milliseconds(10);
+    TableCatalog catalog(config);
+    (void)feed_test::CreateDefault(catalog);
+    auto table = catalog.Find("default");
+    const auto start = table->CreateFeedSlot("consumer").position;
+    { auto lease = table->Acquire();
+      lease->store().SetBlockBits(0, 0, Bits(1U));
+      lease->store().CheckpointForTests(0, 0); }
+    FeedSlotTestAccess::Sync(*table);
+    // The reader ends right after a pass that had to keep its history.
+    struct EndReader : FeedSlotTestHook {
+        std::optional<FeedArchiveReader> reader;
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        // The worker calls this after its retention step.
+        std::chrono::steady_clock::duration AckRetentionElapsed(std::chrono::steady_clock::duration elapsed) noexcept override {
+            reader.reset();
+            return elapsed;
+        }
+        void Run(Point point, std::uint64_t) override {
+            if (point != Point::kAfterRetention) return;
+            std::lock_guard lock(mutex);
+            done = true;
+            cv.notify_all();
+        }
+    } hook;
+    hook.reader.emplace(table->ReadFeedArchive(start));
+    table->DropFeedSlot("consumer");
+    FeedSlotTestAccess::SetHook(*table, &hook);
+    {
+        std::unique_lock lock(hook.mutex);
+        assert(hook.cv.wait_for(lock, 10s, [&] { return hook.done; }));
+    }
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+    assert(Archives(dir.path()) == 0U);
+}
+
 void LostLastSlotRequiresFreshWatch() {
     ScopedTempDir dir("chunkdb-feed-slots-lost-watch");
     auto config = SlotsConfig(dir.path());
@@ -1296,7 +1338,7 @@ int main() {
     UnloadedActivation();
     AliasRecovery();
     PinnedAcrossReopen();
-    FinalPinReleasesHistory();
+    FinalPinReleasesHistory(); ReaderEndingDuringRetentionReleasesHistory();
     LostLastSlotRequiresFreshWatch();
     InterruptedReleaseResumesAtOpen();
     StartupCollisionAndTornFirstFrame();

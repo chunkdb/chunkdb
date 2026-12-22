@@ -175,7 +175,18 @@ void TestSecondWriterBlockedAndReaderAllowed() {
 
 }
 
+struct DeadWriter {
+    DeadWriter() {
+        chunkdb::SetWriterPidProbeForTests([](std::int64_t pid) {
+            assert(pid == static_cast<std::int64_t>(chunkdb::CurrentProcessId()));
+            return false;
+        });
+    }
+    ~DeadWriter() { chunkdb::SetWriterPidProbeForTests(nullptr); }
+};
+
 void TestStaleLockTakeover() {
+    DeadWriter dead;
     const auto data_dir = TempDataDir("stale-takeover");
     const auto lock_dir = LockDir(data_dir);
     const auto meta_path = WriterMetaPath(data_dir);
@@ -184,7 +195,7 @@ void TestStaleLockTakeover() {
     WriteTextFile(
         meta_path,
         "session_id=stale-session\n"
-        "pid=999999\n"
+        "pid=" + std::to_string(chunkdb::CurrentProcessId()) + "\n"
         "heartbeat_ms=1\n"
         "mode=writer\n");
 
@@ -243,38 +254,47 @@ void ExpectTakeover(const std::string& suffix, const std::string& meta_text) {
     std::filesystem::remove_all(data_dir);
 }
 
-// On this host a dead pid makes a writer stale even with a fresh heartbeat.
+// Use the same PID with and without the injected death. Only a dead
+// local writer's metadata should be archived.
 void TestSameHostDeadPidTakeover() {
-    ExpectTakeover(
-        "same-host-dead-pid",
+    const std::string metadata =
         "session_id=old-session\n"
-        "pid=999999\n"
+        "pid=" + std::to_string(chunkdb::CurrentProcessId()) + "\n"
         "host=" + LocalHost() + "\n"
         "heartbeat_ms=" + UnixMillisNowText() + "\n"
-        "mode=writer\n");
+        "mode=writer\n";
+    {
+        chunkdb::test::ScopedTempDir dir("chunkdb-live-writer");
+        WriteTextFile(WriterMetaPath(dir.path()), metadata);
+        chunkdb::ChunkStore writer(BuildConfig(dir.path()));
+        assert(WaitReadMeta(dir.path()).at("session_id") != "old-session");
+        assert(CountStaleMeta(dir.path()) == 0U);
+    }
+    DeadWriter dead;
+    ExpectTakeover("same-host-dead-pid", metadata);
 }
 
 // Metadata without a host, written before hosts were recorded, keeps the
 // pid check.
 void TestMetadataWithoutHostTakeover() {
+    DeadWriter dead;
     ExpectTakeover(
         "no-host-dead-pid",
         "version=1\n"
         "mode=writer\n"
         "session_id=old-session\n"
-        "pid=999999\n"
+        "pid=" + std::to_string(chunkdb::CurrentProcessId()) + "\n"
         "heartbeat_ms=" + UnixMillisNowText() + "\n"
         "stale_after_ms=5000\n");
 }
 
 // A pid of another host means nothing here: a fresh heartbeat refuses the
-// open even though no local process has that pid, and the other writer's
-// metadata stays as it was.
+// open regardless of local liveness, and the metadata stays as it was.
 void TestOtherHostFreshHeartbeatRefused() {
     const auto data_dir = TempDataDir("other-host-fresh");
     const std::string meta_text =
         "session_id=other-session\n"
-        "pid=999999\n"
+        "pid=42\n"
         "host=chunkdb-test-other-host\n"
         "heartbeat_ms=" + UnixMillisNowText() + "\n"
         "mode=writer\n";
@@ -313,7 +333,7 @@ void TestOtherHostFreshHeartbeatRefused() {
 void TestOtherHostHeartbeatRefusesTakeover(std::string_view heartbeat) {
     chunkdb::test::ScopedTempDir directory("chunkdb-process-lock-other-heartbeat");
     const auto path = WriterMetaPath(directory.path());
-    const std::string metadata = "session_id=other-session\npid=999999\nhost=chunkdb-test-other-host\n"
+    const std::string metadata = "session_id=other-session\npid=42\nhost=chunkdb-test-other-host\n"
                                  "heartbeat_ms=" + std::string(heartbeat) + "\nmode=writer\n";
     WriteTextFile(path, metadata);
     using Mode = chunkdb::ProcessLock::Mode;
@@ -336,7 +356,7 @@ void TestUnreadableWriterMetadataRefusesStartup() {
     chunkdb::test::ScopedTempDir directory("chunkdb-process-lock-unreadable-metadata");
     const auto path = WriterMetaPath(directory.path());
 #ifdef _WIN32
-    WriteTextFile(path, "session_id=other-session\npid=999999\nhost=chunkdb-test-other-host\n"
+    WriteTextFile(path, "session_id=other-session\npid=42\nhost=chunkdb-test-other-host\n"
                         "heartbeat_ms=" + UnixMillisNowText() + "\nmode=writer\n");
     const auto held = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

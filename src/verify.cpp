@@ -598,6 +598,17 @@ void VerifyFeedArtifacts(
     }
     if (has_archive) {
         try {
+            // Each archived WAL was checked above. Its order with the live
+            // ones is settled only once a writer has recovered them.
+            const auto snapshot = root / "chunkdb.snapshot";
+            std::uint64_t generation = 0U;
+            if (Present(snapshot) && chunkdb::TryParseSnapshotGenerationRecord(
+                    ReadFixedStoreRecord(snapshot, chunkdb::kSnapshotGenerationRecordSize), &generation) &&
+                (generation & 1U) != 0U) {
+                Report(counters, false, "feed_archive_history_unchecked", directory,
+                    "an open or interrupted writer session; the next read-write open runs recovery");
+                return;
+            }
             auto reader = chunkdb::FeedArchiveAccess::Create(root, geometry, manifest.store_id,
                 {manifest.store_id, 0U}, std::numeric_limits<std::uint64_t>::max(), {}, manifest.features);
             while (reader.Next()) {}

@@ -20,7 +20,13 @@
 #include <string_view>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#else
 #include <sys/wait.h>
 #endif
 
@@ -373,25 +379,25 @@ void TestDamagedManifestRefused() {
         auto bytes = good;
         bytes[4] = 1;
         bytes.resize(46);
-        damages.push_back({"version 1", bytes, "earlier development build"});
+        damages.push_back({"version 1", bytes, "written in an earlier format"});
     }
     {
         // The manifest before typed columns, written by development builds.
         auto bytes = good;
         bytes[4] = 2;
-        damages.push_back({"version 2", WithCrc(bytes), "earlier development build"});
+        damages.push_back({"version 2", WithCrc(bytes), "written in an earlier format"});
     }
     {
         // The manifest before text and bytes columns, written by development
         // builds.
         auto bytes = good;
         bytes[4] = 3;
-        damages.push_back({"version 3", WithCrc(bytes), "earlier development build"});
+        damages.push_back({"version 3", WithCrc(bytes), "written in an earlier format"});
     }
     {
         auto bytes = good;
         bytes[4] = 4;
-        damages.push_back({"version 4", WithCrc(bytes), "earlier development build"});
+        damages.push_back({"version 4", WithCrc(bytes), "written in an earlier format"});
     }
     {
         auto bytes = good;
@@ -473,7 +479,7 @@ void TestDamagedManifestRefused() {
                 config = ReadOnly(config);
             }
             const auto message = ExpectRefused([&] { chunkdb::ChunkStore store(config); });
-            if (Contains(damage.reason, "earlier development build"))
+            if (Contains(damage.reason, "written in an earlier format"))
                 assert(Contains(message, "recreate the data directory"));
             else
                 assert(Contains(message, "table manifest"));
@@ -712,12 +718,52 @@ void TestUndecidedCreationTemporaryRefused() {
 // readable only by root. Nothing in the store may read or descend into it:
 // not opening, not the full-directory barrier sync that runs when change
 // tracking overflows, and not chunkdb_verify.
-void TestStoreBesideUnreadableForeignDirectory(const std::string& verify) {
+int TestStoreBesideUnreadableForeignDirectory(const std::string& verify) {
     ScopedTempDir dir("chunkdb-manifest-volume-root");
     const auto data_dir = dir.path() / "data";
     const auto foreign = data_dir / "lost+found";
     std::filesystem::create_directories(foreign / "inner");
+#ifdef _WIN32
+    // Like mode 000, this DACL leaves the attributes readable and denies
+    // enumeration. The owner can still change it back.
+    struct RestoreAccess {
+        std::wstring name;
+        PACL original = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        ~RestoreAccess() {
+            if (!descriptor) return;
+            assert(SetNamedSecurityInfoW(name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, original, nullptr) == ERROR_SUCCESS);
+            LocalFree(descriptor);
+        }
+    } restore{foreign.wstring()};
+    if (GetNamedSecurityInfoW(restore.name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &restore.original, nullptr, &restore.descriptor) != ERROR_SUCCESS) return 77;
+    alignas(DWORD) unsigned char everyone[SECURITY_MAX_SID_SIZE]{};
+    DWORD sid_size = sizeof(everyone);
+    assert(CreateWellKnownSid(WinWorldSid, nullptr, everyone, &sid_size));
+    alignas(ACL) unsigned char acl_bytes[256]{};
+    auto* const acl = reinterpret_cast<PACL>(acl_bytes);
+    assert(InitializeAcl(acl, sizeof(acl_bytes), ACL_REVISION));
+    assert(AddAccessAllowedAce(acl, ACL_REVISION, FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE, everyone));
+    if (SetNamedSecurityInfoW(restore.name.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, acl, nullptr) != ERROR_SUCCESS) return 77;
+#else
+    struct RestoreAccess {
+        std::filesystem::path path;
+        std::filesystem::perms original;
+        ~RestoreAccess() {
+            std::error_code error;
+            std::filesystem::permissions(path, original, error);
+            assert(!error);
+        }
+    } restore{foreign, std::filesystem::status(foreign).permissions()};
     std::filesystem::permissions(foreign, std::filesystem::perms::none);
+#endif
+    std::error_code probe;
+    (void)std::filesystem::directory_iterator(foreign, probe);
+    if (!probe) return 77;  // A privileged test process may still enumerate it.
+    assert(probe == std::errc::permission_denied);
     {
         auto config = Config(data_dir);
         config.durability_mode = chunkdb::DurabilityMode::kRelaxed;
@@ -738,7 +784,7 @@ void TestStoreBesideUnreadableForeignDirectory(const std::string& verify) {
                &output) == 0);
     assert(Contains(output, "VERIFY info foreign_entry"));
     assert(Contains(output, " errors=0"));
-    std::filesystem::permissions(foreign, std::filesystem::perms::owner_all);
+    return 0;
 }
 
 // A crash while the version clock, its marker, the snapshot-generation
@@ -910,7 +956,7 @@ void TestVerifyUsesManifestGeometry(const std::string& verify) {
     // A former single-store layout must be recreated.
     WriteBytes(root_manifest, good);
     assert(Run(verify, args, log, &output) == 1);
-    assert(Contains(output, "earlier development build"));
+    assert(Contains(output, "written in an earlier format"));
     assert(Contains(output, "recreate the data directory"));
     WriteBytes(root_manifest, root_good);
 
@@ -1262,6 +1308,8 @@ void TestLineageSurvivesTableMetadataChanges() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--unreadable-directory")
+        return TestStoreBesideUnreadableForeignDirectory(argv[2]);
     if (argc != 3) {
         throw std::invalid_argument(
             "usage: chunkdb_store_manifest_test <chunkdb_server> <chunkdb_verify>");
@@ -1279,7 +1327,6 @@ int main(int argc, char** argv) {
     TestInterruptedRecordReplacementsAreRemoved();
     TestDataDirVersionFloorOption();
     TestPublishNewFileNeverReplaces();
-    TestStoreBesideUnreadableForeignDirectory(argv[2]);
     TestServerUsesStoredTableGeometry(argv[1]);
     TestUnknownFeatureFlags(argv[1], argv[2]);
     TestVerifyUsesManifestGeometry(argv[2]);

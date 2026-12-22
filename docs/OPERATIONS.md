@@ -20,7 +20,7 @@ chunk-cli --uri "$CHUNKDB_URI" "GRANT MONITOR ON * TO monitor"
 
 ## Choose write durability
 
-`--durability` sets the default for new tables and must match any existing tables when supplied at startup. Omit it to use different persisted modes on different tables. With the default `relaxed`, a process crash can lose acknowledged changes still in memory, and power loss can also lose unsynced changes. With `fsync-wal` or `fsync-checkpoint`, a successful ordinary write survives both if the filesystem and device honor sync. Transaction COMMIT is durable in every mode. A successful FLUSH WAL makes earlier acknowledged changes durable across tables and requires WRITE or higher in at least one grant. See the [durability contract](durability/write-acknowledgements.md) for the exact boundaries.
+`--durability` sets the default for new tables. When you supply `fsync-wal` or `fsync-checkpoint` at startup, every existing table must store that mode. Omit the flag, or supply `relaxed`, to use different persisted modes on different tables. With the default `relaxed`, a process crash can lose acknowledged changes still in memory, and power loss can also lose unsynced changes. With `fsync-wal` or `fsync-checkpoint`, a successful ordinary write survives both if the filesystem and device honor sync. Transaction COMMIT is durable in every mode. A successful FLUSH WAL makes earlier acknowledged changes durable across tables and requires WRITE or higher in at least one grant. See the [durability contract](durability/write-acknowledgements.md) for the exact boundaries.
 
 ```cql docs-check
 CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'

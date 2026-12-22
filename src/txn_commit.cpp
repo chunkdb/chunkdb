@@ -375,7 +375,8 @@ std::unique_lock<std::mutex> ChunkStore::LockReplicationApply() {
 }
 
 bool ChunkStore::ApplyReplicatedCommit(
-    std::uint64_t revision, std::uint64_t commit_time_ms, std::vector<TxnChunkWrite> writes, const CommitTxn* txn) {
+    std::uint64_t revision, std::uint64_t commit_time_ms, std::vector<TxnChunkWrite> writes, const CommitTxn* txn,
+    const std::string* tag) {
     if (!follower_base_) throw std::logic_error("APPLY into a table that is not a follower");
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
     RequireFeature(features_, *FindFeature("feed_slots"));
@@ -384,9 +385,10 @@ bool ChunkStore::ApplyReplicatedCommit(
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     if (writes.empty()) return ApplyReplicatedProgress(revision);
     if (txn != nullptr) RequireFeature(features_, *FindFeature("commit_groups"));
+    if (tag != nullptr) RequireFeature(features_, *FindFeature("write_tags"));
     const auto encoded = txn != nullptr ? EncodeCommitTxn(*txn) : std::vector<std::uint8_t>{};
     auto snapshot = BeginTxnSnapshot(std::chrono::hours(24));
-    const ReplicatedIdentity identity{.revision = revision, .commit_time_ms = commit_time_ms, .txn = encoded};
+    const ReplicatedIdentity identity{.revision = revision, .commit_time_ms = commit_time_ms, .txn = encoded, .tag = tag};
     (void)CommitTransactionImpl(*snapshot, {}, std::move(writes), &identity);
     return true;
 }
@@ -843,8 +845,10 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     // revisions against this clock without advancing it.
     if (replicated != nullptr && replicated->revision < version_clock_.load(std::memory_order_seq_cst))
         throw std::invalid_argument("the push's revision is not above the follower's revision");
-    // Only a local COMMIT uses metadata from the write scope.
-    const auto* write_metadata = replicated == nullptr ? WriteMetadataForWal() : nullptr;
+    // Only a local COMMIT uses metadata from the write scope; APPLY keeps the
+    // source's tag.
+    const WriteMetadata source_metadata{.message = nullptr, .tag = replicated != nullptr ? replicated->tag : nullptr};
+    const auto* write_metadata = replicated == nullptr ? WriteMetadataForWal() : &source_metadata;
     const auto* message = write_metadata ? write_metadata->message : nullptr;
     if (message != nullptr && writes.empty() && !sparse_writes)
         throw std::invalid_argument("a transaction's message needs a write");
@@ -1319,6 +1323,15 @@ std::pmr::memory_resource* GroupMemory(std::span<const TxnGroupTable> tables) {
 ChunkStore::TxnGroupPlan::TxnGroupPlan(std::span<const TxnGroupTable> tables)
     : memory(GroupMemory(tables)), targets(memory), locks(memory) {}
 
+namespace {
+// Of a push, or of the current write scope.
+const std::string* GroupTag(const std::vector<TxnGroupTable>& tables, const WriteMetadata* metadata,
+    const CommitTxn* source) {
+    if (source != nullptr) return tables.front().source_tag;
+    return metadata != nullptr ? metadata->tag : nullptr;
+}
+}  // namespace
+
 // Locks every chunk of the group and decides it: conditions, snapshots,
 // checks and the changed chunks. Nothing is written and no revision is taken.
 // False when an edit refuses the write.
@@ -1384,6 +1397,7 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
     auto& parts = group.parts;
     parts.reserve(tables.size());
     auto& member_count = group.member_count;
+    const auto* tag = GroupTag(tables, metadata, source);
     std::size_t offset = 0U;
     for (auto& table : tables) {
         auto& store = *table.store;
@@ -1418,10 +1432,10 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
         }
         if (table.snapshot) store.txn_history_->ValidateAndEnd(*table.snapshot, whole);
         part.metadata = {.message = table.publishes_message && metadata ? metadata->message : nullptr,
-            .tag = table.writer && metadata ? metadata->tag : nullptr};
+            .tag = table.writer ? tag : nullptr};
         if (part.metadata.message) RequireFeature(store.features_, *FindFeature("messages"));
         if (part.metadata.tag) RequireFeature(store.features_, *FindFeature("write_tags"));
-        part.replicated = {.revision = table.source_revision, .commit_time_ms = table.source_time_ms, .txn = {}};
+        part.replicated = {.revision = table.source_revision, .commit_time_ms = table.source_time_ms, .txn = {}, .tag = {}};
         // The decision of a commit with an ID needs a frame, so the last
         // written table logs one when no table changed.
         const bool force_last = force_change && table.writer && member_count == 0U &&
@@ -1462,7 +1476,7 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
     auto& decision = journal.decision;
     // As in a one-table APPLY, the scope's message and tag are not the source's.
     const auto* metadata = source == nullptr ? CurrentWriteMetadata() : nullptr;
-    if (metadata && metadata->tag) decision.tag.emplace(metadata->tag->begin(), metadata->tag->end());
+    if (const auto* tag = GroupTag(tables, metadata, source)) decision.tag.emplace(tag->begin(), tag->end());
     for (const auto& table : tables)
         if (table.snapshot) deadline = std::min(deadline, table.snapshot->deadline_);
     TxnGroupPlan planned(tables);
@@ -1518,7 +1532,7 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
     }
     const WriteOutcomeUnknownError unknown(
         "the cross-table transaction may have committed; restart the writer to recover the directory decision",
-        WriteOutcomeUnknownError::Stage::kTransactionCommitSync);
+        WriteOutcomeUnknownError::Stage::kTransactionCommitSync, /*restart_required=*/true);
     struct Generations {
         std::vector<std::unique_ptr<SnapshotGenerationWriteGuard>> active;
         ~Generations() { while (!active.empty()) active.pop_back(); }

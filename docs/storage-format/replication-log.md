@@ -41,7 +41,7 @@ A write entry begins with `CKMW`, version `1` (`u16`) and reserved zero (`u16`).
 | 2, table | Epoch (16 bytes), revision or 0 for an unchanged table (`u64`), commit time (`u64`), chunk count (`u32`), name (text) |
 | 3, chunk | Coordinates (three `i64`), preceding revision (`u64`), one complete [WAL frame](wal-tlvs.md) without a file header |
 
-The commit comes first, then each table with its chunks. Tables ascend by epoch and chunks by coordinate. The preceding revision is 0 for a chunk without content. An entry has at most 20 MiB and 512 tables.
+The commit comes first, then each table with its chunks. Tables ascend by epoch and chunks by coordinate. The preceding revision is 0 for a chunk without content. The first frame of each table also carries the write tag, the message and the tables of a transaction. An entry has at most 20 MiB and 512 tables.
 
 ## Maintenance entries
 
