@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 
+#include "block_selection.hpp"
 #include "chunkdb/chunk_columns.hpp"
 #include "chunkdb/engine.hpp"
 #include "test_utils.hpp"
@@ -158,6 +159,80 @@ void FullAreaPageSkipsTheRejectedFormAllocation() {
     assert(page == first_page);
 }
 
+void FilteredValuesCompactInPlace() {
+    const Geometry geometry(GeometryConfig{.chunk_width_blocks = 128U, .chunk_height_blocks = 128U, .block_bits = 8U},
+        Schema({Col(1U, "v", ColumnKind::kUnsigned, 8U), Col(2U, "blob", ColumnKind::kBytes, 64U, true),
+            Col(3U, "name", ColumnKind::kText, 4U, true)}));
+    auto state = Empty(geometry);
+    const auto count = geometry.ChunkBlockCount();
+    state.vars.reserve(count + 2U, (count + 2U) * (kVarEntryHeaderBytes + 1U) + 64U);
+    const Bytes short_value{7U};
+    const Bytes long_value(64U, 0xabU);
+    for (std::uint32_t block = 0U; block < count; ++block)
+        state.vars.Assign({2U, block}, block == 1U ? long_value : short_value);
+    state.vars.Assign({3U, 1U}, {});
+    state.vars.Assign({3U, 2U}, Bytes{'x'});
+    // Moving block 1 over block 0 overlaps its own original bytes. The
+    // discarded keys alone would take over 64 KiB.
+    state.presence_bitmap[0] = 2U;
+    state.presence_bitmap.back() = 0x80U;
+    allocation::deny_large.store(true, std::memory_order_relaxed);
+    DropAbsentBlocks(geometry, state.presence_bitmap, &state.payload, &state.vars);
+    allocation::deny_large.store(false, std::memory_order_relaxed);
+    ChunkVars expected;
+    expected.Assign({2U, 1U}, long_value);
+    expected.Assign({2U, static_cast<std::uint32_t>(count - 1U)}, short_value);
+    expected.Assign({3U, 1U}, {});
+    assert(state.vars == expected && state.vars.size() == expected.size());
+    for (std::size_t i = 0U; i < expected.size(); ++i)
+        assert(state.vars.entry(i).key == expected.entry(i).key);
+    DropAbsentBlocks(geometry, state.presence_bitmap, &state.payload, &state.vars);
+    assert(state.vars == expected);
+    state.presence_bitmap[0] = state.presence_bitmap.back() = 0U;
+    DropAbsentBlocks(geometry, state.presence_bitmap, &state.payload, &state.vars);
+    assert(state.vars.empty() && state.vars.encoded_size() == 0U);
+}
+
+void PointRepliesKeepBitsPacked() {
+    test::ScopedTempDir dir("chunkdb-packed-point-replies");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.background_maintenance = false;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    SessionState session;
+    assert(engine.Execute(session, "HELLO 3").starts_with("%"));
+    assert(engine.Execute(session, "CREATE TABLE t (v bits(65535)) CHUNK 2 x 2 x 2") == "+OK\r\n");
+    std::string value(8192U, '\xA5');
+    value.back() = '\x43';
+    std::array<std::optional<std::string>, 1> parameters{value};
+    assert(engine.Execute(session, "SET BLOCK -1 0 0 IN t v=$1", parameters).starts_with(":"));
+    parameters[0] = std::string(8192U, '\x53');
+    const auto version = engine.Execute(session, "SET BLOCK -2 1 0 IN t v=$1", parameters);
+    assert(version.starts_with(":"));
+    // These adjacent values start at different bit offsets. An intermediate
+    // 65535-character digit string would need at least 64 KiB with its terminator.
+    allocation::deny_large.store(true, std::memory_order_relaxed);
+    const auto point = engine.Execute(session, "GET BLOCK -1 0 0 FROM t WITH VERSION");
+    const auto batch = engine.Execute(session, "GET BLOCKS (-2 0 0), (-1 0 0), (-2 1 0) FROM t COLUMNS v");
+    allocation::deny_large.store(false, std::memory_order_relaxed);
+    const auto row = "*1\r\n$8192\r\n" + value + "\r\n";
+    assert(point == "*2\r\n" + version + row);
+    assert(batch == "*3\r\n_\r\n" + row + "*1\r\n$8192\r\n" + *parameters[0] + "\r\n");
+
+    // Packed, short, absent and variable values share one captured block.
+    assert(engine.Execute(session, "CREATE TABLE m (a bits(23), n bits(40) NULL, s text(8) NULL, b bits(9)) CHUNK 2 x 2") == "+OK\r\n");
+    const std::array<std::optional<std::string>, 2> partial{"\x01\x80\x7f", "\xff\x01"};
+    assert(engine.Execute(session, "SET BLOCK 1 0 IN m a=$1, b=$2", partial).starts_with(":"));
+    const std::array<std::optional<std::string>, 4> full{"\x55\xaa\x2b", "\x81\x42\x24\x18\xc3", "name", "\x02\x01"};
+    assert(engine.Execute(session, "SET BLOCK 1 1 IN m a=$1, n=$2, s=$3, b=$4", full).starts_with(":"));
+    assert(engine.Execute(session, "GET BLOCK 1 0 FROM m") ==
+        "*4\r\n$3\r\n\x01\x80\x7f\r\n_\r\n_\r\n$2\r\n\xff\x01\r\n");
+    assert(engine.Execute(session, "GET BLOCKS (1 1), (1 0) FROM m COLUMNS b, s, n, a") ==
+        "*2\r\n*4\r\n$2\r\n\x02\x01\r\n$4\r\nname\r\n$5\r\n\x81\x42\x24\x18\xc3\r\n$3\r\n\x55\xaa\x2b\r\n"
+        "*4\r\n$2\r\n\xff\x01\r\n_\r\n_\r\n$3\r\n\x01\x80\x7f\r\n");
+}
+
 void WideBlockDecodesAfterReleasingTheChunkLock() {
     test::ScopedTempDir dir("chunkdb-wide-block-decode-lock");
     StoreConfig config;
@@ -204,5 +279,7 @@ int main() {
     ExactSharedPlans();
     RefusalPrecedesBodyAllocation();
     FullAreaPageSkipsTheRejectedFormAllocation();
+    FilteredValuesCompactInPlace();
+    PointRepliesKeepBitsPacked();
     WideBlockDecodesAfterReleasingTheChunkLock();
 }
