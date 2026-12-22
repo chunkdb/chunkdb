@@ -1634,6 +1634,14 @@ class Parser {
             return create;
         }
         if (Accept("alter")) {
+            if (Accept("replication")) {
+                Expect("group");
+                const bool add = Accept("add");
+                if (!add) Expect("remove");
+                Expect("member");
+                if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted member ID");
+                return AlterReplicationGroup{add, Take().text};
+            }
             if (Accept("user")) {
                 AlterUser alter;
                 alter.user = Name("a user name");
@@ -1795,19 +1803,45 @@ class Parser {
             return EnableFeature{.name = Take().text};
         }
         if (Accept("replication")) {
+            constexpr auto limit = std::numeric_limits<std::uint64_t>::max();
             if (Accept("fetch")) {
-                constexpr auto max = std::numeric_limits<std::uint64_t>::max();
                 ReplicationFetch fetch;
-                fetch.term = Unsigned("a preceding log term", max);
-                fetch.index = Unsigned("a preceding log index", max);
-                if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", max);
+                fetch.snapshot = Accept("snapshot");
+                fetch.term = Unsigned("a preceding log term", limit);
+                fetch.index = Unsigned("a preceding log index", limit);
+                if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", limit);
                 return fetch;
             }
-            Expect("hello");
             const auto text = [&] {
                 if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted peer identity field");
                 return Take().text;
             };
+            const bool vote = Accept("vote");
+            if (vote || Accept("append")) {
+                ReplicationRpc rpc;
+                rpc.vote = vote;
+                rpc.instance = text();
+                rpc.term = Unsigned("an election term", limit);
+                rpc.previous_term = Unsigned("a log term", limit);
+                rpc.previous_index = Unsigned("a log index", limit);
+                rpc.prefix = text();
+                if (!vote) {
+                    rpc.commit = Unsigned("a committed index", limit);
+                    if (Accept("entry")) {
+                        rpc.entry_term = Unsigned("an entry term", limit);
+                        rpc.payload = text();
+                        if (!rpc.entry_term || rpc.payload.size() != 192U)
+                            Fail(Peek().column, "expected a positive term and 96-byte election entry in hex");
+                    } else if (Accept("snapshot")) {
+                        rpc.snapshot = text();
+                        rpc.payload = text();
+                        if (rpc.snapshot.size() != 64U || rpc.payload.size() != 192U)
+                            Fail(Peek().column, "expected a 32-byte digest and 96-byte election entry in hex");
+                    }
+                }
+                return rpc;
+            }
+            Expect("hello");
             return ReplicationHello{text(), text(), text(), text()};
         }
         if (Accept("show")) {

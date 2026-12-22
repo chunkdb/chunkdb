@@ -8,13 +8,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <ios>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "chunkdb/crc32.hpp"
@@ -30,6 +35,7 @@
 #include "wal_writer.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "change_feed.hpp"
+#include "secondary_index.hpp"
 #include "statement_control.hpp"
 
 #ifdef _WIN32
@@ -42,6 +48,122 @@
 #endif
 
 namespace chunkdb {
+
+namespace {
+
+// I/O exception constructors format their own messages. Keep the original
+// diagnostic and give each throw fresh storage while preserving typed catches.
+template <typename Error>
+class CheckpointIoError final : public Error {
+  public:
+    template <typename... Args>
+    CheckpointIoError(const char* message, Args&&... args)
+        : Error(std::forward<Args>(args)...), message_(message) {}
+
+    const char* what() const noexcept override { return message_.c_str(); }
+
+  private:
+    std::string message_;
+};
+
+}  // namespace
+
+void ChunkStore::CheckpointError::Capture(const std::exception* error) noexcept {
+    *this = {};
+    if (!error) {
+        kind = Kind::kUnknown;
+        return;
+    }
+    if (dynamic_cast<const std::bad_alloc*>(error)) {
+        kind = dynamic_cast<const std::bad_array_new_length*>(error) ? Kind::kBadArrayNewLength : Kind::kBadAlloc;
+        return;
+    }
+
+    const auto* file = dynamic_cast<const std::filesystem::filesystem_error*>(error);
+    std::string_view table;
+    if (const auto* io = dynamic_cast<const std::system_error*>(error)) {
+        code = io->code();
+        if (const auto* sync = dynamic_cast<const SyncFailedError*>(io)) {
+            kind = Kind::kSync;
+            fenced_table = sync->fenced_table();
+        } else if (file) {
+            kind = Kind::kFilesystem;
+        } else if (dynamic_cast<const std::ios_base::failure*>(io)) {
+            kind = Kind::kStream;
+        } else {
+            kind = Kind::kSystem;
+        }
+    } else if (const auto* unknown = dynamic_cast<const WriteOutcomeUnknownError*>(error)) {
+        kind = Kind::kWriteOutcomeUnknown;
+        outcome_stage = unknown->stage_;
+        table = unknown->table();
+    } else if (dynamic_cast<const IndexRunReadError*>(error)) {
+        kind = Kind::kIndexRunRead;
+    } else if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(error)) {
+        kind = Kind::kIndexRecoveryRequired;
+    } else if (dynamic_cast<const std::invalid_argument*>(error)) {
+        kind = Kind::kInvalidArgument;
+    } else if (dynamic_cast<const std::out_of_range*>(error)) {
+        kind = Kind::kOutOfRange;
+    } else if (dynamic_cast<const std::length_error*>(error)) {
+        kind = Kind::kLength;
+    } else if (dynamic_cast<const std::logic_error*>(error)) {
+        kind = Kind::kLogic;
+    } else if (dynamic_cast<const std::overflow_error*>(error)) {
+        kind = Kind::kOverflow;
+    } else {
+        kind = Kind::kRuntime;
+    }
+
+    try {
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_ERROR_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
+        auto captured = std::make_unique<Details>();
+        captured->message = error->what();
+        if (file) {
+            captured->path1 = file->path1();
+            captured->path2 = file->path2();
+        }
+        if (!table.empty()) captured->table = table;
+        details = std::move(captured);
+    } catch (const std::bad_alloc&) {
+        // Raise can still report the original failure with a generic message.
+    }
+}
+
+[[noreturn]] void ChunkStore::CheckpointError::Raise() const {
+    const char* message = details ? details->message.c_str() : "checkpoint failed";
+    switch (kind) {
+        case Kind::kRuntime: throw std::runtime_error(message);
+        case Kind::kLogic: throw std::logic_error(message);
+        case Kind::kInvalidArgument: throw std::invalid_argument(message);
+        case Kind::kLength: throw std::length_error(message);
+        case Kind::kOutOfRange: throw std::out_of_range(message);
+        case Kind::kOverflow: throw std::overflow_error(message);
+        case Kind::kSystem:
+            throw CheckpointIoError<std::system_error>(message, code);
+        case Kind::kFilesystem:
+            if (!details) throw CheckpointIoError<std::filesystem::filesystem_error>(message, "", code);
+            throw CheckpointIoError<std::filesystem::filesystem_error>(message, "",
+                std::filesystem::path(details->path1.native().c_str()),
+                std::filesystem::path(details->path2.native().c_str()), code);
+        case Kind::kSync:
+            throw CheckpointIoError<SyncFailedError>(message, std::system_error(code), fenced_table);
+        case Kind::kStream:
+            throw CheckpointIoError<std::ios_base::failure>(message, "", code);
+        case Kind::kIndexRunRead: throw IndexRunReadError(message);
+        case Kind::kIndexRecoveryRequired: throw SecondaryIndexRecoveryRequiredError();
+        case Kind::kWriteOutcomeUnknown: {
+            WriteOutcomeUnknownError outcome(message, outcome_stage);
+            if (!details || details->table.empty()) throw outcome;
+            throw WriteOutcomeUnknownError(outcome, std::make_shared<const std::string>(details->table.c_str()));
+        }
+        case Kind::kBadArrayNewLength: throw std::bad_array_new_length();
+        case Kind::kBadAlloc: throw std::bad_alloc();
+        case Kind::kUnknown: throw std::runtime_error("unknown checkpoint failure");
+        case Kind::kNone: break;
+    }
+    throw std::logic_error("no checkpoint error to report");
+}
 
 [[nodiscard]] std::size_t CheckpointHysteresisTarget(std::size_t lower_bound) noexcept {
     if (lower_bound <= 1) {
@@ -206,7 +328,7 @@ void ChunkStore::CheckChunkCheckpointFailureLocked(const ChunkCoord& coord,
             std::shared_lock admission(backup_maintenance_mutex_, std::try_to_lock);
             if (admission.owns_lock()) {
                 QueueRelaxedCheckpointLocked(coord, chunk);
-                std::rethrow_exception(chunk.checkpoint_error);
+                chunk.checkpoint_error.Raise();
             }
         } else {
             (void)CheckpointChunk(coord, owner);
@@ -244,9 +366,9 @@ void ChunkStore::MaybeCheckpointChunk(
     // Foreground policy and legacy maintenance backpressure run in the caller.
     try {
         (void)CheckpointChunk(chunk_coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint, flush_indexes);
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
         if (durability_mode_ == DurabilityMode::kRelaxed)
-            chunk->checkpoint_error = std::current_exception();
+            chunk->checkpoint_error.Capture(&error);
         throw;
     }
 }
@@ -694,7 +816,7 @@ bool ChunkStore::CheckpointChunk(
             *out_image_committed = image_committed;
         }
         snapshot_write.Finish();
-        chunk->checkpoint_error = nullptr;
+        chunk->checkpoint_error = {};
         return true;
     } catch (const std::exception& e) {
         if (shared_wal_removal_pending) ScopedDurabilitySync::Fail();
@@ -717,16 +839,20 @@ bool ChunkStore::CheckpointChunk(
         // while a failed sync of a live artifact has already fenced the store.
         snapshot_write.Finish();
         if (failure_log == CheckpointFailureLog::kCheckpoint) {
-            LogMessage(
-                LogLevel::kError,
-                LogComponent::kRecovery,
-                "checkpoint failed",
-                {
-                    {"chunk_x", std::to_string(chunk_coord.x)},
-                    {"chunk_y", std::to_string(chunk_coord.y)},
-                    {"image_committed", image_committed ? "true" : "false"},
-                    {"error", e.what()},
-                });
+            try {
+                LogMessage(
+                    LogLevel::kError,
+                    LogComponent::kRecovery,
+                    "checkpoint failed",
+                    {
+                        {"chunk_x", std::to_string(chunk_coord.x)},
+                        {"chunk_y", std::to_string(chunk_coord.y)},
+                        {"image_committed", image_committed ? "true" : "false"},
+                        {"error", e.what()},
+                    });
+            } catch (const std::bad_alloc&) {
+                // Losing the log line must not replace the checkpoint failure.
+            }
         }
         throw;
     }

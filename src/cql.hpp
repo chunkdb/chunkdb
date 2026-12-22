@@ -443,6 +443,23 @@ struct SwapTables {
 struct ShowMetrics {};
 struct ShowStatus {};
 struct ShowReplicationGroup {};
+struct AlterReplicationGroup {
+    bool add = false;
+    std::string member{};
+};
+struct ReplicationRpc {
+    bool vote = false;
+    std::string instance{};
+    std::uint64_t term = 0;
+    std::uint64_t previous_term = 0;
+    std::uint64_t previous_index = 0;
+    std::string prefix{};
+    std::uint64_t commit = 0;
+    std::uint64_t entry_term = 0;
+    // The digest preceding the leader's base. `payload` is then the base.
+    std::string snapshot{};
+    std::string payload{};
+};
 struct ReplicationHello {
     std::string group;
     std::string member;
@@ -450,6 +467,7 @@ struct ReplicationHello {
     std::string roster;
 };
 struct ReplicationFetch {
+    bool snapshot = false;
     std::uint64_t term = 0U;
     std::uint64_t index = 0U;
     std::uint64_t offset = 0U;
@@ -620,6 +638,8 @@ using Statement = std::variant<
     ShowMetrics,
     ShowStatus,
     ShowReplicationGroup,
+    AlterReplicationGroup,
+    ReplicationRpc,
     ReplicationHello,
     ReplicationFetch,
     ShowConnections,

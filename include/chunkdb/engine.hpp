@@ -66,6 +66,7 @@ class ReadRightCheck;
 struct PendingLogin;
 struct ReplicationVoter;
 struct ReplicationPushValue;
+struct ReplicationSnapshotStream;
 enum class Right : std::uint8_t;
 enum class ServerRight : std::uint8_t;
 
@@ -367,6 +368,8 @@ struct SessionState {
     ChannelBindings channel_bindings;
     bool channel_bound_login = false;
     std::shared_ptr<const ReplicationVoter> replication_peer{};
+    std::uint64_t replication_term = 0U;
+    std::shared_ptr<const ReplicationSnapshotStream> replication_snapshot{};
     // The incarnation of that user at login, also the incarnation of
     // `user_ticket` (UserRegistry::FindIncarnation).
     std::uint64_t user_incarnation = 0U;

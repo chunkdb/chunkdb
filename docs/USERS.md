@@ -78,9 +78,9 @@ REPLICATION permits [WATCH REPLICATION](reference/feed/watch-replication.md#watc
 | WATCH table REPLICATION | REPLICATION on `*` for the life of the watch |
 | SWAP TABLES | ADMIN on both tables |
 | ALTER TABLE ... RENAME TO | ADMIN on the table, and on the new name, a matching prefix, or all tables |
-| SHOW METRICS, SHOW STATUS | MONITOR, or ADMIN on all tables |
+| SHOW METRICS, SHOW STATUS, SHOW REPLICATION GROUP | MONITOR, or ADMIN on all tables |
 | WATCH CATALOG | MONITOR, or ADMIN on all tables; user records and slot owners also need MANAGES USERS |
-| RELOAD TLS, ENABLE FEATURE | ADMIN on all tables |
+| RELOAD TLS, ENABLE FEATURE, ALTER REPLICATION GROUP | ADMIN on all tables |
 | FLUSH WAL | WRITE on at least one table or prefix |
 | SHOW TABLES | None; results include accessible tables only |
 | SHOW SLOTS | None for an unscoped listing, which includes accessible tables only. SHOW SLOTS ON needs READ on that table. MONITOR can list slots on any table. |
