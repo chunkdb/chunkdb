@@ -73,8 +73,8 @@ void Expect(const std::string& reply, std::string_view want) {
     std::abort();
 }
 
-// Copies the directory of a running member. Windows refuses to read a lock file
-// that is held, and nothing depends on its content.
+// Copies the directory of a running member without its lock files, which
+// Windows refuses to read while they are held.
 void CopyDirectory(const std::filesystem::path& from, const std::filesystem::path& to) {
     std::filesystem::create_directories(to);
     for (const auto& entry : std::filesystem::directory_iterator(from)) {
@@ -83,10 +83,7 @@ void CopyDirectory(const std::filesystem::path& from, const std::filesystem::pat
             CopyDirectory(entry.path(), target);
             continue;
         }
-        std::error_code error;
-        std::filesystem::copy_file(entry.path(), target, error);
-        if (error && from.filename() != kProcessLockDirName)
-            throw std::filesystem::filesystem_error("cannot copy", entry.path(), target, error);
+        if (from.filename() != kProcessLockDirName) std::filesystem::copy_file(entry.path(), target);
     }
 }
 
