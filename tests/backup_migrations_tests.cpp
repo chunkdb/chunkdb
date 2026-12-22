@@ -149,7 +149,7 @@ void CleanupWhileMigrationHoldsAdmission(bool stream) {
         if (stream) {
             auto staged = e.catalog->BackupStream({});
             while (!staged->Next().last) {}
-            assert(!std::filesystem::is_empty(source.path() / kBackupStagingName));
+            assert(std::filesystem::is_empty(source.path() / kBackupStagingName));
             trailer.set_value();
             staged.reset();
             return;
@@ -174,6 +174,21 @@ void CleanupWhileMigrationHoldsAdmission(bool stream) {
     if (!stream) assert(std::filesystem::exists(destination / kBackupIncompleteName));
     prepared.Release(); Ready(migration); assert(migration.get());
     e.catalog->SetMigrationTestHook(nullptr); e.catalog->SetBackupHookForTests(nullptr);
+}
+
+// A client that has read the whole archive can start another backup, also while
+// the server still holds the finished stream.
+void AStreamEndsWithItsLastFragment() {
+    test::ScopedTempDir source("chunkdb-backup-stream-end");
+    Engine e(source.path()); Reply(e.Run(kCreate), "+OK\r\n");
+    const auto first = e.catalog->BackupStream({});
+    bool busy = false;
+    try { (void)e.catalog->BackupStream({}); }
+    catch (const BackupBusyError&) { busy = true; }
+    assert(busy);
+    while (!first->Next().last) {}
+    const auto second = e.catalog->BackupStream({});
+    while (!second->Next().last) {}
 }
 
 void GrantCoherence() {
@@ -479,7 +494,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     assert(argc == 1);
-    RestoreHistory(); MetadataCutAndCopyProgress(); GrantCoherence(); DropWaitsForBackupMetadata(); CancelAdmission(); InvalidLedgerAndFencedBackup(); PoisonWhileOrdinaryDdlWaits(); OrdinaryDdlAndMigration(); ReleaseDropsStore();
+    RestoreHistory(); MetadataCutAndCopyProgress(); AStreamEndsWithItsLastFragment(); GrantCoherence(); DropWaitsForBackupMetadata(); CancelAdmission(); InvalidLedgerAndFencedBackup(); PoisonWhileOrdinaryDdlWaits(); OrdinaryDdlAndMigration(); ReleaseDropsStore();
     CleanupWhileMigrationHoldsAdmission(false); CleanupWhileMigrationHoldsAdmission(true);
-    std::puts("backup migrations: 12 groups passed");
+    std::puts("backup migrations: 13 groups passed");
 }
