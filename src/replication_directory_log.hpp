@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "replication_group.hpp"
+#include "replication_log_entry.hpp"
 #include "replication_log_segments.hpp"
 
 namespace chunkdb {
@@ -18,18 +19,6 @@ inline constexpr std::string_view kReplicationDirectoryLogName = "chunkdb.replic
 inline constexpr std::string_view kReplicationAppliedName = "chunkdb.replication.applied";
 inline constexpr std::size_t kReplicationLogMaxBytes = 64U * 1024U * 1024U;
 inline constexpr std::size_t kReplicationLogMaxEntries = 65536U;
-
-struct DirectoryLogPosition {
-    std::uint64_t term = 0;
-    std::uint64_t index = 0;
-    friend bool operator==(const DirectoryLogPosition&, const DirectoryLogPosition&) = default;
-};
-
-struct DirectoryLogEntry {
-    DirectoryLogPosition position{};
-    std::vector<std::uint8_t> payload{};
-    friend bool operator==(const DirectoryLogEntry&, const DirectoryLogEntry&) = default;
-};
 
 [[nodiscard]] crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix,
     const DirectoryLogEntry& entry);

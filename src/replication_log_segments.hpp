@@ -10,10 +10,10 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "crypto.hpp"
+#include "replication_log_entry.hpp"
 
 namespace chunkdb {
 
-struct DirectoryLogEntry;
 class WalAppendStream;
 
 inline constexpr std::string_view kReplicationSegmentsName = "chunkdb.replication.segments";
