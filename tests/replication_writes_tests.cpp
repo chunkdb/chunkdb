@@ -34,6 +34,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "catalog_feed.hpp"
 #include "maintenance_pool.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
