@@ -48,7 +48,7 @@ In this example COMMIT closes the transaction even though it reports CONFLICT. W
 Two transactions can commit changes to different blocks in the same chunk.
 For block statements, COMMIT compares presence and stored values with the original snapshot, including the exact bits of floating-point values.
 A block changed and then restored to that same state can still pass the check.
-GET CHUNK, SET CHUNK, GET AREA and AGGREGATE require the original chunk revision for the chunks they cover, even if the values were restored.
+GET CHUNK, SET CHUNK, SET CHUNKS, GET AREA, AGGREGATE and [area writes](reference/chunks/area-writes.md) require the original chunk revision for the chunks they cover, even if the values were restored.
 
 ## 4. Reread and recompute
 

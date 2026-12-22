@@ -30,6 +30,7 @@ Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-
 - [Secondary index statements, build progress and catalog fields](protocol/secondary-indexes.md)
 - [Table stats in the protocol](protocol/table-stats.md)
 - [Area paging and downsampling](protocol/area-paging.md)
+- [Area writes and SET CHUNKS](protocol/area-writes.md)
 - [SCAN CHUNKS and block selection](protocol/scan-chunks.md)
 - [Aggregate replies](protocol/aggregate.md)
 - <a name="block-batches"></a>[Block batches](protocol/block-batches.md)

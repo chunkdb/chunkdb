@@ -1327,7 +1327,11 @@ void TestFollowerTable() {
     assert(pair.primary.Run("SET BLOCK 0 0 IN t n = 1").front() == ':');
     const auto form = Form(pair.primary.Run("GET CHUNK 0 0 FROM t"));
     ExpectError(follower.Run("SET CHUNK 0 0 IN f $1", Parameters{form}), "INVALID_ARGUMENT reason=follower ");
+    ExpectError(follower.Run("SET CHUNKS IN f (0 0 $1)", Parameters{form}), "INVALID_ARGUMENT reason=follower ");
+    ExpectError(follower.Run("SET AREA 0 0 TO 0 0 IN f n = 1"), "INVALID_ARGUMENT reason=follower ");
+    ExpectError(follower.Run("DELETE BLOCKS 0 0 TO 1 1 FROM f"), "INVALID_ARGUMENT reason=follower ");
     assert(follower.Run("BEGIN") == "+OK\r\n");
+    ExpectError(follower.Run("SET AREA 0 0 TO 0 0 IN f n = 1"), "INVALID_ARGUMENT reason=follower ");
     ExpectError(follower.Run("SET BLOCK 0 0 IN f n = 1"), "INVALID_ARGUMENT reason=follower ");
     ExpectError(follower.Run("DELETE BLOCK 0 0 FROM f"), "INVALID_ARGUMENT reason=follower ");
     assert(follower.Run("ROLLBACK") == "+OK\r\n");

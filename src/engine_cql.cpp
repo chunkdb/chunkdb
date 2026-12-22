@@ -1335,7 +1335,7 @@ void RequireNoVersionInTxn(const SessionState& session, const std::optional<std:
     }
 }
 
-// The expressions of one SET BLOCK or DELETE BLOCK, planned against the
+// The expressions of one point or selection write, planned against the
 // table's columns as they are.
 struct BlockWritePlan {
     std::optional<expr::ConditionPlan> condition;
@@ -1343,6 +1343,7 @@ struct BlockWritePlan {
     // The block columns they read (schema indexes, ascending).
     std::vector<std::size_t> block_slots;
     bool reads_now = false;
+    bool reads_position = false;
     bool reads_chunk_columns = false;
     // Whether the statement depends on the chunk as it is: a condition, or
     // a value that reads a block or chunk column.
@@ -1358,6 +1359,7 @@ struct BlockWritePlan {
         return (plan.condition && plan.condition->Reads(op)) || (plan.assignments && plan.assignments->Reads(op));
     };
     plan.reads_now = reads(expr::Op::kNow);
+    plan.reads_position = reads(expr::Op::kPosX) || reads(expr::Op::kPosY) || reads(expr::Op::kPosZ);
     plan.reads_chunk_columns = reads(expr::Op::kChunkColumn);
     if (plan.condition) plan.block_slots = plan.condition->BlockSlots();
     if (plan.assignments) {
@@ -1429,7 +1431,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 [[nodiscard]] bool AllowedInTransaction(const cql::Statement& statement, bool read_only) {
     if (SessionControl(statement)) return true;
     if (std::holds_alternative<cql::SetBlock>(statement) || std::holds_alternative<cql::DeleteBlock>(statement) ||
-        std::holds_alternative<cql::SetChunk>(statement))
+        std::holds_alternative<cql::SetChunk>(statement) || std::holds_alternative<cql::SetChunks>(statement) ||
+        std::holds_alternative<cql::WriteArea>(statement))
         return !read_only;
     if (std::holds_alternative<cql::ScanChunks>(statement)) return read_only;
     return std::holds_alternative<cql::GetBlock>(statement) || std::holds_alternative<cql::GetBlockPoints>(statement) ||
@@ -1848,6 +1851,12 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::DeleteBlock& del) { info.verb = "DELETE BLOCK"; info.table = del.table; info.chunks = 1U; },
             [&](const cql::GetChunk& get) { info.verb = "GET CHUNK"; info.table = get.table; info.chunks = 1U; },
             [&](const cql::SetChunk& set) { info.verb = "SET CHUNK"; info.table = set.table; info.chunks = 1U; },
+            [&](const cql::SetChunks& set) { info.verb = "SET CHUNKS"; info.table = set.table; info.chunks = set.chunks.size(); },
+            [&](const cql::WriteArea& write) {
+                info.verb = write.remove ? (write.blocks ? "DELETE BLOCKS" : "DELETE AREA")
+                                         : (write.blocks ? "SET BLOCKS" : "SET AREA");
+                info.table = write.table;
+            },
             [&](const cql::GetArea& get) { info.verb = get.blocks ? "GET BLOCKS" : "GET AREA"; info.table = get.table; },
             [&](const cql::Aggregate& aggregate) { info.verb = "AGGREGATE"; info.table = aggregate.table; },
             [&](const cql::ScanChunks& scan) { info.verb = "SCAN CHUNKS"; info.table = scan.table; },
@@ -2373,6 +2382,17 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     if (const auto write = WriteWithIdOf(parsed.statement);
         write && session.transaction == nullptr && RightOnTable(session, *write->table).has_value())
         repeatable_parameters = parsed.parameters;
+    if (const auto* batch = std::get_if<cql::SetChunks>(&parsed.statement)) {
+        const auto table = find(batch->table);
+        if (!table) return missing(batch->table);
+        const auto bytes = ChunkFormBytes(table->geometry(), false);
+        request.parameter_limits.assign(parsed.parameters, 0U);
+        for (const auto& input : batch->chunks) request.parameter_limits[input.state.index - 1U] = bytes;
+        request.parameter_bytes_limit = kMaxStatementParameterBytes;
+        AllowTagParameter(request, batch->tag);
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
     if (const auto* chunk = std::get_if<cql::SetChunk>(&parsed.statement); chunk != nullptr) {
         const std::shared_ptr<Table> table = find(chunk->table);
         if (table == nullptr) {
@@ -2452,11 +2472,12 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     }
     const auto* set = std::get_if<cql::SetBlock>(&parsed.statement);
     const auto* del = std::get_if<cql::DeleteBlock>(&parsed.statement);
-    if (set == nullptr && (del == nullptr ||
-            (!del->expressions && !del->publish && del->tag.index == 0U && del->id.index == 0U))) {
+    const auto* area = std::get_if<cql::WriteArea>(&parsed.statement);
+    if (!area && !set &&
+        (!del || (!del->expressions && !del->publish && del->tag.index == 0U && del->id.index == 0U))) {
         return reject(Protocol::Error("UNKNOWN_COMMAND", "this statement is not available yet"));
     }
-    const std::string& table_name = set != nullptr ? set->table : del->table;
+    const std::string& table_name = area ? area->table : set ? set->table : del->table;
     const std::shared_ptr<Table> table = find(table_name);
     if (table == nullptr) {
         return missing(table_name);
@@ -2467,7 +2488,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     const auto& layout = geometry.layout();
     request.parameter_limits.assign(parsed.parameters, 0);
     // An expression's parameter takes the type the plan gives it.
-    if (const auto& expressions = set != nullptr ? set->expressions : del->expressions) {
+    if (const auto& expressions = area ? area->expressions : set ? set->expressions : del->expressions) {
         try {
             ForEachExpressionParameter(PlanBlockWrite(*expressions, geometry), [&](const expr::ParameterType& parameter) {
                 request.parameter_limits[parameter.index - 1U] = ParameterBytes(parameter.type);
@@ -2495,9 +2516,9 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     // each payload, not the sum of column maxima: small values may fit even
     // when their columns allow a much larger total.
     request.parameter_bytes_limit = kMaxStatementParameterBytes;
-    AllowMessageParameter(request, set != nullptr ? set->publish.get() : del->publish.get());
-    AllowTagParameter(request, set != nullptr ? set->tag : del->tag);
-    AllowIdParameter(request, set != nullptr ? set->id : del->id);
+    if (!area) AllowMessageParameter(request, set ? set->publish.get() : del->publish.get());
+    AllowTagParameter(request, area ? area->tag : set ? set->tag : del->tag);
+    if (!area) AllowIdParameter(request, set ? set->id : del->id);
     request.plan = PayloadPlan::kParameters;
     if (block_syntax_budget && set != nullptr && !set->expressions && !set->returning) {
         const auto bytes = BlockSyntaxBytes(*set, block_syntax_budget->limit());
@@ -2635,7 +2656,8 @@ std::string CommandEngine::ExecuteStatement(
                 const auto [table, right] = std::visit([](const auto& statement) -> std::pair<const std::string*, Right> {
                     using T = std::decay_t<decltype(statement)>;
                     if constexpr (std::is_same_v<T, cql::SetBlock> || std::is_same_v<T, cql::DeleteBlock> ||
-                                  std::is_same_v<T, cql::SetChunk>)
+                                  std::is_same_v<T, cql::SetChunk> || std::is_same_v<T, cql::SetChunks> ||
+                                  std::is_same_v<T, cql::WriteArea>)
                         return {&statement.table, Right::kWrite};
                     if constexpr (std::is_same_v<T, cql::GetArea> || std::is_same_v<T, cql::Aggregate> ||
                                   std::is_same_v<T, cql::ScanChunks> || std::is_same_v<T, cql::GetBlockValues>)
@@ -3566,6 +3588,14 @@ std::string CommandEngine::ExecuteStatement(
                         state.version = version;
                         state.commit_time_ms = time;
                     });
+                },
+                [&](const cql::WriteArea& write) {
+                    command_class = MetricsRegistry::CommandClass::kChunkWrite;
+                    return GroupWrite(session, &write, nullptr, parameters, info, continuation, reserve_reply);
+                },
+                [&](const cql::SetChunks& set) {
+                    command_class = MetricsRegistry::CommandClass::kChunkWrite;
+                    return GroupWrite(session, nullptr, &set, parameters, info, continuation, reserve_reply);
                 },
                 [&](const cql::GetArea& get) {
                     command_class = MetricsRegistry::CommandClass::kRange;
@@ -5951,6 +5981,406 @@ void CommandEngine::TxnWrite(
         undo();
         throw;
     }
+}
+
+namespace {
+
+// Use the stored bits, including validity, so adjacent packed values, NaNs
+// and signed zero count in exactly the blocks that changed.
+template <class Before, class Visit>
+void VisitGroupChanges(const ChunkLayout& layout, const Before& before, const ChunkState& after, Visit visit) {
+    const auto variables = VarChangedBlocks(before.vars, after.vars, layout.block_count());
+    std::vector<std::uint8_t> old_bits, new_bits;
+    for (std::size_t block = 0U; block < layout.block_count(); ++block) {
+        if (block % 1024U == 0U) CheckStatementCancellation();
+        const bool present = BlockPresent(before.presence_bitmap, block);
+        if (present == BlockPresent(after.presence_bitmap, block)) {
+            if (!present) continue;
+            const auto differs = [&](const ChunkLayout::FixedColumn& column) {
+                if (column.validity != ChunkLayout::kNoValidity &&
+                    ((before.payload[column.validity + block / 8U] ^ after.payload[column.validity + block / 8U]) &
+                        (1U << (block % 8U))) != 0U) return true;
+                const auto offset = column.values * 8U + block * column.width;
+                old_bits.resize((column.width + 7U) / 8U);
+                new_bits.resize(old_bits.size());
+                ReadValueBits(before.payload.data(), offset, old_bits.data(), column.width);
+                ReadValueBits(after.payload.data(), offset, new_bits.data(), column.width);
+                return old_bits != new_bits;
+            };
+            const auto& fixed = layout.fixed_columns();
+            if (!variables[block] && !std::any_of(fixed.begin(), fixed.end(), differs)) continue;
+        }
+        visit(block, present);
+    }
+}
+
+// Without a version the chunks are a transaction's own until COMMIT, and
+// `versions` is null.
+std::string GroupReplyPrefix(std::uint8_t dims, std::optional<std::uint64_t> version, std::span<const ChunkCoord> chunks,
+    std::uint64_t blocks, bool returning) {
+    std::string out;
+    Protocol::AppendMapHeader(out, returning ? 4U : 3U);
+    Protocol::AppendBulk(out, "chunks");
+    Protocol::AppendInteger(out, static_cast<std::uint64_t>(chunks.size()));
+    Protocol::AppendBulk(out, "blocks");
+    Protocol::AppendInteger(out, blocks);
+    Protocol::AppendBulk(out, "versions");
+    if (version) {
+        Protocol::AppendArrayHeader(out, chunks.size());
+        for (const auto& coord : chunks) {
+            Protocol::AppendArrayHeader(out, dims + 1U);
+            Protocol::AppendInteger(out, coord.x);
+            Protocol::AppendInteger(out, coord.y);
+            if (dims == 3U) Protocol::AppendInteger(out, coord.z);
+            Protocol::AppendInteger(out, *version);
+        }
+    } else {
+        Protocol::AppendNull(out);
+    }
+    if (returning) Protocol::AppendBulk(out, "rows");
+    return out;
+}
+
+struct ChunkConditionFailure final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+}  // namespace
+
+std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteArea* area,
+    const cql::SetChunks* batch, std::span<const std::optional<std::string>> parameters,
+    StatementLogInfo* info, std::unique_ptr<ReplyContinuation>* continuation,
+    const std::function<void(std::size_t)>* reserve_reply) {
+    const auto& table = area ? area->table : batch->table;
+    RequireRight(session, table, Right::kWrite);
+    auto* const txn = session.transaction.get();
+    if (batch && txn) {
+        for (const auto& input : batch->chunks) {
+            RequireNoVersionInTxn(session, input.if_version);
+            if (input.if_absent) throw std::invalid_argument("IF ABSENT is not used inside a transaction");
+        }
+    }
+    const auto* tag = WriteTagFor(session, area ? area->tag : batch->tag, parameters);
+    const auto lease = WriteLease(session, table, batch ? "SET CHUNKS" : area->remove ? "DELETE" : "SET");
+    auto& store = lease.store();
+    const auto& geometry = store.geometry();
+    const auto& layout = geometry.layout();
+    const auto& limits = store.query_limits();
+    RequireDimensions(geometry, area ? area->dims : batch->dims);
+    RequireWriteTag(store, tag);
+
+    // Charge private copies to the same limits as whole-chunk transactions.
+    std::size_t bytes_held = 0U;
+    TxnBlockMemoryResource memory(txn ? txn->bytes : bytes_held, txn_budget_.bytes, config_.txn_max_bytes,
+        config_.txn_total_bytes);
+    struct ReleaseCopies {
+        TxnBlockMemoryResource& memory;
+        ~ReleaseCopies() { memory.Release(memory.allocated_bytes()); }
+    } release{memory};
+    // Before any chunk is locked, transactions past their duration give up
+    // what they hold, as for a transaction's own edits.
+    const auto reserve = [&](std::size_t bytes) {
+        try {
+            memory.Reserve(bytes);
+        } catch (const TxnBlockGlobalLimit&) {
+            EndExpiredTransactions();
+            memory.Reserve(bytes);
+        }
+    };
+    // A standalone write evaluates under its chunk locks, a transaction
+    // holds none before COMMIT.
+    const auto charge = [&](std::size_t bytes) {
+        if (txn) reserve(bytes);
+        else memory.Reserve(bytes);
+    };
+    std::vector<TxnChunkWrite> writes;
+    std::map<ChunkCoord, const cql::ChunkInput*> inputs;
+    AreaSelection selection;
+    BlockWritePlan plan;
+    std::vector<ColumnValue> values;
+    std::optional<ReturningRows> rows;
+    std::vector<std::size_t> returned;
+    std::vector<std::size_t> return_slots;
+    const auto budget = limits.max_area_response_bytes;
+    if (batch) {
+        if (batch->chunks.size() > limits.txn_max_written_chunks) throw TxnWrittenChunksError(limits.txn_max_written_chunks);
+        const auto bound = ChunkFormBytes(geometry, false);
+        const auto current = layout.schema().version;
+        writes.reserve(batch->chunks.size());
+        for (const auto& input : batch->chunks) {
+            CheckStatementCancellation();
+            if (!inputs.emplace(input.coord, &input).second)
+                throw std::invalid_argument("a chunk appears twice in SET CHUNKS");
+            const auto& frame = parameters[input.state.index - 1U];
+            if (!frame) throw std::invalid_argument("the chunk cannot be NULL");
+            const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(frame->data()), frame->size());
+            const auto form = ParseChunkFormSections(bytes, bound, ChunkFormReadMode::kMutation);
+            if (form.header.schema_version != current)
+                return Protocol::Error("SCHEMA_MISMATCH", "encode every chunk with the current schema",
+                    {{"current", std::to_string(current)}, {"actual", std::to_string(form.header.schema_version)}, {"table", table}});
+            const auto admitted = DecodedStateBytesAtLeast(geometry, form, false);
+            reserve(admitted);
+            auto state = DecodeSectionedChunkState(geometry, bytes, kVarMaxChunkBytesLimit, {}, bound);
+            if (StateBytes(state) > admitted) reserve(StateBytes(state) - admitted);
+            writes.push_back({input.coord, std::move(state)});
+        }
+    } else {
+        selection = SelectArea(geometry, area->around, area->blocks, area->dims,
+            {area->x0, area->y0, area->z0}, {area->x1, area->y1, area->z1}, area->radius);
+        if (detail::AreaRequestedExceeds(selection.chunks, limits.max_area_chunks))
+            throw std::invalid_argument("area exceeds its limit of " + std::to_string(limits.max_area_chunks) + " requested chunks");
+        const detail::AreaCursor cells(selection.chunks);
+        for (auto coord = std::optional{cells.First()}; coord; coord = cells.Next(*coord)) {
+            CheckStatementCancellation();
+            if (writes.size() == limits.txn_max_written_chunks) throw TxnWrittenChunksError(limits.txn_max_written_chunks);
+            // Admit the fixed footprint before pinning the entire selection.
+            reserve(ChunkStateBytes(geometry));
+            writes.push_back({*coord, {}});
+        }
+        plan = PlanBlockWrite(*area->expressions, geometry);
+        values = ExpressionParameters(plan, parameters);
+        // The commit time of a transaction is known only at COMMIT.
+        if (txn && plan.reads_now)
+            throw std::invalid_argument("NOW() is not used in a transaction's writes; pass the time as a parameter");
+        if (area->returning) {
+            returned = ReturnedColumns(layout, *area->returning);
+            if (txn && area->returning->new_values &&
+                std::any_of(returned.begin(), returned.end(),
+                    [&](std::size_t index) { return layout.schema().columns[index].default_commit_time; }))
+                throw std::invalid_argument("RETURNING NEW of a DEFAULT COMMIT_TIME column is not used in a "
+                                            "transaction: its commit time is known only at COMMIT");
+            return_slots = returned;
+            std::sort(return_slots.begin(), return_slots.end());
+            return_slots.erase(std::unique(return_slots.begin(), return_slots.end()), return_slots.end());
+            rows.emplace(geometry.dims(), kMaxReturningRows, budget, 0U);
+        }
+    }
+    if (info) info->chunks = writes.size();
+    auto row_capture = rows && reserve_reply ? BlockReplyCaptureBound(layout, returned) : 0U;
+    if (row_capture) (*reserve_reply)(row_capture);
+
+    // `chunk` is the locked chunk, or the transaction's view of it.
+    const auto prepare = [&](const auto& chunk, std::uint64_t time, TxnChunkWrite& write) {
+        const auto coord = write.coord;
+        if (batch) {
+            const auto& input = *inputs.at(coord);
+            const auto current = store.ReportedVersion(chunk.version);
+            if ((input.if_version && *input.if_version != current) ||
+                (input.if_absent && ChunkPopulated(geometry, chunk.presence_bitmap, chunk.chunk_columns.get()))) {
+                auto name = std::to_string(coord.x) + "," + std::to_string(coord.y);
+                if (geometry.dims() == 3U) name += "," + std::to_string(coord.z);
+                throw ChunkConditionFailure(Protocol::Error("VERSION_MISMATCH", "",
+                    {{"reason", input.if_absent ? "if_absent" : "if_version"}, {"chunk", name},
+                        {"current", std::to_string(current)}}));
+            }
+            return true;
+        }
+        // Without WHERE only present blocks participate. A SET predicate
+        // can also select absent positions, for example WHERE NOT EXISTS.
+        const bool include_absent = !area->remove && plan.condition.has_value();
+        if (!include_absent && !ChunkPresent(chunk.presence_bitmap)) return false;
+        auto candidates = include_absent ? FullPresenceBitmap(geometry) : chunk.presence_bitmap;
+        if (selection.blocks && ClipToBox(geometry, *selection.blocks, coord, candidates) == 0U) return false;
+        std::vector<ColumnValue> metadata;
+        const auto& columns = chunk.chunk_columns ? chunk.chunk_columns : geometry.default_chunk_columns();
+        if (plan.reads_chunk_columns && columns) metadata = DecodeChunkColumns(geometry.chunk_schema(), columns->bytes);
+        auto& state = write.state;
+        bool editing = false;
+        std::vector<ColumnAssignment> assignments;
+        // The text and bytes changes of the whole chunk, merged once below:
+        // applied one block at a time, each would move every later value
+        // under the lock.
+        std::vector<VarChange> var_changes;
+        std::size_t deferred_bytes = 0U;
+        for (std::size_t block = 0U; block < layout.block_count(); ++block) {
+            if (block % 1024U == 0U) CheckStatementCancellation();
+            if (!BlockPresent(candidates, block)) continue;
+            const bool present = BlockPresent(chunk.presence_bitmap, block);
+            std::vector<ColumnValue> old;
+            if (present && !plan.block_slots.empty())
+                old = DecodeBlockSlots(layout, chunk.payload, chunk.vars, block, plan.block_slots);
+            expr::Inputs row{.exists = present, .block = old, .chunk = metadata, .now = time, .parameters = values};
+            if (plan.reads_position) {
+                const auto point = LookupBlockPoint(geometry, coord, block);
+                if (!point) throw std::out_of_range("expression reads a block position outside the 64-bit coordinate range");
+                row.x = point->x;
+                row.y = point->y;
+                row.z = point->z;
+            }
+            if (plan.condition && !expr::EvaluateCondition(*plan.condition, row)) continue;
+            if (!editing) {
+                charge(chunk.vars.encoded_size() + (columns ? columns->bytes.size() : 0U));
+                state = ChunkState{.version = chunk.version, .payload = chunk.payload, .presence_bitmap = chunk.presence_bitmap,
+                    .vars = chunk.vars, .written = chunk.written, .commit_time_ms = chunk.commit_time_ms,
+                    .chunk_columns = chunk.chunk_columns};
+                editing = true;
+            }
+            const auto first_change = var_changes.size();
+            if (area->remove) {
+                store.UnsetBlockInStateAtIndex(state, block, &var_changes);
+            } else {
+                auto computed = expr::EvaluateAssignments(*plan.assignments, row);
+                const auto& targets = plan.assignments->targets();
+                assignments.clear();
+                for (std::size_t i = 0U; i < targets.size(); ++i)
+                    assignments.push_back({layout.schema().columns[targets[i].slot].name, std::move(computed[i])});
+                store.SetTxnBlockInState(state, coord, block, assignments, &var_changes);
+            }
+            auto added = (var_changes.size() - first_change) * sizeof(VarChange);
+            for (auto at = first_change; at < var_changes.size(); ++at)
+                if (var_changes[at].value) added += var_changes[at].value->size();
+            if (added != 0U) charge(added);
+            deferred_bytes += added;
+        }
+        if (!var_changes.empty()) {
+            std::sort(var_changes.begin(), var_changes.end(),
+                [](const VarChange& lhs, const VarChange& rhs) { return lhs.key < rhs.key; });
+            VarUpdate update{.changes = std::move(var_changes), .replace = std::nullopt};
+            const auto size = state.vars.encoded_size();
+            const auto next = VarsSizeAfter(state.vars, update);
+            const auto metadata_bytes = columns ? columns->variable_bytes : 0U;
+            store.RequireVarWriteSize(size, next, metadata_bytes, chunk.written ? metadata_bytes : 0U);
+            if (next > size) charge(next - size);
+            (void)ApplyVarUpdate(&state.vars, std::move(update));
+            memory.Release(deferred_bytes);
+        }
+        return editing;
+    };
+
+    std::uint64_t changed = 0U;
+    const auto count_changed = [&](const auto& before, const TxnChunkWrite& write) {
+        const auto& after = write.state;
+        VisitGroupChanges(layout, before, after, [&](std::size_t block, bool present) {
+            ++changed;
+            if (!rows || (!area->returning->new_values && !present)) return;
+            const auto point = LookupBlockPoint(geometry, write.coord, block);
+            if (!point) throw std::out_of_range("RETURNING block position outside the 64-bit coordinate range");
+            const auto decoded = area->returning->new_values
+                ? DecodeBlockSlots(layout, after.payload, after.vars, block, return_slots)
+                : DecodeBlockSlots(layout, before.payload, before.vars, block, return_slots);
+            rows->AddProjected(*point, decoded, returned);
+            if (reserve_reply) {
+                // The wire size covers strings and bytes. Bits are held as
+                // digits, and even NULL fields retain a ColumnValue.
+                auto retained = 3U * sizeof(ReturningRows::Row) + returned.size() * sizeof(ColumnValue);
+                for (const auto slot : returned) {
+                    if (const auto* bits = std::get_if<BitsValue>(&decoded[slot])) retained += bits->digits.size();
+                }
+                if (retained > std::numeric_limits<std::size_t>::max() - row_capture)
+                    throw ReplyAdmissionError("reply capture bound overflows");
+                row_capture += retained;
+                (*reserve_reply)(BlockBatchReplyCaptureBound(row_capture, rows->encoded_bytes()));
+            }
+        });
+    };
+    // Hold the continuation privately until the decision succeeds. An
+    // append failure must discard the entire success reply as well.
+    std::string result;
+    std::unique_ptr<ReplyContinuation> pending;
+    const auto build_reply = [&](std::optional<std::uint64_t> version, std::span<const ChunkCoord> chunks) {
+        auto head = GroupReplyPrefix(geometry.dims(), version, chunks, changed, rows.has_value());
+        if (head.size() > budget || (rows && rows->encoded_bytes() > budget - head.size())) {
+            if (rows) throw ReturningLimitError("max_response_bytes", budget);
+            throw std::out_of_range("group write reply exceeds the response byte limit");
+        }
+        if (reserve_reply)
+            (*reserve_reply)(BlockBatchReplyCaptureBound(row_capture, head.size() + (rows ? rows->encoded_bytes() : 0U)));
+        result = rows ? std::move(*rows).Reply(std::move(head), {}, continuation ? &pending : nullptr) : std::move(head);
+    };
+    if (txn) {
+        auto& entry = TxnTable(*txn, table);
+        store.RequireRegisteredTxnSnapshot(*entry.snapshot);
+        // Every chunk is evaluated before any private copy changes, so a
+        // refused statement leaves the transaction's writes as they were.
+        decltype(entry.writes) staged;
+        std::vector<ChunkCoord> targets;
+        std::vector<ChunkCoord> changed_chunks;
+        targets.reserve(writes.size());
+        std::size_t staged_bytes = 0U;
+        std::size_t created = 0U;
+        for (auto& target : writes) {
+            CheckStatementCancellation();
+            const auto coord = target.coord;
+            targets.push_back(coord);
+            std::optional<ChunkState> scratch;
+            TxnOverlayCharge scratch_charge;
+            const auto* view = TxnAreaOverlay(entry, store, coord, scratch, scratch_charge);
+            if (!view) {
+                scratch.emplace(store.ReadChunkStateAt(*entry.snapshot, coord));
+                view = &*scratch;
+            }
+            if (!prepare(*view, 0U, target)) continue;
+            auto& state = target.state;
+            store.PrepareTxnChunkState(state, view->vars,
+                !view->written && geometry.chunk_columns_require_initialization() ? nullptr : view->chunk_columns.get());
+            // A failing block refuses the statement. COMMIT checks again.
+            if (const auto* checks = geometry.checks())
+                checks->RequireChanged(coord, state.payload, state.presence_bitmap, state.vars, view->payload,
+                    view->presence_bitmap, view->vars, /*defer_commit_time=*/true);
+            state.version = view->version;
+            state.commit_time_ms = view->commit_time_ms;
+            state.written = true;
+            const bool same_columns = state.chunk_columns
+                ? view->chunk_columns && state.chunk_columns->bytes == view->chunk_columns->bytes : !view->chunk_columns;
+            const bool changes = !view->written || !same_columns || state.payload != view->payload ||
+                state.presence_bitmap != view->presence_bitmap || !(state.vars == view->vars);
+            if (changes) {
+                count_changed(*view, target);
+                changed_chunks.push_back(coord);
+            } else if (area) {
+                continue;
+            }
+            // An equal form is still a write: COMMIT leaves the chunk so.
+            staged_bytes += StateBytes(state);
+            if (!entry.writes.contains(coord) && (!entry.blocks || !entry.blocks->writes.contains(coord))) ++created;
+            staged.emplace(coord, std::move(state));
+        }
+        if (created > limits.txn_max_written_chunks || txn->written_chunks > limits.txn_max_written_chunks - created)
+            throw TxnWrittenChunksError(limits.txn_max_written_chunks);
+        if (staged_bytes > memory.allocated_bytes()) reserve(staged_bytes - memory.allocated_bytes());
+        build_reply(std::nullopt, changed_chunks);
+        // An area write depends on every chunk it selected, also on those
+        // it left alone. This can still refuse the statement.
+        if (area) TxnRead(*txn, entry, store, targets);
+        EnterStatementDecision();
+        // Only ownership moves from here.
+        static_assert(std::is_nothrow_move_assignable_v<ChunkState>);
+        while (!staged.empty()) {
+            auto node = staged.extract(staged.begin());
+            const auto coord = node.key();
+            if (const auto own = entry.writes.find(coord); own != entry.writes.end()) {
+                const auto before = detail::ChunkVarsStorageAccess::Policy(own->second.vars).get() != nullptr
+                    ? NonVariableStateBytes(own->second) : StateBytes(own->second);
+                own->second = std::move(node.mapped());
+                txn->bytes -= before;
+                txn_budget_.bytes.fetch_sub(before);
+            } else {
+                entry.writes.insert(std::move(node));
+            }
+            if (entry.blocks) {
+                entry.blocks->writes.erase(coord);
+                entry.blocks->deltas.ForgetRows(coord);
+            }
+            txn->Touch(entry, true);
+        }
+        memory.Transfer(staged_bytes);
+        txn->written_chunks += created;
+        if (continuation) *continuation = std::move(pending);
+        return result;
+    }
+    ChunkStore::StatementGroup group;
+    group.prepare = prepare;
+    group.changed = count_changed;
+    group.reply = build_reply;
+    std::optional<ScopedWriteMetadata> write_metadata;
+    if (tag) write_metadata.emplace(WriteMetadata{.tag = tag});
+    try {
+        store.CommitStatementGroup(std::move(writes), group);
+    } catch (const ChunkConditionFailure& failure) {
+        return failure.what();
+    }
+    if (continuation) *continuation = std::move(pending);
+    return result;
 }
 
 std::string CommandEngine::BlockWriteWithExpressions(

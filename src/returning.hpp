@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,6 +15,7 @@
 
 #include "chunkdb/reply.hpp"
 #include "chunkdb/schema.hpp"
+#include "chunkdb/types.hpp"
 
 namespace chunkdb {
 
@@ -46,6 +48,9 @@ class ReturningRows {
     // Throws ReturningLimitError when the row would pass a bound, and
     // keeps the rows added before.
     void Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values);
+    // Check the complete projection before copying any repeated large values.
+    void AddProjected(const ChunkCoord& point, const std::vector<ColumnValue>& decoded,
+        std::span<const std::size_t> columns);
 
     [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
     // The encoded bytes of the rows array.
@@ -65,6 +70,8 @@ class ReturningRows {
     };
 
   private:
+    [[nodiscard]] std::size_t Admit(const ChunkCoord& point, const std::vector<ColumnValue>& values,
+        std::span<const std::size_t> columns) const;
     std::uint8_t dims_;
     std::size_t max_rows_;
     std::size_t max_bytes_;

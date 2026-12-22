@@ -5,8 +5,9 @@ Run the examples in order as the first administrator in the [chunk-cli shell](..
 | Family | Try it below |
 | --- | --- |
 | [Blocks](../reference/blocks/block-statements.md) | Write and read a cell with SET BLOCK and GET BLOCK. DELETE BLOCK removes it. GET BLOCKS with a point list reads several specified cells. [GET BLOCKS by value](../reference/blocks/block-value-lookups.md) finds blocks by column value. |
-| [Expressions](../reference/expressions/expressions.md) | Compute a value, guard a write with IF, or filter reads with WHERE. |
+| [Expressions](../reference/expressions/expressions.md) | Compute a value, guard a write with IF, or filter reads and writes with WHERE. |
 | [Chunks and areas](../reference/chunks/chunk-statements.md) | List populated chunks with SCAN CHUNKS. Use GET CHUNK or SET CHUNK for one chunk and GET AREA or GET BLOCKS with TO for a region. SET CHUNK BLOCKS edits a list of blocks in one chunk. See also COMPACT TOMBSTONES and SHOW TABLE STATS. |
+| [Area and batch writes](../reference/chunks/area-writes.md) | SET or DELETE across AREA, AREA AROUND or BLOCKS. Replace several chunks together with SET CHUNKS. |
 | [Aggregates](../reference/aggregate/aggregate.md) | Count and sum present blocks with AGGREGATE. |
 | [Tables](../reference/TABLES.md#statements) | Define a grid with CREATE TABLE. |
 | [Migrations](../reference/migrations/migrate.md) | Record a schema change with MIGRATE. Repeating the same name and statement skips it. SHOW MIGRATIONS lists recorded changes. |

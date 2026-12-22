@@ -6,6 +6,8 @@ One write table uses its synced transaction intent. Multiple write tables share 
 
 The exclusive writer resolves an interrupted decision before opening any table. It checks every member before changing files. It rolls back a prepared group, or completes a committed group, including replacements already installed by an interrupted recovery. A damaged prefix, foreign table epoch or missing committed member stops startup. An uncertain decision or failed repair fences the participants until writer restart.
 
+Outside a transaction, [area writes and SET CHUNKS](../reference/chunks/area-writes.md) use the same synced single-table intent and WAL recovery as COMMIT. The statement locks every target in coordinate order before evaluating conditions against current values. It prepares the reply and validates all changes before the commit decision. Recovery rolls back all member frames under a rollback intent or keeps all of them under a committed intent. One feed position covers the changed chunks.
+
 COMMIT makes its own writes durable. Earlier relaxed writes that supplied inputs can still be lost. To preserve the inputs as well, coordinate with the input writers and run FLUSH WAL after their writes and before BEGIN, keeping the inputs stable until the snapshot is captured. Synced durability on the input tables also protects those writes.
 
 COMMIT of a read-only transaction checks the snapshots it used. The writes it observed retain their original durability guarantees.

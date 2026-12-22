@@ -708,6 +708,40 @@ void TestLookupTransactionIndexAndScan() {
     f.Ok("COMMIT");
 }
 
+void TestIndexedGroupSnapshot() {
+    Fixture f;
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (v u8, marker u8) CHUNK 2 x 2");
+    f.Ok("CREATE INDEX by_v ON t (v)");
+    f.Ok("SET BLOCKS -1 0 TO 0 0 IN t v=1,marker=pos_x+2 WHERE NOT EXISTS");
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS marker WHERE v = ";
+    const std::vector<LookupRow> expected{{-1, 0, 0, 1}, {0, 0, 0, 2}};
+    f.Ok("BEGIN READ ONLY");
+    const auto before = f.Run("GET AREA -1 0 TO 0 0 FROM t");
+    assert(before.starts_with("*2\r\n"));
+    SessionState other;
+    assert(f.engine->Execute(other, "HELLO 3\r\n").starts_with("%"));
+    assert(f.engine->Execute(other, "SET AREA -1 0 TO 0 0 IN t v=v+1 WHERE EXISTS\r\n").starts_with("%3\r\n"));
+    assert(f.Run("GET AREA -1 0 TO 0 0 FROM t") == before);
+    assert(AllLookupRows(f, lookup + "1") == expected && AllLookupRows(f, lookup + "2").empty());
+    f.Ok("COMMIT");
+    assert(AllLookupRows(f, lookup + "1").empty() && AllLookupRows(f, lookup + "2") == expected);
+    // Cancel at the commit decision after staging both the frames and indexes.
+    StatementControl control(StatementControl::Clock::now(), 0U);
+    assert(control.Start());
+    {
+        const ScopedStatementControl active(&control);
+        bool decided = false;
+        const ScopedDecisionHook stop([&] { assert(control.RequestStop(StatementStopReason::kCancelled)); }, decided);
+        Error(f.Run("DELETE AREA -1 0 TO 0 0 FROM t RETURNING *"), "CANCELLED", "applied=false");
+        assert(!decided);
+    }
+    assert(control.Complete() == StatementStopReason::kCancelled);
+    assert(AllLookupRows(f, lookup + "2") == expected);
+    f.Ok("DELETE AREA AROUND 0 0 RADIUS 1 FROM t WHERE v=2");
+    assert(AllLookupRows(f, lookup + "2").empty());
+}
+
 void TestIndexedLookupWithSeededConcurrentWriters() {
     for (const bool read_only : {false, true}) {
         Fixture f;
@@ -912,6 +946,7 @@ int main() {
     TestMaxPrefixCursor();
     TestLookupScanAdmission();
     TestLookupTransactionIndexAndScan();
+    TestIndexedGroupSnapshot();
     TestIndexedLookupWithSeededConcurrentWriters();
     TestLookupTypedKeys();
     TestLookupResponseBound();

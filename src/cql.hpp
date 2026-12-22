@@ -187,6 +187,32 @@ struct SetChunk {
     // ID $n; index 0 without it.
     Parameter id{};
 };
+struct ChunkInput {
+    ChunkCoord coord{};
+    Parameter state{};
+    std::optional<std::uint64_t> if_version{};
+    bool if_absent = false;
+};
+struct SetChunks {
+    std::string table;
+    std::uint8_t dims = 2;
+    std::vector<ChunkInput> chunks;
+    Parameter tag{};
+};
+struct WriteArea {
+    bool remove = false;
+    bool around = false;
+    bool blocks = false;
+    std::uint8_t dims = 2;
+    std::int64_t x0 = 0, y0 = 0, z0 = 0;
+    std::int64_t x1 = 0, y1 = 0, z1 = 0;
+    std::int64_t radius = 0;
+    std::string table;
+    // The condition, when present, is WHERE.
+    std::shared_ptr<const expr::WriteExpressions> expressions;
+    std::shared_ptr<const Returning> returning;
+    Parameter tag{};
+};
 // A chunk range or ball, or with `blocks` a range of block coordinates
 // (BLOCKS); dims selects whether z0 and z1 participate.
 struct GetArea {
@@ -577,6 +603,8 @@ using Statement = std::variant<
     DeleteBlock,
     GetChunk,
     SetChunk,
+    SetChunks,
+    WriteArea,
     GetArea,
     Aggregate,
     CreateTable,

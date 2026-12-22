@@ -49,7 +49,7 @@ The layer component can retain entries supplied with removal revisions until old
 
 ## Write maintenance
 
-SET BLOCK, DELETE BLOCK, SET CHUNK, conditional writes, transaction COMMIT, expiry, and APPLY prepare a complete replacement entry set per changed chunk and index before the durability decision.
+SET BLOCK, DELETE BLOCK, SET CHUNK, area writes, SET CHUNKS, conditional writes, transaction COMMIT, expiry, and APPLY prepare a complete replacement entry set per changed chunk and index before the durability decision.
 They publish the prepared replacements before finishing their producer bounds, while their chunk locks still hold, next to coordinate index publication. The component's `Replace` operation stores a complete replacement in the delta, which takes precedence over older runs. Area writes use the same mutation paths.
 Group commits can stage all members the same way once the group commit path is active.
 A mutation on a table without indexes checks one empty pointer and uses the resulting flush selection at its inline checkpoint. Independently entered checkpoints check for indexes themselves.

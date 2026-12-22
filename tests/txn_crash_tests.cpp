@@ -111,6 +111,57 @@ std::shared_ptr<chunkdb::TableCatalog> OpenSparseCatalog(const std::filesystem::
     return std::make_shared<chunkdb::TableCatalog>(config);
 }
 
+int RunStatementGroupChild(const std::filesystem::path& dir, DurabilityMode mode, std::string_view verb, const char* failpoint) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+    assert(engine.Execute(session, "CREATE TABLE t (v u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN t v=1\r\n").starts_with(':'));
+    assert(engine.Execute(session, "SET BLOCK 2 0 IN t v=2\r\n").starts_with(':'));
+    assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
+    const auto form = [&](const char* line) {
+        const auto reply = engine.Execute(session, line);
+        assert(reply.starts_with('$'));
+        const auto start = reply.find("\r\n") + 2U;
+        return reply.substr(start, reply.size() - start - 2U);
+    };
+    const std::vector<std::optional<std::string>> parameters{
+        form("GET CHUNK 1 0 FROM t\r\n"), form("GET CHUNK 0 0 FROM t\r\n")};
+    chunkdb::txn_test::ScopedEnv armed(failpoint, "1");
+    if (verb == "set") (void)engine.Execute(session, "SET AREA 0 0 TO 1 0 IN t v=v+10 WHERE EXISTS RETURNING *\r\n");
+    else if (verb == "delete") (void)engine.Execute(session, "DELETE BLOCKS 0 0 TO 2 0 FROM t WHERE v>0\r\n");
+    else (void)engine.Execute(session, "SET CHUNKS IN t (1 0 $2), (0 0 $1)\r\n", parameters);
+    return 3;
+}
+
+void TestStatementGroupCrash(const std::string& executable) {
+    for (const auto mode : kModes) {
+        for (const std::string verb : {"set", "delete", "batch"}) {
+            for (const bool committed : {false, true}) {
+                ScopedTempDir dir("chunkdb-statement-group-crash");
+                const auto* failpoint = committed ? "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE"
+                                                  : "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES";
+                const auto code = RunChild(executable, {"--statement-group-child", dir.path().string(), ModeArg(mode), verb, failpoint});
+                assert(code == kCrashExit);
+                const auto catalog = OpenSparseCatalog(dir.path(), mode);
+                const auto lease = catalog->Require("t")->Acquire();
+                auto& store = lease->store();
+                assert(!HasTxnIntent(store.data_dir()));
+                const auto left = store.GetBlock(0, 0), right = store.GetBlock(2, 0);
+                assert((store.GetChunkVersion(0, 0) == store.GetChunkVersion(1, 0)) == committed);
+                if (committed && verb == "delete") {
+                    assert(!left && !right);
+                } else {
+                    assert(left && right);
+                    assert(std::get<std::uint64_t>(left->front()) == (!committed ? 1U : verb == "set" ? 11U : 2U));
+                    assert(std::get<std::uint64_t>(right->front()) == (!committed ? 2U : verb == "set" ? 12U : 1U));
+                }
+            }
+        }
+    }
+}
+
 int RunSparseCommitChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value) {
     const auto catalog = OpenSparseCatalog(dir, mode);
     chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = kTxnDuration}, catalog);
@@ -1055,6 +1106,8 @@ void TestRelaxedInputDurability(const std::string& executable) {
 int main(int argc, char** argv) {
     if (argc == 6 && std::string_view(argv[1]) == "--group-child")
         return RunGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
+    if (argc == 6 && std::string_view(argv[1]) == "--statement-group-child")
+        return RunStatementGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
     if (argc == 4 && std::string_view(argv[1]) == "--group-recovery-child") {
         chunkdb::txn_test::ScopedEnv armed("CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_RECOVERY_AFTER_MEMBER_ONCE", "1");
         (void)OpenSparseCatalog(argv[2], ParseMode(argv[3]));
@@ -1096,6 +1149,7 @@ int main(int argc, char** argv) {
     TestCrashAtEveryFailpoint(argv[0]);
     TestSparseCommitCrash(argv[0]);
     TestGroupCrash(argv[0]);
+    TestStatementGroupCrash(argv[0]);
     TestIdCrash(argv[0]);
     TestIdGroupIdentityCrash(argv[0]);
     TestUncertainId();

@@ -1,7 +1,7 @@
 # Commit groups
 
 This planned contract covers [#136](https://github.com/chunkdb/chunkdb/issues/136) and builds on the [chunk model](CHUNK_MODEL.md).
-Cross-table COMMIT uses the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions) with a checked counter, group decision and GROUP WAL frames. The remaining design below describes a retained journal, including relaxed groups and standalone stores. Its owner stays INACTIVE. See [Durability](../DURABILITY_CONTRACT.md) for current guarantees.
+Cross-table COMMIT uses the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions) with a checked counter, group decision and GROUP WAL frames. The remaining design below describes a retained journal, including relaxed groups and standalone stores. Its owner stays INACTIVE. [Area writes and SET CHUNKS](../durability/transaction-inputs.md) commit one table through its transaction intent. See [Durability](../DURABILITY_CONTRACT.md) for current guarantees.
 The pure checked encodings are specified in [Commit group records](COMMIT_GROUP_FORMAT.md).
 Recovery, checkpoint and restore ownership are specified in [Group recovery](COMMIT_GROUP_RECOVERY.md).
 The inactive owner bootstrap and handover check of this build are described in [Group coordinator](COMMIT_GROUP_COORDINATOR.md).

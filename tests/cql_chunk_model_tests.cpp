@@ -1,6 +1,8 @@
 #include <cassert>
 #include <charconv>
+#include <future>
 #include <iostream>
+#include <latch>
 #include <fstream>
 #include <sstream>
 
@@ -12,6 +14,7 @@
 #include "sectioned_chunk_form.hpp"
 #include "typed_chunk_form.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 #include "login_helpers.hpp"
 #include "audit_log.hpp"
 #include "txn_test_utils.hpp"
@@ -25,10 +28,11 @@ struct Fixture {
     std::shared_ptr<TableCatalog> catalog;
     std::unique_ptr<CommandEngine> engine;
     SessionState session;
-    Fixture() {
+    explicit Fixture(QueryLimits limits = {}) {
         CatalogConfig config;
         config.data_dir = directory.path();
         config.background_maintenance = false;
+        config.query_limits = limits;
         catalog = std::make_shared<TableCatalog>(config);
         engine = std::make_unique<CommandEngine>(
             EngineConfig{.require_auth = false, .txn_max_duration = txn_test::kTxnDuration}, catalog);
@@ -90,6 +94,267 @@ ChunkState Read(Fixture& fixture, std::string_view command, std::string_view nam
 std::string Form(const Geometry& geometry, const ChunkState& state, std::span<const std::size_t> projection = {}) {
     const auto bytes = EncodeSectionedChunkState(geometry, state, kVarMaxChunkBytesLimit, projection);
     return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+constexpr std::string_view kUnchanged = "%3\r\n$6\r\nchunks\r\n:0\r\n$6\r\nblocks\r\n:0\r\n$8\r\nversions\r\n*0\r\n";
+
+void SelectionWrites() {
+    Fixture f;
+    Reply(f.Run("CREATE TABLE t (n u8 CHECK (n < 100), label text(8) DEFAULT 'x', stamp u64 DEFAULT COMMIT_TIME, "
+        "seen u64) CHUNK 2 x 2 CHUNK COLUMNS (owner u8 DEFAULT 3)"), "+OK\r\n");
+    Reply(f.Run("SET AREA -1 0 TO 1 0 IN t n=9"), kUnchanged);
+    Reply(f.Run("GET CHUNK 0 0 FROM t"), "_\r\n");
+    const auto inserted = f.Run("SET BLOCKS -1 0 TO 2 0 IN t n=pos_x+2, seen=NOW() WHERE NOT EXISTS RETURNING OLD *");
+    assert(inserted.starts_with("%4\r\n$6\r\nchunks\r\n:3\r\n$6\r\nblocks\r\n:4\r\n"));
+    assert(inserted.ends_with("$4\r\nrows\r\n*0\r\n"));
+    const auto center = Read(f, "GET CHUNK 0 0 FROM t");
+    for (const auto* coord : {"-1 0", "0 0", "1 0"}) {
+        const auto state = Read(f, "GET CHUNK " + std::string(coord) + " FROM t");
+        assert(state.version == center.version && state.commit_time_ms == center.commit_time_ms);
+    }
+    const auto time = ":" + std::to_string(center.commit_time_ms) + "\r\n";
+    Reply(f.Run("GET BLOCK -1 0 FROM t"), "*4\r\n:1\r\n$1\r\nx\r\n" + time + time);
+    Reply(f.Run("GET BLOCK 3 0 FROM t"), "_\r\n");
+    const auto line = "SET BLOCKS -1 0 TO 1 0 IN t label=$2,n=n+1 WHERE chunk.owner=3 AND n>=$1 RETURNING OLD n,label";
+    const auto plan = f.engine->PlanPayload(f.session, line);
+    assert(plan.plan == CommandEngine::PayloadPlan::kParameters && (plan.parameter_limits == std::vector<std::size_t>{8U, 8U}));
+    const auto reply = f.Run(line, {std::string(1U, 2) + std::string(7U, '\0'), "new"});
+    const auto next = Read(f, "GET CHUNK 0 0 FROM t");
+    assert(next.version > center.version);
+    Reply(reply, "%4\r\n$6\r\nchunks\r\n:1\r\n$6\r\nblocks\r\n:2\r\n$8\r\nversions\r\n*1\r\n*3\r\n:0\r\n:0\r\n:" +
+        std::to_string(next.version) + "\r\n$4\r\nrows\r\n*2\r\n*4\r\n:0\r\n:0\r\n:2\r\n$1\r\nx\r\n*4\r\n:1\r\n:0\r\n:3\r\n$1\r\nx\r\n");
+    Reply(f.Run("SET AREA AROUND 0 0 RADIUS 1 IN t n=n"), kUnchanged);
+    const auto before = f.Run("GET AREA -1 0 TO 1 0 FROM t");
+    Error(f.Run("SET AREA -1 0 TO 1 0 IN t n=99+pos_x WHERE EXISTS"), "CHECK_FAILED");
+    Error(f.Run("SET AREA -1 0 TO 1 0 IN t n=1+pos_x*pos_x*70 WHERE EXISTS"), "OUT_OF_RANGE");
+    Error(f.Run("SET BLOCKS -1 0 TO 2 0 IN t n=1 WHERE EXISTS AND 1/(2-pos_x)>0"), "INVALID_ARGUMENT");
+    Reply(f.Run("GET AREA -1 0 TO 1 0 FROM t"), before);
+    const auto updated = f.Run("SET AREA AROUND 0 0 RADIUS 1 IN t n=n+1 WHERE label='x' RETURNING NEW n,stamp");
+    const auto right = Read(f, "GET CHUNK 1 0 FROM t");
+    const auto stamp = ":" + std::to_string(right.commit_time_ms) + "\r\n";
+    assert(updated.ends_with("*2\r\n*4\r\n:-1\r\n:0\r\n:2\r\n" + stamp + "*4\r\n:2\r\n:0\r\n:5\r\n" + stamp));
+    assert(Read(f, "GET CHUNK 0 0 FROM t").version == next.version);
+    assert(f.Run("DELETE BLOCKS -1 0 TO 1 0 FROM t WHERE label='new' RETURNING n").ends_with(
+        "*2\r\n*3\r\n:0\r\n:0\r\n:3\r\n*3\r\n:1\r\n:0\r\n:4\r\n"));
+    Reply(f.Run("GET BLOCK 0 0 FROM t"), "_\r\n");
+    Reply(f.Run("GET BLOCK 2 0 FROM t COLUMNS n"), "*1\r\n:5\r\n");
+    Reply(f.Run("DELETE AREA 0 0 TO 0 0 FROM t"), kUnchanged);
+    Error(f.Run("DELETE AREA 0 0 0 TO 1 1 1 FROM t"), "INVALID_ARGUMENT");
+    Error(f.Run("SET BLOCKS 1 0 TO 0 0 IN t n=9"), "INVALID_ARGUMENT");
+}
+
+void ConditionalChunkBatch() {
+    Fixture f;
+    Reply(f.Run("CREATE TABLE t (n u8, name text(8)) CHUNK 2 x 2 CHUNK COLUMNS (owner u8 DEFAULT 0)"), "+OK\r\n");
+    const auto version = Revision(f.Run("SET BLOCK 0 0 IN t n=7,name='one'"));
+    const auto metadata = Revision(f.Run("SET CHUNK 1 0 IN t META owner=3"));
+    const auto geometry = f.catalog->Require("t")->geometry();
+    const auto data = Form(geometry, Read(f, "GET CHUNK 0 0 FROM t"));
+    const auto meta = Form(geometry, Read(f, "GET CHUNK 1 0 FROM t"));
+    const auto command = "SET CHUNKS IN t (-1 0 $2 IF VERSION 0), (1 0 $1 IF ABSENT)";
+    const auto plan = f.engine->PlanPayload(f.session, command);
+    assert(plan.plan == CommandEngine::PayloadPlan::kParameters && plan.parameter_limits.size() == 2U);
+    assert(plan.parameter_limits[0] == plan.parameter_limits[1] && plan.parameter_limits[1] >= data.size());
+    Reply(f.Run(command, {data, meta}), "-ERR VERSION_MISMATCH reason=if_absent chunk=1,0 current=" +
+        std::to_string(metadata) + "\r\n");
+    Reply(f.Run("SET CHUNKS IN t (1 0 $2 IF VERSION 0), (0 0 $1 IF VERSION 0)", {meta, data}),
+        "-ERR VERSION_MISMATCH reason=if_version chunk=0,0 current=" + std::to_string(version) + "\r\n");
+    Error(f.Run("SET CHUNKS IN t (-1 0 $1), (-1 0 $2)", {meta, data}), "INVALID_ARGUMENT");
+    Error(f.Run(command, {std::nullopt, meta}), "INVALID_ARGUMENT");
+    Error(f.Run(command, {Form(geometry, Read(f, "GET CHUNK 0 0 FROM t"), std::vector<std::size_t>{0U}), meta}),
+        "INVALID_ARGUMENT");
+    Reply(f.Run("GET CHUNK -1 0 FROM t"), "_\r\n");
+    const auto empty = Revision(f.Run("SET CHUNK 1 0 IN t META owner=0"));
+    const auto applied = f.Run(command, {data, meta});
+    assert(applied.starts_with("%3\r\n$6\r\nchunks\r\n:2\r\n$6\r\nblocks\r\n:1\r\n"));
+    const auto state = Read(f, "GET CHUNK 1 0 FROM t");
+    assert(state.version > empty && state.version == Read(f, "GET CHUNK -1 0 FROM t").version);
+    Reply(f.Run("GET BLOCK 2 0 FROM t"), "*2\r\n:7\r\n$3\r\none\r\n");
+    Reply(f.Run("SET CHUNKS IN t (0 0 $1 IF VERSION " + std::to_string(version) + "), (1 0 $2)", {data, data}), kUnchanged);
+    // A transaction compares its reads at COMMIT instead of these versions.
+    Reply(f.Run("BEGIN"), "+OK\r\n");
+    Error(f.Run("SET CHUNKS IN t (-1 0 $1 IF VERSION 0)", {data}), "INVALID_ARGUMENT");
+    Error(f.Run("SET CHUNKS IN t (5 0 $1 IF ABSENT)", {data}), "INVALID_ARGUMENT");
+    Reply(f.Run("ROLLBACK"), "+OK\r\n");
+    Reply(f.Run("ALTER TABLE t ADD COLUMN k u8 DEFAULT 0"), "+OK\r\n");
+    Error(f.Run(command, {data, meta}), "SCHEMA_MISMATCH");
+}
+
+std::string PrivateReply(unsigned chunks, unsigned blocks, bool rows = false) {
+    return std::string(rows ? "%4" : "%3") + "\r\n$6\r\nchunks\r\n:" + std::to_string(chunks) +
+        "\r\n$6\r\nblocks\r\n:" + std::to_string(blocks) + "\r\n$8\r\nversions\r\n_\r\n" + (rows ? "$4\r\nrows\r\n" : "");
+}
+
+// Inside a transaction the statements stage private copies: they see its
+// earlier writes, a refused one stages nothing, and COMMIT publishes all.
+void GroupWritesInTransactions() {
+    Fixture f;
+    Reply(f.Run("CREATE TABLE t (n u8 CHECK (n < 100), stamp u64 DEFAULT COMMIT_TIME) CHUNK 2 x 2"), "+OK\r\n");
+    Reply(f.Run("CREATE TABLE u (n u8, name text(8)) CHUNK 2 x 2"), "+OK\r\n");
+    Revision(f.Run("SET BLOCK 0 0 IN t n=1"));
+    Revision(f.Run("SET BLOCK 2 0 IN t n=2"));
+    Revision(f.Run("SET BLOCK 0 0 IN u n=5,name='five'"));
+    const auto form = Form(f.catalog->Require("u")->geometry(), Read(f, "GET CHUNK 0 0 FROM u", "u"));
+
+    Reply(f.Run("BEGIN READ ONLY"), "+OK\r\n");
+    Error(f.Run("SET AREA 0 0 TO 1 0 IN t n=9"), "INVALID_ARGUMENT");
+    Error(f.Run("SET CHUNKS IN u (0 0 $1)", {form}), "INVALID_ARGUMENT");
+    Reply(f.Run("ROLLBACK"), "+OK\r\n");
+
+    Reply(f.Run("BEGIN"), "+OK\r\n");
+    Reply(f.Run("SET BLOCK 1 0 IN t n=3"), "_\r\n");
+    Reply(f.Run("SET AREA 0 0 TO 1 0 IN t n=n+10 RETURNING OLD n"), PrivateReply(2U, 3U, true) +
+        "*3\r\n*3\r\n:0\r\n:0\r\n:1\r\n*3\r\n:1\r\n:0\r\n:3\r\n*3\r\n:2\r\n:0\r\n:2\r\n");
+    Reply(f.Run("GET BLOCK 1 0 FROM t COLUMNS n"), "*1\r\n:13\r\n");
+    // The second chunk fails its check, and the first keeps its value.
+    Error(f.Run("SET AREA 0 0 TO 1 0 IN t n=n+88 WHERE n<13"), "CHECK_FAILED");
+    Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS n"), "*1\r\n:11\r\n");
+    Error(f.Run("SET AREA 0 0 TO 1 0 IN t stamp=NOW()"), "INVALID_ARGUMENT");
+    Error(f.Run("SET AREA 0 0 TO 1 0 IN t n=n+1 RETURNING NEW stamp"), "INVALID_ARGUMENT");
+    Reply(f.Run("SET CHUNKS IN u (3 0 $1), (0 0 $2)", {form, form}), PrivateReply(1U, 1U));
+    Reply(f.Run("DELETE BLOCKS 2 0 TO 3 0 FROM t RETURNING n"), PrivateReply(1U, 1U, true) + "*1\r\n*3\r\n:2\r\n:0\r\n:12\r\n");
+    Reply(f.Run("SET AREA 0 0 TO 1 0 IN t n=n"), PrivateReply(0U, 0U));
+    assert(f.Run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:"));
+    Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS n"), "*1\r\n:11\r\n");
+    Reply(f.Run("GET BLOCK 1 0 FROM t COLUMNS n"), "*1\r\n:13\r\n");
+    Reply(f.Run("GET BLOCK 2 0 FROM t"), "_\r\n");
+    Reply(f.Run("GET BLOCK 6 0 FROM u"), "*2\r\n:5\r\n$4\r\nfive\r\n");
+
+    // A chunk the statement selected and left alone is a dependency too.
+    SessionState other;
+    assert(f.engine->Execute(other, "HELLO 3\r\n").starts_with('%'));
+    Reply(f.Run("BEGIN"), "+OK\r\n");
+    Reply(f.Run("SET AREA 0 0 TO 4 0 IN t n=50 WHERE n=13"), PrivateReply(1U, 1U));
+    Revision(f.engine->Execute(other, "SET BLOCK 8 0 IN t n=9\r\n"));
+    Error(f.Run("COMMIT"), "CONFLICT");
+    Reply(f.Run("GET BLOCK 1 0 FROM t COLUMNS n"), "*1\r\n:13\r\n");
+
+    // BEGIN ID covers the statement: the repeat answers the first commit.
+    const auto repeat = [&] {
+        Reply(f.Run("BEGIN ID $1", {"area"}), "+OK\r\n");
+        Reply(f.Run("SET AREA 0 0 TO 0 0 IN t n=n+1"), PrivateReply(1U, 2U));
+        return f.Run("COMMIT");
+    };
+    const auto first = repeat();
+    assert(first.starts_with("%2\r\n$3\r\ntxn\r\n:"));
+    Reply(repeat(), first);
+    Reply(f.Run("GET BLOCK 1 0 FROM t COLUMNS n"), "*1\r\n:14\r\n");
+
+    Fixture small(QueryLimits{.txn_max_written_chunks = 2U});
+    Reply(small.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    Reply(small.Run("BEGIN"), "+OK\r\n");
+    Reply(small.Run("SET BLOCK 4 0 IN t n=1"), "_\r\n");
+    Error(small.Run("SET AREA 0 0 TO 1 0 IN t n=1 WHERE NOT EXISTS"), "INVALID_ARGUMENT");
+    Reply(small.Run("GET BLOCK 0 0 FROM t"), "_\r\n");
+    Reply(small.Run("SET BLOCKS 3 0 TO 4 0 IN t n=2 WHERE NOT EXISTS OR n=1"), PrivateReply(2U, 2U));
+    Revision(small.Run("COMMIT"));
+    Reply(small.Run("GET BLOCK 3 0 FROM t"), "*1\r\n:2\r\n");
+    Reply(small.Run("GET BLOCK 4 0 FROM t"), "*1\r\n:2\r\n");
+}
+
+// The limit on text and bytes values applies to the chunk the statement
+// leaves: block 0 grows before block 1 shrinks by as much.
+void SelectionVariableValues() {
+    Fixture f;
+    Reply(f.Run("CREATE TABLE t (a text(8), b text(8)) CHUNK 2 x 2"), "+OK\r\n");
+    Revision(f.Run("SET BLOCK 0 0 IN t a='x',b='12345678'"));
+    Revision(f.Run("SET BLOCK 1 0 IN t a='12345678',b='y'"));
+    // Four entries of 12 bytes and 18 bytes of values.
+    Reply(f.Run("ALTER TABLE t SET var_max_chunk_bytes=66"), "+OK\r\n");
+    Error(f.Run("SET AREA 0 0 TO 0 0 IN t a='12345678'"), "INVALID_ARGUMENT");
+    Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS a"), "*1\r\n$1\r\nx\r\n");
+    assert(f.Run("SET AREA 0 0 TO 0 0 IN t a=b").starts_with("%3\r\n$6\r\nchunks\r\n:1\r\n$6\r\nblocks\r\n:2\r\n"));
+    Reply(f.Run("GET BLOCK 0 0 FROM t"), "*2\r\n$8\r\n12345678\r\n$8\r\n12345678\r\n");
+    Reply(f.Run("GET BLOCK 1 0 FROM t"), "*2\r\n$1\r\ny\r\n$1\r\ny\r\n");
+    assert(f.Run("DELETE AREA 0 0 TO 0 0 FROM t WHERE b='y'").starts_with("%3\r\n$6\r\nchunks\r\n:1\r\n$6\r\nblocks\r\n:1\r\n"));
+    Reply(f.Run("GET BLOCK 1 0 FROM t"), "_\r\n");
+    Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS a"), "*1\r\n$8\r\n12345678\r\n");
+}
+
+void ConcurrentChunkBatches() {
+    Fixture f;
+    Reply(f.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    Revision(f.Run("SET BLOCK 0 0 IN t n=1"));
+    Revision(f.Run("SET BLOCK 2 0 IN t n=2"));
+    const auto geometry = f.catalog->Require("t")->geometry();
+    const auto a = Form(geometry, Read(f, "GET CHUNK 0 0 FROM t"));
+    const auto b = Form(geometry, Read(f, "GET CHUNK 1 0 FROM t"));
+    SessionState other;
+    assert(f.engine->Execute(other, "HELLO 3\r\n").starts_with('%'));
+    // Opposite input orders must take the same lock order. Exactly one
+    // writer observes both targets absent.
+    std::latch start(2);
+    const Parameters forms{a, b};
+    auto concurrent = std::async(std::launch::async, [&] {
+        start.arrive_and_wait();
+        return f.engine->Execute(other, "SET CHUNKS IN t (3 0 $1 IF ABSENT), (2 0 $2 IF ABSENT)\r\n", forms);
+    });
+    start.arrive_and_wait();
+    const auto forward = f.Run("SET CHUNKS IN t (2 0 $1 IF ABSENT), (3 0 $2 IF ABSENT)", forms);
+    const auto reverse = concurrent.get();
+    const bool won = forward.starts_with('%');
+    assert(won != reverse.starts_with('%'));
+    const auto version = Read(f, "GET CHUNK 2 0 FROM t").version;
+    assert(Read(f, "GET CHUNK 3 0 FROM t").version == version);
+    Reply(won ? reverse : forward, "-ERR VERSION_MISMATCH reason=if_absent chunk=2,0 current=" +
+        std::to_string(version) + "\r\n");
+    Reply(f.Run("GET BLOCK 4 0 FROM t"), won ? "*1\r\n:1\r\n" : "*1\r\n:2\r\n");
+    Reply(f.Run("GET BLOCK 6 0 FROM t"), won ? "*1\r\n:2\r\n" : "*1\r\n:1\r\n");
+}
+
+void GroupWriteLimitsAndRollback() {
+    Fixture f(QueryLimits{.max_area_chunks = 3U, .max_area_response_bytes = 100U, .txn_max_written_chunks = 2U});
+    Reply(f.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    Error(f.Run("SET AREA 0 0 TO 4 0 IN t n=1 WHERE NOT EXISTS"), "INVALID_ARGUMENT");
+    Error(f.Run("SET AREA 0 0 TO 2 0 IN t n=1 WHERE NOT EXISTS"), "INVALID_ARGUMENT");
+    const auto refused = f.Run("SET AREA 0 0 TO 1 0 IN t n=1 WHERE NOT EXISTS RETURNING *");
+    Error(refused, "OUT_OF_RANGE");
+    assert(refused.find("reason=returning_limit") != std::string::npos);
+    Reply(f.Run("GET CHUNK 0 0 FROM t"), "_\r\n");
+    Reply(f.Run("GET CHUNK 1 0 FROM t"), "_\r\n");
+    Fixture tiny(QueryLimits{.max_area_response_bytes = 32U});
+    Reply(tiny.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    Error(tiny.Run("SET AREA 0 0 TO 1 0 IN t n=1 WHERE NOT EXISTS"), "OUT_OF_RANGE");
+    Reply(tiny.Run("GET CHUNK 0 0 FROM t"), "_\r\n");
+    Fixture regular;
+    Reply(regular.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    Reply(regular.Run("CREATE TABLE big (n u8) CHUNK 256 x 256"), "+OK\r\n");
+    const auto over = regular.Run("SET AREA 0 0 TO 1 0 IN big n=1 WHERE NOT EXISTS RETURNING n");
+    Error(over, "OUT_OF_RANGE");
+    assert(over.find("max_returning_rows") != std::string::npos);
+    Reply(regular.Run("GET CHUNK 0 0 FROM big"), "_\r\n");
+    Reply(regular.Run("GET CHUNK 1 0 FROM big"), "_\r\n");
+    const auto command = "SET AREA 0 0 TO 1 0 IN t n=1 WHERE NOT EXISTS RETURNING *\r\n";
+    std::unique_ptr<ReplyContinuation> stream;
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
+        const auto failed = regular.engine->Execute(regular.session, command, {}, &stream);
+        Error(failed, "INTERNAL");
+        assert(!stream);
+    }
+    Reply(regular.Run("GET CHUNK 0 0 FROM t"), "_\r\n");
+    Reply(regular.Run("GET CHUNK 1 0 FROM t"), "_\r\n");
+    Reply(regular.engine->Execute(regular.session, command, {}, &stream), "");
+    assert(stream);
+    std::string joined;
+    while (!stream->done()) joined += stream->Next(3U);
+    assert(joined.size() == stream->encoded_size() && joined.find("$4\r\nrows\r\n*8\r\n") != std::string::npos);
+    const auto before = regular.Run("GET AREA 0 0 TO 1 0 FROM t");
+    const std::function<void(std::size_t)> refuse = [](std::size_t) { throw ReplyAdmissionError("full"); };
+    Error(regular.engine->Execute(regular.session, "DELETE AREA 0 0 TO 1 0 FROM t\r\n", {}, &stream, &refuse), "BUSY");
+    Reply(regular.Run("GET AREA 0 0 TO 1 0 FROM t"), before);
+    // The committed record is visible but not known to be durable: neither
+    // the counts nor the rows may reach the client.
+    Fixture uncertain;
+    Reply(uncertain.Run("CREATE TABLE t (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    std::unique_ptr<ReplyContinuation> withheld;
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+        const auto unknown = uncertain.engine->Execute(uncertain.session, command, {}, &withheld);
+        Error(unknown, "OUTCOME_UNKNOWN");
+        assert(unknown.find("stage=transaction_commit_sync") != std::string::npos && !withheld);
+    }
+    Error(uncertain.Run("DELETE AREA 0 0 TO 1 0 FROM t"), "INTERNAL");
 }
 
 void MetadataProjectionAndTombstone() {
@@ -310,6 +575,8 @@ void RetainedIdentityPermissionsAndAudit() {
     assert(test::LoginOnEngine(engine, admin, "admin", std::string("admin-password")).starts_with("%"));
     assert(engine.Execute(reader, "SHOW TABLE STATS t\r\n").starts_with("%22\r\n"));
     Error(engine.Execute(reader, "COMPACT TOMBSTONES t BEFORE 1\r\n"), "PERMISSION_DENIED");
+    Error(engine.Execute(reader, "SET BLOCKS 0 0 TO 2 0 IN t a=3 WHERE NOT EXISTS\r\n"), "PERMISSION_DENIED");
+    Error(engine.Execute(reader, "DELETE AREA 0 0 TO 1 0 FROM t\r\n"), "PERMISSION_DENIED");
     Reply(engine.Execute(admin, "BEGIN\r\n"), "+OK\r\n");
     Error(engine.Execute(admin, "COMPACT TOMBSTONES t BEFORE 1\r\n"), "INVALID_ARGUMENT");
     Reply(engine.Execute(admin, "ROLLBACK\r\n"), "+OK\r\n");
@@ -515,6 +782,12 @@ int main(int argc, char** argv) {
     else if (argc == 2 && std::string_view(argv[1]) == "--scan-where") ScanWhere();
     else {
         assert(argc == 1);
+        SelectionWrites();
+        SelectionVariableValues();
+        GroupWritesInTransactions();
+        ConditionalChunkBatch();
+        ConcurrentChunkBatches();
+        GroupWriteLimitsAndRollback();
         MetadataProjectionAndTombstone();
         RequiredMetadataAndPrivateForms();
         MigrationDomains();

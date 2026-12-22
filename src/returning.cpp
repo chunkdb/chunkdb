@@ -120,12 +120,14 @@ ReturningLimitError::ReturningLimitError(std::string_view limit_name, std::size_
 ReturningRows::ReturningRows(std::uint8_t dims, std::size_t max_rows, std::size_t max_bytes, std::size_t framing_bytes)
     : dims_(dims), max_rows_(max_rows), max_bytes_(max_bytes), framing_bytes_(framing_bytes) {}
 
-void ReturningRows::Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values) {
+std::size_t ReturningRows::Admit(const ChunkCoord& point, const std::vector<ColumnValue>& values,
+    std::span<const std::size_t> columns) const {
     if (rows_.size() >= max_rows_) throw ReturningLimitError("max_returning_rows", max_rows_);
-    std::size_t bytes = HeaderBytes(dims_ + values.size()) + CoordinateBytes(x) + CoordinateBytes(y) +
-                        (dims_ == 3U ? CoordinateBytes(z) : 0U);
-    for (const auto& value : values) {
-        const auto value_bytes = ValueBytes(value);
+    const auto count = columns.empty() ? values.size() : columns.size();
+    std::size_t bytes = HeaderBytes(dims_ + count) + CoordinateBytes(point.x) + CoordinateBytes(point.y) +
+                        (dims_ == 3U ? CoordinateBytes(point.z) : 0U);
+    for (std::size_t i = 0U; i < count; ++i) {
+        const auto value_bytes = ValueBytes(values.at(columns.empty() ? i : columns[i]));
         if (value_bytes > max_bytes_ - std::min(bytes, max_bytes_)) throw ReturningLimitError("max_response_bytes", max_bytes_);
         bytes += value_bytes;
     }
@@ -133,7 +135,25 @@ void ReturningRows::Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vec
     const std::size_t fixed = framing_bytes_ + HeaderBytes(rows_.size() + 1U);
     if (fixed > max_bytes_ || row_bytes_ > max_bytes_ - fixed || bytes > max_bytes_ - fixed - row_bytes_)
         throw ReturningLimitError("max_response_bytes", max_bytes_);
+    return bytes;
+}
+
+void ReturningRows::Add(std::int64_t x, std::int64_t y, std::int64_t z, std::vector<ColumnValue> values) {
+    const auto bytes = Admit({x, y, z}, values, {});
     rows_.push_back(Row{.x = x, .y = y, .z = z, .values = std::move(values)});
+    row_bytes_ += bytes;
+}
+
+void ReturningRows::AddProjected(const ChunkCoord& point, const std::vector<ColumnValue>& decoded,
+    std::span<const std::size_t> columns) {
+    const auto bytes = Admit(point, decoded, columns);
+    Row row{point.x, point.y, point.z, {}};
+    if (columns.empty()) row.values = decoded;
+    else {
+        row.values.reserve(columns.size());
+        for (const auto slot : columns) row.values.push_back(decoded[slot]);
+    }
+    rows_.push_back(std::move(row));
     row_bytes_ += bytes;
 }
 

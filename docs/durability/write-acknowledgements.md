@@ -9,6 +9,7 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Write in `fsync-checkpoint` | The same acknowledgement and checkpoint durability as `fsync-wal`. |
 | Transaction COMMIT | All changed chunks of its one table commit together, durably, in every mode. Separate writes have separate outcomes. |
 | Write or COMMIT with an [ID](../protocol/request-ids.md) | The change and its ID are durable together in every mode. |
+| [Area writes and SET CHUNKS](../reference/chunks/area-writes.md) | Outside a transaction each statement durably commits all its changed chunks together in every mode, including `relaxed`. |
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
 | FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
 | PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
