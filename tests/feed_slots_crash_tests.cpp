@@ -866,8 +866,9 @@ void RecoveryRecordGuardsTheClock(const std::string& executable, bool exhausted)
     assert(verify().find("VERIFY error") == std::string::npos);
 
     // Damage stops the writer, the verifier and the rebuild alike.
+    assert(record.size() > 8U);
     auto truncated = record, corrupt = record;
-    truncated.pop_back();
+    truncated.resize(record.size() - 1U);
     auto& last = corrupt.at(record.size() - 1U);
     last = static_cast<std::uint8_t>(last ^ 0xFFU);
     for (const auto& damaged : {truncated, corrupt}) {
