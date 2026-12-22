@@ -792,6 +792,43 @@ class DirectorySyncLog {
     std::vector<std::filesystem::path> synced_;
 };
 
+chunkdb::StoreConfig WalReuseConfig(const std::filesystem::path& data_dir) {
+    auto config = BuildConfig(data_dir, chunkdb::DurabilityMode::kFsyncWal);
+    config.allow_multiple_processes = false;
+    config.checkpoint_update_interval = 1'000'000;
+    config.checkpoint_wal_bytes = 1'000'000;
+    return config;
+}
+
+int RunWalCreateCrashChild(const std::filesystem::path& data_dir) {
+    chunkdb::ChunkStore store(WalReuseConfig(data_dir));
+    const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+    // Stop inside SyncWalAppend, after the file sync and before the name is durable.
+    chunkdb::SetFileSyncObserverForTests([&](const auto& path) {
+        if (path == wal) chunkdb::ExitAbruptly(86);
+    });
+    store.SetBlockBits(0, 0, "01010101");
+    chunkdb::SetFileSyncObserverForTests({});
+    return 3;
+}
+
+void TestWalReuseAfterCreateCrash(const std::string& executable) {
+    const auto data_dir = TempDataDir("wal-reuse-after-create-crash");
+    RunCrashChild(executable, "--wal-create-crash-child", data_dir, 86);
+    {
+        chunkdb::ChunkStore store(WalReuseConfig(data_dir));
+        const auto wal = chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+        assert(store.GetBlockBits(0, 0) == "01010101");
+        const auto before = std::filesystem::file_size(wal);
+        DirectorySyncLog log;
+        store.SetBlockBits(1, 0, "10101010");
+        assert(std::filesystem::file_size(wal) > before);
+        assert(log.Synced(wal.parent_path()));
+        assert(log.Synced(store.data_dir()));
+    }
+    RemoveAllWithRetry(data_dir);
+}
+
 // A WAL directory made by a preparation that failed before syncing its
 // parent is in the parent only once a sync makes its entry durable. The
 // next write into it, in the same process or after a restart, must sync the
@@ -1452,6 +1489,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--checkpoint-temp-sync-crash-child") {
         RunCheckpointTempSyncCrashChild(argv[2]);
     }
+    if (argc == 3 && std::string(argv[1]) == "--wal-create-crash-child") {
+        return RunWalCreateCrashChild(argv[2]);
+    }
     if (argc == 3 && std::string(argv[1]) == "--relaxed-background-checkpoint-crash-child") {
         RunRelaxedCheckpointCrashChild(argv[2]);
     }
@@ -1469,6 +1509,7 @@ int main(int argc, char** argv) {
     TestCheckpointFirstCreateAfterDirectoryCreateBeforeParentSync();
     TestCheckpointAfterFailedDirectoryPreparationSyncsParent();
     TestWalFirstCreateAfterFileSyncBeforeDirSync();
+    TestWalReuseAfterCreateCrash(argv[0]);
     TestWalFirstCreateAfterDirectoryCreateBeforeParentSync();
     TestWalAfterFailedDirectoryPreparationSyncsParent();
     TestOrphanTempArtifactCleanup();

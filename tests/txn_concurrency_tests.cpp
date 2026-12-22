@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <random>
 #include <stdexcept>
@@ -22,7 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "checkpoint.hpp"
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "txn_test_utils.hpp"
 
 namespace {
@@ -152,6 +155,65 @@ int ReenterSharedMutex() {
 [[noreturn]] void AbortWithoutOwnerCheck() {
     // The default terminate handler aborts from the C++ runtime.
     std::terminate();
+}
+
+void TestConcurrentFirstIntent(bool conditional_creator) {
+    ScopedTempDir dir("chunkdb-concurrent-first-intent");
+    const auto config = Config(dir.path());
+    const ChunkCoord other{0, 0};
+    {
+        ChunkStore store(config);
+        const auto intents = chunkdb::ConditionalIntentDirectory(store.data_dir());
+        for (const auto coord : {other, kTransferA, kTransferB}) {
+            WriteCounter(store, coord, 10U);
+            assert(std::filesystem::exists(chunkdb::ChunkWalPath(store.data_dir(), store.geometry(), coord)));
+            // Leave a durable boundary in memory so the racing writer won't
+            // incidentally sync the table again while preparing its WALs.
+            ScopedEnv stop("CHUNKDB_FAILPOINT_TXN_BOUNDARY_FAIL_ONCE", "1");
+            assert(chunkdb::txn_test::Throws([&] { (void)Increment(store, coord); }));
+        }
+        assert(!std::filesystem::exists(intents));
+        const auto conditional = [&] {
+            auto state = store.ReadChunkState(other);
+            SetCounter(&state, 11U);
+            assert(store.WriteChunkState(other, state, state.version).ok);
+        };
+        const auto transaction = [&] { assert(Transfer(store, kTransferA, kTransferB, 1U) > 0U); };
+        bool paused = false;
+        bool linked = false;
+        bool published = false;
+        struct ResetHooks {
+            ~ResetHooks() {
+                chunkdb::SetBeforeDirectorySyncHookForTests({});
+                chunkdb::SetDirectorySyncObserverForTests({});
+            }
+        } reset;
+        chunkdb::SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (path == store.data_dir() && std::filesystem::exists(intents)) linked = true;
+            if (path == intents && !std::filesystem::is_empty(intents)) {
+                assert(linked);
+                published = true;
+            }
+        });
+        chunkdb::SetBeforeDirectorySyncHookForTests([&](const auto& path) {
+            if (paused || path != store.data_dir() || !std::filesystem::exists(intents)) return;
+            // The creator stops between mkdir and the parent sync. A second
+            // writer on disjoint chunks sees the name and must sync it itself.
+            paused = true;
+            assert(!linked && std::filesystem::is_empty(intents));
+            std::async(std::launch::async, [&] {
+                if (conditional_creator) transaction();
+                else conditional();
+            }).get();
+            assert(published);
+        });
+        if (conditional_creator) conditional();
+        else transaction();
+        assert(paused && std::filesystem::is_empty(intents));
+    }
+    ChunkStore reopened(config);
+    assert(ReadCounter(reopened, other) == 11U);
+    assert(ReadCounter(reopened, kTransferA) == 9U && ReadCounter(reopened, kTransferB) == 11U);
 }
 
 void TestConcurrentTransactions(chunkdb::DurabilityMode mode) {
@@ -292,6 +354,8 @@ int main(int argc, char** argv) {
 
     RunBarrierAndFailedTransactionBoundary();
     TestBarrierResumedOnCommitLaunchFailure();
+    TestConcurrentFirstIntent(true);
+    TestConcurrentFirstIntent(false);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kRelaxed);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncWal);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncCheckpoint);

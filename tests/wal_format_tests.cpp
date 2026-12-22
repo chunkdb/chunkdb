@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -610,7 +611,7 @@ int RunVerify(const std::string& verify, const std::filesystem::path& data_dir, 
 
 // A damaged frame with an acknowledged frame after it: every read path
 // refuses the chunk and the file is left exactly as it was.
-void TestDamageBeforeTheEndFailsClosed(const std::string& verify) {
+void TestDamageBeforeTheEndFailsClosed(const std::string& verify, bool damaged_tlv_length) {
     // A data directory, so chunkdb_verify can check it; the store is its
     // default table.
     ScopedTempDir dir("chunkdb-wal-damage-before-end");
@@ -625,13 +626,35 @@ void TestDamageBeforeTheEndFailsClosed(const std::string& verify) {
         (void)chunkdb::test::CreateBitsTable(catalog, kGeometryConfig);
     }
     const auto wal_path = chunkdb::ChunkWalPath(table_dir, kGeometry, {0, 0});
+    std::size_t second = 0U;
+    chunkdb::StoreId epoch{};
+    chunkdb::FeatureFlags features{};
     {
         chunkdb::test::OwnedTableStore owner(catalog_config, "default");
+        epoch = owner.store().store_id();
+        features = owner.store().features();
         owner.store().SetBlockBits(0, 0, "11110000");
+        second = static_cast<std::size_t>(std::filesystem::file_size(wal_path));
         owner.store().SetBlockBits(1, 0, "00001111");
+        if (damaged_tlv_length) owner.store().SetBlockBits(2, 0, "10101010");
     }
     auto wal = ReadFile(wal_path);
-    wal[chunkdb::kWalHeaderSize + kFrameHeader + 9] ^= 0x01U;  // first frame's payload byte
+    if (damaged_tlv_length) {
+        wal[second + 23U] ^= 0x80U;  // B's unchecked TLV length now spans C and goes past EOF.
+        for (const bool stream : {false, true}) {
+            Bytes payload, presence(kPresenceBytes, 0U);
+            std::istringstream input(std::string(wal.begin(), wal.end()), std::ios::binary);
+            const auto result = stream
+                ? chunkdb::ReplayWalStream(input, wal.size(), kGeometry, kCoord, epoch, features,
+                    0U, 0U, &payload, &presence, nullptr)
+                : chunkdb::ReplayWal(wal, kGeometry, kCoord, epoch, features,
+                    0U, 0U, &payload, &presence, nullptr);
+            assert(result.applied_frames == 1U && result.valid_end == second);
+            assert(result.stop_reason == "partial_frame_header" && !result.stopped_at_crash_tail);
+        }
+    } else {
+        wal[chunkdb::kWalHeaderSize + kFrameHeader + 9] ^= 0x01U;  // first frame's payload byte
+    }
     WriteFile(wal_path, wal);
 
     const auto expect_refused = [&](const std::function<void()>& read, const char* text) {
@@ -1117,7 +1140,8 @@ int main(int argc, char** argv) {
     TestInterruptedWalCreationIsReplaced();
     TestHeaderWithoutCommitHasNoReadVersion();
     TestDamagedWalFailsTheLoad();
-    TestDamageBeforeTheEndFailsClosed(argv[1]);
+    TestDamageBeforeTheEndFailsClosed(argv[1], false);
+    TestDamageBeforeTheEndFailsClosed(argv[1], true);
     TestCrashShapedTailsAreTrimmed();
     TestCommitTimeSurvivesReload();
     TestSlotFrameMetadata();

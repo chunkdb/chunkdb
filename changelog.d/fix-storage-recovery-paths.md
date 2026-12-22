@@ -1,0 +1,4 @@
+- Preserve the WAL when a damaged TLV length hides a later frame or makes the end of the log ambiguous. (#353)
+- Sync the pending migration journal and its directory before recovery publishes schema changes or the migration ledger. (#353)
+- Sync the parent of each new data directory during catalog and standalone store creation, including after interrupted creation. (#353)
+- Refuse DROP TABLE when an unfenced table cannot write its pending WAL batches, keeping acknowledged relaxed writes in the original store. On a full disk the drop returns `DISK_FULL`. (#353)

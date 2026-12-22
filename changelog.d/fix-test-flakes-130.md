@@ -1,1 +1,0 @@
-- Online backups copy an empty table's coordinate index instead of linking to it, so a DROP TABLE that runs while the backup copies files shares no file with it. (#130)

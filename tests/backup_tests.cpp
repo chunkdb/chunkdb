@@ -1538,24 +1538,19 @@ void DropDuringStagedIndexRead(bool populated) {
     catalog.SetBackupHookForTests(&pause);
     auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
     pause.Wait();
-    // Hold the copy reader open across DROP. Only a populated inventory
-    // should still share a file with the table after capture.
+    // Backup opened the coordinate index through its staging link. Hold that
+    // reader open across DROP.
     {
         const auto staging = std::filesystem::directory_iterator(source / kBackupStagingName);
         assert(staging != std::filesystem::directory_iterator{});
-        assert(std::filesystem::equivalent(staging->path() / index, live) == populated);
+        assert(std::filesystem::equivalent(staging->path() / index, live));
     }
 #ifdef _WIN32
     {
         // A reader through either name would prevent this exclusive open.
         const auto handle = CreateFileW(live.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (populated) {
-            assert(handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
-        } else {
-            assert(handle != INVALID_HANDLE_VALUE);
-            const std::unique_ptr<void, decltype(&CloseHandle)> exclusive(handle, &CloseHandle);
-        }
+        assert(handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
     }
 #endif
     auto drop = std::async(std::launch::async, [&] { catalog.Drop("a"); });
