@@ -28,6 +28,7 @@
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/migration_health.hpp"
 #include "chunkdb/geometry.hpp"
+#include "chunkdb/server_defaults.hpp"
 #include "chunkdb/statement_mutex.hpp"
 #include "chunkdb/wal_archive.hpp"
 
@@ -52,6 +53,8 @@ struct Users;
 
 class ProcessLock;
 class TxnGroupJournal;
+class TxnRequestLedger;
+struct CommitRequestBinding;
 struct TxnGroupTable;
 class CommitOwnerDirectoryContext;
 class CommitOwnerContext;
@@ -167,6 +170,10 @@ struct CatalogConfig {
     bool measure_io_phases = false;
     std::optional<bool> background_relaxed_checkpoints{};
     std::uint64_t shared_durability_segment_bytes = kDefaultSharedDurabilitySegmentBytes;
+    // How long the results of commits with an ID stay known, and the bytes
+    // they take together; the oldest leave first.
+    std::chrono::milliseconds request_id_window = kDefaultRequestIdWindow;
+    std::size_t request_id_max_bytes = kDefaultRequestIdMaxBytes;
 };
 
 // A catalog configuration whose new-table options and shared budgets come
@@ -645,10 +652,15 @@ struct CatalogTxnLease {
 class TableCatalog {
     friend class CommandEngine;
     friend class TxnGroupJournal;
-    // With `source`, APPLY GROUP commits that source transaction's parts on
-    // follower tables. The group still takes an id of this directory.
+    // With `request`, which the caller holds admitted, one table is enough and
+    // the result stays known under its ID. With `source`, APPLY GROUP commits
+    // that source transaction's parts on follower tables; the group still
+    // takes an id of this directory. A commit has at most one of them.
     std::string CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
-        const CommitTxn* source = nullptr);
+        const CommitRequestBinding* request = nullptr, const CommitTxn* source = nullptr);
+    // The retained IDs; throws without the exclusive writer.
+    [[nodiscard]] TxnRequestLedger& Requests() const;
+    std::shared_ptr<TxnRequestLedger> requests_;
     // APPLY of a source table's next schema version and of its tombstone
     // compaction, at the source's revision. Callers hold no lease. Return
     // false, changing nothing, when another APPLY brought the follower to
@@ -686,6 +698,8 @@ class TableCatalog {
     [[nodiscard]] std::size_t feed_buffer_bytes() const noexcept { return config_.feed_buffer_bytes; }
     [[nodiscard]] std::size_t slot_max_bytes() const noexcept { return config_.slot_max_bytes; }
     [[nodiscard]] const QueryLimits& query_limits() const noexcept { return config_.query_limits; }
+    [[nodiscard]] std::chrono::milliseconds request_id_window() const noexcept { return config_.request_id_window; }
+    [[nodiscard]] std::size_t request_id_max_bytes() const noexcept { return config_.request_id_max_bytes; }
     [[nodiscard]] const TableOptions& default_options() const noexcept {
         return config_.default_options;
     }

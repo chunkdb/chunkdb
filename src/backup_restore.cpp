@@ -42,6 +42,7 @@
 #include "statement_control.hpp"
 #include "area_cursor.hpp"
 #include "populated_index_format.hpp"
+#include "txn_group.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1740,6 +1741,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         directory_manifest.features.incompat |= archived_directory_features;
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
+        if (copied_manifest->commit_owner && directory_manifest.commit_owner)
+            RebindTxnGroupFiles(temporary, *copied_manifest->commit_owner, *directory_manifest.commit_owner);
         if (std::filesystem::exists(temporary / kMigrationsFileName))
             AtomicWrite(temporary / kMigrationsFileName, EncodeMigrationRecords(directory_manifest.data_dir_id, migrations), true, true);
         for (auto& cut : record.tables) {

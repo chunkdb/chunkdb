@@ -2312,15 +2312,24 @@ class ChunkStore {
     friend class CommandEngine;
     struct TxnStage;
     void ValidateTxnWrites(std::vector<TxnChunkWrite>& writes) const;
+    // Checks and selects the changed chunks under their locks. With
+    // `force_change` a stage that changes nothing still commits its first
+    // written chunk, as with a message.
     void PlanTxnStage(TxnStage& plan, std::vector<TxnChunkWrite>& writes, const ReplicatedIdentity* replicated,
-        const TxnBlockDeltas* deltas, const WriteMetadata* metadata_for_wal);
+        const TxnBlockDeltas* deltas, const WriteMetadata* metadata_for_wal, bool force_change = false);
     void BuildTxnStage(TxnStage& plan, const ReplicatedIdentity* replicated, TxnBlockMemoryResource* block_memory,
         const WriteMetadata* metadata_for_wal, std::span<const std::uint8_t> txn);
     void PublishTxnStage(TxnStage& plan, TxnBlockMemoryResource* block_memory) noexcept;
     // With `source`, every table is a follower and the group keeps that
     // identity, the tables' source revisions and commit times.
     static std::string CommitTransactionGroup(TxnGroupJournal& journal, std::vector<TxnGroupTable> tables,
-        const CommitTxn* source);
+        std::chrono::steady_clock::time_point deadline, const CommitTxn* source);
+    // SET BLOCK and SET CHUNK on a copy of the chunk a commit with an ID holds
+    // locked, with the checks WriteBlockDecided and TransformChunkState make.
+    [[nodiscard]] bool DecideBlockInState(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z,
+        bool remove, std::span<const std::size_t> block_slots, bool read_chunk_columns, std::uint64_t commit_time_ms,
+        BlockWriteDecision decide) const;
+    void TransformTxnChunkState(ChunkState& state, const std::function<void(ChunkState&)>& transform) const;
     void RequireRegisteredTxnSnapshot(const TxnSnapshot& snapshot) const;
     [[nodiscard]] ChunkState ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord,
         const detail::ChunkStoragePolicyPtr& policy);

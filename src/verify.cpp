@@ -28,6 +28,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_revision.hpp"
 #include "txn_group.hpp"
+#include "txn_requests.hpp"
 #include "catalog_apply.hpp"
 #include "feature_flags.hpp"
 #include "shared_durability_log.hpp"
@@ -1283,7 +1284,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     bool promotion_inventory_valid = false;
     std::vector<chunkdb::CommitGroupMember> pending_group;
     if (check_tables) {
-        if (Present(data_dir / chunkdb::kTxnGroupFile) || Present(data_dir / chunkdb::kTxnGroupOwner)) {
+        if (Present(data_dir / chunkdb::kTxnGroupFile) || Present(data_dir / chunkdb::kTxnGroupOwner) ||
+                Present(data_dir / chunkdb::kTxnRequestsFile)) {
             ++counters->checked;
             try {
                 (void)chunkdb::TxnGroupJournal::Open(data_dir, owner_scope,
@@ -1461,7 +1463,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             ReportUnclaimedGroupOwner(counters, entry.path());
             continue;
         }
-        if (name == chunkdb::kTxnGroupFile || name == chunkdb::kTxnGroupOwner) continue;
+        if (name == chunkdb::kTxnGroupFile || name == chunkdb::kTxnGroupOwner || name == chunkdb::kTxnRequestsFile) continue;
         if (chunkdb::IsStoreEntryName(name)) {
             // Store state belongs inside a table; chunkdb never reads it here.
             Report(counters, false, "unexpected_entry", entry.path(), "not inside a table");

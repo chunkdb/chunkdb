@@ -769,7 +769,7 @@ class Parser {
         try {
             *values = Assignments();
             if (Peek().kind == TokenKind::kEnd || IsKeyword(Peek(), "if") || IsKeyword(Peek(), "returning") ||
-                IsKeyword(Peek(), "publish") || IsKeyword(Peek(), "tag")) return;
+                IsKeyword(Peek(), "publish") || IsKeyword(Peek(), "tag") || IsKeyword(Peek(), "id")) return;
         } catch (const ParseError&) {
             // Not single values: read again as expressions below.
         }
@@ -845,6 +845,13 @@ class Parser {
         if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, "TAG takes a parameter ($n)");
         return std::get<Parameter>(Value(true));
     }
+
+    [[nodiscard]] Parameter IdParameter(const char* what) {
+        if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, std::string(what) + " takes a parameter ($n)");
+        return std::get<Parameter>(Value(true));
+    }
+
+    [[nodiscard]] Parameter IdClause() { return Accept("id") ? IdParameter("ID") : Parameter{}; }
 
     [[nodiscard]] std::uint8_t Point(std::int64_t& x, std::int64_t& y, std::int64_t& z, bool chunk = false) {
         x = Coordinate(chunk ? "a chunk x" : "x");
@@ -1407,6 +1414,7 @@ class Parser {
                 set.returning = ReturningClause(false);
                 set.publish = PublishClause();
                 set.tag = TagClause();
+                set.id = IdClause();
                 return set;
             }
             if (Accept("chunk")) {
@@ -1436,6 +1444,7 @@ class Parser {
                 }
                 set.publish = PublishClause();
                 set.tag = TagClause();
+                set.id = IdClause();
                 return set;
             }
             Fail(Peek().column, "expected BLOCK or CHUNK, got " + Quote(Peek()));
@@ -1452,6 +1461,7 @@ class Parser {
             del.returning = ReturningClause(true);
             del.publish = PublishClause();
             del.tag = TagClause();
+            del.id = IdClause();
             return del;
         }
         if (Accept("create")) {
@@ -1757,6 +1767,7 @@ class Parser {
                 Expect("catalog");
                 return ShowAppliedCatalog{};
             }
+            if (Accept("commit")) return ShowCommit{.id = IdParameter("SHOW COMMIT")};
             if (Accept("migrations")) return ShowMigrations{};
             if (Accept("slots")) {
                 ShowSlots show;
@@ -1866,7 +1877,10 @@ class Parser {
             if (Accept("read")) {
                 Expect("only");
                 begin.read_only = true;
-            } else begin.tag = TagClause();
+            } else {
+                begin.tag = TagClause();
+                begin.id = IdClause();
+            }
             return begin;
         }
         if (Accept("commit")) {

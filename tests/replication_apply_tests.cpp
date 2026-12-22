@@ -2006,6 +2006,60 @@ void ExpectWholeOrNothing(Pair& pair, const std::string& push, bool committed, b
     pair.ExpectSameRevision();
 }
 
+// A follower directory can commit with IDs of its own. APPLY GROUP takes the
+// next local transaction, keeps the source's in the frames, and neither side's
+// request IDs reach the other.
+void TestApplyGroupBesideLocalIds() {
+    Server primary("chunkdb-group-ids-primary");
+    Server follower("chunkdb-group-ids-follower");
+    assert(follower.Run("CREATE TABLE local (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    std::vector<std::unique_ptr<FeedSubscription>> watches;
+    for (const auto* name : {"a", "b"}) {
+        assert(primary.Run(std::string("CREATE TABLE ") + name + " " + kColumns) == "+OK\r\n");
+        const auto table = primary.catalog->Require(name);
+        assert(follower.Run(std::string("CREATE TABLE ") + name + " " + kColumns + " WITH follower = '" +
+            StoreIdHex(table->store_id()) + "'") == "+OK\r\n");
+        watches.push_back(table->SubscribeFeed(FeedOptions{.replication = true}));
+    }
+    const std::string local = "SET BLOCK 0 0 IN local n = n + 1 ID $1";
+    assert(follower.Run("SET BLOCK 0 0 IN local n = 1 ID $1", {"shared"}).starts_with(":"));
+    const auto before = follower.Run("SHOW COMMIT $1", {"shared"});
+    assert(before.starts_with("%3\r\n$3\r\ntxn\r\n:1\r\n"));
+
+    // The source uses the same request ID and the same transaction number.
+    assert(primary.Run("BEGIN ID $1", {"shared"}) == "+OK\r\n");
+    assert(primary.Run("SET BLOCK 0 0 IN a n = 1") == "_\r\n");
+    assert(primary.Run("SET BLOCK 0 0 IN b n = 2") == "_\r\n");
+    assert(primary.Run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n"));
+    Parameters frames;
+    for (const auto& watch : watches) frames.emplace_back(*feed_test::Next(*watch)->protocol_frame);
+    const auto applied = follower.Run("APPLY GROUP $1 $2", frames);
+    test::RequireReply(applied == "+applied\r\n", applied, "applied");
+    assert(follower.Run("SHOW COMMIT $1", {"shared"}) == before);
+
+    assert(follower.Run(local, {"next"}).starts_with(":"));
+    const auto after = follower.Run("SHOW COMMIT $1", {"next"});
+    assert(after.starts_with("%3\r\n$3\r\ntxn\r\n:3\r\n"));
+    ExpectError(follower.Run("SET BLOCK 0 0 IN a n = 9 ID $1", {"refused"}), "INVALID_ARGUMENT reason=follower ");
+    follower.Restart();
+    assert(follower.Run("SHOW COMMIT $1", {"shared"}) == before);
+    assert(follower.Run("SHOW COMMIT $1", {"next"}) == after);
+    assert(follower.Run(local, {"next"}).starts_with(":"));
+    assert(follower.Run("GET BLOCK 0 0 FROM local") == "*1\r\n:2\r\n");
+    assert(follower.Run("APPLY GROUP $1 $2", frames) == "+skipped\r\n");
+    for (const auto* name : {"a", "b"}) {
+        const auto lease = follower.catalog->Require(name)->Acquire();
+        const auto& store = lease->store();
+        auto reader = FeedArchiveAccess::Create(store.data_dir(), store.geometry(), store.store_id(),
+            FeedPosition{store.store_id(), 0U}, store.CompletedRevision().value(), {}, store.features());
+        const auto event = reader.Next();
+        assert(event && event->txn && event->txn->id == 1U && event->txn->tables.size() == 2U);
+    }
+    follower.Close();
+    std::ostringstream findings;
+    assert(VerifyDataDirectory(follower.dir.path(), findings).errors == 0U);
+}
+
 void TestApplyRollbackCanRetry() {
     Pair pair;
     const auto push = TwoChunkCommit(pair);
@@ -2896,6 +2950,7 @@ int main(int argc, char** argv) {
     TestFollowerCheckpoint();
     TestApplyRollbackCanRetry();
     TestApplyGroup();
+    TestApplyGroupBesideLocalIds();
     TestAppliedAuthorSurvivesReopen();
     TestOutcomeUnknownResend(false);
     TestOutcomeUnknownResend(true);

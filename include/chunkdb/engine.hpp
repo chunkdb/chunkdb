@@ -156,6 +156,11 @@ struct ChunkCoordLess {
 
 struct SessionTransaction;
 struct SessionTxnBlocks;
+struct SessionTxnRequest;
+class CommitRequestFingerprint;
+struct CommitRequestBinding;
+class TxnRequestHold;
+struct TxnGroupEdit;
 class TxnOverlayCharge;
 enum class TxnBlockAction;
 struct TxnBlockKey;
@@ -238,6 +243,9 @@ struct SessionTransaction {
     std::optional<FeedMessage> message{};
     // The effective tag captured by BEGIN, including a possible empty tag.
     std::optional<std::string> tag{};
+    // The ID of BEGIN ID and the statements since, which COMMIT compares. It
+    // stays when a conflict ends the transaction's work.
+    std::unique_ptr<SessionTxnRequest> request{};
     // Set when a statement got CONFLICT: the snapshot, writes and message are
     // gone, and every statement but COMMIT and ROLLBACK answers this reply,
     // so a statement sent after the conflict never runs outside the
@@ -417,6 +425,9 @@ class CommandEngine {
         std::size_t parameter_bytes_limit = std::numeric_limits<std::size_t>::max();
         // Syntax only. Execution still resolves rights and the current schema.
         std::shared_ptr<const cql::Parsed> parsed_block{};
+        // With kDiscard inside BEGIN ID: hashes the frames while they drain.
+        // The session's transaction owns it.
+        CommitRequestFingerprint* transcript = nullptr;
     };
     [[nodiscard]] PayloadRequest PlanPayload(SessionState& session, std::string_view line) const;
 
@@ -617,8 +628,20 @@ class CommandEngine {
     [[nodiscard]] std::string HandleMetrics() const;
 
     // Transactions (engine_cql.cpp, docs/design/TRANSACTIONS_DESIGN.md).
-    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag);
+    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag,
+        std::unique_ptr<SessionTxnRequest> request);
     [[nodiscard]] std::string TxnCommit(SessionState& session);
+    // Commits with an ID (docs/protocol/request-ids.md). The user IDs belong
+    // to: empty without authentication.
+    [[nodiscard]] const std::string& RequestUser(const SessionState& session) const noexcept;
+    // Holds the ID of a write outside a transaction, or finds its result.
+    [[nodiscard]] TxnRequestHold AdmitWrite(const SessionState& session, std::string_view line, const std::string& id,
+        std::span<const std::optional<std::string>> parameters, const std::string* tag) const;
+    // The same for COMMIT, from the transaction's statements.
+    [[nodiscard]] TxnRequestHold AdmitCommit(const SessionState& session, const SessionTransaction& txn) const;
+    // Commits one write with its ID on a leased store.
+    void CommitEdit(ChunkStore& store, const std::string& table, const TxnRequestHold& once, bool publishes_message,
+        TxnGroupEdit& edit);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
     // Whether the transaction is --txn-max-duration-ms old.
@@ -700,7 +723,8 @@ class CommandEngine {
         std::span<const std::optional<std::string>> parameters,
         MetricsRegistry::CommandClass& command_class,
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
-        const std::function<void(std::size_t)>* reserve_reply = nullptr);
+        const std::function<void(std::size_t)>* reserve_reply = nullptr,
+        const TxnRequestHold* once = nullptr);
 };
 
 #ifdef CHUNKDB_FAILPOINTS

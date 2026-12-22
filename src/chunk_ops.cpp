@@ -560,6 +560,15 @@ ChunkMutationResult ChunkStore::WriteChunkState(const ChunkCoord& chunk_coord, C
     });
 }
 
+void ChunkStore::TransformTxnChunkState(ChunkState& state, const std::function<void(ChunkState&)>& transform) const {
+    const auto vars = state.vars;
+    if (!state.written && geometry_.chunk_columns_require_initialization()) state.chunk_columns.reset();
+    const auto chunk_columns = state.chunk_columns;
+    transform(state);
+    PrepareTxnChunkState(state, vars, chunk_columns.get());
+    state.written = true;
+}
+
 ChunkMutationResult ChunkStore::TransformChunkState(const ChunkCoord& coord,
     std::optional<std::uint64_t> expected_version, bool if_absent,
     const std::function<void(ChunkState&)>& transform) {

@@ -157,7 +157,8 @@ struct FeedEntry {
     std::optional<ChunkCoord> message_chunk{};
     // Stored only for tagged commits. A non-null empty string is a tag.
     std::shared_ptr<const std::string> tag{};
-    // Set in every table of a cross-table commit, null otherwise.
+    // Set in every table of a cross-table commit, null otherwise, also for a
+    // one-table commit with a request ID.
     std::shared_ptr<const CommitTxn> txn{};
 };
 

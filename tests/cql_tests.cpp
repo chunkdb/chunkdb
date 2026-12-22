@@ -1132,6 +1132,27 @@ void TestWriteTags() {
     ExpectError("SET BLOCK 0 0 IN t a = $1 TAG $1", "$1 is used twice");
 }
 
+void TestRequestIds() {
+    assert(Get<cql::Begin>("BEGIN ID $1", 1).id.index == 1U);
+    const auto begin = Get<cql::Begin>("BEGIN TAG $1 ID $2", 2);
+    assert(begin.tag.index == 1U && begin.id.index == 2U && Get<cql::Begin>("BEGIN").id.index == 0U);
+    assert(Get<cql::ShowCommit>("SHOW COMMIT $1", 1).id.index == 1U);
+    const auto plain = Get<cql::SetBlock>("SET BLOCK 0 0 IN t id = $1 ID $2", 2);
+    assert(plain.id.index == 2U && plain.values.size() == 1U && !plain.expressions);
+    const auto computed = Get<cql::SetBlock>("SET BLOCK 0 0 IN t id = id + 1 ID $1", 1);
+    assert(computed.id.index == 1U && computed.expressions);
+    assert(Get<cql::SetBlock>(
+        "SET BLOCK 0 0 IN t a = $1 IF id = 1 RETURNING NEW a, id PUBLISH 'orders' $2 TAG $3 ID $4", 4).id.index == 4U);
+    assert(Get<cql::DeleteBlock>("DELETE BLOCK 0 0 FROM t IF VERSION 3 ID $1", 1).id.index == 1U);
+    assert(Get<cql::SetChunk>("SET CHUNK 0 0 IN t $1 IF ABSENT ID $2", 2).id.index == 2U);
+    assert(Get<cql::SetChunk>("SET CHUNK 0 0 IN t BLOCKS (SET 0 0 a = 1), (DELETE 1 0) ID $1", 1).id.index == 1U);
+    ExpectError("SET BLOCK 0 0 IN t a = 1 ID 'x'", "ID takes a parameter");
+    ExpectError("SET BLOCK 0 0 IN t a = 1 ID $1 TAG $2", "expected the end of the statement");
+    ExpectError("BEGIN READ ONLY ID $1", "expected the end of the statement");
+    ExpectError("SHOW COMMIT 'x'", "SHOW COMMIT takes a parameter");
+    ExpectError("SHOW COMMIT", "SHOW COMMIT takes a parameter");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -1233,5 +1254,6 @@ int main() {
     TestBlockBatches();
     TestPublish();
     TestWriteTags();
+    TestRequestIds();
     return 0;
 }

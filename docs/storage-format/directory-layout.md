@@ -10,8 +10,9 @@ data_dir/
   chunkdb.migration.pending           decided migration, or DROP TABLE or RENAME TO grant change, awaiting completion, when present
   chunkdb.groups.owner                commit owner root, initially INACTIVE
   chunkdb.groups.counter              commit group transaction reservation, not created by this build
-  chunkdb.transactions                cross-table transaction slot, from the first cross-table COMMIT
+  chunkdb.transactions                transaction slot, from the first cross-table COMMIT or commit with an ID
   chunkdb.transactions.owner          marker that the slot has been used, kept with it
+  chunkdb.requests                    retained results of commits with an ID, from the first of them
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
   chunkdb.replication.log             checked managed directory log, required by membership version 2

@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace chunkdb {
+class CommitRequestFingerprint;
 namespace server_detail {
 
 struct PendingLineBuffer {
@@ -67,6 +68,11 @@ struct PendingLineBuffer {
         reset_if_empty();
         maybe_compact();
         return take;
+    }
+
+    // The view lasts until the buffer is mutated.
+    [[nodiscard]] std::string_view peek_bytes(std::size_t max_bytes) const noexcept {
+        return {bytes.data() + cursor, std::min(max_bytes, unconsumed_size())};
     }
 
     std::size_t discard_bytes(std::size_t max_bytes) {
@@ -128,6 +134,8 @@ struct ParameterFrameRules {
     const std::vector<std::string>* rejections = nullptr;
     // Bytes of all frames read without keeping them.
     std::size_t opaque_limit = std::numeric_limits<std::size_t>::max();
+    // With `discard`: takes each frame's header and bytes as they drain.
+    CommitRequestFingerprint* transcript = nullptr;
 };
 
 struct ParameterFrameProgress {

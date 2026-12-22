@@ -22,6 +22,7 @@ Backup file reads pin regular files and refuse symlink or reparse-point leaves. 
 RESTORE TABLE opens each copied source file relative to its pinned directory and checks the inventoried length and CRC on that handle.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
+When commits within the cuts have [retained request IDs](request-ids.md#backup), it includes their inventory and an idle transaction slot with its owner marker.
 For each marked table in a directory backup, two inventory entries carry the empty shared durability segment and its settled record. These certify the materialized native WAL cut, and restore rewrites both records with the new table epoch. BACKUP STREAM encodes the cut as native WAL for the existing stream inventory. [Materialized backup cut](shared-durability-log.md#materialized-backup-cut)
 It excludes archives and recovery intents.
 

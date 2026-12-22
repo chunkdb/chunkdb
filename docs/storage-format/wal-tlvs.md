@@ -23,7 +23,7 @@ WRITE_TAG carries the client tag for the whole commit, separate from type 1 TAG.
 A tagged commit includes it on exactly one frame, the standalone write's frame or the transaction's first frame in coordinate order.
 A WAL created before feature activation keeps its file header and can carry WRITE_TAG once the table manifest enables it.
 Replay checks the TLV with the frame and leaves chunk state alone. Live feed and slot replay obtain the tag from the frame.
-TXN identifies a cross-table commit: the directory transaction ID and every table the commit changed, by the name it had, in ascending name order with distinct nonzero epochs.
+TXN identifies a cross-table commit, with or without a [request ID](request-ids.md): the directory transaction ID and every table the commit changed, by the name it had, in ascending name order with distinct nonzero epochs.
 It is on the first frame of each changed table in coordinate order and stays in the native frame after the GROUP TLV is removed, so slot replay after a restart delivers the same identity as the live feed.
-A follower stores the source's TXN unchanged. A restore or promotion that gives a table a new epoch rewrites its frames without TXN, because the listed epochs belong to the earlier directory.
+A commit that writes one table has no TXN, also when its request ID takes it through the directory slot, so split detection never counts it. A follower stores the source's TXN unchanged. A restore or promotion that gives a table a new epoch rewrites its frames without TXN, because the listed epochs belong to the earlier directory.
 `commit_groups` owns the TLV together with GROUP. A build that knows the feature without TXN refuses such a frame as damage and leaves the WAL in place.

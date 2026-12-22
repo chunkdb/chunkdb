@@ -366,6 +366,7 @@ void TestHello() {
         "replication_apply_group",
         "replication_apply_maintenance",
         "replication_apply_tables",
+        "request_ids",
         "write_tags",
     };
     constexpr std::string_view kFeaturesKey = "$8\r\nfeatures\r\n";
@@ -389,8 +390,9 @@ void TestHello() {
     }
     assert(feature_bytes.starts_with("$7\r\noptions\r\n"));
     assert(hello.ends_with("$11\r\nreplication\r\n%2\r\n$4\r\nrole\r\n$7\r\nprimary\r\n$9\r\nread_only\r\n#f\r\n"));
-    assert(Contains(hello, "$6\r\nlimits\r\n%8\r\n"));
+    assert(Contains(hello, "$6\r\nlimits\r\n%10\r\n"));
     assert(Contains(hello, "$17\r\nmax_message_bytes\r\n:16384\r\n"));
+    assert(Contains(hello, "$20\r\nrequest_id_window_ms\r\n:600000\r\n$20\r\nrequest_id_max_bytes\r\n:67108864\r\n"));
     ExpectError(engine.Execute(session, "HELLO 3\r\n"), "PROTOCOL HELLO was already sent");
     ExpectReply(engine.Execute(session, "PING\r\n"), "+PONG\r\n");
     // Commands of the retired protocol 2 are not statements.

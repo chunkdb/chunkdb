@@ -57,6 +57,10 @@ COMMIT
 
 The server checks both tables at COMMIT and applies all changes together. The [reply](protocol/transactions.md) includes a directory transaction ID (`txn`) and the revision of each written table (`versions`). Use each table's revision for subsequent version checks. SHOW STATUS includes the latest committed group ID. A multi-table backup captures the entire group or none of it. Each table's change feed carries its part with the same `txn` and the list of changed tables, and [APPLY GROUP](reference/feed/apply.md#apply-group) applies the parts together on followers.
 
+## Send a transaction again safely
+
+A connection can fail after COMMIT was sent and before its reply arrived. Open the transaction with BEGIN ID and a random parameter of up to 64 bytes, and send the same statements with the same ID again on a new connection. COMMIT applies them once, and a repeat returns the first `txn` and `versions` without writing. SHOW COMMIT looks the result up without repeating the statements. Results stay known for ten minutes by default. Single writes take ID as well. See [Request IDs](protocol/request-ids.md).
+
 ## Read-only transactions
 
 Plain area reads and successive scan pages can observe concurrent changes. Use BEGIN READ ONLY for one snapshot across GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, and SCAN CHUNKS without SINCE, including reads from several tables. It keeps no chunk read set, so the chunk read limit does not apply. COMMIT still checks the identities and snapshot registrations of tables used by the transaction. The duration, bookkeeping, and history limits apply. See [Read related chunks of two tables](RELATED_DATA.md#read-related-chunks-of-two-tables).

@@ -1,3 +1,4 @@
+#include "commit_request_fingerprint.hpp"
 #include "request_framing.hpp"
 #include "server_credit.hpp"
 
@@ -140,6 +141,21 @@ void BoundsAndDiscard() {
     });
 }
 
+void DrainedFramesKeepTheirTranscript() {
+    const std::string bytes = "$5\r\na\0b\nc\r\n$-1\r\n$0\r\n\r\n"s;
+    chunkdb::CommitRequestFingerprint kept;
+    kept.AddStatement("SET", std::vector<std::optional<std::string>>{"a\0b\nc"s, std::nullopt, ""s});
+    for (const auto fragment : {1U, 3U, 4096U}) {
+        chunkdb::CommitRequestFingerprint drained;
+        drained.BeginStatement("SET", 3U);
+        assert(!drained.complete());
+        ParameterFrameDecoder decoder({.frame_count = 3U, .discard = true, .transcript = &drained});
+        PendingLineBuffer pending;
+        Feed(decoder, pending, bytes, fragment);
+        assert(decoder.complete() && drained.complete() && drained.Finish() == kept.Finish());
+    }
+}
+
 void RejectedOptionsDrainWithoutLosingFollowingFrames() {
     const std::array<std::size_t, 2> limits{1U, 1U};
     const std::vector<std::string> rejection{"option is too long", ""};
@@ -239,6 +255,7 @@ int main() {
     BodyBufferFollowsArrivedBytes();
     RetainedFramesWaitForCumulativeCredit();
     BoundsAndDiscard();
+    DrainedFramesKeepTheirTranscript();
     RejectedOptionsDrainWithoutLosingFollowingFrames();
     AggregateCreditIsBoundedAndReturnedOnce();
 }

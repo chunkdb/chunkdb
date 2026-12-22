@@ -3,15 +3,18 @@
 ## Syntax
 
 ```text
-BEGIN [READ ONLY | TAG $n]
+BEGIN [READ ONLY | [TAG $n] [ID $n]]
 COMMIT
 ROLLBACK
+SHOW COMMIT $1
 ```
 
 ## Arguments
 
 - `READ ONLY`: the transaction only reads, keeps no read set and may run SCAN CHUNKS.
 - `TAG $n` sets the transaction's [write tag](../../protocol/write-tags.md#write-tags) to a parameter of 0 to 256 bytes. Plain BEGIN uses the HELLO default if supplied.
+- `ID $n` lets you send the whole transaction again after a lost reply: COMMIT applies it once and answers a repeat with the first result. See [Request IDs](../../protocol/request-ids.md).
+- `SHOW COMMIT $1` looks up the result of a write or transaction with that ID.
 
 The first executable statement after BEGIN, including PING or DESCRIBE, captures a snapshot of the tables the session can read.
 Each table has its own revision in that snapshot. A later statement uses the revision captured for its table.
@@ -24,9 +27,10 @@ To write several tables, use an exclusive writer with `commit_groups` enabled an
 
 - BEGIN and ROLLBACK: `OK`.
 - Writes before COMMIT encode null unless they use RETURNING. The CLI prints the null as `(applies at COMMIT)`.
-- COMMIT with writes in one table returns one revision shared by every changed chunk.
+- COMMIT with writes in one table returns one revision shared by every changed chunk. With BEGIN ID it returns the map of a multi-table group.
 - COMMIT that publishes a multi-table group returns a [map](../../protocol/transactions.md) with a directory transaction ID (`txn`) and per-table revisions (`versions`). Unchanged write tables have null revisions. SHOW STATUS reports the most recently committed `txn`.
 - A successful COMMIT that publishes no changes encodes null, printed as `(nothing written)` in the CLI shell. A READ ONLY COMMIT also encodes null.
+- SHOW COMMIT: a map with `txn`, `versions` and `durability`, or null for an ID without a known commit. It does not run inside a transaction.
 
 ## Notes
 
