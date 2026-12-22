@@ -6834,6 +6834,26 @@ void TestTlsReload() {
 
     const TestKey reloaded;
     WriteTestCertificate(cert, key, "chunkdb-reloaded", reloaded.key, reloaded.key);
+    for (const auto reason : {chunkdb::StatementStopReason::kCancelled, chunkdb::StatementStopReason::kTimeout}) {
+        // Stop after loading the replacement, while publication can still be cancelled.
+        static thread_local Clock::time_point sampled{};
+        chunkdb::StatementControl control(sampled, 1U, []() noexcept { return sampled; });
+        assert(control.Start());
+        chunkdb::ScopedStatementControl scope(&control);
+        bool entered = false;
+        chunkdb::ScopedDecisionHook stop([&] {
+            if (reason == chunkdb::StatementStopReason::kTimeout) sampled = *control.deadline();
+            else assert(control.RequestStop(reason));
+        }, entered);
+        bool stopped = false;
+        try { harness.server->ReloadTls(); }
+        catch (const chunkdb::StatementStoppedError& error) {
+            stopped = error.reason() == reason;
+        }
+        assert(stopped && !entered && control.Complete() == reason);
+        TlsClient fresh(harness.saved_server_config.host, harness.port);
+        assert(fresh.PeerCommonName() == original);
+    }
     open.SendLine("RELOAD TLS");
     assert(open.ReadLine() == "+OK\r\n");
     {
@@ -6852,8 +6872,15 @@ void TestTlsReload() {
     const TestKey leaf;
     const TestKey intermediate;
     WriteTestChain(cert, key, "chunkdb-leaf", leaf.key, "chunkdb-intermediate", intermediate.key);
-    open.SendLine("RELOAD TLS");
-    assert(open.ReadLine() == "+OK\r\n");
+    {
+        // Cancellation after the swap cannot replace the successful result.
+        chunkdb::StatementControl control(Clock::now(), 0U);
+        assert(control.Start());
+        chunkdb::ScopedStatementControl scope(&control);
+        harness.server->ReloadTls();
+        assert(!control.RequestStop(chunkdb::StatementStopReason::kCancelled));
+        assert(control.decision_entered() && !control.Complete());
+    }
     {
         TlsClient fresh("127.0.0.1", harness.port);
         const auto chain = fresh.PeerChainCommonNames();

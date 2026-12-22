@@ -3496,7 +3496,11 @@ std::string CommandEngine::ExecuteStatement(
                             const auto next_count = count + static_cast<std::size_t>(entry.has_value());
                             const auto next_prefix = prefix_bytes(next_count);
                             const auto next_suffix = AreaReplySuffixBytes(paged, more, coord, get.dims);
-                            if (single_prefix > budget || next_suffix > budget - single_prefix) throw too_large();
+                            // A wider cursor can exceed the limit even for an empty cell.
+                            if (next_suffix > budget - single_prefix) {
+                                if (paged && !first_cell) return false;
+                                throw too_large();
+                            }
                             const auto row_budget = budget - single_prefix - next_suffix;
                             const auto framing_begin = reply.text().size();
                             const auto reject_row = [&] {
