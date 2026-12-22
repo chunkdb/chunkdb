@@ -12,11 +12,13 @@ A parsed LIMIT of zero or above `max_area_chunks` returns `INVALID_ARGUMENT` wit
 When `more` is true, resume the same selector strictly AFTER the returned coordinate; when it is false, `after` is null.
 AFTER must have the table's exact coordinate arity and lie inside the requested range or Euclidean ball.
 An empty page can advance across an empty region, and the response-byte bound can end a page before its requested cell count.
+If the next empty cell needs a wider cursor than the response can hold, the page ends at the last cell that fits. If even the first cursor cannot fit, the request returns `OUT_OF_RANGE`.
 A populated chunk that cannot fit an otherwise empty page ends the page before it, so the next page starts at that chunk.
 As a page's first cell, or in a plain area, it is refused with `OUT_OF_RANGE reason=area_entry_too_large chunk=x,y[,z] required=n limit=n`.
 `required` is the encoded size of the offending row by itself with the request's reply framing. An unpaged reply has no cursor field. A page counts the coordinate cursor if more cells follow, or a null cursor if it is terminal.
 That byte limit fits the row by itself. An unpaged selection with other rows can still exceed the limit. Read the chunk with GET CHUNK or fewer COLUMNS, then resume paging AFTER its coordinate.
 Independent pages can observe intervening writes; pages inside a transaction share its snapshot and private writes.
+CANCEL and statement timeouts can interrupt a snapshot read while it waits for a chunk lock.
 A SCAN CHUNKS AFTER may lie outside its AREA; the page starts at the first chunk of the area after it.
 SCAN CHUNKS runs inside a [BEGIN READ ONLY](../transactions/transaction-statements.md) transaction without SINCE: its pages list the chunks populated at the snapshot and report the snapshot's revision as `position`.
 On a server started with `--read-only`, SCAN CHUNKS can read chunks outside its AREA while building or refreshing the table's coordinate index.
