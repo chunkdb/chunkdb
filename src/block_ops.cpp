@@ -1564,8 +1564,8 @@ std::optional<std::string> ChunkStore::FindValueNotFitting(
     }
 }
 
-std::optional<std::string> ChunkStore::FindCheckFailure() {
-    const auto* checks = geometry_.checks();
+std::optional<std::string> ChunkStore::FindCheckFailure(const Geometry* pending) {
+    const auto* checks = (pending ? *pending : geometry_).checks();
     if (checks == nullptr) throw std::logic_error("no ADD CHECK is in progress");
     bool has_cursor = false;
     ChunkCoord cursor{};

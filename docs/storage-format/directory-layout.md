@@ -15,7 +15,8 @@ data_dir/
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.feature.pending             decided feature activation, until it completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 4
+  chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 5
+  chunkdb.replication.segments/       entries of a version 4 directory log, from the first start with synchronous writes
   chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut
   chunkdb.replication.install         checked snapshot, table or log installation decision
   chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
@@ -23,6 +24,8 @@ data_dir/
   .chunkdb.lock/                      process locks and writer diagnostics
   .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
   .chunkdb.lock/replication.stage/    incoming files and parked tables during guarded installation
+  .chunkdb.lock/replication.trees/    received table trees until their installation
+  .chunkdb.lock/replication.copies/   private copies of the leader's tables for other members, removed at startup
   .chunkdb.staging/                    table creation, restore and promotion staging
   .chunkdb.table_generation           checked generation of guarded table moves, when present
   .chunkdb.dropped/                    tables renamed out of the catalog
@@ -34,6 +37,7 @@ data_dir/
     table.manifest                    identity, geometry, options, schema history
     chunkdb.native-wal.pending        decided conversion to native WAL, until it completes
     chunkdb.version                   reserved revision ceiling
+    chunkdb.position                  last revision without a chunk, replication groups only
     chunkdb.feed-recovery             optional ceiling for uncertain live resumes
     chunkdb.snapshot                  checked writer-session crash fence
     chunkdb.snapshot.live             volatile mapped artifact generation

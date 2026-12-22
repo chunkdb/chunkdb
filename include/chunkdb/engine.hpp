@@ -65,8 +65,8 @@ struct User;
 class ReadRightCheck;
 struct PendingLogin;
 struct ReplicationVoter;
-struct ReplicationPushValue;
 struct ReplicationSnapshotStream;
+struct ReplicationPushValue;
 enum class Right : std::uint8_t;
 enum class ServerRight : std::uint8_t;
 
@@ -165,6 +165,7 @@ struct SessionTxnRequest;
 class CommitRequestFingerprint;
 struct CommitRequestBinding;
 class TxnRequestHold;
+class ReplicationWrites;
 struct TxnGroupEdit;
 class TxnOverlayCharge;
 enum class TxnBlockAction;
@@ -406,6 +407,14 @@ class CommandEngine {
         EngineConfig config,
         std::shared_ptr<TableCatalog> catalog,
         std::shared_ptr<MetricsRegistry> metrics = nullptr);
+    ~CommandEngine();
+    CommandEngine(const CommandEngine&) = delete;
+    CommandEngine& operator=(const CommandEngine&) = delete;
+
+    // Whether the session belongs to a member of this server's replication
+    // group with elections: an admitted peer, or a login of its user.
+    [[nodiscard]] bool PeerConnection(const SessionState& session) const;
+    [[nodiscard]] bool HasReplicationPeers() const;
 
     // One admission for a complete post-HELLO request, including a drained rejection.
     [[nodiscard]] std::optional<std::string> AdmitUserStatement(SessionState& session, std::string_view line) const;
@@ -661,8 +670,8 @@ class CommandEngine {
     // The same for COMMIT, from the transaction's statements.
     [[nodiscard]] TxnRequestHold AdmitCommit(const SessionState& session, const SessionTransaction& txn) const;
     // Commits one write with its ID on a leased store.
-    void CommitEdit(ChunkStore& store, const std::string& table, const TxnRequestHold& once, bool publishes_message,
-        TxnGroupEdit& edit);
+    void CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
+        bool publishes_message, TxnGroupEdit& edit);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
     // Whether the transaction is --txn-max-duration-ms old.
@@ -747,6 +756,8 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
         const std::function<void(std::size_t)>* reserve_reply = nullptr,
         const TxnRequestHold* once = nullptr);
+    // Writes of a directory with synchronous replication, or null.
+    [[nodiscard]] ReplicationWrites* ManagedWrites() const noexcept;
     // SET and DELETE over a selection, or SET CHUNKS: one commit outside a
     // transaction, one staged change of the private copies inside it.
     [[nodiscard]] std::string GroupWrite(SessionState& session, const cql::WriteArea* area,

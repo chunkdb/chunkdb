@@ -2,7 +2,7 @@
 
 Each table records its own durability mode in its manifest.
 The guarantees require a filesystem and device that honor the requested sync and atomic publication operations.
-They cover this data directory only. [Replication](FAILOVER.md) copies commits to other servers, and no acknowledgement of an application write waits for another server.
+They cover this data directory only. [Replication](FAILOVER.md) copies commits to other servers. Only a write in a group with [synchronous writes](SYNCHRONOUS_WRITES.md) waits for another server.
 
 ## Acknowledgements
 

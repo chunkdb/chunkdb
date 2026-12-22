@@ -311,6 +311,13 @@ inline void CrashAtFailpoint(const char* key) noexcept {
 [[nodiscard]] std::vector<std::uint8_t> LoadFile(
     const std::filesystem::path& path, std::uint64_t limit = std::numeric_limits<std::uint64_t>::max());
 inline constexpr std::size_t kVersionClockRecordSize = 16U;
+// The last revision of a table in a replication group that no chunk holds: of
+// a change of the table itself, a collection or a compaction.
+inline constexpr std::string_view kTablePositionFileName = "chunkdb.position";
+inline constexpr std::size_t kTablePositionRecordSize = 16U;
+[[nodiscard]] std::vector<std::uint8_t> SerializeTablePosition(std::uint64_t revision);
+// Throws std::runtime_error for a damaged record.
+[[nodiscard]] std::uint64_t ParseTablePosition(const std::vector<std::uint8_t>& bytes);
 inline constexpr std::size_t kInitializedMarkerRecordSize = 16U;
 inline constexpr std::size_t kRollbackIntentRecordSize = 16U;
 // `chunkdb.version`: magic "CKVR", little-endian u64 exclusive ceiling,

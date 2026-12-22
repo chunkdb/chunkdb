@@ -11,6 +11,7 @@
 #include "chunk_coordinate_index.hpp"
 #include "statement_control.hpp"
 #include "table_indexes.hpp"
+#include "txn_group.hpp"
 
 // Expiry by a table's expire_column (docs/reference/tables/expiry.md). The
 // catalog runs the passes on the shared maintenance pool; each deletion is
@@ -92,6 +93,22 @@ std::size_t ChunkStore::ExpireChunkBlocks(const ChunkCoord& coord, const ChunkLa
 #ifdef CHUNKDB_FAILPOINTS
     if (auto* hook = expiry_decide_hook_for_tests.load(std::memory_order_acquire)) hook();
 #endif
+    if (managed_) {
+        // One more commit through the replication log, decided on the chunk
+        // as it is when the log takes it.
+        std::size_t deleted = 0U;
+        TxnGroupEdit edit{.coord = coord, .apply = [&](ChunkState& state, std::uint64_t) {
+            const auto expired = ExpiredBlocks(column, state.payload, state.presence_bitmap, blocks, now_ms);
+            if (expired.empty()) return false;
+            for (const auto block : expired) SetBlockPresent(&state.presence_bitmap, block, false);
+            CanonicalizeAbsentBlocks(geometry_, state.presence_bitmap, &state.payload);
+            (void)ApplyVarUpdate(&state.vars, VarUpdateForState(state.vars, state.presence_bitmap));
+            deleted = expired.size();
+            return true;
+        }};
+        resources_->managed_hooks_->commit(*this, edit);
+        return edit.applied ? deleted : 0U;
+    }
     const auto expire = [&]<bool Indexed>() -> std::size_t {
         const auto chunk = GetOrLoadRegularChunk(coord);
         auto lock = LockStatementChunk(chunk->mutex);

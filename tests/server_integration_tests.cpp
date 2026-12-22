@@ -48,6 +48,7 @@
 #include "../src/server_idle.hpp"
 #include "../src/statement_control.hpp"
 #include "../src/table_indexes.hpp"
+#include "../src/replication_group.hpp"
 #include "../src/user_registry.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 
@@ -5080,6 +5081,70 @@ void TestQueuedWorkWakesPlainWorker() {
     retained.SendLine("PING");
     assert(retained.ReadLine() == "+PONG\r\n");
     assert(hook.Queued(hook.target) == 2U);
+}
+
+// The other members of a replication group must hear from this one while
+// writers wait for a quorum on every worker and more of them queue.
+class PeerQueueHook final : public WorkerHandoffHook {
+  public:
+    void Run(Point point, std::size_t value) override {
+        WorkerHandoffHook::Run(point, value);
+        if (point == Point::kBeforeStatementStart) {
+            // The worker owns the connection here.
+            const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*server, value);
+            if (value == peer && !connection->session.replication_peer)
+                connection->session.replication_peer = std::make_shared<const chunkdb::ReplicationVoter>();
+            {
+                std::lock_guard lock(order_mutex_);
+                order_.push_back(value);
+            }
+            if (value == blocker) blocked.Hold();
+        }
+    }
+    std::vector<std::uint64_t> Order() {
+        std::lock_guard lock(order_mutex_);
+        return order_;
+    }
+
+    chunkdb::ChunkServer* server = nullptr;
+    std::uint64_t peer = 0U, blocker = 0U;
+    PipelinePause blocked{"the only statement worker"};
+
+  private:
+    std::mutex order_mutex_;
+    std::vector<std::uint64_t> order_;
+};
+
+void TestReplicationPeerHasItsOwnWorkers() {
+    PeerQueueHook hook;
+    auto config = OneWorkerConfig();
+    config.max_pending_clients = 1U;
+    ServerHarness harness("replication-peer-queue", BaseStoreConfig(), chunkdb::EngineConfig{.require_auth = false}, config);
+    struct Release { PipelinePause& pause; ~Release() { pause.Release(); } } release{hook.blocked};
+    RawClient peer("127.0.0.1", harness.port);
+    RawClient blocker("127.0.0.1", harness.port);
+    RawClient writer("127.0.0.1", harness.port);
+    hook.server = harness.server.get();
+    hook.peer = HelloId(peer);
+    hook.blocker = HelloId(blocker);
+    const auto queued = HelloId(writer);
+    chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, &hook);
+    peer.SendLine("PING");
+    assert(peer.ReadLine() == "+PONG\r\n");
+    hook.WaitHandoff(hook.peer);
+
+    blocker.SendLine("PING");
+    hook.blocked.Wait();
+    // The writer takes the only place in the queue.
+    writer.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
+    hook.WaitQueued(queued);
+    // The only ordinary worker stays held.
+    peer.SendLine("PING");
+    assert(peer.ReadLine() == "+PONG\r\n");
+    hook.blocked.Release();
+    assert(blocker.ReadLine() == "+PONG\r\n");
+    assert(writer.ReadLine().starts_with(':'));
+    assert((hook.Order() == std::vector<std::uint64_t>{hook.peer, hook.blocker, queued}));
 }
 
 void TestKillWakesPlainWorkerPoll() {
@@ -11897,6 +11962,7 @@ int main(int argc, char** argv) {
         run("TestPlainWorkerReadsFollowOn", [] { TestPlainWorkerWait(false); });
         run("TestPlainWorkerWaitExpires", [] { TestPlainWorkerWait(true); });
         run("TestQueuedWorkWakesPlainWorker", TestQueuedWorkWakesPlainWorker);
+        run("TestReplicationPeerHasItsOwnWorkers", TestReplicationPeerHasItsOwnWorkers);
         run("TestKillWakesPlainWorkerPoll", TestKillWakesPlainWorkerPoll);
         run("TestStopWakesPlainWorkerPoll", TestStopWakesPlainWorkerPoll);
         run("TestLargePartialBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<RawClient>(false); });

@@ -66,6 +66,13 @@ bool Table::ExpiryJob::Step() noexcept {
     }
     if (column == 0U || Table::StoreFenceReason(lease->store()) != nullptr) return end();
     const std::uint64_t now = UnixMillisNow();
+    // Followers of a replication group receive the leader's deletions, so
+    // they have no sweep of their own to lag behind.
+    if (const auto& hooks = lease->store().resources_->managed_hooks_; hooks && !hooks->leading()) {
+        has_cursor = false;
+        table->expiry_frontier_ms_.store(now, std::memory_order_relaxed);
+        return end();
+    }
     if (!has_cursor) sweep_started_ms = now;
     try {
         const ScopedWriteUser user(kExpiryWriteUser);
@@ -179,7 +186,7 @@ void TableCatalog::StartExpiryTicker() {
                 std::erase_if(tables, [](const std::shared_ptr<Table>& table) { return !table->ExpiryEnabled(); });
                 // The pool starts only for a table eligible for local expiry.
                 if (!tables.empty()) {
-                    const auto pool = resources_->MaintenanceWorkers();
+                    const auto pool = resources_->ExpiryWorkers();
                     for (const auto& table : tables) table->RequestExpiry(pool, config_.expiry_interval);
                 }
             } catch (const std::exception& error) {
@@ -208,10 +215,14 @@ void ExpiryTestAccess::QueueSweep(Table& table, const std::shared_ptr<Maintenanc
     table.RequestExpiry(pool, {}, /*now=*/true);
 }
 
+std::shared_ptr<MaintenancePool> ExpiryTestAccess::SharedWorkers(TableCatalog& catalog) {
+    return catalog.resources_->MaintenanceWorkers();
+}
+
 void ExpiryTestAccess::RunSweep(TableCatalog& catalog, std::string_view name) {
     const auto table = catalog.Find(name);
     if (!table) throw TableNotFoundError("no table " + std::string(name));
-    QueueSweep(*table, catalog.resources_->MaintenanceWorkers());
+    QueueSweep(*table, catalog.resources_->ExpiryWorkers());
     std::shared_ptr<MaintenancePool> pool;
     std::shared_ptr<MaintenanceTask> task;
     {

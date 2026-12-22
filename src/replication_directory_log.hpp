@@ -3,12 +3,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
 
 #include "replication_group.hpp"
+#include "replication_log_entry.hpp"
+#include "replication_log_segments.hpp"
 
 namespace chunkdb {
 
@@ -17,20 +20,12 @@ inline constexpr std::string_view kReplicationAppliedName = "chunkdb.replication
 inline constexpr std::size_t kReplicationLogMaxBytes = 64U * 1024U * 1024U;
 inline constexpr std::size_t kReplicationLogMaxEntries = 65536U;
 
-struct DirectoryLogPosition {
-    std::uint64_t term = 0;
-    std::uint64_t index = 0;
-    friend bool operator==(const DirectoryLogPosition&, const DirectoryLogPosition&) = default;
-};
-
-struct DirectoryLogEntry {
-    DirectoryLogPosition position{};
-    std::vector<std::uint8_t> payload{};
-    friend bool operator==(const DirectoryLogEntry&, const DirectoryLogEntry&) = default;
-};
-
 [[nodiscard]] crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix,
     const DirectoryLogEntry& entry);
+// A write entry enters the chain by the digest of its payload, which the
+// caller can compute before it holds a lock.
+[[nodiscard]] crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix,
+    DirectoryLogPosition position, std::size_t payload_bytes, const crypto::Sha256Digest& payload_digest);
 
 // These original digests remain in the inventory when table records change.
 struct DirectoryLogCatalogGenesis {
@@ -42,6 +37,10 @@ struct DirectoryLogSnapshot {
     DirectoryLogEntry entry{};
     crypto::Sha256Digest preceding_prefix{};
     DirectoryLogCatalogGenesis genesis{};
+    // Set for a cut through writes: the prefix digest at the position. The
+    // payload is then an election record that states the voter configuration
+    // there, not the entry itself, and there is no preceding prefix.
+    std::optional<crypto::Sha256Digest> covered{};
 };
 
 struct ReplicationLogFetchView {
@@ -86,7 +85,8 @@ class ReplicationDirectoryLog {
 
     // Prepare the receiver's log and applied proof in a private directory.
     // A received snapshot supersedes only history below its boundary. Local
-    // table replay keeps the existing log, including its uncommitted tail.
+    // table replay keeps the existing log, including its uncommitted tail. In
+    // a segmented log a received cut starts a new segment and keeps no entry.
     void StageCut(const std::filesystem::path& stage, const ReplicationMembership& membership,
         const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const;
 
@@ -109,12 +109,48 @@ class ReplicationDirectoryLog {
     [[nodiscard]] std::optional<DirectoryLogPosition> Append(DirectoryLogPosition previous,
         std::span<const DirectoryLogEntry> entries, std::uint64_t leader_commit);
 
+    // Version 4 keeps entries in append-only segments, so that an append does
+    // not rewrite the log. Only a member with synchronous writes converts to
+    // it. Its applied record then trails the tables, which redo the entries
+    // after it at the next start.
+    [[nodiscard]] bool segmented() const noexcept { return segments_ != nullptr; }
+    void ConvertToSegments();
+    // The prefix digest at snapshot().entry.position.
+    [[nodiscard]] crypto::Sha256Digest base_prefix() const;
+    // Whether the base covers writes. Its entry is then an election record
+    // with the voter configuration there, not the entry of that position.
+    [[nodiscard]] bool base_covers_writes() const noexcept { return covers_writes_; }
+
+    // The leader stages entries in memory and writes them in batches. One
+    // thread at a time writes, without the lock that guards everything else.
+    struct PendingBatch {
+        std::uint64_t previous = 0U;
+        std::uint64_t through = 0U;
+        std::vector<std::uint8_t> bytes{};
+    };
+    [[nodiscard]] std::uint64_t durable() const noexcept { return durable_; }
+    void Stage(DirectoryLogEntry entry);
+    [[nodiscard]] PendingBatch EncodePending() const;
+    void Write(const PendingBatch& batch) { segments_->Append(batch.previous, batch.bytes); }
+    void FinishPending(const PendingBatch& batch, bool written);
+    // Drops staged entries after `index`, which no batch holds.
+    void DropStaged(std::uint64_t index);
+    void Commit(std::uint64_t index);
+
+    // The tables are durable through this committed entry.
+    void RecordApplied(DirectoryLogPosition position, const crypto::Sha256Digest& prefix);
+    // Drops entries through a position at or below the applied record.
+    // `record` is an election record with the voter configuration there.
+    void MoveBase(DirectoryLogPosition position, const crypto::Sha256Digest& prefix, std::vector<std::uint8_t> record);
+
   private:
     ReplicationDirectoryLog(std::filesystem::path path, const StoreId& directory,
         const ReplicationMembership& membership);
     void RequireUsable() const;
     void Publish(const DirectoryLogSnapshot& snapshot, std::span<const DirectoryLogEntry> entries,
         std::uint64_t committed, bool optional_compaction = false);
+    void ReadSegmented(const std::vector<std::uint8_t>& bytes);
+    void PublishHeader(std::uint64_t first_segment);
     void ReadApplied();
     [[nodiscard]] std::vector<std::uint8_t> EncodeApplied(DirectoryLogPosition position,
         const crypto::Sha256Digest& prefix) const;
@@ -132,6 +168,10 @@ class ReplicationDirectoryLog {
     bool confirmed_ = false;
     bool uncertain_ = false;
     bool can_append_ = false;
+    std::unique_ptr<ReplicationLogSegments> segments_{};
+    crypto::Sha256Digest base_prefix_{};
+    bool covers_writes_ = false;
+    std::uint64_t durable_ = 0U;
 };
 
 }  // namespace chunkdb

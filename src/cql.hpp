@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -459,6 +460,8 @@ struct ReplicationRpc {
     // The digest preceding the leader's base. `payload` is then the base.
     std::string snapshot{};
     std::string payload{};
+    // A checked batch of entries after the preceding position.
+    Parameter entries{};
 };
 struct ReplicationHello {
     std::string group;
@@ -471,6 +474,12 @@ struct ReplicationFetch {
     std::uint64_t term = 0U;
     std::uint64_t index = 0U;
     std::uint64_t offset = 0U;
+    // A table tree by its digest in hex. Term and index are then unused.
+    std::string tree{};
+    // The record of the first file, or absent for the records themselves.
+    std::optional<std::uint64_t> record{};
+    // The server also applies its own piece bound.
+    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max();
 };
 struct ShowAppliedCatalog {};
 struct ShowConnections {};

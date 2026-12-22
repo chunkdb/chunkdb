@@ -1,13 +1,15 @@
 # Replication and failover
 
-The server replicates tables asynchronously, promotes a follower table by hand, and runs managed groups that elect a leader and change their membership. A managed group does not accept application writes, and no write waits for a second server.
+The server replicates tables asynchronously, promotes a follower table by hand, and runs managed groups that elect a leader and change their membership. A managed group started with synchronous writes also takes application writes on its leader and confirms each one after a majority has it.
 
 | Part | State |
 | --- | --- |
 | Table replication with [WATCH REPLICATION](REPLICATION_FEED.md) and [APPLY](REPLICATION_APPLY.md) | Works on standalone servers |
 | `PROMOTE TABLE` | Works on standalone servers |
-| [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, catch-up, snapshots, elections, membership | Works, with application writes refused on every member |
-| Application writes and quorum durability in a group | Not in the server. See [the last section](#group-writes). |
+| [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, catch-up, snapshots, elections, membership | Works |
+| [Application writes with a quorum](#synchronous-writes) | Works with `--replication-sync-writes on`. Without it every member refuses them. |
+| `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` in such a group | Works |
+| Renames, indexes, slots, users and grants in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -48,7 +50,7 @@ An interrupted bootstrap keeps the directory fenced and resumes from its decisio
 
 ### Directory log
 
-`chunkdb.replication.log` is one checked file of at most 64 MiB and 65,536 entries. The writer replaces it atomically for every append, together with the commit index.
+`chunkdb.replication.log` is one checked file of at most 64 MiB and 65,536 entries. The writer replaces it atomically for every append, together with the commit index. A group with synchronous writes stores its entries in [append-only segments](SYNCHRONOUS_WRITES.md#log-version-4) instead.
 
 - An append must match the previous term, index and prefix digest. A conflicting uncommitted tail is replaced. A committed entry never is.
 - The commit index can rise only to the last position that the request matched or supplied.
@@ -59,7 +61,7 @@ An interrupted bootstrap keeps the directory fenced and resumes from its decisio
 
 A member that does not take part in elections can fetch committed entries from a chosen peer, at startup or while it serves reads. If the peer has compacted its log past the member's position, the peer sends a snapshot.
 The member stages a snapshot beside its tables and rechecks the term and its own position before it installs it. A guard finishes an interrupted installation at the next start. Reads see the old cut or the new one.
-Table trees above 64 MiB cannot be transferred.
+A table entry and a snapshot name the tables by a digest. The files travel separately in pieces of at most 1 MiB, so the size of the tables has no fixed limit, and an interrupted transfer continues. A learner whose catalog is older than the group's takes the leader's directory in the same way while elections run.
 
 ### Elections
 
@@ -77,7 +79,7 @@ A peer session checks the login, the roster, the genesis digest and the identity
 ### Membership changes
 
 `ALTER REPLICATION GROUP ADD MEMBER` and `REMOVE MEMBER` first commit a joint configuration of old and new voters, then the final one. Each member uses the newest configuration in its own log, committed or not.
-A learner must hold the leader's committed cut before it can become a voter. A removed member cannot return under the same identity. If the leader is removed, it steps down when the change commits.
+A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. A removed member cannot return under the same identity. If the leader is removed, it steps down when the change commits.
 
 ### What a failure does
 
@@ -89,13 +91,20 @@ A learner must hold the leader's committed cut before it can become a voter. A r
 | A member returns with an old term | It learns the new term, and follows. |
 | A member loses its disk | Remove it and add another identity from the roster. |
 
-## Group writes
+## Synchronous writes
 
-This part is not in the server. A leader, and a member without elections, answers a data, user or schema change with `INVALID_ARGUMENT reason=replication_fenced`. Other members can answer `not_leader`, `no_quorum` or `stale_term`. Group writes would have to keep these rules:
+[Synchronous writes in a replication group](SYNCHRONOUS_WRITES.md) describes the write path, the log, restart and the copy of a directory. It keeps these rules:
 
-- The leader replicates the prepared result of a commit, with its revisions, times and metadata, so that replay gives the same bytes.
+- The leader replicates the prepared result of a commit, with its revisions, times and metadata, so every member publishes the same bytes.
 - Success needs a durable copy on a majority of the voters. Neither a slot's ACK nor the reply to APPLY proves such a copy.
-- Reads, watches and slots see only the committed and applied prefix.
+- Reads and watches see only the committed and applied prefix.
 - Cancellation and a statement timeout can stop a write only before its entry can survive. After that point the reply is the real outcome or `OUTCOME_UNKNOWN`.
+- `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` replicate their decided effect, with the epoch and schema version that the leader chose.
 - Followers do not run expiry or collection on their own.
-- Table epochs do not change with a leader. A consumer resumes at a committed position or receives `resync`.
+- Table epochs and feed positions do not change with a leader. A consumer continues on any member that has reached its position.
+
+A client can act on [the exact replies](../protocol/replication-group.md#synchronous-writes) of a follower, of a leader without a quorum and of a write that timed out.
+
+## Changes that a group refuses
+
+A group with synchronous writes answers renames, `SWAP TABLES`, index, slot, user, grant, migration, backup and restore statements with `replication_fenced`. A rename and a grant change the users file, whose digest every election record repeats and every member must match, so they need an entry that moves both together. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, but a backup of a member names its membership, and a restore refuses that. A `DROP TABLE` of a table with its own grants is refused with `table_grants`, because a later table of the name would inherit them.

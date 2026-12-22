@@ -47,7 +47,8 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | BUSY, DISK_FULL, RATE_LIMITED | Wait for capacity or free space. Honor `retry_after_ms` when present. |
 | CONDITION_FAILED, SCHEMA_MISMATCH, VERSION_MISMATCH | Read the rows, version or schema again before you retry. |
 | CONFLICT | Run the whole transaction again. |
-| OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered. |
+| OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered, or at once on the leader of a [replication group](replication-group.md#synchronous-writes). |
+| INVALID_ARGUMENT with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. [Find the leader or wait](replication-group.md#synchronous-writes), then send it again. |
 | All other and unknown codes | Correct the request or resolve the reported condition. |
 
 ## INVALID_ARGUMENT reasons
@@ -61,13 +62,14 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | [Slots](watch-and-durable-slots.md) | `slot_filters`, `slot_generation` |
 | [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
 | [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
-| [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `unknown_member`, `invalid_membership`, `learner_behind`, `log_exhausted` |
+| [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `unknown_member`, `invalid_membership`, `learner_behind`, `log_exhausted`, `entry_too_large`, `table_grants` |
 | [Parameters](parameters.md) | `statement_parameter_limit` |
 
 ## Unknown outcomes
 
-`stage` is one of `barrier_sync`, `feature_activation`, `index_manifest`, `migration_completion`, `publication_guard_reinstatement`, `replication_membership`, `slot_records`, `table_promotion`, `transaction_commit_sync`, `users_record`, `wal_append_repair` and `write_publication`.
-Recover the table or restart the writer before you check the result. The reply's text says when RECOVER TABLE is not enough. Only a writer restart settles `feature_activation`, `migration_completion`, and a `transaction_commit_sync` of several tables or with an ID. See [Durability](../DURABILITY_CONTRACT.md) and [WAL barrier and repair errors](barrier-errors.md).
+`stage` is one of `barrier_sync`, `feature_activation`, `index_manifest`, `migration_completion`, `publication_guard_reinstatement`, `replication_membership`, `replication_quorum`, `slot_records`, `table_promotion`, `transaction_commit_sync`, `users_record`, `wal_append_repair` and `write_publication`.
+The stage `replication_quorum` needs no recovery: [the group settles the write](replication-group.md#synchronous-writes). It adds `reason`, and its text asks you to read the data or repeat the write with its ID.
+For the other stages recover the table or restart the writer before you check the result. The reply's text says when RECOVER TABLE is not enough. Only a writer restart settles `feature_activation`, `migration_completion`, and a `transaction_commit_sync` of several tables or with an ID. See [Durability](../DURABILITY_CONTRACT.md) and [WAL barrier and repair errors](barrier-errors.md).
 
 ## Rights
 

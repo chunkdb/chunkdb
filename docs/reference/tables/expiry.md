@@ -24,6 +24,7 @@ OK
 ```
 
 The shared maintenance workers sweep each such table, one sweep at a time, the next starting about a second after the previous one ended.
+In a group with [synchronous writes](../server/replication-group.md#take-writes-with-a-quorum) only the leader sweeps, on one separate worker, and the other members report no lag.
 A sweep reads every populated chunk in coordinate order, at most 64 chunks per worker turn, and other tables' work runs between its turns.
 Each chunk with expired blocks is one ordinary commit, decided under its chunk lock, so a write that moves the time ahead first keeps its block.
 Its change event has user `@expire`, and the WAL, slots and backups see it as any other delete.

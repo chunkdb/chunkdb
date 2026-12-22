@@ -134,6 +134,13 @@ struct BackupOptions {
     // SKIP DAMAGED: leave out each chunk whose image or WAL fails the
     // chunkdb_verify checks instead of failing the backup.
     bool skip_damaged = false;
+    // Set together for a private copy of a directory whose tables change only
+    // through the replication log. The caller owns the existing target. It
+    // pauses application in the first call, once every table is pinned, and
+    // resumes it in the second: from then on the copy keeps its cut by
+    // itself. No backup marker is published.
+    std::function<void()> before_cut{};
+    std::function<void()> at_cut{};
 };
 struct BackupStreamRequest {
     BackupCancel cancelled{};

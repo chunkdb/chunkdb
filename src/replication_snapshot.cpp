@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -10,13 +11,14 @@
 #include <utility>
 
 #include "checkpoint.hpp"
+#include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "durability_io.hpp"
 #include "replication_catalog_replay.hpp"
-#include "replication_genesis.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
+#include "txn_group.hpp"
 #include "users.hpp"
 #include "verify.hpp"
 
@@ -27,6 +29,15 @@ using Bytes = std::vector<std::uint8_t>;
 using View = std::span<const std::uint8_t>;
 using Digest = crypto::Sha256Digest;
 using Path = std::filesystem::path;
+
+// Sections of a table entry, in ascending order. An unknown section changes
+// what replay must do, so a member refuses it.
+constexpr std::uint16_t kTreeSection = 1U;
+constexpr std::uint16_t kNamesSection = 2U;
+constexpr std::uint16_t kCatalogSection = 3U;
+constexpr std::size_t kTreeSectionBytes = 88U;
+constexpr std::uint16_t kSnapshot = 2U;
+constexpr std::uint16_t kSynchronousSnapshot = 3U;
 
 [[noreturn]] void Invalid(std::string_view reason) {
     throw std::runtime_error("replication snapshot: " + std::string(reason));
@@ -61,10 +72,60 @@ class Reader {
         return value;
     }
     std::uint32_t Length() { return static_cast<std::uint32_t>(Number(4U)); }
+    // A table name and its epoch. An absent side has neither.
+    std::pair<std::string, StoreId> Table() {
+        std::pair<std::string, StoreId> table;
+        table.first = Text(static_cast<std::size_t>(Number(1U)));
+        std::ranges::copy(Take(table.second.size()), table.second.begin());
+        if (table.first.empty() != (table.second == StoreId{}) ||
+            (!table.first.empty() && !IsValidTableName(table.first)))
+            Invalid("invalid table name or epoch");
+        return table;
+    }
     bool Empty() const noexcept { return data_.empty(); }
   private:
     View data_;
 };
+
+void PutTable(Bytes& bytes, std::string_view name, const StoreId& epoch) {
+    bytes.push_back(static_cast<std::uint8_t>(name.size()));
+    Put(bytes, crypto::Bytes(name));
+    Put(bytes, epoch);
+}
+
+void PutTree(Bytes& bytes, const ReplicationTree& tree, std::uint64_t version_floor) {
+    Put(bytes, tree.digest);
+    WriteLe64(bytes, tree.record_bytes);
+    WriteLe64(bytes, tree.content_bytes);
+    WriteLe64(bytes, version_floor);
+}
+
+void PutCommits(Bytes& bytes, const RetainedCommits& commits) {
+    WriteLe64(bytes, commits.last_txn);
+    WriteLe32(bytes, static_cast<std::uint32_t>(commits.requests.size()));
+    for (const auto& record : commits.requests) {
+        WriteLe32(bytes, static_cast<std::uint32_t>(record.size()));
+        Put(bytes, record);
+    }
+}
+
+RetainedCommits TakeCommits(Reader& input) {
+    RetainedCommits commits{.last_txn = input.Number(8U)};
+    const auto count = input.Length();
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        const auto record = input.Take(input.Length());
+        commits.requests.emplace_back(record.begin(), record.end());
+    }
+    if (commits.last_txn == 0U && count != 0U) Invalid("retained commits without a transaction");
+    return commits;
+}
+
+ReplicationTree TakeTree(Reader& input) {
+    ReplicationTree tree{.digest = input.Hash()};
+    tree.record_bytes = input.Number(8U);
+    tree.content_bytes = input.Number(8U);
+    return tree;
+}
 
 bool Present(const Path& path) {
     return std::filesystem::symlink_status(path).type() != std::filesystem::file_type::not_found;
@@ -84,29 +145,6 @@ void ClearStage(const Path& root) {
     SyncParentDirectory(stage);
 }
 
-bool LocalOnly(std::string_view name) {
-    return name == ".chunkdb.lock" || name == "chunkdb.snapshot.live" || name == "chunkdb.snapshot.changes";
-}
-
-void CheckPath(std::string_view name) {
-    if (name.empty() || name.size() > 4096U) Invalid("invalid table artifact path length");
-    bool first = true;
-    for (;;) {
-        const auto slash = name.find('/');
-        const auto component = name.substr(0U, slash);
-        if (component.empty() || component.size() > 255U || component.back() == '.' || LocalOnly(component) ||
-            component == ".chunkdb.durability" || component == kNativeWalConversionFileName ||
-            (first && !IsValidTableName(component)) ||
-            !std::ranges::all_of(component, [](char c) {
-                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                    c == '_' || c == '-' || c == '.';
-            })) Invalid("unsafe table artifact path");
-        if (slash == name.npos) break;
-        name.remove_prefix(slash + 1U);
-        first = false;
-    }
-}
-
 std::uint64_t Ceiling(const Path& table) {
     const auto record = ReadOptionalRegularFile(table / "chunkdb.version", kVersionClockRecordSize, "table clock");
     std::uint64_t value = 0U;
@@ -114,210 +152,299 @@ std::uint64_t Ceiling(const Path& table) {
     return value;
 }
 
-void CheckTables(const Path& previous, const Path& tables, const DataDirManifest& manifest) {
-    std::set<StoreId> epochs;
-    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
-        const auto table = entry.path();
-        const auto prior = previous / table.filename();
-        const auto before = ReadStoreManifest(prior);
-        const auto after = ReadStoreManifest(table);
-        if (!before || !after || before->store_id != after->store_id || !epochs.insert(after->store_id).second ||
-            before->lineage != after->lineage || before->follower != after->follower ||
-            !manifest.commit_owner || after->commit_owner != manifest.commit_owner ||
-            (TableScopedFeatures(manifest.features).incompat & ~after->features.incompat) != 0U)
-            Invalid("table epoch or ownership differs from the local cut");
-        if (after->schema.version < before->schema.version || after->name_floor < before->name_floor ||
-            Ceiling(table) < Ceiling(prior))
-            Invalid("table version would regress");
-        RequireCompatibleTableOptions(after->features, DecodeTableOptions(after->options));
-        std::ostringstream findings;
-        std::uint64_t previous_revision = 0U;
-        std::uint64_t incoming_revision = 0U;
-        if (VerifyTableDirectory(prior, findings, &previous_revision).errors != 0U ||
-            VerifyTableDirectory(table, findings, &incoming_revision).errors != 0U)
-            Invalid("invalid prepared table: " + findings.str());
-        if (incoming_revision < previous_revision) Invalid("table revision would regress");
+std::vector<TableNameChange> NameChanges(const TableNamespace& before, const TableNamespace& after) {
+    std::map<StoreId, std::string> held;
+    std::map<StoreId, std::string> next;
+    for (const auto& [name, epoch] : before) held.emplace(epoch, name);
+    for (const auto& [name, epoch] : after) next.emplace(epoch, name);
+    std::vector<TableNameChange> changes;
+    std::set<std::string_view> replaced;
+    for (const auto& [name, epoch] : before) {
+        if (const auto moved = next.find(epoch); moved != next.end()) {
+            if (moved->second != name) changes.push_back({name, epoch, moved->second, epoch});
+            continue;
+        }
+        const auto successor = after.find(name);
+        if (successor != after.end() && !held.contains(successor->second)) {
+            changes.push_back({name, epoch, name, successor->second});
+            replaced.insert(name);
+        } else {
+            changes.push_back({name, epoch, {}, {}});
+        }
     }
-    for (const auto& entry : std::filesystem::directory_iterator(previous)) {
-        if (!Present(tables / entry.path().filename())) Invalid("snapshot omits a local table");
-    }
+    for (const auto& [name, epoch] : after)
+        if (!held.contains(epoch) && !replaced.contains(name)) changes.push_back({{}, {}, name, epoch});
+    return changes;
 }
 
 }  // namespace
 
-std::vector<std::uint8_t> CaptureReplicationTables(const Path& tables) {
+TableNamespace ReadTableNamespace(const Path& tables) {
     RequirePlainPath(tables, true);
-    std::vector<std::string> names;
-    std::size_t used = 0U;
-    for (auto it = std::filesystem::recursive_directory_iterator(tables);
-            it != std::filesystem::recursive_directory_iterator(); ++it) {
-        if (LocalOnly(it->path().filename().string())) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        auto name = it->path().lexically_relative(tables).generic_string();
-        CheckPath(name);
-        if (name.size() + 41U > kReplicationLogMaxBytes - used) Invalid("tables exceed the transfer bound");
-        used += name.size() + 41U;
-        names.push_back(std::move(name));
+    TableNamespace names;
+    std::set<StoreId> epochs;
+    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
+        const auto name = entry.path().filename().string();
+        if (name == ".chunkdb.lock") continue;
+        RequirePlainPath(entry.path(), true);
+        const auto manifest = ReadStoreManifest(entry.path());
+        if (!manifest || !IsValidTableName(name)) Invalid("missing table manifest or invalid table name");
+        if (!epochs.insert(manifest->store_id).second) Invalid("table epoch appears twice");
+        names.emplace(name, manifest->store_id);
     }
-    std::ranges::sort(names);
-    Bytes result;
-    result.reserve(used);
-    for (const auto& name : names) {
-        const auto path = tables / name;
-        const bool directory = std::filesystem::symlink_status(path).type() == std::filesystem::file_type::directory;
-        RequirePlainPath(path, directory);
-        Bytes content;
-        if (!directory) {
-            SharedFileHandle file(path, true);
-            const auto size = file.Size();
-            if (size > kReplicationLogMaxBytes - used) Invalid("tables exceed the transfer bound");
-            content = ReadMeasuredFile(file, size, path);
-            used += content.size();
-        }
-        WriteLe32(result, static_cast<std::uint32_t>(name.size()));
-        Put(result, crypto::Bytes(name));
-        result.push_back(directory ? 'D' : 'F');
-        WriteLe32(result, static_cast<std::uint32_t>(content.size()));
-        Put(result, crypto::Sha256Of(content));
-        Put(result, content);
-    }
-    return result;
+    return names;
 }
 
-Bytes EncodeManagedTableEntry(const Path& before, const Path& after, View catalog) {
-    const auto prior = crypto::Sha256Of(CaptureReplicationTables(before));
-    const auto image = CaptureReplicationTables(after);
-    if (catalog.size() > kReplicationLogMaxBytes || catalog.size() + image.size() + 44U > kReplicationLogMaxBytes)
-        Invalid("table entry exceeds the log bound");
+void ApplyTableNames(TableNamespace& tables, std::span<const TableNameChange> changes) {
+    for (const auto& change : changes) {
+        if (change.from.empty()) continue;
+        const auto held = tables.find(change.from);
+        if (held == tables.end() || held->second != change.from_epoch)
+            Invalid("table name change does not extend the local tables");
+        tables.erase(held);
+    }
+    for (const auto& change : changes) {
+        if (!change.to.empty() && !tables.emplace(change.to, change.to_epoch).second)
+            Invalid("table name change uses a name twice");
+    }
+    std::set<StoreId> epochs;
+    for (const auto& [_, epoch] : tables)
+        if (!epochs.insert(epoch).second) Invalid("table epoch appears twice");
+}
+
+Bytes EncodeManagedTableEntry(const ManagedTableChange& change, View catalog) {
     Bytes bytes{'C', 'K', 'M', 'T'};
-    WriteLe16(bytes, 1U);
+    WriteLe16(bytes, 2U);
     WriteLe16(bytes, 0U);
-    Put(bytes, prior);
-    WriteLe32(bytes, static_cast<std::uint32_t>(image.size()));
-    Put(bytes, image);
-    Put(bytes, catalog);
+    const auto section = [&](std::uint16_t tag, View content) {
+        WriteLe16(bytes, tag);
+        WriteLe16(bytes, 0U);
+        WriteLe32(bytes, static_cast<std::uint32_t>(content.size()));
+        Put(bytes, content);
+    };
+    Bytes tree;
+    Put(tree, change.before);
+    PutTree(tree, change.tree, change.version_floor);
+    section(kTreeSection, tree);
+    if (!change.names.empty()) {
+        Bytes names;
+        for (const auto& name : change.names) {
+            PutTable(names, name.from, name.from_epoch);
+            PutTable(names, name.to, name.to_epoch);
+        }
+        section(kNamesSection, names);
+    }
+    if (catalog.size() > kReplicationLogMaxBytes - bytes.size() - 8U) Invalid("table entry exceeds the log bound");
+    section(kCatalogSection, catalog);
     return bytes;
 }
 
-std::optional<ManagedTableImage> DecodeManagedTables(const DirectoryLogEntry& entry, View& catalog) {
+Bytes PrepareManagedTableEntry(const Path& root, const Path& before, const Path& after,
+    std::uint64_t version_floor, View catalog) {
+    // The preceding tree can belong to an earlier entry that is not applied.
+    ManagedTableChange change{.before = DescribeReplicationTree(before).digest, .version_floor = version_floor,
+        .names = NameChanges(ReadTableNamespace(before), ReadTableNamespace(after))};
+    change.tree = StageLocalReplicationTree(root, after);
+    return EncodeManagedTableEntry(change, catalog);
+}
+
+std::optional<ManagedTableChange> DecodeManagedTables(const DirectoryLogEntry& entry, View& catalog) {
     catalog = entry.payload;
     if (catalog.size() < 4U || !std::ranges::equal(catalog.first(4U), crypto::Bytes("CKMT"))) return std::nullopt;
     Reader input(catalog.subspan(4U));
-    if (input.Length() != 1U) Invalid("unsupported table entry version");
-    ManagedTableImage tables{.before = input.Hash(), .image = input.Take(input.Length())};
-    catalog = catalog.subspan(44U + tables.image.size());
-    return tables;
+    if (input.Length() != 2U) Invalid("unsupported table entry version");
+    ManagedTableChange change;
+    catalog = {};
+    std::uint16_t previous = 0U;
+    while (!input.Empty()) {
+        const auto tag = static_cast<std::uint16_t>(input.Number(2U));
+        if (input.Number(2U) != 0U || tag <= previous || tag > kCatalogSection)
+            Invalid("unsupported table entry section");
+        previous = tag;
+        const auto content = input.Take(input.Length());
+        Reader section(content);
+        if (tag == kTreeSection) {
+            if (content.size() != kTreeSectionBytes) Invalid("invalid table tree section");
+            change.before = section.Hash();
+            change.tree = TakeTree(section);
+            change.version_floor = section.Number(8U);
+        } else if (tag == kNamesSection) {
+            while (!section.Empty()) {
+                auto [from, from_epoch] = section.Table();
+                auto [to, to_epoch] = section.Table();
+                // Both sides name either one epoch or one name.
+                if ((from.empty() && to.empty()) ||
+                    (!from.empty() && !to.empty() && (from == to) == (from_epoch == to_epoch)))
+                    Invalid("invalid table name change");
+                change.names.push_back({std::move(from), from_epoch, std::move(to), to_epoch});
+            }
+        } else {
+            catalog = content;
+        }
+    }
+    if (change.before == Digest{} || change.tree.digest == Digest{} || catalog.empty())
+        Invalid("table entry lacks a required section");
+    return change;
 }
 
 Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& membership,
-    const ReplicationLogFetchView& view) {
-    const auto manifest = ReadDataDirManifest(root).value();
-    const auto log = ReplicationDirectoryLog::Read(root, manifest, std::nullopt).value();
-    if (manifest.replication_membership != membership || view.base.index == 0U ||
-        log.applied_position() != view.committed() || log.applied_prefix() != view.prefixes.back() ||
-        log.applied() != log.committed() || Present(root / kReplicationInstallName) || Present(root / kReplicationApplyName))
-        Invalid("source does not have a settled snapshot cut");
-    VerifyManagedCatalog(root, manifest, log);
-    const auto& entry = view.entries.empty() ? view.snapshot.entry : view.entries.back();
-    const auto& prior = view.entries.empty() ? view.snapshot.preceding_prefix : view.prefixes[view.entries.size() - 1U];
-    const auto tables = CaptureReplicationTables(root / "tables");
+    const DirectoryLogSnapshot& boundary, const ReplicationInventoryTables& tables) {
+    return EncodeReplicationSnapshot(root, membership, boundary, tables, ReadTableNamespace(root / "tables"), nullptr);
+}
+
+Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& membership,
+    const DirectoryLogSnapshot& boundary, const ReplicationInventoryTables& tables, const TableNamespace& names,
+    const RetainedCommits* commits) {
+    const auto& entry = boundary.entry;
+    if (boundary.covered.has_value() != (commits != nullptr) || (commits && !IsElectionEntry(entry)))
+        throw std::logic_error("a snapshot that covers writes needs its configuration and its retained commits");
     Bytes bytes{'C', 'K', 'R', 'S'};
-    WriteLe16(bytes, 1U);
+    WriteLe16(bytes, commits ? kSynchronousSnapshot : kSnapshot);
     WriteLe16(bytes, 0U);
     Put(bytes, membership.group);
     Put(bytes, membership.genesis);
     Put(bytes, crypto::Bytes(ReplicationRosterDigest(membership)));
     WriteLe64(bytes, entry.position.term);
     WriteLe64(bytes, entry.position.index);
-    Put(bytes, prior);
+    Put(bytes, boundary.covered ? *boundary.covered : boundary.preceding_prefix);
     WriteLe32(bytes, static_cast<std::uint32_t>(entry.payload.size()));
     Put(bytes, entry.payload);
-    WriteLe32(bytes, static_cast<std::uint32_t>(tables.size()));
-    Put(bytes, tables);
+    PutTree(bytes, tables.records.tree, tables.version_floor);
+    WriteLe32(bytes, static_cast<std::uint32_t>(names.size()));
+    for (const auto& [name, epoch] : names) PutTable(bytes, name, epoch);
+    if (IsElectionEntry(entry)) {
+        const auto users = ReadUsersFileImage(root);
+        const auto catalog = ReadCatalogRevision(root);
+        if (!users || !catalog || catalog->in_progress) Invalid("source has no settled catalog");
+        WriteLe32(bytes, static_cast<std::uint32_t>(users->size()));
+        Put(bytes, *users);
+        Put(bytes, EncodeCatalogRevision(*catalog));
+    }
+    if (commits) PutCommits(bytes, *commits);
+    if (bytes.size() > kReplicationSnapshotBytes) Invalid("snapshot metadata exceeds the transfer bound");
     return bytes;
 }
 
 ReceivedSnapshot DecodeReplicationSnapshot(const Bytes& bytes, const ReplicationMembership& membership,
     DirectoryLogPosition expected) {
     Reader input(bytes);
-    if (input.Text(4U) != "CKRS" || input.Length() != 1U ||
+    const auto magic = input.Text(4U);
+    const auto version = input.Length();
+    const bool synchronous = version == kSynchronousSnapshot;
+    if (magic != "CKRS" || (version != kSnapshot && !synchronous) ||
         !std::ranges::equal(input.Take(16U), membership.group) || input.Hash() != membership.genesis ||
         input.Text(64U) != ReplicationRosterDigest(membership))
         Invalid("snapshot membership or genesis differs");
     ReceivedSnapshot result;
     auto& boundary = result.boundary;
-    boundary.entry.position = {input.Number(8U), input.Number(8U)};
-    boundary.preceding_prefix = input.Hash();
+    boundary.entry.position.term = input.Number(8U);
+    boundary.entry.position.index = input.Number(8U);
+    const auto prefix = input.Hash();
+    if (synchronous) boundary.covered = prefix;
+    else boundary.preceding_prefix = prefix;
     if (boundary.entry.position != expected || expected.term == 0U || expected.index == 0U ||
-        (expected.index == 1U && boundary.preceding_prefix != Digest{}))
+        (!synchronous && expected.index == 1U && boundary.preceding_prefix != Digest{}))
         Invalid("invalid snapshot term, index or prefix");
     const auto payload = input.Take(input.Length());
-    const auto tables = input.Take(input.Length());
-    if (payload.empty() || payload.size() > kReplicationLogMaxBytes || tables.size() > kReplicationLogMaxBytes ||
-        !input.Empty()) Invalid("invalid snapshot length");
+    if (payload.empty() || payload.size() > kReplicationLogMaxBytes) Invalid("invalid snapshot length");
     boundary.entry.payload.assign(payload.begin(), payload.end());
-    result.tables.assign(tables.begin(), tables.end());
+    result.tree = TakeTree(input);
+    result.version_floor = input.Number(8U);
+    const auto count = input.Length();
+    for (std::uint32_t i = 0U; i < count; ++i) {
+        auto [name, epoch] = input.Table();
+        if (name.empty() || !result.tables.emplace(std::move(name), epoch).second)
+            Invalid("invalid snapshot table names");
+    }
+    if (IsElectionEntry(boundary.entry)) {
+        const auto users = input.Take(input.Length());
+        const auto catalog = input.Take(kCatalogRevisionFileSize);
+        if (users.size() > kMaxUsersFileBytes) Invalid("users image is too large");
+        result.users.assign(users.begin(), users.end());
+        result.catalog.assign(catalog.begin(), catalog.end());
+    }
+    if (synchronous) {
+        if (!IsElectionEntry(boundary.entry)) Invalid("a snapshot through writes has no voter configuration");
+        result.commits = TakeCommits(input);
+    }
+    if (!input.Empty()) Invalid("invalid snapshot length");
     return result;
 }
 
-void StageReplicationTables(const Path& root, const DataDirManifest& manifest, View image) {
-    if (Present(root / kReplicationInstallName)) Invalid("an install is already pending");
-    ClearStage(root);
-    const auto tables = Stage(root) / "tables";
-    EnsureDirectoryPathExists(tables, true);
-    Reader input(image);
-    std::string_view previous;
-    while (!input.Empty()) {
-        const auto name = input.Text(input.Length());
-        CheckPath(name);
-        if (name <= previous) Invalid("duplicate or unordered table artifact");
-        previous = name;
-        const auto kind = input.Text(1U);
-        const auto size = input.Length();
-        const auto digest = input.Hash();
-        const auto content = input.Take(size);
-        if (crypto::Sha256Of(content) != digest) Invalid("table artifact checksum mismatch");
-        const auto path = tables / name;
-        RequirePlainPath(path.parent_path(), true);
-        if (Present(path)) Invalid("table path alias");
-        if (kind == "D" && size == 0U) {
-            if (!std::filesystem::create_directory(path)) Invalid("failed to create staged directory");
-            SyncDirectoryPath(path);
-            SyncParentDirectory(path);
-        } else if (kind == "F") {
-            AtomicWriteStream(path, [&](const AtomicFileSink& sink) { sink(content); }, true, true);
-        } else {
-            Invalid("invalid table artifact type");
-        }
+void CheckStagedTables(const Path& root, const DataDirManifest& manifest, const ReplicationTree& tree,
+    const TableNamespace& expected, std::uint64_t version_floor, bool synchronous) {
+    const auto previous = root / "tables";
+    const auto tables = StagedReplicationTables(root, tree.digest);
+    if (!Present(tables)) Invalid("the table payload is missing");
+    CheckReplicationTree(StagedReplicationRecords(root, tree), tables, ReplicationTreeCheck::kMetadata);
+    if (ReadTableNamespace(tables) != expected) Invalid("table epoch or name differs from the declared namespace");
+    const auto local = ReadTableNamespace(previous);
+    std::map<StoreId, std::string> held;
+    for (const auto& [name, epoch] : local) {
+        held.emplace(epoch, name);
+        const auto next = expected.find(name);
+        // The ceilings of two members differ, and synchronous writes take
+        // their revisions from the log, not from the local ceiling.
+        if (!synchronous && (next == expected.end() || next->second != epoch) && Ceiling(previous / name) > version_floor)
+            Invalid("version floor is below a table that gives up its name");
     }
-    CheckTables(root / "tables", tables, manifest);
-    if (!std::ranges::equal(CaptureReplicationTables(tables), image)) Invalid("staged table bytes differ");
+    for (const auto& [name, epoch] : expected) {
+        const auto table = tables / name;
+        const auto after = ReadStoreManifest(table);
+        if (!after || !manifest.commit_owner || after->commit_owner != manifest.commit_owner ||
+            (TableScopedFeatures(manifest.features).incompat & ~after->features.incompat) != 0U)
+            Invalid("table ownership differs from the local directory");
+        RequireCompatibleTableOptions(after->features, DecodeTableOptions(after->options));
+        std::ostringstream findings;
+        std::uint64_t incoming_revision = 0U;
+        if (VerifyTableDirectory(table, findings, &incoming_revision).errors != 0U)
+            Invalid("invalid prepared table: " + findings.str());
+        const auto known = held.find(epoch);
+        if (known == held.end()) continue;
+        const auto prior = previous / known->second;
+        const auto before = ReadStoreManifest(prior);
+        if (!before || before->lineage != after->lineage || before->follower != after->follower)
+            Invalid("table epoch has a different history in the local cut");
+        if (after->schema.version < before->schema.version || after->name_floor < before->name_floor ||
+            (!synchronous && Ceiling(table) < Ceiling(prior)))
+            Invalid("table version would regress");
+        if (synchronous) continue;
+        std::uint64_t previous_revision = 0U;
+        if (VerifyTableDirectory(prior, findings, &previous_revision).errors != 0U)
+            Invalid("invalid local table: " + findings.str());
+        if (incoming_revision < previous_revision) Invalid("table revision would regress");
+    }
 }
 
 namespace {
 
 // A missing old catalog or applied record is represented by the zero digest.
 // The guard binds both sides of each move, including the receiver's
-// log (with its selected tail), inventory and local applied proof.
+// log (with its selected tail), inventory and local applied proof. The
+// digests of `tables` name the trees, which two inventories describe.
 constexpr std::array<std::string_view, 6U> kParts{
     "tables", kUsersFileName, kCatalogRevisionFileName, kReplicationInventoryName,
     kReplicationDirectoryLogName, kReplicationAppliedName,
 };
+constexpr std::size_t kInventoryPart = 3U;
 // An election base changes only the log and its applied proof.
 constexpr std::size_t kLogPart = 4U;
+static_assert(kParts[kInventoryPart] == kReplicationInventoryName);
 static_assert(kParts[kLogPart] == kReplicationDirectoryLogName && kParts.back() == kReplicationAppliedName);
-constexpr std::uint16_t kDirectoryGuard = 1U;
 constexpr std::uint16_t kLogGuard = 2U;
+constexpr std::uint16_t kDirectoryGuard = 3U;
+// As a directory guard, with the retained commits. The previous tables have
+// changed since the inventory that names them.
+constexpr std::uint16_t kSynchronousGuard = 4U;
+constexpr std::string_view kStagedCommits = "commits";
 
 constexpr std::size_t GuardSize(std::size_t first) {
     return 8U + 32U + 32U + (kParts.size() - first) * 64U + 4U;
 }
+constexpr std::size_t kSynchronousGuardBytes = GuardSize(0U) + 32U;
 
-Digest PartDigest(const Path& path, bool tables) {
+Digest PartDigest(const Path& path) {
     if (!Present(path)) return {};
-    if (tables) return crypto::Sha256Of(CaptureReplicationTables(path));
     SharedFileHandle file(path, true);
     auto remaining = file.Size();
     crypto::Sha256 hash;
@@ -338,50 +465,86 @@ struct InstallPlan {
     DirectoryLogPosition target{};
     std::array<bool, kParts.size()> move{};
     bool park = false;
+    bool synchronous = false;
+    Digest tree{};
 };
 
-InstallPlan ReadPlan(const Path& root, const DataDirManifest& manifest) {
-    const auto bytes = ReadOptionalRegularFile(root / kReplicationInstallName, GuardSize(0U), "replication install");
-    if (!bytes || (bytes->size() != GuardSize(0U) && bytes->size() != GuardSize(kLogPart)) ||
+// Exactly one of three names holds each tree at every step of the switch.
+void PlanTables(const Path& root, InstallPlan& plan, const Digest& before, const Digest& after,
+    const Digest& live_inventory, const Digest& next_inventory, ReplicationTreeCheck check) {
+    const auto live = root / "tables";
+    const auto next = StagedReplicationTables(root, after);
+    const auto prior = Stage(root) / "prior";
+    const bool parked = Present(prior);
+    plan.tree = after;
+    plan.move[0] = Present(next);
+    plan.park = !parked;
+    if (Present(live) != (parked != plan.move[0]) || (plan.park && !plan.move[0]))
+        Invalid("guarded table switch differs from both cuts");
+    // The inventory moves after the tables, so until then it describes the
+    // previous tree. Afterwards the parked tree is no longer needed.
+    if (plan.move[kInventoryPart]) {
+        const auto held = ReplicationGenesis::ReadTables(root / kReplicationInventoryName, live_inventory);
+        if (held.records.tree.digest != before) Invalid("guarded table switch differs from both cuts");
+        if (!plan.synchronous) CheckReplicationTree(held.records, parked ? prior : live, check);
+    } else if (plan.move[0]) {
+        Invalid("guarded inventory moved before its tables");
+    }
+    const auto described = ReplicationGenesis::ReadTables(
+        (plan.move[kInventoryPart] ? Stage(root) : root) / kReplicationInventoryName, next_inventory);
+    if (described.records.tree.digest != after) Invalid("guarded inventory describes other tables");
+    CheckReplicationTree(described.records, plan.move[0] ? next : live, check);
+}
+
+InstallPlan ReadPlan(const Path& root, const DataDirManifest& manifest, ReplicationTreeCheck check) {
+    const auto bytes = ReadOptionalRegularFile(root / kReplicationInstallName, kSynchronousGuardBytes, "replication install");
+    if (!bytes || (bytes->size() != GuardSize(0U) && bytes->size() != GuardSize(kLogPart) &&
+            bytes->size() != kSynchronousGuardBytes) ||
         ReadLe32(*bytes, bytes->size() - 4U) != Crc32(bytes->data(), bytes->size() - 4U))
         Invalid("invalid install guard checksum or length");
-    InstallPlan plan{.first = bytes->size() == GuardSize(0U) ? 0U : kLogPart};
+    InstallPlan plan{.first = bytes->size() == GuardSize(kLogPart) ? kLogPart : 0U,
+        .synchronous = bytes->size() == kSynchronousGuardBytes};
     Reader input(*bytes);
-    if (input.Text(4U) != "CKRI" || input.Length() != (plan.first == 0U ? kDirectoryGuard : kLogGuard) ||
+    if (input.Text(4U) != "CKRI" ||
+        input.Length() != (plan.synchronous ? kSynchronousGuard : plan.first == 0U ? kDirectoryGuard : kLogGuard) ||
         input.Hash() != crypto::Sha256Of(SerializeDataDirManifest(manifest)) ||
         !manifest.replication_log_required || !manifest.replication_membership ||
         Present(root / kReplicationGenesisFileName) || Present(root / kReplicationApplyName))
         Invalid("install guard has no matching membership or conflicts with recovery");
-    const DirectoryLogPosition previous{input.Number(8U), input.Number(8U)};
-    plan.target = {input.Number(8U), input.Number(8U)};
+    DirectoryLogPosition previous;
+    previous.term = input.Number(8U);
+    previous.index = input.Number(8U);
+    plan.target.term = input.Number(8U);
+    plan.target.index = input.Number(8U);
     if (plan.target.index <= previous.index || plan.target.term < previous.term || !plan.target.term)
         Invalid("regressing guarded position");
     const auto stage = Stage(root);
     RequirePlainPath(stage, true);
+    std::array<std::pair<Digest, Digest>, kParts.size()> digests{};
     for (std::size_t i = plan.first; i < kParts.size(); ++i) {
         const auto before = input.Hash();
         const auto after = input.Hash();
-        const auto live = PartDigest(root / kParts[i], i == 0U);
-        const auto incoming = PartDigest(stage / kParts[i], i == 0U);
+        digests[i] = {before, after};
         if (after == Digest{} || (before == Digest{} && kParts[i] != kReplicationAppliedName &&
                 kParts[i] != kCatalogRevisionFileName))
             Invalid("invalid guarded file digest");
-        if (i == 0U) {
-            const auto parked = PartDigest(stage / "prior", true);
-            plan.park = parked == Digest{};
-            if ((!plan.park && parked != before) ||
-                (plan.park && (live != before || incoming != after)) ||
-                (!plan.park && incoming != Digest{} && live != Digest{}))
-                Invalid("guarded table switch differs from both cuts");
-        }
+        if (i == 0U) continue;
+        const auto live = PartDigest(root / kParts[i]);
+        const auto incoming = PartDigest(stage / kParts[i]);
         plan.move[i] = incoming != Digest{};
         if (plan.move[i]) {
-            if (incoming != after || live != (i == 0U && !plan.park ? Digest{} : before))
-                Invalid("guarded successor or previous file changed");
+            if (incoming != after || live != before) Invalid("guarded successor or previous file changed");
         } else if (live != after) {
             Invalid("missing or corrupt guarded successor");
         }
     }
+    // The commits stay staged until the guard goes: publishing them again
+    // changes nothing.
+    if (plan.synchronous && input.Hash() != PartDigest(stage / kStagedCommits))
+        Invalid("guarded commits changed");
+    if (plan.first == 0U)
+        PlanTables(root, plan, digests[0].first, digests[0].second, digests[kInventoryPart].first,
+            digests[kInventoryPart].second, check);
     // The log can have moved while the applied proof is still in staging.
     // Check the decision against that proof before completing any more moves.
     const auto applied = ReadOptionalRegularFile((plan.move.back() ? stage : root) / kReplicationAppliedName,
@@ -399,31 +562,63 @@ void MoveDirectory(const Path& from, const Path& to) {
     SyncParentDirectory(from);
 }
 
+void PublishStagedCommits(const Path& root, const Path& stage, const DataDirManifest& manifest) {
+    const auto bytes = LoadFile(stage / kStagedCommits, kReplicationSnapshotBytes);
+    Reader input(bytes);
+    const auto commits = TakeCommits(input);
+    if (!input.Empty() || !manifest.commit_owner) Invalid("invalid staged commits");
+    if (commits.last_txn == 0U) return;
+    SettleManagedTxnFiles(root, *manifest.commit_owner);
+    PublishManagedTxnFiles(root, *manifest.commit_owner, commits.last_txn, commits.requests);
+}
+
+void MoveSegments(const Path& stage, const Path& root) {
+    const auto from = stage / kReplicationSegmentsName;
+    const auto to = root / kReplicationSegmentsName;
+    RequirePlainPath(from, true);
+    RequirePlainPath(to, true);
+    std::vector<Path> names;
+    for (const auto& file : std::filesystem::directory_iterator(from)) {
+        RequirePlainPath(file.path());
+        names.push_back(file.path().filename());
+    }
+    for (const auto& name : names)
+        if (const auto error = ReplaceAtomicFile(from / name, to / name))
+            throw std::system_error(error, "switch replication log segment");
+    SyncDirectoryPath(to);
+    SyncDirectoryPath(from);
+}
+
 }  // namespace
 
 void VerifyReplicationInstall(const Path& root, const DataDirManifest& manifest) {
-    (void)ReadPlan(root, manifest);
+    (void)ReadPlan(root, manifest, ReplicationTreeCheck::kContents);
 }
 
 void RecoverReplicationInstall(const Path& root, const DataDirManifest& manifest) {
     const auto guard = root / kReplicationInstallName;
     if (Present(guard)) {
-        const auto plan = ReadPlan(root, manifest);
+        const auto plan = ReadPlan(root, manifest, ReplicationTreeCheck::kMetadata);
         const auto stage = Stage(root);
         SyncFilePath(guard);
         SyncDirectoryPath(root);
         SyncDirectoryPath(stage);
-        if (plan.park) {
-            MoveDirectory(root / "tables", stage / "prior");
-            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_PARK_ONCE");
+        if (plan.first == 0U) {
+            if (plan.park) {
+                MoveDirectory(root / "tables", stage / "prior");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_PARK_ONCE");
+            }
+            if (plan.move[0]) {
+                MoveDirectory(StagedReplicationTables(root, plan.tree), root / "tables");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_TABLES_ONCE");
+            }
         }
-        if (plan.move[0]) {
-            MoveDirectory(stage / "tables", root / "tables");
-            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_TABLES_ONCE");
-        }
+        if (plan.synchronous) PublishStagedCommits(root, stage, manifest);
         for (std::size_t i = 1U; i < kParts.size(); ++i) {
             if (!plan.move[i]) continue;
             const auto name = kParts[i];
+            // The header names the new segment, so the segment goes first.
+            if (plan.synchronous && name == kReplicationDirectoryLogName) MoveSegments(stage, root);
             if (const auto error = ReplaceAtomicFile(stage / name, root / name))
                 throw std::system_error(error, "switch replication snapshot file");
             if (name == kReplicationDirectoryLogName)
@@ -436,7 +631,7 @@ void RecoverReplicationInstall(const Path& root, const DataDirManifest& manifest
             Invalid("guarded log and applied position disagree");
         // A log guard leaves the verified catalog and tables in place.
         // Startup checks them during replay.
-        if (plan.first == 0U) VerifyManagedCatalog(root, manifest, *installed);
+        if (plan.first == 0U && !plan.synchronous) VerifyManagedCatalog(root, manifest, *installed, /*contents=*/false);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_APPLIED_ONCE");
         if (!std::filesystem::remove(guard)) Invalid("install guard disappeared");
         SyncDirectoryPath(root);
@@ -448,12 +643,21 @@ void RecoverReplicationInstall(const Path& root, const DataDirManifest& manifest
 
 namespace {
 
-// Stage the log last, guard the parts from `first` on, and switch them. The
-// expected digests cover the staged files that precede the log.
+// What the caller already knows about the staged files that precede the log.
+struct StagedCut {
+    Digest tree{};
+    Digest users{};
+    Digest catalog{};
+    Digest inventory{};
+    std::optional<Digest> commits{};
+};
+
+// Stage the log last, guard the changed parts, and switch them. Without a
+// prepared cut only the log and its applied proof change.
 void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDirectoryLog& log,
-    const DirectoryLogSnapshot* received, const Digest& inventory, std::size_t first,
-    const std::array<std::optional<Digest>, kLogPart>& expected, const std::function<void()>& recheck) {
+    const DirectoryLogSnapshot* received, const std::optional<StagedCut>& cut, const std::function<void()>& recheck) {
     const auto stage = Stage(root);
+    const auto inventory = cut ? cut->inventory : log.inventory_digest();
     log.StageCut(stage, manifest.replication_membership.value(), inventory, received);
     const auto staged = ReplicationDirectoryLog::Read(stage, manifest, std::nullopt).value();
     const auto target = staged.applied_position();
@@ -464,20 +668,28 @@ void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDir
     SyncDirectoryPath(stage);
     SyncParentDirectory(stage);
     Bytes guard{'C', 'K', 'R', 'I'};
-    WriteLe16(guard, first == 0U ? kDirectoryGuard : kLogGuard);
+    WriteLe16(guard, !cut ? kLogGuard : cut->commits ? kSynchronousGuard : kDirectoryGuard);
     WriteLe16(guard, 0U);
     Put(guard, crypto::Sha256Of(SerializeDataDirManifest(manifest)));
     WriteLe64(guard, prior.term);
     WriteLe64(guard, prior.index);
     WriteLe64(guard, target.term);
     WriteLe64(guard, target.index);
-    for (std::size_t i = first; i < kParts.size(); ++i) {
-        Put(guard, PartDigest(root / kParts[i], i == 0U));
-        const auto after = PartDigest(stage / kParts[i], i == 0U);
-        if (after == Digest{} || (i < kLogPart && expected[i] && after != *expected[i]))
+    std::array<Digest, kLogPart> expected{};
+    if (cut) {
+        expected = {cut->tree, cut->users, cut->catalog, cut->inventory};
+        const auto held = ReplicationGenesis::ReadTables(root / kReplicationInventoryName, log.inventory_digest());
+        Put(guard, held.records.tree.digest);
+        Put(guard, cut->tree);
+    }
+    for (std::size_t i = cut ? 1U : kLogPart; i < kParts.size(); ++i) {
+        Put(guard, PartDigest(root / kParts[i]));
+        const auto after = PartDigest(stage / kParts[i]);
+        if (after == Digest{} || (i < kLogPart && after != expected[i]))
             Invalid("staged files changed before publication");
         Put(guard, after);
     }
+    if (cut && cut->commits) Put(guard, *cut->commits);
     WriteLe32(guard, Crc32(guard));
     const auto path = root / kReplicationInstallName;
     AtomicWrite(path, guard, true, true, nullptr, nullptr, false, [&] {
@@ -486,6 +698,9 @@ void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDir
         if (!current || SerializeDataDirManifest(*current) != SerializeDataDirManifest(manifest) ||
             Present(path) || Present(root / kReplicationApplyName) || Present(root / kReplicationGenesisFileName))
             Invalid("membership or publication admission changed");
+        // The election owns a segmented log and holds its lock here. The file
+        // has the commit index only as a hint.
+        if (log.segmented()) return CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE");
         const auto durable = ReplicationDirectoryLog::Read(root, manifest, std::nullopt).value();
         if (durable.applied_position() != prior || durable.applied_prefix() != log.applied_prefix() ||
             durable.committed() != log.committed() || durable.last() != log.last() ||
@@ -499,24 +714,40 @@ void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDir
     log.Confirm();
 }
 
+void OpenStage(const Path& root) {
+    if (Present(root / kReplicationInstallName)) Invalid("an install is already pending");
+    ClearStage(root);
+    EnsureDirectoryPathExists(Stage(root), true);
+}
+
 }  // namespace
 
 void PublishReplicationCut(const Path& root, const DataDirManifest& manifest, ReplicationDirectoryLog& log,
-    const DirectoryLogSnapshot* received, View users, const Bytes& catalog, const std::function<void()>& recheck) {
+    const DirectoryLogSnapshot* received, const ReplicationCut& cut, const std::function<void()>& recheck) {
+    OpenStage(root);
     const auto stage = Stage(root);
-    const auto inventory = ReplicationGenesis::StageTableInventory(root, stage, log.inventory_digest());
-    AtomicWrite(stage / kUsersFileName, Bytes(users.begin(), users.end()), true, true);
-    AtomicWrite(stage / kCatalogRevisionFileName, catalog, true, true);
-    SwitchCut(root, manifest, log, received, inventory, 0U,
-        {std::nullopt, crypto::Sha256Of(users), crypto::Sha256Of(catalog), inventory}, recheck);
+    const ReplicationInventoryTables tables{.records = StagedReplicationRecords(root, cut.tree),
+        .version_floor = cut.version_floor};
+    std::optional<Digest> commits;
+    if (cut.commits) {
+        Bytes bytes;
+        PutCommits(bytes, *cut.commits);
+        AtomicWrite(stage / kStagedCommits, bytes, true, true);
+        commits = crypto::Sha256Of(bytes);
+    }
+    const StagedCut staged{.tree = cut.tree.digest, .users = crypto::Sha256Of(cut.users),
+        .catalog = crypto::Sha256Of(cut.catalog),
+        .inventory = ReplicationGenesis::StageTableInventory(root, stage, log.inventory_digest(), tables),
+        .commits = commits};
+    AtomicWrite(stage / kUsersFileName, Bytes(cut.users.begin(), cut.users.end()), true, true);
+    AtomicWrite(stage / kCatalogRevisionFileName, Bytes(cut.catalog.begin(), cut.catalog.end()), true, true);
+    SwitchCut(root, manifest, log, received, staged, recheck);
 }
 
 void PublishElectionBase(const Path& root, const DataDirManifest& manifest, ReplicationDirectoryLog& log,
     const DirectoryLogSnapshot& base) {
-    if (Present(root / kReplicationInstallName)) Invalid("an install is already pending");
-    ClearStage(root);
-    EnsureDirectoryPathExists(Stage(root), true);
-    SwitchCut(root, manifest, log, &base, log.inventory_digest(), kLogPart, {}, {});
+    OpenStage(root);
+    SwitchCut(root, manifest, log, &base, std::nullopt, {});
 }
 
 }  // namespace chunkdb

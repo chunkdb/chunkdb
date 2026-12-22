@@ -47,4 +47,5 @@ See [compatibility](COMPATIBILITY.md) for opening stored data, [durability](DURA
 - [Election catalog records](storage-format/replication-membership.md#election-catalog-records)
 - [Table payloads and guarded directory installation](storage-format/replication-membership.md#guarded-directory-installation)
 - [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
+- [Segmented replication log and write entries](storage-format/replication-log.md)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)

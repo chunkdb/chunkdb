@@ -13,6 +13,7 @@ A write-ahead log (WAL) holds changes for recovery. A checkpoint saves a chunk i
 | Follower APPLY | A data push commits its chunks durably in every mode. A progress-only push advances the live position and can be lost on restart. |
 | FLUSH WAL | Earlier acknowledged writes across the tables are durable in every mode. Concurrent writes acknowledged after the barrier begins may need another barrier. |
 | PROMOTE TABLE | The applied cut, new primary role and new epoch are durable together under the existing table name. |
+| Write or COMMIT in a group with [synchronous writes](replication-group.md#synchronous-writes) | A majority of voters has the change in a synced log, in every durability mode of the table. |
 
 Writers on different chunks of a marked table can share one log sync. An acknowledgement requires a synced complete group even when that group uses prewritten space. On restart, an incomplete final group and unmatched tentative native frames are discarded. If a group sync fails or a checkpoint cannot confirm that WAL removal is durable, the table refuses writes until [RECOVER TABLE](../reference/tables/recovery.md) or a writer restart. A successful FLUSH WAL syncs the tracked native WALs and directory entries. See [Shared durability log](../storage-format/shared-durability-log.md) and [Feature activation](../reference/tables/feature-activation.md).
 

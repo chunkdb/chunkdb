@@ -4,6 +4,8 @@
 #include "chunk_coordinate_index.hpp"
 #include "change_feed.hpp"
 #include "chunk_store_internal.hpp"
+#include "replication_group.hpp"
+#include "replication_writes.hpp"
 #include "statement_control.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -28,8 +30,10 @@ class ScopeExit {
 };
 }
 
-std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64_t before) {
+std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64_t before, std::uint64_t leader_term) {
     RequireWritable("COMPACT TOMBSTONES");
+    if (replication_group_ && replication_group_->writes)
+        return replication_group_->writes->CompactTombstones(Require(name), before, leader_term);
     return CompactTableTombstones(Require(name), before, std::nullopt).value();
 }
 
@@ -41,10 +45,10 @@ bool TableCatalog::ApplyReplicatedCompaction(const std::shared_ptr<Table>& table
 
 // `replicated` is the revision of the source's compaction, for a follower.
 std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
-    std::optional<std::uint64_t> replicated) {
+    std::optional<std::uint64_t> replicated, const CompactionDecision& decide) {
     auto metadata = LockFeatureMetadataShared();
     std::unique_lock ddl(table->ddl_mutex_);
-    if (!replicated) table->RequireLocalDdl("COMPACT TOMBSTONES");
+    if (!replicated && !decide) table->RequireLocalDdl("COMPACT TOMBSTONES");
     const auto options = table->Info().options;
     auto fence = PrepareFence(table, table->name_, kFenceTombstoneReopen);
     auto store = table->BeginExclusive();
@@ -60,7 +64,7 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
         const auto completed = store->CompletedRevision();
         if (!completed) throw std::invalid_argument("tombstone compaction requires a writer frontier");
         if (replicated) {
-            if (!store->follower()) throw std::logic_error("APPLY into a table that is not a follower");
+            if (!store->RevisionsFromLog()) throw std::logic_error("APPLY into a table that is not a follower");
             if (before <= 1U || before > *replicated)
                 throw std::invalid_argument("the compaction bound is outside the push's revisions");
             if (*completed >= *replicated) {
@@ -71,12 +75,22 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
             store->ReserveReplicatedRevision(*replicated);
         }
         // Everything below the source's revision is complete on a follower.
-        const auto frontier = replicated.value_or(*completed);
-        if (before <= 1U || frontier == 0U) {
+        auto frontier = replicated.value_or(*completed);
+        // A replication log only takes a compaction that raises the floor, so
+        // that a restart can tell from the floor whether it is done.
+        if (before <= 1U || frontier == 0U ||
+            (decide && std::min(before - 1U, frontier) <= store->RetainedDeletionFloor())) {
             const auto floor = store->RetainedDeletionFloor();
             table->EndExclusive(store, options);
             retire.Dismiss();
             return floor;
+        }
+        if (decide) {
+            // Every member compacts with one bound and one revision.
+            const auto [bound, revision] = decide(*store, frontier);
+            before = bound;
+            replicated = frontier = revision;
+            store->ReserveReplicatedRevision(revision);
         }
         // From here a failure fences the table: a stop is no longer accepted,
         // and the reply is the compaction's real result.
@@ -89,15 +103,22 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
         // retained base. Publish complete durable current states before that
         // base can disappear, while each checkpoint owns its normal locks.
         store->WalBarrier();
+        // The first frame that a replication group writes onto a deleted
+        // chunk has all its columns, and the leader has collected the empty
+        // chunks. Only a table with chunk columns can still have WALs from
+        // before the group that need the old base.
+        const bool replay_base = !store->managed_ || !store->geometry_.chunk_schema().columns.empty();
         bool have_cursor = false;
         ChunkCoord cursor{};
-        for (;;) {
+        while (replay_base) {
             const auto page = store->coordinate_index_->CurrentPage(have_cursor, cursor, kMaxChunkScanLimit);
             for (const auto& coord : page.coords) {
                 auto chunk = store->TryGetLoadedChunk(coord);
                 const bool artifact = std::filesystem::exists(ChunkDataPath(store->data_dir_, store->geometry_, coord)) ||
                     std::filesystem::exists(ChunkWalPath(store->data_dir_, store->geometry_, coord));
                 if (!artifact && !chunk) continue;
+                if (store->managed_ && (!store->coordinate_index_->EmptyBoundary(coord) ||
+                        !std::filesystem::exists(ChunkWalPath(store->data_dir_, store->geometry_, coord)))) continue;
                 if (!chunk) {
                     // Exclusive table ownership keeps this off-cache state
                     // canonical without consuming global container credit.

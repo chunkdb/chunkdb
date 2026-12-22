@@ -1,12 +1,15 @@
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "replication_push.hpp"
+#include "replication_write_entry.hpp"
 #include "store_manifest.hpp"
 
 namespace chunkdb {
@@ -61,6 +64,68 @@ bool TableCatalog::ApplyReplicatedSchema(const std::shared_ptr<Table>& table, co
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "follower schema changed",
         {{"table", table->name_}, {"schema_version", std::to_string(blocks.version)}});
     return true;
+}
+
+void TableCatalog::ApplyReplicatedDefinition(const DefinitionEntry& entry) {
+    using Action = DefinitionEntry::Action;
+    if (entry.action == Action::kCreate) {
+        if (FindByEpoch(entry.epoch)) return;
+        const auto image = std::make_shared<const StoreManifest>(ParseStoreManifest(entry.manifest));
+        if (image->store_id != entry.epoch) throw std::runtime_error("a replicated table has another epoch");
+        (void)Create(entry.name, [&] {
+            return TableDefinition{.geometry = image->geometry, .options = DecodeTableOptions(image->options),
+                .schema = image->schema, .chunk_schema = image->chunk_schema, .replicated = image};
+        });
+        return;
+    }
+    if (entry.action == Action::kDrop) {
+        {
+            // The leader's floor, so that every member can lead with a later
+            // table of this name.
+            const std::lock_guard operations(operations_mutex_);
+            RaiseVersionFloor(entry.revision);
+        }
+        ThrowIfFenced(entry.name);
+        const auto table = Find(entry.name);
+        if (table && table->store_id() == entry.epoch) Drop(entry.name);
+        return;
+    }
+
+    const auto table = Require(entry.name);
+    if (table->store_id() != entry.epoch)
+        throw std::runtime_error("a replicated change names another table '" + entry.name + "'");
+    const auto image = ParseStoreManifest(entry.manifest);
+    const auto options = DecodeTableOptions(image.options);
+    auto metadata = LockFeatureMetadataShared();
+    const std::lock_guard ddl(table->ddl_mutex_);
+    const auto info = table->Info();
+    if (image.schema.version != entry.schema_after || !image.chunk_schema ||
+            (info.schema.version < entry.schema_before))
+        throw std::runtime_error("a replicated change does not continue the columns of table '" + entry.name + "'");
+    // A later change is there, or this very one.
+    if (info.schema.version > entry.schema_after || (info.schema.version == entry.schema_after &&
+            EncodeTableOptions(info.options) == EncodeTableOptions(options))) {
+        // A restart can find a replacement that nothing synced. The change
+        // has its revision in the table even if it changed nothing.
+        SyncFilePath(StoreManifestPath(table->dir_));
+        SyncDirectoryPath(table->dir_);
+        auto lease = table->AcquireForApply();
+        if (!lease) throw std::runtime_error("table '" + entry.name + "' closed under a replicated change");
+        (void)lease->store().ApplyReplicatedProgress(entry.revision);
+        return;
+    }
+    RewriteManifest(
+        *table, options,
+        [&](StoreManifest* manifest) {
+            ReplaceTableOptions(manifest, options);
+            manifest->geometry.block_bits = image.geometry.block_bits;
+            manifest->schema = image.schema;
+            manifest->chunk_schema = image.chunk_schema;
+        },
+        "CHUNKDB_FAILPOINT_ALTER_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
+    WakeDiskSampler();
+    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated table definition changed",
+        {{"table", table->name_}, {"schema_version", std::to_string(image.schema.version)}});
 }
 
 }  // namespace chunkdb

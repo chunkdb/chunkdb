@@ -804,6 +804,16 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
         }
     }
 
+    const auto position_path = data_dir / chunkdb::kTablePositionFileName;
+    if (Present(position_path)) {
+        ++counters->checked;
+        try {
+            (void)chunkdb::ParseTablePosition(ReadFixedStoreRecord(position_path, chunkdb::kTablePositionRecordSize));
+        } catch (const std::exception& error) {
+            Report(counters, true, "table_position_invalid", position_path, error.what());
+        }
+    }
+
     const auto snapshot_path = data_dir / "chunkdb.snapshot";
     std::error_code snapshot_exists_ec;
     if (std::filesystem::exists(
@@ -1318,9 +1328,18 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (Present(data_dir / chunkdb::kTxnGroupFile) || Present(data_dir / chunkdb::kTxnGroupOwner) ||
                 Present(data_dir / chunkdb::kTxnRequestsFile)) {
             ++counters->checked;
+            // A member with synchronous writes settles commits in its log.
+            const bool synchronous = owner_scope && manifest->replication_term_vote &&
+                manifest->replication_term_vote->synchronous;
             try {
-                (void)chunkdb::TxnGroupJournal::Open(data_dir, owner_scope,
-                    chunkdb::TxnGroupOpen::kSettled, &pending_group);
+                if (synchronous) {
+                    if (!chunkdb::CheckManagedTxnFiles(data_dir, *owner_scope))
+                        Report(counters, false, "transaction_requests_pending", data_dir / chunkdb::kTxnGroupFile,
+                            "the next start finishes the publication of the retained request IDs");
+                } else {
+                    (void)chunkdb::TxnGroupJournal::Open(data_dir, owner_scope,
+                        chunkdb::TxnGroupOpen::kSettled, &pending_group);
+                }
                 if (!pending_group.empty())
                     Report(counters, false, "transaction_group_pending", data_dir / chunkdb::kTxnGroupFile,
                         "checked all members, exclusive writer recovery required");
@@ -1424,12 +1443,18 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 throw std::runtime_error("apply decision requires a committed directory log");
             if (!log && !manifest->replication_membership && !replication_pending)
                 throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
-            if (log)
-                chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
-            else
+            // After the first synchronous write the tables no longer equal the
+            // genesis. Reading the log checked every batch of it.
+            const bool written = manifest->replication_term_vote && manifest->replication_term_vote->synchronous;
+            if (log) {
+                if (!written) chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
+            } else
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
-            if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
+            if (log && written && log->committed() != log->applied()) {
+                Report(counters, false, "replication_apply_pending", replication_log_path,
+                    "the next start applies the replicated writes that the tables miss");
+            } else if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
                 Report(counters, false, "replication_apply_pending", replication_log_path,
                     "managed server startup must finish committed catalog replay");
             }
@@ -1444,7 +1469,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             name == chunkdb::kMigrationsFileName || name == chunkdb::kMigrationPendingFileName || name == chunkdb::kFeaturePendingFileName ||
             name == "chunkdb.groups.owner" || name == chunkdb::kCommitOwnerBootstrapName ||
             name == chunkdb::kTableSwapPendingFileName || name == chunkdb::kReplicationGenesisFileName ||
-            name == chunkdb::kReplicationDirectoryLogName ||
+            name == chunkdb::kReplicationDirectoryLogName || name == chunkdb::kReplicationSegmentsName ||
             name == chunkdb::kReplicationInventoryName || name == chunkdb::kReplicationApplyName ||
             name == chunkdb::kReplicationAppliedName ||
             name.rfind(".chunkdb.lock", 0) == 0) {

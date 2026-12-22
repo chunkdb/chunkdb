@@ -31,6 +31,7 @@
 #include "txn_block_memory.hpp"
 #include "txn_block_rows.hpp"
 #include "txn_block_stage.hpp"
+#include "txn_stage.hpp"
 #include "wal_writer.hpp"
 #include "wal_path.hpp"
 #include "change_feed.hpp"
@@ -67,7 +68,8 @@ constexpr std::size_t kTxnSpanMergeGap = 16;
     return "(" + std::to_string(coord.x) + "," + std::to_string(coord.y) + ")";
 }
 
-// SPAN records that turn `before` into `after`, at `base` in the chunk state.
+}  // namespace
+
 void AppendDiffSpans(
     WalFrameBuilder* frame,
     std::size_t base,
@@ -96,7 +98,6 @@ void AppendDiffSpans(
     }
 }
 
-// VAR_PUT and VAR_DEL records, ascending, that turn `before` into `after`.
 void AppendVarDiff(WalFrameBuilder* frame, const ChunkVars& before, const ChunkVars& after) {
     auto old_it = before.begin();
     auto new_it = after.begin();
@@ -118,8 +119,6 @@ void AppendVarDiff(WalFrameBuilder* frame, const ChunkVars& before, const ChunkV
         }
     }
 }
-
-}  // namespace
 
 std::unique_ptr<TxnSnapshot> ChunkStore::BeginTxnSnapshot(std::chrono::milliseconds max_duration) {
     if (max_duration.count() <= 0) {
@@ -395,13 +394,14 @@ bool ChunkStore::ApplyReplicatedCommit(
 }
 
 bool ChunkStore::ApplyReplicatedProgress(std::uint64_t revision) {
-    if (!follower_base_) throw std::logic_error("APPLY into a table that is not a follower");
+    if (!RevisionsFromLog()) throw std::logic_error("APPLY into a table that is not a follower");
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
-    RequireFeature(features_, *FindFeature("feed_slots"));
+    if (follower_base_) RequireFeature(features_, *FindFeature("feed_slots"));
     ThrowIfDurabilityPoisoned();
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ReserveReplicatedRevision(revision);
     version_clock_.store(revision + 1U, std::memory_order_seq_cst);
+    if (managed_) managed_position_.store(revision, std::memory_order_release);
     return true;
 }
 
@@ -431,83 +431,14 @@ void ChunkStore::CommitStatementGroup(std::vector<TxnChunkWrite> writes, const S
     });
 }
 
-struct ChunkStore::TxnStage {
-    struct Target {
-        ChunkCoord coord;
-        // Index into `writes`, or kNoWrite.
-        std::size_t write;
-        std::shared_ptr<RegularChunk> chunk;
-        ChunkStore* store = nullptr;
-        bool whole = true;
-        bool sparse_write = false;
-    };
-    static constexpr std::size_t kNoWrite = static_cast<std::size_t>(-1);
-    struct HeldLocks {
-        std::pmr::vector<std::pair<RegularChunk*, bool>> held;
-        explicit HeldLocks(std::pmr::memory_resource* memory) : held(memory) {}
-        HeldLocks(const HeldLocks&) = delete;
-        HeldLocks& operator=(const HeldLocks&) = delete;
-        void Release() noexcept {
-            for (auto it = held.rbegin(); it != held.rend(); ++it) {
-                if (it->second) {
-                    it->first->mutex.unlock();
-                } else {
-                    it->first->mutex.unlock_shared();
-                }
-                NoteThreadReleasedChunkLock(it->first);
-            }
-            held.clear();
-        }
-        ~HeldLocks() { Release(); }
-    };
-    struct Change {
-        const Target* target;
-        TxnChunkWrite* write;
-        std::uint64_t boundary = 0;
-        bool new_wal = false;
-        // The WAL header when new, then the frame.
-        std::vector<std::uint8_t> bytes{};
-        std::size_t native_bytes = 0U;
-        std::optional<FeedWalPrefixIndex::Prepared> prefix{};
-        bool prefix_published = false;
-        bool append_started = false;
-        TxnKeep keep{};
-        const TxnBlockPlannedChunk* sparse = nullptr;
-        std::size_t before_count = 0U;
-    };
-    explicit TxnStage(std::pmr::memory_resource* memory) : changes(memory), sparse_chunks(memory) {}
-    std::span<const Target> targets{};
-    std::pmr::vector<Change> changes;
-    std::pmr::vector<TxnBlockMutableChunk> sparse_chunks;
-    std::optional<TxnBlockRebasePlan> rebase;
-    std::optional<PreparedTxnBlockStage> block_stage;
-    std::optional<FeedWriteGuard> feed;
-    std::uint64_t version = 0U;
-    // Nonzero before the preparation when the write was decided at this time.
-    std::uint64_t commit_time_ms = 0U;
-    bool keep_states = false;
-
-    // Without a deadline every target is a write.
-    static void Lock(std::pmr::vector<Target>& targets, HeldLocks& locks,
-        std::optional<std::chrono::steady_clock::time_point> deadline);
-    void ValidateLocked(ChunkStore& store, std::vector<TxnChunkWrite>& writes) const;
-
-    template <typename Visit>
-    void VisitIndexes(const Visit& stage) {
-        for (const auto& change : changes) {
-            const auto coord = change.target->coord;
-            if (change.write) {
-                const auto& state = change.write->state;
-                stage(coord, state.presence_bitmap, state.payload, state.vars);
-            } else {
-                const auto& chunk = *change.target->chunk;
-                block_stage->WithIndexPostImage(coord, [&](const ChunkVars& vars) {
-                    stage(coord, chunk.presence_bitmap, chunk.payload, vars);
-                });
-            }
-        }
-    }
-};
+bool ChunkStore::PrepareStatementWrite(const StatementGroup& group, const RegularChunk& chunk,
+    std::uint64_t commit_time_ms, TxnChunkWrite& write) const {
+    CheckStatementCancellation();
+    if (!group.prepare(chunk, commit_time_ms, write)) return false;
+    PrepareTxnChunkState(write.state, chunk.vars, chunk.written ? chunk.chunk_columns.get() : nullptr);
+    write.state.written = true;
+    return true;
+}
 
 void ChunkStore::TxnStage::Lock(std::pmr::vector<Target>& targets, HeldLocks& locks,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
@@ -1046,17 +977,8 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     if (group) {
         // NOW() and DEFAULT COMMIT_TIME see one time across all members.
         for (const auto& target : targets) plan.commit_time_ms = NextCommitTimeMs(*target.chunk);
-        for (auto& target : targets) {
-            CheckStatementCancellation();
-            const auto& chunk = *target.chunk;
-            auto& write = writes[target.write];
-            if (!group->prepare(chunk, plan.commit_time_ms, write)) {
-                target.write = kNoWrite;
-                continue;
-            }
-            PrepareTxnChunkState(write.state, chunk.vars, chunk.written ? chunk.chunk_columns.get() : nullptr);
-            write.state.written = true;
-        }
+        for (auto& target : targets)
+            if (!PrepareStatementWrite(*group, *target.chunk, plan.commit_time_ms, writes[target.write])) target.write = kNoWrite;
     } else {
         try {
             plan.ValidateLocked(*this, writes);
@@ -1390,24 +1312,45 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     return version;
 }
 
-// The catalog owns the directory slot and all participant leases. Keep all
-// producer bounds and chunk locks until every table has published its state.
-std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::vector<TxnGroupTable> tables,
-    std::chrono::steady_clock::time_point deadline, const CommitTxn* source) {
-    using Target = TxnStage::Target;
+namespace {
+std::pmr::memory_resource* GroupMemory(std::span<const TxnGroupTable> tables) {
+    std::pmr::memory_resource* memory = std::pmr::get_default_resource();
+    for (const auto& table : tables)
+        if (table.memory) memory = table.memory;
+    return memory;
+}
+}  // namespace
+
+ChunkStore::TxnGroupPlan::TxnGroupPlan(std::span<const TxnGroupTable> tables)
+    : memory(GroupMemory(tables)), targets(memory), locks(memory) {}
+
+namespace {
+// Of a push, or of the current write scope.
+const std::string* GroupTag(const std::vector<TxnGroupTable>& tables, const WriteMetadata* metadata,
+    const CommitTxn* source) {
+    if (source != nullptr) return tables.front().source_tag;
+    return metadata != nullptr ? metadata->tag : nullptr;
+}
+}  // namespace
+
+// Locks every chunk of the group and decides it: conditions, snapshots,
+// checks and the changed chunks. Nothing is written and no revision is taken.
+// False when an edit refuses the write.
+bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupTable>& tables,
+    std::chrono::steady_clock::time_point deadline, const WriteMetadata* metadata, bool force_change,
+    const CommitTxn* source, bool managed) {
     constexpr auto kNoWrite = TxnStage::kNoWrite;
     for (const auto& table : tables)
         if (table.snapshot) deadline = std::min(deadline, table.snapshot->deadline_);
-    std::pmr::memory_resource* memory = std::pmr::get_default_resource();
-    std::vector<std::unique_lock<StatementMutex>> admissions;
     for (auto& table : tables) {
         auto& store = *table.store;
         if (table.snapshot) store.RequireOwnTxnSnapshot(*table.snapshot);
-        else if (!table.edit || !table.writer) throw std::logic_error("a transaction table has no snapshot");
+        else if ((!table.edit && !(table.statement && managed)) || !table.writer)
+            throw std::logic_error("a transaction table has no snapshot");
         store.ThrowIfDurabilityPoisoned();
-        if (table.memory) memory = table.memory;
         if (!table.writer) continue;
         RequireFeature(store.features_, *FindFeature("commit_groups"));
+        if (store.managed_ != managed) throw std::logic_error("a managed table changes only through the replication log");
         if (store.access_mode_ != AccessMode::kReadWrite || store.allow_multiple_processes_ ||
             store.follower_base_.has_value() != (source != nullptr))
             throw std::invalid_argument(source != nullptr ? "a replicated group requires writable follower tables"
@@ -1417,12 +1360,13 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
             throw std::invalid_argument("the push's revision is not above the follower's revision");
         // An edit has its state, and that state its checks, under the locks.
         if (table.edit) table.writes.assign(1U, TxnChunkWrite{.coord = table.edit->coord, .state = {}});
-        else store.ValidateTxnWrites(table.writes);
-        if (store.secondary_indexes_)
-            admissions.push_back(LockSecondaryIndexMutation(*store.secondary_indexes_));
+        else store.ValidateTxnWrites(table.writes, /*with_states=*/table.statement == nullptr);
+        // A managed commit changes no index here: applying it does.
+        if (store.secondary_indexes_ && !managed)
+            group.admissions.push_back(LockSecondaryIndexMutation(*store.secondary_indexes_));
     }
 
-    std::pmr::vector<Target> targets(memory);
+    auto& targets = group.targets;
     std::size_t written = 0U;
     for (const auto& table : tables) {
         const auto& writes = table.writes;
@@ -1450,29 +1394,16 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
     if (source == nullptr && written > tables.front().store->query_limits_.txn_max_written_chunks)
         throw std::invalid_argument("cross-table transaction exceeds the written chunk limit");
 
-    TxnStage::HeldLocks locks(memory);
-    TxnStage::Lock(targets, locks, deadline);
-    struct Participant {
-        explicit Participant(std::pmr::memory_resource* resource) : plan(resource) {}
-        TxnStage plan;
-        std::optional<PreparedTableIndexes> indexes;
-        std::vector<ChunkCoord> coords;
-        WriteMetadata metadata{};
-        ReplicatedIdentity replicated{};
-    };
-    std::vector<std::unique_ptr<Participant>> parts;
+    TxnStage::Lock(targets, group.locks, deadline);
+    auto& parts = group.parts;
     parts.reserve(tables.size());
-    auto& decision = journal.decision;
-    // As in a one-table APPLY, the scope's message and tag are not the source's.
-    const auto* metadata = source == nullptr ? CurrentWriteMetadata() : nullptr;
-    const auto* tag = source != nullptr ? tables.front().source_tag : metadata ? metadata->tag : nullptr;
-    if (tag) decision.tag.emplace(tag->begin(), tag->end());
-    std::size_t member_count = 0U;
+    auto& member_count = group.member_count;
+    const auto* tag = GroupTag(tables, metadata, source);
     std::size_t offset = 0U;
     for (auto& table : tables) {
         auto& store = *table.store;
         store.ThrowIfDurabilityPoisoned();
-        auto& part = *parts.emplace_back(std::make_unique<Participant>(memory));
+        auto& part = *parts.emplace_back(std::make_unique<TxnGroupPlan::Participant>(group.memory));
         auto& plan = part.plan;
         const auto begin = offset;
         std::vector<ChunkCoord> whole;
@@ -1489,10 +1420,17 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
                 .chunk_columns = chunk.chunk_columns};
             plan.commit_time_ms = store.NextCommitTimeMs(chunk);
             edit->revision = store.ReportedVersion(chunk.version);
-            if (!edit->apply(state, plan.commit_time_ms)) return {};
+            if (!edit->apply(state, plan.commit_time_ms)) return false;
             store.ValidateTxnWrites(table.writes);
         }
-        plan.ValidateLocked(store, table.writes);
+        if (const auto* statement = table.statement) {
+            for (const auto& target : plan.targets) plan.commit_time_ms = store.NextCommitTimeMs(*target.chunk);
+            for (auto& target : std::span(targets).subspan(begin, offset - begin))
+                if (!store.PrepareStatementWrite(*statement, *target.chunk, plan.commit_time_ms, table.writes[target.write]))
+                    target.write = kNoWrite;
+        } else {
+            plan.ValidateLocked(store, table.writes);
+        }
         if (table.snapshot) store.txn_history_->ValidateAndEnd(*table.snapshot, whole);
         part.metadata = {.message = table.publishes_message && metadata ? metadata->message : nullptr,
             .tag = table.writer ? tag : nullptr};
@@ -1501,34 +1439,60 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
         part.replicated = {.revision = table.source_revision, .commit_time_ms = table.source_time_ms, .txn = {}, .tag = {}};
         // The decision of a commit with an ID needs a frame, so the last
         // written table logs one when no table changed.
-        const bool force_change = decision.request && table.writer && member_count == 0U &&
+        const bool force_last = force_change && table.writer && member_count == 0U &&
             std::none_of(tables.begin() + static_cast<std::ptrdiff_t>(parts.size()), tables.end(),
                 [](const TxnGroupTable& later) { return later.writer; });
         store.PlanTxnStage(plan, table.writes, source != nullptr ? &part.replicated : nullptr, table.deltas,
-            &part.metadata, force_change);
+            &part.metadata, force_last);
         if (!table.writer && !plan.changes.empty()) throw std::logic_error("read participant has changes");
+        if (table.statement) {
+            for (const auto& change : plan.changes) table.statement->changed(*change.target->chunk, *change.write);
+            if (plan.changes.empty()) table.statement->reply(0U, {});
+        }
         member_count += plan.changes.size();
     }
     if (offset != targets.size()) throw std::logic_error("unordered transaction tables");
+    return true;
+}
+
+std::vector<std::uint8_t> ChunkStore::TransactionGroupIdentity(const TxnGroupPlan& group,
+    const std::vector<TxnGroupTable>& tables, std::uint64_t txn) {
+    if (std::count_if(tables.begin(), tables.end(), [](const TxnGroupTable& table) { return table.writer; }) <= 1)
+        return {};
+    CommitTxn identity{.id = txn};
+    for (std::size_t i = 0; i < tables.size(); ++i)
+        if (!group.parts[i]->plan.changes.empty())
+            identity.tables.push_back({tables[i].name, tables[i].store->store_id_});
+    if (identity.tables.size() > kMaxCommitTxnTables)
+        throw std::invalid_argument("a transaction changes at most " + std::to_string(kMaxCommitTxnTables) + " tables");
+    std::sort(identity.tables.begin(), identity.tables.end(),
+        [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; });
+    return EncodeCommitTxn(identity);
+}
+
+// The catalog owns the directory slot and all participant leases. Keep all
+// producer bounds and chunk locks until every table has published its state.
+std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::vector<TxnGroupTable> tables,
+    std::chrono::steady_clock::time_point deadline, const CommitTxn* source) {
+    auto& decision = journal.decision;
+    // As in a one-table APPLY, the scope's message and tag are not the source's.
+    const auto* metadata = source == nullptr ? CurrentWriteMetadata() : nullptr;
+    if (const auto* tag = GroupTag(tables, metadata, source)) decision.tag.emplace(tag->begin(), tag->end());
+    for (const auto& table : tables)
+        if (table.snapshot) deadline = std::min(deadline, table.snapshot->deadline_);
+    TxnGroupPlan planned(tables);
+    auto& parts = planned.parts;
+    auto& locks = planned.locks;
+    const auto& member_count = planned.member_count;
+    if (!PlanTransactionGroup(planned, tables, deadline, metadata, decision.request.has_value(), source, false)) return {};
     if (!member_count) return "_\r\n";
 
     // Every frame names the complete set of changed tables, so all plans
     // come before the first frame. A follower keeps the source's identity. A
     // commit that writes one table is here for its ID only and stays a
     // one-table commit in its frames and feed.
-    std::vector<std::uint8_t> encoded_txn;
-    if (source != nullptr) {
-        encoded_txn = EncodeCommitTxn(*source);
-    } else if (std::count_if(tables.begin(), tables.end(), [](const TxnGroupTable& table) { return table.writer; }) > 1) {
-        CommitTxn identity{.id = decision.txn};
-        for (std::size_t i = 0; i < tables.size(); ++i)
-            if (!parts[i]->plan.changes.empty()) identity.tables.push_back({tables[i].name, tables[i].store->store_id_});
-        if (identity.tables.size() > kMaxCommitTxnTables)
-            throw std::invalid_argument("a transaction changes at most " + std::to_string(kMaxCommitTxnTables) + " tables");
-        std::sort(identity.tables.begin(), identity.tables.end(),
-            [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; });
-        encoded_txn = EncodeCommitTxn(identity);
-    }
+    const auto encoded_txn = source != nullptr ? EncodeCommitTxn(*source)
+        : TransactionGroupIdentity(planned, tables, decision.txn);
     for (std::size_t i = 0; i < tables.size(); ++i) {
         auto& table = tables[i];
         if (!table.writer) continue;

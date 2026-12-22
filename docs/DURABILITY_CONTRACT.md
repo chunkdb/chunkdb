@@ -14,6 +14,8 @@ The server runs due relaxed checkpoints on maintenance workers by default. A wri
 
 Cross-table COMMIT syncs all member WALs before one directory decision. Before that decision, recovery discards every member. After it, recovery verifies the complete group and finishes installing it before opening tables. Missing committed data stops startup. See [Transaction inputs and writes](durability/transaction-inputs.md).
 
+In a replication group with [synchronous writes](durability/replication-group.md#synchronous-writes), success means that a majority of the voters has the write durable, in every durability mode.
+
 To save a [backup stream](durability/backup-and-name-changes.md), receive the terminator, validate the container and sync both the file and its parent directory.
 
 ## Contents
@@ -28,6 +30,7 @@ To save a [backup stream](durability/backup-and-name-changes.md), receive the te
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
 - [Replication group bootstrap, directory replay, guarded snapshot installation, log compaction and running catch-up](durability/replication-group.md)
 - [Local replication term and vote durability](durability/replication-group.md#local-term-and-vote-durability)
+- [Synchronous writes of a replication group](durability/replication-group.md#synchronous-writes)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)
 - <a name="make-earlier-writes-durable"></a>[Make earlier writes durable](durability/flush-wal.md)
 - <a name="wal-archive"></a>[WAL archive](durability/wal-archive.md)

@@ -14,7 +14,7 @@
 | INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`), on a catalog or replication watch, or with axes other than the table's. An open watch keeps its areas. | Use an ordinary table watch without SLOT and give the table's axes. |
 | INVALID_ARGUMENT | WATCH names a partition the slot does not have, or MIGRATE gives PARTITIONS. | Name partitions below the slot's count; create a partitioned slot outside MIGRATE. |
 | INVALID_ARGUMENT | MEMBER names a slot with one partition, or a registered member joins with another ACK TIMEOUT. | Create the slot with PARTITIONS of 2 or more, and rejoin with the same timeout. |
-| INVALID_ARGUMENT | You run any form of WATCH, CREATE SLOT or DROP SLOT on a server started with `--read-only`. A managed replication member refuses them with `reason=replication_fenced` or a [leadership reason](../../protocol/errors.md). | Run it on a writable server. |
+| INVALID_ARGUMENT | You run any form of WATCH, CREATE SLOT or DROP SLOT on a server started with `--read-only`. A member of a replication group refuses them with `reason=replication_fenced` or a [leadership reason](../../protocol/errors.md). With synchronous writes it accepts WATCH and refuses slots. | Run it on a writable server. |
 | INVALID_ARGUMENT | WATCH, CREATE SLOT, DROP SLOT or SHOW SLOTS runs inside a transaction. | Run it outside the transaction. |
 | INVALID_ARGUMENT reason=feature_disabled | CREATE SLOT needs the table feature named in `feature`: `feed_slots`, `slot_filters` or `slot_partitions`. | [Enable the feature](../tables/feature-activation.md#feature-activation). |
 | INVALID_ARGUMENT reason=follower | CREATE SLOT names a follower table. | Create the slot on the primary. |

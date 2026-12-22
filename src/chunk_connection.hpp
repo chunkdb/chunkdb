@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "chunkdb/uri.hpp"
 
@@ -63,8 +64,9 @@ class ChunkConnection {
     // Both queries throw ServerReplyError for a refusal.
     [[nodiscard]] std::string Query(std::string_view statement, std::chrono::steady_clock::time_point deadline,
         std::stop_token stop);
+    // `parameter`, when given, is the statement's $1.
     [[nodiscard]] ChunkReplyMap QueryMap(std::string_view statement, std::chrono::steady_clock::time_point deadline,
-        std::stop_token stop);
+        std::stop_token stop, const std::vector<std::uint8_t>* parameter = nullptr);
 
   private:
     struct State;

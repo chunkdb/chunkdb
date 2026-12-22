@@ -18,6 +18,7 @@
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_tree.hpp"
 #include "shared_durability_log.hpp"
 #include "shared_file_input.hpp"
 #include "snapshot_generation.hpp"
@@ -30,6 +31,7 @@ namespace {
 
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'G', 'I'};
 constexpr std::size_t kHeaderBytes = 40U;
+constexpr std::size_t kFloorBytes = 8U;  // Version 2 only.
 constexpr std::size_t kArtifactBytes = 41U;  // Type, length and SHA-256.
 constexpr std::size_t kWriteBufferBytes = 65536U;
 // SHA-256 represents its message length in a 64-bit bit count.
@@ -150,6 +152,70 @@ crypto::Sha256Digest HashFile(SharedFileHandle& input, const std::filesystem::pa
     if (input.Read(std::span(buffer).first(1U)) != 0U) BadCut("file grew during verification", path);
     return hash.Finish();
 }
+
+struct InventoryRecord {
+    std::string name{};
+    std::vector<std::uint8_t> encoded{};
+    std::uint64_t size = 0;
+    std::uint64_t position = 0;
+};
+
+// The checked header and raw records of an inventory, read in order.
+class InventoryInput {
+  public:
+    explicit InventoryInput(const std::filesystem::path& path)
+        : path_(path), input_(path), size_(input_.Size()), left_(size_) {
+        if (size_ > kMaxInventoryBytes) BadCut("record exceeds SHA-256 length limit", path_);
+        header_ = Take(kHeaderBytes);
+        const auto version = ReadLe16(header_, 4U);
+        if (!std::ranges::equal(kMagic, std::span(header_).first(4U)) || (version != 1U && version != 2U) ||
+            ReadLe16(header_, 6U) != 0U)
+            BadCut("invalid record header", path_);
+        if (version == 1U) return;
+        version_floor_ = ReadLe64(Take(kFloorBytes), 0U);
+        if (version_floor_ == 0U) BadCut("version floor is zero", path_);
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> Take(std::size_t count) {
+        if (count > left_) BadCut("truncated record", path_);
+        std::vector<std::uint8_t> bytes(count);
+        if (input_.ReadSome(bytes) != count) BadCut("truncated record", path_);
+        left_ -= count;
+        hash_.Update(bytes);
+        return bytes;
+    }
+
+    // The end of the file also requires the expected digest.
+    [[nodiscard]] std::optional<InventoryRecord> Next(const crypto::Sha256Digest& expected) {
+        if (left_ == 0U) {
+            if (hash_.Finish() != expected) BadCut("inventory digest differs from the directory log", path_);
+            return std::nullopt;
+        }
+        InventoryRecord record{.position = size_ - left_};
+        record.encoded = Take(4U);
+        const auto length = ReadLe32(record.encoded, 0U);
+        if (length == 0U || length > 65536U) BadCut("invalid inventory name length", path_);
+        const auto name = Take(length);
+        const auto artifact = Take(kArtifactBytes);
+        record.name.assign(name.begin(), name.end());
+        record.size = ReadLe64(artifact, 1U);
+        record.encoded.insert(record.encoded.end(), name.begin(), name.end());
+        record.encoded.insert(record.encoded.end(), artifact.begin(), artifact.end());
+        return record;
+    }
+
+    [[nodiscard]] std::span<const std::uint8_t> manifest_digest() const { return std::span(header_).subspan(8U, 32U); }
+    [[nodiscard]] std::uint64_t version_floor() const noexcept { return version_floor_; }
+
+  private:
+    const std::filesystem::path path_;
+    SharedFileInput input_;
+    std::uint64_t size_ = 0;
+    std::uint64_t left_ = 0;
+    std::uint64_t version_floor_ = 0;
+    std::vector<std::uint8_t> header_{};
+    crypto::Sha256 hash_;
+};
 
 using InventoryEntrySink = std::function<void(std::string_view, bool, std::uint64_t, const crypto::Sha256Digest&)>;
 
@@ -382,64 +448,59 @@ crypto::Sha256Digest ReplicationGenesis::Seal(const std::filesystem::path& root,
     return inventory_hash.Finish();
 }
 
+bool DeferredReplicationPayload(const std::filesystem::path& relative) {
+    return DeferredPayload(relative) || ArchivedPayload(relative);
+}
+
+ReplicationInventoryTables ReplicationGenesis::ReadTables(const std::filesystem::path& path,
+    const crypto::Sha256Digest& expected) {
+    InventoryInput input(path);
+    ReplicationTreeDigest tree;
+    std::optional<std::uint64_t> offset;
+    while (const auto record = input.Next(expected)) {
+        if (!record->name.starts_with(kReplicationTreePrefix)) continue;
+        if (!offset) offset = record->position;
+        tree.Add(record->encoded, record->size);
+    }
+    return {.records = {.file = path, .offset = offset.value_or(0U), .tree = tree.Finish()},
+        .version_floor = input.version_floor()};
+}
+
 crypto::Sha256Digest ReplicationGenesis::StageTableInventory(const std::filesystem::path& root,
-    const std::filesystem::path& stage, const crypto::Sha256Digest& expected) {
-    const auto path = root / kReplicationInventoryName;
-    SharedFileInput input(path);
-    auto remaining = input.Size();
-    crypto::Sha256 before;
+    const std::filesystem::path& stage, const crypto::Sha256Digest& expected,
+    const ReplicationInventoryTables& tables) {
+    InventoryInput input(root / kReplicationInventoryName);
+    if (tables.version_floor < input.version_floor()) BadCut("table version floor would regress", root);
     crypto::Sha256 after;
-    const auto read = [&](std::size_t size) {
-        if (size > remaining) BadCut("truncated inventory", path);
-        std::vector<std::uint8_t> bytes(size);
-        if (input.ReadSome(bytes) != size) BadCut("truncated inventory", path);
-        remaining -= size;
-        before.Update(bytes);
-        return bytes;
-    };
-    const auto names = CutNames(stage);
     AtomicWriteStream(stage / kReplicationInventoryName, [&](const AtomicFileSink& sink) {
         const auto emit = [&](std::span<const std::uint8_t> bytes) {
             after.Update(bytes);
             sink(bytes);
         };
-        emit(read(kHeaderBytes));
-        auto next = names.begin();
-        const auto insert_before = [&](std::string_view limit) {
-            for (; next != names.end() && (limit.empty() || next->name < limit); ++next) {
-                if (next->name != "tables" && !next->name.starts_with("tables/"))
-                    BadCut("unexpected staged file", stage / next->name);
-                std::vector<std::uint8_t> record;
-                WriteLe32(record, static_cast<std::uint32_t>(next->name.size()));
-                record.insert(record.end(), next->name.begin(), next->name.end());
-                record.push_back(next->directory ? 'D' : 'F');
-                crypto::Sha256Digest digest{};
-                std::uint64_t size = 0U;
-                if (!next->directory) {
-                    SharedFileHandle file(stage / next->name, true);
-                    size = file.Size();
-                    digest = HashFile(file, stage / next->name, size);
-                }
-                WriteLe64(record, size);
-                record.insert(record.end(), digest.begin(), digest.end());
-                emit(record);
+        std::vector<std::uint8_t> header(kMagic.begin(), kMagic.end());
+        WriteLe16(header, tables.version_floor == 0U ? 1U : 2U);
+        WriteLe16(header, 0U);
+        const auto manifest = input.manifest_digest();
+        header.insert(header.end(), manifest.begin(), manifest.end());
+        if (tables.version_floor != 0U) WriteLe64(header, tables.version_floor);
+        emit(header);
+        // Keep the original order around the replaced table records.
+        bool placed = false;
+        const auto place = [&] {
+            if (std::exchange(placed, true)) return;
+            ReplicationTreeReader reader(tables.records);
+            while (const auto record = reader.Next()) {
+                std::vector<std::uint8_t> encoded;
+                AppendTreeRecord(encoded, *record);
+                emit(encoded);
             }
         };
-        while (remaining != 0U) {
-            const auto header = read(4U);
-            const auto length = ReadLe32(header, 0U);
-            if (length == 0U || length > 65536U) BadCut("invalid inventory name length", path);
-            const auto bytes = read(length);
-            const std::string_view name(reinterpret_cast<const char*>(bytes.data()), length);
-            const auto artifact = read(kArtifactBytes);
-            if (name == "tables" || name.starts_with("tables/")) continue;
-            insert_before(name);
-            emit(header);
-            emit(bytes);
-            emit(artifact);
+        while (const auto record = input.Next(expected)) {
+            if (record->name.starts_with(kReplicationTreePrefix)) continue;
+            if (record->name > kReplicationTreePrefix) place();
+            emit(record->encoded);
         }
-        insert_before({});
-        if (before.Finish() != expected) BadCut("inventory changed during installation", path);
+        place();
     }, true, true);
     return after.Finish();
 }
@@ -463,8 +524,9 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
         inventory_hash.Update(bytes);
     };
     read(kHeaderBytes);
-    if (!std::ranges::equal(kMagic, std::span(bytes).first(4U)) ||
-        ReadLe16(bytes, 4U) != 1U || ReadLe16(bytes, 6U) != 0U)
+    const auto version = ReadLe16(bytes, 4U);
+    if (!std::ranges::equal(kMagic, std::span(bytes).first(4U)) || (version != 1U && version != 2U) ||
+        ReadLe16(bytes, 6U) != 0U)
         BadCut("invalid record header", path);
     const auto manifest_digest = crypto::Sha256Of(GenesisManifest(manifest));
     if (!std::ranges::equal(manifest_digest, std::span(bytes).subspan(8U, 32U)))
@@ -472,6 +534,14 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
 
     auto inventory = std::make_shared<ReplicationGenesis>();
     inventory->root_ = root;
+    auto& tables = inventory->tables_;
+    if (version == 2U) {
+        read(kFloorBytes);
+        tables.version_floor = ReadLe64(bytes, 0U);
+        if (tables.version_floor == 0U) BadCut("version floor is zero", path);
+    }
+    ReplicationTreeDigest tree;
+    std::optional<std::uint64_t> tree_offset;
     auto names = CutNames(root);
     const auto check_metadata = [&](const auto& change, const auto& file) {
         const auto bytes = ReadOptionalRegularFile(file, change.max_bytes, "managed metadata");
@@ -511,12 +581,17 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
         const auto& name = entry.name;
         const auto file = root / name;
         if (remaining < 4U + kArtifactBytes) BadCut("unexpected artifact", file);
+        const bool table = name.starts_with(kReplicationTreePrefix);
+        if (table && !tree_offset) tree_offset = input.Size() - remaining;
         read(4U);
         if (ReadLe32(bytes, 0U) != name.size()) BadCut("artifact names differ from the sealed genesis", file);
+        if (table) tree.Add(bytes, 0U);
         read(name.size());
         if (name != std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
             BadCut("artifact names differ from the sealed genesis", file);
+        if (table) tree.Add(bytes, 0U);
         read(kArtifactBytes);
+        if (table) tree.Add(bytes, ReadLe64(bytes, 1U));
         if (bytes.front() != (entry.directory ? 'D' : 'F')) BadCut("artifact type differs from the sealed genesis", file);
         Artifact artifact{.size = ReadLe64(bytes, 1U)};
         std::ranges::copy(std::span(bytes).subspan(9U), artifact.digest.begin());
@@ -549,6 +624,7 @@ std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::fi
     std::array<std::uint8_t, 1U> extra{};
     if (remaining != 0U || input.ReadSome(extra) != 0U) BadCut("sealed artifacts are missing", root);
     if (inventory_hash.Finish() != digest) BadCut("inventory digest differs from the directory log", path);
+    tables.records = {.file = path, .offset = tree_offset.value_or(0U), .tree = tree.Finish()};
     return inventory;
 }
 

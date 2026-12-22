@@ -38,4 +38,4 @@ The `features` array of the HELLO reply lists these names. Look a name up by val
 | `watch_channel` | [CHANNEL filters](watch-and-durable-slots.md) |
 | `write_tags` | [Write tags](write-tags.md) |
 
-A name says that the server knows the feature. Some also need a [directory feature](../reference/tables/feature-activation.md), which SHOW STATUS lists. Members of a [replication group](replication-group.md) also send `quorum_failover`.
+A name says that the server knows the feature. Some also need a [directory feature](../reference/tables/feature-activation.md), which SHOW STATUS lists. Members of a [replication group](replication-group.md) also send `quorum_failover`, and `sync_replication` when the group has [synchronous writes](replication-group.md#synchronous-writes).

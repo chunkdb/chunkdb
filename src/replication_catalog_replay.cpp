@@ -37,7 +37,7 @@ constexpr std::size_t kGuardBytes = 76U;
 
 struct Change {
     std::optional<ElectionCatalogEntry> election{};
-    std::optional<ManagedTableImage> tables{};
+    std::optional<ManagedTableChange> tables{};
     Digest before_users{};
     std::optional<Digest> before_catalog{};
     Digest after_users{};
@@ -107,6 +107,8 @@ struct ReplayPlan {
     std::array<ReplicationMetadataCut, 2U> metadata{};
     std::uint64_t pending = 0U;
     std::optional<Digest> applied_tables{};
+    // Known only when an applied entry sets it.
+    std::optional<std::uint64_t> version_floor{};
 };
 
 ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manifest, const ReplicationDirectoryLog& log) {
@@ -147,21 +149,30 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
     if (base != 0U) {
         compacted = Decode(snapshot.entry, *manifest.replication_membership);
         check_transition(*compacted, snapshot.entry.position, true);
-        if (compacted->tables) plan.applied_tables = crypto::Sha256Of(compacted->tables->image);
+        if (compacted->tables) {
+            plan.applied_tables = compacted->tables->tree.digest;
+            plan.version_floor = compacted->tables->version_floor;
+        }
         if (base == 1U && (compacted->before_users != snapshot.genesis.users ||
                 compacted->before_catalog != snapshot.genesis.catalog))
             BadReplay("snapshot entry does not start at genesis");
     }
     auto tables = plan.applied_tables;
+    auto version_floor = plan.version_floor.value_or(0U);
     for (const auto& entry : log.entries().first(static_cast<std::size_t>(log.committed() - base))) {
         auto change = Decode(entry, *manifest.replication_membership);
         check_transition(change, entry.position, false);
         if (change.tables) {
             if (tables && *tables != change.tables->before) BadReplay("table history is discontinuous");
+            if (change.tables->version_floor < version_floor) BadReplay("table version floor would regress");
+            version_floor = change.tables->version_floor;
             if (entry.position.index > log.applied() && !plan.applied_tables)
                 plan.applied_tables = change.tables->before;
-            tables = crypto::Sha256Of(change.tables->image);
-            if (entry.position.index <= log.applied()) plan.applied_tables = tables;
+            tables = change.tables->tree.digest;
+            if (entry.position.index <= log.applied()) {
+                plan.applied_tables = tables;
+                plan.version_floor = version_floor;
+            }
             if (entry.position.index == plan.pending) BadReplay("table payload requires an install guard");
         }
         const auto* preceding = compacted ? &*compacted : nullptr;
@@ -198,13 +209,32 @@ std::shared_ptr<const ReplicationGenesis> VerifyCut(const std::filesystem::path&
     const auto metadata = log.committed() == 0U ? std::span<const ReplicationMetadataCut>{}
         : std::span<const ReplicationMetadataCut>(plan.metadata);
     auto inventory = ReplicationGenesis::Read(root, manifest, log.inventory_digest(), full, metadata);
-    if (plan.applied_tables && *plan.applied_tables != crypto::Sha256Of(CaptureReplicationTables(root / "tables")))
+    const auto& tables = inventory->tables();
+    if ((plan.applied_tables && *plan.applied_tables != tables.records.tree.digest) ||
+        (plan.version_floor && *plan.version_floor != tables.version_floor))
         BadReplay("tables differ from the applied cut");
     return inventory;
 }
 
 DirectoryLogCatalogGenesis CatalogGenesis(const ReplayPlan& plan) {
     return {.users = plan.metadata[0].genesis.value(), .catalog = plan.metadata[1].genesis};
+}
+
+// The names and the tree that remain after every committed table change.
+struct PendingTables {
+    TableNamespace names{};
+    const ManagedTableChange* last = nullptr;
+};
+
+PendingTables ComposeTables(const std::filesystem::path& root, std::span<const Change> changes) {
+    PendingTables result;
+    for (const auto& change : changes) {
+        if (!change.tables) continue;
+        if (!result.last) result.names = ReadTableNamespace(root / "tables");
+        ApplyTableNames(result.names, change.tables->names);
+        result.last = &*change.tables;
+    }
+    return result;
 }
 
 void VerifyAfter(const std::filesystem::path& root, const Change& change) {
@@ -325,7 +355,8 @@ Bytes EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry) {
 }
 
 void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataDirManifest& manifest,
-    std::span<const DirectoryLogEntry> entries) {
+    const ReplicationDirectoryLog& log, std::span<const DirectoryLogEntry> entries,
+    const ReplicationTreeStager& stage) {
     if (!manifest.replication_membership || (manifest.features.incompat & kFeatureCatalogRevision) == 0U)
         BadReplay("catalog replay requires membership and catalog_revision");
     const auto users = ReadUsersFileImage(root);
@@ -335,53 +366,158 @@ void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataD
         "catalog baseline");
     std::optional<Digest> catalog_digest;
     if (catalog) catalog_digest = crypto::Sha256Of(*catalog);
-    std::optional<Digest> tables;
+    const auto held = ReplicationGenesis::ReadTables(root / kReplicationInventoryName, log.inventory_digest());
+    auto tables = held.records.tree.digest;
+    auto version_floor = held.version_floor;
+    std::vector<Change> changes;
+    changes.reserve(entries.size());
     for (const auto& entry : entries) {
         if (IsElectionEntry(entry)) BadReplay("pinned import cannot authorize election entries");
-        const auto change = Decode(entry, *manifest.replication_membership);
+        auto change = Decode(entry, *manifest.replication_membership);
         if (change.before_users != users_digest || change.before_catalog != catalog_digest)
             BadReplay("received entry does not extend the applied catalog cut");
         if (change.tables) {
-            if (!tables) tables = crypto::Sha256Of(CaptureReplicationTables(root / "tables"));
-            if (*tables != change.tables->before) BadReplay("received entry does not extend the applied tables");
-            StageReplicationTables(root, manifest, change.tables->image);
-            tables = crypto::Sha256Of(change.tables->image);
+            if (tables != change.tables->before) BadReplay("received entry does not extend the applied tables");
+            if (change.tables->version_floor < version_floor) BadReplay("table version floor would regress");
+            tables = change.tables->tree.digest;
+            version_floor = change.tables->version_floor;
         }
         users_digest = change.after_users;
         catalog_digest = change.after_catalog;
+        changes.push_back(std::move(change));
     }
+    // Replay publishes the last committed cut at once. Earlier trees serve
+    // only as links in the checked history, so nobody has to supply them.
+    const auto pending = ComposeTables(root, changes);
+    if (!pending.last) return;
+    if (stage) stage(pending.last->tree, pending.names);
+    CheckStagedTables(root, manifest, pending.last->tree, pending.names, pending.last->version_floor);
 }
 
-void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
-    ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot, const std::function<void()>& recheck) {
-    const auto plan = Plan(root, manifest, log);
-    if (!manifest.replication_membership || !(manifest.features.incompat & kFeatureCatalogRevision) ||
-        plan.pending || log.applied() != log.committed() || snapshot.boundary.entry.position.index <= log.committed() ||
-        snapshot.boundary.entry.position.term < log.last().term)
-        BadReplay("snapshot requires a newer cut and a current term");
-    (void)VerifyCut(root, manifest, log, plan, true);
-    // Only the election can judge a voter configuration and its leader.
-    if (IsElectionEntry(snapshot.boundary.entry)) BadReplay("pinned import cannot authorize election entries");
-    const auto change = Decode(snapshot.boundary.entry, *manifest.replication_membership);
+namespace {
+
+// The catalog after-images of a snapshot, checked against the local cut.
+struct SnapshotFiles {
+    std::span<const std::uint8_t> users{};
+    std::span<const std::uint8_t> catalog{};
+    Change change{};
+};
+
+SnapshotFiles CheckSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
+    const ReceivedSnapshot& snapshot) {
+    if (!manifest.replication_membership || !(manifest.features.incompat & kFeatureCatalogRevision))
+        BadReplay("snapshot requires membership and catalog_revision");
+    SnapshotFiles files{.change = Decode(snapshot.boundary.entry, *manifest.replication_membership)};
+    if (files.change.election) {
+        const auto users = DecodeUsers(snapshot.users);
+        for (const auto& voter : manifest.replication_membership->voters)
+            if (!users.users.contains(voter.user)) BadReplay("users image removes a peer identity");
+        if (crypto::Sha256Of(snapshot.users) != files.change.after_users ||
+            crypto::Sha256Of(snapshot.catalog) != files.change.after_catalog)
+            BadReplay("snapshot metadata differs from its election record");
+        files.users = snapshot.users;
+        files.catalog = snapshot.catalog;
+    } else {
+        files.users = files.change.users;
+        files.catalog = files.change.catalog;
+    }
     const auto prior = ReadCatalogRevision(root);
-    const auto after = DecodeCatalogRevision(change.catalog);
-    if (prior && (prior->epoch != after.epoch || prior->revision >= after.revision))
+    const auto after = DecodeCatalogRevision(Bytes(files.catalog.begin(), files.catalog.end()));
+    // An election record names the metadata by digest, so a member can already
+    // hold the same catalog and lack only the log and its voters.
+    const bool same = files.change.election && prior == after;
+    if (after.in_progress || (!same && prior && (prior->epoch != after.epoch || prior->revision >= after.revision)))
         BadReplay("snapshot catalog epoch or revision would regress or change lineage");
+    if (files.change.tables && (files.change.tables->tree != snapshot.tree ||
+            files.change.tables->version_floor != snapshot.version_floor))
+        BadReplay("snapshot tables differ from its boundary entry");
+    return files;
+}
+
+DirectoryLogCatalogGenesis SnapshotGenesis(const std::filesystem::path& root, const ReplicationDirectoryLog& log,
+    const ReplayPlan& plan) {
+    if (log.committed()) return CatalogGenesis(plan);
     const auto users = ReadUsersFileImage(root);
     if (!users) BadReplay("missing users baseline");
-    const auto current_users = crypto::Sha256Of(*users);
-    const auto current_catalog = prior ? std::optional{crypto::Sha256Of(EncodeCatalogRevision(*prior))} : std::nullopt;
-    if (snapshot.boundary.entry.position.index - log.applied() == 1U &&
-            (snapshot.boundary.preceding_prefix != log.applied_prefix() || change.before_users != current_users ||
-             change.before_catalog != current_catalog || (change.tables &&
-                change.tables->before != crypto::Sha256Of(CaptureReplicationTables(root / "tables")))))
-        BadReplay("snapshot does not extend the local cut");
-    if (change.tables && !std::ranges::equal(change.tables->image, snapshot.tables))
-        BadReplay("snapshot tables differ from its boundary entry");
-    snapshot.boundary.genesis = log.committed() ? CatalogGenesis(plan)
-        : DirectoryLogCatalogGenesis{current_users, current_catalog};
-    StageReplicationTables(root, manifest, snapshot.tables);
-    PublishReplicationCut(root, manifest, log, &snapshot.boundary, change.users, change.catalog, recheck);
+    const auto catalog = ReadCatalogRevision(root);
+    return {.users = crypto::Sha256Of(*users),
+        .catalog = catalog ? std::optional{crypto::Sha256Of(EncodeCatalogRevision(*catalog))} : std::nullopt};
+}
+
+}  // namespace
+
+void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
+    ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage,
+    const std::function<void()>& recheck) {
+    const auto plan = Plan(root, manifest, log);
+    const auto position = snapshot.boundary.entry.position;
+    if (plan.pending || log.applied() != log.committed() || position.index <= log.committed() ||
+        position.term < log.last().term)
+        BadReplay("snapshot requires a newer cut and a current term");
+    // Only the election can judge a voter configuration and its leader.
+    if (IsElectionEntry(snapshot.boundary.entry)) BadReplay("pinned import cannot authorize election entries");
+    const auto held = VerifyCut(root, manifest, log, plan, false);
+    const auto files = CheckSnapshot(root, manifest, snapshot);
+    snapshot.boundary.genesis = SnapshotGenesis(root, log, plan);
+    const auto& change = files.change;
+    if (position.index - log.applied() == 1U) {
+        const auto users = ReadUsersFileImage(root).value();
+        const auto catalog = ReadCatalogRevision(root);
+        if (snapshot.boundary.preceding_prefix != log.applied_prefix() ||
+            change.before_users != crypto::Sha256Of(users) ||
+            change.before_catalog != (catalog ? std::optional{crypto::Sha256Of(EncodeCatalogRevision(*catalog))}
+                                             : std::nullopt) ||
+            (change.tables && change.tables->before != held->tables().records.tree.digest))
+            BadReplay("snapshot does not extend the local cut");
+    }
+    if (stage) stage(snapshot.tree, snapshot.tables);
+    CheckStagedTables(root, manifest, snapshot.tree, snapshot.tables, snapshot.version_floor);
+    PublishReplicationCut(root, manifest, log, &snapshot.boundary, {.tree = snapshot.tree,
+        .version_floor = snapshot.version_floor, .users = files.users, .catalog = files.catalog}, recheck);
+}
+
+void StageElectionDirectory(const std::filesystem::path& root, const DataDirManifest& manifest,
+    const ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage) {
+    if (!IsElectionEntry(snapshot.boundary.entry)) BadReplay("election snapshot requires an election record");
+    // The tables of the two kinds of members follow different logs.
+    const bool synchronous = manifest.replication_term_vote && manifest.replication_term_vote->synchronous;
+    if (synchronous != snapshot.boundary.covered.has_value())
+        BadReplay("the leader and this member differ in --replication-sync-writes");
+    (void)CheckSnapshot(root, manifest, snapshot);
+    if (stage) stage(snapshot.tree, snapshot.tables);
+    CheckStagedTables(root, manifest, snapshot.tree, snapshot.tables, snapshot.version_floor, synchronous);
+}
+
+std::shared_ptr<const ReplicationGenesis> InstallElectionDirectory(const std::filesystem::path& root,
+    const DataDirManifest& manifest, ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot) {
+    const auto position = snapshot.boundary.entry.position;
+    if (!manifest.replication_term_vote || !manifest.replication_term_vote->participating ||
+            manifest.replication_term_vote->term < position.term)
+        BadReplay("election snapshot requires durable election admission in its term");
+    if (snapshot.boundary.covered) {
+        const auto files = CheckSnapshot(root, manifest, snapshot);
+        const auto held = ReplicationGenesis::ReadTables(root / kReplicationInventoryName, log.inventory_digest());
+        PublishReplicationCut(root, manifest, log, &snapshot.boundary, {.tree = snapshot.tree,
+            .version_floor = std::max(snapshot.version_floor, held.version_floor), .users = files.users,
+            .catalog = files.catalog, .commits = &snapshot.commits.value()}, {});
+        PruneManagedTables(root, log);
+        DiscardUnfinishedReplicationTree(root);
+        // The tables change with the next write, so no inventory seals them.
+        return nullptr;
+    }
+    const auto plan = Plan(root, manifest, log);
+    if (plan.pending || log.applied() != log.committed() || position.index <= log.committed() ||
+            position.term < log.applied_position().term)
+        BadReplay("election snapshot requires a newer cut");
+    const auto files = CheckSnapshot(root, manifest, snapshot);
+    if (!files.change.election) BadReplay("election snapshot requires an election record");
+    snapshot.boundary.genesis = SnapshotGenesis(root, log, plan);
+    PublishReplicationCut(root, manifest, log, &snapshot.boundary, {.tree = snapshot.tree,
+        .version_floor = snapshot.version_floor, .users = files.users, .catalog = files.catalog}, {});
+    auto inventory = ReplayManagedCatalog(root, manifest, log);
+    PruneManagedTables(root, log);
+    DiscardUnfinishedReplicationTree(root);
+    return inventory;
 }
 
 void InstallElectionBase(const std::filesystem::path& root, const DataDirManifest& manifest,
@@ -406,8 +542,20 @@ void InstallElectionBase(const std::filesystem::path& root, const DataDirManifes
     PublishElectionBase(root, manifest, log, base);
 }
 
+void PruneManagedTables(const std::filesystem::path& root, const ReplicationDirectoryLog& log,
+    const std::optional<crypto::Sha256Digest>& wanted, bool reuse) {
+    std::vector<Digest> retained;
+    if (wanted) retained.push_back(*wanted);
+    const auto applied = static_cast<std::size_t>(log.applied() - log.snapshot().entry.position.index);
+    for (const auto& entry : log.entries().subspan(applied)) {
+        std::span<const std::uint8_t> catalog;
+        if (const auto change = DecodeManagedTables(entry, catalog)) retained.push_back(change->tree.digest);
+    }
+    PruneReplicationTrees(root, retained, reuse);
+}
+
 std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesystem::path& root,
-    const DataDirManifest& manifest, ReplicationDirectoryLog& log) {
+    const DataDirManifest& manifest, ReplicationDirectoryLog& log, bool tables_checked) {
     const auto plan = Plan(root, manifest, log);
     auto inventory = VerifyCut(root, manifest, log, plan, false);
     const auto base = log.snapshot().entry.position.index;
@@ -423,19 +571,18 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
         }
         Retire(root);
     }
-    // A table change is a complete directory after-image. Validate every
-    // intermediate change, then publish the final committed cut together.
-    bool replace_tables = false;
-    const Change* metadata = nullptr;
-    for (const auto& change : std::span(plan.committed).subspan(log.applied() - base)) {
+    // A table change names a complete after-image, so the last committed one
+    // replaces every earlier one. Publish it with the final metadata.
+    const auto unapplied = std::span(plan.committed).subspan(log.applied() - base);
+    if (const auto pending = ComposeTables(root, unapplied); pending.last) {
         // Election records carry the digests of the metadata, not its bytes.
-        if (!change.election) metadata = &change;
-        if (!change.tables) continue;
-        StageReplicationTables(root, manifest, change.tables->image);
-        replace_tables = true;
-    }
-    if (replace_tables && metadata != nullptr) {
-        PublishReplicationCut(root, manifest, log, nullptr, metadata->users, metadata->catalog, {});
+        // Each table entry has the bytes, so one is always present here.
+        const auto metadata = std::find_if(unapplied.rbegin(), unapplied.rend(),
+            [](const Change& change) { return !change.election; });
+        if (!tables_checked)
+            CheckStagedTables(root, manifest, pending.last->tree, pending.names, pending.last->version_floor);
+        PublishReplicationCut(root, manifest, log, nullptr, {.tree = pending.last->tree,
+            .version_floor = pending.last->version_floor, .users = metadata->users, .catalog = metadata->catalog}, {});
         return ReplayManagedCatalog(root, manifest, log);
     }
     while (log.applied() < log.committed()) {
@@ -461,8 +608,16 @@ std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesy
 }
 
 void VerifyManagedCatalog(const std::filesystem::path& root, const DataDirManifest& manifest,
-    const ReplicationDirectoryLog& log) {
-    (void)VerifyCut(root, manifest, log, Plan(root, manifest, log), true);
+    const ReplicationDirectoryLog& log, bool contents) {
+    const auto plan = Plan(root, manifest, log);
+    (void)VerifyCut(root, manifest, log, plan, contents);
+    const auto base = log.snapshot().entry.position.index;
+    // A committed table change must still have the tree that it names.
+    const auto pending = ComposeTables(root, std::span(plan.committed).subspan(log.applied() - base));
+    if (pending.last)
+        CheckReplicationTree(StagedReplicationRecords(root, pending.last->tree),
+            StagedReplicationTables(root, pending.last->tree.digest),
+            contents ? ReplicationTreeCheck::kContents : ReplicationTreeCheck::kMetadata);
 }
 
 DirectoryLogCatalogGenesis VerifyManagedCatalogCompaction(const std::filesystem::path& root,

@@ -16,7 +16,7 @@ Numeric flags take decimal digits. Values must be positive unless a row permits 
 | `--client-io-timeout-ms` | `5000` | 1–86400000 ms per [handshake or input phase](protocol/transport-and-greeting.md), input credit wait or period without [reply progress](protocol/deadlines.md). |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
-| `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
+| `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Statements of replication group peers have their own workers and do not count against it. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
 | `--max-handshakes-per-ip` | `64` | Concurrent connections from an IPv4 address or IPv6 /64 that have yet to authenticate. Excess connections close, with a BUSY reply on a plaintext listener. `0` disables the limit. |
 | `--max-line-bytes` | `65536` | Request and frame header line limit including the terminator. Before authentication those lines and the `client_name` payload take at most 8192 bytes, or this limit when smaller. Other parameter payloads have their own bounds. |
 | `--max-unparsed-parameter-bytes` | `1048576` | Payload bytes drained after a statement cannot parse or its parameter types cannot resolve; excess closes with PROTOCOL. |
@@ -67,15 +67,18 @@ A successful login from a source address clears the failures of its own user nam
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
 | `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer password file. Excludes pinned catch-up. |
+| `--replication-sync-writes` | `off` | Set to `on` to take writes on the elected leader and acknowledge them once a majority has them durable. Requires elections. The first start with it changes the directory for good, and later starts need only elections. |
+| `--replication-quorum-timeout-ms` | 5000 | The longest wait of a synchronous write for its chunks, and then for the majority, and of a table change for another one, from 100 to 60000 milliseconds. |
+| `--replication-log-retain-bytes` | 268435456 | Payload of applied log entries kept in memory and on disk for members that are away, at least 1048576. A member that missed more takes a copy of the leader's directory. The leader keeps up to twice this while another member reads one. |
 | `--replication-catch-up-from` | unset | Fetch committed catalog and table changes or a snapshot from this roster member before serving reads. Supply with the catch-up term and peer password file. |
 | `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |
-| `--replication-catch-up-timeout-ms` | 30000 | Deadline per transfer in milliseconds, from 1 to 3600000. Covers connection setup, login, fragments and final snapshot confirmation. |
+| `--replication-catch-up-timeout-ms` | 30000 | Deadline in milliseconds, from 1 to 3600000. Covers connection setup, login and the log. Each table piece and the final snapshot confirmation get it anew. |
 | `--replication-catch-up-interval-ms` | unset | Repeat [catch-up while serving reads](reference/server/replication-group.md#keep-a-running-member-caught-up) after each interval of 1 to 3600000 milliseconds. Requires the source, term and password file. A failed round keeps the current cut in service and retries after a longer pause. |
 | `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password for catch-up or elections. POSIX requires an owner-only file. |
 | `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. |
 | `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
 
-Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only` or WAL archiving. The server validates TLS before publishing or recovering membership. Without `--replication-elections on`, managed members serve reads with writes and elections fenced. [Bootstrap a group](reference/server/replication-group.md)
+Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only` or WAL archiving. The server validates TLS before publishing or recovering membership. Without `--replication-elections on`, managed members serve reads with writes and elections fenced. With `--replication-sync-writes on`, set `--workers` above the number of concurrent writers, since each waiting write occupies a worker. [Bootstrap a group](reference/server/replication-group.md)
 
 ## TLS
 

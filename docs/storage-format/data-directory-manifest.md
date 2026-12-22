@@ -19,7 +19,7 @@ An exhausted directory floor can still be persisted as an ordinary table's clock
 Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
 Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
-Type 3 stores the published group and local member, genesis digest and bootstrap identities when `quorum_failover` is set and membership has been published. Versions 2 through 4 require the checked directory log. Versions 3 and 4 also carry the local term and vote. Version 4 records election admission. [Replication membership](replication-membership.md)
+Type 3 stores the published group and local member, genesis digest and bootstrap identities when `quorum_failover` is set and membership has been published. Versions 2 through 5 require the checked directory log. Versions 3 through 5 also carry the local term and vote. Version 4 records election admission, and version 5 also synchronous writes. [Replication membership](replication-membership.md)
 
 When creating a catalog or standalone store, the writer syncs each new directory's parent before creating the next directory or publishing the manifest.
 On retry it also syncs the parent of the deepest existing directory, whose creation may have been interrupted before that sync.

@@ -37,11 +37,17 @@ namespace chunkdb {
 class WalArchiver;
 
 struct StoreManifest;
+struct DefinitionEntry;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
+struct ReplicationWriteOptions;
 class ReplicationDirectoryLog;
 struct ReplicationMembership;
 struct ReplicationTransfer;
+struct ReplicationTree;
+struct ElectionDirectory;
+struct ReceivedSnapshot;
+class ReplicationGenesis;
 using ReplicationFetch = std::function<ReplicationTransfer(
     const ReplicationMembership&, const ReplicationDirectoryLog&)>;
 struct DirectoryLogEntry;
@@ -177,6 +183,9 @@ struct CatalogConfig {
     ReplicationFetch replication_transfer{};
     // Excludes `replication_transfer`. The election owns the directory log.
     std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
+    // Switches a managed directory to synchronous writes for good, and holds
+    // their limits afterwards. Requires elections.
+    std::shared_ptr<const ReplicationWriteOptions> replication_sync_writes{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = true;
@@ -269,6 +278,8 @@ struct TableDefinition {
     std::optional<TableSchema> chunk_schema{};
     // A follower of this epoch at revision 0 (docs/design/REPLICATION_APPLY.md).
     std::optional<StoreId> follower_epoch{};
+    // The complete table that a replication log decided, with its epoch.
+    std::shared_ptr<const StoreManifest> replicated{};
 };
 
 // A table refused for a reason a client can test: INVALID_ARGUMENT reason=...
@@ -376,6 +387,10 @@ class Table : public std::enable_shared_from_this<Table> {
     // exclusive statement holds or waits for it, after a failure (its feed
     // cleanup included), or once it was dropped.
     [[nodiscard]] std::optional<Lease> TryAcquire();
+    // For the thread that applies the replication log. It enters even while
+    // an exclusive statement waits for the leases of writers, which wait for
+    // this very application. It waits once that statement has the table.
+    [[nodiscard]] std::optional<Lease> AcquireForApply();
     // Waits until no backup owns the table's files. The caller holds no
     // lease: the backup may be draining them.
     void AwaitBackupFiles();
@@ -673,6 +688,7 @@ struct CatalogTxnLease {
 // all of them.
 class TableCatalog {
     friend class CommandEngine;
+    friend class ReplicationWrites;
     friend class TxnGroupJournal;
     // With `request`, which the caller holds admitted, one table is enough and
     // the result stays known under its ID. With `source`, APPLY GROUP commits
@@ -689,11 +705,18 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
+    // CREATE, ALTER or DROP TABLE from the log of a replication group. Changes
+    // nothing where a restart finds the change done.
+    void ApplyReplicatedDefinition(const DefinitionEntry& entry);
     [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
         std::uint64_t revision);
     // With `replicated`, std::nullopt when the follower is not below it.
+    // `decide` runs on the closed table of a replication group's leader and
+    // returns the bound and the revision that the log committed.
+    using CompactionDecision = std::function<std::pair<std::uint64_t, std::uint64_t>(ChunkStore& store,
+        std::uint64_t completed)>;
     std::optional<std::uint64_t> CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
-        std::optional<std::uint64_t> replicated);
+        std::optional<std::uint64_t> replicated, const CompactionDecision& decide = {});
     std::mutex txn_group_mutex_;
     std::condition_variable_any txn_group_changed_;
     bool txn_group_busy_ = false;
@@ -763,6 +786,11 @@ class TableCatalog {
     // under exclusive admission. A failure before that leaves the member
     // serving. A later one fences statements until a restart recovers the cut.
     void CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users);
+    // The same two phases for a complete directory from the elected leader,
+    // while this member takes part in the election.
+    void InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
+        const std::function<void(const ReplicationTree&, const std::map<std::string, StoreId, std::less<>>&)>& stage,
+        UserRegistry& users);
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -784,7 +812,9 @@ class TableCatalog {
     // `cancelled` ends the wait for a running feature activation or backup.
     void RecoverTable(std::string_view name, std::stop_token cancelled = {});
     // Drops collected deletion identities older than before and reopens the table.
-    [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before);
+    // `leader_term` is the caller's term in a group with synchronous writes.
+    [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before,
+        std::uint64_t leader_term = 0U);
 
     // Each is crash-atomic: after a crash the table exists completely, with
     // the old or the new options, or not at all. Throws TableExistsError,
@@ -962,8 +992,12 @@ class TableCatalog {
     [[nodiscard]] std::filesystem::path DroppedDir() const;
     void OpenDataDirManifest();
     std::unique_ptr<ReplicationGroup> replication_group_{};
-    // Raises the data directory's version floor (chunkdb.manifest) durably.
+    // Raises the data directory's version floor (chunkdb.manifest) durably,
+    // under operations_mutex_ or at startup.
     void RaiseVersionFloor(std::uint64_t floor);
+    // Both need exclusive publication and table admission, or startup.
+    void CloseReplicatedTables();
+    void SetReplicatedInventory(std::shared_ptr<const ReplicationGenesis> inventory);
     // Records the version floor as the name floor of the ordinary table in `dir`
     // (ChunkStore::ReportedVersion) durably, when it is higher, before the
     // table takes a name another table may have held. On failure, uncertain
@@ -1105,7 +1139,11 @@ class TableCatalog {
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
     std::unique_ptr<ProcessLock> replication_serving_lease_;
+    // The managed directory is verified and settled. Makes the mode durable.
+    void EnableSynchronousWrites();
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
+    // Tables change only by applying the replication log.
+    bool managed_writes_ = false;
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
     // Topology operations otherwise retain their existing admission order.

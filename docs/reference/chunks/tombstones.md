@@ -10,6 +10,7 @@ A scan reports current identities rather than every intervening change. Use [WAT
 `COMPACT TOMBSTONES table BEFORE n` requires ADMIN on the table. It is unavailable inside transactions, on followers and on read-only servers.
 It forgets retained tombstones through revision `min(n - 1, completed_revision)` and returns the retained-deletion floor. `BEFORE 0` and `BEFORE 1` change nothing.
 Forgetting a tombstone removes its version token and permanently raises the deletion floor.
+In a group with [synchronous writes](../server/replication-group.md#take-writes-with-a-quorum) run it on the leader, which compacts the table on every member. There an empty chunk becomes a tombstone when the leader collects it, usually within a minute.
 
 SCAN CHUNKS with SINCE below that floor returns `RESYNC_REQUIRED reason=history_lost` with `floor`, `epoch` and, when known, `current`.
 

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <vector>
 
 #include "populated_index_format.hpp"
@@ -168,6 +169,9 @@ class ChunkCoordinateIndex {
     [[nodiscard]] std::uint64_t populated_count() const;
     // True if this call installed a new deletion boundary.
     bool PublishTombstone(const ChunkIndexRecord& record);
+    // Several with one sync for each coordinate log and one inventory, all or
+    // none. The number of new boundaries.
+    std::size_t PublishTombstones(std::span<const ChunkIndexRecord> records);
     [[nodiscard]] StoreCoordinateStats stats() const;
     [[nodiscard]] std::uint64_t present_blocks() const noexcept { return present_blocks_.load(std::memory_order_relaxed); }
     // A transaction calls this once after publishing all its members.
@@ -177,6 +181,8 @@ class ChunkCoordinateIndex {
     void PublishCheckpointCount(ChunkCoordinateNode& node, const ChunkIndexRecord& record);
     // After the tombstone and its replication event have been published.
     void RemoveCheckpointCount(const ChunkCoord& coord, ChunkCoordinateNode* node);
+    // Syncs each directory once.
+    void RemoveCheckpointCounts(std::span<const ChunkIndexRecord> records);
     void Compact(std::uint64_t before, std::uint64_t completed_frontier);
 
   private:
@@ -210,8 +216,10 @@ class ChunkCoordinateIndex {
     void PublishPresentBlockDelta(std::int64_t delta) noexcept;
     void PublishReservation(CoordinateReservation& reservation, bool populated, std::uint64_t revision,
         std::size_t before, std::size_t after, CoordinateStatsDelta* transaction_delta) noexcept;
-    // Requires publication_mutex_.
-    void AppendRecord(const ChunkIndexRecord& record);
+    // Checks the record against what the index holds. Null if the boundary is
+    // there already. Requires publication_mutex_, as the next one does.
+    [[nodiscard]] ChunkCoordinateNode* PrepareTombstone(const ChunkIndexRecord& record);
+    void AppendRecords(std::span<const ChunkIndexRecord* const> records);
     void PublishInventory(const IndexInventoryHeader& header, std::span<const IndexInventoryEntry> entries);
     void AdmitLog(const Shard& shard, const std::filesystem::path& path, std::uint64_t cut);
     [[nodiscard]] std::filesystem::path LogPath(const LargeChunkCoord& coord) const;

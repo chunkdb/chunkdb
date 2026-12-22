@@ -26,6 +26,7 @@ struct DataDirManifest;
 struct DirectoryLogEntry;
 class ReplicationDirectoryLog;
 class ReplicationElection;
+class ReplicationWrites;
 struct ElectionRequest;
 struct ReplicationLogFetchView;
 struct ReplicationTransfer;
@@ -56,6 +57,9 @@ struct ReplicationTermVote {
     std::uint64_t term = 0U;
     std::string voted_for{};
     bool participating = false;
+    // Synchronous writes changed the tables, so the genesis inventory no
+    // longer describes them. Set once, for good.
+    bool synchronous = false;
     friend bool operator==(const ReplicationTermVote&, const ReplicationTermVote&) = default;
 };
 
@@ -123,6 +127,10 @@ class ReplicationGroup {
     std::shared_ptr<const ReplicationLogFetchView> fetch_view;
     std::optional<std::uint64_t> term;
     std::shared_ptr<ReplicationElection> election{};
+    // Describes the live tables for transfer. Replaced with them.
+    std::shared_ptr<const ReplicationGenesis> inventory{};
+    // Set for a directory with synchronous writes.
+    std::shared_ptr<ReplicationWrites> writes{};
 
     // A session holds the ticket for the lifetime of the peer connection.
     enum class Admission { kAccepted, kMismatch, kDuplicate };
@@ -134,10 +142,15 @@ class ReplicationGroup {
     [[nodiscard]] std::string FetchLog(std::uint64_t log_term, std::uint64_t index, std::uint64_t offset) const;
     [[nodiscard]] std::string FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
         std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const;
+    // One piece of the live table tree, by its digest in hex: its records, or
+    // the contents from the file that the record at `record` names.
+    [[nodiscard]] std::string FetchTree(const std::filesystem::path& root, std::string_view digest,
+        std::optional<std::uint64_t> record, std::uint64_t offset, std::uint64_t limit) const;
 
   private:
     mutable std::mutex mutex_;
     mutable std::vector<std::weak_ptr<const ReplicationVoter>> live_;
+    mutable std::weak_ptr<const ReplicationSnapshotStream> snapshot_;
 #ifdef CHUNKDB_FAILPOINTS
     mutable std::atomic<bool> fail_fetch_entry_bound_{false};
     mutable std::atomic<bool> fail_fetch_first_entry_byte_bound_{false};
@@ -150,8 +163,10 @@ enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
 // Returns the session term from the very same snapshot as the greeting.
 std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
 // The control statement for one election request, and its execution by the peer.
-[[nodiscard]] std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request);
+// A member with synchronous writes sends its entries as one parameter.
+[[nodiscard]] std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request,
+    std::optional<std::vector<std::uint8_t>>* parameter = nullptr);
 [[nodiscard]] std::string HandleReplicationRpc(ReplicationElection& election, std::string_view member,
-    const cql::ReplicationRpc& rpc);
+    const cql::ReplicationRpc& rpc, std::span<const std::optional<std::string>> parameters = {});
 
 }  // namespace chunkdb

@@ -6,7 +6,7 @@ Start a connection with [HELLO 3](protocol/transport-and-greeting.md). Send one 
 
 Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-table revisions. SHOW STATUS includes the latest committed group ID. A pending group requires a writer restart for [recovery](reference/tables/recovery.md).
 
-For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, elections, membership changes and bounded fetches of committed log entries and snapshots.
+For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, elections, membership changes and bounded fetches of committed log entries, snapshots and tables. It also lists the [replies to synchronous writes](protocol/replication-group.md#synchronous-writes).
 
 See [Users and rights](USERS.md) for access, [compatibility](COMPATIBILITY.md#protocol) for extension rules and [unknown column types](COMPATIBILITY.md#unknown-column-types), and [write acknowledgements](durability/write-acknowledgements.md) for durability.
 

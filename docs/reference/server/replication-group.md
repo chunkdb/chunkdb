@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed members serve reads from a durable directory cut. Before election admission they can fetch committed catalog and table changes at startup and continue catching up while running. With elections they choose a leader and change voting membership. Application writes remain fenced on every member: a member answers statements as a read-only server does, so BEGIN, WATCH, FLUSH WAL and BACKUP are refused too. To replicate tables that take writes, [operate a follower table](../../REPLICATION.md).
+Managed members serve reads from a durable directory cut. Before election admission they can fetch committed catalog and table changes at startup and continue catching up while running. With elections they choose a leader and change voting membership. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH and FLUSH WAL are refused too. BACKUP is refused in both cases. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
 
 ## Bootstrap a group
 
@@ -57,23 +57,23 @@ chunkdb_server --data-dir /srv/chunkdb/member-b \
 
 The receiver finishes local recovery first. It fetches a committed suffix when the source retains the receiver's position. If the source has compacted past it, the receiver requests a snapshot on the same authenticated connection. The receiver checks the group, roster, genesis, term, checksums, catalog epoch and table identities before replacing data. It keeps its own member ID and opens reads only after the resulting cut and user registry are durable.
 
-Allow space for a second copy of the tables, inventory, log and metadata on the same filesystem. The encoded table tree is limited to 64 MiB. A table entry, including its complete table tree and catalog records, must also fit the 64 MiB directory log. This mode requires the same table names and epochs on both members.
+Allow space for a second copy of the tables, inventory, log and metadata on the same filesystem. The receiver refuses a transfer that does not fit in the free space. Table size has no other fixed limit. The members can have different tables. The receiver creates, drops, renames and replaces its tables to match the source.
 
-Each transfer has a 30-second deadline. Use `--replication-catch-up-timeout-ms` to allow more time for DNS, TCP, TLS, SCRAM, rate limits and all fragments. Snapshot staging must leave time for the final peer check before the install decision.
+The connection and the log have a 30-second deadline. Use `--replication-catch-up-timeout-ms` to allow more time for DNS, TCP, TLS, SCRAM and rate limits. Each piece of the tables, at most 1 MiB, gets this time anew. If a transfer is interrupted, start the receiver with the same flags. It keeps the pieces it has and fetches the rest.
 
 ## Keep a running member caught up
 
 Add `--replication-catch-up-interval-ms 1000` to the command above to start another fetch one second after each completed round. Without this flag the server catches up only at startup. Each round follows a finite committed cut so the source can keep advancing. Reads continue at the old cut during transfer and staging and wait during publication. Compare `commit_index` in `SHOW REPLICATION GROUP` on both members to monitor lag. The term pin and source selection apply to this process only.
 
-If the source is unavailable, reports another term, conflicts with the local prefix or sends invalid data, the member logs the error, keeps serving its current cut and tries again. The pause doubles after each failed round, up to one minute or the configured interval if that is longer. Check the source's identity and `commit_term`, certificate, credentials and available space. Restart the member to change the source or term, and never lower a term pin to bypass a refusal. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
+If the source changes its tables during a transfer, the round continues with the new tables and keeps matching files. If the source is unavailable, reports another term, conflicts with the local prefix or sends invalid data, the member logs the error, keeps serving its current cut and tries again. The pause doubles after each failed round, up to one minute or the configured interval if that is longer. Check the source's identity and `commit_term`, certificate, credentials and available space. Restart the member to change the source or term, and never lower a term pin to bypass a refusal. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
 
 ## Recover an interrupted transfer
 
-Keep the data directory intact, including `chunkdb.replication.install` and `.chunkdb.lock/replication.stage`. Restart the same member with its usual TLS and SCRAM settings. Omit the catch-up flags to recover the last local decision without contacting a peer. Startup discards uncommitted staging, finishes any guarded installation and replays committed entries before serving. Use `chunkdb_verify --data-dir /srv/chunkdb/member-b` on a stopped member to check the evidence. If it reports `replication_install_invalid`, preserve the files and investigate the damage. Removing the guard or copying another member's log can destroy the information needed to recover. [Managed directory log durability](../../durability/replication-group.md)
+Keep the data directory intact, including `chunkdb.replication.install`, `.chunkdb.lock/replication.stage` and `.chunkdb.lock/replication.trees`. Restart the same member with its usual TLS and SCRAM settings. Omit the catch-up flags to recover the last local decision without contacting a peer. Startup discards uncommitted staging, finishes any guarded installation and replays committed entries before serving. Use `chunkdb_verify --data-dir /srv/chunkdb/member-b` on a stopped member to check the evidence. If it reports `replication_install_invalid`, preserve the files and investigate the damage. Removing the guard or copying another member's log can destroy the information needed to recover. [Managed directory log durability](../../durability/replication-group.md)
 
 ## Elect a leader and change voters
 
-Start every voter and learner at its registered endpoint. Use the same settled catalog cut on each member. Complete any pinned catch-up first. Supply each member's own peer password and the CA that verifies the roster endpoints.
+Start every voter and learner at its registered endpoint. Use the same settled catalog cut on each voter. Complete any pinned catch-up of the voters first. A learner can start from an older cut, down to the sealed genesis. Supply each member's own peer password and the CA that verifies the roster endpoints.
 
 ```sh
 chunkdb_server --data-dir /srv/chunkdb/member-a \
@@ -82,7 +82,11 @@ chunkdb_server --data-dir /srv/chunkdb/member-a \
   --replication-peer-ca-file ./group-ca.pem
 ```
 
-Election admission persists membership version 4 and disables pinned catch-up permanently for that directory. Keep the election flags on restart. Omitting them opens a fenced reader. Never restore an older copy of a voting directory or start two processes with the same identity. Keep each endpoint routed to one member. Members need bidirectional peer connectivity. The leader restores a member that has fallen behind its compacted log without operator action. This covers the membership log only. A member whose catalog cut differs from the group cannot take part, and a participating source does not serve pinned catch-up. Bring every member to the same cut before you turn elections on.
+Election admission persists membership version 4 and disables pinned catch-up permanently for that directory. Keep the election flags on restart. Omitting them opens a fenced reader. Never restore an older copy of a voting directory or start two processes with the same identity. Keep each endpoint routed to one member. Members need bidirectional peer connectivity. The leader restores a member that has fallen behind its compacted log without operator action. A voter whose catalog cut differs from the group cannot take part, and a participating source does not serve pinned catch-up. Bring every voter to the same cut before you turn elections on.
+
+A learner with an older cut gets the leader's users, catalog and tables while elections run. It serves its old cut during the transfer. Allow space for a second copy of the tables. If the transfer fails, the server logs the error and tries again after a pause of one second, which doubles up to one minute. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
+
+To replace a voter whose disk is lost, keep its identity out of service. Provision spare learner identities at bootstrap, because the roster cannot grow later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
 
 Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, add a caught-up bootstrap learner or remove a voter. For example, with learner `d` provisioned and running, issue each change separately and wait for `OK` before the next.
 
@@ -92,6 +96,26 @@ ALTER REPLICATION GROUP REMOVE MEMBER 'c'
 ```
 
 Keep majorities of both rosters reachable during the transition. Removing a leader causes it to step down and can leave the result unknown to that session. Check the committed roster on the new leader. Retire a removed identity permanently. Editing the bootstrap file cannot grant voting rights or introduce an unprovisioned identity.
+
+## Take writes with a quorum
+
+Create the indexes, users and grants before bootstrapping the group, and drop feed slots. Later changes to them are refused, and so are renames. Grant rights on `*` or a [prefix](../users/rights.md) for tables that you create later. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
+
+```sh
+chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-password-file ./peer-password --replication-sync-writes on
+```
+
+The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. A group has no online backup and no way back to standalone tables, so take a [backup](backup-and-restore.md) of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
+
+Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
+
+Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away.
+
+A member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps shows `needs_snapshot` in the leader's `progress`. It then takes a copy of the leader's directory by itself. Leave space for a second copy of the tables on both servers. The member serves its old cut during the transfer, closes its tables to switch, and follows the log again. A retention bound above the volume of writes during one such transfer avoids a second round.
+
+`COMPACT TOMBSTONES` and changes of a table close that table on every member, one after another. Other tables go on. A second statement of this kind waits for the first one up to `--replication-quorum-timeout-ms` and then gets `no_quorum`.
+
+A member whose disk is slower than the writes holds up the group if the majority needs it. Watch `applied_index` and `applied_durable_index` against `commit_index`.
 
 ## Inspect membership
 

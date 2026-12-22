@@ -118,6 +118,26 @@ bool TryParseVersionClockRecord(
     return true;
 }
 
+namespace {
+constexpr std::array<std::uint8_t, 4> kTablePositionMagic = {'C', 'K', 'P', 'O'};
+}  // namespace
+
+std::vector<std::uint8_t> SerializeTablePosition(std::uint64_t revision) {
+    std::vector<std::uint8_t> bytes(kTablePositionMagic.begin(), kTablePositionMagic.end());
+    WriteLe64(bytes, revision);
+    WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
+    return bytes;
+}
+
+std::uint64_t ParseTablePosition(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() != kTablePositionRecordSize ||
+        !std::equal(kTablePositionMagic.begin(), kTablePositionMagic.end(), bytes.begin()) ||
+        ReadLe32(bytes, 12U) != Crc32(bytes.data(), 12U) ||
+        ReadLe64(bytes, 4U) == std::numeric_limits<std::uint64_t>::max())
+        throw std::runtime_error("expected a checked CKPO/u64/CRC32 record");
+    return ReadLe64(bytes, 4U);
+}
+
 std::optional<std::uint64_t> ReadFeedRecoveryCeiling(const std::filesystem::path& data_dir) {
     const auto path = data_dir / kFeedRecoveryFileName;
     const auto bytes = ReadOptionalRegularFile(path, kVersionClockRecordSize, "live watch recovery record");
@@ -387,7 +407,7 @@ std::uint64_t ChunkStore::FeedStartClock(std::uint64_t clock) const noexcept {
 }
 
 bool ChunkStore::CanExposeRelaxedFeedRevisions() const noexcept {
-    return access_mode_ == AccessMode::kReadWrite && !allow_multiple_processes_ && !follower() &&
+    return access_mode_ == AccessMode::kReadWrite && !allow_multiple_processes_ && !RevisionsFromLog() &&
         durability_mode_ == DurabilityMode::kRelaxed;
 }
 
@@ -396,7 +416,7 @@ void ChunkStore::InitializeFeedRecoveryCut(
     // This session's clean close erases the odd record, so save the cut even
     // if this session itself cannot serve a watch: a multi-process writer, or
     // a synced override of a table whose stored mode is relaxed.
-    if (access_mode_ != AccessMode::kReadWrite || follower() ||
+    if (access_mode_ != AccessMode::kReadWrite || RevisionsFromLog() ||
         (durability_mode_ != DurabilityMode::kRelaxed && !table_relaxed)) return;
     // An untouched restore records exactly fork + 1. Its published image
     // proves continuity at the fork, and any new reservation would already
@@ -435,6 +455,7 @@ void ChunkStore::PreserveFeedRecoveryCutBeforeModeChange(DurabilityMode next) {
 }
 
 void ChunkStore::PassFeedRecoveryCut() {
+    if (RevisionsFromLog()) return;
     const auto clock = version_clock_.load(std::memory_order_seq_cst);
     if (clock > feed_recovery_ceiling_ || clock > kLastVersionReservationStart) return;
     (void)NextChunkVersion();
@@ -659,6 +680,7 @@ void ChunkStore::ReserveReplicatedRevision(std::uint64_t revision) {
 
 std::uint64_t ChunkStore::NextChunkVersion(FeedWriteGuard* writer) {
     if (follower_base_) throw std::invalid_argument("a follower takes its revisions only through APPLY");
+    if (managed_) throw std::logic_error("a managed table takes its revisions from the replication log");
     if (access_mode_ == AccessMode::kReadOnly) {
         return NewChunkVersionToken();
     }
@@ -773,16 +795,40 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
 }
 
 void ChunkStore::StartFollowerClock() {
-    if (!follower_base_ || access_mode_ == AccessMode::kReadOnly) return;
+    if (!RevisionsFromLog() || access_mode_ == AccessMode::kReadOnly) return;
+    // The persisted ceiling is above every token this table ever reported.
+    managed_clock_floor_ = std::max(version_clock_.load(std::memory_order_relaxed),
+        OpeningVersionFloor(initial_version_floor_, name_floor_));
     // A follower takes its versions from the primary: its revision is the
     // highest one its data holds (every applied commit, collection and
     // compaction left one in the coordinate index) or its base. Progress
     // applied before the start is not kept. The clock may start below its
     // persisted ceiling, which only bounds tokens; the directory's version
     // floor does not apply.
-    const std::uint64_t position = std::max(*follower_base_, coordinate_index_->maximum_recovered_revision());
+    std::uint64_t position = std::max(follower_base_.value_or(0U), coordinate_index_->maximum_recovered_revision());
+    if (managed_) {
+        // No source sends its last collection, compaction or change of the
+        // table again, so this member keeps that revision itself.
+        const auto path = data_dir_ / kTablePositionFileName;
+        try {
+            if (const auto bytes = ReadOptionalRegularFile(path, kTablePositionRecordSize, "table position"))
+                position = std::max(position, ParseTablePosition(*bytes));
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("table position " + path.string() + ": " + error.what());
+        }
+        managed_position_.store(position, std::memory_order_relaxed);
+        persisted_position_ = position;
+    }
     ReserveReplicatedRevision(position);
     version_clock_.store(position + 1U, std::memory_order_seq_cst);
+}
+
+void ChunkStore::PersistManagedPosition() {
+    const auto position = managed_position_.load(std::memory_order_acquire);
+    if (position <= persisted_position_) return;
+    const ScopedDurabilitySync sync(durability_sync_state_.get());
+    AtomicWrite(data_dir_ / kTablePositionFileName, SerializeTablePosition(position), true, true, nullptr, nullptr, false);
+    persisted_position_ = position;
 }
 
 std::uint64_t ChunkStore::ChunkCommitTimeForTests(std::int64_t chunk_x, std::int64_t chunk_y) {

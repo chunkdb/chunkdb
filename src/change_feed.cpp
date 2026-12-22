@@ -494,8 +494,8 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
         if (replicate && blocks.version < geometry_->layout().schema().version)
             throw std::logic_error("replication feed schema version went backwards");
         const auto first = replicate ? geometry_->layout().schema().version + 1U : blocks.version;
-        if (store.follower() && first != blocks.version)
-            throw std::logic_error("a follower feed cannot cover several schema versions in one reopen");
+        if (store.RevisionsFromLog() && first != blocks.version)
+            throw std::logic_error("a replicated table's feed cannot cover several schema versions in one reopen");
         for (auto version = first; version <= blocks.version; ++version) {
             const bool current = version == blocks.version;
             const auto historical_blocks = current ? std::optional<TableSchema>{} : SchemaAtVersion(blocks, version);
@@ -505,8 +505,9 @@ void ChangeFeed::ResumeImpl(ChunkStore& store, bool ordinary) {
             auto schema = std::make_shared<LiveFeedEntry>();
             schema->kind = FeedEntry::Kind::kSchema;
             // Reserve its revision before serving any lease of the reopened store.
-            // APPLY stored the source revision of the one version it added.
-            schema->position = {epoch_, store.follower() ? clock - 1U : store.NextChunkVersion()};
+            // APPLY and the replication log gave the one version they added
+            // its revision, and the store is at it.
+            schema->position = {epoch_, store.RevisionsFromLog() ? clock - 1U : store.NextChunkVersion()};
             schema->schema_version = version;
             schema->columns = block_schema.columns;
             schema->chunk_columns = chunk_schema.columns;
@@ -622,7 +623,7 @@ void ChangeFeed::EnableReplication(ChunkStore& store) {
     // locally. A recovering primary already requires a rebuild from the cut,
     // which also works when its clock cannot issue another revision.
     const auto clock = store.version_clock_.load(std::memory_order_seq_cst);
-    const auto start = store.follower() || clock <= store.feed_recovery_ceiling_ ? clock - 1U :
+    const auto start = store.RevisionsFromLog() || clock <= store.feed_recovery_ceiling_ ? clock - 1U :
         empty ? store.FeedStartClock(clock) - 1U : store.NextChunkVersion();
     std::lock_guard lock(mutex_);
     replication_started_empty_ = empty;
