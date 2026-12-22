@@ -171,7 +171,7 @@ class ReplicationElection {
     // confirming the final cut. A lost term leaves a staged outcome unknown.
     [[nodiscard]] std::string_view Result(const MembershipProposal& proposal, bool wait);
 
-    // Synchronous writes (docs/design/FAILOVER.md). The mode is durable, so
+    // Synchronous writes (docs/design/SYNCHRONOUS_WRITES.md). The mode is durable, so
     // it never changes while a directory is open.
     [[nodiscard]] bool synchronous() const noexcept;
     // Why an application write is refused now, or nothing.

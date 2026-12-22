@@ -1,11 +1,10 @@
 # Checked commit group records
 
-This layout implements the pure record admission required by [#136](https://github.com/chunkdb/chunkdb/issues/136) and the [commit group contract](COMMIT_GROUPS.md).
-It publishes no files and grants no recovery, durability or feature activation by itself.
-Cross-table COMMIT and commits with a request ID store a CKGR decision in a [synced directory slot](../storage-format/transaction-intents.md#cross-table-decisions), and [retained request IDs](../storage-format/request-ids.md) are CKGR decisions without members. The retained journal owner stays INACTIVE.
+The server stores the CKGR decision below in its [synced directory slot](../storage-format/transaction-intents.md#cross-table-decisions), and [retained request IDs](../storage-format/request-ids.md) are CKGR decisions without members. It does not write the receipts, seals, journal header and inventories, which belong to the [retained journal](COMMIT_GROUPS.md#the-retained-journal) with an INACTIVE owner.
+
 All integers are little-endian, signed coordinates use their two's-complement bits, and identities contain 16 bytes.
 Every reserved byte is zero and every codec requires the exact complete extent.
-Unsupported tags and record kinds are refused without a legacy interpretation.
+Unsupported tags and record kinds are refused.
 
 ## Record envelope
 
@@ -137,11 +136,3 @@ Entries are unique and ordered by unsigned principal bytes and then unsigned ID 
 The owner additionally binds each entry to the exact admitted decision or seal, matching directory, group, principal, ID, fingerprint and creation time.
 Only admitted live entries and newer decision incarnations reconstruct lookup state; neither an expired seal nor a rolled-back newer incarnation restores an older binding.
 The owner enforces its configured retention and byte budgets before publishing this snapshot, separately charging in-flight reservations.
-
-## Validation boundaries
-
-Pure tests cover exact golden bytes, both dimensions, changed and observed members, empty ID and tag presence, result-only outcomes, all truncation cuts, overflowed counts, reserved bytes, checksums, context mismatches and noncanonical ordering.
-An oversized checksum-correct header on a sparse file is refused under an allocation guard before a complete-record buffer can be requested.
-Bindings are tested with distinct valid records of equal extent so checksum recomputation cannot hide a context or SHA failure.
-Journal and ID-inventory tests distinguish certified byte preservation from member durability and reject a cursor between records.
-Filesystem publication, complete group recovery, seal reference cuts, retained-ID retirement and cancellation remain coordinator responsibilities under the parent contract.

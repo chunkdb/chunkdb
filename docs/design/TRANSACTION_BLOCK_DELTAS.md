@@ -1,6 +1,6 @@
 # Transaction block observations and deltas
 
-This document describes the row ownership and rebasing primitives of [#136](https://github.com/chunkdb/chunkdb/issues/136).
+The server uses these primitives for every block read and write inside a transaction.
 [Transaction snapshots and commits](TRANSACTIONS_DESIGN.md) describes how COMMIT validates block observations across tables and rebases deltas in each written table.
 
 ## Owned rows and snapshots
@@ -17,7 +17,6 @@ It selects history or current state under the existing chunk-to-history lock ord
 The history mutex remains innermost, and row capture performs no table admission, chunk load or callback acquiring another storage lock while holding it.
 An optional memory resource must provide allocation-only, non-reentrant operations that never enter storage or acquire a storage lock during capture or deallocation.
 This preserves snapshot expiration and eviction fences without copying a chunk or first allocating a larger current row that the historical row replaces.
-The existing typed block read APIs and ordinary write paths remain unchanged.
 
 ## Sparse private state and accounting
 
@@ -34,8 +33,7 @@ The budget borrows the transaction's private byte count and the engine's global 
 The same resource reaches every nested cell and value container, including failed or still-staged records.
 Move assignment between rows, cells, snapshots or variable plans with different resources refuses before transferring any bytes, flags or charges; explicit cloning selects a new resource instead.
 Compound journal and rebase-plan owners support move construction but delete assignment, so partial allocator migration cannot publish through a wrapper.
-Session integration must destroy or clear these allocated records before the existing transaction byte-counter teardown, so a charge is returned once.
-No new process-wide quota or counter is introduced.
+The session destroys or clears these allocated records before the existing transaction byte-counter teardown, so a charge is returned once.
 
 A statement prepares its row, delta and map node privately and publishes through equal-resource node transfer or nonthrowing swaps after admission.
 Failure preserves the old preimage, private delta, promotion markers and byte counts.
@@ -62,13 +60,3 @@ A failed promotion leaves the sparse journal unchanged, and later block statemen
 The session records promoted dependencies in the whole-chunk read and write sets. They require exact whole-revision validation even when a later state has equal row values.
 Promoted variable sections use the transaction allocation account for both encoded bytes and the offset vector. Shrinking the logical section keeps any remaining buffer capacity charged until it is freed or published.
 The journal preserves first-write intent across a later deletion of the same block. An empty result can therefore initialize a never-written chunk with the same metadata and variable-byte admission as a present first row.
-
-## Failure checks
-
-Tests cover disjoint rows, changed rows, restored-value ABA, repeated writes, read-only observations, deletes, NULL versus empty values, raw NaN and signed-zero bits, and metadata preservation.
-They cover late conflicts across multiple chunks without storage mutation, promotion failure and whole-revision conflicts.
-Allocation controls and exact quota boundaries exercise both private and shared counters, map nodes and failed prepared edits.
-Large fixed-payload fixtures bound row capture and sparse private allocation independently of the chunk size, including history selection after a larger concurrent row.
-Wide current variable sections with tiny row deltas retain unchanged storage and expose unavailable physical staging admission instead of bypassing the byte budget.
-The existing history expiration checks remain in force; new row fixtures directly cover evicted, ended and foreign snapshot refusal without publishing private state, and both coordinate dimensions use the same row primitives.
-Each targeted guard has an isolated omission control that must fail its corresponding regression.

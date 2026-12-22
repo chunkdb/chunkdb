@@ -36,9 +36,9 @@ OK
 
 ## Back up and restore
 
-With BACKUP or MANAGES USERS, run `BACKUP TO 'snapshot'` to copy the catalog and data into `snapshot` under the server's `--backup-dir`. The destination must be absent or empty. Use a safe relative path outside the live data directory. Each table has its own recorded revision at a common backup cut. The server pauses table admission for a multi-table capture, then writes can continue while files are linked and copied. Both backup forms need a writable server with exclusive access to its data directory.
+With BACKUP or MANAGES USERS, run `BACKUP TO 'snapshot'` to copy the catalog and data into `snapshot` under the server's `--backup-dir`. The destination must be absent or empty. Use a safe relative path outside the live data directory. Each table has its own recorded revision at a common backup cut. The server pauses table admission for a multi-table capture, then writes can continue while files are linked and copied. Both backup forms need a writable server.
 
-`BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or, with a CLI that has the stream command, `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. A protocol client must validate the container and receive the empty terminator before publishing the file. Sync the saved file and its parent directory for local crash durability. See [backup stream framing](protocol/backup-stream.md#backup-stream).
+`BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. See [Download a backup](BACKUP.md#download-a-backup).
 
 Verify and restore a directory backup offline, into an absent or empty destination outside the source. Stop any writer that uses the destination. A full restore retains users, grants and completed migrations, and gives the tables new epochs. For a stream backup, pass the saved `snapshot.ckst` in place of the source directory. Allow space for unpacking and restoring the stream.
 
@@ -48,14 +48,14 @@ chunkdb_verify --data-dir ./backups/snapshot
 chunkdb_restore ./backups/snapshot ./restored
 ```
 
-For a running server, restore a backed-up table under an unused name. RESTORE TABLE uses a directory backup under `--backup-dir`. The backed-up table needs `table_lineage` and options allowed by the server. Check the [destination's feature requirements](BACKUP.md#4-restore-one-table-into-a-running-server). RESTORE TABLE needs MANAGES USERS, ADMIN on `*`, or BACKUP plus ADMIN on the destination. SWAP needs ADMIN on both tables. Run the swap after checking the restored table. It exchanges the names while grants stay with the names, and keeps the replaced data under `world_restored`.
+For a running server, restore a backed-up table under an unused name. RESTORE TABLE uses a directory backup under `--backup-dir`. The backed-up table needs `table_lineage` and options allowed by the server. Check the [destination's feature requirements](backup/one-table.md#into-a-running-server). RESTORE TABLE needs MANAGES USERS, ADMIN on `*`, or BACKUP plus ADMIN on the destination. SWAP needs ADMIN on both tables. Run the swap after checking the restored table. It exchanges the names while grants stay with the names, and keeps the replaced data under `world_restored`.
 
 ```cql
 RESTORE TABLE world FROM 'snapshot' AS world_restored
 SWAP TABLES world, world_restored
 ```
 
-To rename a table without replacing another one, run `ALTER TABLE world RENAME TO world_live` with ADMIN on both names. Exact grants move with the table. Prefix and wildcard grants continue matching names. Read fresh chunk versions after restore, swap or rename before conditional writes. If backup publication is uncertain, verify the destination before using it. If online restore fences its new name, check DESCRIBE before retrying. See [Backup and restore](BACKUP.md) for path rules, lineage, offline table and area restore, and handling damaged files.
+To rename a table without replacing another one, run `ALTER TABLE world RENAME TO world_live` with ADMIN on both names. Exact grants move with the table. Prefix and wildcard grants continue matching names. Read fresh chunk versions after restore, swap or rename before conditional writes. If backup publication is uncertain, verify the destination before using it. If online restore fences its new name, check DESCRIBE before retrying. See [Backup and restore](BACKUP.md) for path rules, lineage, offline table and area restore, and [point-in-time restore](backup/point-in-time.md) from the WAL archive.
 
 ## Apply schema and grant migrations
 
@@ -81,7 +81,7 @@ skipped
 
 ## Check status and size budgets
 
-Use SHOW STATUS for feature masks and table health, SHOW METRICS for counters and gauges, and SHOW CONNECTIONS for active requests. Its `progress` field reports files and bytes during BACKUP STREAM transfer and from RESTORE TABLE copying through publication. CHECK TABLE reports chunks checked and CREATE INDEX reports chunks processed. For BACKUP TO, `progress` is null. MONITOR can read these listings across the server. Run [chunkdb_exporter](EXPORTER.md) for an HTTP metrics endpoint.
+Use [SHOW STATUS](reference/tables/show-status.md) for features, table health and WAL archiving, SHOW METRICS for counters and gauges, and SHOW CONNECTIONS for active requests. Its `progress` field reports files and bytes during BACKUP STREAM transfer and from RESTORE TABLE copying through publication. CHECK TABLE reports chunks checked and CREATE INDEX reports chunks processed. For BACKUP TO, `progress` is null. MONITOR can read these listings across the server. If you archive the WAL, watch `archive.error`, `archive.last_seal_ms` and `archive.staged_bytes` in SHOW STATUS. Run [chunkdb_exporter](EXPORTER.md) for an HTTP metrics endpoint.
 
 | Resource | Settings and what to watch for |
 | --- | --- |
@@ -99,4 +99,4 @@ Run SHOW STATUS and `DESCRIBE world` to find the affected table and reason. Moni
 
 For an uncertain SWAP or a RENAME without grant changes, inspect and recover any fenced names or restart the writer. If a failed RENAME or DROP leaves grant recovery pending, restart the writer before retrying or reusing either name. Recovery follows the directory move and applies the matching grants. After a failed RENAME, check both names with DESCRIBE once recovery completes. Pending migration and feature-activation decisions also need a writer restart.
 
-For missing or damaged artifacts, use [chunkdb_verify](BACKUP.md#2-verify-and-restore) and restore from a verified copy. CHECK TABLE can list damaged chunks on a serving table with table ADMIN or MONITOR. If you need to salvage unaffected chunks, `BACKUP TO 'salvage' SKIP DAMAGED` records which chunks it excludes.
+For missing or damaged artifacts, use [chunkdb_verify](BACKUP.md#2-verify-and-restore) and restore from a verified copy. CHECK TABLE lists damaged chunks on a serving table with table ADMIN or MONITOR. See [Repair damaged chunks](backup/damaged-chunks.md) to back up the unaffected chunks and set a damaged one aside.

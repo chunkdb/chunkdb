@@ -14,7 +14,6 @@ OK
 
 A successful barrier protects its state through later checkpoints. Changing a table's durability mode flushes pending WAL batches before reopening it. Clean shutdown attempts barrier work on writable tables and logs failures. A barrier after restart cannot recover writes already lost in a crash. A successful slot TAKEOVER durably saves the previous watch's accepted ACK and closes its connection before replying.
 
-For a standalone writer with a shared durability log, a native WAL barrier supplies the durability proof that maintenance records before retiring a segment. Explicit `FLUSH WAL` completes independently of physical segment deletion.
 
 On a fenced table, orderly close, including RECOVER TABLE, attempts to append pending relaxed batches whose WALs can still accept them. It leaves unresolved WALs to recovery. If a batch is still pending after the final drain, the table leaves the snapshot generation open and reports the failure to a replacement writer during a reopen. A successful FLUSH WAL reply confirms that the barrier completed.
 

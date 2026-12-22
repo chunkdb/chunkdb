@@ -12,13 +12,13 @@
 
 `term` is the persisted local term. It can be ahead of `commit_term`, which identifies the last committed log entry. Members with learners or election state also include `learners` and `incoming_voters` in the same format as `voters`. These three arrays reflect the committed configuration. During a joint change, `voters` is the old set and `incoming_voters` the proposed set. Otherwise `incoming_voters` is empty.
 
-A managed server appends `quorum_failover` to its final HELLO `features` array and adds `replication.group` with the state, fences and available identity fields from SHOW. Its outer `replication.role` is `unknown` and `replication.read_only` is true for table data. After election admission, SHOW and the nested HELLO group include `term`, `role`, `leader_id` and `leader_endpoint`. The server binds the session to this term.
+A managed server appends `quorum_failover` to its final HELLO `features` array and adds `replication.group` with the state, fences and available identity fields from SHOW. Without synchronous writes its outer `replication.role` is `unknown` and `replication.read_only` is true for table data. After election admission, SHOW and the nested HELLO group include `term`, `role`, `leader_id` and `leader_endpoint`. The server binds the session to this term.
 
 | Election field | Meaning |
 |---|---|
 | `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `removed` or `fenced`. Voting eligibility uses the latest durable configuration, including a pending change. |
 | `leader_id`, `leader_endpoint` | Advisory member ID and roster URI, empty while unknown. |
-| `writes_fenced` | False only when the leader can admit managed membership writes. Table, user and schema mutations remain fenced. |
+| `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes too. User and schema changes remain fenced. |
 | `elections_fenced` | True when the election service is disabled or a local failure requires recovery. Learners cannot campaign, and a candidate counts their votes only after its log admits them as voters. |
 | `voted_for` | SHOW only. Member ID of the durable choice in `term`, or an empty string. |
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
@@ -46,6 +46,24 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 ## Synchronous writes
 
 A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes and `COMPACT TOMBSTONES` need the leader and a session that logged in during its term.
+
+These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
+
+```text
+-ERR INVALID_ARGUMENT reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/ the write was not applied: this member is not the leader
+-ERR INVALID_ARGUMENT reason=no_quorum the write was not applied: the group has no quorum for it now
+-ERR INVALID_ARGUMENT reason=stale_term the write was not applied: the leadership changed since this session logged in
+-ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data or repeat the write with its ID
+```
+
+Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies. Read the code and the fields. The text is for people and can change.
+
+| Reply | What a client does |
+|---|---|
+| `not_leader` | Connect to `leader_endpoint` if it belongs to the known group. If it is empty, ask the other members with a pause. |
+| `stale_term` | Log in again on the leader. The session keeps the term of its login. |
+| `no_quorum` | Repeat after a pause. If it lasts, ask the other members for a new leader. |
+| `OUTCOME_UNKNOWN` | Repeat a write that has an ID, on the current leader. Without an ID, read the data there first. |
 
 | Error | Meaning |
 |---|---|
@@ -101,9 +119,9 @@ Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `p
 REPLICATION FETCH <preceding-term> <preceding-index> [OFFSET <bytes>]
 ```
 
-Send fetch only when the `REPLICATION HELLO` reply advertises `log_fetch` as true. Earlier members and members with legacy endpoint aliases omit the field. When the field is absent, keep the session for supported control operations or choose another source that advertises fetch.
+Send fetch only when the `REPLICATION HELLO` reply has `log_fetch` set to true. Election members and members whose roster has two names for one endpoint omit the field. Without it, use another source.
 
-Request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. A server that recognizes fetch and has a legacy roster with endpoint aliases refuses it with `INVALID_ARGUMENT reason=replication_fenced`.
+Request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. A member that omits `log_fetch` answers `INVALID_ARGUMENT reason=replication_fenced`.
 
 Every successful log fetch reply is a map with bulk-string `state` and unsigned `base_term`, `base_index`, `commit_term` and `commit_index`. The base is the local snapshot position, or term and index zero for an uncompacted log. The commit position is the last committed entry, including a compacted base with no committed suffix. Its term and index are both zero at genesis. Each reply reflects a complete applied cut, which can advance between requests.
 
@@ -132,7 +150,7 @@ After `snapshot_required`, discard the incomplete batch and request a snapshot o
 REPLICATION FETCH SNAPSHOT <term> <index> [OFFSET <bytes>]
 ```
 
-A snapshot holds the metadata of the source's complete applied cut and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero.
+A snapshot holds the metadata of the source's complete applied cut and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero. An offset outside the pinned snapshot, or a nonzero offset without one, returns `INVALID_ARGUMENT reason=replication_offset`. A source without a snapshot, or with another committed term or a lower commit index, returns `INVALID_ARGUMENT reason=replication_fenced`.
 
 The receiver checks the common digest, lengths, offsets, group, genesis, roster and snapshot position. After staging, it requests a log fetch at the snapshot position to recheck the term and applied-prefix proof before publishing the guard. A missing proof, unsupported snapshot request or changed term aborts installation. `commit_term` identifies a committed log entry. A pinned transfer cannot carry election records.
 

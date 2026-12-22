@@ -27,6 +27,8 @@ edit:
     DELETE x y [z]
 ```
 
+GET, SCAN CHUNKS and SHOW TABLE STATS need READ on the table; SHOW TABLE STATS also accepts MONITOR. SET and DELETE need WRITE. COMPACT TOMBSTONES needs ADMIN.
+
 ## Arguments
 
 - `cx`, `cy`, `cz`: signed chunk coordinates, from -9223372036854775808 to 9223372036854775807, rather than block coordinates.
@@ -36,7 +38,7 @@ edit:
 - `BLOCKS`: the blocks from one corner to the other in block coordinates, inclusive and ordered on every axis; it covers the chunks that hold any of them and keeps only these blocks of each.
 - `COLUMNS`: a block-column projection in requested order; chunk metadata remains complete.
 - `WITH SCHEMA`: return `[schema_version, result]` for either an array or a page, including when no chunks match.
-- `$1`: a chunk form supplied through your client. It must match the COLUMNS projection when given. See [Protocol](../../protocol/chunk-form.md#chunk-form).
+- `$1`: a [chunk form](../../protocol/chunk-form.md#chunk-form) supplied through your client. It must match the COLUMNS projection when given.
 - `IF VERSION`: a literal unsigned 64-bit version checked for equality against the destination chunk's current version.
 - `IF ABSENT`: require an unpopulated destination, including a retained empty chunk; conditions are unavailable inside transactions.
 - `META`: update named chunk columns atomically, preserving blocks and unnamed metadata.
@@ -44,14 +46,14 @@ edit:
 - `LIMIT`: requested cells per area page, or maximum positions per scan page. The scan range is 1 through 1024 and its default is 1024.
 - `SCALE k USING`: return each chunk downsampled by k with the named reduction; see [Downsampled areas](downsampled-areas.md#downsampled-areas).
 - `AREA`: in SCAN CHUNKS, list only the chunks inside the range or ball, in the same order.
-- AREA and AREA AROUND must immediately follow the table name in SCAN CHUNKS.
-- SCAN CHUNKS accepts BLOCKS among its trailing options, with no AREA selector. Its COLUMNS can be parenthesized.
+- `AREA` and `AREA AROUND` must immediately follow the table name in SCAN CHUNKS.
+- `BLOCKS` in SCAN CHUNKS can stand anywhere among the trailing options and excludes an AREA selector. COLUMNS can be parenthesized there.
 - `SINCE`: include current identities with producing revisions greater than this value, including retained deletions.
 - `WHERE`: keep only blocks for which a [condition](../../cql/conditions.md#conditions) is true; see [Filter a scan](examples.md#filter-a-scan).
 - `ALLOW SCAN`: for rectangular GET BLOCKS with TO and WHERE. Rectangles covering at most 16 chunks use a coordinate scan. For larger rectangles, `block_value_lookup=true` or ALLOW SCAN lets the server select a [qualifying index](../blocks/block-value-lookups.md). Leaving the option off and omitting ALLOW SCAN uses a coordinate scan. With the option on, omitting ALLOW SCAN requires a usable index within the page bounds. The server returns INVALID_ARGUMENT with `reason=no_index` if no index qualifies, `reason=index_unavailable` if the selected index is unavailable, or `reason=index_candidate_limit` if the plan exceeds a page bound. LIMIT bounds the requested cells on a page.
 - A rectangular index plan rechecks candidates inside the requested page. Equality and IN can restrict index seeks to the page's coordinate bounds. A plan can examine up to 16,384 positions, admit up to 4,096 candidates and read up to 64 candidate chunks. ALLOW SCAN permits coordinate fallback when a bound is reached or an index is unavailable. Indexed and scanned pages both return chunk forms in coordinate order.
 - With WHERE or BLOCKS, each form holds only the matching blocks, and GET and scans without SINCE omit chunks with no matching blocks.
-- `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
+- `WITH DATA` appends a chunk form or null to each scan row. COLUMNS in SCAN CHUNKS requires it.
 - `PUBLISH` publishes a message in the write's commit as for [blocks](../blocks/publish.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.
 - `TAG $n` supplies the commit's [write tag](../../protocol/write-tags.md#write-tags) as a parameter of 0 to 256 bytes.
 - `ID $n` lets you send the write again safely: a repeat returns the first revision without writing. See [Request IDs](../../protocol/request-ids.md).
@@ -60,7 +62,7 @@ edit:
 
 - GET CHUNK returns a binary form. The CLI summarizes version, schema version, commit time and presence. `--blocks` adds individual values.
 - Unwritten chunk: `NULL`, with no version token.
-- SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
+- SET CHUNK returns the destination version outside a transaction and null for a staged write. The input's version and time do not select the committed identity.
 - [Area writes and SET CHUNKS](area-writes.md) return counts of changed chunks and blocks, the new versions and any requested rows. Each statement commits as a unit.
 - GET AREA and GET BLOCKS with TO return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
@@ -71,16 +73,15 @@ edit:
 - With WHERE or BLOCKS, continue AFTER the returned `after` while `more` is true, since a page may return no rows.
 - In other scans, continue AFTER the last returned coordinate while `more` is true.
 - On a server started with `--read-only`, `position` is null.
-- Pass the first page's `epoch` and `position` to WATCH AFTER to follow later changes; see [Resume a consumer](../../FEED_RESUME.md).
+- On a writer, use the first page's `epoch` and `position` in `WATCH table AFTER epoch revision` to follow later changes. See [Resume a consumer](../../FEED_RESUME.md).
 - COMPACT TOMBSTONES: the retained-deletion floor after completion.
 - SHOW TABLE STATS: `epoch`, nullable completed `revision`, `dims`, `chunks`, `present_blocks`, retained `tombstones`, `retained_deletion_floor`, `loaded_chunks`, `cache_bytes`, `history_bytes`, `open_transactions`, `files`, `disk_bytes`, `image_bytes`, `wal_bytes`, `archive_bytes`, `index_bytes`, `slots`, `watches`, `feed_bytes`, nullable `wal_archive_bytes`, and `wal_archive_state`.
 
 ## Notes
 
 SET CHUNK with a full form replaces both column domains, including text and bytes.
-With the server's default relaxed checkpoint scheduling, a write waits before changing its chunk when queued checkpoint work has reached four times the update or WAL threshold. During publication of a populated checkpoint with the chunk lock released, only updates and WAL bytes newer than its image count toward the limit. Writes can continue through the WAL while backup is waiting for or holds checkpoint admission. Checkpoints for tables with durable feed slots or WAL archiving keep the chunk lock during publication. See [write acknowledgements](../../durability/write-acknowledgements.md).
 A projected write replaces presence and selected block columns while preserving metadata.
-Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero.
+Continuing blocks retain unnamed values; newly present blocks initialize them from defaults, NULL, or zero. A write that adds blocks must include every REQUIRED block column without a default.
 Absent positions lose all block values.
 The form's schema must match the table, and its projected flag and descriptors must match the requested columns.
 
@@ -90,7 +91,7 @@ An active transaction keeps its earlier snapshot within the [Transactions](../..
 Reading an unwritten chunk leaves it unwritten.
 
 Plain area reads and scan pages do not share a snapshot.
-Use [Transactions](../../TRANSACTIONS.md) when you need a consistent view of one table.
-Reads on a fenced table can still load a cold chunk if the cache can make room. Eviction leaves dirty batches and unresolved WALs in memory until orderly close or recovery.
+
+Use [BEGIN READ ONLY](../../TRANSACTIONS.md#read-only-transactions) for one snapshot across tables and scan pages. SCAN CHUNKS in that snapshot excludes SINCE.
 
 [Chunk and area reference index](../CHUNKS.md)

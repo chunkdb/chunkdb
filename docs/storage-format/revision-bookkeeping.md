@@ -7,8 +7,10 @@
 | `chunkdb.snapshot` | `CKSG`, generation `u64`, CRC32 over the first 12 bytes |
 
 Clock reservations sync their complete record and directory entry before tokens are issued; first initialization publishes the clock before the initialized marker.
-A valid initialized marker with missing, unreadable, or malformed clock is damage and refuses writer opening.
-Offline, `chunkdb_admin rebuild-version-clock` replaces a missing or malformed clock and marker above every revision on disk; see [Rebuild a lost version clock](../REBUILD_VERSION_CLOCK.md).
+A valid initialized marker with a missing clock is damage and refuses writer opening. So does an unreadable or malformed clock or marker.
+
+Offline, `chunkdb_admin rebuild-version-clock` checks every table before repairing clocks or markers. It requires a standalone directory with no shared-log tables. See [Rebuild a lost version clock](../REBUILD_VERSION_CLOCK.md).
+
 With both records missing, chunk artifacts or a capped or unavailable startup inventory prevent writer opening before it publishes any recovery records. `chunkdb_verify` uses the same bounded inventory to report an error in those cases.
 Manifest-only and empty initialization remain valid; read-only inspection can still read retained committed versions without creating these records.
 

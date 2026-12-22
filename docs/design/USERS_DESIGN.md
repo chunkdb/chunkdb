@@ -1,5 +1,6 @@
 # Authentication and rights
-The user-facing [users guide](../USERS.md) and [protocol reference](../protocol/transport-and-greeting.md) define the supported surface.
+
+The server implements everything on this page. The [users guide](../USERS.md) and [protocol reference](../protocol/transport-and-greeting.md) define the supported surface.
 
 ## Exchange and storage
 
@@ -15,12 +16,12 @@ The server sends one salt and iteration count before the client proves its passw
 AUTH succeeds only while the user still has the verifier the proof matched.
 
 chunkdb.users is checksummed and atomically replaced with file/directory syncs.
-Its checked CKDU format stores users, verifier data, management capability, the channel binding requirement, grants,
-two unsigned limit fields and the unknown-user secret; see [storage format](../storage-format/users.md#users).
-Earlier development formats are refused before permission changes or bookkeeping,
-including in a standalone UserRegistry. There is no users feature bit or catalog ownership link.
+Its checked CKDU format stores users, verifier data, management capability, the channel binding requirement, grants, two unsigned limit fields and the unknown-user secret; see [storage format](../storage-format/users.md#users).
+An unknown format is refused before any change to permissions. There is no feature bit for users.
 Existing sessions consult current rights on each statement, so changes take effect without reconnecting.
-Every change of the users wakes the feed, and open watches recheck READ on their table from a published view of the rights, without the registry lock.
+
+Open watches recheck current access when user records change. Table watches need READ and, for another user's slot, ADMIN on `*`. Catalog and replication watches check their respective server rights.
+
 Each user has an in-memory incarnation, assigned at creation or load; a session whose user was dropped, or dropped and created again, has no user and closes.
 Rights form READ < WRITE < ADMIN; wildcard and prefix grants cover future tables, and a user gets the highest of its exact, prefix and wildcard grants.
 A user without prefix grants is checked with two map lookups per statement; prefix grants add a walk over the user's prefixes that sort at or before the table name.

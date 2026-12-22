@@ -8,4 +8,4 @@ Publish only artifacts whose target architecture, runtime dependencies and suppo
 Native Windows TLS claims cover MSYS2 UCRT64 and its OpenSSL package on Windows 10 or later.
 
 Document known limitations and compatibility changes before release rather than weakening those claims after publication.
-Historical release descriptions are in [CHANGELOG_HISTORY.md](CHANGELOG_HISTORY.md).
+Historical release descriptions are in [the release history](../history/CHANGELOG_HISTORY.md).

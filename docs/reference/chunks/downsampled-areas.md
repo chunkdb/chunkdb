@@ -1,9 +1,16 @@
 # Downsampled areas
 
-`SCALE k USING reduction` returns each populated chunk as a downsampled form: every group of k blocks on each active axis becomes one sample.
+`SCALE k USING reduction` on GET AREA or GET BLOCKS with TO returns each populated chunk as a downsampled form: every group of k blocks on each active axis becomes one sample.
 k must be positive and divide every chunk side, so a group never crosses a chunk edge; a chunk of 16 x 16 blocks with `SCALE 4` has 4 x 4 samples.
 Each chunk is reduced on its own. The usual [area limits](paging-limits.md#limits) apply.
 A sample is present when a block of its group is present; samples are numbered like blocks, with each side divided by k.
+
+```cql
+CREATE TABLE relief (height u16) CHUNK 4 x 4
+SET BLOCKS 0 0 TO 3 3 IN relief height = pos_x + pos_y WHERE NOT EXISTS
+GET AREA 0 0 TO 0 0 FROM relief SCALE 2 USING MAX
+```
+
 Each projected column, or every block column without COLUMNS, takes the value of one present block of the group:
 
 | Reduction | Value | Column types |

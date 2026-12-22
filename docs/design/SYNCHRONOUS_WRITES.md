@@ -1,0 +1,126 @@
+# Synchronous writes in a replication group
+
+A replication group whose members run with `--replication-sync-writes on` takes application writes on its [elected leader](FAILOVER.md#elections). Every member, the leader included, changes its tables only by applying committed log entries through one apply function. The leader plans a write, puts its complete effect in the log and waits. Nothing reaches a table, a feed or a client before the entry commits, so a failed quorum leaves nothing in the tables to roll back.
+
+## Enabling it
+
+`--replication-sync-writes on` requires `--replication-elections on`. On its first start with the flag a member goes through ordinary managed admission, reads every byte of its tables against the common genesis, refuses follower tables and feed slots, and durably writes membership version 5. That happens before any write can change a table, so members always start from the same tables. From then on the mode is part of the directory: the genesis inventory no longer describes the tables, startup needs elections but not the flag, and older binaries refuse the directory. No log entry is needed for the switch. A member advertises the mode in its peer HELLO, and a leader takes writes only while a quorum of the latest configuration has advertised it. A member without the mode refuses a write entry. `ADD MEMBER` requires an advertised mode. A member with the mode that misses entries takes a [copy of the leader's directory](#copying-the-directory), also when only election records are missing.
+
+## Log version 4
+
+The version 2 and 3 log rewrites one file for each append, which cannot carry a write load. Version 4 keeps `chunkdb.replication.log` as a small checked header that is replaced atomically, and stores entries in append-only `chunkdb.replication.segments/segment-<16 hex digits>` files of about 16 MiB. The header holds the base position, the prefix digest at the base, the genesis digests, an election record with the voter configuration at the base and the number of the first required segment. [Storage format](../storage-format/replication-log.md)
+
+One write and one sync cover a batch of entries. A batch whose preceding index is below the current end replaces the suffix from there, so conflict repair is an append and needs no truncation journal. It may never replace entries at or below a commit index already read. An incomplete last batch is a torn append and is dropped. Any other damage stops startup. Startup writes the accepted part of the last segment to a new synced file, because after a failed sync the page cache can show bytes that never reach the disk. The commit index in a batch is only a hint and needs no sync of its own.
+
+The whole retained log is also in memory. Entries that every table has durably leave it once their payload exceeds `--replication-log-retain-bytes`, down to half of that bound. While the leader serves a copy of its directory, it keeps the entries after that copy up to twice the bound.
+
+## Entry payload
+
+A write entry is `CKMW` with a list of sections. A flag marks a section as required: a member that does not know one refuses the append and stays behind instead of guessing. New kinds of change add sections or their own magic. The entry holds the transaction ID, creation time, user, optional request ID with its fingerprint, and for each table its epoch, name, revision and commit time, then for each changed chunk its coordinates, its preceding revision and one complete native WAL frame.
+
+The frame is the one a standalone server writes. It is what the feed captures and what the replication push is encoded from, so a watch on any member sends the same push. The preceding revision makes the delta safe: a member applies a frame only onto exactly that revision. A chunk without content counts as revision 0 whatever deletion it remembers, and a frame onto it always carries the chunk columns. For these entries the prefix digest covers the SHA-256 of the payload. An entry is at most 20 MiB. A larger commit is refused before its decision with `reason=entry_too_large`.
+
+## Claims
+
+A write owns its chunks from planning until its entry is applied or cut. A chunk mutex cannot express that, because a waiting thread would block readers and could not hand the lock over after a timeout. The leader therefore keeps a claim table in memory with first-in, first-out queues. A written chunk is claimed alone until its entry is applied or cut. A chunk that a commit only read is shared, until the entry has its place in the log. A request enters all its queues in one step, so requests never wait in a circle. Reads take no claims and see the last applied state. Losing leadership discards all claims at once.
+
+A waiting statement keeps its table lease. `WATCH` closes lease admission and waits for all leases, and the applier needs one too, so the applier may still take a lease while such a statement waits for others to end. Its wait then covers the applier as well.
+
+## Lock order
+
+A writer takes its request ID, table leases, claims and chunk mutexes, then the order mutex, the coordinator mutex and the election mutex. It releases everything but claims and leases before it waits. The applier takes table leases, the index staging lock and chunk mutexes, and never waits for a claim or the order mutex. It can wait for a checkpoint of a chunk at its backlog bound, so nothing that waits for a commit may run on the shared maintenance workers: expiry sweeps have one worker of their own here. A compaction that waits for its turn and the cut of a directory copy exclude each other, because each would hold what the other needs from the applier.
+
+The log file has one owner at a time, named by a busy flag under the election mutex. On a leader the log thread sets the flag, releases the mutex for the write and sync, and takes it again to record the result, so votes, heartbeats and new entries do not wait for the disk. An append from another leader waits for the flag. Recording the applied position and moving the base hold the election mutex through their syncs. That happens at most about once for each 4,096 entries or 16 MiB.
+
+## A write on the leader
+
+1. Check rights and the write fence: the session's term, leadership, quorum contact and an open sequence. Wait for room below 4,096 pending entries and 64 MiB, then for the claims. These waits honour `CANCEL`, the statement timeout and the quorum timeout, and their failure is definite: nothing was staged.
+2. Lock the chunks and run the conditions, expressions, defaults, checks and transaction validation, and take the commit time. A single write is planned like a write with an ID. A write that changes nothing and has no message or ID answers the current revision here.
+3. Take the order mutex, the next transaction ID for a commit with an ID or several tables, and the next revision of each table. Finish the frames, enter the statement decision and stage the entry. Holding the order mutex until the entry has its index makes log order and revision order agree in each table.
+4. Release the chunks and wait for the entry's own result.
+
+The sequence opens once the leader has applied its own term start, and with it every inherited entry. It starts above the table clock, the persisted clock ceiling and the name floor, and above the last transaction ID. A cut entry's revision may be used again, because no reader, feed or reply ever carried it.
+
+## Group commit
+
+The log thread takes every staged entry as one batch. Entries that arrive during the sync form the next batch. There is no timer. Peer workers send the same entries without waiting for the local sync, one request at a time for each peer, with up to 1 MiB of entries or a single larger one. A worker sleeps until there is an entry to send, a new commit index to announce or a heartbeat to send. Requests with entries have a deadline of ten heartbeats and one second for each MiB.
+
+One peer connection carries one request at a time, so a 20 MiB entry on a slow link would look like silence. The leader keeps a second connection to each peer. Once an append has been on its way for a heartbeat, that connection sends heartbeats at the last position the peer confirmed. Their replies extend the leader's contact with the quorum and never count as a receipt.
+
+The leader counts itself at its durable index, never at the end of its log. The commit index moves to the highest entry of the current term with a quorum of durable copies under the latest configuration. Application stops at the lesser of the commit index and the local durable index, so a table never contains an effect that the member's own log could lose.
+
+## Applying
+
+One thread on each member applies entries in index order. It locks the chunks of all tables, checks each preceding revision, applies the frames to private states, reserves the revision in the version clock, appends the unchanged frames to the native WALs without a sync, and then publishes all chunks, index changes and feed events. Every producer bound is held until the last table has published, so a transaction snapshot sees all of a commit or none of it. It then stores the retained result of a commit with an ID, completes the waiter and releases the claims. No transaction intent, group journal or shared durability log takes part, because the directory log holds the decision.
+
+## Bounded backlog
+
+A member holds at most 4,096 entries or 64 MiB that its tables do not have yet, or a single larger entry. When an append would exceed that, it takes the entries that fit, reports the index of the last one, and the leader tries again at the next heartbeat. If the quorum needs this member, commits slow down to its speed, the leader's own 4,096 pending entries fill up and writers wait or get `no_quorum`. If the quorum does not need it, the group goes on, and the member takes a copy of the directory once the log has moved past it.
+
+Applied entries stay in the log until their tables are durable. When more than 128 MiB of them wait for the disk, the applying thread waits too, on a leader as on a follower. A member therefore keeps no more than the retention bound and these two limits, in memory and on disk.
+
+An entry that is committed and cannot be applied is never skipped. The member fences itself, gives up leadership and stops the server. A preceding revision that does not match is divergence and has the same result.
+
+## Durable applied position
+
+`chunkdb.replication.applied` means that all tables and retained IDs are durable through its index. It advances in the background after 16 MiB or 4,096 applied entries, 30 seconds after the first of them, on `FLUSH WAL` and on a clean stop: note the applied index, run the WAL barrier of each changed table, publish the retained results and the transaction counter, then replace the record. The log keeps every entry after it.
+
+## Restart
+
+1. Read the segments, drop a torn last batch and replace the last segment with a synced copy of what remains.
+2. For each chunk named by an entry after the applied position, cut its native WAL at the first invalid frame. A power loss can leave a hole there, which ordinary recovery calls damage. A WAL whose header is all zero was never synced and is removed whole. Write the remaining bytes again, because after a failed sync another sync alone can succeed without storing them. Chunks no such entry names keep the ordinary rules.
+3. Open the tables. A chunk at or above an entry's revision proves that this entry was committed, since only committed entries are applied. The commit index is the highest of the last hint, the applied position and the last such entry.
+4. Apply everything up to the commit index. Skip a chunk that already has the revision, but sync its WAL, which the stopped process may not have done. Otherwise it must have the preceding revision. Make the tables durable and write the applied position.
+5. Join the group. Entries after the commit index stay in the log, unapplied and invisible, until the leader commits or replaces them.
+
+Step 3 is what makes reads safe without contacting a peer: a crash in the middle of applying a transaction always ends with the whole transaction applied.
+
+| Crash of the leader | Its log | Its tables | Result for the write |
+|---|---|---|---|
+| Before the local sync | May lack the entry | Unchanged | Kept if a quorum already synced it, otherwise committed or cut by the next leader |
+| After the local sync, no quorum | Has the entry | Unchanged | Committed or cut by the next leader |
+| After the quorum, before applying | Has the entry | Unchanged | Kept by every later leader, applied here after rejoining |
+| While applying | Has the entry | Any part of it | Completed by steps 2 to 4 |
+| After applying, before the reply | Has the entry | Complete, perhaps unsynced | Committed, the client does not know |
+
+## Leadership change
+
+A leader that sees a higher term or loses quorum contact completes every waiter as unknown, discards the claims and drops uncommitted entries it never wrote. A quorum of peers can commit an entry before the leader's own sync. The former leader keeps such an entry and writes it before it confirms anything to the new leader. Writes that were still planning get a definite refusal. It then applies what the new leader commits like any follower, including entries it staged itself. Its watches stay open: they carried committed events only, and events continue in the same order.
+
+A configuration change can overlap writes. A proposal needs no earlier configuration change in flight instead of an empty log. A learner counts as caught up within 1,024 entries of the commit index.
+
+## Statements and replies
+
+`SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
+
+Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+
+`NextChunkVersion` refuses a managed table, so a local mutation path that was not converted fails before it writes anything.
+
+## Reads
+
+A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. For that long it can also answer a write that changes nothing from the same older state, since such a write stages no entry. A read on a follower sees a committed prefix. No read contacts a peer.
+
+## Costs
+
+A write waits for the slower of the local sync and the fastest quorum of round trips with their syncs, plus at most one batch already under way. A chunk takes one commit for each such round, and different chunks share rounds. Throughput needs concurrent writers, since a statement worker is occupied while it waits. Statements of the other members go to the head of the queue for workers and past its bound, so that waiting writers cannot make a healthy leader look dead. Planning runs in parallel and applying on one thread. A standalone server and an asynchronous follower check one null pointer at write admission and are otherwise unchanged.
+
+## Collection and compaction
+
+A standalone server replaces an empty chunk with a tombstone at its next checkpoint. A member with the mode keeps an empty image instead, and the leader decides the collection for all. It notes the chunks that entries of its term emptied, and it reads the coordinate index of every table once when its term begins. After each durable applied position a background thread claims up to 256 of these chunks, checks that they are still empty and stages one maintenance entry with their deletions. Every member publishes the tombstones and removes the files. A member that remembers another deletion of a chunk keeps its own.
+
+`COMPACT TOMBSTONES` closes its table, and the applying thread needs the table for earlier entries. The statement therefore collects the empty chunks, closes the table on the leader and only then stages its entry. When the applying thread reaches the entry, it hands the turn to the waiting statement, which already owns the table, and continues after it. A statement that finds an undecided entry of a write that stopped waiting gets `no_quorum`. The other members compact in the applying thread. All of them use one bound and one revision. A compaction that would not raise the deletion floor stages nothing, so after a crash the floor of a table tells which compactions it has. A restart skips every entry of the table before the last of them.
+
+A later statement that needs a closed table can use the same turn.
+
+## Copying the directory
+
+A leader whose log no longer has what a peer misses offers the voter configuration at its base instead of entries. The peer then asks for a snapshot on a separate connection. The leader does not send its live files, which change with every write. It makes a private copy:
+
+1. Hold application between two entries. This takes the backup cut of every table, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
+2. Resume application. The backup keeps its cut by itself: it links images and WALs, leaves out later frames, and holds back checkpoints of a table until its files are linked.
+3. Describe the copied tables as a tree of files with their digests, and serve it [in pieces](../protocol/replication-group.md#fetch-a-table-tree).
+
+One copy serves every peer of the term. It goes away after ten minutes without a request, with the leadership and at the next start. The leader needs room for a second copy of its tables.
+
+The receiver stages the pieces, reuses equal local files and continues after an interruption. It then waits for its statements, stops its applying thread and switches tables, users, catalog, request results, log and applied position under one [guard](../storage-format/replication-membership.md#guarded-directory-installation). A new term or a newer local commit in the meantime cancels the switch. The log starts again at the copy with a new segment. Tables that the member does not have at the same epoch are replaced, and the entries it held are no longer needed: the leader has all of them or has replaced them. While the new tables open, the member starts no election.

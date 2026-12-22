@@ -2,20 +2,20 @@
 
 Each table records its own durability mode in its manifest.
 The guarantees require a filesystem and device that honor the requested sync and atomic publication operations.
-Replication and durability across machines are not provided.
+They cover this data directory only. [Replication](FAILOVER.md) copies commits to other servers. Only a write in a group with [synchronous writes](SYNCHRONOUS_WRITES.md) waits for another server.
 
 ## Acknowledgements
 
 | Operation / mode | Success guarantees |
 |---|---|
 | Ordinary writes, `relaxed` | Applied in memory; WAL frames may remain batched or unsynced, so power loss can lose acknowledged writes. |
-| Ordinary writes, `fsync-wal` | The WAL frame and required new directory entries are synced before acknowledgement; checkpoints are synced before they remove a WAL. |
+| Ordinary writes, `fsync-wal` | The WAL frame, in the chunk's WAL or in the [shared durability log](WAL_FLUSH_SHARING.md), and required new directory entries are synced before acknowledgement; checkpoints are synced before they remove a WAL. |
 | Ordinary writes, `fsync-checkpoint` | The same as `fsync-wal`; the code treats every mode other than `relaxed` alike. |
 | `FLUSH WAL`, every mode | All writes acknowledged before the statement arrived are durable in every table. |
-| Transaction COMMIT, every mode | Every changed chunk of the table is committed together, durably, or none is committed. |
+| Transaction COMMIT, every mode | Every changed chunk of every table in the transaction is committed together, durably, or none is committed. |
 
-Every mutation is one checked WAL frame, including full-size SET CHUNK; recovery applies a complete frame or none of it.
-Ordinary operations on several chunks have no common atomic boundary outside a transaction.
+Every change of one chunk is one checked WAL frame, including full-size SET CHUNK; recovery applies a complete frame or none of it.
+A transaction, an [area write or SET CHUNKS](../reference/chunks/area-writes.md) commits all its chunks together. Separate statements outside a transaction have no common boundary.
 Changing a table's durability mode first flushes its pending batches; the new mode applies after ALTER replies.
 
 ## Checkpoints, deletion and barriers
@@ -49,8 +49,8 @@ After a crash, a new process's barrier cannot recover acknowledged writes alread
 
 Conditional SET CHUNK (IF VERSION or IF ABSENT) commits by appending [one WAL frame](#conditional-chunk-writes).
 Metadata and projected SET CHUNK always take this path; a whole-state SET CHUNK without a condition, a chunk's first write included, is an ordinary write.
-Transaction COMMIT records all changed chunks' durable boundaries in a CKTI version 2 intent with state 0, appends and syncs one frame per changed chunk, then publishes the intent with state 1 before exposing the new states.
-Startup rolls back boundaries from CKTI in state 0 and from CKRB left by an earlier build. It retains WAL frames for CKTI in state 1 and CKRC. Conditional recovery validates the intent name and derives the WAL path from its chunk coordinates.
+A COMMIT that writes one table records all changed chunks' durable boundaries in a CKTI version 2 intent with state 0, appends and syncs one frame per changed chunk, then publishes the intent with state 1 before exposing the new states. A COMMIT that writes several tables uses the [directory decision](../storage-format/transaction-intents.md#cross-table-decisions).
+Startup rolls back boundaries from CKTI in state 0 and retains WAL frames for CKTI in state 1. No statement writes the conditional intents CKRB and CKRC, but recovery also resolves them if it finds one. Conditional recovery validates the intent name and derives the WAL path from its chunk coordinates.
 Cleanup failure after a durable commit is logged rather than reported as a rejected mutation.
 If that failure is a sync error, the current acknowledgement stands and later writes are refused.
 
@@ -84,10 +84,9 @@ Watches of the old table end with INTERNAL, and a new watch resumes on the recov
 A failed recovery leaves the table fenced and out of service.
 A fenced catalog refuses RECOVER TABLE: completing a decided migration rewrites files that other tables and users share, so only a restart completes it.
 
-## Library read-only access
+## Read-only access
 
-The server always opens data for writing.
-The library's read-only `ChunkStore` API follows the coherence rules below.
+`chunkdb_server --read-only` and the library's read-only `ChunkStore` follow the coherence rules below. See [Read-only server](../server/read-only.md).
 `chunkdb_verify` performs non-mutating file inspection.
 Add `--features` to inspect registered names, manifest masks, ownership, and pending activation decisions.
 
@@ -130,19 +129,19 @@ These requests cannot compensate for storage that lies about persistence, damage
 
 The writer checks the condition under the chunk lock, makes the chunk's earlier acknowledged writes durable in every mode, then builds one frame with the complete new state. It prepares index entries and passes the statement's cancellation point first, so only the append and its sync can still refuse the write.
 This is a group with one member: the frame's header and body checksums are its decision, so it needs no GROUP metadata, journal record or intent file.
-Earlier builds also published a synced intent before the append and a second one after it. The table compares what a failure leaves with and without that file.
+This table gives the result of each failure.
 
-| Failure | relaxed | fsync-wal and fsync-checkpoint | Without an intent |
-| --- | --- | --- | --- |
-| Before the append | Memory only | Memory only | Memory is restored. |
-| Failed or short append | A torn frame in the WAL | The same | The WAL is cut to its length before the append and the cut is synced, also in relaxed mode. The write is refused. |
-| Failed sync | No sync is made | A whole frame that may not be durable | The table is fenced. The frame is cut and the cut is synced, then the write is refused. |
-| The cut or its sync fails | A whole or torn frame may stay | The same | The table is fenced and the outcome is unknown. The intent let recovery remove the frame, so earlier builds refused the write. |
-| Crash during the append | A torn frame, or none | The same | Recovery discards the torn frame. |
-| Crash after the append, before the reply | A whole frame, possibly unsynced | The same | Recovery keeps the frame. Earlier builds removed it. The client has no reply in either case. |
-| Crash after the reply | A batched or unsynced frame can be lost | The frame is durable | The same as with an intent. |
+| Failure | What the disk can hold | Result |
+| --- | --- | --- |
+| Before the append | Nothing | Memory is restored. |
+| Failed or short append | A torn frame | The WAL is cut to its length before the append and the cut is synced, also in relaxed mode. The write is refused. |
+| Failed sync (synced modes) | A whole frame that may not be durable | The table is fenced. The frame is cut and the cut is synced, then the write is refused. |
+| The cut or its sync fails | A whole or torn frame may stay | The table is fenced and the outcome is unknown. |
+| Crash during the append | A torn frame, or none | Recovery discards the torn frame. |
+| Crash after the append, before the reply | A whole frame, possibly unsynced | Recovery keeps the frame if it survived. The client has no reply. |
+| Crash after the reply | A durable frame in synced modes. In relaxed mode it can be unsynced. | A relaxed table can lose the write. |
 
-Two properties therefore changed, and neither concerns an acknowledged write. A failed cut gives an unknown outcome instead of a refusal, and an unanswered write can survive a crash. Ordinary writes already behave this way.
+An unanswered write can therefore survive a crash, as an ordinary write can.
 A torn frame is discarded by the [live-WAL tail rules](../storage-format/wal-recovery.md), which refuse a tail that could hide a later acknowledged frame. No acknowledged frame can follow a torn conditional one, because the chunk lock is held until the append is resolved.
 On a table with a shared durability log, recovery syncs an unanswered native frame before later redo can follow it. Activating that log on an existing table first syncs all its native files for the same reason.
-Opening for writing syncs the intent directory after resolving earlier builds' files, so an interrupted removal cannot bring a rollback boundary back after new writes.
+Opening for writing syncs the intent directory after it resolves the files there, so an interrupted removal cannot bring a rollback boundary back after new writes.

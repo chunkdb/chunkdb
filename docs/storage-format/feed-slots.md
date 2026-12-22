@@ -1,10 +1,8 @@
 # Feed slots and archives
 
-WATCH REPLICATION uses a separate in-memory history under the ordinary feed's memory budget, with the existing WAL captures, schema history and coordinate-index decisions.
-Starting capture on a table with existing history, collection and compaction use the existing version clock for live resume positions. The coordinate index still stores the collecting chunk's producing revision and time and the existing deletion floor.
-The replication stream adds no on-disk records or flags, and slot archives contain the existing ordinary feed history.
+Durable slots keep their positions in `chunkdb.slots` and their history in [feed archives](feed-archives.md). WATCH REPLICATION adds no files. It uses a separate in-memory history under the ordinary feed's memory budget, with the WAL captures, schema history and coordinate-index decisions.
 
-The CREATE SLOT and DROP SLOT epoch guard uses the existing 16-byte table epoch. Slot records have no per-creation receipt.
+The CREATE SLOT and DROP SLOT epoch guard uses the 16-byte table epoch. Slot records have no per-creation receipt.
 
 `chunkdb.slots` is at most 1 MiB, atomically replaced and file/directory synced in every durability mode:
 
@@ -20,8 +18,6 @@ The CREATE SLOT and DROP SLOT epoch guard uses the existing 16-byte table epoch.
 4. CRC32 over all preceding bytes.
 
 Slot flags are `0x1` lost, `0x2` area, `0x4` projection, `0x8` NO BEFORE, `0x10` CHUNKS, `0x20` lost by a dropped projected column, `0x40` owner, and `0x80` resync, set by a restore, SWAP TABLES, or quarantine and never with `0x1`; the projection count is nonzero exactly with `0x4`.
-
-<!-- Next free slot header flag is 0x10 (0x8 for watch_channel). -->
 
 Header flag `0x1` is the filter format; it permits the filter flags `0x2` through `0x20`, requires `slot_filters`, and stays set once written.
 Header flag `0x2` requires `0x1`; a writer sets it only when a slot has several areas.

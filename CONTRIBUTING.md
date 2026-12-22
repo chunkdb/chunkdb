@@ -4,7 +4,10 @@ This file is developer/CI focused.
 For end-user installation and running instructions, use:
 
 - [README.md](README.md)
-- [docs/WINDOWS_NATIVE.md](docs/WINDOWS_NATIVE.md)
+- [Install the server](docs/INSTALL.md)
+- [Windows native](docs/WINDOWS_NATIVE.md)
+
+The [design notes](docs/design/README.md) explain the code's structure, and the [release records](docs/releases/README.md) hold the release checklist and policy.
 
 ## Changelog
 
@@ -27,8 +30,9 @@ scripts/test/full.sh
 For cached Docker checks, run `scripts/test/docker-check.sh gcc` (or `gcc-tls`,
 `tsan`, `asan`); append CTest arguments, for example `tsan -R txn_commit -j6`.
 Each checkout and configuration keeps its build in a named volume and mounts source read-only.
-The script uses `chunkdb:stand`, optional ccache already in that image, and
-`PARALLEL_JOBS` (default 6). Each cache admits one run at a time; explicit CTest
+The script runs in a local image named `chunkdb:stand`, which needs GCC, CMake and the OpenSSL headers and can include ccache.
+`docker build --target build -t chunkdb:stand .` builds such an image from the repository's Dockerfile.
+`PARALLEL_JOBS` sets the build jobs (default 6). Each cache admits one run at a time; explicit CTest
 arguments replace the default CI smoke selection.
 
 From the build directory, rerun every secondary index smoke group with
@@ -63,10 +67,10 @@ do not want to gate on.
 - PR CI path uses the quick gate (`smoke`) as the mandatory signal.
 - All `Build and Test` jobs run the quick gate with `CHUNKDB_WERROR=ON`; a new
   compiler warning fails CI.
-- Stress is tracked separately in the stress-flake workflow.
+- Stress tests run in the stress-flake workflow and crash tests in the durability workflow.
 - TLS build/smoke validation remains a dedicated CI job.
 - A pull request that changes only `docs/`, Markdown files or `bench/artifacts/` runs the documentation checks and the Docker quick-start page instead of the build matrix; crash, stress and fuzz workflows skip it.
-- A new push to a pull request or to `main` cancels the run still going for it.
+- A new push to a pull request cancels the run still going for it. Every push to `main` runs to the end.
 
 ## Scope Discipline
 
@@ -98,7 +102,7 @@ Put stage/phase rollout context in PR descriptions, issues, or release notes, no
 
 See [protocol benchmark options](bench/README.md) for enabled workloads and additional JSON fields.
 
-Plain reads and writes must not get slower as chunkdb grows. Three workloads of grid worlds measure them through the protocol (`chunkdb_server_bench --tests world,canvas,simulation`), and the `relaxed` gate flags a regression only when the upper95% paired-bootstrap median after/before throughput ratio is below0.95. An interval crossing0.95 is inconclusive, not evidence of equal speed.
+Plain reads and writes must not get slower as chunkdb grows. Three workloads of grid worlds measure them through the protocol (`chunkdb_server_bench --tests world,canvas,simulation`), and the `relaxed` gate flags a regression only when the upper 95% paired-bootstrap median after/before throughput ratio is below 0.95. An interval crossing 0.95 is inconclusive, not evidence of equal speed.
 
 | Scenario | Workload |
 | --- | --- |
@@ -127,7 +131,7 @@ control is retained, including threshold failures; noise is never subtracted.
 The tool does not schedule windows or run redundant calibration per comparison.
 
 The native benchmark `--io-timeout-ms` limits each socket send/receive wait
-and configures the spawned server; the comparator fixes it at5000ms. It is
+and configures the spawned server; the comparator fixes it at 5000 ms. It is
 not an aggregate deadline for a complete reply or DNS/connect.
 
 Build both benchmarks with the reporting changes before comparing them. The
@@ -158,10 +162,9 @@ Format excerpt (synthetic values illustrating columns, not a measurement):
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `simulation`, GET/SET CHUNK 50%/50%, 256 blocks/request | 1,000 [990–1,010] | 1,010 [1,000–1,020] | 256,000 [253,440–258,560] | 258,560 [256,000–261,120] | 1.0 [0.9–1.1] | 1.0 [0.9–1.1] | 2.0 [1.9–2.1] | 2.0 [1.9–2.1] | +1.00% |
 
-The tool runs the scenarios from both builds in spawn mode, alternating which build goes first, 15 times each. Paired statistics match run identity and seed, independently of execution order. They resample whole after/before req/s ratios100000 times, with the Mersenne Twister draws of Python's random.Random, seed20261011, reset per row, and report median, sample SD and95% percentile intervals using Type7 linear quantiles. Pairs are treated as exchangeable; cross-pair drift is not modeled. The ordinary ratio-of-medians change is retained as a diagnostic, with absolute rate/latency distributions. `--runs 1` remains a smoke check with unavailable CI/SD and no PASS or regression claim; inference needs at least two pairs and small samples remain limited. Exit0 means no gated criterion met, not proof of equivalence.
+The tool runs the scenarios from both builds in spawn mode, alternating which build goes first, 15 times each. Paired statistics match run identity and seed, independently of execution order. They resample whole after/before req/s ratios 100,000 times with seed 20261011, reset per row, and report the median, sample SD and 95% percentile intervals using Type 7 linear quantiles. Pairs are treated as exchangeable; cross-pair drift is not modeled. The ordinary ratio-of-medians change is retained as a diagnostic, with absolute rate/latency distributions. `--runs 1` remains a smoke check with unavailable CI/SD and no PASS or regression claim; inference needs at least two pairs and small samples remain limited. Exit status 0 means no gated criterion met, not proof of equivalence.
 
-The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The default profiles are `relaxed,fsync-wal`.
-
+The relaxed default uses 4 clients and 4 server workers. `--relaxed-concurrency 8` or `16` changes both clients and server workers; `4` explicitly selects the default. A reference must use the same setting. The default profiles are `relaxed,fsync-wal`.
 
 | Profile | Durability | Requests | Clients / server workers | Region | Gates |
 | --- | --- | --- | --- | --- | --- |
@@ -169,6 +172,8 @@ The relaxed default uses4 clients and4 server workers. `--relaxed-concurrency 8`
 | `fsync-wal` | `fsync-wal` | 5 000 | 16 / 16 | 256x256 blocks | no, reported only |
 | `fsync-wal-world` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | 5% paired budget and shared durability targets |
 | `fsync-wal-world-shared` | `fsync-wal` | 5 000 | 16 / 16 | 2048x2048 blocks | 5% paired budget with shared durability on both sides |
+| `relaxed-world-tail` | `relaxed` | 200 000 | 16 / 16 | 2048x2048 blocks | maximum latency 100 ms |
+| `relaxed-world-sustained` | `relaxed` | 1 600 000 | 16 / 16 | 2048x2048 blocks | maximum latency 100 ms |
 
 Calibrate the same binary at the start of each window and retain every raw sample, absolute metric and paired interval. An inconclusive interval is not evidence of equivalent speed. Verify that durable measurements use the intended persistent storage rather than a temporary-memory filesystem.
 
@@ -288,7 +293,7 @@ The WAL harness replays with every known feature and with only the features the 
 The first byte of a coordinate index input selects its model and the committed extent of its shard log.
 The request harness feeds fragments to the same `PendingLineBuffer` and `ParameterFrameDecoder` that the server uses.
 
-CI runs every target for 30 seconds on each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
+CI runs every target for 30 seconds on each push to `main` and each pull request that changes more than documentation (`fuzz.yml`) and for 25 minutes each night (`fuzz-scheduled.yml`).
 A failing run uploads the crash inputs as an artifact.
 
 To keep a crash as a regression, fix the bug and copy the input to `fuzz/regression/NAME/`.
@@ -306,6 +311,8 @@ build/chunkdb_docs_check examples --server build/chunkdb_server --cli /path/to/c
 build/chunkdb_docs_check walkthrough --server build/chunkdb_server --cli /path/to/chunk-cli
 build/chunkdb_docs_check links
 ```
+
+The link check reads `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md` and every page under `docs/`.
 
 Put feature details in the relevant topic under `docs/protocol/`, `docs/storage-format/`,
 `docs/durability/`, `docs/compatibility/`, `docs/cql/`, or the statement family under

@@ -16,15 +16,13 @@ Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.
 Archives apply them without an extra user change.
 
-<!-- Next free WAL record type is 6. -->
-
 | Type | Record body |
 |---|---|
 | 1 SPAN | `offset:u32` followed by at least one state byte |
 | 2 VAR_PUT | one VARS entry |
 | 3 VAR_DEL | `column_id:u32, block_index:u32` |
 | 4 VAR_REPLACE | complete VARS encoding, possibly empty |
-| 5 CHUNK_COLUMNS | complete checked metadata row, at most once per frame |
+| 5 CHUNK_COLUMNS | complete checked [metadata row](packed-chunk-state.md#chunk-metadata-row), at most once per frame |
 
 A SPAN is wholly within payload, wholly within presence, or covers the complete fixed state; full replacement uses separate payload and presence spans.
 Variable records require variable columns; PUT/DEL keys are strictly increasing, or one REPLACE appears without PUT/DEL.
@@ -44,6 +42,5 @@ Backward schema order or an unknown future version is damage.
 Translation preserves presence, adds defaults/NULL/zero for added columns in present blocks, drops removed columns, and uses the history's conversion for changed types.
 Clamp selects the nearest representable value; default uses DEFAULT, otherwise NULL or zero/empty; truncate retains leading bits/bytes and stops text at a UTF-8 boundary.
 The final variable state must obey the VARS presence, type, ordering, UTF-8, and size rules.
-
 
 See [WAL metadata TLVs](wal-tlvs.md) for the frame’s metadata area.

@@ -1,5 +1,6 @@
 # Change-feed ordering and retention
-The supported protocol is in [change feed](../CHANGE_FEED.md) and [protocol 3](../PROTOCOL.md); archive bytes are in [storage](../storage-format/feed-archives.md).
+
+The server implements everything on this page. The supported protocol is in [change feed](../CHANGE_FEED.md) and [protocol 3](../PROTOCOL.md); archive bytes are in [storage](../storage-format/feed-archives.md).
 
 ## Producer ordering
 
@@ -74,24 +75,9 @@ A turn can admit a ready prefix for an unfiltered, non-member slot without ACK T
 
 A replay pass below the live ring opens one reader through a captured durable frontier. Opening can seed cold WAL boundaries and list archive segments. The merge heap costs `O(log C)` per advancing cursor among `C` WAL segments. Once a watch finds its position in the decoded window, its next entry is indexed directly. Cache misses can replay earlier frames to reconstruct each chunk's state.
 
-### Catch-up measurements
+### Measure catch-up
 
-The Release Linux run of `0ee0da2c` on the Ryzen 5 4600H took 0.27 s for one slot, 4.26–4.32 s for 10 slots and 44.1–44.4 s for 100 slots after the last write. Writes ran at 41,371–48,554 requests/s. The 100-slot CPU run delivered about 9.16 million changes and 1.21 GB. The readers used 80.6 CPU seconds over 47.5 s, or about 8.8 µs of reader CPU per change. The 15.2 process CPU seconds in that run cover the 2.31 s write window. Spawn mode runs the server and benchmark clients in the same process, so that sample does not give server CPU during catch-up. A single delivery thread can saturate even with spare cores.
-
-With periodic ACK persistence off the ready-delivery path, `9a15185b` took 1.90–1.91 s for 10 slots and 21.14–21.15 s for 100 slots. The 10-slot report shows no archive transition. The 100-slot report logs archive replay with a durable cut of 72,176 and readers near revision 2,600–2,900. Both live and replay delivery at that revision ran the full claim lookup, queue admission and credit charge for each ready change on one catch-up worker.
-
-With ready-prefix admission, `2b1c0570` took 0.21 s for 10 slots and 10.2–12.7 s for 100 slots on the same Release Linux workload. The preceding main revision before #446 took 236–242 s for 100 slots. Ten ordinary watches reached the frontier in about 1.1 s in the corresponding workload. In the 12.65 s slot run, 100 slots received 9,156,400 changes and 1.21 GB. The logs show 66 watches switching to archive replay through the same initial durable cut of 86,754. The saved timing runs lacked the drain counters and process CPU during drain.
-
-| Stage | What the baseline establishes | Per-slot diagnostic |
-| --- | --- | --- |
-| Byte credit and ACKs | This workload omits ACK TIMEOUT. Socket writes return output credit as bytes are sent, and ACKs do not gate credit in this configuration. The old delivery loop still acquired the records lock between pushes and when staging ACKs, sharing it with record persistence and retention. | `status_ns`, `ack_stage_deferred`, `credit_wait_ns`, `acks`, `client_ack_ns` |
-| Durable frontier and replay | The 100-slot run captured a durable frontier at revision 72,598 while readers were at roughly 2,000. That already-durable backlog can replay without waiting for the next sync tick. | `durable_wait_ns`, `discovery_wait_ns`, `archive_scan_ns`, `window_wait_ns` |
-| Turns and timers | The worker checks the 64-step limit after each admission, including a ready prefix of up to 64 live or 256 archived changes and 64 KiB. `turn_step_limit` therefore counts turns that reach or exceed 64 steps. The 64-WAL-frame and 250 µs limits also yield to other ready watches. The worker immediately requeues a yielded watch. Its 100 ms sweep is used when work has no earlier wake, and a progress deadline schedules a progress push. | `admissions` per `turns`, `turn_step_limit`, `turn_time_limit`, `replay_limit`, `runnable_ns`, `progress_wait_ns` |
-| Socket and reader | The baseline reported byte totals, with no write batch sizes, would-block counts or reader readiness times. The socket takes ordered batches and can write several pushes with one syscall. | `offered_frames` per `writes`, `socket_wakes`, `write_blocked`, `client_readiness_ns`, `client_read_parse_ns` |
-
-With `--system-stats --watch-delivery measure`, spawned runs emit server counters per slot and their changes since the writes ended with a `drain_` prefix. The wait times cover gaps between turns, attributed to the previous turn's stop condition. Runnable time is the gap after yielding with more work. A gap includes scheduling time, and activity can overlap across watches. Archive scan, claim/status and reader read/parse times include time spent inside those calls. Client counters cover the watch through UNWATCH. With `--report-cpu`, `watch_drain_process_s` covers from worker join through reaching the watch frontier and includes both server and clients in spawn mode. The elapsed-time baselines above used the timing command without these diagnostics.
-
-The timing command used `default:100:slots` for 100 slots, `default:10:slots` for 10 slots and `default:10` for 10 ordinary watches.
+This command runs four writers against 100 slots and reports how long each watch needs to reach the end after the last write. Use `default:10:slots` for ten slots, and `default:10` for ten ordinary watches.
 
 ```sh
 chunkdb_server_bench --server-mode spawn --tests set --durability-mode relaxed \
@@ -99,10 +85,15 @@ chunkdb_server_bench --server-mode spawn --tests set --durability-mode relaxed \
   --watch default:100:slots --watch-delivery measure
 ```
 
-The instrumented form reports `drain_turn_ns`, `drain_status_ns`, `drain_runnable_ns` and `drain_ready_batches` alongside the live and archive change counts.
+At `2b1c0570` on a Ryzen 5 4600H with Linux, Release, ten slots caught up in 0.21 s and 100 slots in 10.2 to 12.7 s. The 100 slots together received 9.16 million changes and 1.21 GB.
 
-```sh
-chunkdb_server_bench --server-mode spawn --tests set --durability-mode relaxed \
-  --clients 4 --server-workers 4 --pipeline 1 --requests 100000 \
-  --watch default:100:slots --watch-delivery measure --report-cpu --system-stats
-```
+Add `--report-cpu --system-stats` for the counters of each slot. Those with the prefix `drain_` start when the writes end:
+
+| Question | Counters |
+| --- | --- |
+| Does the slot wait for output credit or ACKs? | `status_ns`, `ack_stage_deferred`, `credit_wait_ns`, `acks`, `client_ack_ns` |
+| Does it wait for the durable frontier or the archive? | `durable_wait_ns`, `discovery_wait_ns`, `archive_scan_ns`, `window_wait_ns` |
+| Does it wait for its turn? | `admissions`, `turns`, `turn_step_limit`, `turn_time_limit`, `replay_limit`, `runnable_ns`, `progress_wait_ns` |
+| Is the socket or the reader slow? | `offered_frames`, `writes`, `socket_wakes`, `write_blocked`, `client_readiness_ns`, `client_read_parse_ns` |
+
+One thread serves the catch-up of all slots, so it can be busy while other cores are free.

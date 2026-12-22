@@ -4,7 +4,7 @@ Use WATCH on a dedicated connection to follow a table's committed changes. Use a
 
 ## Start a watch
 
-Create a table in a session with ADMIN on its name:
+Create a table with ADMIN on its name. The example uses the first administrator `admin` and a fresh data directory.
 
 ```cql docs-check session=main
 CREATE TABLE world (kind u8) CHUNK 2 x 2
@@ -55,9 +55,9 @@ SHOW SLOTS ON world
 chunk-cli --uri "$CHUNKDB_URI" watch world --slot consumer
 ```
 
-A slot delivers only through its durable frontier, including in relaxed mode. An unpartitioned slot starts at its saved ACK or at a later valid AFTER position. AFTER leaves the ACK unchanged. Restore and SWAP mark slots for resync on attach without AFTER until an ACK advances them. TAKEOVER saves the old watch's accepted ACK and closes it before the new watch attaches.
+A slot delivers only through its durable frontier, including in relaxed mode. A manual slot watch starts at the later of its lowest held ACK and a valid AFTER position. AFTER leaves the ACK unchanged. Restore and SWAP mark slots for resync on attach without AFTER until an ACK advances them. TAKEOVER saves the old watch's accepted ACK and closes it before the new watch attaches.
 
-Persist your applied epoch and revision with your output before sending `ACK revision` on the slot connection. The accepted WATCH start position is eligible immediately, including when AFTER moves it forward. A fully sent change, chunks or progress push can raise that upper bound. ACKs must be monotonic. Schema and resync do not raise the bound. A successful ACK sends no reply. Persistence is asynchronous, so a crash can replay events. UNWATCH waits for persistence of that watch's accepted ACK before returning OK. The CLI acknowledges after printing.
+Persist your applied epoch and revision with your output before sending `ACK revision` on a manual slot connection. A [member watch](reference/feed/member-groups.md) sends `ACK revision GENERATION 'token'` with the generation from its WATCH reply. The accepted WATCH start position is eligible immediately, including when AFTER moves it forward. A fully sent change, chunks or progress push can raise that upper bound. ACKs must be monotonic. Schema and resync do not raise the bound. A successful ACK sends no reply. Persistence is asynchronous, so a crash can replay events. UNWATCH waits for persistence of that watch's accepted ACK before returning OK. The CLI acknowledges after printing. ACKs count toward the user's `statements_per_sec` limit, so acknowledge batches when that limit is set.
 
 `ACK TIMEOUT 30000` closes a slot watch if its oldest fully sent mutation remains unacknowledged for 30 seconds. Progress can be acknowledged after all earlier mutations are applied. It does not start or extend the deadline. Use [Resume a consumer](FEED_RESUME.md) to rebuild after resync or reconstruct a lost slot.
 
@@ -68,7 +68,7 @@ CREATE SLOT 'workers' ON world PARTITIONS 2
 WATCH world SLOT 'workers' PARTITION 0
 ```
 
-The `slot_partitions` HELLO feature exposes partitioned slots. Each chunk is assigned to a fixed partition by its coordinates. A watch holds all partitions when PARTITION is omitted. Pass a subset on each worker's connection. Without AFTER the watch starts at the lowest saved ACK of the partitions it holds and skips each partition's changes through its own ACK. See the [partition hash](storage-format/feed-slots.md#feed-slots-and-archives).
+The `slot_partitions` HELLO feature exposes partitioned slots. Each chunk is assigned to a fixed partition by its coordinates. A manual watch holds all partitions when PARTITION is omitted. Pass a subset on each worker's connection. Without AFTER the watch starts at the lowest saved ACK of the partitions it holds and skips each partition's changes through its own ACK. For automatic assignment, join a [member group](reference/feed/member-groups.md) with `WATCH world SLOT 'workers' MEMBER 'worker_a' ACK TIMEOUT 30000` instead of claiming partitions manually.
 
 Store applied positions per partition. AFTER is one bound for the whole watch. If partition 0 is applied through 100 and partition 1 through 40, resume both from 40 and deduplicate per partition. ACK raises every held partition through the acknowledged revision. SHOW SLOTS lists the individual ACKs. The lowest ACK across the slot controls retention.
 
@@ -86,9 +86,9 @@ Progress advances through filtered-out revisions. Acknowledge it once up to date
 
 ## Watch the catalog
 
-Run `WATCH CATALOG` on a dedicated connection to a writer with exclusive access to its data directory. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push describes the available records. The `snapshot` marker certifies table names and epochs. A push marked `incomplete` can be missing tables. Temporarily unreadable slots can be absent even from a table snapshot and follow in a later `delta`. Slot ACKs and lag stay out of this feed.
+Run `WATCH CATALOG` on a dedicated connection to a server started without `--read-only`. It requires MONITOR or ADMIN on `*`. Users, grants and slot owners require MANAGES USERS. Without AFTER, the first push describes the available records. The `snapshot` marker certifies table names and epochs. A push marked `incomplete` can be missing tables. Temporarily unreadable slots can be absent even from a table snapshot and follow in a later `delta`. Slot ACKs and lag stay out of this feed.
 
-Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, rebuild from the next `snapshot` and apply later deltas. If the frame after resync is marked `incomplete`, watch again after the catalog settles. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy. Positions saved before catalog slot records reported `channels` or before the explicit snapshot marker resync.
+Resume with `WATCH CATALOG AFTER <epoch> <revision>` using the last applied catalog event or progress. When that position is retained, apply later deltas to the saved catalog. Only the current position can resume after restart. On resync, rebuild from the next `snapshot` and apply later deltas. If the frame after resync is marked `incomplete`, watch again after the catalog settles. Start without AFTER if your MANAGES USERS right changed or the data directory came from a filesystem rollback or cold copy.
 
 ## Publish a message with a write
 

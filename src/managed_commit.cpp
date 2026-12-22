@@ -25,7 +25,7 @@
 #include "wal_writer.hpp"
 
 // Commits of a replication group with synchronous writes
-// (docs/design/FAILOVER.md). A commit is one native WAL frame for each
+// (docs/design/SYNCHRONOUS_WRITES.md). A commit is one native WAL frame for each
 // changed chunk, decided on the leader and applied unchanged by every member.
 namespace chunkdb {
 namespace {

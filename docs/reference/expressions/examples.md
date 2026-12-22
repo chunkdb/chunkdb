@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `block_wallet`; use a server where that table does not exist.
+Use a fresh data directory to reproduce the versions shown for `block_wallet`.
 
 ```cql docs-check session=main
 CREATE TABLE block_wallet (coins u16) CHUNK 2 x 2

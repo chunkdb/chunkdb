@@ -1,7 +1,7 @@
 # Store and watch blocks
 
-You start a server, store two grid cells, read them, and watch an update.
-You need Docker and Go 1.25.6 or later.
+Use Docker and Go 1.25.6 or later to start a server, store two grid cells, read them and watch an update. The output assumes a fresh volume.
+
 ## 1. Start the server
 <!-- docker-quickstart:start -->
 ```sh
@@ -42,7 +42,7 @@ chunk-cli --uri "$CHUNKDB_URI" shell
 chunk>
 ```
 
-Enter statements at the shell’s `chunk>` prompt; write results such as `2`, `3`, and `4` are chunk versions.
+Enter one statement per line at the `chunk>` prompt. Each write below returns a chunk version.
 
 ## 3. Write and read blocks
 
@@ -105,6 +105,8 @@ Press Ctrl-C to stop it.
 
 ## Next steps
 
-Build a small world from code with the [Go](https://github.com/chunkdb/chunkdb-go/tree/main/examples/world), [Node.js](https://github.com/chunkdb/chunkdb-js/blob/main/examples/world.ts), or [chunk-cli](https://github.com/chunkdb/chunk-cli/blob/main/examples/world.sh) world example.
-Create tables at application startup with [MIGRATE](reference/migrations/migrate.md), which skips a step it has already applied.
+Build a small world from code with the [Go](https://github.com/chunkdb/chunkdb-go/tree/main/v2/examples/world), [Node.js](https://github.com/chunkdb/chunkdb-js/blob/main/examples/world.ts), or [chunk-cli](https://github.com/chunkdb/chunk-cli/blob/main/examples/world.sh) world example.
+
+Create tables at application startup with [MIGRATE](reference/migrations/migrate.md), which skips a recorded migration when its name and statement text match.
+
 See also the [Blocks reference](reference/BLOCKS.md), [Change feed](CHANGE_FEED.md), and [Users and rights](USERS.md).

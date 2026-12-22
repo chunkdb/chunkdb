@@ -1,7 +1,22 @@
 # Manual promotion
 
-Fence the former primary from writes and stop incoming replication before running `PROMOTE TABLE name`. The command requires ADMIN on the table, the `table_lineage` feature, an exclusive writer and a session outside a transaction. It promotes one table at its applied cut and leaves its name and grants in place. Allow free space for a private copy of that table on the same filesystem. Statements on the table wait during promotion. Changes to unrelated names can proceed while the copy is prepared and while the promoted table opens. Recovery checks the complete copy against the guard's inventory and preserves the follower if the check fails.
+`PROMOTE TABLE name` turns a follower table into a writable primary, starting from the last change the follower applied.
 
-The new primary has a new epoch. Refresh conditional-write tokens, recreate any slots needed for the new stream, and resume a watch at the parent epoch's exact fork only while the feed can prove continuity. Existing watches end and transactions using the old table conflict. Keep a returning former primary fenced. See [Resume or rebuild](../../REPLICATION.md#resume-or-rebuild) and [durability](../../durability/primary-loss.md#replication-and-loss-of-a-primary).
+It requires ADMIN on the table, the `table_lineage` feature, a server started without `--read-only` and a session outside a transaction.
+
+1. Fence the former primary from writes and stop incoming replication.
+2. Leave free disk space for a private copy of the table on the same file system.
+3. Run `PROMOTE TABLE name`. Statements on the table wait until it ends. The table keeps its name and grants.
+4. Keep the former primary fenced if it returns.
+
+The [reply](table-statements.md#returns) has the new epoch and the revision at which it starts.
+
+The new primary has a new epoch. Existing watches end, and transactions that used the table conflict.
+Refresh the versions you use in conditional writes, and create again any slots the new stream needs.
+A watch can resume at the parent epoch's fork only while the feed can prove continuity. See [Resume or rebuild](../../REPLICATION.md#resume-or-rebuild).
+
+If the copy fails its checks, the follower stays as it was. After `OUTCOME_UNKNOWN stage=table_promotion`, run RECOVER TABLE or restart the writer, then check the role and epoch in [SHOW STATUS](show-status.md).
+
+The follower can miss writes the former primary acknowledged. See [Replication and loss of a primary](../../durability/primary-loss.md#replication-and-loss-of-a-primary).
 
 [Table reference index](../TABLES.md)

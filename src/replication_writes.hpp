@@ -140,7 +140,7 @@ struct DirectoryCopy {
     crypto::Sha256Digest digest{};
 };
 
-// Synchronous writes of a replication group (docs/design/FAILOVER.md). The
+// Synchronous writes of a replication group (docs/design/SYNCHRONOUS_WRITES.md). The
 // leader's statements plan, stage an entry and wait. One thread on every
 // member applies committed entries in log order.
 //

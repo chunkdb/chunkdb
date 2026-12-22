@@ -1,6 +1,6 @@
 # Shared maintenance pool
 
-Relates to #160.
+The server runs its background checkpoints, eviction and expiry on this pool.
 
 A data directory shares one lazily started pool through its existing `StoreResources`.
 `--maintenance-workers` selects its positive worker count, with a default of eight.
@@ -49,9 +49,6 @@ A chunk without present blocks or non-default chunk columns is collected under t
 The image, with its chunk columns, version and commit time, is serialized under the lock; the window reads no chunk state.
 A write that empties the chunk during the window goes to the next WAL, and the checkpoint the ending one schedules collects it.
 
-Holding the chunk lock through the syncs made a writer that revisited the chunk wait for them.
-With fewer workers than tables, those waits came one after another, and writes ran at the checkpoint rate.
-
 ## WAL barriers
 
 `FLUSH WAL` snapshots the catalog and acquires each table lease before submitting its barrier.
@@ -63,27 +60,19 @@ All submitted tables are awaited, including when one barrier fails.
 The first failure in catalog order is returned after the other submitted barriers finish.
 The per-store barrier and directory-sync rules remain unchanged.
 
-## Validation
-
-Deterministic scheduler gates cover FIFO fairness, worker concurrency, coalesced notification, drain and shutdown.
-Catalog tests cover simultaneous table barriers, failure propagation, and dropping or reopening a table while a barrier holds its lease.
-A catalog test with one worker drops a table during its barrier and closes the catalog while that worker is still between turns.
-Existing checkpoint, eviction, backup, migration, feature-activation and crash suites cover the store lifecycle boundaries.
-Measurements use 1, 100 and 1,000 tables and record process threads, memory, barrier latency and write throughput on the benchmark server.
-A store regression test pauses a background checkpoint before its WAL removal and requires writes to that chunk to return, up to the hard bound, and to survive a reopen.
-Chunk-model tests pause it the same way and run every SET CHUNK form and a transaction in two and three dimensions, an emptying write, tombstone compaction, backup and feed-slot creation against it.
-A separate test pauses the retry while it logs a failure, before it replaces the saved error. It resumes the worker either during the writer's catch or after it. In the first case the writer checks its exception again after replacement and the next refused write must report the retry's error. Both schedules cover disk-full and WAL-removal failures in both orders.
-A protocol test makes allocation fail while logging and while recording an image write failure and checks that the next write returns `DISK_FULL reason=disk_full` without changing the revision or block value.
-
 ## Measurements
 
-`chunkdb_maintenance_bench` with 200,000 writes, `checkpoint_update_interval` 32 and the initial barrier, so every checkpoint syncs; three runs of each case on a Ryzen 5 4600H with ext4 on a SATA SSD ([rows](../../bench/artifacts/manual-runs/maintenance-pool-20261112-linux-rows.txt), [conditions](../../bench/artifacts/manual-runs/maintenance-pool-20261112-linux-metadata.txt)).
-Writes per second at 100 tables: one thread per table 130,843, 131,207 and 135,005; the pool with two workers 44,922, 46,368 and 47,552; with eight workers 111,046, 116,710 and 116,894.
-At 1,000 tables: one thread per table 143,513, 148,152 and 82,565; two workers 48,518, 50,652 and 50,889; eight workers 111,105, 112,123 and 116,515.
-At one table: one thread per table 19,134, 4,795 and 5,500; two workers 32,010, 32,450 and 5,864; eight workers 28,938, 29,367 and 6,134.
-Process threads at 1,000 tables: 1,002 with one thread per table, 4 with two workers and 10 with eight; peak resident memory 51 MiB against 33 and 34 MiB.
-Dirty FLUSH WAL p50 at 1,000 tables: 1,257, 1,234 and 1,271 ms with one thread per table; 712, 707 and 705 ms with two workers; 406, 401 and 411 ms with eight.
-The paired hot-path budget of the same window met no regression criterion: relaxed medians were -1.28% to -0.24% and fsync-wal -0.10% to +1.03%.
+`chunkdb_maintenance_bench`, 200,000 writes, `checkpoint_update_interval` 32, every checkpoint synced. Three runs on a Ryzen 5 4600H with ext4 on a SATA SSD ([rows](../../bench/artifacts/manual-runs/maintenance-pool-20261112-linux-rows.txt), [conditions](../../bench/artifacts/manual-runs/maintenance-pool-20261112-linux-metadata.txt)).
 
-The default is eight workers: in this case, where every checkpoint syncs, two workers write about a third of what one thread per table writes, and eight write 78% to 89% of it with ten threads.
-Sustained synced checkpoints are bounded by worker count divided by sync latency; writes beyond what that absorbs within the hard bound wait for or run their chunk's checkpoint.
+| Tables | Workers | Writes/s |
+| ---: | ---: | --- |
+| 1 | 2 | 32,010, 32,450, 5,864 |
+| 1 | 8 | 28,938, 29,367, 6,134 |
+| 100 | 2 | 44,922, 46,368, 47,552 |
+| 100 | 8 | 111,046, 116,710, 116,894 |
+| 1,000 | 2 | 48,518, 50,652, 50,889 |
+| 1,000 | 8 | 111,105, 112,123, 116,515 |
+
+With 1,000 tables and eight workers the process had 10 threads and 34 MiB of peak resident memory. `FLUSH WAL` after a write to each of them took 401 to 411 ms at p50, and 705 to 712 ms with two workers.
+
+Synced checkpoints are bounded by the worker count divided by the sync time. Writes above that rate wait at the hard bound for their chunk's checkpoint.

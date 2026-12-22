@@ -1,11 +1,12 @@
 # Application messages
 
-A write or transaction can publish an application message that the change feed delivers in the same commit as its data ([#156](https://github.com/chunkdb/chunkdb/issues/156)).
+A write or transaction can publish an application message that the change feed delivers in the same commit as its data. The server implements this for every table with the `messages` feature.
 The supported forms are in [Blocks](../reference/blocks/publish.md#publish), [Protocol](../protocol/messages.md#messages) and [Storage format](../storage-format/wal-tlvs.md).
 
 ## Statement
 
-SET BLOCK, DELETE BLOCK and every SET CHUNK form accept `PUBLISH 'channel' message` after IF and RETURNING and before TAG.
+SET BLOCK and DELETE BLOCK accept `PUBLISH 'channel' message` after any IF and RETURNING clauses. Each SET CHUNK form accepts it after any IF clause. TAG and then ID can follow it. Area writes and SET CHUNKS take no PUBLISH, so run them in a transaction with a write that does.
+
 The channel is a quoted literal of 1 to 63 bytes matching `[a-z_][a-z0-9_.]*`, checked when the statement parses.
 The message is a text or bytes literal or a `$n` parameter frame of 0 to 16384 bytes, `limits.max_message_bytes` in HELLO; NULL is refused.
 The table needs the `messages` feature: new directories enable it, existing ones run `ENABLE FEATURE 'messages'`; without it the write is refused with `INVALID_ARGUMENT reason=feature_disabled` before it changes anything.
@@ -14,7 +15,8 @@ A commit publishes at most one message.
 Inside a transaction any write may carry it and COMMIT publishes it; a second PUBLISH in the same transaction is refused and stages nothing.
 A write whose IF condition or IF VERSION refuses it publishes nothing.
 A write or transaction that publishes always commits: when its data are unchanged it still takes a revision, and its change has no blocks.
-Without PUBLISH, an unchanged write commits nothing, as before.
+
+Without PUBLISH an unchanged block write can keep its old version. A first accepted [SET CHUNK BLOCKS](../reference/chunks/block-edits.md) establishes a version even if it only deletes absent blocks.
 
 ## WAL representation
 
@@ -54,5 +56,5 @@ HELLO lists `messages` for publishing and `watch_channel` for filtering.
 
 ## Cost
 
-A write without PUBLISH writes the same frame bytes as before and does no new work but reading one thread-local pointer.
+A write without PUBLISH adds no bytes to its frame and reads one thread-local pointer.
 Channel matching runs on the watch readers. Ordinary watches with the same channel set and other filters share the ring projection and its encoded frame.

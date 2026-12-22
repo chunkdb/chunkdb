@@ -1,22 +1,28 @@
 # Errors
 
+A conflicting COMMIT closes the transaction. If an earlier statement conflicts, clear the aborted transaction with ROLLBACK before retrying. The CLI shell does this automatically.
+
 | Error | When | What to do |
 | --- | --- | --- |
-| CONFLICT reason=chunk_changed | A COMMIT with writes finds a block that differs from its snapshot or a newer revision for a whole-chunk dependency on a participating table. | ROLLBACK, then retry from BEGIN. |
-| CONFLICT reason=duration | Duration from BEGIN exceeds the configured limit. After capture, the next executable statement past the limit reports it, including PING and DESCRIBE. HELLO does not run the transaction. SHOW CONNECTIONS, CANCEL and KILL CONNECTION return their own reply even if they end an expired transaction. The statement after them reports the conflict. | ROLLBACK and shorten the transaction. |
-| CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | ROLLBACK and retry promptly. |
-| CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | ROLLBACK, then retry from BEGIN. |
-| CONFLICT reason=table_changed | A statement tries to use a table absent from the snapshot or a table that has since been replaced or reopened. COMMIT also checks the tables you used. | ROLLBACK, refresh schema, and retry. |
-| INVALID_ARGUMENT | Snapshot bookkeeping exceeds the per-transaction or server-wide byte limit. | Check the configured limits or try again when there is capacity. |
-| INVALID_ARGUMENT | You run BEGIN on a server started with `--read-only`. | Run the transaction on a server started without `--read-only`. |
-| INVALID_ARGUMENT reason=archive_enabled | A multi-table write COMMIT would span independently sealed archives, or a write or BEGIN has a new ID. | Use one write table per transaction and no ID while WAL archiving is on. |
+| CONFLICT reason=chunk_changed | A COMMIT with writes finds a block that differs from its snapshot, or a newer revision of a chunk the transaction depends on as a whole. | Retry from BEGIN. |
+| CONFLICT reason=duration | The transaction is older than `--txn-max-duration-ms`. The next statement reports it, including PING, DESCRIBE and COMMIT. A request with an ID also gets it after waiting that long for the running request with the same ID. | Shorten the transaction. Repeat a request with an ID unchanged. |
+| CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | Retry promptly. |
+| CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | Retry from BEGIN. |
+| CONFLICT reason=table_changed | The table is not in the snapshot, or it has been dropped, renamed, swapped or altered since. | Refresh the schema and retry. |
+| CHECK_FAILED check=... | A block the transaction wrote fails a CHECK constraint. A statement leaves the transaction open, COMMIT ends it. | Correct the values. |
+| DISK_FULL | COMMIT finds too little disk space or a table at its `max_disk_bytes`. Nothing was written. See [Disk-full replies](../../protocol/disk-full.md). | Free space, then retry from BEGIN. |
+| INVALID_ARGUMENT | The statement does not run in this kind of transaction, uses IF VERSION, IF ABSENT or NOW() in a write, returns NEW of a DEFAULT COMMIT_TIME column, or publishes a second message. | Correct the statement. |
+| INVALID_ARGUMENT | The transaction exceeds a chunk-count or memory limit. | Reduce the transaction, or try again when there is memory. |
+| INVALID_ARGUMENT | BEGIN while a transaction is open, COMMIT without one, or BEGIN on a server started with `--read-only`. | End the open transaction, or use a writable server. |
+| INVALID_ARGUMENT reason=archive_enabled | WAL archiving is on, and COMMIT writes several tables or a write or COMMIT has a new ID. | Write one table per transaction and use no ID while archiving is on. |
+| INVALID_ARGUMENT reason=feature_disabled feature=commit_groups | A write or COMMIT has a new ID and the directory lacks the feature. COMMIT of several tables without an ID gets INVALID_ARGUMENT without a reason. | Run `ENABLE FEATURE 'commit_groups'`. |
+| INVALID_ARGUMENT reason=follower | A write names a follower table. | Write to the primary table. |
 | INVALID_ARGUMENT reason=id_reused | The ID names an earlier commit with other statements, parameters or tag. | Use a new ID for a new request, and repeat a request exactly. |
 | INVALID_ARGUMENT reason=id_transcript | COMMIT cannot compare a transaction with an ID, because one of its statements was refused before it ran, for example by a rate limit. Nothing was written. | Repeat the whole transaction with the same ID. |
-| INVALID_ARGUMENT reason=id_result_too_large | The result of the commit does not fit `--request-id-max-bytes`. | Raise the bound or write fewer tables. |
-| INVALID_ARGUMENT reason=transaction_recovery | RECOVER TABLE or DROP TABLE targets a table whose multi-table COMMIT left an unsettled decision. | Restart the writer, then retry. |
-| INVALID_ARGUMENT | You use a prohibited statement, IF VERSION, IF ABSENT, NOW() in a write, or exceed write/read limits. | Correct the statement or reduce the transaction. |
-| INVALID_ARGUMENT | You write inside a READ ONLY transaction, or run SCAN CHUNKS SINCE inside a transaction. | COMMIT or ROLLBACK first. |
-| OUTCOME_UNKNOWN stage=transaction_commit_sync | COMMIT made its decision visible and could not confirm its durability. Affected tables refuse later writes. | Restart the writer for a multi-table decision or a commit with an ID. A single-table decision without an ID can also use RECOVER TABLE. Check whether the transaction applied before retrying, or repeat it with the same ID. |
-| PERMISSION_DENIED | You lose a required right; COMMIT checks WRITE again. | Request access or ROLLBACK. |
+| INVALID_ARGUMENT reason=id_result_too_large | The result of the commit does not fit `--request-id-max-bytes`. Nothing was written. | Raise the bound or write fewer tables. |
+| INVALID_ARGUMENT reason=transaction_recovery | RECOVER TABLE or DROP TABLE names a table whose multi-table COMMIT, or commit with an ID, has an unknown outcome. | Restart the writer, then retry. |
+| NO_TABLE | The table does not exist, or you have no right on it. | Check the name and your rights. |
+| OUTCOME_UNKNOWN stage=transaction_commit_sync | COMMIT could not confirm that its decision is durable. The affected tables refuse later writes. | Restart the writer. RECOVER TABLE is enough after a one-table COMMIT without an ID. Then check whether the transaction applied, or repeat it with the same ID. |
+| PERMISSION_DENIED reason=permission_denied | You lack the right named by `right` on `table`. COMMIT checks WRITE again. | Request access or ROLLBACK. |
 
 [Transaction reference index](../TRANSACTION_STATEMENTS.md)

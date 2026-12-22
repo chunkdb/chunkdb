@@ -1,4 +1,6 @@
-# SWAP TABLES without an atomic exchange: design
+# SWAP TABLES without an atomic exchange
+
+The Windows server swaps tables as this note describes.
 
 SWAP TABLES uses an atomic directory exchange on Linux and macOS where the file system supports it ([table restore](RESTORE_TABLE.md#swap)).
 On Windows, three ordinary renames use one durable guard record to decide the swap.
@@ -25,7 +27,7 @@ Its name starts with a dot and is not a table name: listing and opening skip it,
 
 | Order | Bytes |
 |---|---|
-| 1 | `CKSW`, version `u16` = 1, reserved zero `u16` |
+| 1 | `CKSW`, version `u16` = 1 for a swap, reserved zero `u16` |
 | 2 | directory identity, 16 bytes |
 | 3 | first name: length `u8`, name bytes, table identity, 16 bytes |
 | 4 | second name: length `u8`, name bytes, table identity, 16 bytes |
@@ -35,7 +37,7 @@ Its name starts with a dot and is not a table name: listing and opening skip it,
 Names follow table-name rules and appear in strictly increasing order; identities are nonzero and differ.
 Publication writes and syncs a temporary file, moves it without replacing, and syncs the data directory.
 The Windows swap requires the exclusive writer lock and holds the catalog's table operations while it closes, moves and reopens the stores. An existing record refuses publication.
-Windows, Linux and macOS builds recognize the record. It uses no feature bit.
+Windows, Linux and macOS builds recognize the record. It uses no feature bit. PROMOTE TABLE uses version 2 of the same record on every platform. See [Table directory guard](../storage-format/table-directory-guard.md).
 
 ## Steps and crash points
 
@@ -82,14 +84,6 @@ A rename refused by another process holding a handle inside a table directory, s
 
 ## Platforms
 
-Windows takes the guarded renames. Linux and macOS still require a supported atomic directory exchange to start a swap. Using guarded renames as a fallback on those systems is outside the Windows change.
+Windows takes the guarded renames. Linux and macOS require a supported atomic directory exchange to start a swap.
 The statement, its rights, its reply, epochs, slots, grants and watch endings are the same on both paths; only the steps between closing and reopening the stores differ.
 Version clocks and grants of the reopened stores are decided after step 8 and do not depend on the path.
-
-## Checks
-
-Catalog tests exercise guarded renames on Windows and the atomic exchange on Linux and macOS, including refusal when the exchange is unsupported.
-Failure tests inject a failure at steps 2 to 7 and check the refusal or the fences, the record on disk, and RECOVER TABLE of each name.
-Windows subprocess crash tests stop before publication, after each move and sync, after guard removal and after reopening. They also interrupt startup recovery after each rename. The restarted catalog serves both names exchanged when the decision survived and both under their original names when publication did not happen.
-Record tests refuse a bad magic, version, reserved field, name order, identity, length and checksum, and a record beside damaged entries.
-Read-only, multi-process, ENABLE FEATURE and `chunkdb_verify` tests open a directory with a record.

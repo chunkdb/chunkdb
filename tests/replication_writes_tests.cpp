@@ -1,4 +1,4 @@
-// Synchronous writes of a replication group (docs/design/FAILOVER.md): the
+// Synchronous writes of a replication group (docs/design/SYNCHRONOUS_WRITES.md): the
 // write entry and the segmented log, commits with and without a quorum,
 // leader changes, restarts, repeats by ID and crashes.
 //
