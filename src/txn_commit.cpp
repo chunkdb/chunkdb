@@ -1636,7 +1636,7 @@ std::string ChunkStore::CommitTransactionGroup(TxnGroupJournal& journal, std::ve
                         }
                         const WalPathBuffer path(store.data_dir_, store.geometry_, change.target->coord);
                         store.TruncateWalTail(change.target->coord, change.target->chunk, change.boundary,
-                            true, WalPathName(path));
+                            true, store.WalPathName(path));
                     }
                 }
                 journal.Retire(false);
