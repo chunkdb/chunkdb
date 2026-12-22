@@ -9,7 +9,8 @@ namespace chunkdb::exporter {
 
 using Clock = std::chrono::steady_clock;
 
-Exporter::Exporter(ExporterOptions options) : options_(std::move(options)) {}
+Exporter::Exporter(ExporterOptions options, RetryClock retry_clock)
+    : options_(std::move(options)), retry_clock_(std::move(retry_clock)) {}
 
 Exporter::~Exporter() = default;
 
@@ -34,7 +35,7 @@ server_detail::MetricsScrape Exporter::Scrape(std::stop_token stop) {
     const auto deadline = Clock::now() + options_.timeout;
     const server_detail::MetricsScrape down{.available = false, .body = DownBody()};
     // After a failed connect or login, none again before retry_at_.
-    if (connection_ == nullptr && Clock::now() < retry_at_) return down;
+    if (connection_ == nullptr && retry_clock_() < retry_at_) return down;
     std::string failure;
     for (int attempt = 0; attempt < 2; ++attempt) {
         const bool reused = connection_ != nullptr;
@@ -44,7 +45,7 @@ server_detail::MetricsScrape Exporter::Scrape(std::stop_token stop) {
                     connection_ = std::make_unique<ChunkConnection>(options_, deadline, stop);
                 } catch (...) {
                     backoff_ = backoff_.count() == 0 ? kFirstBackoff : std::min(backoff_ * 2, kMaxBackoff);
-                    retry_at_ = Clock::now() + backoff_;
+                    retry_at_ = retry_clock_() + backoff_;
                     throw;
                 }
             }

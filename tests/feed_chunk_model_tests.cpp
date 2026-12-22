@@ -10,6 +10,7 @@
 #include "feed_test_utils.hpp"
 #include "sectioned_chunk_form.hpp"
 #include "test_utils.hpp"
+#include "wait_test_utils.hpp"
 #include "typed_chunk_form.hpp"
 
 namespace {
@@ -402,18 +403,16 @@ void BackgroundCheckpointFilesKeepFeedsAndSlots() {
             lease->store().SetBlockBits(1, 0, "01000000");
         }
         CheckedForm(*table, *feed_test::Next(*chunks), 0U);
-        auto metadata = std::async(std::launch::async, [&] { return Metadata(*table, {0, 0}, 5U); });
-        bool waited = metadata.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready;
+        auto metadata = test::RunUntilWaiting(test::WaitPoint::kCheckpointIo, [&] { return Metadata(*table, {0, 0}, 5U); });
         store->ResumeCheckpointBeforeWalRemovalForTests();
-        assert(metadata.get() != 0U && waited);
+        assert(metadata.get() != 0U);
         CheckedForm(*table, *feed_test::Next(*chunks), 5U);
 
         paused("11000000", 5U);
         auto created = std::async(std::launch::async, [&] { return table->CreateFeedSlot("consumer"); });
-        waited = created.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready;
+        assert(created.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
         store->ResumeCheckpointBeforeWalRemovalForTests();
         slot = created.get();
-        assert(waited);
         const auto next = Metadata(*table, {0, 0}, 6U);
         {
             auto lease = table->Acquire();

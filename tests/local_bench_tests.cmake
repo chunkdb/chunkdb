@@ -1,4 +1,5 @@
-# Exercise the real CLI paths with a private fixture. CTest bounds the entire suite.
+# CTest bounds the whole suite. Child wall time includes scheduling and disk
+# sync waits shared with parallel tests, even for these tiny workloads.
 cmake_minimum_required(VERSION 3.20)
 
 string(RANDOM LENGTH 20 ALPHABET 0123456789abcdef suffix)
@@ -61,7 +62,7 @@ endif()
 if(MINGW)
     message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench MinGW DLL imports")
     execute_process(COMMAND "${OBJDUMP}" -p "${LARGE_HEAP_BENCH}"
-        RESULT_VARIABLE status OUTPUT_VARIABLE imports ERROR_VARIABLE error TIMEOUT 10)
+        RESULT_VARIABLE status OUTPUT_VARIABLE imports ERROR_VARIABLE error)
     string(TOLOWER "${imports}" imports)
     if(NOT status STREQUAL "0" OR NOT imports MATCHES "dll name:"
        OR imports MATCHES "dll name:[^\r\n]*libstdc")
@@ -73,7 +74,7 @@ function(check_heap_samples durability warm_streams cache result)
     message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench ${durability} heap samples with ${cache} chunks")
     execute_process(COMMAND "${LARGE_HEAP_BENCH}" --data-dir "${large}" --cache "${cache}" --repeats 2
         --durability "${durability}" --heap-accounting --max-open-wal-streams 1 --log-level info
-        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
     string(REGEX MATCHALL "[^\r\n]+" rows "${output}")
     list(LENGTH rows count)
     if(NOT status STREQUAL "0" OR NOT count EQUAL 2)
@@ -184,7 +185,7 @@ file(MAKE_DIRECTORY "${failed_heap}")
 message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench failed checkpoint cleanup")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE=1"
     "${LARGE_HEAP_BENCH}" --data-dir "${failed_heap}" --cache 1 --repeats 1 --durability fsync-wal --heap-accounting
-    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 30)
+    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "large_world_bench error: injected checkpoint failure before image replacement"
    OR NOT output STREQUAL "")
     message(FATAL_ERROR "Expected a failed checkpoint and no heap JSON row (${status}): ${error}\n${output}")
@@ -196,28 +197,28 @@ endif()
 
 message(NOTICE "local_bench_cli: chunkdb_large_world_bench rejects --heap-accounting")
 execute_process(COMMAND "${LARGE_BENCH}" --heap-accounting
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting requires chunkdb_large_world_heap_bench")
     message(FATAL_ERROR "Expected the stock benchmark to reject heap accounting (${status}): ${error}")
 endif()
 
 message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench requires --heap-accounting")
 execute_process(COMMAND "${LARGE_HEAP_BENCH}"
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "chunkdb_large_world_heap_bench requires --heap-accounting")
     message(FATAL_ERROR "Expected the counting benchmark to require the heap flag (${status}): ${error}")
 endif()
 
 message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench scenario validation")
 execute_process(COMMAND "${LARGE_HEAP_BENCH}" --scenario flush --heap-accounting
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting requires the sparse-writes scenario")
     message(FATAL_ERROR "Expected heap accounting to reject other scenarios (${status}): ${error}")
 endif()
 
 message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench rejects CSV output")
 execute_process(COMMAND "${LARGE_HEAP_BENCH}" --output csv --heap-accounting
-    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error TIMEOUT 5)
+    RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
 if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting supplies its own JSON output")
     message(FATAL_ERROR "Expected heap accounting to reject CSV output (${status}): ${error}")
 endif()
@@ -227,7 +228,7 @@ function(expect_heap_flag_rejected flag)
     message(NOTICE "local_bench_cli: chunkdb_large_world_heap_bench rejects ${flag} with --heap-accounting")
     execute_process(COMMAND "${LARGE_HEAP_BENCH}" "${flag}" ${ARGN} --heap-accounting
         --data-dir "${large}/chunkdb-sync-probe.tmp"
-        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error TIMEOUT 5)
+        RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
     if(NOT status STREQUAL "1" OR NOT error MATCHES "--heap-accounting cannot be combined with ${flag}"
        OR NOT output STREQUAL "")
         message(FATAL_ERROR "Expected heap accounting to reject ${flag} (${status}): ${error}\n${output}")

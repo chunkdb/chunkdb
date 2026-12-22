@@ -10,6 +10,9 @@ namespace chunkdb::detail {
 
 // Internal physical-staging access; no runtime grouped writer is enabled here.
 struct ChunkVarsStorageAccess {
+    // Compact a reply's private copy without allocating a list of removals.
+    static void KeepPresent(ChunkVars& vars, std::span<const std::uint8_t> presence) noexcept;
+
     [[nodiscard]] static ChunkVars Clone(const ChunkVars& source, const ChunkStoragePolicyPtr& policy) {
         if (!policy.get()) throw std::invalid_argument("charged chunk storage clone needs an explicit policy");
         ChunkVars result(policy);

@@ -1,4 +1,5 @@
 #include "statement_control.hpp"
+#include "wait_test_hook.hpp"
 #include "request_storage_timing.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -205,6 +206,9 @@ std::stop_token StatementStopToken() {
 void StatementMutex::lock() {
     std::unique_lock lock(mutex_);
     const auto stopped = StatementStopToken();
+#ifdef CHUNKDB_FAILPOINTS
+    if (locked_) WaitTestHook::Notify(WaitTestHook::Point::kStatementMutex);
+#endif
     if (!changed_.wait(lock, stopped, [this] { return !locked_; })) {
         changed_.notify_all();
         CheckStatementCancellation();

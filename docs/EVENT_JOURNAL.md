@@ -1,7 +1,7 @@
 # Event journal
 
 chunkdb keeps the current state and a bounded change feed; a durable slot lets your application copy every committed change into a journal in its own store.
-The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/examples/journal/main.go) is a runnable implementation of the collection and resume steps.
+The [Go journal example](https://github.com/chunkdb/chunkdb-go/blob/main/v2/examples/journal/main.go) is a runnable implementation of the collection and resume steps.
 
 ## Collect changes
 

@@ -17,8 +17,6 @@
 
 #include "server_slots_test_utils.hpp"
 
-#ifdef CHUNKDB_WITH_OPENSSL
-
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 
@@ -367,11 +365,6 @@ int main() {
     TestBoundLogins();
     TestRelay();
     TestRequired();
+    std::puts("server_channel_binding passed");
     return 0;
 }
-
-#else
-
-int main() { return 0; }
-
-#endif

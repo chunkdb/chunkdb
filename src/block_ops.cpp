@@ -784,15 +784,24 @@ class BlockReadSnapshot {
         }
     }
 
-    std::vector<ColumnValue> Decode() && {
+    std::vector<ColumnValue> Decode(bool packed_bits) && {
         const auto& columns = layout_.schema().columns;
         const auto* in = packed_block.data();
         const auto decode = [&](const ChunkLayout::FixedColumn& fixed) -> ColumnValue {
             if (!valid_.test(fixed.column)) return std::monostate{};
             const auto shift = index_ * fixed.width % 8U;
-            auto value = DecodeBlockFixed(columns[fixed.column], in, shift, fixed.width);
+            const auto* source = in;
             in += (shift + fixed.width + 7U) / 8U;
-            return value;
+            const auto& column = columns[fixed.column];
+            // RESP carries bits as a bulk byte string. Keep inline digit
+            // strings when a byte vector would add a heap allocation.
+            if (packed_bits && column.type.kind == ColumnKind::kBits && fixed.width > std::string{}.capacity()) {
+                BytesValue value;
+                value.bytes.resize((fixed.width + 7U) / 8U);
+                ReadValueBits(source, shift, value.bytes.data(), fixed.width);
+                return value;
+            }
+            return DecodeBlockFixed(column, source, shift, fixed.width);
         };
         if (values_.empty()) {
             values_.reserve(columns.size());
@@ -855,8 +864,14 @@ BlockReadMetadata ChunkStore::GetBlockWithVersion3D(std::int64_t x, std::int64_t
     return ReadBlockAtAddress(coord, index, true);
 }
 
+BlockReadMetadata ChunkStore::ReadBlockForReply(std::int64_t x, std::int64_t y, std::int64_t z, bool with_version) {
+    const auto [coord, index] = geometry_.dims() == 3U ? geometry_.BlockToChunkAndIndex(x, y, z)
+                                                     : geometry_.BlockToChunkAndIndex(x, y);
+    return ReadBlockAtAddress(coord, index, with_version, nullptr, /*packed_bits=*/true);
+}
+
 BlockReadMetadata ChunkStore::ReadBlockAtAddress(
-    const ChunkCoord& coord, std::size_t index, bool with_version, const TxnSnapshot* snapshot) {
+    const ChunkCoord& coord, std::size_t index, bool with_version, const TxnSnapshot* snapshot, bool packed_bits) {
     const auto chunk = GetPointReadChunk(coord);
     BlockReadMetadata result;
     BlockReadSnapshot block(geometry_.layout(), index);
@@ -873,7 +888,7 @@ BlockReadMetadata ChunkStore::ReadBlockAtAddress(
     }
     if (snapshot != nullptr)
         (void)txn_history_->VisitAt(*snapshot, coord, [&](const TxnKeptState& kept) { capture(kept.View()); });
-    if (present) result.values = std::move(block).Decode();
+    if (present) result.values = std::move(block).Decode(packed_bits);
     return result;
 }
 

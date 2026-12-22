@@ -120,6 +120,9 @@ constexpr auto kHeartbeatReminder = std::chrono::seconds(30);
 }  // namespace
 
 #if defined(CHUNKDB_FAILPOINTS)
+static thread_local WriterPidProbe writer_pid_probe = nullptr;
+void SetWriterPidProbeForTests(WriterPidProbe probe) noexcept { writer_pid_probe = probe; }
+
 void SetWriterHeartbeatBeforeReplaceHookForTests(const std::function<void()>* hook) noexcept {
     writer_heartbeat_before_replace_hook.store(hook, std::memory_order_release);
 }
@@ -140,6 +143,9 @@ bool MetadataNamesDeadLocalProcess(const std::unordered_map<std::string, std::st
     const auto pid_it = meta.find("pid");
     if (pid_it == meta.end()) return true;
     const auto pid = ParseStoredInt64(pid_it->second);
+#ifdef CHUNKDB_FAILPOINTS
+    if (pid && writer_pid_probe) return !writer_pid_probe(*pid);
+#endif
     return !pid || !IsProcessAlive(*pid);
 }
 

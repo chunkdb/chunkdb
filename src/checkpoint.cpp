@@ -1,4 +1,5 @@
 #include "checkpoint.hpp"
+#include "wait_test_hook.hpp"
 #include "request_storage_timing.hpp"
 
 #include <algorithm>
@@ -212,6 +213,9 @@ bool ChunkStore::CheckpointHardBoundReached(std::size_t updates, std::size_t wal
 }
 
 void ChunkStore::AwaitChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const RegularChunk& chunk) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (chunk.checkpoint_io) WaitTestHook::Notify(WaitTestHook::Point::kCheckpointIo);
+#endif
     checkpoint_io_cv_.wait(lock, [&] { return !chunk.checkpoint_io; });
 }
 
@@ -219,6 +223,9 @@ template <typename Ready>
 void ChunkStore::AwaitStatementCheckpointIoLocked(std::unique_lock<RegularChunkMutex>& lock, Ready ready,
     std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (ready()) return;
+#ifdef CHUNKDB_FAILPOINTS
+    WaitTestHook::Notify(WaitTestHook::Point::kCheckpointIo);
+#endif
     const RequestStorageTimer request_wait(RequestStoragePhase::kCheckpointOwnershipWait);
     const auto stop = StatementStopToken();
     if (!stop.stop_possible() && !deadline) {

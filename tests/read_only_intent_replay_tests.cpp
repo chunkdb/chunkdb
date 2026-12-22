@@ -28,6 +28,7 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "test_utils.hpp"
+#include "wait_test_utils.hpp"
 
 namespace {
 
@@ -1209,13 +1210,10 @@ void TestReaderProbeCannotStopWriterStart() {
         // What a reader holds while it looks at the lease.
         const int probe = ::open(lease.c_str(), O_RDONLY | O_CLOEXEC);
         assert(probe >= 0 && ::flock(probe, LOCK_SH) == 0);
-        auto started = std::async(std::launch::async, [&config] {
+        auto started = chunkdb::test::RunUntilWaiting(chunkdb::test::WaitPoint::kWriterProbe, [&config] {
             chunkdb::ChunkStore writer(config);
             return writer.GetBlockBits(0, 0);
         });
-        // The writer cannot finish starting while the probe is held; a
-        // writer that took the probe for another writer would be ready.
-        assert(started.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
         ::close(probe);
         assert(started.get() == "10101");
     }

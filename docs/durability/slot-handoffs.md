@@ -6,7 +6,7 @@ Every slot emits changes only through a completed prefix whose durability the ta
 
 Other tables default to a 100 ms frontier interval. An explicit `--slot-sync-ms` applies to all tables and schedules the full frontier pass directly at the requested interval. A worker restart on the same open table keeps its pending frontier deadline. Storage work, ACK and retention work on the same worker, and scheduling can extend the time between publications.
 
-`fsync-wal` with the shared durability log uses the full frontier pass and the 100 ms default.
+With the shared durability log, `fsync-wal` keeps the 100 ms default. After the first pass, the default periodic worker can skip locking every resident chunk because completed writes have already flushed their native WAL batches. It still syncs the tracked native WAL files and directories and waits for overlapping WAL boundary syncs before persisting the frontier.
 
 ## Periodic ACKs
 

@@ -26,6 +26,7 @@
 #include <version>
 
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/chunk_vars.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/lifecycle_log.hpp"
 #include "chunkdb/logging.hpp"
@@ -81,6 +82,17 @@
 #endif
 
 namespace chunkdb {
+struct IdleTransportTestAccess {
+    static auto Deadline(const ServerConnection& connection) {
+        return IdleIo::NextDeadline(connection, false);
+    }
+    static void FinishReply(ChunkServer& server, ServerConnection& connection, std::chrono::steady_clock::time_point now) {
+        IdleIo io(server);
+        connection.phase = ServerConnection::Phase::kReply;
+        connection.output_deadline = now + std::chrono::seconds(1);
+        assert(io.Write(connection, false, now));
+    }
+};
 void SetServerSocketConfigFailpointForTests(
     std::size_t send_failures,
     std::size_t nonblocking_failures) noexcept;
@@ -659,14 +671,14 @@ class RawClient {
         return false;
     }
 
-    std::string ReadBulkText() {
+    std::string ReadBulkText(std::string storage = {}) {
         const std::string header = ReadLine();
         const std::size_t len = ParseBulkLength(header);
         const bool large = len > kLargeTransferBytes;
         if (large) {
             std::cerr << "bulk read started " << ReadContext() << " expected=" << len << '\n';
         }
-        const std::string payload = ReadExact(len);
+        auto payload = ReadExact(len, std::move(storage));
         const std::string crlf = ReadExact(2);
         if (crlf != "\r\n") {
             throw std::runtime_error("invalid bulk text terminator");
@@ -975,52 +987,46 @@ class RawClient {
     // which reports the bytes written, and here, with the bytes received. The
     // first pause of `stall_report_after_` is described once while both
     // sockets are open.
-    std::string ReadExact(std::size_t size) {
-        std::string out;
-        out.reserve(size);
+    std::string ReadExact(std::size_t size, std::string out = {}) {
+        out.resize(size);
+        std::size_t done = pending_.copy(out.data(), size);
+        pending_.erase(0, done);
         IoTrace trace;
         const bool large = size > kLargeTransferBytes;
         std::size_t next_progress = kTransferProgressBytes;
         bool stall_reported = false;
         if (large) chunkdb::test::FeedPhaseWatchdog::Phase("client: read 0 of " + std::to_string(size) + " bytes");
 
-        while (out.size() < size) {
+        while (done < size) {
             if (test_read_deadline_ && Clock::now() >= *test_read_deadline_) {
                 throw std::runtime_error("test read deadline " + ReadContext() +
-                    " expected=" + std::to_string(size) + " received=" + std::to_string(out.size()) + trace.Describe("recv") + StallDetail());
-            }
-            if (!pending_.empty()) {
-                const std::size_t take = std::min(size - out.size(), pending_.size());
-                out.append(pending_.data(), take);
-                pending_.erase(0, take);
-                if (large && out.size() >= next_progress) {
-                    chunkdb::test::FeedPhaseWatchdog::Phase(
-                        "client: read " + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes");
-                    next_progress = (out.size() / kTransferProgressBytes + 1U) * kTransferProgressBytes;
-                }
-                continue;
+                    " expected=" + std::to_string(size) + " received=" + std::to_string(done) + trace.Describe("recv") + StallDetail());
             }
             if (large && !stall_reported && trace.SinceLastByte() >= stall_report_after_) {
                 stall_reported = true;
                 RecordStall("bulk read stalled " + ReadContext() + " expected=" + std::to_string(size) +
-                    " received=" + std::to_string(out.size()) + trace.Describe("recv"));
+                    " received=" + std::to_string(done) + trace.Describe("recv"));
             }
 
-            char buffer[4096];
+            const auto take = std::min<std::size_t>(size - done, 65536U);
 #ifdef _WIN32
-            const int read = recv(socket_, buffer, static_cast<int>(sizeof(buffer)), 0);
+            const int read = recv(socket_, out.data() + done, static_cast<int>(take), 0);
 #else
-            const ssize_t read = recv(socket_, buffer, sizeof(buffer), 0);
+            const ssize_t read = recv(socket_, out.data() + done, take, 0);
 #endif
+            const bool retry = read < 0 && IsWouldBlockError();
             trace.Returned(read > 0);
             if (read <= 0) {
-                if (read < 0 && IsWouldBlockError()) {
-                    continue;
-                }
+                if (retry) continue;
                 throw std::runtime_error("socket closed while reading exact payload " + ReadContext() +
-                    " expected=" + std::to_string(size) + " received=" + std::to_string(out.size()) + trace.Describe("recv") + StallDetail());
+                    " expected=" + std::to_string(size) + " received=" + std::to_string(done) + trace.Describe("recv") + StallDetail());
             }
-            pending_.append(buffer, static_cast<std::size_t>(read));
+            done += static_cast<std::size_t>(read);
+            if (large && done >= next_progress) {
+                chunkdb::test::FeedPhaseWatchdog::Phase(
+                    "client: read " + std::to_string(done) + " of " + std::to_string(size) + " bytes");
+                next_progress = (done / kTransferProgressBytes + 1U) * kTransferProgressBytes;
+            }
         }
 
         return out;
@@ -4001,8 +4007,7 @@ void TestHandshakeIsBounded() {
         assert(client.WaitForClose(std::chrono::milliseconds(1000)));
     }
     {
-        // HELLOs paced below the I/O timeout, never enough to reach
-        // max_auth_failures: the connection still ends at the deadline.
+        // A failed HELLO leaves the original handshake deadline in force.
         auto engine_cfg = chunkdb::EngineConfig{.require_auth = true, .max_auth_failures = 1000};
         auto server_cfg = BaseServerConfig();
         server_cfg.client_io_timeout_ms = 800;
@@ -4020,26 +4025,12 @@ void TestHandshakeIsBounded() {
         const auto server_key = chunkdb::crypto::HmacSha256(salted, chunkdb::crypto::Bytes("Server Key"));
         assert(stored_key == verifier.stored_key && server_key == verifier.server_key);
         RawClient client("127.0.0.1", harness.port);
-        const auto started = std::chrono::steady_clock::now();
-        bool closed = false;
+        client.SendLine("HELLO 3");
+        assert(client.ReadLine().starts_with("-ERR AUTH_REQUIRED"));
         std::string last;
-        while (!closed && std::chrono::steady_clock::now() - started < std::chrono::seconds(4)) {
-            try {
-                client.SendLine("HELLO 3");
-                last = client.ReadLine();
-            } catch (const std::exception&) {
-                closed = true;
-                break;
-            }
-            if (last.rfind("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed", 0) == 0) {
-                closed = client.WaitForClose(std::chrono::seconds(1));
-                break;
-            }
-            assert(last.rfind("-ERR AUTH_REQUIRED", 0) == 0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        }
-        assert(closed);
-        assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2500));
+        assert(client.ReadLineWithin(std::chrono::seconds(10), &last));
+        assert(last.starts_with("-ERR PROTOCOL reason=hello_timeout"));
+        assert(client.WaitForClose(std::chrono::seconds(10)));
         const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
         RawClient ok("127.0.0.1", harness.port);
         ok.SendBytes(chunkdb::test::HelloUserBytes(login, kAdminUser));
@@ -4076,16 +4067,13 @@ void TestHandshakeIsBounded() {
         server_cfg.client_io_timeout_ms = 800;
         ServerHarness harness("handshake-scram-deadline", BaseStoreConfig(), engine_cfg, server_cfg);
         RawClient stalled("127.0.0.1", harness.port);
-        const auto started = std::chrono::steady_clock::now();
         const auto login = chunkdb::scram::StartClientLogin(kAdminUser, chunkdb::scram::NewNonce());
         stalled.SendBytes(chunkdb::test::HelloUserBytes(login, kAdminUser));
         assert(stalled.ReadLine().rfind("+SCRAM r=", 0) == 0);
         std::string line;
-        if (stalled.ReadLineWithin(std::chrono::seconds(3), &line)) {
-            assert(line.rfind("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed", 0) == 0);
-        }
-        assert(stalled.WaitForClose(std::chrono::seconds(1)));
-        assert(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(2500));
+        assert(stalled.ReadLineWithin(std::chrono::seconds(10), &line));
+        assert(line.starts_with("-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed"));
+        assert(stalled.WaitForClose(std::chrono::seconds(10)));
     }
 }
 
@@ -4099,27 +4087,33 @@ void TestHelloDeadlineEndsAPartialLine() {
     ServerHarness harness("hello-partial", BaseStoreConfig(), engine_cfg, server_cfg);
     const std::string refused = "-ERR PROTOCOL reason=hello_timeout HELLO 3 was not completed within the I/O timeout\r\n";
     {
-        // The line starts half way to the deadline; a line deadline of its
-        // own would end it 500 ms after the HELLO deadline.
+        // A partial line and a failed login both leave the original HELLO
+        // deadline in force, even when the new I/O deadline is later.
+        using namespace std::chrono_literals;
+        const Clock::time_point start{};
+        chunkdb::ServerConnection connection;
+        connection.phase = chunkdb::ServerConnection::Phase::kInput;
+        connection.handshake_deadline = start + 1s;
+        connection.idle_deadline = start + 10s;
+        connection.input_deadline = start + 1500ms;
+        assert(chunkdb::IdleTransportTestAccess::Deadline(connection) == start + 1s);
+        connection.input_deadline.reset();
+        chunkdb::IdleTransportTestAccess::FinishReply(*harness.server, connection, start + 700ms);
+        assert(chunkdb::IdleTransportTestAccess::Deadline(connection) == start + 1s);
+
         RawClient slow("127.0.0.1", harness.port);
-        const auto start = Clock::now();
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        slow.SendBytes("HELLO");
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        slow.SendBytes(" 3");
+        slow.SendBytes("HELLO 3");
         std::string reply;
-        assert(slow.ReadLineWithin(std::chrono::milliseconds(2500), &reply));
+        assert(slow.ReadLineWithin(10s, &reply));
         assert(reply == refused);
-        assert(Clock::now() - start < std::chrono::milliseconds(1350));
-        assert(slow.WaitForClose(std::chrono::seconds(1)));
+        assert(slow.WaitForClose(10s));
     }
     {
         RawClient silent("127.0.0.1", harness.port);
-        const auto start = Clock::now();
         std::string reply;
-        assert(silent.ReadLineWithin(std::chrono::milliseconds(2500), &reply));
+        assert(silent.ReadLineWithin(std::chrono::seconds(10), &reply));
         assert(reply == refused);
-        assert(Clock::now() - start < std::chrono::milliseconds(1350));
+        assert(silent.WaitForClose(std::chrono::seconds(10)));
     }
 }
 
@@ -4462,7 +4456,40 @@ void TestChunkPutRequiresHelloBeforePayload() {
 class LargestChunkInputObserver final : public WorkerHandoffHook {
   public:
     std::uint64_t id = 0U;
+    std::weak_ptr<chunkdb::ServerConnection> transport;
+    std::chrono::milliseconds timeout{};
+    std::atomic<std::size_t> renewals{0U};
+
+    // Only the socket owner visits these hooks. A successful write must
+    // buy a full interval, even when it ends a continuation buffer. Force
+    // one would-block after progress and check that it buys no extra time.
+    std::optional<int> PlainReplySendError(std::uint64_t connection, int) override {
+        if (connection != id || !deadline_floor_) return std::nullopt;
+        const auto current = transport.lock();
+        assert(current && current->output_deadline && *current->output_deadline >= *deadline_floor_);
+        if (renewals.load() == 0U && !blocked_deadline_) {
+            blocked_deadline_ = current->output_deadline;
+#ifdef _WIN32
+            return WSAEWOULDBLOCK;
+#else
+            return EAGAIN;
+#endif
+        }
+        if (blocked_deadline_) {
+            assert(current->output_deadline == blocked_deadline_);
+            blocked_deadline_.reset();
+        }
+        deadline_floor_.reset();
+        ++renewals;
+        return std::nullopt;
+    }
+
     void Run(Point point, std::size_t value) override {
+        if (point == Point::kAfterReplyBufferWrite) {
+            if (const auto current = transport.lock(); current && current->reply_continuation)
+                deadline_floor_ = Clock::now() + timeout;
+            return;
+        }
         if (value != id) return;
         switch (point) {
             case Point::kBeforeWorkerReceive: WorkerHandoffHook::Run(point, value); break;
@@ -4508,7 +4535,7 @@ class LargestChunkInputObserver final : public WorkerHandoffHook {
     [[nodiscard]] std::string Describe() const {
         constexpr std::array names{"none", "queued", "granted", "refused"};
         std::string description = "server_request_bytes=" + std::to_string(received()) + " payload_credit=" +
-            names[static_cast<std::size_t>(credit_.load())];
+            names[static_cast<std::size_t>(credit_.load())] + " reply_deadline_renewals=" + std::to_string(renewals.load());
 #if defined(__cpp_lib_atomic_shared_ptr)
         const auto frame = frame_.load(std::memory_order_acquire);
 #else
@@ -4520,6 +4547,7 @@ class LargestChunkInputObserver final : public WorkerHandoffHook {
 
   private:
     enum class Credit { kNone, kQueued, kGranted, kRefused };
+    std::optional<Clock::time_point> deadline_floor_, blocked_deadline_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::size_t registered_bytes_ = 0U;
@@ -4559,9 +4587,14 @@ void TestChunkPutIfLargestGeometry() {
     const std::size_t presence_bytes = (harness.geometry().ChunkBlockCount() + 7U) / 8U;
     assert(payload_bytes == 64U * 1024U * 1024U);
 
+    // Fault in the fixed-width reply buffer before the server starts its
+    // write deadline. Reuse the upload storage for the second large GET.
+    std::string seed(ChunkFormLimit(harness, "default") - chunkdb::kVarMaxChunkBytesLimit, '\0');
     RawClient client("127.0.0.1", harness.port);
     client.SendLine("HELLO 3");
     input->id = std::stoull(ReadHelloReply(client).at("connection_id"));
+    input->transport = chunkdb::FeedDeliveryTestAccess::TransportConnection(*harness.server, input->id);
+    input->timeout = std::chrono::milliseconds(server_cfg.client_io_timeout_ms);
     constexpr std::array requests{"seed_set", "seed_get", "conditional_set", "stale_set", "read_back"};
     const auto timing = std::make_shared<chunkdb::RequestTimingConnection>(0U, requests.size(), 1U);
     server_cfg.request_timing->Register(input->id, timing);
@@ -4589,14 +4622,17 @@ void TestChunkPutIfLargestGeometry() {
     chunkdb::FeedDeliveryTestAccess::SetObserverHook(*harness.server, input.get());
     // Seed a known version before exercising the largest conditional replace.
     client.SendLine("SET BLOCK 0 0 IN default bits = b'" + std::string(512, '0') + "'");
-    (void)ReadVersion(client);
+    const auto version = ReadVersion(client);
     client.SendLine("GET CHUNK 0 0 FROM default");
-    const std::uint64_t version = ParseChunkForm(client.ReadBulkText(), presence_bytes, payload_bytes).version;
+    const auto seed_version = ParseChunkForm(client.ReadBulkText(std::move(seed)), presence_bytes, payload_bytes).version;
+    assert(seed_version == version);
+    const auto seed_renewals = input->renewals.load();
+    assert(seed_renewals >= payload_bytes / 65536U);
     std::string payload(payload_bytes, '\0');
     for (std::size_t i = 0; i < payload.size(); i += 4093) {
         payload[i] = static_cast<char>(i % 251 + 1);
     }
-    const std::string frame = Frame(ChunkFormOf(std::string(presence_bytes, '\xFF'), payload));
+    std::string frame = Frame(ChunkFormOf(std::string(presence_bytes, '\xFF'), payload));
     const std::string set = "SET CHUNK 0 0 IN default $1 IF VERSION " + std::to_string(version) + "\r\n";
     const std::string_view framed(frame);
     const auto body = framed.find('\n') + 1U;
@@ -4622,7 +4658,8 @@ void TestChunkPutIfLargestGeometry() {
     client.SendBytes(set + frame);
     assert(client.ReadLine() == "-ERR VERSION_MISMATCH current=" + std::to_string(written) + " reason=version_mismatch\r\n");
     client.SendLine("GET CHUNK 0 0 FROM default");
-    const auto read_back = ParseChunkForm(client.ReadBulkText(), presence_bytes, payload_bytes);
+    const auto read_back = ParseChunkForm(client.ReadBulkText(std::move(frame)), presence_bytes, payload_bytes);
+    assert(input->renewals.load() - seed_renewals >= payload_bytes / 65536U);
     assert(read_back.version == written);
     assert(read_back.presence == std::string(presence_bytes, '\xFF'));
     assert(read_back.payload == payload);
@@ -7216,18 +7253,20 @@ void TestIdleClientRemainsConnectedBetweenCommands() {
     };
     auto server_cfg = BaseServerConfig();
     server_cfg.worker_threads = 1;
-    server_cfg.client_io_timeout_ms = 150;
-    server_cfg.idle_connection_timeout_ms = 1000;
-
     ServerHarness harness("idle-client-kept-alive", store_cfg, engine_cfg, server_cfg);
+    chunkdb::ServerConnection connection;
+    connection.session.greeted = true;
+    const Clock::time_point replied{};
+    chunkdb::IdleTransportTestAccess::FinishReply(*harness.server, connection, replied);
+    const auto idle = chunkdb::IdleTransportTestAccess::Deadline(connection);
+    assert(idle == replied + std::chrono::milliseconds(server_cfg.idle_connection_timeout_ms));
+    assert(idle > replied + std::chrono::milliseconds(server_cfg.client_io_timeout_ms));
     RawClient client("127.0.0.1", harness.port);
 
     client.Hello();
 
     client.SendLine("PING");
     assert(client.ReadLine() == "+PONG\r\n");
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
 
     client.SendLine("PING");
     assert(client.ReadLine() == "+PONG\r\n");

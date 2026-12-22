@@ -309,7 +309,7 @@ void TestActivateAfterCheckpointUnlink() {
     assert(synced);
 }
 
-struct FailingGroupGate final : SharedDurabilityLogTestHook {
+struct QueuedGroupGate final : SharedDurabilityLogTestHook {
     void Queued() noexcept override {
         // Submit serializes these callbacks under the queue lock.
         if (++queued == 3U) current_queued.count_down();
@@ -319,24 +319,31 @@ struct FailingGroupGate final : SharedDurabilityLogTestHook {
         if (++syncs == 1U) {
             first_sync.count_down();
             release_first.wait();
+        } else if (syncs == 2U) {
+            second_sync.count_down();
+            release_second.wait();
         } else {
-            assert(syncs == 2U);
-            failing_sync.count_down();
-            release_failure.wait();
+            assert(syncs == 3U && expect_third);
+            third_sync.count_down();
+            release_third.wait();
         }
     }
+    bool expect_third = false;
     unsigned queued = 0U, syncs = 0U;
     std::latch current_queued{1}, next_queued{1}, first_sync{1}, release_first{1};
-    std::latch failing_sync{1}, release_failure{1};
+    std::latch second_sync{1}, release_second{1}, third_sync{1}, release_third{1};
 };
 
-void TestQueuedLogSyncFailure(bool rollback_failure) {
-    test::ScopedTempDir dir("chunkdb-shared-log-queued-failure");
+enum class GroupOutcome { kSuccess, kSyncFailure, kRollbackFailure };
+
+void TestQueuedGroups(GroupOutcome outcome) {
+    test::ScopedTempDir dir("chunkdb-shared-log-queued");
     const auto config = Config(dir.path());
     PrepareMarkedStore(config);
     {
         ChunkStore store(config);
-        FailingGroupGate gate;
+        QueuedGroupGate gate;
+        gate.expect_third = outcome == GroupOutcome::kSuccess;
         SetSharedDurabilityLogTestHook(&gate);
         enum class Result { kAcknowledged, kDefiniteFailure, kUnknown };
         const auto write = [&](std::int64_t block) {
@@ -358,14 +365,27 @@ void TestQueuedLogSyncFailure(bool rollback_failure) {
         gate.current_queued.wait();
         gate.release_first.count_down();
         assert(first.get() == Result::kAcknowledged);
-        gate.failing_sync.wait();
+        gate.second_sync.wait();
         auto next_a = std::async(std::launch::async, write, 12);
         auto next_b = std::async(std::launch::async, write, 16);
         gate.next_queued.wait();
-        {
+        if (outcome == GroupOutcome::kSuccess) {
+            // The third group reuses the first wait queue. Its leader and
+            // follower must still wait for their own sync to finish.
+            gate.release_second.count_down();
+            gate.third_sync.wait();
+            assert(current_a.get() == Result::kAcknowledged);
+            assert(current_b.get() == Result::kAcknowledged);
+            assert(next_a.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+            assert(next_b.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+            gate.release_third.count_down();
+            assert(next_a.get() == Result::kAcknowledged);
+            assert(next_b.get() == Result::kAcknowledged);
+        } else {
+            const bool rollback_failure = outcome == GroupOutcome::kRollbackFailure;
             txn_test::ScopedEnv sync_fault(kSyncFailure, "1");
             txn_test::ScopedEnv rollback_fault(kRollbackSyncFailure, rollback_failure ? "1" : "");
-            gate.release_failure.count_down();
+            gate.release_second.count_down();
             const auto current_result = rollback_failure ? Result::kUnknown : Result::kDefiniteFailure;
             assert(current_a.get() == current_result);
             assert(current_b.get() == current_result);
@@ -373,15 +393,22 @@ void TestQueuedLogSyncFailure(bool rollback_failure) {
             assert(next_b.get() == Result::kDefiniteFailure);
         }
         SetSharedDurabilityLogTestHook(nullptr);
-        assert(store.RuntimeStats().wal_batch_synced_updates == 1U);
-        assert(store.RuntimeStats().wal_batch_syncs == 1U);
-        Refuses([&] { store.SetBlockBits(20, 0, kAfter); }, "fail-closed");
-        Refuses([&] { store.WalBarrier(); }, "fail-closed");
-        for (const auto block : {4, 8, 12, 16}) assert(!std::filesystem::exists(Wal(config, block)));
+        if (outcome == GroupOutcome::kSuccess) {
+            assert(store.RuntimeStats().wal_batch_synced_updates == 5U);
+            assert(store.RuntimeStats().wal_batch_syncs == 3U);
+        } else {
+            assert(store.RuntimeStats().wal_batch_synced_updates == 1U);
+            assert(store.RuntimeStats().wal_batch_syncs == 1U);
+            Refuses([&] { store.SetBlockBits(20, 0, kAfter); }, "fail-closed");
+            Refuses([&] { store.WalBarrier(); }, "fail-closed");
+            for (const auto block : {4, 8, 12, 16}) assert(!std::filesystem::exists(Wal(config, block)));
+        }
     }
     ChunkStore recovered(config);
     assert(recovered.GetBlockBits(0, 0) == kBefore);
-    for (const auto block : {4, 8, 12, 16, 20}) assert(recovered.GetBlockBits(block, 0) == kAbsent);
+    for (const auto block : {4, 8, 12, 16})
+        assert(recovered.GetBlockBits(block, 0) == (outcome == GroupOutcome::kSuccess ? kAfter : kAbsent));
+    assert(recovered.GetBlockBits(20, 0) == kAbsent);
 }
 
 void TestAdmission() {
@@ -906,6 +933,63 @@ void TestWritersAndBarrierContinueDuringSuccessorPreparation() {
     assert(!std::filesystem::exists(Segment(config)));
     assert(std::filesystem::file_size(Segment(config, kSecondSegment)) == kSmallSegmentTarget);
     assert(store.GetBlockBits(0, 0) == kBefore && store.GetBlockBits(4, 0) == kAfter);
+}
+
+void TestRotationHandsTurnToQueuedWriters() {
+    test::ScopedTempDir dir("chunkdb-shared-log-rotation-turn");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    struct RotationGate final : SmallSegments {
+        explicit RotationGate(std::filesystem::path path) : successor(std::move(path)) {}
+        void Queued() noexcept override {
+            if (++queued == 4U) followers_queued.count_down();
+        }
+        void BeforeSync() noexcept override {
+            if (++syncs == 2U) {
+                leader_syncing.count_down();
+                release_leader.wait();
+            } else if (syncs == 3U) {
+                followers_after_rotation = std::filesystem::exists(successor);
+            }
+        }
+        // Later groups can request more rotations. Gate only the first.
+        void BeforeSuccessorPadding() override {
+            if (padding_seen.exchange(true)) return;
+            preparing.count_down();
+            release_padding.wait();
+        }
+        void RotationWaiting() noexcept override {
+            if (!waiting_seen.exchange(true)) rotation_waiting.count_down();
+        }
+        const std::filesystem::path successor;
+        unsigned queued = 0U, syncs = 0U;
+        bool followers_after_rotation = false;
+        std::atomic<bool> padding_seen{false}, waiting_seen{false};
+        std::latch preparing{1}, release_padding{1}, rotation_waiting{1};
+        std::latch leader_syncing{1}, release_leader{1}, followers_queued{1};
+    } gate(Segment(config, kSecondSegment));
+    {
+        ChunkStore store(config);
+        const auto write = [&](std::int64_t block) { store.SetBlockBits(block, 0, kAfter); };
+        write(0);
+        gate.preparing.wait();
+        auto leader = std::async(std::launch::async, write, 4);
+        gate.leader_syncing.wait();
+        auto follower_a = std::async(std::launch::async, write, 8);
+        auto follower_b = std::async(std::launch::async, write, 12);
+        gate.followers_queued.wait();
+        gate.release_padding.count_down();
+        gate.rotation_waiting.wait();
+        assert(!std::filesystem::exists(gate.successor));
+        gate.release_leader.count_down();
+        // No other writer arrives, so each handoff must wake its successor.
+        for (auto* writer : {&leader, &follower_a, &follower_b}) writer->get();
+        assert(gate.followers_after_rotation);
+        assert(store.RuntimeStats().wal_batch_syncs == 3U);
+        assert(store.RuntimeStats().wal_batch_synced_updates == 4U);
+    }
+    ChunkStore recovered(config);
+    for (const auto block : {0, 4, 8, 12}) assert(recovered.GetBlockBits(block, 0) == kAfter);
 }
 
 void TestSmallLogCloseSyncsNativeWal() {
@@ -2110,7 +2194,8 @@ int main(int argc, char** argv) {
         TestLogSyncFailure();
         TestFailedCheckpointUnlinkSync();
         TestActivateAfterCheckpointUnlink();
-        for (const bool rollback_failure : {false, true}) TestQueuedLogSyncFailure(rollback_failure);
+        for (const auto outcome : {GroupOutcome::kSuccess, GroupOutcome::kSyncFailure, GroupOutcome::kRollbackFailure})
+            TestQueuedGroups(outcome);
         TestAdmission();
         TestCatalogBackupAndRestore();
         TestReadOnlyOpenDuringWriterStart();
@@ -2129,6 +2214,7 @@ int main(int argc, char** argv) {
             TestSuccessorPaddingSpaceErrorRetiresWithGrowingSegment(fault);
         TestStaleReclamationSkipsNativeBarrier();
         TestWritersAndBarrierContinueDuringSuccessorPreparation();
+        TestRotationHandsTurnToQueuedWriters();
         TestPaddedSegment();
         TestLegacySegmentZeroTailIsTorn();
         TestSmallLogCloseSyncsNativeWal();

@@ -13,8 +13,7 @@ namespace chunkdb::test {
 // process writes its output to; empty until that line is complete. A process
 // given port 0 picks a free port and keeps it, so no other listener can take
 // it between a choice and the bind.
-inline std::optional<std::uint16_t> LogLinePort(const std::filesystem::path& log, const std::string& message) {
-    std::ifstream input(log, std::ios::binary);
+inline std::optional<std::uint16_t> LogLinePort(std::istream& input, const std::string& message) {
     std::string line;
     while (std::getline(input, line)) {
         if (input.eof()) break;  // A line without its newline is still being written.
@@ -24,6 +23,11 @@ inline std::optional<std::uint16_t> LogLinePort(const std::filesystem::path& log
         return static_cast<std::uint16_t>(std::stoul(line.substr(at + 6U)));
     }
     return std::nullopt;
+}
+
+inline std::optional<std::uint16_t> LogLinePort(const std::filesystem::path& log, const std::string& message) {
+    std::ifstream input(log, std::ios::binary);
+    return LogLinePort(input, message);
 }
 
 // The port a chunkdb_server process names in its INFO line `ready to accept
