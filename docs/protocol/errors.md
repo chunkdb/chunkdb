@@ -24,7 +24,7 @@ Clients classify errors by code and structured keys and preserve unknown keys.
 | backoff | BUSY, DISK_FULL, RATE_LIMITED | Wait for capacity or free space. Honor `retry_after_ms` when present. |
 | reread | CONDITION_FAILED, SCHEMA_MISMATCH, VERSION_MISMATCH | Refresh the relevant rows, version or schema before retrying. |
 | rerun | CONFLICT | Restart the whole transaction. |
-| unknown_outcome | OUTCOME_UNKNOWN | Inspect recovery state; never retry automatically. |
+| unknown_outcome | OUTCOME_UNKNOWN | Inspect recovery state; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered. |
 | fatal | All other and unknown codes | Correct the request or resolve the reported condition. |
 
 CHECK_FAILED includes `check`, the CHECK constraint a write or ADD CHECK found false; nothing changes.

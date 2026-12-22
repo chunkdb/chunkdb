@@ -86,11 +86,11 @@ void OrdinaryCancellationRollsBack() {
     }
 }
 void ConditionalDecisionArbitrates() {
-    for (const auto phase : {ConditionalMutationPausePoint::kAfterWalAppend,
-                             ConditionalMutationPausePoint::kAfterCommitIntentPublish}) {
+    for (const auto phase : {ConditionalMutationPausePoint::kBeforeWalAppend,
+                             ConditionalMutationPausePoint::kAfterWalAppend}) {
         test::ScopedTempDir dir("chunkdb-cancel-conditional");
         const auto config = Config(dir.path(), DurabilityMode::kFsyncWal);
-        const bool before = phase == ConditionalMutationPausePoint::kAfterWalAppend;
+        const bool before = phase == ConditionalMutationPausePoint::kBeforeWalAppend;
         {
             ChunkStore store(config);
             store.SetBlockBits(0, 0, "1000");
@@ -202,12 +202,11 @@ void TransactionSyncFailureRejectsWaitingWriter() {
     assert(!txn_test::HasTxnIntent(dir.path()));
 }
 
-void RollbackIntentCleanupFailureRejectsWaitingWriter() {
+void ConditionalRepairFailureRejectsWaitingWriter() {
     test::ScopedTempDir dir("chunkdb-fenced-conditional-writer");
     const auto config = Config(dir.path(), DurabilityMode::kFsyncWal);
     const Geometry geometry(config.geometry);
     const auto wal = ChunkWalPath(dir.path(), geometry, {0, 0});
-    const auto intent = ConditionalIntentPath(dir.path(), geometry, {0, 0});
     {
         ChunkStore store(config);
         store.SetBlockBits(0, 0, "1000");
@@ -217,16 +216,14 @@ void RollbackIntentCleanupFailureRejectsWaitingWriter() {
         const auto version = next.version;
         next.payload[0] = 2U;
         const auto resident = FeatureActivationTestAccess::Resident(store);
-        store.ArmConditionalMutationPauseForTests(ConditionalMutationPausePoint::kBeforeRollbackIntentPublish);
-        txn_test::ScopedEnv publish_fault("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
-        txn_test::ScopedEnv cleanup_fault("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_CLEANUP_UNLINK_FAIL_ONCE", "1");
+        store.ArmConditionalMutationPauseForTests(ConditionalMutationPausePoint::kBeforeWalRollback);
+        txn_test::ScopedEnv append_fault("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
+        txn_test::ScopedEnv repair_fault("CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE", "1");
         auto conditional = std::async(std::launch::async, [&] {
             try {
                 (void)store.WriteChunkState(0, 0, std::move(next), version);
-            } catch (const WriteOutcomeUnknownError&) {
-                return false;
-            } catch (const std::runtime_error& error) {
-                return std::string_view(error.what()).find("after replace before directory sync") != std::string_view::npos;
+            } catch (const WriteOutcomeUnknownError& error) {
+                return error.stage() == "wal_append_repair";
             }
             return false;
         });
@@ -235,7 +232,7 @@ void RollbackIntentCleanupFailureRejectsWaitingWriter() {
             try {
                 store.SetBlockBits(1, 0, "0010");
             } catch (const std::runtime_error& error) {
-                return std::string_view(error.what()).find("its WAL could not be repaired") != std::string_view::npos;
+                return std::string_view(error.what()).find("fail-closed") != std::string_view::npos;
             }
             return false;
         });
@@ -243,14 +240,16 @@ void RollbackIntentCleanupFailureRejectsWaitingWriter() {
         store.ResumeConditionalMutationForTests();
         assert(conditional.get());
         assert(writer.get());
-        assert(std::filesystem::exists(intent));
-        assert(std::filesystem::file_size(wal) == boundary);
+        assert(resident->wal_repair_failed);
+        assert(std::filesystem::file_size(wal) > boundary);
+        assert(!std::filesystem::exists(ConditionalIntentDirectory(dir.path())));
         assert(store.GetBlockBits(0, 0) == "1000");
         assert(!store.BlockExists(1, 0));
     }
+    // The whole frame stayed in the WAL, so recovery applies the write whose
+    // outcome was reported unknown, and nothing the waiting writer staged.
     ChunkStore recovered(config);
-    assert(!std::filesystem::exists(intent));
-    assert(recovered.GetBlockBits(0, 0) == "1000");
+    assert(recovered.GetBlockBits(0, 0) == "0100");
     assert(!recovered.BlockExists(1, 0));
 }
 
@@ -290,15 +289,13 @@ void BarrierFailureRejectsWaitingRelaxedWriter() {
     assert(!store.BlockExists(2, 0));
 }
 
-void InvalidLiveIntentFencesItsChunk() {
+// Intent files of an earlier build are read only when a store opens.
+void InvalidLeftoverIntentRefusesTheWriter() {
     for (const bool oversized : {false, true}) {
-        test::ScopedTempDir dir("chunkdb-invalid-live-intent");
-        ChunkStore store(Config(dir.path(), DurabilityMode::kFsyncWal));
-        store.SetBlockBits(0, 0, "1000");
-        auto next = store.ReadChunkState(0, 0);
-        const auto version = next.version;
-        next.payload[0] = 2U;
-        const auto intent = ConditionalIntentPath(store.data_dir(), store.geometry(), {0, 0});
+        test::ScopedTempDir dir("chunkdb-invalid-leftover-intent");
+        const auto config = Config(dir.path(), DurabilityMode::kFsyncWal);
+        { ChunkStore store(config); store.SetBlockBits(0, 0, "1000"); }
+        const auto intent = ConditionalIntentPath(dir.path(), Geometry(config.geometry), {0, 0});
         std::filesystem::create_directories(intent.parent_path());
         if (oversized) {
             std::ofstream(intent, std::ios::binary).close();
@@ -307,15 +304,15 @@ void InvalidLiveIntentFencesItsChunk() {
             assert(std::filesystem::create_directory(intent));
         }
         bool rejected = false;
-        try { (void)store.WriteChunkState(0, 0, std::move(next), version); }
+        try { ChunkStore store(config); }
         catch (const std::runtime_error& error) {
             rejected = std::string_view(error.what()).starts_with(oversized
-                ? "invalid conditional rollback intent length:" : "conditional rollback intent is not a regular file:");
+                ? "invalid conditional rollback intent length:" : "invalid conditional intent name:");
         }
-        assert(rejected);
-        assert(FeatureActivationTestAccess::Resident(store)->wal_repair_failed);
-        assert(txn_test::Throws([&] { store.WalBarrier(); }));
-        assert(store.GetBlockBits(0, 0) == "1000");
+        assert(rejected && std::filesystem::exists(intent));
+        std::filesystem::remove(intent);
+        ChunkStore reopened(config);
+        assert(reopened.GetBlockBits(0, 0) == "1000");
     }
 }
 
@@ -1113,9 +1110,9 @@ int main(int argc, char** argv) {
     ConditionalDecisionArbitrates();
     TransactionCancellationRollsBack();
     TransactionSyncFailureRejectsWaitingWriter();
-    RollbackIntentCleanupFailureRejectsWaitingWriter();
+    ConditionalRepairFailureRejectsWaitingWriter();
     BarrierFailureRejectsWaitingRelaxedWriter();
-    InvalidLiveIntentFencesItsChunk();
+    InvalidLeftoverIntentRefusesTheWriter();
     UserReplacementCancellationIsNotPublished();
     CancellationInterruptsDdlAdmission();
     CancellationInterruptsCatalogAdmission();

@@ -1,7 +1,7 @@
 # Commit group owner
 
 The owner root is the data directory, or the root of a standalone store; creation, `ENABLE FEATURE 'commit_groups'` and restore write its canonical root, and every owner stays INACTIVE in this build.
-The object and journal directories are written only by internal code and tests: no server or tool path publishes an ACTIVE root or appends a journal.
+The retained object and journal directories are written only by internal code and tests. Cross-table COMMIT uses a separate [synced slot](transaction-intents.md#cross-table-decisions) bound to this owner.
 `chunkdb.groups.owner` is the 512-byte [CKGO root](../design/COMMIT_GROUP_OWNER_FORMAT.md); the only canonical form this build writes is the generation-one INACTIVE root, published from an exclusive `.owner-root-<32 hex>` temporary without replacement.
 An existing root, or one that arrives during that publication, is admitted only by comparing its exact bytes with that root, and is then synced with the root directory.
 `chunkdb.groups.objects/` holds a `.scope` marker and digest-named immutable objects, including roots, pages, 128-byte `CKGC` journal inventories, `CKID` ID inventories of at least 164 bytes, and selected `CKGR` seals in their native encoding. See [Inventories](../design/COMMIT_GROUP_FORMAT.md#journal-header-and-certified-inventory) and [Seals](../design/COMMIT_GROUP_FORMAT.md#durability-receipt-and-seal).

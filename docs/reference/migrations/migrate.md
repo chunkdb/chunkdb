@@ -11,7 +11,7 @@ SHOW MIGRATIONS
 
 - `name`: quoted `[a-z_][a-z0-9_]*`, from 1 through 63 bytes.
 - `statement` can be CREATE TABLE, ALTER TABLE, DROP TABLE, GRANT, REVOKE, CREATE SLOT or DROP SLOT. The inner syntax excludes parameters and ALTER TABLE ... RENAME TO. Follower creation uses standalone CREATE TABLE. Use standalone CREATE SLOT for a PARTITIONS clause.
-- Several statements separated by `;`, at most 64, are the steps of one migration on one table or grant target; see [Steps](#steps).
+- Separate up to 64 statements with `;` to apply them as one migration. See [Steps](#steps).
 - Conditional IF NOT EXISTS and IF EXISTS forms are supported inside a migration. Use standalone CREATE SLOT or DROP SLOT for an IF EPOCH clause.
 
 ## Returns
@@ -23,7 +23,7 @@ SHOW MIGRATIONS
 ## Notes
 
 Migration names are shared by all tables and users; give each application's names a distinct prefix.
-A record is within your rights when you have ADMIN on the table its statement names, or MANAGES USERS for GRANT and REVOKE.
+To see a record, you need ADMIN on every table named by a table or slot step and MANAGES USERS if any step grants or revokes rights.
 A record whose statement this server cannot parse has `steps` set to null and is within your rights only with ADMIN on `*`.
 Records name tables by name: after a table is dropped and created again, its earlier records belong to whoever administers the new table.
 Rights are checked before an existing name returns skipped or conflict.
@@ -44,21 +44,26 @@ See [Users and rights](../../USERS.md#rights) and [Backup and restore](../../BAC
 
 ## Steps
 
-The steps of a migration apply in order as one unit, with one record for the whole migration.
+The steps apply in order as one unit, with one record even when several tables change.
+For example, given existing tables `terrain` and `objects`, the following migration adds both columns or neither.
+
+```cql
+MIGRATE 'world_labels' ALTER TABLE terrain ADD COLUMN label text(16) NULL; ALTER TABLE objects ADD COLUMN label text(16) NULL
+```
+
 A failure before the decision is published leaves every step unapplied and records nothing.
-If a published decision survives a failure or crash, restarting the writer finishes the unit and records it.
-Each step sees the table as the steps before it left it, so a later step can name a column an earlier step added, and IF NOT EXISTS and IF EXISTS test that state.
+For several tables the writer prepares every table before recording one decision in the migration ledger. If the decision survives a crash, restarting the writer finishes all changes before serving the tables or listing the unit.
+Each step sees earlier changes to its table, even with steps on other tables in between. A later step can name a column an earlier step added, and IF NOT EXISTS and IF EXISTS test that state.
 A step that sets `durability_mode` to `relaxed` on an existing table with `shared_durability_log` returns `INVALID_ARGUMENT` before publication. If the unit creates the table, its final `durability_mode` determines whether it is eligible for the server's shared-log default. [Feature activation](../tables/feature-activation.md)
 Each step needs its own rights. SHOW MIGRATIONS includes the whole record only when every step is within your rights.
 `statement` keeps the full text used to compare retries. Each entry in `steps` omits spaces and tabs around that step and preserves the original text inside it, including any quoted semicolon.
-When a migration includes a table or slot change, every step names the same table; DROP TABLE runs as a migration of its own.
+When a migration includes table or slot steps, each GRANT or REVOKE must name a table targeted by one of those steps.
 A migration of only GRANT and REVOKE steps uses the same grant target in every step, either a table name, a prefix followed by `*`, or `*`.
-CREATE TABLE can be only the first step; with IF NOT EXISTS and an existing table, the other steps change that table.
+DROP TABLE runs as a migration of its own. CREATE TABLE can be only the first step. With IF NOT EXISTS and an existing table, later steps on that name use the existing table.
 ADD CHECK, DROP NULL and a narrowing ALTER COLUMN ... TYPE without USING check stored values, so they can be only the first step; CREATE SLOT and DROP SLOT on a table the same migration creates go in a later migration.
-A migration with table or slot steps waits for running statements on its table, as ALTER TABLE does, also when every step's condition already holds.
+A migration waits for running statements on every table named by a table or slot step, even when every step's condition already holds.
 
-The migration decision covers table and slot metadata and grants for one target. A prefix or wildcard grant can apply to several tables through that single target.
-Block and chunk writes and unknown commands receive `SYNTAX` with the step number during parsing. Steps naming different tables or grant targets are rejected before preparation. These refusals leave the data, metadata, and migration listing unchanged.
+Block and chunk writes and unknown commands receive `SYNTAX` with the step number during parsing. These refusals leave the data, metadata, and migration listing unchanged.
 
 ## Limits
 

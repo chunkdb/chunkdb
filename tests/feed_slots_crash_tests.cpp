@@ -365,7 +365,7 @@ void PartitionCase(const std::string& executable, const char* point, std::string
 
 CatalogConfig BlockBatchCrashConfig(const std::filesystem::path& path, DurabilityMode mode) {
     auto config = CrashConfig(path, mode);
-    // Put the whole frame on disk even in relaxed mode before the decision hook.
+    // The frame reaches the WAL file with the write even in relaxed mode.
     config.default_options.wal_group_commit_updates = 1U;
     return config;
 }
@@ -597,8 +597,8 @@ void BlockBatchMessageFollowsCommitPoint(const std::string& executable) {
         assert(std::get<std::string>((*row)[1]) == note);
     };
     for (const auto mode : kModes) for (const bool committed : {false, true}) {
-        const auto* point = committed ? "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE" :
-            "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE";
+        const auto* point = committed ? "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_WAL_APPEND_ONCE" :
+            "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_WAL_APPEND_ONCE";
         test::ScopedTempDir directory("chunkdb-feed-block-batch-crash");
         const auto config = BlockBatchCrashConfig(directory.path(), mode);
         FeedPosition start;

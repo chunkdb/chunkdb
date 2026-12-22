@@ -266,6 +266,8 @@ struct BackupTableCopy {
     // Relative to the copied table directory.
     std::vector<std::filesystem::path> files;
     std::uint64_t bytes = 0;
+    // The epochs of the backup's other tables.
+    std::vector<StoreId> other_epochs{};
     bool skipped_chunks = false;
 };
 // Copies table `table` of the completed backup `backup` into the existing
@@ -303,8 +305,11 @@ struct RestoredArea {
 // written last with the destination directory's owner scope `owner`.
 // A destination that enables write tags may add the bit at that final manifest write.
 // `files` are the table's inventory files relative to it. Returns the new epoch.
+// The TXN identities in the WAL frames name epochs of the backed-up directory,
+// so they are left out; `on_transaction`, when set, sees each of them.
 [[nodiscard]] StoreId RebindRestoredTable(const std::filesystem::path& directory, const BackupTableCut& cut,
     const std::vector<std::filesystem::path>& files, const std::optional<CommitOwnerScope>& owner,
-    const BackupCancel& cancelled = {}, bool enable_write_tags = false, bool discarded_chunks = false);
+    const BackupCancel& cancelled = {}, bool enable_write_tags = false, bool discarded_chunks = false,
+    const std::function<void(const CommitTxn&)>& on_transaction = {});
 
 } // namespace chunkdb

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/crc32.hpp"
 #include "commit_group_identity.hpp"
+#include "commit_txn.hpp"
 #include "feature_flags.hpp"
 #include "store_manifest.hpp"
 
@@ -83,6 +85,7 @@ struct ParsedFrame {
     // The MESSAGE TLV's value: its offset and size in the parsed bytes.
     std::optional<std::pair<std::size_t, std::size_t>> message;
     std::optional<std::pair<std::size_t, std::size_t>> write_tag{};
+    std::optional<std::pair<std::size_t, std::size_t>> txn{};
     bool gc = false;
     std::size_t size = 0;
     // Ascending key order; empty when var_replace is set.
@@ -298,6 +301,7 @@ template <bool KeepReplay = true>
     frame->group.reset();
     frame->message.reset();
     frame->write_tag.reset();
+    frame->txn.reset();
     frame->gc = (frame_flags & kWalFrameGc) != 0U;
     frame->schema_version = 1;
     for (std::size_t at = cursor + kWalFrameFixedHeaderSize; at < crc_at;) {
@@ -360,6 +364,19 @@ template <bool KeepReplay = true>
                 return false;
             }
             frame->write_tag.emplace(at + kWalTlvHeaderSize, length);
+        } else if (type == kWalTlvTxn) {
+            if (!groups_enabled || frame->txn || frame->gc) {
+                *stop_reason = !groups_enabled ? "tlv_txn_without_feature" :
+                    (frame->txn ? "tlv_duplicate_txn" : "tlv_txn_invalid");
+                return false;
+            }
+            try {
+                (void)ParseCommitTxn(std::span(wal).subspan(at + kWalTlvHeaderSize, length));
+            } catch (const std::invalid_argument&) {
+                *stop_reason = "tlv_txn_invalid";
+                return false;
+            }
+            frame->txn.emplace(at + kWalTlvHeaderSize, length);
         } else if (!may_skip_unknown) {
             *stop_reason = "tlv_unknown_type";
             return false;
@@ -723,6 +740,12 @@ std::optional<std::string> FrameWriteTag(const std::vector<std::uint8_t>& bytes,
     return std::string(reinterpret_cast<const char*>(bytes.data() + offset), length);
 }
 
+std::shared_ptr<const CommitTxn> FrameTxn(const std::vector<std::uint8_t>& bytes, const ParsedFrame& frame) {
+    if (!frame.txn) return nullptr;
+    const auto [offset, length] = *frame.txn;
+    return std::make_shared<const CommitTxn>(ParseCommitTxn(std::span(bytes).subspan(offset, length)));
+}
+
 }  // namespace
 
 bool wal_detail::HasFramingAfterPartialHeader(const FrameWindow& window) {
@@ -867,7 +890,7 @@ FeedFrameInfo ReplayFeedFrame(
     if (frame.group) throw std::runtime_error("captured feed group requires directory admission");
     ApplyCapturedFrame(bytes, geometry, frame, state);
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
-        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
+        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame), FrameTxn(bytes, frame)};
 }
 
 FeedFrameInfo InspectFeedFrame(
@@ -875,7 +898,7 @@ FeedFrameInfo InspectFeedFrame(
     auto frame = ParseCapturedFrame(bytes, geometry, features, "invalid feed archive frame: ");
     if (frame.group) throw std::runtime_error("WAL group frame requires directory admission");
     return {frame.revision, frame.commit_time_ms, frame.schema_version, std::move(frame.user), frame.gc,
-        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame)};
+        FrameMessage(bytes, frame), FrameWriteTag(bytes, frame), FrameTxn(bytes, frame)};
 }
 
 void wal_detail::ReplayPrefixFrame(const std::vector<std::uint8_t>& bytes, const Geometry& geometry,

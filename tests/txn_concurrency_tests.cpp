@@ -157,7 +157,7 @@ int ReenterSharedMutex() {
     std::terminate();
 }
 
-void TestConcurrentFirstIntent(bool conditional_creator) {
+void TestConcurrentFirstIntent() {
     ScopedTempDir dir("chunkdb-concurrent-first-intent");
     const auto config = Config(dir.path());
     const ChunkCoord other{0, 0};
@@ -173,12 +173,6 @@ void TestConcurrentFirstIntent(bool conditional_creator) {
             assert(chunkdb::txn_test::Throws([&] { (void)Increment(store, coord); }));
         }
         assert(!std::filesystem::exists(intents));
-        const auto conditional = [&] {
-            auto state = store.ReadChunkState(other);
-            SetCounter(&state, 11U);
-            assert(store.WriteChunkState(other, state, state.version).ok);
-        };
-        const auto transaction = [&] { assert(Transfer(store, kTransferA, kTransferB, 1U) > 0U); };
         bool paused = false;
         bool linked = false;
         bool published = false;
@@ -198,17 +192,13 @@ void TestConcurrentFirstIntent(bool conditional_creator) {
         chunkdb::SetBeforeDirectorySyncHookForTests([&](const auto& path) {
             if (paused || path != store.data_dir() || !std::filesystem::exists(intents)) return;
             // The creator stops between mkdir and the parent sync. A second
-            // writer on disjoint chunks sees the name and must sync it itself.
+            // transaction on another chunk sees the name and must sync it itself.
             paused = true;
             assert(!linked && std::filesystem::is_empty(intents));
-            std::async(std::launch::async, [&] {
-                if (conditional_creator) transaction();
-                else conditional();
-            }).get();
+            std::async(std::launch::async, [&] { (void)Increment(store, other); }).get();
             assert(published);
         });
-        if (conditional_creator) conditional();
-        else transaction();
+        assert(Transfer(store, kTransferA, kTransferB, 1U) > 0U);
         assert(paused && std::filesystem::is_empty(intents));
     }
     ChunkStore reopened(config);
@@ -354,8 +344,7 @@ int main(int argc, char** argv) {
 
     RunBarrierAndFailedTransactionBoundary();
     TestBarrierResumedOnCommitLaunchFailure();
-    TestConcurrentFirstIntent(true);
-    TestConcurrentFirstIntent(false);
+    TestConcurrentFirstIntent();
     TestConcurrentTransactions(chunkdb::DurabilityMode::kRelaxed);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncWal);
     TestConcurrentTransactions(chunkdb::DurabilityMode::kFsyncCheckpoint);

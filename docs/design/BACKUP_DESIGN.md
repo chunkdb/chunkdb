@@ -27,7 +27,7 @@ Backup prepares its destination and staging before taking feature admission for 
 With the inventory stable, backup acquires the table pins and maintenance holds for every table. It then pauses table admission and drains existing leases in epoch order.
 Once all admissions are paused, it samples each table's next revision minus one. This gives one data cut before any admission resumes.
 The pauses release before WAL flushing and file linking. Backup freezes the root manifest and releases feature admission before linking, and each table releases its pin and maintenance hold after linking its own files. Transactions acquire cohorts through table admission, so DDL queued on backup metadata or a backup pin leaves unrelated transactions free to commit. DDL can proceed on a released table subject to backup metadata admission.
-The current backup supports the commit paths that write at most one table. Active commit groups will also require capturing their journal boundary and associated artifacts.
+Cross-table commits keep every table lease until the decision has retired and all native WALs and in-memory changes are published. Draining leases excludes any pending group from the cut. An unsettled decision fences the affected stores.
 
 The store owns the feed's stable per-thread Producer registry even without subscriptions.
 Before reserving a version, a write stores its lower bound on its own aligned producer; the bound remains through postcommit durability work and is cleared at scope completion.
@@ -45,7 +45,7 @@ Maintenance prevents checkpoint replacement; destructive WAL repair or rollback 
 No frame above S is admitted into the completed cut, including chunks loaded or written while pinning.
 Durability poison, failed snapshot generation and resident WAL repair failure abort.
 All mutations load and lock their targets before reserving revisions; transactions lock every target before their one revision.
-Each server transaction writes to one table, so the cut for that table includes the transaction whole.
+The cut includes either all changes from a cross-table transaction or none. A restored directory gets its own transaction counter.
 
 Record frozen table manifests with schema history, a clock ceiling above S, initialized markers and an even snapshot generation for the independent copy.
 Capture the fixed-size empty coordinate inventory as metadata under the table pin. This leaves the copy reader and staging cleanup with no file shared with an empty table during a concurrent DROP. Populated inventories and their index files stay hard-linked.

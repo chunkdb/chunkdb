@@ -33,13 +33,16 @@ constexpr std::array<std::uint8_t, 4> kJournalMagic{'C', 'K', 'M', 'J'};
 constexpr std::size_t kMaxRecords = 16384U;
 constexpr std::size_t kMaxStatement = 65536U;
 constexpr std::size_t kMaxMigrationParticipants = 4U;
-// The largest legal set is a unit on an existing table: ledger, users,
+// The largest version-1 set is a unit on an existing table: ledger, users,
 // table manifest and slots. CREATE has an empty inventory instead of slots
 // and no old table manifest. DROP has the smaller data-directory manifest.
 constexpr std::size_t kMaxMigrationJournalBytes =
     2U * (kMaxMigrationRecordsBytes + kMaxUsersFileBytes + kStoreManifestMaxSize + kMaxFeedSlotRecordsBytes) +
     1024U * 1024U; // Room for the envelope, including the statement and paths.
 constexpr std::uint16_t kCatalogOperationJournalVersion = 2U;
+constexpr std::uint16_t kCrossTableJournalVersion = 3U;
+constexpr std::size_t kMaxCrossTableJournalBytes = kMaxMigrationJournalBytes +
+    2U * (cql::kMaxMigrationSteps - 1U) * (kStoreManifestMaxSize + kMaxFeedSlotRecordsBytes);
 constexpr std::size_t kHeaderBytes = 8U;
 constexpr std::size_t kChecksumBytes = 4U;
 constexpr std::size_t kLengthBytes = 4U;
@@ -55,12 +58,27 @@ static_assert(kMaxUsersFileBytes <= std::numeric_limits<std::uint32_t>::max());
 static_assert(kMaxUsersFileBytes <= (std::numeric_limits<std::size_t>::max() - kCatalogOperationMetadataBytes) / 2U);
 constexpr std::size_t kMaxCatalogOperationJournalBytes = 2U * kMaxCatalogOperationImageBytes + kCatalogOperationMetadataBytes;
 
-std::size_t JournalLimit(bool catalog_operation) {
-    return catalog_operation ? kMaxCatalogOperationJournalBytes : kMaxMigrationJournalBytes;
-}
-
 [[noreturn]] void Bad(const std::string& why) { throw std::runtime_error("invalid migration metadata: " + why); }
 bool Zero(const StoreId& id) { return std::all_of(id.begin(), id.end(), [](auto b) { return b == 0U; }); }
+
+std::uint16_t JournalVersion(const MigrationJournal& journal) {
+    if (journal.catalog_operation) return kCatalogOperationJournalVersion;
+    return journal.cross_table() ? kCrossTableJournalVersion : 1U;
+}
+
+std::size_t JournalLimit(std::uint16_t version) {
+    switch (version) {
+        case 1U: return kMaxMigrationJournalBytes;
+        case kCatalogOperationJournalVersion: return kMaxCatalogOperationJournalBytes;
+        case kCrossTableJournalVersion: return kMaxCrossTableJournalBytes;
+        default: Bad("journal version");
+    }
+}
+
+std::size_t ParticipantLimit(const MigrationJournal& journal) {
+    // At most a manifest and one inventory or slot image per table, users and the ledger.
+    return kMaxMigrationParticipants + 2U * journal.additional_tables.size();
+}
 
 bool ValidName(std::string_view name) {
     if (name.empty() || name.size() > 63U) return false;
@@ -199,7 +217,22 @@ void Finish(Bytes& bytes, std::size_t limit) {
     WriteLe32(bytes, Crc32(bytes));
 }
 
+// ValidateParticipants has already matched each path to a step of the unit.
+std::string ParticipantTable(const std::string& path) {
+    constexpr std::string_view prefix = "tables/";
+    if (!path.starts_with(prefix)) return {};
+    return path.substr(prefix.size(), path.find('/', prefix.size()) - prefix.size());
+}
+
+const StoreId& ParticipantId(const MigrationJournal& journal, const std::string& table) {
+    if (table == journal.table) return journal.table_id;
+    const auto at = journal.additional_tables.find(table);
+    if (at == journal.additional_tables.end()) Bad("unbound table participant");
+    return at->second;
+}
+
 void ValidateImage(const MigrationJournal& journal, const std::string& path, const Bytes& image) {
+    const auto table = ParticipantTable(path);
     if (path == kMigrationsFileName) {
         (void)DecodeMigrationRecords(image, journal.data_dir_id);
     } else if (path == kDataDirManifestFileName) {
@@ -209,18 +242,19 @@ void ValidateImage(const MigrationJournal& journal, const std::string& path, con
         RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     } else if (path == kUsersFileName) {
         ValidateUsersImage(image);
-    } else if (path == "tables/" + journal.table + "/" + std::string(kStoreManifestFileName)) {
+    } else if (path == "tables/" + table + "/" + std::string(kStoreManifestFileName)) {
         const auto manifest = ParseStoreManifest(image);
-        if (manifest.store_id != journal.table_id) Bad("table participant identity");
+        if (manifest.store_id != ParticipantId(journal, table)) Bad("table participant identity");
         RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite, kKnownFeatures);
-    } else if (path == "tables/" + journal.table + "/" + std::string(kFeedSlotsFileName)) {
-        const auto records = ParseFeedSlotRecords(image, journal.table_id);
-        const auto manifest_path = "tables/" + journal.table + "/" + std::string(kStoreManifestFileName);
+    } else if (path == "tables/" + table + "/" + std::string(kFeedSlotsFileName)) {
+        const auto& id = ParticipantId(journal, table);
+        const auto records = ParseFeedSlotRecords(image, id);
+        const auto manifest_path = "tables/" + table + "/" + std::string(kStoreManifestFileName);
         const auto at = std::find_if(journal.files.begin(), journal.files.end(),
             [&](const auto& file) { return file.path == manifest_path; });
         if (at != journal.files.end()) {
             const auto manifest = ParseStoreManifest(at->after);
-            if (manifest.store_id != journal.table_id || manifest.geometry.dims != records.dims)
+            if (manifest.store_id != id || manifest.geometry.dims != records.dims)
                 Bad("slot participant dimensionality differs from table");
         }
     } else if (path == "tables/" + journal.table + "/" + std::string(kChunkIndexFileName)) {
@@ -270,6 +304,7 @@ bool IsOperationName(const std::string& table, const std::string& name) {
 // A DROP TABLE or RENAME TO outside MIGRATE: one table, its directory move,
 // and at most the users file, which a recovery writes once the move happened.
 void ValidateCatalogOperationParticipants(const MigrationJournal& journal) {
+    if (journal.cross_table()) Bad("catalog operation with additional tables");
     if (Zero(journal.data_dir_id)) Bad("zero data-directory identity");
     if (journal.directory_action != MigrationDirectoryAction::kDrop &&
         journal.directory_action != MigrationDirectoryAction::kRename) Bad("catalog operation directory action");
@@ -287,7 +322,8 @@ void ValidateCatalogOperationParticipants(const MigrationJournal& journal) {
 
 // The participants one recorded statement needs and may have.
 void ValidateStatement(const MigrationJournal& journal, bool no_op, std::set<std::string>* required,
-                       std::set<std::string>* allowed, bool* new_slots) {
+                       std::set<std::string>* allowed, std::set<std::string>* new_slots) {
+    if (journal.cross_table()) Bad("single statement with additional tables");
     const auto parsed = cql::Parse(journal.record.statement);
     if (parsed.parameters != 0U ||
         !(std::holds_alternative<cql::CreateTable>(parsed.statement) ||
@@ -345,7 +381,7 @@ void ValidateStatement(const MigrationJournal& journal, bool no_op, std::set<std
     } else if (std::holds_alternative<cql::DropSlot>(statement)) {
         required->insert(slots_path);
     }
-    *new_slots = std::holds_alternative<cql::CreateSlot>(statement);
+    if (std::holds_alternative<cql::CreateSlot>(statement)) new_slots->insert(slots_path);
 }
 
 // The table a step of a migration names; a grant's table for GRANT and REVOKE.
@@ -359,58 +395,67 @@ std::string StepTable(const cql::Statement& step) {
     }, step);
 }
 
-// The participants a migration of several steps needs and may have: the
-// files of its one table and the users file, each changed by any step.
+// Match the complete set of table epochs even when some steps are no-ops.
+// Grants change only the users image and cannot introduce a table participant.
 void ValidateUnit(const MigrationJournal& journal, const std::vector<cql::Statement>& steps, bool no_op,
-                  std::set<std::string>* required, std::set<std::string>* allowed, bool* new_slots) {
-    const auto any = [&](auto predicate) { return std::any_of(steps.begin(), steps.end(), predicate); };
+                  std::set<std::string>* required, std::set<std::string>* allowed, std::set<std::string>* new_slots) {
+    std::set<std::string> tables;
     for (std::size_t i = 0; i < steps.size(); ++i) {
         const auto& step = steps[i];
+        if (std::holds_alternative<cql::GrantRight>(step)) continue;
         if (!(std::holds_alternative<cql::CreateTable>(step) || std::holds_alternative<cql::AlterTable>(step) ||
-              std::holds_alternative<cql::GrantRight>(step) || std::holds_alternative<cql::CreateSlot>(step) ||
-              std::holds_alternative<cql::DropSlot>(step))) Bad("unsupported pending migration step");
+              std::holds_alternative<cql::CreateSlot>(step) || std::holds_alternative<cql::DropSlot>(step)))
+            Bad("unsupported pending migration step");
         if (std::holds_alternative<cql::CreateTable>(step) && i != 0U) Bad("CREATE TABLE after the first migration step");
-        if (StepTable(step) != StepTable(steps.front())) Bad("migration steps name different tables");
+        const auto name = StepTable(step);
+        if (tables.empty() && name != journal.table) Bad("migration steps table differs from participants");
+        tables.insert(name);
     }
-    const bool grants_only = !any([](const auto& step) { return !std::holds_alternative<cql::GrantRight>(step); });
-    if (grants_only) {
-        if (!journal.table.empty()) Bad("grant steps with a table participant");
-    } else if (journal.table != StepTable(steps.front()) || !IsValidTableName(journal.table)) {
-        Bad("migration steps table differs from participants");
+    if (tables.empty()) {
+        if (!journal.table.empty() || journal.cross_table()) Bad("grant steps with a table participant");
+    } else {
+        if (tables.size() != journal.additional_tables.size() + 1U) Bad("migration table count");
+        std::set<StoreId> epochs{journal.table_id};
+        for (const auto& [name, id] : journal.additional_tables)
+            if (!IsValidTableName(name) || name == journal.table || !tables.contains(name) ||
+                Zero(id) || !epochs.insert(id).second) Bad("migration table name or identity");
     }
     const auto* create = std::get_if<cql::CreateTable>(&steps.front());
     const bool creates_table = journal.directory_action == MigrationDirectoryAction::kCreate;
     if (journal.directory_action == MigrationDirectoryAction::kDrop ||
         (creates_table && !create) || (!creates_table && create && !create->if_not_exists))
         Bad("unexpected directory action");
-    if (no_op) {
-        if (!std::all_of(steps.begin(), steps.end(), [](const auto& step) { return ConditionalNoOp(step); }))
-            Bad("ledger-only steps are not all conditional DDL");
-        return;
-    }
-    const std::string manifest_path = "tables/" + journal.table + "/" + std::string(kStoreManifestFileName);
-    const std::string slots_path = "tables/" + journal.table + "/" + std::string(kFeedSlotsFileName);
-    const std::string index_path = "tables/" + journal.table + "/" + std::string(kChunkIndexFileName);
-    if (creates_table) {
-        required->insert(manifest_path);
-        required->insert(index_path);
-    }
+    if (no_op && !std::all_of(steps.begin(), steps.end(), ConditionalNoOp))
+        Bad("ledger-only steps are not all conditional DDL");
     for (const auto& step : steps) {
+        const auto name = StepTable(step);
         if (std::holds_alternative<cql::GrantRight>(step)) {
+            if (tables.empty() ? name != StepTable(steps.front()) : !tables.contains(name))
+                Bad("migration grant target differs from participants");
             required->insert(kUsersFileName);
+            continue;
+        }
+        const auto prefix = "tables/" + name + "/";
+        const auto manifest_path = prefix + std::string(kStoreManifestFileName);
+        if (std::holds_alternative<cql::CreateTable>(step)) {
+            if (creates_table) {
+                required->insert(manifest_path);
+                required->insert(prefix + std::string(kChunkIndexFileName));
+            }
         } else if (std::holds_alternative<cql::AlterTable>(step)) {
             allowed->insert(manifest_path);
             if (!ConditionalNoOp(step)) required->insert(manifest_path);
-        } else if (std::holds_alternative<cql::CreateSlot>(step) || std::holds_alternative<cql::DropSlot>(step)) {
-            if (creates_table) Bad("slot step on a table created by the migration");
+        } else {
+            if (creates_table && name == journal.table) Bad("slot step on a table created by the migration");
+            const auto slots_path = prefix + std::string(kFeedSlotsFileName);
             allowed->insert(slots_path);
             if (!ConditionalNoOp(step)) required->insert(slots_path);
-            *new_slots |= std::holds_alternative<cql::CreateSlot>(step);
+            if (std::holds_alternative<cql::CreateSlot>(step)) new_slots->insert(slots_path);
+            // A slot after-image carries the manifest of its own table.
+            if (std::any_of(journal.files.begin(), journal.files.end(), [&](const auto& file) { return file.path == slots_path; }))
+                required->insert(manifest_path);
         }
     }
-    // A slot after-image carries the manifest to bind redo to the table.
-    if (std::any_of(journal.files.begin(), journal.files.end(), [&](const auto& file) { return file.path == slots_path; }))
-        required->insert(manifest_path);
 }
 
 std::vector<cql::Statement> ValidateParticipants(const MigrationJournal& journal) {
@@ -432,7 +477,7 @@ std::vector<cql::Statement> ValidateParticipants(const MigrationJournal& journal
     std::set<std::string> allowed{std::string(kMigrationsFileName)};
     std::set<std::string> required = allowed;
     // Whether the slot records may be new: CREATE SLOT may write the first.
-    bool new_slots = false;
+    std::set<std::string> new_slots;
     std::vector<cql::Statement> steps;
     try {
         steps = cql::ParseMigrationSteps(journal.record.statement);
@@ -450,7 +495,7 @@ std::vector<cql::Statement> ValidateParticipants(const MigrationJournal& journal
                          journal.operation_name.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
             Bad("operation name");
     }
-    if (journal.files.empty() || journal.files.size() > kMaxMigrationParticipants || journal.files.back().path != kMigrationsFileName)
+    if (journal.files.empty() || journal.files.size() > ParticipantLimit(journal) || journal.files.back().path != kMigrationsFileName)
         Bad("participant count or ledger order");
     std::set<std::string> paths;
     for (std::size_t i = 0; i < journal.files.size(); ++i) {
@@ -459,7 +504,6 @@ std::vector<cql::Statement> ValidateParticipants(const MigrationJournal& journal
         if (file.path == kDataDirManifestFileName && i != 0U) Bad("version floor must precede directory publication");
     }
     const std::string manifest_path = "tables/" + journal.table + "/" + std::string(kStoreManifestFileName);
-    const std::string slots_path = "tables/" + journal.table + "/" + std::string(kFeedSlotsFileName);
     const std::string index_path = "tables/" + journal.table + "/" + std::string(kChunkIndexFileName);
     allowed.insert(required.begin(), required.end());
     if (!std::includes(paths.begin(), paths.end(), required.begin(), required.end()) ||
@@ -468,7 +512,7 @@ std::vector<cql::Statement> ValidateParticipants(const MigrationJournal& journal
         if (file.path == kMigrationsFileName) continue;
         const bool created_file = journal.directory_action == MigrationDirectoryAction::kCreate &&
                                   (file.path == manifest_path || file.path == index_path);
-        const bool newly_created = created_file || (new_slots && file.path == slots_path);
+        const bool newly_created = created_file || new_slots.contains(file.path);
         if (created_file && file.before) Bad("new table has a before-image");
         if (!newly_created && !file.before) Bad("existing participant has no before-image");
     }
@@ -578,7 +622,8 @@ namespace {
 
 // Emit the same encoding to memory or to the atomic temporary file.
 void EmitJournal(const MigrationJournal& journal, const AtomicFileSink& sink) {
-    const auto body_limit = JournalLimit(journal.catalog_operation) - kChecksumBytes;
+    const auto version = JournalVersion(journal);
+    const auto body_limit = JournalLimit(version) - kChecksumBytes;
     std::size_t size = 0U;
     std::uint32_t crc = 0U;
     const auto emit = [&](std::span<const std::uint8_t> bytes) {
@@ -587,15 +632,20 @@ void EmitJournal(const MigrationJournal& journal, const AtomicFileSink& sink) {
         size += bytes.size();
         crc = Crc32Extend(crc, bytes.data(), bytes.size());
     };
-    // A catalog operation has format version 2 and no record, so a build
-    // that knows only version 1 refuses it instead of misreading it.
-    auto bytes = Header(kJournalMagic, journal.catalog_operation ? kCatalogOperationJournalVersion : 1U);
+    auto bytes = Header(kJournalMagic, version);
     bytes.insert(bytes.end(), journal.data_dir_id.begin(), journal.data_dir_id.end());
     if (!journal.catalog_operation) PutRecord(bytes, journal.record);
     bytes.push_back(static_cast<std::uint8_t>(journal.directory_action));
     PutString(bytes, journal.table);
     bytes.insert(bytes.end(), journal.table_id.begin(), journal.table_id.end());
     PutString(bytes, journal.operation_name);
+    if (journal.cross_table()) {
+        WriteLe32(bytes, static_cast<std::uint32_t>(journal.additional_tables.size()));
+        for (const auto& [name, id] : journal.additional_tables) {
+            PutString(bytes, name);
+            bytes.insert(bytes.end(), id.begin(), id.end());
+        }
+    }
     WriteLe32(bytes, static_cast<std::uint32_t>(journal.files.size()));
     emit(bytes);
     const auto emit_image = [&](const Bytes& image) {
@@ -619,20 +669,32 @@ void EmitJournal(const MigrationJournal& journal, const AtomicFileSink& sink) {
 // Admit the whole participant layout before loading any image. A streamed
 // reader seeks over the images in the first pass. Its second pass checks
 // that the same layout is still present and verifies the checksum and EOF.
-MigrationJournal ReadJournal(Reader& reader, bool catalog_operation, const MigrationJournal* admitted = nullptr) {
+MigrationJournal ReadJournal(Reader& reader, std::uint16_t version, const MigrationJournal* admitted = nullptr) {
     MigrationJournal journal;
+    const bool catalog_operation = version == kCatalogOperationJournalVersion;
     journal.catalog_operation = catalog_operation;
     journal.data_dir_id = reader.Id();
     if (!catalog_operation) journal.record = reader.Record();
     journal.directory_action = static_cast<MigrationDirectoryAction>(reader.Byte());
     journal.table = reader.String(kMaxTableNameLength); journal.table_id = reader.Id();
     journal.operation_name = reader.String(kMaxTableNameLength + kDropNameSuffixBytes);
+    if (version == kCrossTableJournalVersion) {
+        const auto extra = reader.U32();
+        if (extra == 0U || extra >= cql::kMaxMigrationSteps) Bad("migration table count");
+        for (std::uint32_t i = 0; i < extra; ++i) {
+            auto name = reader.String(kMaxTableNameLength);
+            if (!journal.additional_tables.empty() && name <= journal.additional_tables.rbegin()->first)
+                Bad("migration table order");
+            journal.additional_tables.emplace(std::move(name), reader.Id());
+        }
+    }
     const auto count = reader.U32();
-    if (catalog_operation ? count > 1U : count == 0U || count > kMaxMigrationParticipants) Bad("participant count");
+    if (catalog_operation ? count > 1U : count == 0U || count > ParticipantLimit(journal)) Bad("participant count");
     if (admitted && (catalog_operation != admitted->catalog_operation || journal.data_dir_id != admitted->data_dir_id ||
         journal.record != admitted->record || journal.directory_action != admitted->directory_action ||
         journal.table != admitted->table || journal.table_id != admitted->table_id ||
-        journal.operation_name != admitted->operation_name || count != admitted->files.size()))
+        journal.operation_name != admitted->operation_name || journal.additional_tables != admitted->additional_tables ||
+        count != admitted->files.size()))
         Bad("journal changed while reading");
     journal.files.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -671,11 +733,12 @@ Bytes EncodeMigrationJournal(const MigrationJournal& journal) {
 }
 
 MigrationJournal DecodeMigrationJournal(const Bytes& bytes) {
-    const bool catalog_operation = bytes.size() >= 6U && ReadLe16(bytes, 4U) == kCatalogOperationJournalVersion;
-    Reader reader(bytes, kJournalMagic, JournalLimit(catalog_operation), catalog_operation ? kCatalogOperationJournalVersion : 1U);
-    const auto admitted = ReadJournal(reader, catalog_operation);
+    if (bytes.size() < kHeaderBytes) Bad("journal size");
+    const auto version = ReadLe16(bytes, 4U);
+    Reader reader(bytes, kJournalMagic, JournalLimit(version), version);
+    const auto admitted = ReadJournal(reader, version);
     reader.RewindMemory();
-    return ReadJournal(reader, catalog_operation, &admitted);
+    return ReadJournal(reader, version, &admitted);
 }
 
 std::optional<MigrationJournal> ReadMigrationJournal(const std::filesystem::path& root) {
@@ -691,19 +754,26 @@ std::optional<MigrationJournal> ReadMigrationJournal(const std::filesystem::path
     if (size < kHeaderBytes + kChecksumBytes) Bad("journal size");
     std::array<std::uint8_t, kHeaderBytes> header{};
     ReadExact(*input, header);
-    const bool catalog_operation = LittleEndian<std::uint16_t>(std::span(header).subspan(4U, 2U)) == kCatalogOperationJournalVersion;
-    CheckHeader(header, kJournalMagic, catalog_operation ? kCatalogOperationJournalVersion : 1U);
-    if (size > JournalLimit(catalog_operation)) Bad("journal size");
+    const auto version = LittleEndian<std::uint16_t>(std::span(header).subspan(4U, 2U));
+    CheckHeader(header, kJournalMagic, version);
+    if (size > JournalLimit(version)) Bad("journal size");
     Reader layout(*input, static_cast<std::size_t>(size), header);
-    const auto admitted = ReadJournal(layout, catalog_operation);
+    const auto admitted = ReadJournal(layout, version);
     if (!input->seekg(0, std::ios::beg)) Bad("journal changed while reading");
     ReadExact(*input, header);
-    CheckHeader(header, kJournalMagic, catalog_operation ? kCatalogOperationJournalVersion : 1U);
+    CheckHeader(header, kJournalMagic, version);
     Reader reader(*input, static_cast<std::size_t>(size), header);
-    return ReadJournal(reader, catalog_operation, &admitted);
+    return ReadJournal(reader, version, &admitted);
 }
 
 void WriteMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal, bool* published) {
+    if (journal.cross_table()) {
+        ValidateStructure(journal);
+        AtomicWriteStream(root / kMigrationPendingFileName, [&](const AtomicFileSink& sink) { EmitJournal(journal, sink); },
+            true, true, published, "CHUNKDB_FAILPOINT_MIGRATION_PREPARE_SYNC_FAIL_ONCE", false, {},
+            "CHUNKDB_FAILPOINT_CRASH_MIGRATION_PREPARE_AFTER_RENAME_ONCE");
+        return;
+    }
     if (!journal.catalog_operation) {
         AtomicWrite(root / kMigrationPendingFileName, EncodeMigrationJournal(journal), true, true, published,
                     "CHUNKDB_FAILPOINT_MIGRATION_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision);
@@ -757,11 +827,62 @@ bool CatalogOperationMoved(const std::filesystem::path& root, const MigrationJou
     return !SourceHoldsTable(root, journal);
 }
 
-void ValidateMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal) {
+namespace {
+
+void ValidateOmittedParticipants(const std::filesystem::path& root, const MigrationJournal& journal,
+                                 const std::vector<cql::Statement>& steps, const std::string& member,
+                                 const StoreId& id, const StoreManifest& table) {
+    const auto prefix = "tables/" + member + "/";
+    const auto manifest_path = prefix + std::string(kStoreManifestFileName);
+    const auto slots_path = prefix + std::string(kFeedSlotsFileName);
+    const auto has_file = [&](const std::string& path) {
+        return std::any_of(journal.files.begin(), journal.files.end(), [&](const auto& file) { return file.path == path; });
+    };
+    const bool has_manifest = has_file(manifest_path);
+    const bool has_slots = has_file(slots_path);
+    // An omitted participant means all steps that change it were no-ops.
+    // Check those conditions against the unchanged participant on disk.
+    const bool slot_steps = std::any_of(steps.begin(), steps.end(), [&](const auto& step) {
+        return StepTable(step) == member && (std::holds_alternative<cql::CreateSlot>(step) || std::holds_alternative<cql::DropSlot>(step));
+    });
+    std::optional<FeedSlotRecords> slots;
+    if (!has_slots && slot_steps) {
+        RequireNoPathLinks(root, slots_path);
+        const auto image = ReadOptionalRegularFile(root / slots_path, kMaxFeedSlotRecordsBytes, "migration slots");
+        if (image) slots = ParseFeedSlotRecords(*image, id, table.geometry.dims);
+    }
+    for (const auto& step : steps) {
+        if (StepTable(step) != member) continue;
+        if (const auto* alter = std::get_if<cql::AlterTable>(&step); alter && !has_manifest) {
+            const auto exists = [&](std::string_view name, bool chunks) {
+                const auto& schema = chunks ? *table.chunk_schema : table.schema;
+                return std::any_of(schema.columns.begin(), schema.columns.end(),
+                    [&](const auto& column) { return column.name == name; });
+            };
+            if (const auto* add = std::get_if<cql::AddColumn>(&alter->change)) {
+                if (!exists(add->column.name, add->chunk_column)) Bad("conditional add no-op column is absent");
+            } else if (const auto* drop = std::get_if<cql::DropColumn>(&alter->change)) {
+                if (exists(drop->column, drop->chunk_column)) Bad("conditional drop no-op column is present");
+            } else if (const auto* drop = std::get_if<cql::DropCheck>(&alter->change)) {
+                if (HasCheck(table.schema, drop->name)) Bad("conditional drop no-op check is present");
+            }
+        } else if (!has_slots && (std::holds_alternative<cql::CreateSlot>(step) || std::holds_alternative<cql::DropSlot>(step))) {
+            const bool create = std::holds_alternative<cql::CreateSlot>(step);
+            const auto& name = create ? std::get<cql::CreateSlot>(step).name : std::get<cql::DropSlot>(step).name;
+            const bool exists = slots && std::any_of(slots->slots.begin(), slots->slots.end(),
+                [&](const auto& slot) { return slot.name == name; });
+            if (create != exists) Bad("conditional slot no-op existence differs");
+        }
+    }
+}
+
+}  // namespace
+
+MigrationJournalState ValidateMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal) {
     auto steps = ValidateStructure(journal);
     if (journal.catalog_operation) {
         ValidateCatalogOperationJournal(root, journal);
-        return;
+        return MigrationJournalState::kCatalogOperation;
     }
     RequireNoPathLinks(root, std::string(kDataDirManifestFileName));
     const auto manifest = ReadDataDirManifest(root);
@@ -780,15 +901,14 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
     if (journal.directory_action == MigrationDirectoryAction::kDrop && Present(root / kUsersFileName) &&
         std::none_of(journal.files.begin(), journal.files.end(), [](const auto& file) { return file.path == kUsersFileName; }))
         Bad("dropped table users participant is missing");
-    const std::string table_path = "tables/" + journal.table;
-    const std::string manifest_path = table_path + "/" + std::string(kStoreManifestFileName);
-    const std::string slots_path = table_path + "/" + std::string(kFeedSlotsFileName);
-    bool has_manifest = false;
-    bool has_slots = false;
+    auto state = MigrationJournalState::kDecided;
+    bool all_before = true;
     for (const auto& file : journal.files) {
         RequireNoPathLinks(root, file.path);
+        const auto member = ParticipantTable(file.path);
+        const auto table_path = "tables/" + member;
+        const auto manifest_path = table_path + "/" + std::string(kStoreManifestFileName);
         const bool is_manifest = file.path == manifest_path;
-        has_manifest |= is_manifest;
         const auto validate_scope = [&](const Bytes& bytes) {
             if (file.path == kDataDirManifestFileName && ParseDataDirManifest(bytes).commit_owner != manifest->commit_owner)
                 Bad("directory participant changes owner scope");
@@ -797,15 +917,15 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
         };
         if (file.before) validate_scope(*file.before);
         validate_scope(file.after);
-        if (file.path == slots_path) {
-            has_slots = true;
+        if (file.path == table_path + "/" + std::string(kFeedSlotsFileName)) {
+            const auto& id = ParticipantId(journal, member);
             RequireNoPathLinks(root, manifest_path);
             const auto table = ReadStoreManifest(root / table_path);
-            if (!table || table->store_id != journal.table_id) Bad("slot participant table identity");
+            if (!table || table->store_id != id) Bad("slot participant table identity");
             const auto manifest_file = std::find_if(journal.files.begin(), journal.files.end(),
                 [&](const auto& participant) { return participant.path == manifest_path; });
             const auto check_slots = [&](const Bytes& image, const StoreManifest& owner) {
-                const auto records = ParseFeedSlotRecords(image, journal.table_id, owner.geometry.dims);
+                const auto records = ParseFeedSlotRecords(image, id, owner.geometry.dims);
                 if (records.partition_format && (owner.features.incompat & kFeatureSlotPartitions) == 0U)
                     Bad("slot participant requires the slot_partitions feature");
             };
@@ -823,8 +943,15 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
         }
         const auto current = ReadOptionalRegularFile(root / file.path, MigrationParticipantLimit(file.path),
             "migration participant");
-        if (current != file.before && (!current || *current != file.after)) Bad("participant differs from before and after: " + file.path);
-        if (!current && journal.directory_action == MigrationDirectoryAction::kCreate &&
+        const bool before = current == file.before;
+        if (!before && (!current || *current != file.after)) Bad("participant differs from before and after: " + file.path);
+        all_before &= before;
+        if (journal.cross_table() && file.path == kMigrationsFileName && before) {
+            // The ledger is last. Without the append no participant could have been published.
+            if (!all_before) Bad("migration participant published before its ledger decision");
+            state = MigrationJournalState::kPrepared;
+        }
+        if (!current && member == journal.table && journal.directory_action == MigrationDirectoryAction::kCreate &&
             (is_manifest || file.path == table_path + "/" + std::string(kChunkIndexFileName))) {
             const auto staged = ".chunkdb.staging/" + journal.operation_name + "/" + std::filesystem::path(file.path).filename().string();
             RequireNoPathLinks(root, staged);
@@ -832,64 +959,32 @@ void ValidateMigrationJournal(const std::filesystem::path& root, const Migration
                 Bad("staged table participant differs from prepared image");
         }
     }
-    std::optional<StoreManifest> table;
-    if (!journal.table.empty()) {
-        RequireNoPathLinks(root, table_path);
-        if (journal.directory_action == MigrationDirectoryAction::kNone) {
-            table = CheckDirectory(root / table_path, journal.table_id, manifest->commit_owner);
-        } else {
-            const auto operation = std::string(journal.directory_action == MigrationDirectoryAction::kCreate ?
-                                               ".chunkdb.staging/" : ".chunkdb.dropped/") + journal.operation_name;
-            RequireNoPathLinks(root, operation);
-            const bool table_present = Present(root / table_path);
-            const bool operation_present = Present(root / operation);
-            if (table_present == operation_present) Bad("ambiguous directory operation");
-            CheckDirectory(root / (table_present ? table_path : operation), journal.table_id, manifest->commit_owner);
-        }
-    }
-    if (journal.directory_action != MigrationDirectoryAction::kNone ||
-        (steps.size() <= 1U && !LedgerOnly(journal))) return;
     if (steps.empty()) steps.push_back(cql::Parse(journal.record.statement).statement);
-    // An omitted participant means all steps that change it were no-ops.
-    // Check those conditions against the unchanged participant on disk.
-    const bool slot_steps = std::any_of(steps.begin(), steps.end(), [](const auto& step) {
-        return std::holds_alternative<cql::CreateSlot>(step) || std::holds_alternative<cql::DropSlot>(step);
-    });
-    if (!table && (slot_steps || std::any_of(steps.begin(), steps.end(), [](const auto& step) {
-            return std::holds_alternative<cql::AlterTable>(step);
-        }))) Bad("migration step needs a table");
-    std::optional<FeedSlotRecords> slots;
-    if (!has_slots && slot_steps) {
-        RequireNoPathLinks(root, slots_path);
-        const auto image = ReadOptionalRegularFile(root / slots_path, kMaxFeedSlotRecordsBytes, "migration slots");
-        if (image) slots = ParseFeedSlotRecords(*image, journal.table_id, table->geometry.dims);
+    const auto check_existing = [&](const std::string& name, const StoreId& id) {
+        const auto path = "tables/" + name;
+        RequireNoPathLinks(root, path);
+        const auto table = CheckDirectory(root / path, id, manifest->commit_owner);
+        if (steps.size() > 1U || LedgerOnly(journal))
+            ValidateOmittedParticipants(root, journal, steps, name, id, table);
+    };
+    if (journal.directory_action != MigrationDirectoryAction::kNone) {
+        const auto table_path = "tables/" + journal.table;
+        const auto operation = std::string(journal.directory_action == MigrationDirectoryAction::kCreate ?
+                                           ".chunkdb.staging/" : ".chunkdb.dropped/") + journal.operation_name;
+        RequireNoPathLinks(root, table_path);
+        RequireNoPathLinks(root, operation);
+        const bool table_present = Present(root / table_path);
+        if (table_present == Present(root / operation)) Bad("ambiguous directory operation");
+        CheckDirectory(root / (table_present ? table_path : operation), journal.table_id, manifest->commit_owner);
+    } else if (!journal.table.empty()) {
+        check_existing(journal.table, journal.table_id);
+    } else if (const auto* drop = std::get_if<cql::DropTable>(&steps.front())) {
+        const auto target = "tables/" + drop->table;
+        RequireNoPathLinks(root, target);
+        if (Present(root / target)) Bad("conditional drop no-op table is present");
     }
-    for (const auto& step : steps) {
-        if (const auto* drop = std::get_if<cql::DropTable>(&step)) {
-            const auto target = "tables/" + drop->table;
-            RequireNoPathLinks(root, target);
-            if (Present(root / target)) Bad("conditional drop no-op table is present");
-        } else if (const auto* alter = std::get_if<cql::AlterTable>(&step); alter && !has_manifest) {
-            const auto exists = [&](std::string_view name, bool chunks) {
-                const auto& schema = chunks ? *table->chunk_schema : table->schema;
-                return std::any_of(schema.columns.begin(), schema.columns.end(),
-                    [&](const auto& column) { return column.name == name; });
-            };
-            if (const auto* add = std::get_if<cql::AddColumn>(&alter->change)) {
-                if (!exists(add->column.name, add->chunk_column)) Bad("conditional add no-op column is absent");
-            } else if (const auto* drop = std::get_if<cql::DropColumn>(&alter->change)) {
-                if (exists(drop->column, drop->chunk_column)) Bad("conditional drop no-op column is present");
-            } else if (const auto* drop = std::get_if<cql::DropCheck>(&alter->change)) {
-                if (HasCheck(table->schema, drop->name)) Bad("conditional drop no-op check is present");
-            }
-        } else if (!has_slots && (std::holds_alternative<cql::CreateSlot>(step) || std::holds_alternative<cql::DropSlot>(step))) {
-            const bool create = std::holds_alternative<cql::CreateSlot>(step);
-            const auto& name = create ? std::get<cql::CreateSlot>(step).name : std::get<cql::DropSlot>(step).name;
-            const bool exists = slots && std::any_of(slots->slots.begin(), slots->slots.end(),
-                [&](const auto& slot) { return slot.name == name; });
-            if (create != exists) Bad("conditional slot no-op existence differs");
-        }
-    }
+    for (const auto& [name, id] : journal.additional_tables) check_existing(name, id);
+    return state;
 }
 
 }  // namespace chunkdb

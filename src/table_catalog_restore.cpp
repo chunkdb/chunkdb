@@ -5,9 +5,12 @@
 #include <atomic>
 #include <cstdlib>
 #include <limits>
+#include <set>
 #include <sstream>
+#include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "backup.hpp"
 #include "backup_directory.hpp"
@@ -15,6 +18,7 @@
 #include "chunk_coordinate_index.hpp"
 #include "catalog_apply.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "commit_txn.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
@@ -215,7 +219,25 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         result.bytes = copy.bytes;
         const auto owner = commit_owner_context_ ? std::optional(commit_owner_context_->scope()) : std::nullopt;
         if (owner != directory_manifest->commit_owner) throw std::runtime_error("destination commit owner scope changed");
-        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled, add_write_tags, discarded_chunks);
+        // A backup cut holds whole transactions, so only leaving out another
+        // table of the backup splits one.
+        const std::set<StoreId> others(copy.other_epochs.begin(), copy.other_epochs.end());
+        std::set<std::uint64_t> split;
+        result.epoch = RebindRestoredTable(staging, copy.cut, files, owner, request.cancelled, add_write_tags, discarded_chunks,
+            [&](const CommitTxn& txn) {
+                if (std::any_of(txn.tables.begin(), txn.tables.end(), [&](const auto& table) { return others.contains(table.epoch); }))
+                    split.insert(txn.id);
+            });
+        result.split_transactions.assign(split.begin(), split.end());
+        if (!result.split_transactions.empty() && !request.allow_split) {
+            std::string listed;
+            for (std::size_t i = 0; i < result.split_transactions.size() && i < 10U; ++i)
+                listed += (i == 0U ? "" : ", ") + std::to_string(result.split_transactions[i]);
+            if (result.split_transactions.size() > 10U) listed += ", ...";
+            throw TableArgumentError("split_transactions", "restoring only table '" + request.table + "' splits " +
+                std::to_string(result.split_transactions.size()) + " transactions that also changed other tables of the backup (txn " +
+                listed + "); restore the whole backup, or give --allow-split or ALLOW SPLIT to restore this part anyway");
+        }
         manifest.store_id = result.epoch;
         manifest.commit_owner = owner;
         if (owner) manifest.features.incompat |= kFeatureCommitGroups;

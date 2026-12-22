@@ -344,6 +344,8 @@ void CollectionAndCatchUp() {
     const auto compact_push = Parse(*compact->protocol_frame);
     assert(compact->kind == FeedEntry::Kind::kCompact && compact->position.revision > collect->position.revision);
     assert(compact_push.items[0].text == "compact" && Unsigned(compact_push.items[3]) == before);
+    // The event is the table's last revision, also after its reopen.
+    assert(table->Acquire()->store().CompletedRevision() == compact->position.revision);
 
     auto historical = table->SubscribeFeed(Replication(start));
     assert(feed_test::Next(*historical)->position.revision == set);

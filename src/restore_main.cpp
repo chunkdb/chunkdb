@@ -33,7 +33,7 @@ constexpr const char* kUsage =
     "  Without --archive, --table adds a backed-up table to <data-dir>, an existing data directory or a new one,\n"
     "  as a new table named <name> (default <table>); the server must be stopped.\n"
     "  --area restores only the chunks in that range; --allow-split restores an area that splits commits\n"
-    "  which also changed chunks outside it.\n";
+    "  which also changed chunks outside it, or a table whose transactions also changed other backed-up tables.\n";
 
 std::optional<std::int64_t> Coordinate(const std::string& text) {
     std::int64_t value = 0;
@@ -141,6 +141,11 @@ int RestoreTable(const Arguments& arguments) {
     if (!result.split_revisions.empty()) {
         std::cout << "split commits:";
         for (const auto revision : result.split_revisions) std::cout << ' ' << revision;
+        std::cout << "\n";
+    }
+    if (!result.split_transactions.empty()) {
+        std::cout << "split transactions:";
+        for (const auto txn : result.split_transactions) std::cout << ' ' << txn;
         std::cout << "\n";
     }
     return 0;

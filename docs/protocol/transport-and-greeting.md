@@ -51,7 +51,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `max_line_bytes` | Configured request-line limit. |
 | `max_parameters` | 65535. |
 | `max_area_chunks` | Configured requested cells per area or page; default 4096. |
-| `max_response_bytes` | Configured reply byte limit for GET AREA, all GET BLOCKS forms, AGGREGATE and replies with RETURNING rows. Default 67108864. |
+| `max_response_bytes` | Configured reply byte limit for GET AREA, all GET BLOCKS forms, AGGREGATE, area writes, SET CHUNKS and replies with RETURNING rows. Default 67108864. |
 | `max_scan_limit` | 1024. |
 | `server_signature` | Bulk SCRAM `v=<signature>`, or null without authentication. |
 | `connection_id` | Nonzero unsigned process-local connection identifier. |
@@ -59,10 +59,10 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `options` | Map of applied options and effective values. |
 | `not_applied` | Map of requested option names to maps containing `reason`. |
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
-| `limits` | Map of area, transaction, watch, returning, expression and message ceilings. |
+| `limits` | Map of area, transaction, watch, returning, expression, message and request ID bounds. |
 | `replication` | Map holding the local `role` and Boolean `read_only`. Managed directories also include `group` with the [replication group status](replication-group.md). |
 
-The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), and `max_message_bytes` (16384), in that order.
+The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), `max_message_bytes` (16384), `request_id_window_ms`, and `request_id_max_bytes`, in that order. The last two bound how long and in how many bytes the results of [request IDs](request-ids.md) stay known.
 
 An authenticated connection waiting for its next request closes at `idle_timeout_ms`. An open transaction can expire separately under its own duration limit.
 

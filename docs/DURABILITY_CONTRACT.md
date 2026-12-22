@@ -16,7 +16,11 @@ Offline genesis conversion recovers each marked table, completes native WAL barr
 
 The server runs due relaxed checkpoints on maintenance workers by default. Use [FLUSH WAL](durability/flush-wal.md) to make earlier acknowledged relaxed writes durable. A write rejected before a mutation because of a failed checkpoint applies nothing.
 
+[Secondary indexes](durability/secondary-indexes.md) follow the chunk write's decision. A multi-chunk COMMIT or APPLY publishes all its index replacements together. Checkpoints sync the index runs and manifests before replacing a chunk's replay base. After a crash, the writer resolves the data first and repairs indexes from checkpoint images, retained deletions and surviving WAL.
+
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
+
+Cross-table COMMIT syncs all member WALs before one directory decision. Before that decision recovery discards every member. After it, recovery verifies the complete group and finishes installing it before opening tables. Missing committed data stops startup. [Transaction inputs and writes](durability/transaction-inputs.md)
 
 The internal commit-group planner distinguishes an incomplete relaxed observation from damage or loss required by certified durability. [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
 

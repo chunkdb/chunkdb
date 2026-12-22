@@ -386,8 +386,10 @@ void TestRightsFollowTheTableUsed() {
     SessionState bot = server.LoggedIn("bot", "pw");
     struct Replace final : chunkdb::CommandEngineTestHook {
         std::function<void()> replace;
+        // The table the statement names first.
+        std::string named = "t";
         void Run(Point point, std::string_view table) override {
-            if (point != Point::kAfterTableRightCheck || table != "t" || !replace) return;
+            if (point != Point::kAfterTableRightCheck || table != named || !replace) return;
             // On another connection's thread, and once: its statements pass here too.
             const auto run = std::exchange(replace, nullptr);
             std::async(std::launch::async, run).get();
@@ -406,29 +408,48 @@ void TestRightsFollowTheTableUsed() {
     replace();
     // Runs `statement` as bot while the table is replaced; `cached`: the
     // session already holds the table of its last statement.
-    const auto run = [&](const std::string& statement, bool cached) {
+    const auto run = [&](const std::string& statement, bool cached, const Parameters& parameters = {}) {
         ExpectReply(server.Run(admin, "GRANT ADMIN ON t TO bot"), "+OK\r\n");
         bot.table.reset();
         if (cached) ExpectReply(server.Run(bot, "GET BLOCK 0 0 FROM t"), seven);
         hook.replace = replace;
-        auto reply = server.Run(bot, statement);
+        auto reply = server.Run(bot, statement, parameters);
         assert(!hook.replace);
         return reply;
     };
-    const auto refused = [&](const std::string& statement, bool cached) {
-        ExpectError(run(statement, cached), "NO_TABLE table 't' does not exist");
+    const auto refused = [&](const std::string& statement, bool cached, const Parameters& parameters = {}) {
+        ExpectError(run(statement, cached, parameters), "NO_TABLE table 't' does not exist");
         assert(!bot.Watching());
         const auto table = server.catalog->Find("t");
         assert(table && table->Info().schema.version == 1U && table->ListFeedSlots().size() == 1U);
+        assert(table->Info().indexes.empty());
         ExpectReply(server.Run(admin, "GET BLOCK 0 0 FROM t"), seven);
     };
     for (const std::string statement : {
              "GET BLOCK 0 0 FROM t", "GET BLOCKS (0 0) FROM t", "GET BLOCKS FROM t COLUMNS n WHERE n = 7",
              "GET CHUNK 0 0 FROM t", "GET AREA 0 0 TO 0 0 FROM t", "AGGREGATE AREA 0 0 TO 0 0 FROM t COUNT(*)",
              "SCAN CHUNKS FROM t", "SET BLOCK 0 0 IN t n = 9", "SET BLOCK 0 0 IN t n = 9 RETURNING NEW n",
-             "DELETE BLOCK 0 0 FROM t"}) {
+             "DELETE BLOCK 0 0 FROM t", "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n = 9)",
+             "SET AREA 0 0 TO 0 0 IN t n = 9", "SET AREA AROUND 0 0 RADIUS 1 IN t n = 9 RETURNING OLD n",
+             "SET BLOCKS 0 0 TO 1 0 IN t n = 9 WHERE NOT EXISTS OR n = 7",
+             "DELETE AREA 0 0 TO 0 0 FROM t", "DELETE BLOCKS 0 0 TO 1 0 FROM t WHERE n = 7 RETURNING n"}) {
         refused(statement, /*cached=*/false);
         refused(statement, /*cached=*/true);
+    }
+    // A write with an ID waits for its ID before the lookup, and a refusal
+    // leaves the ID free. The table is refused before a chunk is decoded.
+    const std::vector<std::pair<std::string, Parameters>> with_parameters{
+        {"SET CHUNK 0 0 IN t $1", {"chunk"}},
+        {"SET CHUNKS IN t (0 0 $1), (1 0 $2 IF ABSENT)", {"chunk", "chunk"}},
+        {"SET BLOCK 0 0 IN t n = 9 ID $1", {"once"}},
+        {"SET BLOCK 0 0 IN t n = n + 1 IF n = 7 RETURNING OLD n ID $1", {"once"}},
+        {"DELETE BLOCK 0 0 FROM t ID $1", {"once"}},
+        {"SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n = 9) ID $1", {"once"}},
+    };
+    for (const auto& [statement, parameters] : with_parameters) {
+        refused(statement, /*cached=*/false, parameters);
+        refused(statement, /*cached=*/true, parameters);
+        ExpectReply(server.Run(bot, "SHOW COMMIT $1", Parameters{"once"}), "_\r\n");
     }
     // Statements that look the name up themselves or through the catalog.
     for (const std::string statement : {
@@ -436,7 +457,18 @@ void TestRightsFollowTheTableUsed() {
              "CREATE SLOT 'mine' ON t", "DROP SLOT 'kept' ON t", "ALTER TABLE t ADD COLUMN extra u8 NULL",
              "ALTER TABLE t DROP COLUMN absent", "ALTER TABLE t DROP COLUMN IF EXISTS absent",
              "ALTER TABLE t RENAME TO u2", "SWAP TABLES t, u", "COMPACT TOMBSTONES t BEFORE 0", "RECOVER TABLE t",
-             "DROP TABLE t", "MIGRATE 'step' ALTER TABLE t ADD COLUMN extra u8 NULL"}) refused(statement, false);
+             "DROP TABLE t", "MIGRATE 'step' ALTER TABLE t ADD COLUMN extra u8 NULL",
+             "MIGRATE 'pair' ALTER TABLE t ADD COLUMN extra u8 NULL; ALTER TABLE u ADD COLUMN extra u8 NULL"})
+        refused(statement, false);
+    ExpectReply(server.Run(admin, "ENABLE FEATURE 'secondary_indexes'"), "+OK\r\n");
+    for (const std::string statement : {
+             "CREATE INDEX by_n ON t (n)", "DROP INDEX by_n ON t", "DROP INDEX IF EXISTS by_n ON t"}) refused(statement, false);
+    // The replaced table can be a later step's: no step applies.
+    hook.named = "u";
+    refused("MIGRATE 'pair' ALTER TABLE u ADD COLUMN extra u8 NULL; ALTER TABLE t ADD COLUMN extra u8 NULL", false);
+    hook.named = "t";
+    const auto other = server.catalog->Find("u");
+    assert(other && other->TryAcquire() && other->Info().schema.version == 1U);
     ExpectReply(server.Run(admin, "SHOW MIGRATIONS"), "*0\r\n");
     // A right granted on the new table serves the same statement.
     grant_again = true;
@@ -580,6 +612,7 @@ void TestServerRights() {
     constexpr std::string_view group = "APPLY GROUP $1 $2\r\n";
     for (auto* session : {&admin, &mon, &bk}) {
         ExpectError(server.Run(*session, "APPLY $1", {std::string("_\r\n")}), "PERMISSION_DENIED REPLICATION");
+        ExpectError(server.Run(*session, "APPLY GROUP $1 $2", {catalog, catalog}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
         ExpectError(server.Run(*session, "SHOW APPLIED CATALOG"), "PERMISSION_DENIED REPLICATION");
         const auto plan = server.engine->PlanPayload(*session, group);
@@ -587,8 +620,9 @@ void TestServerRights() {
         ExpectError(plan.reject_response, "PERMISSION_DENIED REPLICATION");
     }
     const auto group_plan = server.engine->PlanPayload(rep, group);
-    assert(group_plan.plan == CommandEngine::PayloadPlan::kDiscard && group_plan.frame_count == 2U);
-    ExpectError(group_plan.reject_response, "INVALID_ARGUMENT APPLY GROUP requires commit group replication");
+    assert(group_plan.plan == CommandEngine::PayloadPlan::kParameters && group_plan.frame_count == 2U);
+    assert(group_plan.parameter_limits == std::vector<std::size_t>(2U, server.catalog->feed_buffer_bytes()));
+    assert(group_plan.parameter_bytes_limit == server.catalog->feed_buffer_bytes());
     ExpectReply(server.Run(rep, "SHOW APPLIED CATALOG"), "_\r\n");
     const auto position = "%2\r\n$5\r\nepoch\r\n$32\r\n" + epoch + "\r\n$8\r\nrevision\r\n:1\r\n";
     ExpectReply(server.Run(rep, "APPLY CATALOG $1", {catalog}), position);
@@ -608,6 +642,12 @@ void TestServerRights() {
     ExpectReply(server.Run(admin, "GRANT ADMIN ON copy TO rep"), "+OK\r\n");
     ExpectReply(server.Run(promote_session, follower), "+OK\r\n");
     ExpectReply(server.Run(admin, "REVOKE ADMIN ON copy FROM rep"), "+OK\r\n");
+    const auto member = [](int x) {
+        return ">10\r\n+replication\r\n+" + std::string(32U, 'b') + "\r\n:7\r\n:99\r\n_\r\n:1\r\n*1\r\n*5\r\n:" +
+            std::to_string(x) + "\r\n:0\r\n:7\r\n+form\r\n_\r\n_\r\n_\r\n_\r\n";
+    };
+    const Parameters members{member(0), member(1)};
+    ExpectReply(server.Run(reconnected, "APPLY GROUP $1 $2", members), "+applied\r\n");
     ExpectError(server.Run(promote_session, "PROMOTE TABLE copy"), "PERMISSION_DENIED ADMIN on copy");
     ExpectError(server.Run(promote_session, "SET BLOCK 0 0 IN copy bits = b'1000'"), "INVALID_ARGUMENT reason=follower ");
     assert(server.Run(admin, "PROMOTE TABLE copy").starts_with("%4\r\n"));
@@ -627,7 +667,11 @@ void TestServerRights() {
     ExpectError(server.Run(mon, "SHOW TABLE STATS world"), "NO_TABLE");
     ExpectReply(server.Run(mon, "SHOW SLOTS"), "*0\r\n");
     assert(chunkdb::ReadUsersFile(server.dir.path())->users.at("mon").server_rights == 0U);
+    // A right lost between parameter admission and execution stops replay.
+    assert(server.engine->PlanPayload(reconnected, group).plan == CommandEngine::PayloadPlan::kParameters);
     ExpectReply(server.Run(admin, "REVOKE REPLICATION ON * FROM rep"), "+OK\r\n");
+    ExpectError(server.Run(reconnected, "APPLY GROUP $1 $2", members), "PERMISSION_DENIED REPLICATION");
+    ExpectError(server.Run(reconnected, "APPLY CATALOG $1", {catalog}), "PERMISSION_DENIED REPLICATION");
     assert(rep.watch_right->Check() == chunkdb::ReadRightCheck::State::kNoRight);
 }
 

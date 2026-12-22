@@ -4,7 +4,6 @@
 #include <limits>
 #include <map>
 #include <mutex>
-#include <new>
 #include <random>
 #include <shared_mutex>
 #include <stdexcept>
@@ -14,7 +13,6 @@
 #include "chunk_store_internal.hpp"
 #include "checkpoint.hpp"
 #include "durability_io.hpp"
-#include "statement_control.hpp"
 #include "chunkdb/bit_codec.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -30,24 +28,11 @@ namespace chunkdb {
 
 namespace {
 
+// Earlier builds published one intent file per conditional chunk write. This
+// build writes none and only resolves the ones it finds.
 constexpr std::array<std::uint8_t, 4> kRollbackIntentMagic = {'C', 'K', 'R', 'B'};
 constexpr std::array<std::uint8_t, 4> kCommittedIntentMagic = {'C', 'K', 'R', 'C'};
 constexpr std::string_view kRollbackIntentSuffix = ".rollback";
-
-[[nodiscard]] std::vector<std::uint8_t> SerializeConditionalIntent(
-    ConditionalIntentState state,
-    std::uint64_t committed_wal_size) {
-    std::vector<std::uint8_t> bytes;
-    bytes.reserve(kRollbackIntentRecordSize);
-    const auto& magic =
-        state == ConditionalIntentState::kRollback
-            ? kRollbackIntentMagic
-            : kCommittedIntentMagic;
-    bytes.insert(bytes.end(), magic.begin(), magic.end());
-    WriteLe64(bytes, committed_wal_size);
-    WriteLe32(bytes, Crc32(bytes.data(), bytes.size()));
-    return bytes;
-}
 
 [[nodiscard]] bool TryParseIntent(
     const std::vector<std::uint8_t>& bytes,
@@ -321,186 +306,13 @@ void ChunkStore::RecoverConditionalRollbackIntents(bool validate_only) {
 
 void ChunkStore::EnsureIntentDirectoryPrepared(const std::filesystem::path& directory) {
     if (intent_dir_prepared_.load(std::memory_order_acquire)) return;
-    // Another publisher can be between mkdir and its parent sync, or a
+    // Another transaction can be between mkdir and its parent sync, or a
     // previous attempt may have failed there. Only a completed parent sync
-    // lets either kind of writer rely on this directory.
+    // lets a transaction rely on this directory.
     if (!EnsureDirectoryPathExists(directory, /*durable_sync=*/true)) {
         SyncParentDirectory(directory);
     }
     intent_dir_prepared_.store(true, std::memory_order_release);
-}
-
-std::filesystem::path ChunkStore::WriteConditionalRollbackIntent(
-    const ChunkCoord& chunk_coord,
-    RegularChunk& chunk,
-    std::uint64_t committed_size) {
-    const auto intent_path = ConditionalIntentPath(data_dir_, geometry_, chunk_coord);
-    const auto fence_chunk = [&]() noexcept {
-        chunk.wal_repair_failed = true;
-        durability_poisoned_.store(true, std::memory_order_release);
-    };
-    EnsureIntentDirectoryPrepared(intent_path.parent_path());
-
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_INSPECT_FAIL_ONCE")) {
-        throw std::runtime_error(
-            "injected conditional intent inspection failure: " +
-            intent_path.string());
-    }
-    std::error_code exists_ec;
-    const auto status = std::filesystem::symlink_status(intent_path, exists_ec);
-    if (exists_ec && exists_ec != std::errc::no_such_file_or_directory) {
-        fence_chunk();
-        throw std::runtime_error(
-            "failed to inspect conditional intent " + intent_path.string() +
-            ": " + exists_ec.message());
-    }
-    if (std::filesystem::exists(status)) {
-        try {
-            if (!std::filesystem::is_regular_file(status))
-                throw std::runtime_error("conditional rollback intent is not a regular file: " + intent_path.string());
-            if (ReadConditionalIntent(intent_path).state == ConditionalIntentState::kRollback)
-                throw std::runtime_error(
-                    "unresolved rollback intent appeared while the store was live: " +
-                    intent_path.string());
-        } catch (const std::exception& error) {
-            fence_chunk();
-            try { PoisonDurability(error.what()); }
-            catch (const std::bad_alloc&) {
-                // The store is already fail-closed if saving the diagnostic fails.
-            }
-            throw;
-        }
-        // A committed marker retained after a prior unlink failure is safe,
-        // but it must be durably removed before publishing a new rollback
-        // boundary for this chunk.
-        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_REPLACE_FAIL_ONCE")) {
-            throw std::runtime_error(
-                "injected failure replacing pre-existing committed intent: " +
-                intent_path.string());
-        }
-        ClearCommittedConditionalIntent(intent_path);
-    }
-
-    PauseConditionalMutationForTests(
-        ConditionalMutationPausePoint::kBeforeRollbackIntentPublish);
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_INTENT_PUBLISH_ONCE")) {
-        throw std::runtime_error(
-            "injected conditional failure before rollback-intent publication");
-    }
-    CrashAtFailpoint(
-        "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_PUBLISH_ONCE");
-    bool published = false;
-    try {
-        AtomicWrite(
-            intent_path,
-            SerializeConditionalIntent(
-                ConditionalIntentState::kRollback, committed_size),
-            /*fsync_file=*/true,
-            /*fsync_directory=*/true,
-            &published,
-            "CHUNKDB_FAILPOINT_ROLLBACK_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
-    } catch (const std::exception&) {
-        if (published) {
-            // The WAL has not been touched. The visible but not yet
-            // directory-synced intent must be removed durably before another
-            // operation can append to this WAL.
-            try {
-                ThrowIfDurabilityPoisoned();
-                if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_ROLLBACK_INTENT_CLEANUP_UNLINK_FAIL_ONCE")) {
-                    throw std::runtime_error("injected rollback-intent cleanup unlink failure");
-                }
-                std::error_code remove_ec;
-                const bool removed =
-                    std::filesystem::remove(intent_path, remove_ec);
-                if (remove_ec || !removed) {
-                    throw std::runtime_error(
-                        "failed to remove ambiguously published rollback intent");
-                }
-                SyncDirectoryPath(intent_path.parent_path());
-            } catch (const std::exception& cleanup_error) {
-                // A queued writer may have already passed the table check.
-                // Keep this WAL closed to appends while rollback may survive.
-                fence_chunk();
-                PoisonDurability(
-                    "rollback-intent publication failed and cleanup was not "
-                    "durable: " +
-                    std::string(cleanup_error.what()));
-            }
-        }
-        throw;
-    }
-    PauseConditionalMutationForTests(
-        ConditionalMutationPausePoint::kAfterRollbackIntentPublish);
-    CrashAtFailpoint(
-        "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_PUBLISH_ONCE");
-    return intent_path;
-}
-
-bool ChunkStore::PublishConditionalCommitIntent(
-    const std::filesystem::path& intent_path,
-    std::uint64_t committed_size) {
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE")) {
-        throw std::runtime_error(
-            "injected conditional failure before commit-intent publication");
-    }
-    CrashAtFailpoint(
-        "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE");
-    bool replaced = false;
-    try {
-        AtomicWrite(
-            intent_path,
-            SerializeConditionalIntent(
-                ConditionalIntentState::kCommitted, committed_size),
-            /*fsync_file=*/true,
-            /*fsync_directory=*/true,
-            &replaced,
-            "CHUNKDB_FAILPOINT_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", true, EnterStatementDecision);
-    } catch (...) {
-        if (!replaced) {
-            throw;
-        }
-        // The decision is visible, but another sync cannot confirm it.
-        ScopedDurabilitySync::Fail();
-        return false;
-    }
-    PauseConditionalMutationForTests(
-        ConditionalMutationPausePoint::kAfterCommitIntentPublish);
-    CrashAtFailpoint(
-        "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE");
-    return true;
-}
-
-void ChunkStore::ClearCommittedConditionalIntent(
-    const std::filesystem::path& intent_path) {
-    CrashAtFailpoint(
-        "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_CLEAR_ONCE");
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_UNLINK_FAIL_ONCE")) {
-        throw std::runtime_error(
-            "injected conditional commit-intent unlink failure: " +
-            intent_path.string());
-    }
-    std::error_code remove_ec;
-    const bool removed = std::filesystem::remove(intent_path, remove_ec);
-    if (remove_ec) {
-        throw std::runtime_error(
-            "failed to clear conditional rollback intent " +
-            intent_path.string() + ": " + remove_ec.message());
-    }
-    if (!removed) {
-        throw std::runtime_error(
-            "conditional committed intent disappeared before cleanup: " +
-            intent_path.string());
-    }
-    PauseConditionalMutationForTests(
-        ConditionalMutationPausePoint::kAfterCommitIntentUnlink);
-    CrashAtFailpoint(
-        "CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_UNLINK_ONCE");
-#ifdef CHUNKDB_FAILPOINTS
-    SyncDirectoryPath(intent_path.parent_path(),
-        ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CONDITIONAL_INTENT_AFTER_UNLINK_BEFORE_DIR_SYNC_ONCE"));
-#else
-    SyncDirectoryPath(intent_path.parent_path());
-#endif
 }
 
 void ChunkStore::PoisonDurability(std::string reason) noexcept {

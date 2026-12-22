@@ -15,6 +15,7 @@
 
 #include "chunkdb/reply.hpp"
 #include "chunkdb/schema.hpp"
+#include "chunkdb/types.hpp"
 
 namespace chunkdb {
 

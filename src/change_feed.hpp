@@ -156,8 +156,12 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
         return chunk_watchers_.load(std::memory_order_acquire) != 0U;
     }
     // Called under checkpoint publication after the index decision is visible.
-    void RecordCollection(ChunkStore& store, const ChunkIndexRecord& record);
-    void RecordCompaction(ChunkStore& store, std::uint64_t before);
+    // On a follower, `replicated` is the source event's revision, which must be
+    // above the follower's clock; the event takes it and advances the clock.
+    void RecordCollection(ChunkStore& store, const ChunkIndexRecord& record,
+        std::optional<std::uint64_t> replicated = std::nullopt);
+    void RecordCompaction(ChunkStore& store, std::uint64_t before,
+        std::optional<std::uint64_t> replicated = std::nullopt);
 
   private:
     friend class FeedWriteGuard;
@@ -247,7 +251,8 @@ class ChangeFeed : public std::enable_shared_from_this<ChangeFeed> {
     void Append(History& history, std::shared_ptr<LiveFeedEntry> entry, std::size_t bytes, RawWrite* consumed = nullptr);
     // Insert queued maintenance at the same ordered cut as writes. Caller holds mutex_.
     bool DrainMaintenance(std::uint64_t through, bool discard = false);
-    void RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before);
+    void RecordMaintenance(ChunkStore& store, const ChunkIndexRecord* collected, std::uint64_t before,
+        std::optional<std::uint64_t> replicated);
     void LoseMaintenance(ChunkStore& store);
     bool ReclaimSpare(std::size_t needed) noexcept;
     void DiscardBuffers(RawWrite& write) noexcept;

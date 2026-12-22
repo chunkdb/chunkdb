@@ -21,6 +21,7 @@ For a table with `shared_durability_log`, BACKUP TO and BACKUP STREAM wait for t
 DROP TABLE, ALTER TABLE ... RENAME TO, SWAP TABLES, MIGRATE, RECOVER TABLE, PROMOTE TABLE, and WAL archive catalog capture can wait for backup to finish capturing the source. Bulk file copying and stream delivery run outside backup metadata admission on every platform.
 It includes users and rights, so protect it as sensitive data.
 RESTORE TABLE never replaces a table; use SWAP TABLES from [Tables](../tables/table-names.md) to put the restored table under the live name.
+A table alone can be one part of [cross-table transactions](../transactions/transaction-statements.md) in the backup. RESTORE TABLE then returns `INVALID_ARGUMENT reason=split_transactions` with their IDs. ALLOW SPLIT restores the table anyway and adds the IDs as `split_transactions` to the reply. See [Split transactions](../../BACKUP.md#split-transactions).
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored.
 While RESTORE TABLE copies the backup, SHOW CONNECTIONS shows its `progress`: `files_done` of `files_total` and `bytes_done` of `bytes_total` copied; after the copy it stays at the totals while the table is checked and published.
 `progress` is null while the restore checks the backup before the copy and once the statement completes, also after a failure.

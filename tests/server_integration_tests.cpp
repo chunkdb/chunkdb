@@ -2498,7 +2498,7 @@ void TestKillRunningWriteReplies() {
     const auto id = ReadHelloReply(target).at("connection_id");
     auto lease = harness.catalog->Require("default")->Acquire();
     auto& store = lease->store();
-    store.ArmConditionalMutationPauseForTests(chunkdb::ConditionalMutationPausePoint::kAfterWalAppend);
+    store.ArmConditionalMutationPauseForTests(chunkdb::ConditionalMutationPausePoint::kBeforeWalAppend);
     struct Resume { chunkdb::ChunkStore& store; ~Resume() { store.ResumeConditionalMutationForTests(); } } resume{store};
     const auto form = ChunkFormOf(std::string("\x01\0", 2U), std::string("\x02", 1U) + std::string(7U, '\0'));
     target.SendBytes("SET CHUNK 0 0 IN default $1 IF VERSION " + std::to_string(version) + "\r\n" + Frame(form) + "PING\r\n");
@@ -3928,17 +3928,17 @@ void TestParameterFrameSum() {
     for (const char* value : {"a", "b", "c", "d", "e"}) assert(client.ReadBulkText() == value);
 }
 
-void TestApplyGroupParameterDiscard() {
-    ServerHarness harness("apply-group-discard", BaseStoreConfig(),
-        chunkdb::EngineConfig{.require_auth = false}, BaseServerConfig());
+void TestApplyGroupParameters() {
+    ServerHarness harness("apply-group-parameters", BaseStoreConfig(),
+        chunkdb::EngineConfig{.require_auth = true}, BaseServerConfig());
     RawClient small("127.0.0.1", harness.port);
-    small.Hello();
+    small.Login();
     small.SendBytes("APPLY GROUP $1 $2\r\n" + Frame("one") + Frame("two") + "PING\r\n");
-    assert(small.ReadLine() == "-ERR INVALID_ARGUMENT reason=invalid_argument APPLY GROUP requires commit group replication, which is not available yet\r\n");
+    assert(small.ReadLine().starts_with("-ERR PERMISSION_DENIED reason=permission_denied right=REPLICATION "));
     assert(small.ReadLine() == "+PONG\r\n");
 
     RawClient oversized("127.0.0.1", harness.port);
-    oversized.Hello();
+    oversized.Login();
     constexpr std::size_t bytes = 700U * 1024U;
     oversized.SendLine("APPLY GROUP $1 $2");
     oversized.SendBytes(Frame(std::string(bytes, 'x')));
@@ -3947,6 +3947,30 @@ void TestApplyGroupParameterDiscard() {
     oversized.SendBytes("$" + std::to_string(bytes) + "\r\n");
     assert(oversized.ReadLine() == "-ERR PROTOCOL reason=parameter_framing unparsed parameter bytes exceed the configured limit\r\n");
     assert(oversized.WaitForClose(std::chrono::seconds(5)));
+
+    small.SendLine("GRANT REPLICATION ON * TO admin");
+    assert(small.ReadLine() == "+OK\r\n");
+    const std::string epoch(32U, 'b');
+    small.SendLine("CREATE TABLE mirror (v u8) CHUNK 2 x 2 WITH follower = '" + epoch + "'");
+    assert(small.ReadLine() == "+OK\r\n");
+    const auto member = [&](int x) {
+        return Frame(">10\r\n+replication\r\n+" + epoch + "\r\n:5\r\n:123\r\n_\r\n:1\r\n*1\r\n*5\r\n:" +
+            std::to_string(x) + "\r\n:0\r\n:5\r\n+rows\r\n*2\r\n*1\r\n*3\r\n:" + std::to_string(2 * x) +
+            "\r\n:0\r\n*1\r\n" + Frame(std::string(1U, '\x07') + std::string(7U, '\0')) + "_\r\n_\r\n_\r\n_\r\n");
+    };
+    const auto request = "APPLY GROUP $1 $2\r\n" + member(0);
+    small.SendBytes(request + Frame("bad") + request + member(1) + "GET BLOCK 2 0 FROM mirror\r\n");
+    assert(small.ReadLine().starts_with("-ERR INVALID_ARGUMENT "));
+    assert(small.ReadLine() == "+applied\r\n");
+    assert(small.ReadLine() == "*1\r\n" && small.ReadLine() == ":7\r\n");
+
+    // Authorized parameters share the feed byte limit. The second header
+    // exceeds the remaining allowance before any of its body arrives.
+    const auto limit = std::to_string(harness.catalog->feed_buffer_bytes());
+    small.SendBytes(request + "$" + limit + "\r\n");
+    assert(small.ReadLine() == "-ERR INVALID_ARGUMENT reason=statement_parameter_limit the parameters of one statement take at most " +
+        limit + " bytes together\r\n");
+    assert(small.WaitForClose(std::chrono::seconds(5)));
 }
 
 // A request line cut off by the end of the stream is not executed: the
@@ -7560,6 +7584,21 @@ void TestReadRelatedChunksAtOneCut() {
     assert(run(reader, "COMMIT") == "_\r\n");
     assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:20\r\n");
     assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:2\r\n");
+
+    assert(run(reader, "BEGIN READ ONLY") == "+OK\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:20\r\n");
+    assert(run(terrain_writer, "BEGIN") == "+OK\r\n");
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN terrain height = 30") == "_\r\n");
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN entities units = 3") == "_\r\n");
+    const auto committed = run(terrain_writer, "COMMIT");
+    assert(committed.starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n$8\r\nversions\r\n%2\r\n"));
+    assert(committed.find("$7\r\nterrain\r\n:") != std::string::npos);
+    assert(committed.find("$8\r\nentities\r\n:") != std::string::npos);
+    assert(run(entities_writer, "SHOW STATUS").find("$3\r\ntxn\r\n:1\r\n") != std::string::npos);
+    assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:2\r\n");
+    assert(run(reader, "COMMIT") == "_\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:30\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:3\r\n");
 }
 
 // A transaction past --txn-max-duration-ms whose client sends nothing does
@@ -11891,7 +11930,7 @@ int main(int argc, char** argv) {
         run("TestBlockBatchRoundTrips", TestBlockBatchRoundTrips);
         run("TestSmallBlockBatchUnderLargeReplyLimit", TestSmallBlockBatchUnderLargeReplyLimit);
         run("TestKillWithGatheredReply", TestKillWithGatheredReply);
-        run("TestApplyGroupParameterDiscard", TestApplyGroupParameterDiscard);
+        run("TestApplyGroupParameters", TestApplyGroupParameters);
         run("TestOrdinaryWatchBatchesReadyChanges", TestOrdinaryWatchBatchesReadyChanges);
     }
     std::cerr << passed << '/' << total << " integration cases passed\n";

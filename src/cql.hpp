@@ -136,6 +136,8 @@ struct SetBlock {
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 struct DeleteBlock {
     std::int64_t x = 0;
@@ -151,6 +153,8 @@ struct DeleteBlock {
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 struct GetChunk {
     std::int64_t chunk_x = 0;
@@ -179,6 +183,34 @@ struct SetChunk {
     // PUBLISH; null without it.
     std::shared_ptr<const Publish> publish;
     std::vector<ChunkBlockEdit> blocks{};
+    Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
+};
+struct ChunkInput {
+    ChunkCoord coord{};
+    Parameter state{};
+    std::optional<std::uint64_t> if_version{};
+    bool if_absent = false;
+};
+struct SetChunks {
+    std::string table;
+    std::uint8_t dims = 2;
+    std::vector<ChunkInput> chunks;
+    Parameter tag{};
+};
+struct WriteArea {
+    bool remove = false;
+    bool around = false;
+    bool blocks = false;
+    std::uint8_t dims = 2;
+    std::int64_t x0 = 0, y0 = 0, z0 = 0;
+    std::int64_t x1 = 0, y1 = 0, z1 = 0;
+    std::int64_t radius = 0;
+    std::string table;
+    // The condition, when present, is WHERE.
+    std::shared_ptr<const expr::WriteExpressions> expressions;
+    std::shared_ptr<const Returning> returning;
     Parameter tag{};
 };
 // A chunk range or ball, or with `blocks` a range of block coordinates
@@ -400,6 +432,8 @@ struct RestoreTable {
     std::string table;
     std::string path;
     std::string name;
+    // Also when the table holds only its part of a cross-table transaction.
+    bool allow_split = false;
 };
 // Exchanges the names of two tables atomically.
 struct SwapTables {
@@ -519,9 +553,15 @@ struct ShowUsers {};
 struct Begin {
     bool read_only = false;
     Parameter tag{};
+    // ID $n; index 0 without it.
+    Parameter id{};
 };
 struct Commit {};
 struct Rollback {};
+// SHOW COMMIT $1: the retained result of the session user's commit with that ID.
+struct ShowCommit {
+    Parameter id{};
+};
 // Inclusive BLOCKS endpoints in block coordinates.
 struct ScanBlockRange {
     ChunkCoord first{};
@@ -581,6 +621,8 @@ using Statement = std::variant<
     DeleteBlock,
     GetChunk,
     SetChunk,
+    SetChunks,
+    WriteArea,
     GetArea,
     Aggregate,
     CreateTable,
@@ -632,7 +674,8 @@ using Statement = std::variant<
     CreateIndex,
     DropIndex,
     PromoteTable,
-    ShowAppliedCatalog>;
+    ShowAppliedCatalog,
+    ShowCommit>;
 
 struct Parsed {
     Statement statement;

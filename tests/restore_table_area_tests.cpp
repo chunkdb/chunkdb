@@ -35,9 +35,16 @@ bool Contains(const std::string& text, std::string_view part) { return text.find
 
 void Reply(const std::string& actual, std::string_view expected) {
     if (actual != expected) {
-        std::cerr << "expected " << expected << ", received " << actual << '\n';
+        std::cerr << "expected " << expected << ", received " << actual << std::endl;
         assert(false);
     }
+}
+
+// Names what failed on a line of its own, with what the step printed.
+void Check(bool passed, std::string_view step, std::string_view output = {}) {
+    if (passed) return;
+    std::cerr << "\nfailed: " << step << "\n" << output << std::endl;
+    assert(false);
 }
 
 int ExitCode(int status) {
@@ -105,7 +112,8 @@ struct Fixture {
         command = "\"" + command + "\"";
 #endif
         const int status = std::system(command.c_str());
-        std::ifstream input(log, std::ios::binary);
+        // As text: Windows ends the program's lines with CR LF.
+        std::ifstream input(log);
         output->assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
         return ExitCode(status);
     }
@@ -317,6 +325,68 @@ void Crash(const Fixture& f) {
     Reply(Query(existing, "GET BLOCK 0 0 FROM published"), "*1\r\n:1\r\n");
 }
 
+// A backup cut holds whole cross-table transactions: the whole backup restores
+// both tables, and one table alone splits those its WAL still names.
+void CrossTableTransactions(const Fixture& f) {
+    const auto source = f.root / "group-source", backup = f.backups / "group";
+    CatalogConfig config;
+    config.data_dir = source;
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine(EngineConfig{.require_auth = false, .backup_dir = f.backups, .txn_max_duration = txn_test::kTxnDuration}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view statement) { return engine.Execute(session, std::string(statement) + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    for (const auto* name : {"a", "b", "c"})
+        Reply(run("CREATE TABLE " + std::string(name) + " (n u8) CHUNK 2 x 2"), "+OK\r\n");
+    const auto commit = [&](const std::string& other, int value) {
+        Reply(run("BEGIN"), "+OK\r\n");
+        Reply(run("SET BLOCK 0 0 IN a n = " + std::to_string(value)), "_\r\n");
+        Reply(run("SET BLOCK 0 0 IN " + other + " n = " + std::to_string(value)), "_\r\n");
+        const auto reply = run("COMMIT");
+        Check(reply.starts_with("%2\r\n"), "commit tables a and " + other, reply);
+    };
+    commit("c", 1);
+    commit("b", 2);
+    Check(run("SET BLOCK 2 0 IN a n = 9").starts_with(":"), "write one table");
+    // The other half of transaction 1 is in no backup of this directory.
+    Reply(run("DROP TABLE c"), "+OK\r\n");
+    auto reply = run("BACKUP TO 'group'");
+    Check(reply.starts_with("%4\r\n"), "back up the source", reply);
+
+    const auto args = [&](const std::string& options, const std::filesystem::path& target) {
+        return options + " \"" + backup.string() + "\" \"" + target.string() + "\"";
+    };
+    std::string output;
+    const auto whole = f.root / "group-whole", part = f.root / "group-part";
+    Check(f.Run(args("", whole), &output) == 0, "restore the whole backup", output);
+    Reply(Query(whole, "GET BLOCK 0 0 FROM a"), "*1\r\n:2\r\n");
+    Reply(Query(whole, "GET BLOCK 0 0 FROM b"), "*1\r\n:2\r\n");
+    std::ostringstream findings;
+    Check(VerifyDataDirectory(whole, findings).errors == 0U, "verify the whole restore", findings.str());
+
+    Check(f.Run(args("--table a", part), &output) == 1, "refuse to split a transaction", output);
+    Check(!std::filesystem::exists(part), "a refused restore leaves no directory", output);
+    Check(Contains(output, "splits 1 transactions") && Contains(output, "(txn 2)") && Contains(output, "--allow-split"),
+        "name the split transaction", output);
+    Check(f.Run(args("--table a --allow-split", part), &output) == 0, "restore one table with --allow-split", output);
+    Check(Contains(output, "split transactions: 2\n"), "list the split transaction", output);
+    Reply(Query(part, "GET BLOCK 0 0 FROM a"), "*1\r\n:2\r\n");
+    Reply(Query(part, "GET BLOCK 2 0 FROM a"), "*1\r\n:9\r\n");
+    Check(VerifyDataDirectory(part, findings).errors == 0U, "verify the split restore", findings.str());
+
+    reply = run("RESTORE TABLE b FROM 'group' AS copy");
+    Check(reply.starts_with("-ERR INVALID_ARGUMENT reason=split_transactions "), "RESTORE TABLE refuses a split", reply);
+    reply = run("RESTORE TABLE b FROM 'group' AS copy ALLOW SPLIT");
+    Check(reply.starts_with("%7\r\n") && reply.ends_with("$18\r\nsplit_transactions\r\n*1\r\n:2\r\n"),
+        "RESTORE TABLE with ALLOW SPLIT", reply);
+    Reply(run("GET BLOCK 0 0 FROM copy"), "*1\r\n:2\r\n");
+    // The restored frames no longer name epochs of the backed-up directory.
+    reply = run("BACKUP TO 'again'");
+    Check(reply.starts_with("%4\r\n"), "back up the restored table", reply);
+    reply = run("RESTORE TABLE copy FROM 'again' AS second");
+    Check(reply.starts_with("%6\r\n"), "restore the restored table", reply);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -325,13 +395,18 @@ int main(int argc, char** argv) {
         return 2;
     }
     const Fixture f(std::filesystem::absolute(argv[1]).string());
-    WholeTable(f);
-    Areas(f);
-    AreaResumeAtBackupCut(f);
-    MarksExistingCatalogAtPublication(f);
-    Usage(f);
-    CompetingDestination(f);
-    Crash(f);
+    const auto run = [&](const char* name, void (*test)(const Fixture&)) {
+        std::cerr << "test: " << name << std::endl;
+        test(f);
+    };
+    run("whole table", WholeTable);
+    run("areas", Areas);
+    run("area resume at the backup cut", AreaResumeAtBackupCut);
+    run("catalog revision at publication", MarksExistingCatalogAtPublication);
+    run("usage", Usage);
+    run("competing destination", CompetingDestination);
+    run("crash", Crash);
+    run("cross-table transactions", CrossTableTransactions);
     std::cout << "restore_table_area tests passed\n";
     return 0;
 }

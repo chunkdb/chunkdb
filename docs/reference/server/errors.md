@@ -9,6 +9,7 @@
 | INVALID_ARGUMENT | Backup configuration, destination or source is invalid, the backup has no such table, or its features or stored options differ from what this server serves. | Follow [Backup and restore](../../BACKUP.md). |
 | INVALID_ARGUMENT | RELOAD TLS runs on a server without a `chunks://` listener. | Start a TLS listener first. |
 | INVALID_ARGUMENT | RESTORE TABLE names a missing backup. | Check the backup name relative to `--backup-dir`. |
+| INVALID_ARGUMENT `reason=split_transactions` | RESTORE TABLE would restore one table's part of transactions that also changed other tables of the backup. | Restore the whole backup, or add ALLOW SPLIT. |
 | INVALID_ARGUMENT | You run FLUSH WAL, BACKUP or RESTORE TABLE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | OUTCOME_UNKNOWN stage=publication_guard_reinstatement | BACKUP TO could not confirm the destination's publication state. | Inspect and verify the destination before retrying. |
 | PERMISSION_DENIED | FLUSH WAL requires a WRITE grant or higher. SHOW METRICS requires MONITOR or ADMIN on `*`. RELOAD TLS requires ADMIN on `*`. Both backup forms require BACKUP or MANAGES USERS. RESTORE TABLE requires MANAGES USERS, ADMIN on `*`, or both BACKUP and ADMIN on the destination name. | Check `right` and `table`, then request access. |

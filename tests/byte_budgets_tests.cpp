@@ -499,7 +499,7 @@ void WriteWithFailedBoundaryIsUnapplied(bool transaction, BoundaryFault fault) {
     assert(f.Run("GET BLOCK 4 0 FROM t") == "_\r\n");
 }
 
-void ConditionalWalRepairIsDefinite() {
+void ConditionalWalRepairFailureIsUnknown() {
     Fixture f(DurabilityMode::kFsyncWal);
     f.Open();
     assert(f.Run("CREATE TABLE t (n u32) CHUNK 4 x 4 CHUNK COLUMNS (owner u8 DEFAULT 0)") == "+OK\r\n");
@@ -508,23 +508,23 @@ void ConditionalWalRepairIsDefinite() {
     const auto version = original_write.substr(1U, original_write.size() - 3U);
     const auto original_chunk = f.Run("GET CHUNK 0 0 FROM t");
     Expect(original_chunk, "$");
-    const auto intent = [&] {
-        const auto lease = f.catalog->Require("t")->Acquire();
-        const auto& store = lease->store();
-        return ConditionalIntentPath(store.data_dir(), store.geometry(), store.geometry().BlockToChunk(0, 0));
-    }();
+    const auto intents = ConditionalIntentDirectory(f.catalog->Require("t")->Acquire()->store().data_dir());
     {
         constexpr const char* repair_failpoint = "CHUNKDB_FAILPOINT_WAL_RESIZE_FAIL_ONCE";
         txn_test::ScopedEnv append("CHUNKDB_FAILPOINT_WAL_BATCH_SYNC_FAIL_ONCE", "1");
         txn_test::ScopedEnv repair(repair_failpoint, "1");
-        Expect(f.Run("SET CHUNK 0 0 IN t META owner = 7 IF VERSION " + version), "-ERR INTERNAL ");
+        Expect(f.Run("SET CHUNK 0 0 IN t META owner = 7 IF VERSION " + version), "-ERR OUTCOME_UNKNOWN stage=wal_append_repair ");
         const char* remaining = std::getenv(repair_failpoint);
         assert(remaining == nullptr || remaining[0] == '\0');
     }
-    assert(!std::filesystem::exists(intent));
+    assert(!std::filesystem::exists(intents));
     assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
+    assert(f.catalog->Fence("t").has_value());
     assert(f.Run("RECOVER TABLE t") == "+OK\r\n");
-    assert(f.Run("GET CHUNK 0 0 FROM t") == original_chunk);
+    // The whole frame stayed in the WAL, so recovery applied it.
+    const auto recovered_chunk = f.Run("GET CHUNK 0 0 FROM t");
+    Expect(recovered_chunk, "$");
+    assert(recovered_chunk != original_chunk);
 }
 
 void FencedReadAndRecoveryKeepUnrelatedBatch() {
@@ -1021,7 +1021,7 @@ int main() {
         WriteWithFailedBoundaryIsUnapplied(transaction, BoundaryFault::kAppendRepair);
         WriteWithFailedBoundaryIsUnapplied(transaction, BoundaryFault::kSync);
     }
-    ConditionalWalRepairIsDefinite();
+    ConditionalWalRepairFailureIsUnknown();
     FencedReadAndRecoveryKeepUnrelatedBatch();
     TxnHistoryTotal();
     TinyFeedBudgetForcesResync();

@@ -1,6 +1,7 @@
 # Write tags
 
-`TAG $n` is the final clause of SET BLOCK, DELETE BLOCK, and every SET CHUNK form, after any IF, RETURNING, and PUBLISH clauses.
+`TAG $n` follows any IF, RETURNING, and PUBLISH clauses of SET BLOCK, DELETE BLOCK, and every SET CHUNK form. Only [ID](request-ids.md) comes after it.
+It is the final clause of [area writes and SET CHUNKS](area-writes.md). One tag applies to the whole commit.
 The parameter is a bulk frame of 0 to 256 bytes. A NULL tag parameter receives INVALID_ARGUMENT. A declared frame length over 256 receives `PROTOCOL reason=parameter_frame_limit` and closes the connection before the body is read.
 An explicit tag overrides the HELLO `default_tag` on a standalone write, including when the explicit tag is empty.
 Inside a read-write transaction, `BEGIN TAG $n` takes precedence over the HELLO default, and plain BEGIN captures that default if supplied.

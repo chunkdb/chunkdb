@@ -6,9 +6,9 @@
 GET BLOCK x y [z] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
 GET BLOCKS (x y [z]) [, (x y [z]), ...] FROM table [COLUMNS column, ...] [WITH VERSION] [WITH SCHEMA]
 SET BLOCK x y [z] IN table column = expression [, ...] [IF VERSION version | IF condition] [RETURNING [OLD | NEW] (* | column, ...)]
-    [PUBLISH 'channel' message] [TAG $n]
+    [PUBLISH 'channel' message] [TAG $n] [ID $n]
 DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [OLD] (* | column, ...)]
-    [PUBLISH 'channel' message] [TAG $n]
+    [PUBLISH 'channel' message] [TAG $n] [ID $n]
 ```
 
 ## Arguments
@@ -27,6 +27,7 @@ DELETE BLOCK x y [z] FROM table [IF VERSION version | IF condition] [RETURNING [
 - RETURNING `*` returns every column in schema order, a list the named columns in your order; OLD or NEW right after RETURNING is the keyword, so `RETURNING NEW old` returns a column named `old`.
 - `PUBLISH`: publish a message in the write's commit, see [Publish](publish.md#publish); `channel` is 1 to 63 bytes of `[a-z_][a-z0-9_.]*`, `message` a text or bytes value or a `$n` parameter.
 - `TAG $n` supplies the commit's [write tag](../../protocol/write-tags.md#write-tags) as a parameter of 0 to 256 bytes.
+- `ID $n` lets you send the write again safely: a repeat returns the first revision without writing. See [Request IDs](../../protocol/request-ids.md).
 
 ## Returns
 

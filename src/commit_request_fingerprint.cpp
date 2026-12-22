@@ -67,14 +67,14 @@ crypto::Sha256Digest CommitRequestFingerprint::Finish(
     std::optional<std::span<const std::uint8_t>> tag) const {
     if (invalid_ || parameters_left_ != 0U || bytes_left_ != 0U)
         throw std::logic_error("incomplete or invalid request fingerprint");
-    auto complete = hash_;
+    auto digest = hash_;
     const std::array<std::uint8_t, 2> kind{2U, static_cast<std::uint8_t>(tag.has_value())};
-    complete.Update(kind);
+    digest.Update(kind);
     if (tag) {
-        Length(complete, tag->size());
-        complete.Update(*tag);
+        Length(digest, tag->size());
+        digest.Update(*tag);
     }
-    return complete.Finish();
+    return digest.Finish();
 }
 
 }  // namespace chunkdb

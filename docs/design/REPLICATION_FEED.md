@@ -1,7 +1,7 @@
 # Replication feed
 
 `WATCH t REPLICATION` streams everything a mirror needs to keep a copy of table `t` identical to the primary: same epoch, revisions, chunk versions, values, tombstones and schema (DESIGN-2.0 F3, #146 box 3).
-[Single-table APPLY](REPLICATION_APPLY.md) (box 4) accepts commit and progress pushes from this stream or supplied externally. Existing watches keep their documented push shapes. The follower program comes after 2.0.
+[APPLY](REPLICATION_APPLY.md) (box 4) accepts the pushes of this stream or pushes supplied externally. Existing watches keep their documented push shapes. The follower program comes after 2.0.
 
 ## Statement
 
@@ -20,9 +20,9 @@ One push per commit, in commit order, with every chunk the commit changed:
 
 `[replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]`
 
-The sender uses ten fields, with `tag` and `txn` null for the current single-table APPLY.
+The sender uses ten fields, with a null `tag`. `txn` and `txn_tables` are null except for a [cross-table transaction](#group-pushes).
 APPLY also accepts its original nine-field single-table form, which omits `txn_tables`.
-When present, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.
+With a null `txn`, `txn_tables` must be null or an array containing only the name of the follower selected by `epoch`.
 The sender uses null for single-table commits so they can apply to a follower with a different name.
 `PUBLISH` messages are carried by ordinary `change` and `chunks` pushes (see [messages](MESSAGES.md)).
 
@@ -34,16 +34,18 @@ Each chunk is `[cx, cy(, cz), version, kind, data]`:
 Before rows are not sent: a mirror at the previous revision already has them.
 
 Other pushes on the same stream:
-- `[schema, map]` before the first change at a new schema version. The [feed reference](../reference/feed/watch-replication.md#watch-replication) defines the column maps, `epoch`, `checks` and `step`.
+- `[schema, map]` before the first change at a new schema version. The [feed reference](../reference/feed/watch-replication.md#watch-replication) defines the column maps, `epoch`, `checks` and `step`, and the binary histories `block_schema` and `chunk_schema` that APPLY uses.
 - `[collect, epoch, revision, chunks]`: a checkpoint published an empty chunk boundary, with `[cx, cy(, cz), version, commit_time_ms]` as its tombstone records it. A follower never collects on its own.
-- `[compact, epoch, revision, before]`: COMPACT TOMBSTONES dropped deletion identities older than the effective `before` bound.
+- `[compact, epoch, revision, before]`: COMPACT TOMBSTONES dropped deletion identities older than the effective `before` bound. The event takes its revision after the statement reopened the table, as a schema step does, so it covers the unused revisions a reopening skips.
 - `[progress, epoch, revision]` and `[resync, epoch, revision, parent_epoch, fork_revision]` as for WATCH.
 
-### Group pushes (planned)
+### Group pushes
 
-A multi-table commit will emit one ten-field `replication` push for each table it wrote. Every member carries the same nonzero u64 source `txn` and the same `txn_tables` array of `[source_table, epoch]` pairs for all written tables. Each epoch is a nonzero 32-hex-digit store ID. Both names and epochs are unique within the array, which is ordered by source table name. Each push carries its own epoch, revision, schema version and chunks. The replication client buffers these pushes and sends them together as the consecutive bulk parameters of `APPLY GROUP $1 $2 ...`.
+A cross-table commit emits one ten-field `replication` push for each table it changed. Every member carries the same nonzero u64 source `txn` and the same `txn_tables` array of `[source_table, epoch]` pairs for all changed tables. Each epoch is a nonzero 32-hex-digit store ID. Names and epochs are unique within the array, which is ordered by source table name. A written table whose values did not change has no push and is not listed, except the one that takes a revision for a request ID or a message when nothing changed. Each push carries its own epoch, revision, schema version and chunks. The replication client buffers these pushes and sends them together as the consecutive bulk parameters of `APPLY GROUP $1 $2 ...`.
 
-The receiver requires exact equality between the member frame epochs and the declared epoch set. It resolves each follower by epoch, so the source name is descriptive and a different local name can still mirror that epoch. The single-table sender emits null `txn` and `txn_tables`. Group output depends on live commit groups and replay of their checked WAL members (#136).
+Ordinary `change` and `chunks` pushes carry the ID in their `txn` element and append `txn_tables` after `messages`, which is then present even when empty. Clients that read by position and ignore trailing elements keep working, and commits of one table keep their bytes, also those with a request ID.
+
+The writer selects the changed chunks of every table before it builds the first frame, so the first frame of each table can hold the complete set in its [TXN TLV](../storage-format/wal-tlvs.md). The live sender and slot replay read the identity from that frame. The TLV survives the installation that removes GROUP, so a slot resumes with the same identity after a restart. `commit_groups` owns it: every table that can hold a grouped frame already has the feature. The 65535-byte metadata area bounds one transaction to 512 changed tables.
 
 ## WATCH CATALOG marker
 
@@ -63,8 +65,8 @@ Deletes by expiry (E8, `expire_column`, #279) use the chunk path, so they arrive
 
 ## What waits elsewhere
 
-- `tag`, `txn` and `txn_tables` are null in the single-table stream. A future group push uses the nullable u64 `txn` and names its members in `txn_tables` so APPLY GROUP can recognize a complete group.
-- Follower application of schema, collection and compaction pushes is planned in [replication apply](REPLICATION_APPLY.md).
+- `tag` is null in this stream. The ordinary feed delivers it.
+- A replication slot, for delivery that survives a primary restart without a new baseline.
 
 ## Costs
 
@@ -75,4 +77,4 @@ With replication capture, the sender encodes and retains one shared replication 
 
 Protocol: rights (REPLICATION needed, READ alone refused), refused filters, push shapes for SET BLOCK, DELETE BLOCK, SET CHUNK, a transaction over several chunks, chunk columns, schema steps, collection and COMPACT TOMBSTONES, AFTER and resync.
 The wire round trip decodes actual sender output with the documented APPLY commit parser shape and checks GET CHUNK bytes and versions.
-The two-table APPLY mirror test forwards the original WATCH CATALOG and WATCH REPLICATION frames. It covers `rows` for plain SET and DELETE and `form` for a transaction and expiry. It compares state and emitted replication identities across a follower restart. The full test needs group replication and follower replay of schema and collection pushes.
+The two-table mirror forwards the original WATCH CATALOG and WATCH REPLICATION frames. It covers `rows` for plain SET and DELETE and `form` for expiry and multi-chunk transactions sent to APPLY GROUP. It compares state, ordinary change frames and replication identities across a follower restart. A second mirror test covers transactions that write both tables, schema changes, collection and compaction.

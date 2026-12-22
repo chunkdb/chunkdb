@@ -81,6 +81,7 @@ void Validate(const std::filesystem::path& path) {
 // Direct catalog calls use resolved targets, as ResolveBackupTarget does for BACKUP.
 void RestoreHistory() {
     test::ScopedTempDir source("chunkdb-backup-migrations-history"), target("chunkdb-backup-migrations-copy"), restored("chunkdb-backup-migrations-restored");
+    const std::string both = "MIGRATE 'both' CREATE TABLE other (n u8) CHUNK 2 x 2; ALTER TABLE realm ADD COLUMN side u8 NULL";
     StoreId source_id;
     std::vector<MigrationRecord> records;
     {
@@ -88,6 +89,7 @@ void RestoreHistory() {
         Reply(e.Run(std::string("MIGRATE 'create_realm' ") + kCreate), "+applied\r\n");
         Reply(e.Run("MIGRATE 'add' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+applied\r\n");
         Reply(e.Run("MIGRATE 'slot' CREATE SLOT 'resume' ON realm"), "+applied\r\n");
+        Reply(e.Run(both), "+applied\r\n");
         source_id = ReadDataDirManifest(source.path())->data_dir_id;
         records = e.catalog->Migrations();
         (void)e.catalog->BackupTo(std::filesystem::canonical(target.path()), {});
@@ -101,7 +103,9 @@ void RestoreHistory() {
     Reply(e.Run(std::string("MIGRATE 'create_realm' ") + kCreate), "+skipped\r\n");
     Reply(e.Run("MIGRATE 'add' ALTER TABLE realm ADD COLUMN extra u8 NULL"), "+skipped\r\n");
     Reply(e.Run("MIGRATE 'slot' CREATE SLOT 'resume' ON realm"), "+skipped\r\n");
-    assert(e.catalog->Find("realm")->Info().schema.version == 2U);
+    Reply(e.Run(both), "+skipped\r\n");
+    assert(e.catalog->Require("other")->Info().schema.columns.front().name == "n");
+    assert(e.catalog->Find("realm")->Info().schema.version == 3U);
     assert(e.catalog->Find("realm")->ListFeedSlots().size() == 1U);
 }
 

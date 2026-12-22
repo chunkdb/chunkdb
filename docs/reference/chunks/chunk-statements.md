@@ -4,9 +4,12 @@
 
 ```text
 GET CHUNK cx cy [cz] FROM table [COLUMNS column, ...]
-SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
-SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
-SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n]
+SET CHUNK cx cy [cz] IN table [COLUMNS column, ...] $1 [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n] [ID $n]
+SET CHUNK cx cy [cz] IN table META column = value [, ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n] [ID $n]
+SET CHUNK cx cy [cz] IN table BLOCKS (edit) [, (edit), ...] [IF VERSION version | IF ABSENT] [PUBLISH 'channel' message] [TAG $n] [ID $n]
+SET CHUNKS IN table (cx cy [cz] $n [IF VERSION version | IF ABSENT]) [, ...] [TAG $n]
+SET selection IN table column = expression [, ...] [WHERE condition] [RETURNING [OLD | NEW] (* | column, ...)] [TAG $n]
+DELETE selection FROM table [WHERE condition] [RETURNING [OLD] (* | column, ...)] [TAG $n]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition] [ALLOW SCAN]
 SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
@@ -51,12 +54,14 @@ edit:
 - `WITH DATA` appends a chunk form or null and is required with scan COLUMNS.
 - `PUBLISH` publishes a message in the write's commit as for [blocks](../blocks/publish.md#publish). For example, use `$2` for the message when `$1` is the chunk form. Frames bind by parameter number.
 - `TAG $n` supplies the commit's [write tag](../../protocol/write-tags.md#write-tags) as a parameter of 0 to 256 bytes.
+- `ID $n` lets you send the write again safely: a repeat returns the first revision without writing. See [Request IDs](../../protocol/request-ids.md).
 
 ## Returns
 
 - GET CHUNK returns a binary form. The CLI summarizes version, schema version, commit time and presence. `--blocks` adds individual values.
 - Unwritten chunk: `NULL`, with no version token.
 - SET CHUNK: destination chunk version; the input's version and time do not select the committed identity.
+- [Area writes and SET CHUNKS](area-writes.md) return counts of changed chunks and blocks, the new versions and any requested rows. Each statement commits as a unit.
 - GET AREA and GET BLOCKS with TO return `[cx, cy, form]` rows, with `cz` between `cy` and `form` in 3D. Rows are in lexicographic coordinate order. Populated chunks include metadata-only chunks unless WHERE or BLOCKS leaves them out.
 - SCAN CHUNKS: `chunks`, `more`, `epoch`, `position`, and `retained_deletion_floor`; with WHERE or BLOCKS, `after` follows `more`.
 - Each scan row contains the active chunk coordinates and the version used by IF VERSION, followed by a form or null when WITH DATA is present.

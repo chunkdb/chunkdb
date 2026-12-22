@@ -38,6 +38,8 @@ class ServerByteBudget;
 namespace cql {
 struct SetBlock;
 struct DeleteBlock;
+struct WriteArea;
+struct SetChunks;
 struct GetBlockValues;
 struct Parsed;
 }  // namespace cql
@@ -63,6 +65,7 @@ struct User;
 class ReadRightCheck;
 struct PendingLogin;
 struct ReplicationVoter;
+struct ReplicationPushValue;
 struct ReplicationSnapshotStream;
 enum class Right : std::uint8_t;
 enum class ServerRight : std::uint8_t;
@@ -158,6 +161,11 @@ struct ChunkCoordLess {
 
 struct SessionTransaction;
 struct SessionTxnBlocks;
+struct SessionTxnRequest;
+class CommitRequestFingerprint;
+struct CommitRequestBinding;
+class TxnRequestHold;
+struct TxnGroupEdit;
 class TxnOverlayCharge;
 enum class TxnBlockAction;
 struct TxnBlockKey;
@@ -226,8 +234,13 @@ struct SessionTransaction {
     bool captured = false;
     Tables tables{};
     std::size_t read_chunks = 0;
-    // Points into tables after the first successfully staged write.
+    std::size_t written_chunks = 0;
+    // Most recent writer. A PUBLISH belongs to its own table.
     SessionTxnTable* writer = nullptr;
+    SessionTxnTable* message_table = nullptr;
+    bool multiple_writers = false;
+    void Touch(SessionTxnTable& table, bool writing = false) noexcept;
+    void SetMessage(std::optional<FeedMessage> value) noexcept;
     // Snapshot entries, private writes and sparse block state, also counted in budget->bytes.
     std::size_t bytes = 0;
     // The message a write's PUBLISH gave, which COMMIT publishes; at most
@@ -235,6 +248,9 @@ struct SessionTransaction {
     std::optional<FeedMessage> message{};
     // The effective tag captured by BEGIN, including a possible empty tag.
     std::optional<std::string> tag{};
+    // The ID of BEGIN ID and the statements since, which COMMIT compares. It
+    // stays when a conflict ends the transaction's work.
+    std::unique_ptr<SessionTxnRequest> request{};
     // Set when a statement got CONFLICT: the snapshot, writes and message are
     // gone, and every statement but COMMIT and ROLLBACK answers this reply,
     // so a statement sent after the conflict never runs outside the
@@ -416,6 +432,9 @@ class CommandEngine {
         std::size_t parameter_bytes_limit = std::numeric_limits<std::size_t>::max();
         // Syntax only. Execution still resolves rights and the current schema.
         std::shared_ptr<const cql::Parsed> parsed_block{};
+        // With kDiscard inside BEGIN ID: hashes the frames while they drain.
+        // The session's transaction owns it.
+        CommitRequestFingerprint* transcript = nullptr;
     };
     [[nodiscard]] PayloadRequest PlanPayload(SessionState& session, std::string_view line) const;
 
@@ -611,6 +630,10 @@ class CommandEngine {
     void RequireReplication(SessionState& session) const;
     // The table APPLY writes into: the one whose epoch the push names.
     [[nodiscard]] std::shared_ptr<Table> TableOfEpoch(const StoreId& epoch) const;
+    // APPLY and APPLY GROUP of commits and progress, and APPLY of one schema,
+    // collection or compaction push (docs/design/REPLICATION_APPLY.md).
+    [[nodiscard]] std::string ApplyPushes(std::span<const std::optional<std::string>> frames, bool group);
+    [[nodiscard]] std::string ApplyMaintenance(const ReplicationPushValue& value);
     void RequireMonitor(SessionState& session) const;
     // CREATE TABLE: ADMIN on the name, on a prefix of it, or on `*`.
     void RequireCreateRight(SessionState& session, const std::string& table) const;
@@ -626,8 +649,20 @@ class CommandEngine {
     [[nodiscard]] std::string HandleMetrics() const;
 
     // Transactions (engine_cql.cpp, docs/design/TRANSACTIONS_DESIGN.md).
-    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag);
+    [[nodiscard]] std::string TxnBegin(SessionState& session, bool read_only, const std::string* tag,
+        std::unique_ptr<SessionTxnRequest> request);
     [[nodiscard]] std::string TxnCommit(SessionState& session);
+    // Commits with an ID (docs/protocol/request-ids.md). The user IDs belong
+    // to: empty without authentication.
+    [[nodiscard]] const std::string& RequestUser(const SessionState& session) const noexcept;
+    // Holds the ID of a write outside a transaction, or finds its result.
+    [[nodiscard]] TxnRequestHold AdmitWrite(const SessionState& session, std::string_view line, const std::string& id,
+        std::span<const std::optional<std::string>> parameters, const std::string* tag) const;
+    // The same for COMMIT, from the transaction's statements.
+    [[nodiscard]] TxnRequestHold AdmitCommit(const SessionState& session, const SessionTransaction& txn) const;
+    // Commits one write with its ID on a leased store.
+    void CommitEdit(ChunkStore& store, const std::string& table, const TxnRequestHold& once, bool publishes_message,
+        TxnGroupEdit& edit);
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
     // Whether the transaction is --txn-max-duration-ms old.
@@ -710,7 +745,14 @@ class CommandEngine {
         std::span<const std::optional<std::string>> parameters,
         MetricsRegistry::CommandClass& command_class,
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
-        const std::function<void(std::size_t)>* reserve_reply = nullptr);
+        const std::function<void(std::size_t)>* reserve_reply = nullptr,
+        const TxnRequestHold* once = nullptr);
+    // SET and DELETE over a selection, or SET CHUNKS: one commit outside a
+    // transaction, one staged change of the private copies inside it.
+    [[nodiscard]] std::string GroupWrite(SessionState& session, const cql::WriteArea* area,
+        const cql::SetChunks* batch, std::span<const std::optional<std::string>> parameters,
+        StatementLogInfo* info, std::unique_ptr<ReplyContinuation>* continuation,
+        const std::function<void(std::size_t)>* reserve_reply);
 };
 
 #ifdef CHUNKDB_FAILPOINTS

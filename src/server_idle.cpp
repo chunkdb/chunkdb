@@ -599,6 +599,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                 .total_limit = discard ? server_.config_.max_unparsed_parameter_bytes : plan.parameter_bytes_limit,
                 .discard = discard, .opaque = &plan.opaque_parameters, .rejections = &plan.parameter_rejections,
                 .opaque_limit = server_.config_.max_unparsed_parameter_bytes,
+                .transcript = plan.transcript,
             }, std::move(connection.parameters));
             connection.framing_started = true;
         }

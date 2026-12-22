@@ -769,7 +769,7 @@ class Parser {
         try {
             *values = Assignments();
             if (Peek().kind == TokenKind::kEnd || IsKeyword(Peek(), "if") || IsKeyword(Peek(), "returning") ||
-                IsKeyword(Peek(), "publish") || IsKeyword(Peek(), "tag")) return;
+                IsKeyword(Peek(), "publish") || IsKeyword(Peek(), "tag") || IsKeyword(Peek(), "id")) return;
         } catch (const ParseError&) {
             // Not single values: read again as expressions below.
         }
@@ -805,7 +805,7 @@ class Parser {
     // of DELETE, which takes only OLD; NEW that of SET. OLD and NEW right
     // after RETURNING are always the keywords: RETURNING NEW old names a
     // column old.
-    [[nodiscard]] std::shared_ptr<const Returning> ReturningClause(bool remove) {
+    [[nodiscard]] std::shared_ptr<const Returning> ReturningClause(bool remove, bool selection = false) {
         if (!Accept("returning")) return nullptr;
         auto returning = std::make_shared<Returning>();
         returning->new_values = !remove;
@@ -813,7 +813,7 @@ class Parser {
         if (Accept("old")) {
             returning->new_values = false;
         } else if (Accept("new")) {
-            if (remove) Fail(column, "DELETE BLOCK returns only OLD values");
+            if (remove) Fail(column, selection ? "DELETE returns only OLD values" : "DELETE BLOCK returns only OLD values");
             returning->new_values = true;
         }
         if (AcceptToken(TokenKind::kStar)) return returning;
@@ -844,6 +844,20 @@ class Parser {
         if (!Accept("tag")) return {};
         if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, "TAG takes a parameter ($n)");
         return std::get<Parameter>(Value(true));
+    }
+
+    [[nodiscard]] Parameter IdParameter(const char* what) {
+        if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, std::string(what) + " takes a parameter ($n)");
+        return std::get<Parameter>(Value(true));
+    }
+
+    [[nodiscard]] Parameter IdClause() { return Accept("id") ? IdParameter("ID") : Parameter{}; }
+
+    // The retained result of an ID is one revision, not the counts, versions
+    // and rows these statements answer.
+    void RefuseId() {
+        if (IsKeyword(Peek(), "id"))
+            Fail(Peek().column, "area writes and SET CHUNKS take no ID; run them after BEGIN ID $n");
     }
 
     [[nodiscard]] std::uint8_t Point(std::int64_t& x, std::int64_t& y, std::int64_t& z, bool chunk = false) {
@@ -956,7 +970,7 @@ class Parser {
     }
 
     // After AREA, or BLOCKS with `blocks`: a TO b, or for AREA also AROUND c
-    // RADIUS r, into `out` (GetArea or Aggregate).
+    // RADIUS r, into `out` (GetArea, WriteArea or Aggregate).
     template <typename Out>
     void SelectionBody(Out& out, bool blocks) {
         out.blocks = blocks;
@@ -971,6 +985,58 @@ class Parser {
         Expect("to");
         if (Point(out.x1, out.y1, out.z1) != out.dims)
             Fail(1, blocks ? "BLOCKS endpoints have different dimensions" : "AREA endpoints have different dimensions");
+    }
+
+    [[nodiscard]] WriteArea SelectionWrite(bool remove, bool blocks) {
+        WriteArea write;
+        write.remove = remove;
+        SelectionBody(write, blocks);
+        Expect(remove ? "from" : "in");
+        write.table = Name("a table name");
+        auto expressions = std::make_shared<expr::WriteExpressions>();
+        if (!remove) {
+            Rewind();
+            expressions->assignments = expr::ParseAssignmentsAt(line_, &at_, &parameters_);
+        }
+        if (Accept("where")) expressions->condition = expr::ParseConditionAt(line_, &at_, &parameters_);
+        write.expressions = std::move(expressions);
+        write.returning = ReturningClause(remove, true);
+        write.tag = TagClause();
+        RefuseId();
+        return write;
+    }
+
+    template <typename Chunk>
+    void ChunkCondition(Chunk& chunk) {
+        if (!Accept("if")) return;
+        if (Accept("absent")) chunk.if_absent = true;
+        else {
+            Expect("version");
+            chunk.if_version = Unsigned("a version", std::numeric_limits<std::uint64_t>::max());
+        }
+    }
+
+    [[nodiscard]] SetChunks ChunkBatch() {
+        SetChunks set;
+        Expect("in");
+        set.table = Name("a table name");
+        do {
+            const auto column = Peek().column;
+            ExpectToken(TokenKind::kOpen, "(");
+            ChunkInput input;
+            auto& coord = input.coord;
+            const auto dims = Point(coord.x, coord.y, coord.z, true);
+            if (!set.chunks.empty() && dims != set.dims) Fail(column, "SET CHUNKS coordinates have different dimensions");
+            set.dims = dims;
+            if (Peek().kind != TokenKind::kParameter) Fail(Peek().column, "a chunk is sent as a parameter ($n)");
+            input.state = std::get<Parameter>(Value(true));
+            ChunkCondition(input);
+            ExpectToken(TokenKind::kClose, ")");
+            set.chunks.push_back(input);
+        } while (AcceptToken(TokenKind::kComma));
+        set.tag = TagClause();
+        RefuseId();
+        return set;
     }
 
     // CHUNK c | AREA a TO b | AREA AROUND c RADIUS r, or nothing.
@@ -1407,6 +1473,7 @@ class Parser {
                 set.returning = ReturningClause(false);
                 set.publish = PublishClause();
                 set.tag = TagClause();
+                set.id = IdClause();
                 return set;
             }
             if (Accept("chunk")) {
@@ -1427,20 +1494,20 @@ class Parser {
                     }
                     set.state = std::get<Parameter>(state);
                 }
-                if (Accept("if")) {
-                    if (Accept("absent")) set.if_absent = true;
-                    else {
-                        Expect("version");
-                        set.if_version = Unsigned("a version", std::numeric_limits<std::uint64_t>::max());
-                    }
-                }
+                ChunkCondition(set);
                 set.publish = PublishClause();
                 set.tag = TagClause();
+                set.id = IdClause();
                 return set;
             }
-            Fail(Peek().column, "expected BLOCK or CHUNK, got " + Quote(Peek()));
+            if (Accept("chunks")) return ChunkBatch();
+            if (Accept("area")) return SelectionWrite(false, false);
+            if (Accept("blocks")) return SelectionWrite(false, true);
+            Fail(Peek().column, "expected BLOCK, BLOCKS, CHUNK, CHUNKS or AREA, got " + Quote(Peek()));
         }
         if (Accept("delete")) {
+            if (Accept("area")) return SelectionWrite(true, false);
+            if (Accept("blocks")) return SelectionWrite(true, true);
             Expect("block");
             DeleteBlock del;
             del.dims = Point(del.x, del.y, del.z);
@@ -1452,6 +1519,7 @@ class Parser {
             del.returning = ReturningClause(true);
             del.publish = PublishClause();
             del.tag = TagClause();
+            del.id = IdClause();
             return del;
         }
         if (Accept("create")) {
@@ -1791,6 +1859,7 @@ class Parser {
                 Expect("catalog");
                 return ShowAppliedCatalog{};
             }
+            if (Accept("commit")) return ShowCommit{.id = IdParameter("SHOW COMMIT")};
             if (Accept("migrations")) return ShowMigrations{};
             if (Accept("slots")) {
                 ShowSlots show;
@@ -1844,6 +1913,10 @@ class Parser {
                 Fail(path.column, "expected a quoted backup path, got " + Quote(path));
             restore.path = Take().text;
             restore.name = Accept("as") ? Name("a table name") : restore.table;
+            if (Accept("allow")) {
+                Expect("split");
+                restore.allow_split = true;
+            }
             return restore;
         }
         if (Accept("promote")) {
@@ -1896,7 +1969,10 @@ class Parser {
             if (Accept("read")) {
                 Expect("only");
                 begin.read_only = true;
-            } else begin.tag = TagClause();
+            } else {
+                begin.tag = TagClause();
+                begin.id = IdClause();
+            }
             return begin;
         }
         if (Accept("commit")) {

@@ -4,6 +4,7 @@
 // during that recovery is resolved by the start after it.
 
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,9 +29,13 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
+#include "feed_archive.hpp"
+#include "migrations_records.hpp"
 #include "txn_test_utils.hpp"
+#include "verify.hpp"
 
 namespace {
 
@@ -98,12 +104,65 @@ int RunChild(const std::string& executable, const std::vector<std::string>& args
     return ExitCodeOf(std::system(command.c_str()));
 }
 
-std::shared_ptr<chunkdb::TableCatalog> OpenSparseCatalog(const std::filesystem::path& dir, DurabilityMode mode) {
+std::shared_ptr<chunkdb::TableCatalog> OpenSparseCatalog(const std::filesystem::path& dir, DurabilityMode mode,
+    chunkdb::AccessMode access = chunkdb::AccessMode::kReadWrite) {
     chunkdb::CatalogConfig config;
     config.data_dir = dir;
+    config.access_mode = access;
     config.default_options.durability_mode = mode;
     config.default_options.checkpoint_update_interval = 1000U;
     return std::make_shared<chunkdb::TableCatalog>(config);
+}
+
+int RunStatementGroupChild(const std::filesystem::path& dir, DurabilityMode mode, std::string_view verb, const char* failpoint) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine({.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+    assert(engine.Execute(session, "CREATE TABLE t (v u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN t v=1\r\n").starts_with(':'));
+    assert(engine.Execute(session, "SET BLOCK 2 0 IN t v=2\r\n").starts_with(':'));
+    assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
+    const auto form = [&](const char* line) {
+        const auto reply = engine.Execute(session, line);
+        assert(reply.starts_with('$'));
+        const auto start = reply.find("\r\n") + 2U;
+        return reply.substr(start, reply.size() - start - 2U);
+    };
+    const std::vector<std::optional<std::string>> parameters{
+        form("GET CHUNK 1 0 FROM t\r\n"), form("GET CHUNK 0 0 FROM t\r\n")};
+    chunkdb::txn_test::ScopedEnv armed(failpoint, "1");
+    if (verb == "set") (void)engine.Execute(session, "SET AREA 0 0 TO 1 0 IN t v=v+10 WHERE EXISTS RETURNING *\r\n");
+    else if (verb == "delete") (void)engine.Execute(session, "DELETE BLOCKS 0 0 TO 2 0 FROM t WHERE v>0\r\n");
+    else (void)engine.Execute(session, "SET CHUNKS IN t (1 0 $2), (0 0 $1)\r\n", parameters);
+    return 3;
+}
+
+void TestStatementGroupCrash(const std::string& executable) {
+    for (const auto mode : kModes) {
+        for (const std::string verb : {"set", "delete", "batch"}) {
+            for (const bool committed : {false, true}) {
+                ScopedTempDir dir("chunkdb-statement-group-crash");
+                const auto* failpoint = committed ? "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE"
+                                                  : "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES";
+                const auto code = RunChild(executable, {"--statement-group-child", dir.path().string(), ModeArg(mode), verb, failpoint});
+                assert(code == kCrashExit);
+                const auto catalog = OpenSparseCatalog(dir.path(), mode);
+                const auto lease = catalog->Require("t")->Acquire();
+                auto& store = lease->store();
+                assert(!HasTxnIntent(store.data_dir()));
+                const auto left = store.GetBlock(0, 0), right = store.GetBlock(2, 0);
+                assert((store.GetChunkVersion(0, 0) == store.GetChunkVersion(1, 0)) == committed);
+                if (committed && verb == "delete") {
+                    assert(!left && !right);
+                } else {
+                    assert(left && right);
+                    assert(std::get<std::uint64_t>(left->front()) == (!committed ? 1U : verb == "set" ? 11U : 2U));
+                    assert(std::get<std::uint64_t>(right->front()) == (!committed ? 2U : verb == "set" ? 12U : 1U));
+                }
+            }
+        }
+    }
 }
 
 int RunSparseCommitChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value) {
@@ -127,6 +186,380 @@ int RunSparseCommitChild(const std::filesystem::path& dir, DurabilityMode mode, 
     chunkdb::txn_test::ScopedEnv armed(failpoint, value);
     (void)engine.Execute(txn, "COMMIT\r\n");
     return 3;
+}
+
+int RunGroupChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    assert(run("CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE b (n u8) CHUNK 2 x 2 x 2") == "+OK\r\n");
+    assert(run("SET BLOCK 0 0 IN a n = 1").starts_with(':'));
+    catalog->Find("a")->Acquire()->store().WalBarrier();
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("SET BLOCK 0 0 -1 IN b n = 8") == "_\r\n");
+    assert(run("SET BLOCK 0 0 IN a n = 7") == "_\r\n");
+    chunkdb::txn_test::ScopedEnv armed(failpoint, value);
+    const auto reply = run("COMMIT");
+    std::fprintf(stderr, "group COMMIT unexpectedly returned %s\n", reply.c_str());
+    return 3;
+}
+
+void TestGroupCrash(const std::string& executable) {
+    struct Case {
+        const char* failpoint;
+        const char* value;
+        bool committed;
+    };
+    const Case cases[] = {
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "2", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true},
+    };
+    for (const auto mode : kModes) {
+        for (const auto& item : cases) {
+            ScopedTempDir dir("chunkdb-txn-group-crash");
+            assert(RunChild(executable, {"--group-child", dir.path().string(), ModeArg(mode),
+                item.failpoint, item.value}) == kCrashExit);
+            // Without a live writer a reader refuses the unfinished group.
+            assert(Throws([&] { (void)OpenSparseCatalog(dir.path(), mode, chunkdb::AccessMode::kReadOnly); }));
+            // A second crash partway through either rollback or installation
+            // leaves the same decision and can be recovered again.
+            assert(RunChild(executable, {"--group-recovery-child", dir.path().string(), ModeArg(mode)}) == kCrashExit);
+            const auto catalog = OpenSparseCatalog(dir.path(), mode);
+            chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+            chunkdb::SessionState session;
+            const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+            assert(run("HELLO 3").starts_with("%"));
+            assert(run("GET BLOCK 0 0 FROM a") == (item.committed ? "*1\r\n:7\r\n" : "*1\r\n:1\r\n"));
+            assert(run("GET BLOCK 0 0 -1 FROM b") == (item.committed ? "*1\r\n:8\r\n" : "_\r\n"));
+            assert((run("SHOW STATUS").find("$3\r\ntxn\r\n:1\r\n") != std::string::npos) == item.committed);
+            assert(run("BEGIN") == "+OK\r\n");
+            assert(run("SET BLOCK 0 0 IN a n = 9") == "_\r\n");
+            assert(run("SET BLOCK 0 0 -1 IN b n = 9") == "_\r\n");
+            assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:2\r\n"));
+        }
+    }
+}
+
+constexpr std::string_view kOneWrite = "one";
+constexpr const char* kIdWrite = "SET BLOCK 0 0 IN a n = n + 5 ID $1\r\n";
+
+// The commit with ID "second": one computed write, or a group of two tables.
+std::string CommitSecond(chunkdb::CommandEngine& engine, chunkdb::SessionState& session, std::string_view kind) {
+    const std::vector<std::optional<std::string>> id{"second"};
+    if (kind == kOneWrite) return engine.Execute(session, kIdWrite, id);
+    assert(engine.Execute(session, "BEGIN ID $1\r\n", id) == "+OK\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 6\r\n") == "_\r\n");
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN b n = 6\r\n") == "_\r\n");
+    return engine.Execute(session, "COMMIT\r\n");
+}
+
+int RunIdChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint, const char* value,
+    std::string_view kind) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(engine.Execute(session, "CREATE TABLE a (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    assert(engine.Execute(session, "CREATE TABLE b (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+    const std::vector<std::optional<std::string>> first{"first"};
+    assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 1 ID $1\r\n", first).starts_with(':'));
+    chunkdb::txn_test::ScopedEnv armed(failpoint, value);
+    const auto reply = CommitSecond(engine, session, kind);
+    std::fprintf(stderr, "a commit with an ID unexpectedly returned %s\n", reply.c_str());
+    return 3;
+}
+
+// After a crash an ID is known exactly when its write is there, and its repeat
+// applies the write once.
+void TestIdCrash(const std::string& executable) {
+    enum class Tail { kKept, kTorn, kLost };
+    struct Case {
+        const char* failpoint;
+        const char* value;
+        bool committed;
+        Tail tail;
+    };
+    const Case cases[] = {
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true, Tail::kTorn},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE", "1", true, Tail::kKept},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE", "1", true, Tail::kLost},
+    };
+    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
+        for (const auto& item : cases) {
+            for (const std::string_view kind : {kOneWrite, std::string_view("group")}) {
+                ScopedTempDir dir("chunkdb-txn-id-crash");
+                assert(RunChild(executable, {"--id-child", dir.path().string(), ModeArg(mode), item.failpoint,
+                    item.value, std::string(kind)}) == kCrashExit);
+                // An append the crash cut short, before or after its sync.
+                const auto requests = dir.path() / "chunkdb.requests";
+                if (item.tail == Tail::kTorn)
+                    std::ofstream(requests, std::ios::binary | std::ios::app) << "CKGR and half a record";
+                if (item.tail == Tail::kLost)
+                    std::filesystem::resize_file(requests, std::filesystem::file_size(requests) - 5U);
+                std::ostringstream report;
+                const auto checked = chunkdb::VerifyDataDirectory(dir.path(), report);
+                if (checked.errors != 0U) std::fprintf(stderr, "%s: %s\n", item.failpoint, report.str().c_str());
+                assert(checked.errors == 0U && report.str().find("transaction_group_pending") != std::string::npos);
+
+                (void)OpenSparseCatalog(dir.path(), mode);
+                assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors == 0U);
+                const auto catalog = OpenSparseCatalog(dir.path(), mode);
+                chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+                chunkdb::SessionState session;
+                const auto run = [&](const std::string& line, const std::vector<std::optional<std::string>>& parameters = {}) {
+                    return engine.Execute(session, line + "\r\n", parameters);
+                };
+                assert(run("HELLO 3").starts_with("%"));
+                assert(run("SHOW COMMIT $1", {"first"}).starts_with("%3\r\n$3\r\ntxn\r\n:1\r\n"));
+                assert(run("GET BLOCK 0 0 FROM a") == (item.committed ? "*1\r\n:6\r\n" : "*1\r\n:1\r\n"));
+                const auto known = run("SHOW COMMIT $1", {"second"});
+                assert(item.committed ? known.starts_with("%3\r\n$3\r\ntxn\r\n:2\r\n") : known == "_\r\n");
+                const auto reply = CommitSecond(engine, session, kind);
+                assert(reply.starts_with(kind == kOneWrite ? ":" : "%2\r\n$3\r\ntxn\r\n:"));
+                assert(run("GET BLOCK 0 0 FROM a") == "*1\r\n:6\r\n");
+                if (kind != kOneWrite) assert(run("GET BLOCK 0 0 FROM b") == "*1\r\n:6\r\n");
+                if (item.committed) assert(run("SHOW COMMIT $1", {"second"}) == known);
+                assert(CommitSecond(engine, session, kind) == reply);
+            }
+        }
+    }
+}
+
+// A crashed relaxed session leaves an uncertain watch position in both tables
+// of a recovered group, although the group itself is durable. The records of
+// the tables, the group and its ID stand together in verify and backup.
+void TestRecoveredGroupBackup(const std::string& executable) {
+    ScopedTempDir temp("chunkdb-txn-group-recovery-cut");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto dir = root / "data";
+    constexpr auto mode = DurabilityMode::kRelaxed;
+    assert(RunChild(executable, {"--id-child", dir.string(), ModeArg(mode),
+        "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", "group"}) == kCrashExit);
+    const auto clean = [](const std::filesystem::path& path) {
+        std::ostringstream report;
+        const auto errors = chunkdb::VerifyDataDirectory(path, report).errors;
+        if (errors != 0U) std::fprintf(stderr, "%s\n", report.str().c_str());
+        assert(errors == 0U);
+    };
+    {
+        const auto catalog = OpenSparseCatalog(dir, mode);
+        for (const auto* name : {"a", "b"}) {
+            const auto table = catalog->Require(name);
+            const auto revision = table->Acquire()->store().GetChunkVersion(0, 0);
+            const auto ceiling = chunkdb::ReadFeedRecoveryCeiling(dir / "tables" / name);
+            assert(ceiling && revision != 0U && revision < *ceiling);
+            const auto resumed = table->SubscribeFeed(
+                chunkdb::FeedOptions{.after = chunkdb::FeedPosition{table->store_id(), revision}});
+            const auto push = resumed->Next(std::chrono::seconds(10));
+            assert(push && push->kind == chunkdb::FeedEntry::Kind::kResync);
+        }
+        (void)catalog->BackupTo(root / "backup", {});
+    }
+    assert(std::filesystem::exists(dir / "chunkdb.requests") && std::filesystem::exists(dir / "chunkdb.transactions"));
+    clean(dir);
+    clean(root / "backup");
+    chunkdb::RestoreBackup(root / "backup", root / "restored");
+    clean(root / "restored");
+    for (const auto* name : {"a", "b"})
+        assert(!chunkdb::ReadFeedRecoveryCeiling(root / "restored" / "tables" / name));
+    const auto catalog = OpenSparseCatalog(root / "restored", mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    const std::vector<std::optional<std::string>> id{"second"};
+    assert(engine.Execute(session, "SHOW COMMIT $1\r\n", id).starts_with("%3\r\n$3\r\ntxn\r\n:2\r\n"));
+    for (const auto* name : {"a", "b"})
+        assert(engine.Execute(session, "GET BLOCK 0 0 FROM " + std::string(name) + "\r\n") == "*1\r\n:6\r\n");
+}
+
+// The committed changes a table's WALs hold, oldest first.
+std::vector<std::shared_ptr<const chunkdb::FeedEntry>> WalChanges(chunkdb::TableCatalog& catalog, const char* table) {
+    const auto lease = catalog.Require(table)->Acquire();
+    const auto& store = lease->store();
+    auto reader = chunkdb::FeedArchiveAccess::Create(store.data_dir(), store.geometry(), store.store_id(),
+        chunkdb::FeedPosition{store.store_id(), 0U}, store.CompletedRevision().value(), {}, store.features());
+    std::vector<std::shared_ptr<const chunkdb::FeedEntry>> changes;
+    while (auto change = reader.Next()) changes.push_back(std::move(change));
+    return changes;
+}
+
+// After the recovery of a crashed two-table commit with the ID "second": its
+// data, its result under the ID and the transaction its frames name agree, and
+// a repeat adds only what the crash prevented.
+void ExpectOneIdGroup(const std::filesystem::path& dir, DurabilityMode mode, bool committed) {
+    const auto catalog = OpenSparseCatalog(dir, mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    const std::vector<std::optional<std::string>> id{"second"};
+    const auto known = engine.Execute(session, "SHOW COMMIT $1\r\n", id);
+    assert((known != "_\r\n") == committed);
+    assert(WalChanges(*catalog, "a").size() == (committed ? 2U : 1U));
+    assert(WalChanges(*catalog, "b").size() == (committed ? 1U : 0U));
+
+    const auto reply = CommitSecond(engine, session, "group");
+    const auto a = WalChanges(*catalog, "a");
+    const auto b = WalChanges(*catalog, "b");
+    assert(a.size() == 2U && b.size() == 1U);
+    // The one-table commit with the ID "first" is no cross-table one.
+    assert(!a[0]->txn && a[1]->txn && b[0]->txn);
+    const chunkdb::CommitTxn expected{.id = a[1]->txn->id,
+        .tables = {{"a", catalog->Require("a")->store_id()}, {"b", catalog->Require("b")->store_id()}}};
+    assert(*a[1]->txn == expected && *b[0]->txn == expected);
+    const auto named = "$3\r\ntxn\r\n:" + std::to_string(expected.id) + "\r\n";
+    assert(reply.starts_with("%2\r\n" + named));
+    const auto shown = engine.Execute(session, "SHOW COMMIT $1\r\n", id);
+    assert(shown.starts_with("%3\r\n" + named) && (!committed || shown == known));
+}
+
+void TestIdGroupIdentityCrash(const std::string& executable) {
+    struct Case {
+        const char* failpoint;
+        bool committed;
+    };
+    const Case cases[] = {
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE", true},
+    };
+    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
+        for (const auto& item : cases) {
+            ScopedTempDir dir("chunkdb-txn-id-identity-crash");
+            assert(RunChild(executable, {"--id-child", dir.path().string(), ModeArg(mode), item.failpoint, "1", "group"}) ==
+                kCrashExit);
+            // The first recovery stops too, with one member settled.
+            assert(RunChild(executable, {"--group-recovery-child", dir.path().string(), ModeArg(mode)}) == kCrashExit);
+            ExpectOneIdGroup(dir.path(), mode, item.committed);
+            std::ostringstream report;
+            const auto checked = chunkdb::VerifyDataDirectory(dir.path(), report);
+            if (checked.errors != 0U) std::fprintf(stderr, "%s: %s\n", item.failpoint, report.str().c_str());
+            assert(checked.errors == 0U);
+        }
+    }
+}
+
+// An ID whose decision could not be confirmed answers after the restart only.
+void TestUncertainId() {
+    ScopedTempDir dir("chunkdb-txn-id-uncertain");
+    constexpr auto mode = DurabilityMode::kFsyncWal;
+    const std::vector<std::optional<std::string>> id{"w"};
+    const std::string write = "SET BLOCK 0 0 IN a n = n + 1 ID $1\r\n";
+    {
+        const auto catalog = OpenSparseCatalog(dir.path(), mode);
+        chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+        chunkdb::SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+        assert(engine.Execute(session, "CREATE TABLE a (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN a n = 1\r\n").starts_with(':'));
+        {
+            chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+            assert(engine.Execute(session, write, id).starts_with("-ERR OUTCOME_UNKNOWN "));
+        }
+        assert(engine.Execute(session, write, id).starts_with("-ERR OUTCOME_UNKNOWN "));
+        assert(engine.Execute(session, "SHOW COMMIT $1\r\n", id).starts_with("-ERR OUTCOME_UNKNOWN "));
+    }
+    const auto catalog = OpenSparseCatalog(dir.path(), mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    assert(engine.Execute(session, write, id).starts_with(':'));
+    assert(engine.Execute(session, "GET BLOCK 0 0 FROM a\r\n") == "*1\r\n:2\r\n");
+}
+
+void TestUncertainGroup() {
+    ScopedTempDir dir("chunkdb-txn-group-uncertain");
+    constexpr auto mode = DurabilityMode::kFsyncWal;
+    {
+        const auto catalog = OpenSparseCatalog(dir.path(), mode);
+        chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+        chunkdb::SessionState session;
+        const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+        assert(run("HELLO 3").starts_with("%"));
+        assert(run("CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(run("CREATE TABLE b (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(run("CREATE TABLE c (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(run("CREATE TABLE d (n u8) CHUNK 2 x 2") == "+OK\r\n");
+        assert(run("BEGIN") == "+OK\r\n");
+        assert(run("SET BLOCK 0 0 IN a n = 1") == "_\r\n");
+        assert(run("SET BLOCK 0 0 IN b n = 2") == "_\r\n");
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_COMMIT_INTENT_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", "1");
+        assert(run("COMMIT").starts_with("-ERR OUTCOME_UNKNOWN "));
+        assert(run("SET BLOCK 4 0 IN a n = 3").starts_with("-ERR "));
+        assert(run("SET BLOCK 4 0 IN b n = 4").starts_with("-ERR "));
+        assert(run("RECOVER TABLE a").starts_with("-ERR INVALID_ARGUMENT reason=transaction_recovery "));
+        assert(run("DROP TABLE b").starts_with("-ERR INVALID_ARGUMENT reason=transaction_recovery "));
+        // The pending decision names a and b by epoch and schema. A migration
+        // that includes either is refused, and one of other tables is not.
+        assert(run("MIGRATE 'both' ALTER TABLE c ADD COLUMN x u8 NULL; ALTER TABLE b ADD COLUMN x u8 NULL").starts_with("-ERR INTERNAL "));
+        assert(run("MIGRATE 'gone' DROP TABLE a").starts_with("-ERR INTERNAL "));
+        chunkdb::txn_test::ScopedEnv unfinished("CHUNKDB_FAILPOINT_MIGRATION_AFTER_DECISION_FAIL_ONCE", "1");
+        assert(run("MIGRATE 'others' ALTER TABLE c ADD COLUMN x u8 NULL; ALTER TABLE d ADD COLUMN x u8 NULL")
+            .starts_with("-ERR OUTCOME_UNKNOWN "));
+    }
+    // One start settles the decided migration and the decided group.
+    std::ostringstream report;
+    assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors == 0U);
+    assert(report.str().find("migration_recovery_pending") != std::string::npos &&
+        report.str().find("transaction_group_pending") != std::string::npos);
+    const auto catalog = OpenSparseCatalog(dir.path(), mode);
+    for (const auto* table : {"a", "b", "c", "d"})
+        assert(catalog->Require(table)->Info().schema.columns.size() == (table[0] >= 'c' ? 2U : 1U));
+    assert(catalog->Migrations().size() == 1U);
+    const auto a = catalog->Require("a")->Acquire()->store().GetBlock(0, 0);
+    const auto b = catalog->Require("b")->Acquire()->store().GetBlock(0, 0);
+    assert(a && b && std::get<std::uint64_t>((*a)[0]) == 1U && std::get<std::uint64_t>((*b)[0]) == 2U);
+}
+
+void TestGroupDamage(const std::string& executable) {
+    ScopedTempDir dir("chunkdb-txn-group-damage");
+    constexpr auto mode = DurabilityMode::kFsyncWal;
+    assert(RunChild(executable, {"--group-child", dir.path().string(), ModeArg(mode),
+        "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1"}) == kCrashExit);
+    std::vector<std::filesystem::path> members;
+    for (const auto& file : std::filesystem::recursive_directory_iterator(dir.path() / "tables"))
+        if (file.path().extension() == ".wal") members.push_back(file.path());
+    assert(members.size() == 2U);
+    const auto decision = dir.path() / "chunkdb.transactions";
+    const auto saved = dir.path() / "saved-decision";
+    std::ostringstream report;
+    const auto checked = chunkdb::VerifyDataDirectory(dir.path(), report);
+    if (checked.errors != 0U) std::fprintf(stderr, "what(): %s\n", report.str().c_str());
+    assert(checked.errors == 0U && report.str().find("transaction_group_pending") != std::string::npos);
+    std::filesystem::rename(decision, saved);
+    assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors != 0U);
+    assert(Throws([&] { (void)OpenSparseCatalog(dir.path(), mode); }));
+    std::filesystem::rename(saved, decision);
+    for (const auto& path : members) {
+        const auto size = std::filesystem::file_size(path);
+        std::ifstream input(path, std::ios::binary);
+        input.seekg(-1, std::ios::end);
+        char last{};
+        assert(input.get(last));
+        input.close();
+        std::filesystem::resize_file(path, size - 1U);
+        const auto other = members[0] == path ? members[1] : members[0];
+        const auto untouched = std::filesystem::file_size(other);
+        assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors != 0U);
+        assert(Throws([&] { (void)OpenSparseCatalog(dir.path(), mode); }));
+        assert(std::filesystem::file_size(other) == untouched);
+        std::ofstream(path, std::ios::binary | std::ios::app).put(last);
+    }
+    assert(OpenSparseCatalog(dir.path(), mode)->Require("a")->Acquire()->store().GetBlock(0, 0));
+    assert(chunkdb::VerifyDataDirectory(dir.path(), report).errors == 0U);
 }
 
 void TestSparseCommitCrash(const std::string& executable) {
@@ -399,7 +832,7 @@ void TestCrashDuringRecovery(const std::string& executable) {
 
 // Keep the last synced name outside the table, then stop after the live
 // rollback has repaired the WAL and unlinked its intent, before the sync.
-int RunRollbackUnlinkChild(const std::filesystem::path& root, bool conditional) {
+int RunRollbackUnlinkChild(const std::filesystem::path& root) {
     ChunkStore store(CrashConfig(root / "table", DurabilityMode::kFsyncWal));
     const auto intents = chunkdb::ConditionalIntentDirectory(store.data_dir());
     chunkdb::SetDirectorySyncObserverForTests([&](const auto& path) {
@@ -408,15 +841,8 @@ int RunRollbackUnlinkChild(const std::filesystem::path& root, bool conditional) 
     chunkdb::SetBeforeDirectorySyncHookForTests([&](const auto& path) {
         if (path == intents && std::filesystem::is_empty(intents)) chunkdb::ExitAbruptly(kCrashExit);
     });
-    if (conditional) {
-        auto state = store.ReadChunkState(kA);
-        SetCounter(&state, 9U);
-        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_CONDITIONAL_AFTER_WAL_APPEND_ONCE", "1");
-        (void)store.WriteChunkState(kA, state, state.version);
-    } else {
-        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
-        (void)Transfer(store, kA, kB, 1U);
-    }
+    chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
+    (void)Transfer(store, kA, kB, 1U);
     return 3;
 }
 
@@ -436,25 +862,23 @@ void RunWriteAfterUnlinkChild(const std::filesystem::path& table) {
 }
 
 void TestCrashAfterRollbackUnlink(const std::string& executable) {
-    for (const auto* kind : {"transaction", "conditional"}) {
-        ScopedTempDir dir("chunkdb-rollback-unlink");
-        const auto table = dir.path() / "table";
-        const auto intents = chunkdb::ConditionalIntentDirectory(table);
-        const auto durable = dir.path() / "durable";
-        Seed(table, DurabilityMode::kFsyncWal);
-        assert(RunChild(executable, {"--rollback-unlink-child", dir.path().string(), kind}) == kCrashExit);
-        assert(std::filesystem::is_empty(intents) && !std::filesystem::is_empty(durable));
+    ScopedTempDir dir("chunkdb-rollback-unlink");
+    const auto table = dir.path() / "table";
+    const auto intents = chunkdb::ConditionalIntentDirectory(table);
+    const auto durable = dir.path() / "durable";
+    Seed(table, DurabilityMode::kFsyncWal);
+    assert(RunChild(executable, {"--rollback-unlink-child", dir.path().string()}) == kCrashExit);
+    assert(std::filesystem::is_empty(intents) && !std::filesystem::is_empty(durable));
 
-        const int code = RunChild(executable, {"--write-after-unlink-child", table.string()});
-        assert(code == kCrashExit || code == kUnsyncedUnlinkExit);
-        // Power loss can restore the old directory entry only if the first
-        // reopen left the unlink unconfirmed.
-        if (code == kUnsyncedUnlinkExit) std::filesystem::copy(durable, intents);
-        ChunkStore recovered(CrashConfig(table, DurabilityMode::kFsyncWal));
-        assert(ReadCounter(recovered, kA) == 77U);
-        assert(ReadCounter(recovered, kB) == 2U);
-        assert(code == kCrashExit);
-    }
+    const int code = RunChild(executable, {"--write-after-unlink-child", table.string()});
+    assert(code == kCrashExit || code == kUnsyncedUnlinkExit);
+    // Power loss can restore the old directory entry only if the first
+    // reopen left the unlink unconfirmed.
+    if (code == kUnsyncedUnlinkExit) std::filesystem::copy(durable, intents);
+    ChunkStore recovered(CrashConfig(table, DurabilityMode::kFsyncWal));
+    assert(ReadCounter(recovered, kA) == 77U);
+    assert(ReadCounter(recovered, kB) == 2U);
+    assert(code == kCrashExit);
 }
 
 void TestEmptyIntentSyncFailureRefusesWriter() {
@@ -589,7 +1013,7 @@ void TestDimensionalMetadataCrash(const std::string& executable) {
     }
 }
 
-// One write outside a transaction changes blocks and metadata of a 3D chunk under its rollback intent.
+// One write outside a transaction changes blocks and metadata of a 3D chunk in one WAL frame.
 int RunAutocommit3DChild(const std::filesystem::path& dir, DurabilityMode mode, const char* failpoint) {
     ChunkStore store(Crash3DConfig(dir, mode));
     chunkdb::txn_test::ScopedEnv armed(failpoint, "1");
@@ -609,12 +1033,9 @@ bool HasRollbackIntent(const std::filesystem::path& dir) {
 
 void TestDimensionalAutocommitMetadataCrash(const std::string& executable) {
     const std::vector<std::pair<const char*, bool>> boundaries = {
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_COMMIT_PUBLISH_ONCE", false},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_COMMIT_PUBLISH_ONCE", true},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_INTENT_CLEAR_ONCE", true},
-        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_INTENT_UNLINK_ONCE", true},
+        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_BEFORE_WAL_APPEND_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", false},
+        {"CHUNKDB_FAILPOINT_CRASH_CONDITIONAL_AFTER_WAL_APPEND_ONCE", true},
     };
     for (const auto& [failpoint, committed] : boundaries) {
         ScopedTempDir dir("chunkdb-autocommit-crash-3d");
@@ -636,9 +1057,8 @@ void TestDimensionalAutocommitMetadataCrash(const std::string& executable) {
 }
 
 
-// One unconditional whole-state write of blocks and metadata, ordinary rather
-// than under a rollback intent, to a written chunk (A) or a never-written one
-// (C). The process ends inside the WAL append or after the acknowledgement.
+// One unconditional whole-state write of blocks and metadata to a written
+// chunk (A) or a never-written one (C). The process ends inside the WAL append or after the acknowledgement.
 // Nothing else takes a version in this process, so the write reserves the
 // version after an acknowledged anchor write, recorded first.
 int RunWholeState3DChild(const std::filesystem::path& dir, DurabilityMode mode, const std::string& failpoint,
@@ -666,7 +1086,7 @@ int RunWholeState3DChild(const std::filesystem::path& dir, DurabilityMode mode, 
 // After the restart the chunk holds its old state or all of the new one with
 // the reserved version, never a mix; an acknowledged write is always there.
 // A write whose frame reached the WAL before the process ended survives even
-// unacknowledged: the ordinary path has no intent to roll it back.
+// unacknowledged: no record beside the WAL rolls it back.
 void TestUnconditionalWholeStateCrash(const std::string& executable) {
     const std::vector<std::pair<const char*, bool>> points = {
         {"CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_TORN_WRITE_ONCE", false},
@@ -751,6 +1171,17 @@ void TestRelaxedInputDurability(const std::string& executable) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 6 && std::string_view(argv[1]) == "--group-child")
+        return RunGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
+    if (argc == 6 && std::string_view(argv[1]) == "--statement-group-child")
+        return RunStatementGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
+    if (argc == 4 && std::string_view(argv[1]) == "--group-recovery-child") {
+        chunkdb::txn_test::ScopedEnv armed("CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_RECOVERY_AFTER_MEMBER_ONCE", "1");
+        (void)OpenSparseCatalog(argv[2], ParseMode(argv[3]));
+        return 3;
+    }
+    if (argc == 7 && std::string_view(argv[1]) == "--id-child")
+        return RunIdChild(argv[2], ParseMode(argv[3]), argv[4], argv[5], argv[6]);
     if (argc == 6 && std::string(argv[1]) == "--sparse-commit-crash-child") {
         return RunSparseCommitChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
     }
@@ -769,8 +1200,8 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--recovery-crash-child") {
         return RunRecoveryChild(argv[2], ParseMode(argv[3]));
     }
-    if (argc == 4 && std::string(argv[1]) == "--rollback-unlink-child") {
-        return RunRollbackUnlinkChild(argv[2], std::string_view(argv[3]) == "conditional");
+    if (argc == 3 && std::string(argv[1]) == "--rollback-unlink-child") {
+        return RunRollbackUnlinkChild(argv[2]);
     }
     if (argc == 3 && std::string(argv[1]) == "--write-after-unlink-child") {
         RunWriteAfterUnlinkChild(argv[2]);
@@ -784,6 +1215,14 @@ int main(int argc, char** argv) {
     }
     TestCrashAtEveryFailpoint(argv[0]);
     TestSparseCommitCrash(argv[0]);
+    TestGroupCrash(argv[0]);
+    TestStatementGroupCrash(argv[0]);
+    TestIdCrash(argv[0]);
+    TestRecoveredGroupBackup(argv[0]);
+    TestIdGroupIdentityCrash(argv[0]);
+    TestUncertainId();
+    TestUncertainGroup();
+    TestGroupDamage(argv[0]);
     TestSparseCommitAppendFailure();
     TestCrashDuringRecovery(argv[0]);
     TestCrashAfterRollbackUnlink(argv[0]);

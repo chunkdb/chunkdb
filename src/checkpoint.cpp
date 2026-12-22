@@ -315,7 +315,7 @@ bool ChunkStore::AwaitChunkBacklogLocked(std::unique_lock<RegularChunkMutex>& lo
     return true;
 }
 
-void ChunkStore::AwaitIntentChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
+void ChunkStore::AwaitBoundaryChunkFilesLocked(std::unique_lock<RegularChunkMutex>& lock, const ChunkCoord& coord,
     RegularChunk& chunk) {
     for (;;) {
         AwaitStatementChunkFilesLocked(lock, chunk);
@@ -390,6 +390,57 @@ void ChunkStore::CheckpointForTests(std::int64_t chunk_x, std::int64_t chunk_y) 
     CheckpointChunk(chunk_coord, chunk);
 }
 
+bool ChunkStore::ApplyReplicatedCollection(std::uint64_t revision, const ChunkCoord& coord,
+    std::uint64_t version, std::uint64_t commit_time_ms) {
+    if (!follower_base_) throw std::logic_error("APPLY into a table that is not a follower");
+    if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
+    ThrowIfDurabilityPoisoned();
+    if (revision < version_clock_.load(std::memory_order_acquire))
+        throw std::invalid_argument("the push's revision is not above the follower's revision");
+    ReserveReplicatedRevision(revision);
+    const auto chunk = GetOrLoadRegularChunk(coord);
+    {
+        auto lock = LockStatementChunk(chunk->mutex);
+        AwaitStatementChunkFilesLocked(lock, *chunk);
+        if (!chunk->written && version != 0U && version <= RetainedDeletionFloor()) {
+            // A restart returned the position to before this collection, but
+            // a later compaction had already dropped its tombstone. Only the
+            // follower's own feed still needs the event.
+            const std::lock_guard publish(checkpoint_publish_mutex_);
+            if (replication_checkpoint_feed_)
+                replication_checkpoint_feed_->RecordCollection(*this, {.kind = ChunkIndexKind::kDeleted, .coord = coord,
+                    .revision = version, .commit_time_ms = commit_time_ms,
+                    .schema_version = geometry_.chunk_schema().version}, revision);
+        } else {
+            if (!chunk->written || chunk->version != version || chunk->commit_time_ms != commit_time_ms ||
+                ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
+                throw std::invalid_argument("the collected chunk is not the follower's deletion at version " + std::to_string(version));
+            // A backup owns the files and the coordinate index until it has
+            // linked them. A tombstone published meanwhile could be above its
+            // cut, and the backup may be draining the caller's lease.
+            if (!CheckpointChunk(coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint,
+                    &ChunkStore::FlushSecondaryIndexes, revision)) return false;
+        }
+    }
+    (void)ApplyReplicatedProgress(revision);
+    return true;
+}
+
+// Under the chunk's and the checkpoint publication lock, with the commit that
+// emptied the chunk durable: makes its deletion boundary the replay base.
+void ChunkStore::PublishCollectionLocked(const ChunkCoord& coord, const RegularChunk& chunk,
+    std::optional<std::uint64_t> collect) {
+    const ChunkIndexRecord record{.kind = ChunkIndexKind::kDeleted, .coord = coord,
+        .revision = chunk.version, .commit_time_ms = chunk.commit_time_ms,
+        .schema_version = geometry_.chunk_schema().version};
+    // A collection sent again after a restart can find the tombstone; the
+    // follower's own feed still needs the event.
+    const bool published = coordinate_index_->PublishTombstone(record);
+    if ((published || collect) && replication_checkpoint_feed_)
+        replication_checkpoint_feed_->RecordCollection(*this, record, collect);
+    coordinate_index_->RemoveCheckpointCount(coord, chunk.coordinate_node);
+}
+
 void ChunkStore::EnsureImageDirectoryPrepared(const std::filesystem::path& directory) {
     const std::string key = CanonicalPathKey(directory);
     {
@@ -411,7 +462,8 @@ bool ChunkStore::CheckpointChunk(
     bool* out_image_committed,
     std::unique_lock<RegularChunkMutex>* release,
     CheckpointFailureLog failure_log,
-    IndexCheckpoint flush_indexes) {
+    IndexCheckpoint flush_indexes,
+    std::optional<std::uint64_t> collect) {
     if (measure_io_phases_ && release != nullptr)
         stats_background_checkpoint_attempts_.fetch_add(1, std::memory_order_relaxed);
     const ScopedIoPhaseTimer timing(measure_io_phases_
@@ -441,8 +493,9 @@ bool ChunkStore::CheckpointChunk(
         return false;
     }
     // A poisoned store may hold a rejected frame in a WAL that a pending
-    // rollback intent still needs at the next start; replacing that WAL with
-    // an image would make the store unopenable.
+    // rollback intent still needs at the next start, or a frame of unknown
+    // outcome that memory lacks; replacing that WAL with an image would make
+    // the store unopenable or decide the outcome behind recovery's back.
     ThrowIfDurabilityPoisoned();
     // Runs can lead the image (or another chunk's WAL). Recovery compares
     // revisions before it trusts them. Flush before replacing the replay
@@ -539,16 +592,15 @@ bool ChunkStore::CheckpointChunk(
             barrier_durability_floor_.load(std::memory_order_acquire) || archive_enabled;
         const bool chunk_populated = ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get());
         // A follower never collects on its own: its empty chunks keep an
-        // image until the primary's collection arrives through APPLY.
-        if (!chunk_populated && !follower_base_) {
+        // image until the primary's collection arrives through APPLY. One
+        // whose tombstone is durable already only has its files left.
+        const auto retained = !chunk_populated && follower_base_ && !collect
+            ? coordinate_index_->EmptyBoundary(chunk_coord) : std::optional<ChunkIndexRecord>{};
+        const bool collected = retained && retained->kind == ChunkIndexKind::kDeleted && retained->revision == chunk->version;
+        if (!chunk_populated && (!follower_base_ || collect || collected)) {
             if (chunk->version != 0U) {
                 if (std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
-                const ChunkIndexRecord record{.kind = ChunkIndexKind::kDeleted, .coord = chunk_coord,
-                    .revision = chunk->version, .commit_time_ms = chunk->commit_time_ms,
-                    .schema_version = geometry_.chunk_schema().version};
-                if (coordinate_index_->PublishTombstone(record) && replication_checkpoint_feed_)
-                    replication_checkpoint_feed_->RecordCollection(*this, record);
-                coordinate_index_->RemoveCheckpointCount(chunk_coord, chunk->coordinate_node);
+                PublishCollectionLocked(chunk_coord, *chunk, collect);
                 // The tombstone is durable; the image and WAL still hold the same empty state.
                 CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE");
             }

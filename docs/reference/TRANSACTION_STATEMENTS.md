@@ -1,6 +1,6 @@
 # BEGIN, COMMIT, ROLLBACK
 
-You can read several tables at one snapshot and commit changes to the chunks of one table together.
+You can read several tables at one snapshot and commit changes across tables together.
 Use the [CLI shell](../QUICK_START.md#2-connect-the-shell), because a transaction belongs to one connection.
 
 ## Contents

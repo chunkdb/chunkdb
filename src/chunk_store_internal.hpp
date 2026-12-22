@@ -194,6 +194,9 @@ inline constexpr std::uint16_t kWalTlvGroup = 4U;
 // in tables with the `messages` feature.
 inline constexpr std::uint16_t kWalTlvMessage = 5U;
 inline constexpr std::uint16_t kWalTlvWriteTag = 6U;
+// The directory transaction id and the changed tables of a cross-table commit
+// (CommitTxn), on the first frame of each table; needs `commit_groups`.
+inline constexpr std::uint16_t kWalTlvTxn = 7U;
 inline constexpr std::uint64_t kWriterHeartbeatIntervalMs = 250;
 inline constexpr std::uint64_t kWriterStaleThresholdMs = 5000;
 inline constexpr std::uint64_t kAtomicTmpCurrentPidCleanupMinAgeMs = 500;

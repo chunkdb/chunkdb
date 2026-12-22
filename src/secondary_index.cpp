@@ -1435,7 +1435,7 @@ void SecondaryIndex::PreparedRun::RemoveFile::operator()(std::filesystem::path* 
 }
 
 SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
-    std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks) {
+    std::uint64_t revision, std::size_t chunk_count, const ChunkStates& chunks, ChunkStore* serving_store) {
     return PrepareCollectedRun(chunk_count, [&](const auto& emit, const auto& append) {
         std::optional<ChunkCoord> previous;
         chunks([&](const ChunkCoord& coord, std::span<const std::uint8_t> presence,
@@ -1451,15 +1451,16 @@ SecondaryIndex::PreparedRun SecondaryIndex::PrepareRun(
             });
             emit({coord, revision, count});
         });
-    });
+    }, serving_store);
 }
 
-SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(std::size_t chunk_count, const CollectedChunks& collect) {
+SecondaryIndex::PreparedRun SecondaryIndex::PrepareCollectedRun(
+    std::size_t chunk_count, const CollectedChunks& collect, ChunkStore* serving_store) {
     RequireWriter();
     if (building_online_) throw std::logic_error("online capture stages only resident replacements");
     if (!delta_.empty() || pending_run_)
         throw std::logic_error("flush the previous index replacements before staging a run");
-    if (manifest_.runs.size() == RunLimit()) Merge();
+    if (manifest_.runs.size() == RunLimit()) Merge(kNoOpenSnapshot, serving_store);
     const auto generation = NextGeneration();
     PreparedRun prepared;
     prepared.index_ = this;

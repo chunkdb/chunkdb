@@ -30,10 +30,21 @@ class ScopeExit {
 
 std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64_t before) {
     RequireWritable("COMPACT TOMBSTONES");
+    return CompactTableTombstones(Require(name), before, std::nullopt).value();
+}
+
+bool TableCatalog::ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
+    std::uint64_t revision) {
+    RequireWritable("APPLY");
+    return CompactTableTombstones(table, before, revision).has_value();
+}
+
+// `replicated` is the revision of the source's compaction, for a follower.
+std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
+    std::optional<std::uint64_t> replicated) {
     auto metadata = LockFeatureMetadataShared();
-    const auto table = Require(name);
     std::unique_lock ddl(table->ddl_mutex_);
-    table->RequireLocalDdl("COMPACT TOMBSTONES");
+    if (!replicated) table->RequireLocalDdl("COMPACT TOMBSTONES");
     const auto options = table->Info().options;
     auto fence = PrepareFence(table, table->name_, kFenceTombstoneReopen);
     auto store = table->BeginExclusive();
@@ -48,7 +59,20 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
             throw std::invalid_argument("tombstone compaction requires a single-process table");
         const auto completed = store->CompletedRevision();
         if (!completed) throw std::invalid_argument("tombstone compaction requires a writer frontier");
-        if (before <= 1U || *completed == 0U) {
+        if (replicated) {
+            if (!store->follower()) throw std::logic_error("APPLY into a table that is not a follower");
+            if (before <= 1U || before > *replicated)
+                throw std::invalid_argument("the compaction bound is outside the push's revisions");
+            if (*completed >= *replicated) {
+                table->EndExclusive(store, options);
+                retire.Dismiss();
+                return std::nullopt;
+            }
+            store->ReserveReplicatedRevision(*replicated);
+        }
+        // Everything below the source's revision is complete on a follower.
+        const auto frontier = replicated.value_or(*completed);
+        if (before <= 1U || frontier == 0U) {
             const auto floor = store->RetainedDeletionFloor();
             table->EndExclusive(store, options);
             retire.Dismiss();
@@ -110,14 +134,13 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
             have_cursor = true;
             cursor = page.coords.back();
         }
+        const auto replication = store->replication_checkpoint_feed_;
         {
             // Collection cannot overlap staged decisions or their bracket.
             std::unique_lock maintenance(store->backup_maintenance_mutex_);
             std::unique_lock publication(store->checkpoint_publish_mutex_);
             ChunkStore::SnapshotGenerationWriteGuard snapshot(store.get());
-            store->coordinate_index_->Compact(before, *completed);
-            if (store->replication_checkpoint_feed_)
-                store->replication_checkpoint_feed_->RecordCompaction(*store, std::min(before - 1U, *completed) + 1U);
+            store->coordinate_index_->Compact(before, frontier);
             snapshot.Finish();
         }
         store.reset();
@@ -125,6 +148,15 @@ std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64
             throw std::runtime_error("table durability failed while closing after tombstone compaction");
         store = OpenStore(table->name_, table->dir_, table->geometry().config(), 0U, options);
         store->AdoptUnsynced(*unsynced);
+        // An ordinary store opens at its reserved ceiling, above every
+        // revision it issued. As for a schema step, the event takes its
+        // revision there, so a follower that applied it is at the source's.
+        if (replication)
+            replication->RecordCompaction(*store, std::min(before - 1U, frontier) + 1U, replicated);
+        // The new follower store recovered the last commit's revision. As for
+        // progress, a restart returns there and the source sends the
+        // compaction again.
+        if (replicated) (void)store->ApplyReplicatedProgress(*replicated);
         const auto floor = store->RetainedDeletionFloor();
         table->EndExclusive(store, options);
         retire.Dismiss();

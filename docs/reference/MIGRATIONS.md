@@ -1,7 +1,7 @@
 # MIGRATE, SHOW MIGRATIONS
 
 You record a named schema or rights change and safely retry it at application startup.
-A migration is a statement, or several steps on one table or grant target, recorded under one permanent name.
+One name covers up to 64 steps. Schema and slot changes across several tables and their grants apply together or leave every table unchanged.
 
 ## Contents
 

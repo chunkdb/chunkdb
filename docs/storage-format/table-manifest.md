@@ -73,5 +73,6 @@ Committed image and WAL revisions retain their numeric values; reserved tokens b
 Type 14 marks a follower table, which changes only through APPLY; its store id is the primary's epoch.
 A build that does not know type 14 refuses to open the table.
 At a start the follower's completed revision is the higher of the base revision and the highest revision its coordinate index recovers; its version clock starts above it, below the persisted ceiling when that is higher.
+The base revision is zero after CREATE. APPLY of a schema push replaces the manifest once with the next schema version and that push's revision as the base.
 A follower reports the primary's versions and opens its clock independently of the directory version floor and the table name floor.
 An offline backup or WAL archive restore removes the follower marker and assigns a new table epoch, with lineage identifying the source epoch and restore cut.

@@ -13,14 +13,14 @@ In relaxed mode, a successful write reply can arrive before the server's backgro
 
 For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of committed directory log entries and snapshots. The receiver checks the pinned term and prefix proof before publishing a [local directory cut](storage-format/replication-membership.md#managed-directory-log).
 
-Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.md) continues to refuse unresolved GROUP WAL frames. Checked observation and restore witnesses belong to internal recovery and add no protocol capabilities or replies.
+Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-table revisions. SHOW STATUS includes the latest committed group ID. A pending group requires writer restart for [recovery](reference/tables/recovery.md).
 
 ## Contents
 
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)
 - [HELLO capabilities](protocol/hello-features.md)
 - [Statement and reply deadlines](protocol/deadlines.md)
-- [Transaction protocol and write-table limit](protocol/transactions.md) · [RECOVER TABLE](reference/tables/recovery.md)
+- [Transaction protocol and commit results](protocol/transactions.md) · [RECOVER TABLE](reference/tables/recovery.md)
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
@@ -31,12 +31,14 @@ Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.m
 - [Secondary index statements, build progress and catalog fields](protocol/secondary-indexes.md)
 - [Table stats in the protocol](protocol/table-stats.md)
 - [Area paging and downsampling](protocol/area-paging.md)
+- [Area writes and SET CHUNKS](protocol/area-writes.md)
 - [SCAN CHUNKS and block selection](protocol/scan-chunks.md)
 - [Aggregate replies](protocol/aggregate.md)
 - <a name="block-batches"></a>[Block batches](protocol/block-batches.md)
 - <a name="block-lookups-by-value"></a>[Block lookups by value, including transactions and read-only servers](protocol/secondary-indexes.md#block-lookups-by-value)
 - <a name="returning"></a>[RETURNING](protocol/returning.md)
 - <a name="write-tags"></a>[Write tags](protocol/write-tags.md)
+- [Request IDs and SHOW COMMIT](protocol/request-ids.md)
 - <a name="messages"></a>[Messages](protocol/messages.md)
 - <a name="chunk-form"></a>[Chunk form](protocol/chunk-form.md)
 - <a name="reply-encoding"></a>[Reply encoding](protocol/reply-encoding.md)
@@ -45,7 +47,7 @@ Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.m
 - <a name="slot-members"></a>[Slot members](protocol/slot-members.md)
 - <a name="ending-a-watch"></a>[Ending a watch](protocol/ending-a-watch.md)
 - [WATCH CATALOG protocol](protocol/watch-catalog.md)
-- [WATCH REPLICATION and APPLY protocol](protocol/watch-replication.md)
+- [WATCH REPLICATION, APPLY and APPLY GROUP protocol](protocol/watch-replication.md)
 - [APPLY CATALOG and SHOW APPLIED CATALOG](reference/feed/apply.md#apply-catalog)
 - [Slot takeover](protocol/slot-takeover.md)
 - <a name="errors-and-uris"></a>[Errors and URIs](protocol/errors.md)

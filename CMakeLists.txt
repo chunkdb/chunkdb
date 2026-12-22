@@ -36,6 +36,13 @@ endif()
 # Failure injection read from CHUNKDB_FAILPOINT_* environment variables, used
 # by the tests; without it the engine never reads them.
 option(CHUNKDB_FAILPOINTS "Compile test failure injection into the engine" ${CHUNKDB_BUILD_TESTS})
+# Every test links the whole core. With sanitizers that is hundreds of MiB per
+# program, so their CI build shares it.
+option(CHUNKDB_SHARED_CORE "Build the core and tools libraries as shared libraries, for sanitizer test builds" OFF)
+set(CHUNKDB_LIBRARY_TYPE STATIC)
+if(CHUNKDB_SHARED_CORE)
+    set(CHUNKDB_LIBRARY_TYPE SHARED)
+endif()
 if(CHUNKDB_FAILPOINTS)
     add_compile_definitions(CHUNKDB_FAILPOINTS=1)
 endif()
@@ -55,7 +62,7 @@ else()
     endif()
 endif()
 
-add_library(chunkdb_core STATIC
+add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/aggregate.cpp
     src/atomic_write.cpp
     src/barrier.cpp
@@ -163,6 +170,7 @@ add_library(chunkdb_core STATIC
     src/table_expiry.cpp
     src/catalog_txn_snapshot.cpp
     src/table_chunk_columns.cpp
+    src/table_follower_schema.cpp
     src/table_tombstones.cpp
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
@@ -171,6 +179,9 @@ add_library(chunkdb_core STATIC
     src/migrations_apply.cpp
     src/uri.cpp
     src/txn_commit.cpp
+    src/commit_txn.cpp
+    src/txn_group.cpp
+    src/txn_requests.cpp
     src/txn_block_rows.cpp
     src/txn_block_memory.cpp
     src/txn_block_deltas.cpp
@@ -299,7 +310,7 @@ target_link_libraries(chunkdb_crc32_bench PRIVATE chunkdb_core)
 target_include_directories(chunkdb_crc32_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Offline tools.
-add_library(chunkdb_tools STATIC
+add_library(chunkdb_tools ${CHUNKDB_LIBRARY_TYPE}
     src/admin.cpp
 )
 target_link_libraries(chunkdb_tools PUBLIC chunkdb_core)
@@ -552,6 +563,7 @@ if(CHUNKDB_BUILD_TESTS)
         table_chunk_columns
         table_tombstones
         txn_intent_format
+        txn_requests
         typed_chunk_form
         wal_barrier_memory
         wal_durability_pin
@@ -1700,6 +1712,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_txn_intent_format_test
         chunkdb_txn_kill_test
         chunkdb_txn_read_only_test
+        chunkdb_txn_requests_test
         chunkdb_txn_snapshot_test
         chunkdb_typed_chunk_form_size_test
         chunkdb_typed_chunk_form_test

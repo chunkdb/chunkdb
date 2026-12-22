@@ -139,14 +139,45 @@ decltype(auto) ChunkStore::WithSecondaryIndexMutation(Mutation&& mutation, bool 
     return mutation.template operator()<false>();
 }
 
+// A directory transaction prepares every table before publishing any layer.
+// The caller holds mutation admission until publication or destruction.
+struct PreparedTableIndexes {
+    TableSecondaryIndexes* owner = nullptr;
+    TableSecondaryIndexes::Index* capture = nullptr;
+    std::size_t capture_bytes = 0U;
+    std::vector<SecondaryIndex::PreparedChunk> captured;
+    std::vector<SecondaryIndex::PreparedChunk> prepared;
+    std::vector<SecondaryIndex::PreparedRun> runs;
+
+    void Publish() noexcept {
+        std::lock_guard lock(owner->mutex);
+        for (auto& run : runs) run.Publish();
+        for (auto& update : prepared) update.Publish();
+        if (!captured.empty() && !capture->build_stop->stop_requested()) {
+            for (auto& update : captured) update.Publish();
+            capture->captured_bytes += capture_bytes;
+        }
+        ++owner->published;
+    }
+};
+
 template <bool Indexed, typename Visit, typename Commit>
 ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit) {
     if constexpr (!Indexed) {
         commit([]() noexcept {});
         return &ChunkStore::SkipSecondaryIndexFlush;
+    } else {
+        PreparedTableIndexes updates;
+        PrepareSecondaryIndexes(revision, visit, updates);
+        commit([&]() noexcept { updates.Publish(); });
+        return &ChunkStore::FlushKnownSecondaryIndexes;
     }
+}
 
+template <typename Visit>
+void ChunkStore::PrepareSecondaryIndexes(std::uint64_t revision, Visit&& visit, PreparedTableIndexes& result) {
     auto* const owner = secondary_indexes_.get();
+    result.owner = owner;
     std::size_t bytes = 0U;
     std::size_t chunks = 0U;
     const auto& layout = geometry_.layout();
@@ -158,7 +189,8 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
     if (capture) ready = ready.first(ready.size() - 1U);
     const auto remaining_capture = capture && !capture->build_stop->stop_requested()
         ? owner->capture_budget - std::min(capture->captured_bytes, owner->capture_budget) : 0U;
-    std::size_t capture_bytes = 0U;
+    result.capture = capture;
+    auto& capture_bytes = result.capture_bytes;
     visit([&](const ChunkCoord&, const std::vector<std::uint8_t>& presence,
               const std::vector<std::uint8_t>&, const ChunkVars& vars) {
         ++chunks;
@@ -176,7 +208,7 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
         }
     });
     RequireSecondaryIndexWrite(*owner, bytes);
-    std::vector<SecondaryIndex::PreparedChunk> captured;
+    auto& captured = result.captured;
     if (capture && chunks != 0U && !capture->build_stop->stop_requested()) {
         if (capture_bytes == remaining_capture) {
             capture->build_stop->request_stop();
@@ -191,13 +223,8 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
             });
         }
     }
-    const auto publish_capture = [&]() noexcept {
-        if (captured.empty() || capture->build_stop->stop_requested()) return;
-        for (auto& update : captured) update.Publish();
-        capture->captured_bytes += capture_bytes;
-    };
     if (bytes == budget) {
-        std::vector<SecondaryIndex::PreparedRun> runs;
+        auto& runs = result.runs;
         runs.reserve(ready.size());
         {
             std::lock_guard lock(owner->mutex);
@@ -208,22 +235,16 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
                                   const std::vector<std::uint8_t>& payload, const ChunkVars& vars) {
                             emit(coord, presence, payload, vars);
                         });
-                    }));
+                    }, this));
                 }
             } catch (const std::exception&) {
                 owner->NoteFailedLayersLocked();
                 throw;
             }
         }
-        commit([&]() noexcept {
-            std::lock_guard lock(owner->mutex);
-            for (auto& run : runs) run.Publish();
-            publish_capture();
-            ++owner->published;
-        });
-        return &ChunkStore::FlushKnownSecondaryIndexes;
+        return;
     }
-    std::vector<SecondaryIndex::PreparedChunk> prepared;
+    auto& prepared = result.prepared;
     prepared.reserve(chunks * ready.size());
     if (!ready.empty()) {
         visit([&](const ChunkCoord& coord, const std::vector<std::uint8_t>& presence,
@@ -237,13 +258,6 @@ ChunkStore::IndexCheckpoint ChunkStore::CommitWithSecondaryIndexes(std::uint64_t
             }
         });
     }
-    commit([&]() noexcept {
-        std::lock_guard lock(owner->mutex);
-        for (auto& update : prepared) update.Publish();
-        publish_capture();
-        ++owner->published;
-    });
-    return &ChunkStore::FlushKnownSecondaryIndexes;
 }
 
 }  // namespace chunkdb

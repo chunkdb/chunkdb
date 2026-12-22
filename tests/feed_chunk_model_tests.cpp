@@ -80,6 +80,85 @@ void LiveMetadataAndCheckedForms() {
     const auto empty = feed_test::Next(*chunks);
     assert(empty->chunk_forms.size() == 1U && !empty->chunk_forms[0].form);
 }
+void GroupWritesPublishTogether() {
+    test::ScopedTempDir directory("chunkdb-feed-group-writes");
+    auto config = feed_test::Config(directory.path());
+    config.slot_sync_interval = std::chrono::hours(1);
+    auto catalog = std::make_shared<TableCatalog>(config);
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view line, const std::vector<std::optional<std::string>>& parameters = {}) {
+        return engine.Execute(session, std::string(line) + "\r\n", parameters);
+    };
+    assert(run("HELLO 3").starts_with('%'));
+    assert(run("CREATE TABLE t (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    const auto table = catalog->Require("t");
+    const auto slot = table->CreateFeedSlot("consumer");
+    auto watch = table->SubscribeFeed();
+    auto chunks = table->SubscribeFeed(FeedOptions{.chunks = true});
+    std::vector<std::uint64_t> revisions;
+    const auto check = [&](bool removed) {
+        const auto change = feed_test::Next(*watch);
+        const auto forms = feed_test::Next(*chunks);
+        const auto revision = change->position.revision;
+        assert(revisions.empty() || revision > revisions.back());
+        revisions.push_back(revision);
+        assert(forms->position.revision == revision && change->commit_time_ms == forms->commit_time_ms);
+        assert(change->blocks.size() == 2U && forms->chunk_forms.size() == 2U);
+        assert(change->tag && *change->tag == "group" && forms->tag && *forms->tag == "group");
+        assert(change->blocks[0].chunk != change->blocks[1].chunk);
+        for (const auto& form : forms->chunk_forms) {
+            assert(form.version == revision && static_cast<bool>(form.form) != removed);
+            assert(table->Acquire()->store().GetChunkVersion(form.chunk.x, form.chunk.y) == revision);
+        }
+    };
+    assert(run("SET BLOCKS 1 0 TO 2 0 IN t n=pos_x WHERE NOT EXISTS TAG $1", {"group"}).starts_with('%'));
+    check(false);
+    const auto form = [&](const char* line) {
+        const auto reply = run(line);
+        assert(reply.starts_with('$'));
+        const auto at = reply.find("\r\n") + 2U;
+        return reply.substr(at, reply.size() - at - 2U);
+    };
+    const auto a = form("GET CHUNK 0 0 FROM t"), b = form("GET CHUNK 1 0 FROM t");
+    // A refusal and a no-op contribute no entry between these two commits.
+    assert(run("SET CHUNKS IN t (2 0 $1), (1 0 $2 IF ABSENT)", {a, b}).starts_with("-ERR VERSION_MISMATCH "));
+    assert(run("SET AREA 0 0 TO 1 0 IN t n=n").starts_with('%'));
+    assert(run("DELETE AREA AROUND 0 0 RADIUS 1 FROM t WHERE EXISTS TAG $1", {"group"}).starts_with('%'));
+    check(true);
+    assert(run("SET CHUNKS IN t (1 0 $2 IF ABSENT), (0 0 $1 IF ABSENT) TAG $3", {a, b, "group"}).starts_with('%'));
+    check(false);
+    FeedSlotTestAccess::Sync(*table);
+    auto archive = table->ReadFeedArchive(slot.position);
+    for (const auto revision : revisions) {
+        const auto entry = archive.Next();
+        assert(entry && entry->position.revision == revision && entry->blocks.size() == 2U);
+        assert(entry->tag && *entry->tag == "group");
+    }
+    assert(!archive.Next());
+}
+
+void GroupWritesNameTheirTransaction() {
+    test::ScopedTempDir directory("chunkdb-feed-group-txn");
+    auto catalog = std::make_shared<TableCatalog>(feed_test::Config(directory.path()));
+    CommandEngine engine({.require_auth = false}, catalog);
+    SessionState session;
+    const auto run = [&](std::string_view line) { return engine.Execute(session, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with('%'));
+    assert(run("CREATE TABLE t (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    assert(run("CREATE TABLE u (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    auto watch = catalog->Require("t")->SubscribeFeed();
+    assert(run("SET AREA 0 0 TO 1 0 IN t n=1 WHERE NOT EXISTS").starts_with('%'));
+    const auto alone = feed_test::Next(*watch);
+    assert(alone->blocks.size() == 8U && !alone->txn);
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("SET AREA 0 0 TO 1 0 IN t n=n+1").starts_with('%'));
+    assert(run("SET AREA 0 0 TO 1 0 IN u n=2 WHERE NOT EXISTS").starts_with('%'));
+    assert(run("COMMIT").starts_with('%'));
+    const auto together = feed_test::Next(*watch);
+    assert(together->blocks.size() == 8U && together->txn && together->txn->tables.size() == 2U);
+}
+
 void ArchivePreservesMetadataRowsAndForms() {
     test::ScopedTempDir directory("chunkdb-archive-chunk-model");
     auto config = feed_test::Config(directory.path()); config.slot_sync_interval = std::chrono::hours(1);
@@ -444,6 +523,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     LiveMetadataAndCheckedForms();
+    GroupWritesPublishTogether();
+    GroupWritesNameTheirTransaction();
     ArchivePreservesMetadataRowsAndForms();
     BaselineInitializationAndSchemaRows();
     ArchiveEnforcesDecodedEntryBudget();

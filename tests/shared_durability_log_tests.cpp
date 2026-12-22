@@ -34,6 +34,7 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "conditional_intent_test_utils.hpp"
 #include "feed_completion_test_access.hpp"
 #include "txn_test_utils.hpp"
 #include "../src/backup.hpp"
@@ -1059,6 +1060,19 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
         created->Acquire()->store().SetBlockBits(0, 0, kBefore);
         ExitAbruptly(86);
     }
+    if (scenario == "catalog-conditional-tail") {
+        auto config = CatalogConfigFromStoreConfig(Config(table));
+        config.shared_durability_log_for_new_tables = false;
+        TableCatalog catalog(config);
+        const auto lease = catalog.Require("alpha")->Acquire();
+        auto& store = lease->store();
+        auto state = store.ReadChunkState(0, 0);
+        const auto expected = state.version;
+        state.payload[0] = 2U;
+        txn_test::ScopedEnv armed(kNativeBeforeSync, "1");
+        (void)store.WriteChunkState(0, 0, std::move(state), expected);
+        return 3;
+    }
     if (scenario.starts_with("CHUNKDB_FAILPOINT_CRASH_SHARED_")) {
         SmallSegments small(scenario == kCrashDuringSuccessorPadding ? kSmallSegmentTarget + 1U : kSmallSegmentTarget);
         ChunkStore store(Config(table));
@@ -1630,7 +1644,8 @@ void TestPendingNativeRollback(const std::string& executable) {
     const auto boundary = ChunkWalHeaderBytes(config.geometry.dims) + FirstFrameBytes(log, kSegmentHeader);
     assert(native.size() > boundary);
     // Damage the rejected suffix and leave a later checked native header.
-    // Only the existing rollback intent authorizes ignoring this damage.
+    // Only an earlier build's rollback intent authorizes ignoring this damage.
+    (void)test::LeaveEarlierBuildIntent(config.data_dir, Geometry(config.geometry), {0, 0}, /*committed=*/false, boundary);
     ZeroBytes(wal, boundary, native.size() - boundary);
     std::ofstream output(wal, std::ios::app | std::ios::binary);
     output.write(reinterpret_cast<const char*>(native.data() + boundary),
@@ -1643,6 +1658,70 @@ void TestPendingNativeRollback(const std::string& executable) {
     ChunkStore recovered(config);
     assert(recovered.GetBlockBits(0, 0) == kBefore);
     assert(std::filesystem::file_size(wal) == boundary);
+}
+
+// A conditional frame goes to the native WAL without shared redo. Recovery
+// keeps it when it is whole and discards it when a crash lost its bytes.
+void TestNativeConditionalTail(const std::string& executable) {
+    for (const bool lost : {false, true}) {
+        test::ScopedTempDir dir("chunkdb-shared-log-native-tail");
+        const auto config = Config(dir.path());
+        PrepareMarkedStore(config);
+        assert(RunCrashChild(executable, dir.path(), "conditional-tail") == 86);
+        assert(!std::filesystem::exists(ConditionalIntentDirectory(config.data_dir)));
+        const auto wal = Wal(config, 0);
+        const auto size = std::filesystem::file_size(wal);
+        const auto boundary = ChunkWalHeaderBytes(config.geometry.dims) +
+            FirstFrameBytes(LoadFile(Segment(config)), kSegmentHeader);
+        assert(size > boundary);
+        if (lost) ZeroBytes(wal, boundary, static_cast<std::size_t>(size - boundary));
+        std::ostringstream findings;
+        assert(VerifyDataDirectory(dir.path(), findings).errors == 0U);
+        std::uint64_t synced = 0U;
+        SetFileSyncObserverForTests([&](const auto& path) {
+            if (path.filename() == wal.filename()) synced = std::filesystem::file_size(path);
+        });
+        ChunkStore recovered(config);
+        SetFileSyncObserverForTests({});
+        // Later shared redo starts at this end, so it is durable first.
+        assert(synced == (lost ? boundary : size));
+        assert(recovered.GetBlockBits(0, 0) == (lost ? kBefore : kAfter));
+        assert(std::filesystem::file_size(wal) == (lost ? boundary : size));
+    }
+}
+
+// A crashed process left a whole conditional frame without a sync in a table
+// with native durability. Activation syncs it before a write acknowledged
+// through the shared log can follow it.
+void TestActivationSyncsEarlierNativeTail(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-shared-log-activation-tail");
+    const auto config = Config(dir.path());
+    auto catalog_config = CatalogConfigFromStoreConfig(config);
+    catalog_config.shared_durability_log_for_new_tables = false;
+    {
+        TableCatalog catalog(catalog_config);
+        const auto table = catalog.Create("alpha", config.geometry, catalog.default_options());
+        table->Acquire()->store().SetBlockBits(0, 0, kBefore);
+    }
+    const auto wal = Wal(Config(dir.path() / "tables" / "alpha"), 0);
+    const auto boundary = std::filesystem::file_size(wal);
+    assert(RunCrashChild(executable, dir.path(), "catalog-conditional-tail") == 86);
+    const auto size = std::filesystem::file_size(wal);
+    assert(size > boundary);
+    TableCatalog catalog(catalog_config);
+    std::uint64_t synced = 0U;
+    SetFileSyncObserverForTests([&](const auto& path) {
+        if (path.filename() == wal.filename()) synced = std::filesystem::file_size(path);
+    });
+    assert(catalog.EnableFeature("shared_durability_log"));
+    SetFileSyncObserverForTests({});
+    assert(synced == size);
+    const auto lease = catalog.Require("alpha")->Acquire();
+    auto& store = lease->store();
+    assert((store.features().incompat & kFeatureSharedDurabilityLog) != 0U);
+    assert(store.GetBlockBits(0, 0) == kAfter);
+    store.SetBlockBits(1, 0, kBefore);
+    assert(store.GetBlockBits(1, 0) == kBefore);
 }
 
 void TestFullLengthTornGroup(const std::string& executable, bool tear_header) {
@@ -2161,6 +2240,8 @@ int main(int argc, char** argv) {
             TestCrashDuringInitialPreparation(argv[0], point);
         TestSurvivingOrphan(argv[0]);
         TestPendingNativeRollback(argv[0]);
+        TestNativeConditionalTail(argv[0]);
+        TestActivationSyncsEarlierNativeTail(argv[0]);
         TestRollbackCrash(argv[0]);
         for (const bool failed : {false, true}) TestCheckpointCoverage(argv[0], failed);
         TestFailedNativeSyncRedo(argv[0]);

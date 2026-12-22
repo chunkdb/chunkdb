@@ -634,6 +634,18 @@ void TestLookupScanAdmission() {
     assert(f.engine->Execute(explicit_false, "HELLO 3 WITH block_value_lookup=false\r\n")
         .find("$18\r\nblock_value_lookup\r\n#f\r\n") != std::string::npos);
     assert(f.engine->Execute(explicit_false, large + "\r\n") == scan);
+    // The HELLO compatibility exception covers rectangles only. Even a
+    // one-row table-wide request needs explicit permission on every page.
+    const std::string first = "GET BLOCKS FROM t COLUMNS marker WHERE v = 1 LIMIT 1";
+    for (auto* session : {&legacy, &explicit_false, &f.session}) {
+        const auto run = [&](const std::string& query) { return f.engine->Execute(*session, query + "\r\n"); };
+        Error(run(first), "INVALID_ARGUMENT", "reason=no_index columns=v");
+        const auto page = Lookup(run(first + " ALLOW SCAN"));
+        assert((page.after && page.rows == std::vector<LookupRow>{{0, 0, 0, 5}}));
+        const auto next = first + " AFTER '" + *page.after + "'";
+        Error(run(next), "INVALID_ARGUMENT", "reason=no_index");
+        assert((Lookup(run(next + " ALLOW SCAN")).rows == std::vector<LookupRow>{{64, 0, 0, 6}}));
+    }
     SessionState parameterized;
     const std::vector<std::optional<std::string>> enabled{std::string(1U, '\1')};
     assert(f.engine->PlanPayload(parameterized, "HELLO 3 WITH block_value_lookup=$1").parameter_limits ==
@@ -664,6 +676,7 @@ void TestLookupScanAdmission() {
     assert(page.after && page.rows.size() == 1U);
     const auto indexed_after = " AFTER '" + *page.after + "'";
     f.Ok("DROP INDEX by_v ON t");
+    Error(f.Run(lookup + "v = 1"), "INVALID_ARGUMENT", "reason=no_index");
     Error(f.Run(lookup + "v = 1 ALLOW SCAN" + indexed_after), "INVALID_ARGUMENT", "reason=index_unavailable");
     assert(AllLookupRows(f, lookup + "v = 1 ALLOW SCAN LIMIT 1").size() == 2U);
     page = Lookup(f.Run(lookup + "v = 1 ALLOW SCAN LIMIT 1"));
@@ -706,6 +719,40 @@ void TestLookupTransactionIndexAndScan() {
     const std::vector<LookupRow> snapshot{{0, 0, 0, 10}, {4, 0, 0, 20}, {50, 0, 0, 99}};
     assert(AllLookupRows(f, lookup) == snapshot && AllLookupRows(f, scan) == snapshot);
     f.Ok("COMMIT");
+}
+
+void TestIndexedGroupSnapshot() {
+    Fixture f;
+    f.Ok("ENABLE FEATURE 'secondary_indexes'");
+    f.Ok("CREATE TABLE t (v u8, marker u8) CHUNK 2 x 2");
+    f.Ok("CREATE INDEX by_v ON t (v)");
+    f.Ok("SET BLOCKS -1 0 TO 0 0 IN t v=1,marker=pos_x+2 WHERE NOT EXISTS");
+    const std::string lookup = "GET BLOCKS FROM t COLUMNS marker WHERE v = ";
+    const std::vector<LookupRow> expected{{-1, 0, 0, 1}, {0, 0, 0, 2}};
+    f.Ok("BEGIN READ ONLY");
+    const auto before = f.Run("GET AREA -1 0 TO 0 0 FROM t");
+    assert(before.starts_with("*2\r\n"));
+    SessionState other;
+    assert(f.engine->Execute(other, "HELLO 3\r\n").starts_with("%"));
+    assert(f.engine->Execute(other, "SET AREA -1 0 TO 0 0 IN t v=v+1 WHERE EXISTS\r\n").starts_with("%3\r\n"));
+    assert(f.Run("GET AREA -1 0 TO 0 0 FROM t") == before);
+    assert(AllLookupRows(f, lookup + "1") == expected && AllLookupRows(f, lookup + "2").empty());
+    f.Ok("COMMIT");
+    assert(AllLookupRows(f, lookup + "1").empty() && AllLookupRows(f, lookup + "2") == expected);
+    // Cancel at the commit decision after staging both the frames and indexes.
+    StatementControl control(StatementControl::Clock::now(), 0U);
+    assert(control.Start());
+    {
+        const ScopedStatementControl active(&control);
+        bool decided = false;
+        const ScopedDecisionHook stop([&] { assert(control.RequestStop(StatementStopReason::kCancelled)); }, decided);
+        Error(f.Run("DELETE AREA -1 0 TO 0 0 FROM t RETURNING *"), "CANCELLED", "applied=false");
+        assert(!decided);
+    }
+    assert(control.Complete() == StatementStopReason::kCancelled);
+    assert(AllLookupRows(f, lookup + "2") == expected);
+    f.Ok("DELETE AREA AROUND 0 0 RADIUS 1 FROM t WHERE v=2");
+    assert(AllLookupRows(f, lookup + "2").empty());
 }
 
 void TestIndexedLookupWithSeededConcurrentWriters() {
@@ -912,6 +959,7 @@ int main() {
     TestMaxPrefixCursor();
     TestLookupScanAdmission();
     TestLookupTransactionIndexAndScan();
+    TestIndexedGroupSnapshot();
     TestIndexedLookupWithSeededConcurrentWriters();
     TestLookupTypedKeys();
     TestLookupResponseBound();

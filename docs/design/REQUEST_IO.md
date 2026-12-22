@@ -12,7 +12,7 @@ It decodes one point at a time with the existing point-read paths and reserves m
 The store still takes its ordinary read lock for each point. A shared snapshot requires a transaction.
 
 Outside a transaction, SET CHUNK BLOCKS edits a private copy under the chunk's exclusive lock.
-An unconditional batch uses the ordinary single-frame write path. A conditional batch also establishes a rollback boundary and logs the full fixed payload and presence spans.
+An unconditional batch uses the ordinary single-frame write path. A conditional batch first syncs the chunk's earlier writes and logs the full fixed payload and presence spans.
 The edit list avoids a chunk-form round trip while retaining the cost of copying the chunk's state.
 Inside a transaction, the fixed-state size is checked before loading the chunk and the resulting staged state is checked before publication.
 Point-list read-set additions, staged edits, and a staged message become visible to the transaction at the statement decision.

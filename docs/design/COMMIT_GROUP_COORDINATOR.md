@@ -1,8 +1,7 @@
 # Commit group coordinator
 
 This note covers the first slice of [#136](https://github.com/chunkdb/chunkdb/issues/136) on top of [artifact I/O](COMMIT_OWNER_ARTIFACT_IO.md) and the [recovery owner](COMMIT_GROUP_RECOVERY.md).
-Commit groups stay inactive: creation and `ENABLE FEATURE` install only the generation-one INACTIVE root through the [bootstrap](COMMIT_OWNER_BOOTSTRAP.md), no server or tool path constructs the coordinator, and no path writes a canonical ACTIVE or PENDING root.
-Write, replay and checkpoint paths do not call it.
+Creation and `ENABLE FEATURE` install the generation-one INACTIVE root through the [bootstrap](COMMIT_OWNER_BOOTSTRAP.md). The retained journal coordinator described below stays inactive. Live cross-table COMMIT uses a [synced directory slot](../storage-format/transaction-intents.md#cross-table-decisions) and retires every group before releasing its leases.
 
 ## Ownership
 

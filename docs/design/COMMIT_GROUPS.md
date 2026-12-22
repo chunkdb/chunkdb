@@ -1,7 +1,7 @@
 # Commit groups
 
 This planned contract covers [#136](https://github.com/chunkdb/chunkdb/issues/136) and builds on the [chunk model](CHUNK_MODEL.md).
-Grouped writes are not active in this build: the `commit_groups` feature is registered and new directories and tables carry it, but every owner stays INACTIVE and no write path creates a group; the current guarantees are in [Durability](../DURABILITY_CONTRACT.md).
+Cross-table COMMIT uses the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions) with a checked counter, group decision and GROUP WAL frames. The remaining design below describes a retained journal, including relaxed groups and standalone stores. Its owner stays INACTIVE. [Area writes and SET CHUNKS](../durability/transaction-inputs.md) commit one table through its transaction intent. See [Durability](../DURABILITY_CONTRACT.md) for current guarantees.
 The pure checked encodings are specified in [Commit group records](COMMIT_GROUP_FORMAT.md).
 Recovery, checkpoint and restore ownership are specified in [Group recovery](COMMIT_GROUP_RECOVERY.md).
 The inactive owner bootstrap and handover check of this build are described in [Group coordinator](COMMIT_GROUP_COORDINATOR.md).
@@ -13,7 +13,8 @@ Once groups are activated, new directory and table defaults enable it, and exist
 The existing activation decision covers both the directory and every table owner, so an older writer cannot accept only part of the new ownership.
 A data directory owns one group journal and one checked counter for externally visible transaction IDs.
 Standalone stores use the same coordinator with their store root as the directory scope.
-The coordinator is created lazily and unconditional single-chunk writes without IDs or tags perform no journal or directory coordination.
+The coordinator is created lazily and single-chunk writes without IDs or tags perform no journal or directory coordination.
+A conditional single-chunk write is a group with one member whose [WAL frame is its decision](PERSISTENCE.md#conditional-chunk-writes), so it carries no GROUP metadata and writes no journal record.
 
 Each group has an independent random internal identity, an exact member count and a member ordinal on each WAL frame.
 The GROUP WAL TLV body is exactly 32 bytes: 16 raw identity bytes, a little-endian unsigned 64-bit member count and a little-endian unsigned 64-bit ordinal.
@@ -97,7 +98,7 @@ A checksum-valid record with an invalid identity or structure, any failure at or
 The journal scanner in this build also refuses any seal record and any receipt without an earlier matching decision; seal placement is not decided yet.
 
 A checkpoint makes the decisions of all groups it includes durable before publishing its image.
-Every grouped write path, including a one-member conditional group and a transaction group, makes its rollback boundary durable as the ordinary rollback boundary does before its first grouped frame, and so sets the barrier durability floor: from then on no checkpoint replaces a synced WAL with an unsynced image.
+Every grouped write path, including a transaction group, makes its rollback boundary durable as the ordinary rollback boundary does before its first grouped frame, and so sets the barrier durability floor: from then on no checkpoint replaces a synced WAL with an unsynced image.
 Checked image and tombstone provenance identifies a covered group member after its WAL frame is retired.
 Only durable published coverage can replace a frame during group admission.
 Live journal records can retire after all members have published coverage.
@@ -125,8 +126,9 @@ DROP, SWAP, RENAME and restore admission wait for open groups touching their tab
 They settle durability dependencies and publish lifecycle changes before releasing admission.
 An old transaction's later statement or commit detects the changed identity instead of applying to a replacement table.
 A multi-table backup pins a single directory group boundary and includes its admitted decisions and referenced seals.
-Subset restore checks the backup's current and retained group membership against the selected epochs.
+Subset restore checks the backup's current and retained group membership against the selected epochs. A backup cut includes whole groups, so a whole restore needs no check.
 Without `--allow-split` it refuses an incomplete membership set; with that flag it reports the affected visible transaction IDs.
+The synced cross-table slot keeps no seals: the membership is the TXN TLV of the frames a table's WAL still holds, and a group that checkpoints absorbed into images is not found. Only other tables of the backup count as missing members. A one-table commit that uses the slot for its request ID has no TXN TLV and cannot be split by tables.
 
 ## Block deltas
 
@@ -151,7 +153,10 @@ An explicit LIMIT selects a page reply, and AFTER resumes that page in coordinat
 Pages bound both visited requested cells and encoded reply bytes, and one chunk that cannot fit produces an error rather than an empty advancing loop.
 Paging does not imply an unchanged snapshot across independent requests.
 
-An ID is at most 64 bytes and is scoped to the authenticated user.
+[Request IDs](../protocol/request-ids.md) are implemented on the synced transaction slot, without the retained journal: the slot's decision carries the request binding, and a [checked inventory](../storage-format/request-ids.md) takes the result before the decision retires.
+Every commit with an ID is a synced group, also in relaxed mode and for one table, so no ID depends on WAL frames, their checkpoints or their archives, and no start has to search WALs for IDs.
+In exchange such commits serialize in their directory. The rules below that mention seals, a replay cursor, relaxed incarnations or durable retirement cuts belong to the retained journal. Without it, a record that left memory by age or bytes can be admitted again after a restart if it still fits both bounds, and a newer record of the same key always replaces it.
+An ID is at most 64 bytes and is scoped to the authenticated user. The implementation refuses an empty ID, and commits an unchanged write with a frame so that its result names a revision.
 Its fingerprint binds the command text, length-framed parameter bytes and effective tag, so a different payload cannot reuse a known ID.
 The fingerprint hashes a fixed domain followed by ordered statement records containing little-endian unsigned 64-bit text length, exact text bytes and parameter count.
 Each parameter binds a NULL-or-present marker, followed only for present values by its length and exact bytes, so NULL differs from present empty bytes.

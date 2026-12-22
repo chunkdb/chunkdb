@@ -1018,6 +1018,7 @@ std::shared_ptr<const FeedEntry> SlotWatch::ProjectArchiveChange(const FeedArchi
     selected->messages = entry->messages;
     selected->message_chunk = entry->message_chunk;
     selected->tag = entry->tag;
+    selected->txn = entry->txn;
     if (options_.chunks) {
         selected->chunk_forms_complete = true;
         std::copy_if(entry->chunk_forms.begin(), entry->chunk_forms.end(), std::back_inserter(selected->chunk_forms), keep);

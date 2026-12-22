@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <random>
@@ -955,7 +956,8 @@ void ChunkStore::SetBlockInStateByIndex(ChunkState& state, std::int64_t x, std::
 
 template <typename Assignment>
 void ChunkStore::SetBlockInStateAtIndex(ChunkState& state, std::size_t block_index,
-    const std::vector<Assignment>& values, const std::optional<ChunkCoord>& coord) const {
+    const std::vector<Assignment>& values, const std::optional<ChunkCoord>& coord,
+    std::vector<VarChange>* deferred) const {
     auto& write = PrepareSetBlockWrite(values, block_index);
     if (!BlockPresent(state.presence_bitmap, block_index)) {
         AddNewBlockColumns(write, block_index);
@@ -995,13 +997,13 @@ void ChunkStore::SetBlockInStateAtIndex(ChunkState& state, std::size_t block_ind
         }
         restore();
     }
-    ApplyBlockWriteToState(state, block_index, write, true);
+    ApplyBlockWriteToState(state, block_index, write, true, deferred);
 }
 
 void ChunkStore::SetTxnBlockInState(ChunkState& state, const ChunkCoord& coord, std::size_t block_index,
-    const std::vector<ColumnAssignment>& values) const {
+    const std::vector<ColumnAssignment>& values, std::vector<VarChange>* deferred) const {
     SetBlockInStateAtIndex(state, block_index, values,
-        geometry_.checks() != nullptr ? std::optional(coord) : std::nullopt);
+        geometry_.checks() != nullptr ? std::optional(coord) : std::nullopt, deferred);
 }
 
 void ChunkStore::WriteEditsToPayload(std::vector<std::uint8_t>& payload, std::size_t block_index, const BlockWrite& write) {
@@ -1037,21 +1039,23 @@ void ChunkStore::UnsetBlockInState3D(ChunkState& state, std::int64_t x, std::int
     UnsetBlockInStateAtIndex(state, geometry_.LocalBlockIndex(local[0], local[1], local[2]));
 }
 
-void ChunkStore::UnsetBlockInStateAtIndex(ChunkState& state, std::size_t block_index) const {
+void ChunkStore::UnsetBlockInStateAtIndex(ChunkState& state, std::size_t block_index,
+    std::vector<VarChange>* deferred) const {
     if (geometry_.layout().bit_string_blocks()) {
         BitCodec::WriteBits(
             state.payload, block_index * geometry_.config().block_bits, std::string(geometry_.config().block_bits, '0'));
         SetBlockPresent(&state.presence_bitmap, block_index, false);
         return;
     }
-    ApplyBlockWriteToState(state, block_index, PrepareUnsetBlockWrite(block_index), false);
+    ApplyBlockWriteToState(state, block_index, PrepareUnsetBlockWrite(block_index), false, deferred);
 }
 
 void ChunkStore::ApplyBlockWriteToState(
     ChunkState& state,
     std::size_t block_index,
     BlockWrite& write,
-    bool present) const {
+    bool present,
+    std::vector<VarChange>* deferred) const {
     // Checked against the copy's values before anything changes, as
     // WriteBlockColumnsLocked does against the chunk's.
     VarUpdate var_update;
@@ -1071,12 +1075,16 @@ void ChunkStore::ApplyBlockWriteToState(
     const auto& metadata = state.chunk_columns ? state.chunk_columns : geometry_.default_chunk_columns();
     if (present && !state.written && geometry_.chunk_columns_require_initialization())
         throw std::invalid_argument("a first write must supply the REQUIRED chunk columns");
-    RequireVarWrite(state.vars, var_update, metadata ? metadata->variable_bytes : 0U,
-        state.written && metadata ? metadata->variable_bytes : 0U);
+    if (deferred == nullptr)
+        RequireVarWrite(state.vars, var_update, metadata ? metadata->variable_bytes : 0U,
+            state.written && metadata ? metadata->variable_bytes : 0U);
+    else
+        deferred->insert(deferred->end(), std::make_move_iterator(var_update.changes.begin()),
+            std::make_move_iterator(var_update.changes.end()));
 
     WriteEditsToPayload(state.payload, block_index, write);
     SetBlockPresent(&state.presence_bitmap, block_index, present);
-    if (!var_update.changes.empty()) {
+    if (deferred == nullptr && !var_update.changes.empty()) {
         if (detail::ChunkVarsStorageAccess::Policy(state.vars).get()) {
             // A promoted transaction edits a charged private draft. Remove
             // the old entries first so replacements grow from the final cut.
@@ -2005,6 +2013,31 @@ std::vector<ColumnValue> DecodeBlockSlots(const ChunkLayout& layout, std::span<c
         values[index] = DecodeColumnValue(column, bytes.data());
     }
     return values;
+}
+
+bool ChunkStore::DecideBlockInState(ChunkState& state, std::int64_t x, std::int64_t y, std::int64_t z, bool remove,
+    std::span<const std::size_t> block_slots, bool read_chunk_columns, std::uint64_t commit_time_ms,
+    BlockWriteDecision decide) const {
+    const bool deep = geometry_.dims() == 3U;
+    const auto block_index = (deep ? geometry_.BlockToChunkAndIndex(x, y, z) : geometry_.BlockToChunkAndIndex(x, y)).second;
+    std::optional<std::vector<ColumnValue>> values;
+    if (BlockPresent(state.presence_bitmap, block_index))
+        values = DecodeBlockSlots(geometry_.layout(), state.payload, state.vars, block_index, block_slots);
+    std::vector<ColumnValue> chunk_columns;
+    if (read_chunk_columns) chunk_columns = ChunkColumnValues(state.chunk_columns.get());
+    std::vector<ColumnAssignment> assignments;
+    const BlockWriteView view{.values = values ? &*values : nullptr, .chunk_columns = chunk_columns,
+        .version = ReportedVersion(state.version), .commit_time_ms = commit_time_ms, .written = state.written};
+    if (!decide(view, assignments)) return false;
+    if (remove) {
+        if (deep) UnsetBlockInState3D(state, x, y, z);
+        else UnsetBlockInState(state, x, y);
+    } else if (deep) {
+        SetBlockInState3D(state, x, y, z, assignments);
+    } else {
+        SetBlockInState(state, x, y, assignments);
+    }
+    return true;
 }
 
 ChunkMutationResult ChunkStore::WriteBlockDecided(std::int64_t x, std::int64_t y, std::int64_t z, bool remove,

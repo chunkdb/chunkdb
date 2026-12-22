@@ -551,16 +551,18 @@ void TestProjectionCredit() {
     constexpr auto budget = 384U * 1024U * 1024U;
     Fixture f(chunkdb::QueryLimits{.max_area_response_bytes = budget});
     ExpectReply(f.Run("CREATE TABLE wide (n u8, v bytes(16777216) NULL) CHUNK 2 x 2"), "+OK\r\n");
-    std::string statement = "SET BLOCK 0 0 IN wide n=1 RETURNING NEW v";
-    for (std::size_t i = 1U; i < 24U; ++i) statement += ",v";
-    std::size_t requested = 0U;
-    const std::function<void(std::size_t)> refuse = [&](std::size_t bytes) {
-        requested = bytes;
-        throw chunkdb::ReplyAdmissionError("reply capture budget is full");
-    };
-    ExpectError(f.engine->Execute(f.session, statement + "\r\n", {}, nullptr, &refuse), "BUSY reason=reply_budget");
-    assert(requested >= budget);
-    ExpectReply(f.Run("GET BLOCK 0 0 FROM wide"), "_\r\n");
+    for (std::string statement : {"SET BLOCK 0 0 IN wide n=1 RETURNING NEW v",
+             "SET AREA 0 0 TO 0 0 IN wide n=1 WHERE NOT EXISTS RETURNING NEW v"}) {
+        for (std::size_t i = 1U; i < 24U; ++i) statement += ",v";
+        std::size_t requested = 0U;
+        const std::function<void(std::size_t)> refuse = [&](std::size_t bytes) {
+            requested = bytes;
+            throw chunkdb::ReplyAdmissionError("reply capture budget is full");
+        };
+        ExpectError(f.engine->Execute(f.session, statement + "\r\n", {}, nullptr, &refuse), "BUSY reason=reply_budget");
+        assert(requested >= budget);
+        ExpectReply(f.Run("GET BLOCK 0 0 FROM wide"), "_\r\n");
+    }
 }
 
 }  // namespace
