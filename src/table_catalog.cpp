@@ -1609,7 +1609,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         config_.access_mode = AccessMode::kReadOnly;
     }
     CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, config_.wal_archive.enabled());
-    RecoverMigrations(config_.data_dir, config_.access_mode);
+    const auto migrations_at_open = RecoverMigrations(config_.data_dir, config_.access_mode);
     if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
@@ -1674,6 +1674,10 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         RequireNoPendingTableSwap(config_.data_dir);
         if (ReadTablePublicationGeneration(config_.data_dir) != publication_generation)
             throw std::runtime_error("table directory publication changed during read-only startup");
+        // A whole migration can start and finish between the two pending
+        // checks. Its append-only ledger detects a mixed table inventory.
+        if (Migrations().size() != migrations_at_open)
+            throw std::runtime_error("migration ledger changed during read-only startup");
         if (const auto live = ReadDataDirManifest(config_.data_dir);
             live && (live->features.incompat & kFeatureQuorumFailover) != 0U)
             throw std::runtime_error("managed replication requires the exclusive writer lock");
@@ -2763,7 +2767,7 @@ void TableCatalog::DiscardGrantJournal(GrantJournal& prepared) noexcept {
     try {
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CATALOG_JOURNAL_DISCARD_FAIL_ONCE"))
             throw std::runtime_error("injected failure removing a grant journal");
-        DiscardCatalogOperation(config_.data_dir);
+        DiscardMigrationJournal(config_.data_dir);
     } catch (const std::exception& error) {
         // A journal left behind would be taken for the next decision: the
         // catalog refuses statements until the restart that removes it.

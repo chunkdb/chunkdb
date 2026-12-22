@@ -135,6 +135,22 @@ void UnitListing(bool tls) {
     assert(limited.Command("SHOW MIGRATIONS") == empty);
     Result(admin->Command(Command("unit", unit)), "skipped");
     assert(admin->Command("SHOW MIGRATIONS") == listed);
+    admin->Ok("CREATE TABLE other (n u8) CHUNK 4 x 4");
+    admin->Ok("GRANT ADMIN ON other TO limited");
+    constexpr std::string_view first = "ALTER TABLE other ADD COLUMN side u8 NULL";
+    constexpr std::string_view second = "ALTER TABLE realm ADD COLUMN side u8 NULL";
+    const auto both = std::string(first) + "; " + std::string(second);
+    Error(limited.Command(Command("both", both)), "PERMISSION_DENIED");
+    assert(Field(admin->Command("DESCRIBE other"), "columns").items.size() == 1U);
+    Result(admin->Command(Command("both", both)), "applied");
+    const auto all = admin->Command("SHOW MIGRATIONS");
+    assert(all.items.size() == 2U);
+    Record(all.items.back(), "both", "admin", both, {first, second});
+    assert(limited.Command("SHOW MIGRATIONS") == empty);
+    Error(limited.Command(Command("both", first)), "PERMISSION_DENIED");
+    admin->Ok("GRANT ADMIN ON realm TO limited");
+    assert(limited.Command("SHOW MIGRATIONS") == all);
+    Result(limited.Command(Command("both", both)), "skipped");
 }
 void RightsAndTransactions(bool tls) {
     Harness harness(tls, true);

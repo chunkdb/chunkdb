@@ -6,6 +6,7 @@
 #include "catalog_revision.hpp"
 #include "checkpoint.hpp"
 #include "durability_io.hpp"
+#include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "users.hpp"
 
@@ -27,7 +28,7 @@ void ApplyFile(const std::filesystem::path& root, const MigrationFileChange& fil
 
 }  // namespace
 
-void DiscardCatalogOperation(const std::filesystem::path& root) {
+void DiscardMigrationJournal(const std::filesystem::path& root) {
     std::error_code ec;
     std::filesystem::remove(root / kMigrationPendingFileName, ec);
     if (ec) throw std::runtime_error("cannot remove " + (root / kMigrationPendingFileName).string() + ": " + ec.message());
@@ -70,7 +71,10 @@ void ApplyValidatedJournal(const std::filesystem::path& root, const MigrationJou
         SyncDirectoryPath(root / "tables");
         SyncDirectoryPath(operation_parent);
     }
-    for (std::size_t i = first; i < journal.files.size(); ++i) ApplyFile(root, journal.files[i], i);
+    // Version 3 already published the ledger as the decision. Redo only
+    // member metadata, even on a second crash during recovery.
+    const auto end = journal.files.size() - (journal.cross_table() ? 1U : 0U);
+    for (std::size_t i = first; i < end; ++i) ApplyFile(root, journal.files[i], i);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_PENDING_REMOVE_ONCE");
     if (!std::filesystem::remove(root / kMigrationPendingFileName))
         throw std::runtime_error("migration decision disappeared before completion");
@@ -81,18 +85,51 @@ void ApplyValidatedJournal(const std::filesystem::path& root, const MigrationJou
 }  // namespace
 
 void CompleteMigrationJournal(const std::filesystem::path& root, const MigrationJournal& journal) {
-    ValidateMigrationJournal(root, journal);
+    if (ValidateMigrationJournal(root, journal) == MigrationJournalState::kPrepared)
+        throw std::logic_error("cannot complete a migration without its ledger decision");
     ApplyValidatedJournal(root, journal);
 }
 
-void RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode) {
-    (void)ReadMigrationRecords(root);
+// The commit boundary for a prepared unit. The current backend publishes
+// exact per-table metadata images, all governed by the same decision.
+void CommitMigrationUnit(const std::filesystem::path& root, const MigrationJournal& journal,
+                         bool& recovery_required, const std::function<void()>& after_decision) {
+    const auto state = ValidateMigrationJournal(root, journal);
+    if (journal.cross_table()) {
+        if (state != MigrationJournalState::kPrepared) throw std::logic_error("migration ledger already advanced");
+        bool ledger_published = false;
+        try {
+            WriteMigrationJournal(root, journal, &recovery_required);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE");
+            AtomicWrite(root / kMigrationsFileName, journal.files.back().after, true, true, &ledger_published,
+                "CHUNKDB_FAILPOINT_MIGRATION_DECISION_SYNC_FAIL_ONCE", false, EnterStatementDecision,
+                "CHUNKDB_FAILPOINT_CRASH_MIGRATION_LEDGER_AFTER_RENAME_ONCE");
+        } catch (const std::exception&) {
+            if (recovery_required && !ledger_published) {
+                // A failed discard must leave the catalog fenced and its
+                // staging intact until the writer resolves the preparation.
+                DiscardMigrationJournal(root);
+                recovery_required = false;
+            }
+            throw;
+        }
+    } else {
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_MIGRATION_BEFORE_DECISION_ONCE");
+        WriteMigrationJournal(root, journal, &recovery_required);
+    }
+    after_decision();
+    CompleteMigrationJournal(root, journal);
+}
+
+std::size_t RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode) {
+    const auto observed = ReadMigrationRecords(root).size();
     if (const auto journal = ReadMigrationJournal(root)) {
-        ValidateMigrationJournal(root, *journal);
+        const auto state = ValidateMigrationJournal(root, *journal);
         if (access_mode == AccessMode::kReadOnly)
             throw std::runtime_error(
                 std::string("the data directory needs recovery: a ") +
-                (journal->catalog_operation ? "DROP TABLE or RENAME TO" : "decided migration") +
+                (journal->catalog_operation ? "DROP TABLE or RENAME TO" :
+                    state == MigrationJournalState::kPrepared ? "prepared migration" : "decided migration") +
                 " has not finished; a running writer may "
                 "be finishing it, so try again, and with no writer running open it read-write once to recover it");
         if (journal->catalog_operation) {
@@ -101,15 +138,17 @@ void RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode
             // revision before resolving or removing the journal.
             MarkCatalogRevision(root);
         } else {
-            // A restart can see the decision rename before its directory
-            // sync. Persist it before any participant can become durable.
+            // A restart can see the journal rename, or the ledger rename that
+            // decides a unit of several tables, before its directory sync.
+            // Persist them before any participant can become durable.
             SyncFilePath(root / kMigrationPendingFileName);
             SyncDirectoryPath(root);
         }
         // A catalog operation whose directory move did not happen changed
         // nothing: its table keeps its name and grants.
-        if (journal->catalog_operation && !CatalogOperationMoved(root, *journal)) {
-            DiscardCatalogOperation(root);
+        if (state == MigrationJournalState::kPrepared ||
+            (journal->catalog_operation && !CatalogOperationMoved(root, *journal))) {
+            DiscardMigrationJournal(root);
         } else {
             if (journal->catalog_operation) {
                 // A process restart can see a move that was never synced.
@@ -125,6 +164,7 @@ void RecoverMigrations(const std::filesystem::path& root, AccessMode access_mode
         CleanupAtomicTmpArtifacts(root / kMigrationPendingFileName);
         CleanupAtomicTmpArtifacts(root / kMigrationsFileName);
     }
+    return observed;
 }
 
 }  // namespace chunkdb

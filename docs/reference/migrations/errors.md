@@ -2,9 +2,10 @@
 
 | Error | When | What to do |
 | --- | --- | --- |
-| INTERNAL | SHOW MIGRATIONS requires migration recovery. | Restart the writer. |
+| INTERNAL | SHOW MIGRATIONS requires migration recovery. | Restart the writer. On a server started with `--read-only`, retry first: a running writer may be finishing a migration. |
 | INTERNAL | The inner statement names a fenced table. | Run [RECOVER TABLE](../tables/recovery.md), then retry the same name and text. |
-| INVALID_ARGUMENT | The steps name different tables or grant targets, include DROP TABLE, put CREATE TABLE, ADD CHECK, DROP NULL or a narrowing ALTER COLUMN ... TYPE without USING after the first step, or change slots of a table the same migration creates. | Give those steps migrations of their own. |
+| INVALID_ARGUMENT | A grant names a table outside the unit, or grant-only steps name different targets. | Name a table used by a table or slot step, or put grants for each target in a separate migration. |
+| INVALID_ARGUMENT | Several steps include DROP TABLE, put CREATE TABLE, ADD CHECK, DROP NULL or a narrowing ALTER COLUMN ... TYPE without USING after the first step, or change slots of a table the same migration creates. | Give those steps migrations of their own. |
 | INVALID_ARGUMENT | You run MIGRATE inside a transaction. | End the transaction first. |
 | INVALID_ARGUMENT | You run MIGRATE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | MIGRATION_MISMATCH | A recorded name has different statement text. | Use a new name for the new change. |

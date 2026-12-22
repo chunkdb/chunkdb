@@ -11,6 +11,7 @@
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
+#include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "directory_alias_test_utils.hpp"
@@ -435,6 +436,101 @@ void CompletionPreflight() {
     assert(LoadFile(fixture.root / kMigrationPendingFileName) == pending);
 }
 
+void CrossTableDecision() {
+    Fixture fixture;
+    const auto first_path = fixture.root / "tables/default/table.manifest";
+    const auto second_path = fixture.root / "tables/other/table.manifest";
+    const auto ledger = fixture.root / kMigrationsFileName;
+    const auto pending = fixture.root / kMigrationPendingFileName;
+    auto second = fixture.table;
+    second.store_id = NewStoreId();
+    const auto before = SerializeStoreManifest(second);
+    second.options = ParseStoreManifest(fixture.after).options;
+    const auto after = SerializeStoreManifest(second);
+    Save(second_path, before);
+    auto journal = fixture.Journal();
+    journal.additional_tables.emplace("other", second.store_id);
+    journal.record.statement += "; ALTER TABLE other SET checkpoint_updates = 512";
+    journal.files.insert(journal.files.begin() + 1, MigrationFileChange{"tables/other/table.manifest", before, after});
+    const MigrationRecord prior{"prior", 42U, "", "CREATE TABLE other (v u8) CHUNK 2 x 2"};
+    const auto old_ledger = EncodeMigrationRecords(fixture.data_id, {prior});
+    const auto new_ledger = EncodeMigrationRecords(fixture.data_id, {prior, journal.record});
+    journal.files.back().before = old_ledger;
+    journal.files.back().after = new_ledger;
+    Save(ledger, old_ledger);
+    const auto encoded = EncodeMigrationJournal(journal);
+    assert(ReadLe16(encoded, 4U) == 3U && EncodeMigrationJournal(DecodeMigrationJournal(encoded)) == encoded);
+    auto bad = journal;
+    bad.additional_tables.clear();
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.additional_tables.at("other") = journal.table_id;
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.additional_tables.emplace("unrelated", NewStoreId());
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.files.erase(bad.files.begin() + 1);
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.files[1].after = fixture.after;
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+    bad = journal; bad.files.back().after = EncodeMigrationRecords(fixture.data_id, {journal.record});
+    Reject([&] { (void)EncodeMigrationJournal(bad); });
+
+    // Cancellation at the ledger rename still discards a synced preparation.
+    {
+        StatementControl control(StatementControl::Clock::now(), 0U);
+        assert(control.Start());
+        const ScopedStatementControl active(&control);
+        bool entered = false, recovery_required = false, cancelled = false;
+        const ScopedDecisionHook stop([&] {
+            assert(LoadFile(pending) == encoded && LoadFile(ledger) == old_ledger);
+            assert(control.RequestStop(StatementStopReason::kCancelled));
+        }, entered);
+        try { CommitMigrationUnit(fixture.root, journal, recovery_required, [] { assert(false); }); }
+        catch (const StatementStoppedError&) { cancelled = true; }
+        assert(cancelled && !entered && !recovery_required && !ReadMigrationJournal(fixture.root));
+        assert(LoadFile(ledger) == old_ledger && LoadFile(first_path) == fixture.before && LoadFile(second_path) == before);
+    }
+    // If the preparation cannot be removed, the caller must keep its fence.
+    {
+        bool entered = false, recovery_required = false, failed = false;
+        const ScopedDecisionHook stop([&] {
+            std::filesystem::remove(pending);
+            Save(pending / "entry", encoded); // A directory with an entry refuses removal.
+            throw std::runtime_error("stopped before the ledger rename");
+        }, entered);
+        try { CommitMigrationUnit(fixture.root, journal, recovery_required, [] { assert(false); }); }
+        catch (const std::exception&) { failed = true; }
+        assert(failed && !entered && recovery_required && LoadFile(ledger) == old_ledger);
+        assert(LoadFile(first_path) == fixture.before && LoadFile(second_path) == before);
+        std::filesystem::remove_all(pending);
+    }
+    WriteMigrationJournal(fixture.root, journal);
+    assert(LoadFile(pending) == encoded);
+    assert(ValidateMigrationJournal(fixture.root, *ReadMigrationJournal(fixture.root)) == MigrationJournalState::kPrepared);
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadOnly); });
+    Reject([&] { CompleteMigrationJournal(fixture.root, journal); });
+    // A published member without its decision cannot be silently discarded.
+    Save(second_path, after);
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadWrite); });
+    assert(LoadFile(pending) == encoded && LoadFile(first_path) == fixture.before);
+    Save(second_path, before);
+    RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+    assert(!ReadMigrationJournal(fixture.root) && LoadFile(ledger) == old_ledger);
+    assert(LoadFile(first_path) == fixture.before && LoadFile(second_path) == before);
+
+    WriteMigrationJournal(fixture.root, journal);
+    Save(ledger, EncodeMigrationRecords(fixture.data_id, {journal.record}));
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadWrite); });
+    Save(ledger, new_ledger);
+    // A foreign last member must stop redo before even the first replacement.
+    Save(second_path, fixture.before);
+    Reject([&] { RecoverMigrations(fixture.root, AccessMode::kReadWrite); });
+    assert(LoadFile(pending) == encoded && LoadFile(first_path) == fixture.before && LoadFile(ledger) == new_ledger);
+    Save(second_path, before);
+    RecoverMigrations(fixture.root, AccessMode::kReadWrite);
+    assert(!ReadMigrationJournal(fixture.root) && LoadFile(ledger) == new_ledger);
+    assert(LoadFile(first_path) == fixture.after && LoadFile(second_path) == after);
+}
+
 void DirectoryPublication() {
     Fixture fixture;
     MigrationJournal journal;
@@ -707,7 +803,7 @@ int main(int argc, char** argv) {
     RecordTextWithoutGrammar(); RecordTextUtf8();
     Records(); RecordDamage(); JournalAndVerification(); JournalDamage(); DiskIdentity(); CompletionPreflight(); DirectoryPublication(); PathAliases();
     JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions(); SlotImageRequiresPartitionsFeature();
-    CatalogOperationJournal();
+    CatalogOperationJournal(); CrossTableDecision();
     ParticipantPathsBeforeImages(); LargeUsersParticipant();
-    std::cout << "17 migration codec and verification groups passed\n";
+    std::cout << "18 migration codec and verification groups passed\n";
 }

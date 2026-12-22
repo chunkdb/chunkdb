@@ -313,6 +313,8 @@ void TestStatementEvents() {
     assert(e.Run(admin, "DROP USER bot") == "+OK\r\n");
     assert(e.Run(admin, "BACKUP TO 'backup-sentinel'").rfind("-", 0) != 0);
     assert(e.Run(admin, "MIGRATE 'add_note' ALTER TABLE t ADD COLUMN note text(4) NULL").rfind("-", 0) != 0);
+    assert(e.Run(admin, "MIGRATE 'both' CREATE TABLE other (n u8) CHUNK 2 x 2; ALTER TABLE t ADD COLUMN side u8 NULL; "
+                        "ALTER TABLE other ADD COLUMN side u8 NULL") == "+applied\r\n");
     assert(e.Run(admin, "DROP TABLE t") == "+OK\r\n");
     assert(e.Run(admin, "DROP TABLE missing").rfind("-ERR NO_TABLE", 0) == 0);
     // The engine here has no TLS listener, so the reload is refused and audited as such.
@@ -338,11 +340,12 @@ void TestStatementEvents() {
     statement({"\"event\":\"drop_user\"", "\"target_user\":\"bot\""});
     statement({"\"event\":\"backup\"", "\"ok\":true"});
     statement({"\"event\":\"migrate\"", "\"table\":\"t\"", "\"migration\":\"add_note\""});
+    statement({"\"event\":\"migrate\"", "\"table\":\"other,t\"", "\"migration\":\"both\"", "\"ok\":true"});
     statement({"\"event\":\"drop_table\"", "\"table\":\"t\"", "\"ok\":true"});
     statement({"\"event\":\"drop_table\"", "\"table\":\"missing\"", "\"ok\":false", "\"error_code\":\"NO_TABLE\""});
     statement({"\"event\":\"reload_tls\"", "\"ok\":false", "\"error_code\":\"INVALID_ARGUMENT\""});
-    // One login and the sixteen statements above, nothing else.
-    assert(lines.size() == 17U);
+    // One login and the audited statements above, nothing else.
+    assert(lines.size() == 18U);
 
     // No password, verifier, value or parameter reaches the file.
     const auto text = ReadAll(e.audit_path);

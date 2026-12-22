@@ -125,7 +125,7 @@ These events are recorded:
 | `reload_tls` | RELOAD TLS. |
 | `enable_feature` | ENABLE FEATURE. |
 | `replication_hello` | REPLICATION HELLO peer admission. |
-| `migrate` | MIGRATE, with the table its statement names. |
+| `migrate` | MIGRATE, with each table its steps name, once and in statement order, as `a,b`. |
 | `create_slot`, `drop_slot` | Durable feed slot statements. |
 | `cancel`, `kill_connection` | CANCEL and KILL CONNECTION, with the connection they name. |
 
