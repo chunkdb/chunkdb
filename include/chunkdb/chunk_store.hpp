@@ -1530,8 +1530,9 @@ class ChunkStore {
     [[nodiscard]] std::optional<ArchiveSeal> SealForArchive(std::optional<ArchiveSeal> sampled);
     // Hard-links every archived segment and its base descriptor not staged
     // yet into `directory`, syncs it, then lets slot retention remove what is
-    // staged. Returns how many segments it staged.
-    std::size_t StageForArchive(const std::filesystem::path& directory);
+    // staged. Returns how many segments it staged. `before_links` runs once
+    // `directory` exists and before the first link of a new segment.
+    std::size_t StageForArchive(const std::filesystem::path& directory, const std::function<void()>& before_links);
 
     // What a WAL barrier still has to sync (see unsynced_files_).
     struct UnsyncedArtifacts {
@@ -1771,6 +1772,8 @@ class ChunkStore {
     // Chunk directories prepared for synced image writes by this store.
     std::mutex image_dir_cache_mutex_;
     std::unordered_set<std::string> image_dir_cache_;
+    // Set once a parent sync by this store confirmed .chunkdb.intents.
+    std::atomic<bool> intent_dir_prepared_{false};
 
     // Held while the store is open, unless the directory's owner holds it.
     std::unique_ptr<ProcessLock> process_lock_;
@@ -1912,6 +1915,10 @@ class ChunkStore {
     // Serializes concurrent WalBarrier callers so each caller's guarantee
     // covers everything acknowledged before its own call began.
     mutable std::mutex wal_barrier_mutex_;
+    // Under wal_barrier_mutex_. Until a full sync or a complete handover,
+    // the tracked paths cover only writes since this store opened, so the
+    // next explicit barrier syncs the whole data directory.
+    bool recovery_sweep_pending_ = false;
     // Boundaries hold a shared lock until their native sync result is known.
     // A barrier or slot pass takes it exclusively at its completion point.
     detail::CheckedSharedMutex wal_boundary_sync_mutex_ =
@@ -2313,6 +2320,7 @@ class ChunkStore {
     // An ordinary table taking a name needs room for a reservation above its name floor.
     static void RequireWritableNameFloor(std::uint64_t name_floor);
     void RecoverConditionalRollbackIntents(bool validate_only = false);
+    void EnsureIntentDirectoryPrepared(const std::filesystem::path& directory);
     // Creates the manifest of a new store, or confirms the existing one
     // still records the geometry this store opened with.
     [[nodiscard]] StoreManifest InitializeStoreManifest(const ProcessLock* bootstrap_owner, const StoreConfig& config);
@@ -2533,7 +2541,7 @@ class ChunkStore {
 
     void FlushAllPendingWalBatches() noexcept;
     // Closes the WAL append stream of every cached chunk (shutdown).
-    void CloseAllWalStreams() noexcept;
+    [[nodiscard]] bool CloseAllWalStreams() noexcept;
     [[nodiscard]] bool IsCheckpointDue(const std::shared_ptr<RegularChunk>& chunk) noexcept;
 
     // Shared tail of every ordinary (non-conditional) mutation. The caller

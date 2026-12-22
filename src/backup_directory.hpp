@@ -1,6 +1,9 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -8,9 +11,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <memory>
-#include <string_view>
-#include <system_error>
+#else
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace chunkdb::backup_detail {
@@ -108,35 +114,134 @@ class DirectoryEntries {
   private:
     std::shared_ptr<State> state_;
 };
+using OpenedDirectory = DirectoryEntries;
 #else
 using DirectoryEntries = std::filesystem::directory_iterator;
+
+struct DirectoryIdentity {
+    dev_t device;
+    ino_t inode;
+    bool operator==(const DirectoryIdentity&) const = default;
+};
+
+inline DirectoryIdentity IdentifyDirectory(int parent, const std::filesystem::path& name,
+    const std::filesystem::path& path) {
+    struct stat info{};
+    if (::fstatat(parent, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0)
+        throw std::filesystem::filesystem_error("cannot inspect backup directory", path,
+            std::error_code(errno, std::generic_category()));
+    if (!S_ISDIR(info.st_mode))
+        throw std::filesystem::filesystem_error("unsafe backup chunk directory", path,
+            std::make_error_code(std::errc::not_a_directory));
+    return {info.st_dev, info.st_ino};
+}
+
+// The range keeps the descriptor even when the directory is empty or its
+// iterator reaches the end. Links use this same descriptor after enumeration.
+class OpenedDirectory {
+    struct CloseDirectory { void operator()(DIR* dir) const noexcept { (void)::closedir(dir); } };
+    struct Entry {
+        std::filesystem::path name;
+        int parent = -1;
+        const std::filesystem::path& path() const noexcept { return name; }
+        std::filesystem::file_status symlink_status() const {
+            struct stat info{};
+            if (::fstatat(parent, name.filename().c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0)
+                throw std::filesystem::filesystem_error("cannot inspect backup entry", name,
+                    std::error_code(errno, std::generic_category()));
+            using Type = std::filesystem::file_type;
+            return std::filesystem::file_status(S_ISREG(info.st_mode) ? Type::regular :
+                S_ISDIR(info.st_mode) ? Type::directory : S_ISLNK(info.st_mode) ? Type::symlink : Type::unknown);
+        }
+        bool is_directory() const { return std::filesystem::is_directory(symlink_status()); }
+        bool is_regular_file() const { return std::filesystem::is_regular_file(symlink_status()); }
+    };
+  public:
+    OpenedDirectory() = default;
+    OpenedDirectory(const std::filesystem::path& root, bool no_follow, int parent = AT_FDCWD)
+        : root_(root) {
+        const int fd = ::openat(parent, parent == AT_FDCWD ? root.c_str() : root.filename().c_str(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | (no_follow ? O_NOFOLLOW : 0));
+        if (fd < 0) throw std::filesystem::filesystem_error("cannot open backup directory", root,
+            std::error_code(errno, std::generic_category()));
+        auto* dir = ::fdopendir(fd);
+        if (!dir) {
+            const auto error = errno;
+            ::close(fd);
+            throw std::filesystem::filesystem_error("cannot list backup directory", root,
+                std::error_code(error, std::generic_category()));
+        }
+        directory_.reset(dir, CloseDirectory{});
+        ++*this;
+    }
+    int fd() const { return dirfd(directory_.get()); }
+    bool HasChild(const std::filesystem::path& path) const {
+        struct stat info{};
+        if (::fstatat(fd(), path.filename().c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) return true;
+        if (errno == ENOENT) return false;
+        throw std::filesystem::filesystem_error("cannot inspect backup directory", path,
+            std::error_code(errno, std::generic_category()));
+    }
+    DirectoryIdentity identity() const { return IdentifyDirectory(fd(), ".", root_); }
+    void RequireBinding(int parent, const DirectoryIdentity& expected) const {
+        const auto& name = parent == AT_FDCWD ? root_ : root_.filename();
+        if (identity() != expected || IdentifyDirectory(parent, name, root_) != expected)
+            throw std::filesystem::filesystem_error("backup directory changed", root_,
+                std::make_error_code(std::errc::state_not_recoverable));
+    }
+    const Entry& operator*() const { return current_; }
+    OpenedDirectory& operator++() {
+        for (;;) {
+            errno = 0;
+            const auto* entry = ::readdir(directory_.get());
+            if (!entry) {
+                if (errno) throw std::filesystem::filesystem_error("cannot continue backup directory listing", root_,
+                    std::error_code(errno, std::generic_category()));
+                current_ = {};
+                return *this;
+            }
+            const std::string_view name(entry->d_name);
+            if (name != "." && name != "..") {
+                current_ = {root_ / name, fd()};
+                return *this;
+            }
+        }
+    }
+    bool operator==(const OpenedDirectory& other) const { return current_.name == other.current_.name; }
+    OpenedDirectory begin() const { return *this; }
+    OpenedDirectory end() const { return {}; }
+  private:
+    std::filesystem::path root_;
+    std::shared_ptr<DIR> directory_;
+    Entry current_;
+};
 #endif
 
-inline DirectoryEntries OpenDirectory(const std::filesystem::path& root, bool no_follow) {
-#ifdef _WIN32
-    return DirectoryEntries(root, no_follow);
-#else
-    (void)no_follow;
-    return DirectoryEntries(root);
-#endif
+inline OpenedDirectory OpenDirectory(const std::filesystem::path& root, bool no_follow) {
+    return OpenedDirectory(root, no_follow);
 }
 
 // Callers inspect each entry before recursion, and links are never followed.
 template <typename Visitor>
 void WalkDirectory(const std::filesystem::path& root, const Visitor& visit) {
     struct Frame {
-        explicit Frame(DirectoryEntries entries) : owner(entries), current(std::move(entries)) {}
-        DirectoryEntries owner, current;
+        explicit Frame(OpenedDirectory entries) : owner(entries), current(std::move(entries)) {}
+        OpenedDirectory owner, current;
     };
     std::vector<Frame> stack;
     stack.emplace_back(OpenDirectory(root, false));
     while (!stack.empty()) {
-        if (stack.back().current == DirectoryEntries{}) { stack.pop_back(); continue; }
+        if (stack.back().current == OpenedDirectory{}) { stack.pop_back(); continue; }
         const auto entry = *stack.back().current;
         visit(entry);
         ++stack.back().current;
-        if (std::filesystem::is_directory(entry.symlink_status()))
+        if (std::filesystem::is_directory(entry.symlink_status())) {
+#ifdef _WIN32
             stack.emplace_back(OpenDirectory(entry.path(), true));
+#else
+            stack.emplace_back(OpenedDirectory(entry.path(), true, stack.back().owner.fd()));
+#endif
+        }
     }
 }
 

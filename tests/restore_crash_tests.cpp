@@ -12,6 +12,7 @@
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
 #include "login_helpers.hpp"
+#include "process_lock.hpp"
 #include "txn_test_utils.hpp"
 #include "wal_archive.hpp"
 
@@ -110,6 +111,91 @@ void RestoreCrashes(const std::string& executable) {
         }
     }
 }
+void InterruptedStreamRestore(const std::string& executable) {
+    Fixture fixture;
+    const auto stream = fixture.root / "snapshot.ckstream";
+    const auto target = fixture.root / "stream-restore";
+    auto encoder = OpenBackupStream(fixture.backup, fixture.record, {}, {});
+    AtomicWriteStream(stream, [&](const AtomicFileSink& sink) {
+        for (;;) {
+            const auto fragment = encoder->Next();
+            sink(fragment.bytes);
+            if (fragment.last) break;
+        }
+    }, true, true);
+    assert(Child(executable, {"--restore-child", stream.string(), target.string(),
+        "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE"}) == 86);
+    std::filesystem::path scratch;
+    for (const auto& entry : std::filesystem::directory_iterator(fixture.root)) {
+        if (!entry.path().filename().string().starts_with(".chunkdb.backup-input.")) continue;
+        assert(scratch.empty());
+        scratch = entry.path();
+    }
+    assert(!scratch.empty());
+    const auto input = scratch / "input";
+    const auto owner = scratch / "owner";
+    const auto original = LoadFile(owner);
+    const auto marker = LoadFile(input / kBackupMarkerName);
+    RestoreBackup(stream, fixture.root / "other");
+    {
+        ProcessLock active(scratch);
+        Throws([&] { RestoreBackup(stream, target); });
+        assert(!std::filesystem::exists(target) && LoadFile(input / kBackupMarkerName) == marker);
+    }
+    Save(owner, {'x'});
+    Throws([&] { RestoreBackup(stream, target); });
+    assert(LoadFile(input / kBackupMarkerName) == marker);
+    Save(owner, original);
+    const auto moved = fixture.root / "moved";
+    std::filesystem::rename(input, moved);
+    Save(input / "sentinel", {'x'});
+    Throws([&] { RestoreBackup(stream, target); });
+    assert(LoadFile(input / "sentinel") == Bytes{'x'});
+    std::filesystem::rename(input, fixture.root / "foreign");
+    std::filesystem::rename(moved, input);
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_BACKUP_TEMPORARY_CLEANUP_OPEN_FAIL_ONCE", "1");
+        Throws([&] { RestoreBackup(stream, target); });
+        assert(LoadFile(scratch / "removing" / kBackupMarkerName) == marker);
+        assert(!std::filesystem::exists(target));
+    }
+    RestoreBackup(stream, target);
+    assert(!std::filesystem::exists(scratch) && Verify(target).errors == 0U);
+
+    // A crash after installation still leaves the full unpacked input.
+    // Reclaim it before refusing to overwrite the guarded destination.
+    const auto installed = fixture.root / "installed";
+    assert(Child(executable, {"--restore-child", stream.string(), installed.string(),
+        "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_RENAME_ONCE"}) == 86);
+    const auto manifest = LoadFile(DataDirManifestPath(installed));
+    Throws([&] { RestoreBackup(stream, installed); });
+    assert(LoadFile(DataDirManifestPath(installed)) == manifest);
+    assert(std::filesystem::exists(installed / kRestoreIncompleteName));
+    for (const auto& entry : std::filesystem::directory_iterator(fixture.root))
+        assert(!entry.path().filename().string().starts_with(".chunkdb.backup-input."));
+
+    // An interrupted installation has its own guard. Reclaim only the
+    // unpacked input and report the installation before reading a new stream.
+    const auto interrupted = fixture.root / "partial";
+    assert(Child(executable, {"--restore-child", stream.string(), interrupted.string(),
+        "CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_COPY_ONCE"}) == 86);
+    std::filesystem::path installation;
+    for (const auto& entry : std::filesystem::directory_iterator(fixture.root))
+        if (entry.path().filename().string().starts_with(".chunkdb.restore.")) installation = entry.path();
+    assert(!installation.empty());
+    const auto invalid = fixture.root / "invalid.ckstream";
+    Save(invalid, {'x'});
+    try {
+        RestoreBackup(invalid, interrupted);
+        assert(false && "expected interrupted installation to prevent extraction");
+    } catch (const std::runtime_error& error) {
+        assert(std::string(error.what()).find(installation.string()) != std::string::npos);
+    }
+    assert(std::filesystem::exists(installation / kRestoreIncompleteName));
+    for (const auto& entry : std::filesystem::directory_iterator(fixture.root))
+        assert(!entry.path().filename().string().starts_with(".chunkdb.backup-input."));
+}
+
 // Restore gives every coordinate log and then the inventory the new table
 // identity. A crash between them leaves only a refused temporary copy; the
 // backup stays intact, and a restore after removing that copy returns every
@@ -567,7 +653,7 @@ int main(int argc, char** argv) {
     if (argc == 4 && std::string_view(argv[1]) == "--backup-child") {
         auto record = ReadBackupRecord(argv[2]); txn_test::ScopedEnv point(argv[3], "1"); CompleteBackup(argv[2], record); return 3;
     }
-    RestoreCrashes(argv[0]); RestoreIndexCrashes(argv[0]); BackupCrashes(argv[0]); RestoreTool(argv[0]);
+    RestoreCrashes(argv[0]); InterruptedStreamRestore(argv[0]); RestoreIndexCrashes(argv[0]); BackupCrashes(argv[0]); RestoreTool(argv[0]);
     RestoreRevisionTool(argv[0]); RestoreTimeTool(argv[0]); LostPostForkMutation(argv[0]);
     std::cout << "backup/restore crash and tool cases passed\n";
 }

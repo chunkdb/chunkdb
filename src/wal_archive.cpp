@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <fstream>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -32,6 +31,7 @@
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 #include "users.hpp"
+#include "wal_replay.hpp"
 
 #ifdef _WIN32
 #include "backup_windows_path.hpp"
@@ -223,26 +223,20 @@ WalArchiveFile CopySynced(const std::filesystem::path& source, const std::filesy
     if (!input) throw std::runtime_error("cannot open WAL archive file: " + source.string());
     WalArchiveFile file{source.filename().string(), 0U, 0U};
     crypto::Sha256 digest;
-    {
-        std::ofstream output(target, std::ios::binary | std::ios::trunc);
-        if (!output) throw std::runtime_error("cannot create WAL archive file: " + target.string());
+    WriteAtomicTempFile(target, [&](const AtomicFileSink& sink) {
         std::array<char, 65536> buffer{};
         for (;;) {
             input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const auto count = input.gcount();
             if (count <= 0) break;
-            output.write(buffer.data(), count);
-            if (!output) throw std::runtime_error("cannot write WAL archive file: " + target.string());
+            sink({reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(count)});
             digest.Update(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
             file.crc32 = Crc32Extend(file.crc32, reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(count));
             file.size += static_cast<std::uint64_t>(count);
             if (!input) break;
         }
         if (input.bad()) throw std::runtime_error("cannot read WAL archive file: " + source.string());
-        output.close();
-        if (!output) throw std::runtime_error("cannot close WAL archive file: " + target.string());
-    }
-    SyncFilePath(target);
+    }, /*durable_sync=*/true, /*enable_generic_failpoints=*/false);
     file.digest = digest.Finish();
     return file;
 }
@@ -806,7 +800,7 @@ std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, 
         const auto chain = staging / kWalArchiveChainName;
         std::uint64_t certified = 0U;
         if (std::filesystem::exists(chain))
-            (void)ParseWalArchiveChain(LoadFile(chain), directory, &certified);
+            (void)ParseWalArchiveChain(LoadFile(chain, kTimedChainBytes), directory, &certified);
         if (value < certified) throw std::runtime_error("WAL archive time floor is below the published certificate");
         for (const auto& path : SortedEntries(staging / WalArchiveDirectoryDirName(directory))) {
             if (!ParseWalArchiveRecordName(path.filename().string())) continue;
@@ -850,8 +844,8 @@ void WalArchiver::Start() {
     const auto session = staging_ / kSessionName;
     bool upgrade_session = true;
     if (std::filesystem::exists(session)) {
-        const auto bytes = LoadFile(session);
         const auto legacy_size = chain_id_.size() + fingerprint.size() + 8U;
+        const auto bytes = LoadFile(session, legacy_size + kCoveredSessionTag.size());
         const bool marked = bytes.size() == legacy_size + kCoveredSessionTag.size() &&
             std::equal(kCoveredSessionTag.begin(), kCoveredSessionTag.end(), bytes.end() - 8);
         if ((!marked && bytes.size() != legacy_size) ||
@@ -915,7 +909,7 @@ void WalArchiver::Start() {
     }
     const auto chain = staging_ / std::string(kWalArchiveChainName);
     if (std::filesystem::exists(chain)) {
-        predecessor_ms_ = ParseWalArchiveChain(LoadFile(chain), directory_id_);
+        predecessor_ms_ = ParseWalArchiveChain(LoadFile(chain, kTimedChainBytes), directory_id_);
     }
     const auto last = staging_ / kLastRecordName;
     if (predecessor_ms_ != 0U && std::filesystem::exists(last)) {
@@ -998,7 +992,7 @@ std::uint64_t WalArchiver::BackupSeal(bool* time_certified) const {
     const auto chain = staging_ / kWalArchiveChainName;
     if (!std::filesystem::exists(chain)) return 0U;
     std::uint64_t floor = 0U;
-    const auto capture = ParseWalArchiveChain(LoadFile(chain), directory_id_, &floor);
+    const auto capture = ParseWalArchiveChain(LoadFile(chain, kTimedChainBytes), directory_id_, &floor);
     *time_certified = floor != 0U;
     return capture;
 }
@@ -1100,10 +1094,15 @@ void WalArchiver::FinishStagedRecords() {
         // An earlier attempt may have published the intent's name before
         // its directory sync failed. Make it durable before shipping it.
         SyncDirectoryPath(path.parent_path());
-        const auto dependency = [&](const std::string& relative, const std::string& filename) {
+        const auto dependency = [&](const std::string& relative, const std::string& filename,
+                                    const WalArchiveFile* expected = nullptr) {
             const auto local = staging_ / relative / filename;
-            if (std::filesystem::exists(local)) (void)Ship(local, relative, filename);
+            if (std::filesystem::exists(local)) (void)Ship(local, relative, filename, expected);
             else if (!destination_.empty()) (void)OpenBackupSourceFile(destination_ / relative / filename);
+            // Only cleanup of an already published seal can retire a staged
+            // segment when the command destination cannot be read back.
+            else if (expected && filename.ends_with(".wal") && record.captured_ms != predecessor_ms_)
+                throw std::runtime_error("missing staged WAL segment: " + local.string());
         };
         if (!record.users.empty()) {
             dependency(directory_name, record.users);
@@ -1125,7 +1124,7 @@ void WalArchiver::FinishStagedRecords() {
                         "table." + std::to_string(table.schema_version), ".manifest", kStoreManifestMaxSize);
             }
             for (const auto& file : table.files) {
-                dependency(relative, file.name);
+                dependency(relative, file.name, &file);
                 if (!destination_.empty()) (void)OpenWalArchiveInventoryFile(destination_ / relative, file);
             }
         }
@@ -1197,7 +1196,7 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
         }
         std::vector<std::uint8_t> bytes;
         try {
-            bytes = LoadFile(StoreManifestPath(lease->store().data_dir()));
+            bytes = LoadFile(StoreManifestPath(lease->store().data_dir()), kStoreManifestMaxSize);
             entry.schema_version = ParseStoreManifest(bytes).schema.version;
         } catch (const std::runtime_error& error) {
             item.manifest_error = error.what();
@@ -1218,7 +1217,7 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
     }
     const auto ledger_path = catalog_.config_.data_dir / std::string(kMigrationsFileName);
     if (std::filesystem::exists(ledger_path)) {
-        auto bytes = LoadFile(ledger_path);
+        auto bytes = LoadFile(ledger_path, kMaxMigrationRecordsBytes);
         capture.ledger = WalArchiveContentName("migrations", bytes);
         if (capture.ledger != shipped_ledger_) staged.emplace_back(root, capture.ledger, std::move(bytes));
     }
@@ -1235,7 +1234,8 @@ void WalArchiver::StageBytes(const std::filesystem::path& directory, const std::
     if (!EnsureDirectoryPathExists(directory, true)) SyncParentDirectory(directory);
     const auto path = directory / name;
     if (std::filesystem::exists(path)) {
-        if (LoadFile(path) != bytes) throw std::runtime_error("staged WAL archive file has different bytes: " + path.string());
+        if (LoadFile(path, bytes.size()) != bytes)
+            throw std::runtime_error("staged WAL archive file has different bytes: " + path.string());
         SyncDirectoryPath(directory);
         return;
     }
@@ -1287,13 +1287,20 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     auto& store = lease->store();
     // The table may have reopened after the metadata gate was released.
     // Seal it only against the manifest this record names.
-    const auto bytes = LoadFile(StoreManifestPath(store.data_dir()));
+    const auto bytes = LoadFile(StoreManifestPath(store.data_dir()), kStoreManifestMaxSize);
     if (WalArchiveContentName("table." + std::to_string(entry.schema_version), bytes) + ".manifest" != entry.manifest)
         return;
     try {
         const auto seal = store.SealForArchive(TrySampleTimeCut(*capture.table, store));
-        if (store.StageForArchive(staging_ / WalArchiveTableDirName(entry.epoch)) != 0U && destination_.empty())
-            InvalidateUsage(entry.epoch);
+        const auto directory = staging_ / WalArchiveTableDirName(entry.epoch);
+        // A retry may outlive the table and a command destination cannot be
+        // read back. A pending segment never exists without its schema.
+        const auto keep_manifest = [&] {
+            if (!std::filesystem::exists(directory / entry.manifest))
+                AtomicWrite(directory / entry.manifest, bytes, true, true);
+        };
+        if (store.StageForArchive(directory, keep_manifest) != 0U && destination_.empty()) InvalidateUsage(entry.epoch);
+        if (std::filesystem::exists(directory)) keep_manifest();
         if (seal) {
             entry.state = WalArchiveTableState::kSealed;
             entry.revision = seal->revision;
@@ -1308,7 +1315,71 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     }
 }
 
+namespace {
+StoreManifest StagedWalManifest(const std::filesystem::path& directory, const StoreId& epoch,
+    const std::vector<std::filesystem::path>& files, const std::string& sealed_name) {
+    const auto read = [&](const std::string& name) {
+        const auto version = ArchiveManifestVersion(name);
+        if (!version) throw std::runtime_error("invalid staged WAL manifest: " + name);
+        auto manifest = ParseStoreManifest(ReadWalArchiveMetadata(directory, name,
+            "table." + std::to_string(*version), ".manifest", kStoreManifestMaxSize));
+        if (manifest.store_id != epoch || manifest.schema.version != *version)
+            throw std::runtime_error("staged WAL manifest has the wrong identity: " + name);
+        return manifest;
+    };
+    if (!sealed_name.empty()) return read(sealed_name);
+    // A detached or busy table may have several staged manifests. The newest
+    // schema contains the earlier layouts. Activating a feature keeps the
+    // schema version, so admit the features of every staged manifest.
+    StoreManifest latest;
+    std::uint64_t latest_version = 0U;
+    FeatureFlags features{};
+    for (const auto& path : files) {
+        const auto name = path.filename().string();
+        if (!ArchiveManifestVersion(name)) continue;
+        auto manifest = read(name);
+        features = UnionFeatures(features, manifest.features);
+        if (manifest.schema.version <= latest_version) continue;
+        latest_version = manifest.schema.version;
+        latest = std::move(manifest);
+    }
+    if (latest_version == 0U) throw std::runtime_error("staged WAL has no table manifest: " + directory.string());
+    latest.features = features;
+    return latest;
+}
+
+WalArchiveFile CheckStagedWal(const std::filesystem::path& path, const Geometry& geometry, const StoreId& epoch,
+    FeatureFlags features) {
+    WalArchiveFile file{path.filename().string()};
+    const auto segment = ParseWalArchiveSegmentName(file.name, geometry.dims());
+    if (!segment) throw std::runtime_error("invalid staged WAL segment: " + file.name);
+    const auto input = OpenBackupSourceFile(path);
+    const auto size = ArchiveInputSize(*input, path);
+    crypto::Sha256 digest;
+    try {
+        const auto range = InspectWalStream(*input, size, geometry, segment->coord, epoch, features, {},
+            [&](std::span<const std::uint8_t> bytes) {
+                file.size += bytes.size();
+                file.crc32 = Crc32Extend(file.crc32, bytes.data(), bytes.size());
+                digest.Update(bytes);
+            });
+        if (file.size != size || input->peek() != std::char_traits<char>::eof() || input->bad())
+            throw std::runtime_error("WAL length changed during validation");
+        if (range.first != segment->first || range.last != segment->last)
+            throw std::runtime_error("WAL range differs from its name");
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error("invalid staged WAL segment " + file.name + ": " + error.what());
+    }
+    file.digest = digest.Finish();
+    return file;
+}
+}  // namespace
+
 void WalArchiver::ShipStaged(std::map<StoreId, WalArchiveTableEntry>& entries, const CatalogCapture& capture) {
+    std::map<StoreId, std::string> sealed_manifests;
+    for (const auto& item : capture.tables)
+        if (item.entry.state == WalArchiveTableState::kSealed)
+            sealed_manifests.emplace(item.entry.epoch, item.entry.manifest);
     for (const auto& directory : SortedEntries(staging_)) {
         const auto name = directory.filename().string();
         const auto epoch = ParseWalArchiveTableDirName(name);
@@ -1316,21 +1387,31 @@ void WalArchiver::ShipStaged(std::map<StoreId, WalArchiveTableEntry>& entries, c
         auto& entry = entries[*epoch];
         entry.epoch = *epoch;
         entry.state = WalArchiveTableState::kDetached;
-        for (const auto& file : SortedEntries(directory)) {
+        const auto files = SortedEntries(directory);
+        std::optional<Geometry> geometry;
+        FeatureFlags features{};
+        for (const auto& file : files) {
             const auto file_name = file.filename().string();
             if (file_name.front() == '.' || file_name.find(".tmp.") != std::string::npos) continue;
-            entry.files.push_back(Ship(file, name, file_name));
+            if (file_name.ends_with(".wal")) {
+                if (!geometry) {
+                    const auto manifest = StagedWalManifest(directory, *epoch, files, sealed_manifests[*epoch]);
+                    geometry.emplace(manifest.geometry, manifest.schema, *manifest.chunk_schema);
+                    features = manifest.features;
+                }
+                const auto checked = CheckStagedWal(file, *geometry, *epoch, features);
+                entry.files.push_back(Ship(file, name, file_name, &checked));
+            } else if (const auto previous = shipped_manifests_.find(*epoch);
+                       previous != shipped_manifests_.end() && previous->second == file_name) {
+                entry.files.push_back(Inspect(file));
+            } else entry.files.push_back(Ship(file, name, file_name));
         }
         std::map<std::string_view, const WalArchiveFile*> inventory;
         for (const auto& file : entry.files) inventory.emplace(file.name, &file);
         for (const auto& file : entry.files) {
             if (!file.name.ends_with(".wal")) continue;
-            auto dims = std::uint8_t{2U};
-            auto segment = ParseWalArchiveSegmentName(file.name, dims);
-            if (!segment) {
-                dims = 3U;
-                segment = ParseWalArchiveSegmentName(file.name, dims);
-            }
+            const auto dims = geometry->dims();
+            const auto segment = ParseWalArchiveSegmentName(file.name, dims);
             if (!segment) throw std::runtime_error("invalid staged WAL segment: " + file.name);
             const auto descriptor = ArchiveBaseFileName(segment->coord, dims, segment->first);
             const auto listed = inventory.find(descriptor);
@@ -1358,16 +1439,24 @@ void WalArchiver::ShipStaged(std::map<StoreId, WalArchiveTableEntry>& entries, c
 }
 
 WalArchiveFile WalArchiver::Ship(const std::filesystem::path& source, const std::string& relative_dir,
-    const std::string& name) {
+    const std::string& name, const WalArchiveFile* expected) {
     RequireFileName(name);
+    const auto check = [&](const WalArchiveFile& shipped) {
+        if (expected && !SameWalArchiveFile(*expected, shipped))
+            throw std::runtime_error("WAL archive file changed after validation: " + source.string());
+    };
     if (!config_.command.empty()) {
         auto file = Inspect(source);
         file.name = name;
+        check(file);
         const auto line = ExpandWalArchiveCommand(config_.command, source.string(), relative_dir + "/" + name);
         const int status = RunShellCommand(line, command_stop_, command_deadline_);
         if (!CommandSucceeded(status))
             throw std::runtime_error("--archive-command failed for " + relative_dir + "/" + name + " (status " +
                 std::to_string(status) + ")");
+        // A command consumes the path itself. Refuse a change during shipment.
+        if (expected && Inspect(source) != file)
+            throw std::runtime_error("WAL archive file changed during --archive-command: " + source.string());
         return file;
     }
     const auto parent = destination_ / relative_dir;
@@ -1385,6 +1474,7 @@ WalArchiveFile WalArchiver::Ship(const std::filesystem::path& source, const std:
     }
     const auto finish_existing = [&] {
         auto shipped = Inspect(source, &target);
+        check(shipped);
         // A previous publication may have made the name visible before its
         // directory sync succeeded. Repay that sync before recording the file.
         SyncFilePath(target);
@@ -1397,6 +1487,7 @@ WalArchiveFile WalArchiver::Ship(const std::filesystem::path& source, const std:
     const auto temporary = parent / ("." + name + ".copy");
     std::filesystem::remove(temporary);
     auto copied = CopySynced(source, temporary);
+    check(copied);
     const auto ec = MovePathNoReplace(temporary, target);
     if (ec == std::errc::file_exists) {
         std::filesystem::remove(temporary);
@@ -1458,18 +1549,27 @@ void WalArchiver::RememberRecord(const WalArchiveRecord& record) {
 void WalArchiver::RemoveShipped(const WalArchiveRecord& record) {
     for (const auto& table : record.tables) {
         const auto directory = staging_ / WalArchiveTableDirName(table.epoch);
-        for (const auto& file : table.files) std::filesystem::remove(directory / file.name);
+        for (const auto& file : table.files)
+            if (!ArchiveManifestVersion(file.name)) std::filesystem::remove(directory / file.name);
+        // Segments staged after this record still need their schema. The
+        // record that ships them lists the manifest again.
+        const auto pending = SortedEntries(directory);
+        if (std::none_of(pending.begin(), pending.end(), [](const auto& path) { return path.extension() == ".wal"; }))
+            for (const auto& file : table.files) std::filesystem::remove(directory / file.name);
         if (destination_.empty() && !table.files.empty()) InvalidateUsage(table.epoch);
-        std::error_code ec;
-        if (std::filesystem::is_empty(directory, ec) && !ec) std::filesystem::remove(directory, ec);
+        if (!std::filesystem::exists(directory)) continue;
+        if (std::filesystem::is_empty(directory)) std::filesystem::remove(directory);
+        else SyncDirectoryPath(directory);
     }
     const auto root = staging_ / WalArchiveDirectoryDirName(directory_id_);
     if (!record.users.empty()) std::filesystem::remove(root / record.users);
     if (!record.ledger.empty()) std::filesystem::remove(root / record.ledger);
-    // The record goes last: until then a start finishes it again.
-    std::filesystem::remove(root / WalArchiveRecordName(record.captured_ms));
-    if (std::filesystem::exists(root)) SyncDirectoryPath(root);
+    // Keep the retry record until both the dependency unlinks and removal
+    // of any empty epoch directories are durable, including on retry.
+    SyncDirectoryPath(root);
     SyncDirectoryPath(staging_);
+    std::filesystem::remove(root / WalArchiveRecordName(record.captured_ms));
+    SyncDirectoryPath(root);
 }
 
 std::uint64_t WalArchiver::StagedBytes() const {
@@ -1634,7 +1734,7 @@ void WalArchiver::ResumeRetention() {
     if (destination_.empty()) throw std::runtime_error("archive retention requires its directory destination");
     if (std::filesystem::file_size(path) > kMaxBackupRecordBytes)
         throw std::runtime_error("WAL archive retention intent is oversized");
-    const auto intent = ParseBackupRecord(LoadFile(path));
+    const auto intent = ParseBackupRecord(LoadFile(path, kMaxBackupRecordBytes));
     std::vector<std::filesystem::path> records;
     std::map<std::filesystem::path, std::vector<std::filesystem::path>> files;
     for (const auto& file : intent.files) {

@@ -2,6 +2,7 @@
 #include <map>
 #include <stop_token>
 #include "feed_phase_watchdog.hpp"
+#include "feed_test_utils.hpp"
 #include "admin.hpp"
 #include "backup_restore_test_utils.hpp"
 
@@ -241,6 +242,58 @@ void StrictInventory() {
 }
 void TargetsAndCopies() {
     Fixture fixture;
+    struct CompetingWriter final : BackupTestHook {
+        std::filesystem::path target;
+        bool directory = false;
+        bool published = false;
+        void Run(Point point, std::string_view, std::uint64_t) override {
+            if (point != Point::kAfterTargetValidation) return;
+            if (std::filesystem::exists(target)) assert(std::filesystem::remove(target));
+            if (directory) assert(std::filesystem::create_directory(target));
+            else Save(target, {1U, 2U, 3U});
+            published = true;
+        }
+    } writer;
+    for (const bool empty : {false, true}) {
+        writer.target = fixture.root / (empty ? "initially-empty" : "initially-absent");
+        if (empty) assert(std::filesystem::create_directory(writer.target));
+        writer.published = false;
+        Throws([&] { RestoreBackup(fixture.backup, writer.target, &writer); });
+        assert(writer.published && LoadFile(writer.target) == (Bytes{1U, 2U, 3U}));
+    }
+    writer.target = fixture.root / "competing-directory";
+    writer.directory = true;
+    writer.published = false;
+    Throws([&] { RestoreBackup(fixture.backup, writer.target, &writer); });
+    assert(writer.published && std::filesystem::is_empty(writer.target));
+    const auto stream = OpenBackupStream(fixture.backup, fixture.record, {}, {});
+    Bytes bytes;
+    for (;;) {
+        const auto fragment = stream->Next();
+        bytes.insert(bytes.end(), fragment.bytes.begin(), fragment.bytes.end());
+        if (fragment.last) break;
+    }
+    const auto container = fixture.root / "snapshot.ckstream";
+    Save(container, bytes);
+    writer.target = fixture.root / "stream-target";
+    writer.directory = false;
+    writer.published = false;
+    Throws([&] { RestoreBackup(container, writer.target, &writer); });
+    assert(writer.published && LoadFile(writer.target) == (Bytes{1U, 2U, 3U}));
+    // A destination that appeared while unpacking was never ours to replace,
+    // even if it is still empty at the final check.
+    const auto concurrent = fixture.root / "created-during-unpack";
+    bool created = false;
+    SetDirectorySyncObserverForTests([&](const auto& directory) {
+        if (!created && directory.parent_path().filename().string().starts_with(".chunkdb.backup-input."))
+            created = std::filesystem::create_directory(concurrent);
+    });
+    Throws([&] { RestoreBackup(container, concurrent); });
+    SetDirectorySyncObserverForTests({});
+    assert(created && std::filesystem::is_empty(concurrent));
+    // The same directory is a valid destination once it exists beforehand.
+    RestoreBackup(container, concurrent);
+    assert(Verify(concurrent).errors == 0U);
     const auto occupied = fixture.root / "occupied"; Save(occupied / "keep", {4U});
     Throws([&] { RestoreBackup(fixture.backup, occupied); }); assert(LoadFile(occupied / "keep") == Bytes{4U});
     Throws([&] { RestoreBackup(fixture.backup, fixture.backup / "child"); });
@@ -294,6 +347,8 @@ void CompletionFailures() {
                 assert(Verify(published).errors == 0U); // Explicit unknown outcome may be fully committed.
             } else {
                 Throws(invoke); const auto guarded = phase == "RESTORE" ? target : fixture.backup;
+                if (phase == "RESTORE") assert(LoadFile(guarded / kRestoreIncompleteName) == (Bytes{'C', 'K', 'R', 'I'}));
+                else assert(LoadFile(guarded / kBackupIncompleteName) == (Bytes{'C', 'K', 'B', 'I'}));
                 assert(Verify(guarded).errors > 0U); Throws([&] { RequireNotBackupDirectory(guarded); });
                 RefusesOpen(guarded);
             }
@@ -543,27 +598,36 @@ void ReparseInventoryAndRestore() {
     std::filesystem::rename(original, fixture.Table());
     assert(Verify(fixture.backup).errors == 0U);
 }
-void BackupSourceDirectoryReplacement() {
-#ifdef _WIN32
-    Fixture fixture;
-    const auto source = fixture.root / "live-source", target = fixture.root / "source-swap-backup";
-    RestoreBackup(fixture.backup, source);
-    const auto outside = fixture.root / "source-swap-outside", moved = fixture.root / "source-swap-moved";
+void BackupSourceDirectoryReplacement(BackupTestHook::Point when = BackupTestHook::Point::kBeforeSourceDirectoryOpen) {
+    test::ScopedTempDir temporary("chunkdb-source-swap");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto source = root / "live-source", target = root / "source-swap-backup";
+    auto config = feed_test::Config(source);
+    config.background_maintenance = false;
+    {
+        TableCatalog writer(config);
+        const auto table = feed_test::CreateDefault(writer);
+        txn_test::WriteCounter(table->Acquire()->store(), {0, 0}, 11U);
+    }
+    const auto outside = root / "source-swap-outside", moved = root / "source-swap-moved";
     std::filesystem::create_directory(outside);
     Save(outside / "sentinel", Bytes{'s'});
     const auto shard = source / "tables/default/L_0_0";
+    assert(std::filesystem::exists(shard / "C_0_0.wal") && !std::filesystem::exists(shard / "C_0_0.chk"));
     struct Replace final : BackupTestHook {
+        Point when{};
         std::filesystem::path shard, moved, outside;
         std::unique_ptr<test::ScopedDirectoryAlias> alias;
         void Run(Point point, std::string_view, std::uint64_t) override {
-            if (point != Point::kBeforeSourceDirectoryOpen || alias) return;
+            if (point != when || alias) return;
             std::filesystem::rename(shard, moved);
             alias = std::make_unique<test::ScopedDirectoryAlias>(outside, shard);
         }
     } replace;
     replace.shard = shard; replace.moved = moved; replace.outside = outside;
-    CatalogConfig config; config.data_dir = source; config.background_maintenance = false;
+    replace.when = when;
     TableCatalog catalog(config);
+    assert(!catalog.Require("default")->Acquire()->store().IsChunkLoadedForTests(0, 0));
     catalog.SetBackupHookForTests(&replace);
     bool refused = false;
     try { (void)catalog.BackupTo(target, {}); }
@@ -576,10 +640,10 @@ void BackupSourceDirectoryReplacement() {
     for (const auto& entry : backup_detail::DirectoryEntries(outside)) assert(entry.path().filename() == "sentinel");
     assert(!replace.alias->Remove());
     std::filesystem::rename(moved, shard);
-    const auto recovered = fixture.root / "source-swap-recovered";
+    const auto recovered = root / "source-swap-recovered";
     (void)catalog.BackupTo(recovered, {});
     assert(Verify(recovered).errors == 0U);
-#endif
+    assert(std::filesystem::exists(recovered / "tables/default/L_0_0/C_0_0.wal"));
 }
 void DirectoryAncestorReplacement() {
 #ifdef _WIN32
@@ -827,7 +891,11 @@ int main(int argc, char** argv) {
     run("completion failures", CompletionFailures); run("temporary cleanup", RestoreTemporaryCleanup);
     run("cold WAL", CrashConsistentWal); run("root aliases", SymlinkedRootsAndStaging);
     run("rooted targets", RootedTargets); run("inventory paths", InventoryPathSpellings);
-    run("inventory reparse", ReparseInventoryAndRestore); run("source directory replacement", BackupSourceDirectoryReplacement);
+    run("inventory reparse", ReparseInventoryAndRestore);
+    run("source directory replacement", [] { BackupSourceDirectoryReplacement(); });
+#ifndef _WIN32
+    run("source directory changed after linking", [] { BackupSourceDirectoryReplacement(BackupTestHook::Point::kAfterFlush); });
+#endif
     run("directory ancestor replacement", DirectoryAncestorReplacement);
     run("extended roots", ExtendedRootPaths); run("configured backup roots", ConfiguredBackupDirectoryRoots);
     run("reset password refusal", ResetPasswordRefusesBackup);

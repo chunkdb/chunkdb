@@ -40,7 +40,7 @@ Completion publishes DROP’s version floor first, applies any directory move, r
 Users involved in DROP/GRANT/REVOKE remain serialized through publication; target table leases and slot publishers are drained before preparation.
 After a decided error, the catalog refuses commands, RECOVER TABLE included, until restart.
 Unfinished completion retains its journal; failure reopening after completion may leave only the durable ledger.
-Writer recovery validates every participant before changing any.
+Writer recovery validates every participant, then syncs the pending journal file and its containing directory before changing any participant. If either sync fails, recovery stops with the journal in place.
 
 Current bytes must equal before or after bytes, and prepared CREATE must match its image.
 A directory move must have exactly one expected identity at its two names.

@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "chunkdb/file_layout.hpp"
 #include "migrations_test_utils.hpp"
 #include "../src/audit_log.hpp"
 #include "../src/backup.hpp"
@@ -518,6 +519,61 @@ void FrozenSlotFrontier(bool shared_log) {
     Reply(Metric(e, "chunkdb_table_fenced{table=\"realm\"}"), "0");
 }
 
+std::filesystem::path RealmWal(Engine& e) {
+    const auto lease = e.catalog->Require("realm")->Acquire();
+    const auto& store = lease->store();
+    return ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+}
+
+void LeaveDirtyWal(Engine& e) {
+    Reply(e.Run("CREATE TABLE realm (v u16) CHUNK 2 x 2 WITH durability_mode = 'relaxed', "
+                "wal_group_commit_updates = 1"), "+OK\r\n");
+    assert(e.Run("SET BLOCK 0 0 IN realm v=5").front() == ':');
+    Reply(e.Run("FLUSH WAL"), "+OK\r\n");
+    const auto wal = RealmWal(e);
+    const auto before = std::filesystem::file_size(wal);
+    assert(e.Run("SET BLOCK 0 0 IN realm v=9").front() == ':');
+    assert(std::filesystem::file_size(wal) > before);
+}
+
+void FlushWalAfterReopen(const std::string& executable) {
+    for (const bool restart : {false, true}) {
+        test::ScopedTempDir dir("chunkdb-recover-dirty-wal");
+        std::atomic<unsigned> syncs{0};
+        if (restart) {
+            assert(RunChild(executable, {"--crash-dirty-wal", dir.path().string()}) == 86);
+            // A clean close syncs only what its own store wrote and leaves
+            // the full sync to the first FLUSH WAL after the next open.
+            {
+                Engine idle(dir.path(), true, false);
+                const auto dirty = RealmWal(idle);
+                SetFileSyncObserverForTests([dirty, &syncs](const auto& path) { if (path == dirty) ++syncs; });
+            }
+            SetFileSyncObserverForTests({});
+            assert(syncs == 0U);
+        }
+        Engine e(dir.path(), true, false);
+        if (!restart) {
+            LeaveDirtyWal(e);
+            Fence(e, "reopen");
+            Reply(e.Run("RECOVER TABLE realm"), "+OK\r\n");
+        }
+        assert(e.Run("GET BLOCK 0 0 FROM realm").find(":9\r\n") != std::string::npos);
+        const auto wal = RealmWal(e);
+        if (restart) {
+            // A retryable error after the drain must leave the first sweep pending.
+            txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE", "1");
+            Error(e.Run("FLUSH WAL"), "INTERNAL");
+        }
+        SetFileSyncObserverForTests([&](const auto& path) { if (path == wal) ++syncs; });
+        Reply(e.Run("FLUSH WAL"), "+OK\r\n");
+        assert(syncs == 1U);
+        Reply(e.Run("FLUSH WAL"), "+OK\r\n");
+        SetFileSyncObserverForTests({});
+        assert(syncs == 1U);
+    }
+}
+
 void RetriedFlushWalRequiresRecovery() {
     test::ScopedTempDir dir("chunkdb-recover-flush-wal");
     Engine e(dir.path(), true);
@@ -630,6 +686,11 @@ void Audited() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--crash-dirty-wal") {
+        Engine e(argv[2], true, false);
+        LeaveDirtyWal(e);
+        ExitAbruptly(86);
+    }
     if (argc == 4 && (std::string(argv[1]) == "--crash" || std::string(argv[1]) == "--crash-recovering")) {
         Engine e(argv[2], true, std::string_view(argv[3]) != "native durability");
         Seed(e, argv[3]); Fence(e, argv[3]); WhileFenced(e, argv[3]);
@@ -640,6 +701,7 @@ int main(int argc, char** argv) {
     }
     const std::string only = argc == 3 && std::string(argv[1]) == "--only" ? argv[2] : "";
     if (only.empty() || only == "matrix") Matrix(argv[0]);
+    if (only.empty() || only == "FLUSH WAL after reopen") FlushWalAfterReopen(argv[0]);
     for (const auto& [name, run] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"excludes commands", ExcludesCommands}, {"concurrent recovery", ConcurrentRecovery},
              {"option mismatch", [] { OptionMismatchKeepsStore(false); OptionMismatchKeepsStore(true); }},

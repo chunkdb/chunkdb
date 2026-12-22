@@ -14,6 +14,10 @@ struct FrameWindow {
     std::size_t offset;
 };
 
+// For an incomplete header the window contains the entire remaining suffix,
+// bounded by the 16-bit TLV length, even when replaying a stream.
+[[nodiscard]] bool HasFramingAfterPartialHeader(const FrameWindow& window);
+
 // Each window remains valid until the next Frame call.
 // Header is stable for the entire replay and includes the admitted header prefix.
 class ReplaySource {
