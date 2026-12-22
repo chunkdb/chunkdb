@@ -38,7 +38,7 @@ OK
 
 With BACKUP or MANAGES USERS, run `BACKUP TO 'snapshot'` to copy the catalog and data into `snapshot` under the server's `--backup-dir`. The destination must be absent or empty. Use a safe relative path outside the live data directory. Each table has its own recorded revision at a common backup cut. The server pauses table admission for a multi-table capture, then writes can continue while files are linked and copied. Both backup forms need a writable server with exclusive access to its data directory.
 
-`BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or, with a CLI that has the stream command, `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. A protocol client must validate the container and receive the empty terminator before publishing the file. Sync the saved file and its parent directory for local crash durability. See [backup stream framing](protocol/backup-stream.md#backup-stream).
+`BACKUP STREAM` works without `--backup-dir`. Download it with the Go client's `BackupStream` or `chunk-cli --uri "$CHUNKDB_URI" backup --stream snapshot.ckst`. A protocol client must validate the container and receive the empty terminator before publishing the file. Sync the saved file and its parent directory for local crash durability. See [backup stream framing](protocol/backup-stream.md#backup-stream).
 
 Verify and restore a directory backup offline, into an absent or empty destination outside the source. Stop any writer that uses the destination. A full restore retains users, grants and completed migrations, and gives the tables new epochs. For a stream backup, pass the saved `snapshot.ckst` in place of the source directory. Allow space for unpacking and restoring the stream.
 

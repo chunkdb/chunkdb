@@ -1,7 +1,6 @@
 # Back up and restore data
 
-You copy a running server and restore its data into a new directory.
-Use a connection with BACKUP or MANAGES USERS to take a backup. Set `--backup-dir` for BACKUP TO and online table restore. BACKUP STREAM needs no `--backup-dir`.
+Use BACKUP or MANAGES USERS to copy a running server. Set `--backup-dir` for BACKUP TO and online table restore. BACKUP STREAM needs no `--backup-dir`. The example uses the first administrator `admin` on a fresh server with default table settings. Counts and bytes depend on the files captured.
 
 ## 1. Create the backup
 
@@ -34,8 +33,9 @@ Tables created after capture are outside the backup.
 
 ### Download a backup
 
-Run `BACKUP STREAM` on a connection whose client implements the [stream reply](protocol/backup-stream.md#backup-stream). It sends the full catalog using the same common-cut rules and inventory as BACKUP TO.
-Write the nonempty bulk payloads in order to a private file, validate the container, and only publish the file after receiving the empty terminator. Protect the file as you would a directory backup.
+Run `BACKUP STREAM` with a client that implements the [stream reply](protocol/backup-stream.md). It captures the same cut as BACKUP TO. For tables using `shared_durability_log`, a stream stores native WAL and restores to native WAL. Use BACKUP TO to preserve shared durability.
+
+Write the nonempty bulk payloads in order to a private file, validate the container and publish it only after receiving the empty terminator.
 
 ```sh
 chunkdb_restore snapshot.ckstream /var/lib/chunkdb/restored
@@ -73,7 +73,8 @@ Restore publishes a checked successor clock before exposing the new epoch; it pr
 It also preserves chunk commit times and deletion floors while rebinding every index and log to the new table identity.
 After later crashes or restarts, missing chunk files cannot prove that no history was lost.
 Without durable proof, an exact-cut request also resyncs.
-Restore, offline or with RESTORE TABLE, refuses a backed-up table without `table_lineage`; every table a 2.0 build creates has it.
+
+Both offline restore and RESTORE TABLE require `table_lineage` on the backed-up table. Fresh directories enable it by default. If it is missing, enable it on the source and take another backup.
 
 ### Restore to a WAL archive seal
 
@@ -192,7 +193,9 @@ The backed-up table must have `table_lineage` and options the server's option fl
 If the backup claims `commit_groups`, RESTORE TABLE requires its inventory to include the matching INACTIVE owner root.
 RESTORE TABLE can bring a table from a backup taken before `write_tags` was enabled into a directory that enables it. A backup that requires `write_tags` needs the feature enabled at the destination.
 An indexed table also requires `secondary_indexes` at the destination and an exclusive writer. The backup carries its definitions and the writer rebuilds the index files.
-All other table features must match the destination.
+
+A table with `shared_durability_log` keeps that feature and requires a single-process destination with WAL archiving off. Other table features must match the destination.
+
 SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name.
 A consumer of `world` then sees the restored epoch and resumes by its [lineage](CHANGE_FEED.md) or receives resync.
 After the swap, `world` reports each unchanged chunk at a version above every version it gave before, so an IF VERSION write with a version read before the swap is refused; read the chunk again first.
@@ -247,8 +250,7 @@ BACKUP TO 'without-damage' SKIP DAMAGED
 The reply's `skipped` list and the backup's completion record name each chunk left out; `chunkdb_verify` reports each as warning `backup_chunk_skipped`.
 An ordinary restore of that backup has no data for those chunks. Rebuild consumer state for each table with skipped chunks after restoring it.
 
-A damaged chunk can keep the server from starting.
-Stop the server and set the chunk aside:
+For a damaged primary chunk in a standalone directory, stop the server before quarantine. The tool refuses managed replication directories and tables marked `shared_durability_log`, even with `--force`.
 
 ```sh
 chunkdb_admin --data-dir /var/lib/chunkdb quarantine --table world --chunk 3 -1
@@ -267,12 +269,17 @@ If a saved file is missing or differs from its quarantine record, the rerun refu
 A run after a finished one reports the chunk as already quarantined.
 The moved files stay for inspection; `chunkdb_verify` lists them as `chunk_quarantined`, and you delete the entry when you no longer need it.
 
-To get the chunk's data back, restore it from a backup into a new table, start the server, and copy it with the [CLI](reference/chunks/examples.md) while both tables have the same columns:
+Restore the chunk offline under another table name.
 
 ```sh
 chunkdb_restore --table world --as world_repair --area 3 -1 TO 3 -1 /backups/snapshot /var/lib/chunkdb
-chunk-cli --out chunk.bin 'GET CHUNK 3 -1 FROM world_repair'
-chunk-cli --in chunk.bin 'SET CHUNK 3 -1 IN world $1'
+```
+
+Start the server and set `CHUNKDB_URI` to its administrator URI. When the two tables have matching [schemas and schema versions](protocol/chunk-form.md), copy the chunk with the [CLI](reference/chunks/examples.md).
+
+```sh
+chunk-cli --uri "$CHUNKDB_URI" --out chunk.bin 'GET CHUNK 3 -1 FROM world_repair'
+chunk-cli --uri "$CHUNKDB_URI" --in chunk.bin 'SET CHUNK 3 -1 IN world $1'
 ```
 
 Then drop `world_repair`.

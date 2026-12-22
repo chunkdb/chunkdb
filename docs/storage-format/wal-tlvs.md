@@ -2,8 +2,6 @@
 
 TLVs fill their declared area exactly; each known type appears at most once:
 
-<!-- Next free WAL TLV type is 7 (6 for WRITE_TAG). -->
-
 | Type | TLV body |
 |---|---|
 | 1 TAG | nonempty opaque bytes |

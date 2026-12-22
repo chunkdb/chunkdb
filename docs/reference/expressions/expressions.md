@@ -17,7 +17,7 @@ All values read the block as it was before the statement: `a = b, b = a` swaps t
 A refused statement changes nothing and produces no feed change.
 
 - A false or unknown condition without RETURNING answers `CONDITION_FAILED current=<version> reason=condition_failed`. `current` is zero when the chunk has no version.
-- A value outside its column's type is OUT_OF_RANGE: integers never wrap or clamp, a finite float beyond f32 is refused, and text or bytes must fit the column; floats round to nearest when assigned to f32.
+- A computed result outside its column's range returns OUT_OF_RANGE. Integers never wrap or clamp. Floats round to nearest on assignment to f32. A simple literal can fail validation with INVALID_ARGUMENT, for example a negative value assigned to an unsigned column.
 - NULL for a column without NULL is INVALID_ARGUMENT; count from an absent block with `COALESCE(count, 0) + 1`.
 - A float is never assigned to an integer column.
 - `IF NOT EXISTS` writes only a new block, and `DELETE ... IF EXISTS AND ...` deletes only a present block.

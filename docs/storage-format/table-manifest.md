@@ -24,8 +24,6 @@ Incorrect magic/version, reserved fields, sizes, checksum, geometry, identity, o
 
 Options use the same TLV layout as the [root manifest](data-directory-manifest.md):
 
-<!-- Next free table manifest option is 19 (7 retired). -->
-
 | Type | Value | Default |
 |---|---|---|
 | 1 | durability `u8`: 0 relaxed, 1 fsync-wal, 2 fsync-checkpoint | 0 |

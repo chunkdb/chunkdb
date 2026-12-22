@@ -1,6 +1,6 @@
 # Resume a consumer
 
-Use a dedicated connection with READ on the table. Creating or dropping a slot requires table ADMIN. See [Change feed](CHANGE_FEED.md) for epochs, revisions and durable slots.
+Use a dedicated connection with READ on the table. Another user's slot also requires ADMIN on `*`. Creating or dropping a slot requires table ADMIN. See [Change feed](CHANGE_FEED.md) for epochs, revisions and durable slots.
 
 ## Retain changes
 
@@ -24,7 +24,9 @@ chunk-cli --uri "$CHUNKDB_URI" watch world --slot consumer
 
 After applying each fully delivered change, persist its epoch and revision with your output before acknowledging through your client API. You can also acknowledge progress after applying all preceding changes. The CLI acknowledges after printing.
 
-Reconnect AFTER the saved epoch and revision and skip changes you already applied. In the CLI use `--after "$epoch:$revision"`. For a partitioned slot, save an applied position per partition. When reattaching several partitions with one AFTER, use the lowest applied revision among them in the shared epoch and deduplicate per partition. If a same-epoch saved ACK is ahead of your application position, rebuild the affected state.
+For a manual watch, reconnect AFTER the saved epoch and revision and skip changes you already applied. In the CLI use `--after "$epoch:$revision"`. For a partitioned slot, save an applied position per partition. When reattaching several partitions with one AFTER, use the lowest applied revision among them in the shared epoch and deduplicate per partition. If a same-epoch saved ACK is ahead of your application position, rebuild the affected state.
+
+A [member watch](reference/feed/member-groups.md) rejoins with its member name and ACK TIMEOUT. Omit AFTER, deduplicate per assigned partition and use the new generation in each ACK.
 
 ## Rebuild after resync
 

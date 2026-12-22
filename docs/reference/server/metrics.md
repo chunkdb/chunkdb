@@ -1,6 +1,6 @@
 # SHOW METRICS
 
-- SHOW METRICS: Prometheus text, obtained through an authenticated connection with MONITOR or ADMIN on all tables; [chunkdb_exporter](../../EXPORTER.md) serves it to Prometheus over HTTP.
+- SHOW METRICS returns Prometheus text and requires MONITOR or ADMIN on `*`. [chunkdb_exporter](../../EXPORTER.md) serves it over HTTP.
 - `chunkdb_connections_rejected_total` counts refusals for invalid PROXY headers and the per-address handshake limit. `chunkdb_background_checkpoints_total` counts checkpoints completed by background maintenance.
 - In SHOW METRICS, `chunkdb_open_wal_streams`, `chunkdb_wal_*`, `chunkdb_evictions_total`, `chunkdb_eviction_*`, `chunkdb_checkpoints_total`, `chunkdb_background_*`, `chunkdb_compressed_checkpoint_images_total`, `chunkdb_empty_chunk_gcs_total`, `chunkdb_unique_loaded_chunks_total`, `chunkdb_txn_history_*`, `chunkdb_table_fenced`, `chunkdb_slot_frontier_frozen` and the [expiry metrics](#notes) have a `table` label.
   When an exclusive statement holds a table or waits for its leases, when failed change feed cleanup has fenced it, or when it is being dropped, SHOW METRICS can emit its `chunkdb_table_fenced` sample and any applicable expiry samples without waiting for a lease.

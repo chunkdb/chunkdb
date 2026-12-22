@@ -10,7 +10,7 @@
 | INTERNAL | The file system refuses to move a directory during DROP TABLE. | Check the server log for the file system error. |
 | INTERNAL | The table is fenced: `table 'name' is fenced: reason; run RECOVER TABLE name`. | Run RECOVER TABLE. |
 | INVALID_ARGUMENT | `expire_column` names no `u64` column, or DROP COLUMN, a type change or a narrowing would leave it without one. | Set `expire_column = NULL` first. |
-| INVALID_ARGUMENT | A check names an unknown column, is not a condition, or uses parameters, chunk columns, NOW() or EXISTS; DROP COLUMN or ALTER COLUMN TYPE ... USING names a column a check reads. | Correct the condition, or drop the check first. |
+| INVALID_ARGUMENT | A parsed check names an unknown column or uses chunk columns, NOW() or EXISTS. DROP COLUMN or ALTER COLUMN TYPE ... USING names a column a check reads. | Correct the condition, or drop the check first. |
 | INVALID_ARGUMENT | A name, type, default, conversion, or option is invalid, or RECOVER TABLE names a table that is not fenced. | Correct the reported argument. |
 | INVALID_ARGUMENT | An ALTER COLUMN change leaves the column as it is, or makes it both NULL and REQUIRED. | Drop the other attribute first. |
 | INVALID_ARGUMENT | DEFAULT COMMIT_TIME names a column that is not `u64` or is NULL, a chunk column, or a type change of such a column. | Use a `u64` column, or DROP DEFAULT before the type change. |
@@ -26,6 +26,7 @@
 | NO_TABLE | A table is absent or inaccessible. | Check its name and rights. |
 | OUTCOME_UNKNOWN `stage=table_promotion` | Promotion publication requires recovery or the durable successor could not open. | Run RECOVER TABLE or restart the writer, then check the role and epoch. |
 | PERMISSION_DENIED | You lack ADMIN on the table, on both tables for SWAP, or for CREATE and RENAME TO on the new name, a matching prefix, or all tables; CHECK TABLE also accepts MONITOR. | Request access. |
+| SYNTAX | A CHECK expression fails to parse, includes a parameter or appears on ADD COLUMN or a chunk column. | Use a literal condition on block columns. Add a check separately with ALTER TABLE ... ADD CHECK. |
 | TABLE_EXISTS | A table already exists. | Use another name, IF NOT EXISTS, [MIGRATE](../migrations/migrate.md), or DROP TABLE. |
 | TABLE_EXISTS | RENAME TO names a table that exists, or a directory under `tables/` that no table of this server uses. | Use another name, or DROP TABLE that table first. |
 

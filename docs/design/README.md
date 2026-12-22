@@ -7,9 +7,9 @@
 - [Connections](CONNECTIONS.md): socket ownership, sessions, cancellation and admission limits.
 - [Expressions](EXPRESSIONS_DESIGN.md): conditions and computed assignments, typing and evaluation.
 - [Extensible format](EXTENSIBLE_FORMAT_DESIGN.md): feature flags and typed extensions.
-- [Secondary indexes](INDEXES.md): the internal index component and proposed table and query integration.
+- [Secondary indexes](INDEXES.md) covers index builds, maintenance and block lookups.
 - [Messages](MESSAGES.md): application messages in a commit, their WAL TLV and change feed representation.
-- [Replication apply](REPLICATION_APPLY.md): follower tables and single-table APPLY, with proposals for group and catalog apply.
+- [Replication apply](REPLICATION_APPLY.md) covers follower tables, APPLY, APPLY CATALOG and the proposed group operation.
 - [Failover](FAILOVER.md) covers promotion, discovery, lineage and replication durability.
 - [Revisions and frames](FORMAT_V2_DESIGN.md): persistent equality tokens and atomic mutations.
 - [Request I/O](REQUEST_IO.md): polling, reads, dispatch and replies on the request path, and how changes to them are measured.
@@ -20,7 +20,7 @@
 - [Users](USERS_DESIGN.md): SCRAM, rights and metadata recovery.
 - [WAL archive](WAL_ARCHIVE.md) covers continuous archiving, retention, backup scope and restore by seal, revision or commit time.
 - [Slot partitions](SLOT_PARTITIONS.md): partitioned slots, per-partition positions and consumer groups.
-- [Replication feed](REPLICATION_FEED.md): proposed sender for follower updates.
+- [Replication feed](REPLICATION_FEED.md) describes the single-table stream for follower updates.
 
 - [Persistence design](PERSISTENCE.md) records checkpoint, rollback, publication, and platform sync details.
 - [Warm read costs](READ_PATH_COSTS.md) traces GET BLOCK, GET CHUNK and GET AREA from request bytes to reply bytes.

@@ -38,9 +38,7 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | PERMISSION_DENIED | You lack REPLICATION. |
 | SCHEMA_MISMATCH | The push or a form has another schema version than the follower. |
 
-A refused push changes nothing.
-Retry a commit after a confirmed rollback using the same push.
-After OUTCOME_UNKNOWN, recover the table or restart before retrying.
+A validation failure leaves the follower unchanged. Retry a confirmed rollback with the same push. After OUTCOME_UNKNOWN or a fence, recover the table or restart the writer and check its position before retrying.
 
 ## APPLY CATALOG
 
@@ -61,6 +59,6 @@ Catalog replay sets up tables for an independent table replication stream. Table
 
 ## APPLY GROUP availability
 
-`APPLY GROUP $1 [$2 ...]` requires REPLICATION and receives INVALID_ARGUMENT until commit group replication is available. The server discards the parameter frames. If their combined byte lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), it replies PROTOCOL and closes the connection. A replication push with a transaction id also receives INVALID_ARGUMENT through `APPLY $1`.
+`APPLY GROUP $1 [$2 ...]` requires REPLICATION and returns INVALID_ARGUMENT in 2.0. The server discards the parameter frames. If their combined byte lengths exceed `--max-unparsed-parameter-bytes` (default 1048576), it replies PROTOCOL and closes the connection. A replication push with a transaction id also receives INVALID_ARGUMENT through `APPLY $1`.
 
 [Feed reference index](../FEED.md)

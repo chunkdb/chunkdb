@@ -8,10 +8,15 @@ Reads combine the captured revision of their table with private block edits and 
 Plain writers retain previous chunk states while registered snapshots need them.
 History registration and checks are serialized, and the history lock is innermost: no chunk loading or locking occurs under it.
 Expiry, history pressure, table generation changes and conflicting row preimages or chunk revisions terminate a transaction with CONFLICT.
-The aborted state remains on the connection until COMMIT or ROLLBACK so pipelined statements cannot run outside it.
+
+A conflicting COMMIT ends the transaction. A conflict during an earlier statement leaves the connection in the aborted state until COMMIT or ROLLBACK, so pipelined statements cannot run outside it.
+
 The directory capture certifies that every write through each admitted revision has completed. A scan at a direct store snapshot can still wait for its producer bounds to clear. Writers wake a counted waiter when they clear a bound, and the snapshot deadline and statement stop end the wait. COMMIT clears its bound once its outcome is settled, before intent removal and inline checkpoints.
-Its SCAN CHUNKS pages take the coordinates populated now or changed after the snapshot, releasing the index lock between batches, and read each at the snapshot; a write publishes the revision before it removes a coordinate from the populated set.
-It keeps no chunk read set. COMMIT checks the identity and registration of each touched snapshot before ending it.
+
+SCAN CHUNKS in a READ ONLY transaction visits coordinates populated now or changed after the snapshot. It releases the index lock between batches and reads each chunk at the snapshot. Writers publish the revision before removing a coordinate from the populated set.
+
+READ ONLY keeps no chunk read set. COMMIT checks the identity and registration of each touched snapshot before ending it.
+
 Writes count the states they copy for open snapshots, and their bytes, under the history lock; with no snapshot registered they copy nothing.
 
 ## Durable commit

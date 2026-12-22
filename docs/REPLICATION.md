@@ -1,6 +1,6 @@
 # Operate a follower table
 
-Chunkdb replicates individual tables asynchronously. A relay reads `WATCH REPLICATION` on the primary and sends pushes to `APPLY` on a separate server. The follower serves reads and can be promoted manually. Primary write acknowledgements use the primary's local durability mode. See the [durability contract](durability/primary-loss.md#replication-and-loss-of-a-primary).
+Chunkdb replicates individual tables asynchronously. A relay reads `WATCH table REPLICATION` on the primary and sends pushes to `APPLY` on a separate server. The follower serves reads and can be promoted manually. Primary write acknowledgements use the primary's local durability mode. See the [durability contract](durability/primary-loss.md#replication-and-loss-of-a-primary).
 
 For managed directories with fenced writes and elections, see [Replication group membership](reference/server/replication-group.md).
 
@@ -63,7 +63,7 @@ Have the relay send this statement on a dedicated primary protocol connection wi
 WATCH world REPLICATION
 ```
 
-The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. The [loopback capture example](REPLICATION_CAPTURE.md) saves one complete wire push to `push.resp`. Send the saved frame to the follower with the CLI.
+The relay must use a separate follower connection with REPLICATION on `*`. Forward each `replication` push and any `progress` push in order, as the original RESP3 bytes in the binary parameter of `APPLY $1`. Wait for `applied` or `skipped` before advancing the replay position. If your relay saves the next complete push from this primary as `push.resp`, send it to the matching follower with the CLI. The [loopback capture example](REPLICATION_CAPTURE.md) demonstrates the whole exchange on a separate, temporary pair of servers.
 
 ```sh
 chunk-cli --uri "$FOLLOWER_URI" --in push.resp 'APPLY $1'
@@ -108,7 +108,7 @@ chunk-cli --uri "$FOLLOWER_URI" 'PROMOTE TABLE world'
 chunk-cli --uri "$FOLLOWER_URI" 'SHOW STATUS'
 ```
 
-The reply gives the new `epoch`, the `parent_epoch` and the `fork_revision`. Switch writes only after the new table serves as primary. Refresh chunk versions before conditional writes and establish new watch or slot positions for the new epoch. If promotion returns `OUTCOME_UNKNOWN stage=table_promotion`, run `RECOVER TABLE world` or restart the follower server, then check its role and epoch before deciding whether to retry.
+PROMOTE TABLE returns `table`, the new `epoch`, `parent_epoch` and `fork_revision`. Switch writes only after the new table serves as primary. Refresh chunk versions before conditional writes and establish new watch or slot positions for the new epoch. If promotion returns `OUTCOME_UNKNOWN stage=table_promotion`, run `RECOVER TABLE world` or restart the follower server, then check its role and epoch before deciding whether to retry.
 
 ## Resume or rebuild
 

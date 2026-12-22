@@ -1,8 +1,8 @@
 # Server flags
 
-`chunkdb_server --help` (or `-h`) prints the accepted options.
-`--background-maintenance`, `--foreground-relaxed-checkpoints`, `--shared-durability-log`, `--no-shared-durability-log`, `--read-only`, `--print-replication-genesis`, `--help` and `--convert-shared-durability-log` take no value. Other flags take the following argument as their value.
-Numeric flags take decimal digits within their documented bounds and the range of the corresponding setting. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
+`chunkdb_server --help` (or `-h`) lists the accepted options. `--background-maintenance`, `--foreground-relaxed-checkpoints`, `--shared-durability-log`, `--no-shared-durability-log`, `--read-only`, `--print-replication-genesis`, `--convert-shared-durability-log` and help take no value. Other flags take the next argument as their value.
+
+Numeric flags take decimal digits. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
 ## Connection and authentication
 
@@ -11,9 +11,9 @@ Numeric flags take decimal digits within their documented bounds and the range o
 | `--host` | `127.0.0.1` | Bind address. |
 | `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
 | `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`. Sets address, port and TLS at this point in argument order. The port defaults to 4242 within the URI and 0 picks a free port. Credentials are refused and the path is ignored. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
-| `--workers` | CPU thread count, or 4 | Concurrent execution of ordinary statements. I/O pollers handle handshakes, incomplete requests, and stalled ordinary and backup replies. A worker may continue with buffered requests. On a plaintext POSIX socket it can keep the connection it just answered for one receive with a 2 ms socket timeout before yielding to the poller when more input is needed. BACKUP STREAM uses a statement worker through preparation, then transfers the reply through the shared I/O poller. |
+| `--workers` | CPU thread count, or 4 if unknown | Number of ordinary statement workers. Handshakes, partial requests and stalled replies use I/O pollers. BACKUP STREAM releases its worker after preparing the copy. |
 | `--worker-recv-spin-us` | `0` | On POSIX, spend up to 200 µs probing for input before blocking on an active plaintext connection. Two fast follow-up reads qualify it, and queued work takes priority. Spinning uses CPU while waiting. TLS, transactions and watch streams use their ordinary paths. Windows accepts zero. See [Performance measurement method](PERFORMANCE.md#measurement-method). |
-| `--client-io-timeout-ms` | `5000` | 1–86400000 ms each for the PROXY header, the TLS handshake, HELLO and AUTH with all their parameter frames (after those two), each later request line (from its first byte), frame header (from the end of the line or the previous frame) and frame body, kept or drained (from the end of its header), not counting a wait for the server's input credit, which receives `BUSY reason=input_budget` and closes after this interval; reply writes close after this interval without output progress, and a slot watch sending any frame above its feed share is closed when no byte of its output is written for this long, where on TLS each completed record of up to 16 KiB counts. |
+| `--client-io-timeout-ms` | `5000` | 1–86400000 ms per [handshake or input phase](protocol/transport-and-greeting.md), input credit wait or period without [reply progress](protocol/deadlines.md). |
 | `--idle-connection-timeout-ms` | `60000` | 1–86400000 ms between requests; before HELLO the smaller I/O/idle timeout applies. |
 | `--statement-timeout-ms` | `0` | 0–86400000 ms from complete request admission through queue wait and cancellable execution; zero disables it and HELLO may override it. |
 | `--max-pending-clients` | `1024` | Complete statements queued for ordinary workers. Additional ready statements wait for queue credit while HELLO and session controls remain available. Open sockets count against the operating system's descriptor limit. |
@@ -23,8 +23,8 @@ Numeric flags take decimal digits within their documented bounds and the range o
 | `--log-level` | `info` | `info`, `warn`, `error`. |
 | `--auth` | `scram` | `scram` or `none`; `none` grants all rights and is intended for local development. |
 | `--admin-user` | unset | First administrator's name, used only when no users exist. |
-| `--admin-password-file` | unset | First administrator's password from the first line of this file. |
-| `--auth-max-failures-per-connection` | `5` | 1–1000 failed HELLO or AUTH attempts that close a connection. |
+| `--admin-password-file` | unset | First administrator's password from the nonempty first line of this file. |
+| `--auth-max-failures-per-connection` | `5` | 1–1000 failed login attempts per connection. The last one closes it with `reason=auth_failure_limit`. Invalid HELLO options do not count. |
 | `--auth-ban-failures` | `5` | 0–1000000 failed logins from one source address that ban it; `0` disables bans. |
 | `--auth-ban-ms` | `1000` | 1–86400000 ms a source address stays banned; when the ban ends, its failures are reset. |
 | `--auth-channel-binding` | `allow` | `allow` or `require`; `require` refuses logins not bound to their TLS connection and needs `--auth scram` and a `chunks://` listener; see [Users and rights](USERS.md#channel-binding). |
@@ -182,29 +182,12 @@ Chunks in use and chunks with an unrepaired WAL are skipped during eviction.
 
 ### WAL streams and resident chunk memory
 
-Budget about 130 B of C++ heap per open WAL stream on Linux x86-64 for the stream object and pool entries. A typical glibc stream on ext4 also uses a 4 KiB stdio buffer and a few hundred bytes of stdio state. The shared `--max-open-wal-streams` cap defaults to 1,024 across all tables and can be lowered by the POSIX descriptor limit. [Stream memory breakdown](design/RESIDENT_CHUNK_MEMORY.md#wal-path-storage-during-a-flush)
-
-With native WAL paths, `fd8331f1` (Release, GCC 15, Linux, AMD Ryzen 5 4600H) measured the following live C++ heap costs with one sparse write per chunk over 16,384 chunks. The figures subtract the empty-store baseline.
-
-| Durability | After load (B/chunk) | After checkpoint (B/chunk) | Open WAL streams after load |
-|---|---:|---:|---:|
-| `relaxed` | 1,709.9–1,710.1 | 1,715.0–1,715.2 | 0 |
-| `fsync-wal` | 1,720.5–1,721.2 | 1,715.6–1,716.3 | 1,024 |
-
-Run this pair three times to repeat the comparison.
-
-```sh
-for mode in relaxed fsync-wal; do
-  chunkdb_large_world_heap_bench --scenario sparse-writes --heap-accounting \
-    --cache 16384 --repeats 1 --durability "$mode"
-done
-```
-
-In this warm-up, `relaxed` keeps the first write in each chunk's WAL batch and opens zero streams. Each first write flushes in `fsync-wal`, which fills the pool to one stream per 16 chunks at the default cap. This contributes 8.04 B/chunk within the measured C++ heap, plus roughly 270–290 B/chunk in glibc stdio state outside it. Both modes use the same pool when they flush. Long table directory names can add one reusable path buffer per writing thread. Size production memory from your mode's resident memory growth to include stdio and allocator retention. [Benchmark method and attribution](design/RESIDENT_CHUNK_MEMORY.md#tagged-heap-comparison)
+The shared `--max-open-wal-streams` limit defaults to 1,024 across all tables. The POSIX descriptor limit can lower it. Include stream buffers and allocator retention when measuring resident memory. See [Performance](PERFORMANCE.md#your-workload).
 
 ## Disk space
 
-`--min-free-disk-bytes` is a sampled write admission threshold for the file system of `--data-dir`. When the latest sample finds fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, CREATE INDEX, PROMOTE TABLE, RESTORE TABLE, MIGRATE and APPLY that advances a follower can answer `DISK_FULL reason=min_free_disk` before mutation.
+`--min-free-disk-bytes` is a sampled write admission threshold for the file system of `--data-dir`. When the latest sample finds fewer bytes available, SET BLOCK, DELETE BLOCK, SET CHUNK, a COMMIT with writes, CREATE TABLE, CREATE INDEX, PROMOTE TABLE, RESTORE TABLE, MIGRATE, APPLY CATALOG when creating followers and APPLY that advances a follower can answer `DISK_FULL reason=min_free_disk` before mutation.
+
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
 The table option `max_disk_bytes` is a sampled threshold for one table. When its latest sample finds at least that many bytes in the table's files, SET BLOCK, DELETE BLOCK, SET CHUNK, COMMIT with writes, CREATE INDEX, PROMOTE TABLE and APPLY that advances the table can answer `DISK_FULL reason=max_disk_bytes`. See [Table options](reference/tables/options.md#options).
 The server samples at startup and every `--disk-check-ms` on a background thread. Writes between samples can cross either threshold or exhaust the file system's free space.
@@ -249,8 +232,10 @@ It runs no recovery, checkpoints or maintenance, and reserves no revisions.
 It leaves the users file and its permissions as they are, and logs a warning when the file is not owner-only.
 GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements, PING, RELOAD TLS, CANCEL and KILL CONNECTION work. [GET BLOCKS WHERE](reference/blocks/block-value-lookups.md) can use a secondary index whose persisted coverage matches the readable chunk state. A writer checkpoint can refresh that coverage while the reader stays open. ALLOW SCAN permits a scan from the first page if valid coverage or a usable index is unavailable.
 An uncertain ready-index manifest replacement requires writer recovery before the table can offer a stable read-only cut again.
-COMMIT, ROLLBACK, UNWATCH and ACK answer as they do when nothing is open, because no transaction or watch can start.
-Every other statement answers `INVALID_ARGUMENT reason=invalid_argument <statement> is not available: the server opened its data directory read-only`, including WATCH, BEGIN, FLUSH WAL and BACKUP.
+
+COMMIT, ROLLBACK, UNWATCH and ACK answer as they do when nothing is open. Writes, WATCH, BEGIN, FLUSH WAL, CHECK TABLE and BACKUP return `INVALID_ARGUMENT reason=invalid_argument` on a standalone read-only server.
+
+[Replication controls](protocol/replication-group.md) have separate admission checks. On a standalone server, REPLICATION HELLO returns `INVALID_ARGUMENT reason=replication_fenced` and REPLICATION FETCH returns `AUTH_FAILED reason=peer_required`.
 
 Reads see what the writer has put in its files; a relaxed table can keep the latest changes in the writer's memory until FLUSH WAL.
 A chunk read by GET BLOCK or GET CHUNK stays in memory, within `--max-loaded-chunks`, and is read from the files again only after the writer changed its table.
@@ -319,7 +304,9 @@ See [Operations](OPERATIONS.md) for setup and recovery and the [durability contr
 ## Table geometry
 
 Create tables with `CREATE TABLE`; see [Tables](reference/tables/table-statements.md).
-The default chunk is 16 × 16 blocks and the default large chunk is 8 × 8 chunks.
+
+The default chunk is 16 × 16 blocks. A third CHUNK side selects 3D. LARGE defaults to 8 × 8 chunks in 2D and 8 × 8 × 1 in 3D.
+
 Geometry belongs to the table definition and remains fixed for the table's lifetime.
 Column types are defined with `CREATE TABLE` and can be changed with `ALTER TABLE`.
 

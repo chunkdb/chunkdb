@@ -33,7 +33,7 @@ kind = 1
 name = 'grass'
 ```
 
-The write returns the containing chunk's **version**. Use `GET BLOCK ... WITH VERSION` to read a block and its version together, then use `IF VERSION` to make a conditional write.
+The write returns the containing chunk's **version**. Read the row and its chunk version with `GET BLOCK 0 0 FROM example_grid WITH VERSION`. To update only if the chunk still has version 1, run `SET BLOCK 0 0 IN example_grid kind = 2 IF VERSION 1` outside a transaction.
 
 ## Documentation
 

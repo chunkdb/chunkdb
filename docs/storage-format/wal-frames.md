@@ -16,8 +16,6 @@ Collection frames have no TAG and zero spans for the full payload/presence.
 They have an empty VAR_REPLACE when the schema has variable columns.
 Archives apply them without an extra user change.
 
-<!-- Next free WAL record type is 6. -->
-
 | Type | Record body |
 |---|---|
 | 1 SPAN | `offset:u32` followed by at least one state byte |

@@ -5,10 +5,13 @@ SET CHUNK 0 0 IN world BLOCKS (SET 0 0 kind = 3), (SET 1 0 kind = 5), (DELETE 0 
 ```
 
 Each edit uses global block coordinates and must name a distinct block in the specified chunk.
-SET assigns literal or parameter values to named block columns. It retains other values of existing blocks and initializes new blocks by the usual [SET BLOCK rules](../blocks/block-statements.md#notes).
+
+SET assigns literal or parameter values to named block columns. Omitted values follow the [SET BLOCK rules](../blocks/block-statements.md#notes), including [commit-time stamps](../tables/commit-time.md).
+
 DELETE clears the block and its values.
 The edits use the same block checks and variable-byte limits as individual edits, in list order.
-Other blocks and chunk columns stay as they were. Initialize REQUIRED chunk columns before the first BLOCKS write.
+
+Other blocks and chunk columns stay as they were. Initialize any REQUIRED chunk column without a default before the first BLOCKS write.
 
 The statement requires WRITE and accepts 1 to 1024 edits under the request-line limit.
 If a condition or validation fails, the whole edit list is refused.

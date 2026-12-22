@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `schema_demo`; use a server where that table does not exist.
+Run these examples with a fresh data directory and the default server settings to reproduce the table list, revision and options.
 
 ```cql docs-check session=main
 CREATE TABLE schema_demo (kind u8, name text(16) NULL) CHUNK 2 x 2

@@ -10,8 +10,10 @@ A check refuses a block only when its condition is false: NULL (unknown) passes,
 It reads the block's columns and its position (`pos_x`, `pos_y`, `pos_z`); parameters, chunk columns, NOW() and EXISTS are refused.
 An unnamed check is named `column_check` after its column, or after the first column it reads (`check` when it reads none), with `_2`, `_3` and so on when that name is taken.
 
-Every write that leaves a block present checks it as written: SET BLOCK with the columns it keeps and a new block's defaults, IF VERSION and IF ABSENT writes, SET CHUNK whole or with COLUMNS for every present block of the result, and MIGRATE.
-In a transaction, a SET BLOCK or SET CHUNK that fails a check is refused at the statement, and COMMIT checks again every block it changes.
+Checks apply to the resulting block, including defaults and any values a write keeps. They cover SET BLOCK and SET CHUNK writes, including conditional writes, projected forms and BLOCKS edits.
+
+In a transaction, checks that read a DEFAULT COMMIT_TIME column wait for the stamp at COMMIT. SET BLOCK and SET CHUNK enforce other checks immediately. COMMIT checks every changed block. See [Commit time](commit-time.md).
+
 DELETE always passes; a check that cannot be evaluated, such as one dividing by zero, refuses the write with INVALID_ARGUMENT or OUT_OF_RANGE naming the check and the block.
 A table without checks evaluates nothing when it is written.
 A DEFAULT that fails a check is accepted by the schema change and refused only at the first write that gives a new block that DEFAULT.

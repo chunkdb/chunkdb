@@ -20,6 +20,8 @@ ALTER TABLE table DROP CHECK [IF EXISTS] name
 ALTER TABLE table SET option = value
 ALTER TABLE table RENAME TO name
 DROP TABLE [IF EXISTS] table
+CREATE INDEX [IF NOT EXISTS] name ON table (column [PREFIX n])
+DROP INDEX [IF EXISTS] name ON table
 RECOVER TABLE table
 CHECK TABLE table [CHUNK cx cy [cz] | AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1] | AREA AROUND cx cy [cz] RADIUS r]
 SWAP TABLES table, table
@@ -34,11 +36,12 @@ PROMOTE TABLE name
 ## Arguments
 
 - CQL table names match `[a-z][a-z0-9_]*` and are at most 64 bytes. See the reserved names below.
+- For index key types and prefix lengths, see [Secondary indexes](secondary-indexes.md).
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.
 - `REQUIRED`: SET BLOCK must supply a REQUIRED block column when creating a block, even if it has a default. The first write to a chunk must supply a REQUIRED chunk column only if it has no default. NULL and REQUIRED are mutually exclusive.
 - `DEFAULT`: the value used when a column may be omitted while creating a block or initializing a chunk.
-- `DEFAULT COMMIT_TIME`: a `u64` column that is not NULL takes, in Unix milliseconds, the time of each commit that creates the block or changes another of its values; see [Commit time](commit-time.md#commit-time).
+- `DEFAULT COMMIT_TIME` stamps a non-nullable `u64` block column in Unix milliseconds on insert or change. An explicitly changed value takes precedence. See [Commit time](commit-time.md#commit-time).
 - `CHUNK`: blocks per chunk, default `16 x 16`; a third side selects a three-dimensional table, and geometry is fixed after creation.
 - `LARGE`: chunks per disk file group. The default is `8 x 8` for 2D and `8 x 8 x 1` for 3D. An explicit LARGE must have the same number of dimensions as CHUNK.
 - `CHUNK COLUMNS`: one metadata row per chunk, with an independent column namespace and stable IDs.

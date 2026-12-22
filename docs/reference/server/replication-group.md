@@ -61,4 +61,4 @@ The peer transfer has a single 30-second deadline. Use `--replication-catch-up-t
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. The statement reports whether the local server is standalone, requires bootstrap input, or has persisted membership. It also reports the active write and election fences and the voter roster. Members that can serve peer fetches report `commit_term` and `commit_index` for the cut they serve. [Replication group protocol](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`. Managed servers report `bootstrap_required` or `bootstrapped`, the active write and election fences and the voter roster. The roster is empty before bootstrap. Members that can serve peer fetches report `commit_term` and `commit_index` for the cut they serve. [Replication group protocol](../../protocol/replication-group.md)

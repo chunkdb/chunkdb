@@ -22,7 +22,8 @@ Cache size, chunk geometry, column widths, variable values, concurrency, and dur
 Test realistic coordinate distributions and data sizes when choosing settings.
 A sparse workload can exercise more filesystem entries and cold reads than a dense one.
 
-Per-table cache accounting updates the charge with a relaxed atomic operation on admission, on a charge change during checkpoint or read-only refresh, and on release of the cached instance. The `chunkdb_large_world_bench` scenarios `evict-load` and `sparse-writes` include these paths and report the table's charge before and after the timed window.
+Use [SHOW TABLE STATS](reference/chunks/table-stats.md) to compare `cache_bytes` before and after the run. The estimate updates on load, checkpoint, read-only refresh and release.
+
 Warm-up process RSS also includes open WAL streams and memory retained by the allocator. Record both when sizing a cache.
 
 See [Server flags](SERVER_FLAGS.md), [Durability](DURABILITY_CONTRACT.md), and [Limitations](KNOWN_LIMITATIONS.md).

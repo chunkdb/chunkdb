@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `aggregate_demo`; use a server where that table does not exist.
+Use a fresh data directory to reproduce the versions shown for `aggregate_demo`.
 
 ```cql docs-check session=main
 CREATE TABLE aggregate_demo (height i16, depth f64 NULL) CHUNK 2 x 2

@@ -48,10 +48,9 @@ Adding a block to a never-written chunk and deleting it before COMMIT can still 
 A failed block condition can retain an observation of the block. A condition or expression that reads chunk columns can register a whole-chunk dependency before a write limit refuses the write. Changes to those dependencies can make COMMIT with staged writes conflict.
 RETURNING answers a null `version` for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](../blocks/publish.md#publish) stages its message, and COMMIT publishes it in the transaction's change; a second PUBLISH is refused and leaves the transaction open, and a transaction that publishes commits even when it changes nothing.
-A conflict ends its work and writes nothing.
-The connection keeps returning that conflict until ROLLBACK or COMMIT closes it; SHOW CONNECTIONS, CANCEL and KILL CONNECTION still return their own reply.
 
-The CLI automatically rolls back a statement conflict; direct clients must clear the conflict themselves.
+A conflicting COMMIT ends the transaction without writing. A conflict on an earlier statement repeats until ROLLBACK or COMMIT closes the aborted transaction. The CLI rolls it back automatically. SHOW CONNECTIONS, CANCEL and KILL CONNECTION still return their own replies.
+
 ROLLBACK without an open transaction succeeds; COMMIT without one fails.
 Closing the connection rolls back its transaction.
 COMMIT is durable in every [Durability](../../durability/write-acknowledgements.md) mode.

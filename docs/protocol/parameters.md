@@ -17,13 +17,16 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | text, bytes | UTF-8 text or uninterpreted bytes, within the column bound. |
 | SET CHUNK form | Chunk form defined by [Chunk form](chunk-form.md#chunk-form). |
 | Expression | The type of the column operand it meets ([Conditions](../cql/conditions.md#conditions)). |
-| IF VERSION $n | 8-byte little-endian u64. |
+| SET BLOCK or DELETE BLOCK IF VERSION $n | 8-byte little-endian u64. SET CHUNK requires a literal version. |
+| CREATE USER or ALTER USER VERIFIER, including ADD VERIFIER | [SCRAM verifier](../reference/users/user-statements.md#arguments), at most 512 bytes. |
+| APPLY or APPLY CATALOG | One [RESP3 push](../reference/feed/apply.md) up to `--feed-buffer-bytes`. |
 | PUBLISH $n | The message bytes, at most `limits.max_message_bytes`. |
 | TAG $n | The write tag as 0–256 binary bytes. |
 
-The server bounds a frame before reading its body where the statement's schema permits it.
-For SET BLOCK, DELETE BLOCK and the META and BLOCKS forms of SET CHUNK, the sum of actual declared frame lengths is bounded at 67,117,056 bytes, or 67,117,312 bytes with TAG. Add `limits.max_message_bytes` when PUBLISH also uses a parameter.
-The TAG allowance applies even to an empty tag frame. Each header is checked before its payload is read or allocated. NULL frames add no payload bytes. SET CHUNK with a chunk-form parameter has its own form bound. Small values remain accepted when their columns allow larger maxima.
+The combined payload limit is 67,117,056 bytes for WHERE parameters on reads, SET BLOCK, DELETE BLOCK, and SET CHUNK with META or BLOCKS. Add 256 bytes for an explicit TAG, even when empty, and `limits.max_message_bytes` for a PUBLISH parameter. SET CHUNK with a form has a separate form bound.
+
+The server checks each declared length before reading the body. NULL contributes zero bytes. The total uses actual lengths, so several small values can fit even if their column maxima add up to more.
+
 An oversized typed frame ordinarily closes the connection with `PROTOCOL reason=parameter_frame_limit`. Exceeding the combined parameter payload limit closes it with `INVALID_ARGUMENT reason=statement_parameter_limit`.
 Invalid statements, missing tables and unknown parameter columns drain their frames under `--max-unparsed-parameter-bytes`, default 1048576 payload bytes.
 Before HELLO, a non-handshake statement or wrong protocol version receives PROTOCOL and closes without waiting for advertised frames.
@@ -32,4 +35,4 @@ Repeated or gapped indices still determine the drain count by token occurrence; 
 After draining, SYNTAX, UNKNOWN_COMMAND or the semantic error leaves the connection usable.
 Malformed framing or an excessive discard size receives PROTOCOL and closes; unread payload bytes never become statements.
 
-A bounded fixed-width value of the wrong length returns INVALID_ARGUMENT and preserves the connection.
+A short fixed-width parameter within its frame limit returns INVALID_ARGUMENT and leaves the connection usable.

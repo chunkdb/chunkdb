@@ -1,7 +1,6 @@
 # WATCH, WATCH AREA, WATCH CATALOG, ACK, UNWATCH, CREATE SLOT, DROP SLOT, SHOW SLOTS, APPLY, APPLY CATALOG
 
-You stream a table's committed changes and retain a consumer position with a durable slot.
-A durable slot retains changes until your acknowledged position is saved.
+WATCH streams committed changes. A durable slot saves your acknowledged position and retains later changes up to its [retention limit](feed/watch-and-slot-statements.md#limits).
 
 ## Contents
 

@@ -1,7 +1,6 @@
 # Reset a forgotten password
 
-You replace a user's password while preserving their data and rights.
-Stop the server before running the offline administration tool.
+Stop the standalone server and run `chunkdb_admin` to replace a user's password while preserving data and rights. The tool refuses a directory managed by a [replication group](reference/server/replication-group.md).
 
 ## Docker
 

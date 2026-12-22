@@ -6,6 +6,7 @@ The HELLO reply advertises the following capabilities.
 - `area_scale`
 - `block_batches`
 - `block_selection`
+- `block_value_lookup`
 - `channel_binding`
 - `connection_controls`
 - `failover`
@@ -31,6 +32,5 @@ The HELLO reply advertises the following capabilities.
 - `watch_catalog`
 - `watch_channel`
 - `write_tags`
-- `block_value_lookup`
 
 Managed directories also advertise `quorum_failover` and include a group map in `replication`. [Replication group protocol](replication-group.md)

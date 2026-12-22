@@ -1,6 +1,7 @@
 # Quarantined chunks
 
-`chunkdb_admin quarantine` sets a damaged chunk's files aside offline, under the writer lock.
+`chunkdb_admin quarantine` sets a damaged chunk's files aside under the exclusive writer lock. It requires a standalone directory and a primary table using native WAL.
+
 Each run makes an entry `.chunkdb.quarantine/<chunk stem>.<Unix ms>.<nonce hex8>/` in the table directory, such as `C_3_-1.1795529706868.1a2b3c4d`.
 It hard-links the chunk's WAL and image there under their own names, syncs them and the entry, then publishes `quarantine.record` by synced atomic replacement:
 

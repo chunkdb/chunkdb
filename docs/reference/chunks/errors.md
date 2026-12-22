@@ -8,7 +8,7 @@
 | INVALID_ARGUMENT | Encoded scan rows exceed the scan reply byte limit. | Request fewer rows or read chunk forms individually with GET CHUNK. |
 | INVALID_ARGUMENT | SCALE does not divide every chunk side, or a column type does not accept the reduction. | Choose another factor, reduction or COLUMNS. |
 | INVALID_ARGUMENT | The geometry, values, or arguments are invalid. | Check the table and syntax. |
-| INVALID_ARGUMENT | WHERE names an unknown column, mixes types, has a parameter with no column to take its type from or of the wrong size, or divides an integer by zero. | Check DESCRIBE and the condition. |
+| INVALID_ARGUMENT | WHERE names an unknown column, mixes types, uses a parameter with no column to infer its type from or a short fixed-width parameter, or divides an integer by zero. | Check DESCRIBE and the condition. |
 | INVALID_ARGUMENT | You run SET CHUNK on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
 | OUT_OF_RANGE | The encoded area reply exceeds its limit, or the first scan candidate exceeds the scan's data budget. | Read a smaller area or scan with a narrower result. |
@@ -16,6 +16,7 @@
 | PERMISSION_DENIED | You lack READ or WRITE. | Request access. |
 | RESYNC_REQUIRED reason=history_lost | SINCE is below the retained-deletion floor. | Rebuild the consumer's state and resume at an admitted position. |
 | SCHEMA_MISMATCH | Your chunk uses another schema version. | Read DESCRIBE and encode again. |
+| PROTOCOL reason=parameter_frame_limit | A WHERE frame exceeds its column's parameter size and the connection closes. | Reconnect and use the [parameter encoding](../../protocol/parameters.md). |
 | SYNTAX | SCAN CHUNKS uses SINCE with WHERE or BLOCKS and omits WITH DATA, or has a condition that does not parse. | Add WITH DATA and check the [condition rules](../../cql/conditions.md#conditions). |
 | VERSION_MISMATCH | The destination version differs, or IF ABSENT found it populated. The reply includes `current`. | Read it again and recompute. |
 | INVALID_ARGUMENT `reason=no_index`, `reason=index_unavailable` or `reason=index_candidate_limit` | An opted-in GET BLOCKS filter covers more than 16 chunks and cannot use an index within its page bounds. | Add ALLOW SCAN, use a smaller selector or narrow an indexed comparison. |

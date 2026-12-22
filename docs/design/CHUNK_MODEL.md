@@ -1,9 +1,6 @@
 # Chunk model
 
-This design addresses [#133](https://github.com/chunkdb/chunkdb/issues/133).
-It specifies geometry, chunk columns, sectioned forms, retained empty chunks and a populated-coordinate index.
-The implementation must switch every persistent and transport surface together before advertising the `chunk_model` capability.
-Development directories with superseded formats are refused before any data-file mutation.
+`chunk_model` is a [storage feature](../storage-format/feature-flags.md). Clients learn the geometry and chunk columns from DESCRIBE. The [HELLO capabilities](../protocol/hello-features.md) separately identify supported operations.
 
 ## Geometry and schema
 
@@ -83,7 +80,9 @@ Such a page takes one step per unchanged run and visits every coordinate of each
 Runs are not merged when they shrink; an emptied run other than the first is removed and reused by a later split.
 A split that moves a coordinate to a new run stores the move before it reads the revision, and a write stores its revision before it reads its run, both sequentially consistent, so the new run's bound covers every completed write.
 These atomics are candidate hints, not a coherent returned chunk image; forms, producing revision and time are revalidated together under the chunk lock or obtained from a checked retained tombstone.
-`SCAN SINCE` uses only the node's acquire-loaded producing revision for its lower-bound prefilter and never excludes an entry because of its population flag or a revision above the captured completed frontier.
+
+`SCAN CHUNKS ... SINCE` uses only the node's acquire-loaded producing revision for its lower-bound prefilter and never excludes an entry because of its population flag or a revision above the captured completed frontier.
+
 The completed-frontier capture acquires the publication ordering of every producer it covers, so a node revision at or below the promised position cannot remain unpublished to that scan.
 Ordinary scans may use a false population hint to omit a coordinate at that concurrent committed transition; every included coordinate is revalidated before output.
 The chunk cache retains only a borrowed node pointer owned by its table index, and failed first-write reservations remove their unpublished node while still holding that chunk's lock and clear that cached pointer.
@@ -142,7 +141,9 @@ A failure before tombstone publication leaves the original artifacts intact.
 Uncertain publication or removal fences serving until recovery completes the decision idempotently.
 A newer committed artifact resurrects a chunk; equal or older artifacts are suppressed only by a validated committed-empty boundary.
 `GET CHUNK` synthesizes an empty current-schema form with the retained producing version and time.
-Ordinary area reads and scans omit tombstones; `SCAN SINCE` includes them and advertises a retained-deletion floor.
+
+Ordinary area reads and scans omit tombstones. `SCAN CHUNKS ... SINCE` includes retained deletions and reports the retained-deletion floor.
+
 Requests below that floor fail explicitly instead of silently omitting deletions.
 
 Compaction requires exclusive mutation admission and persists its exact inclusive operation floor separately from the cumulative deletion floor.

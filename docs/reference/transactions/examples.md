@@ -1,6 +1,6 @@
 # Examples
 
-These examples create `transfer_demo`; use a server where that table does not exist.
+Use a fresh data directory to reproduce the versions. Run each transaction within the [transaction lifetime](../../TRANSACTIONS.md#limits), five seconds by default.
 
 ```cql docs-check session=main
 CREATE TABLE transfer_demo (gold u16) CHUNK 2 x 2
