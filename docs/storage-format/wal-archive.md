@@ -2,7 +2,7 @@
 
 With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file, the time floor and the last published catalog snapshot. See the [design](../design/WAL_ARCHIVE.md).
 Each pass hard-links every sealed segment of `.chunkdb.feed/`, its `.base` descriptor and its pinned `.chk` image if the descriptor requires one into `table.<epoch hex32>/`. It checks the required files and syncs the links before slot retention may remove the `.chunkdb.feed/` names.
-A changed table manifest is staged there as `table.<schema version>.<SHA-256>.manifest`; a changed users file and migrations ledger are staged in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
+The writer stages `table.<schema version>.<SHA-256>.manifest` there when the manifest changes or a pending segment needs it for validation. It stages a changed users file and migrations ledger in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
 Archive files keep the same relative names and are written once: `--archive-dir` copies to `.<name>.copy`, syncs it, renames it without replacing and syncs the directory.
 An existing file counts as shipped after a byte-for-byte comparison and a sync of the file and its directory.
 

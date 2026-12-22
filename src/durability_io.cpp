@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -84,6 +85,9 @@ void WriteAtomicTempFile(const std::filesystem::path& path, const std::vector<st
 }
 
 namespace {
+#ifdef CHUNKDB_FAILPOINTS
+thread_local std::function<void(const std::filesystem::path&)> before_directory_sync;
+#endif
 std::atomic<bool> g_directory_sync_observed{false};
 std::mutex g_directory_sync_observer_mutex;
 std::function<void(const std::filesystem::path&)> g_directory_sync_observer;
@@ -116,6 +120,12 @@ void NoteFileSynced(NativeFilePath path) {
     }
 }
 }  // namespace
+
+#ifdef CHUNKDB_FAILPOINTS
+void SetBeforeDirectorySyncHookForTests(std::function<void(const std::filesystem::path&)> hook) {
+    before_directory_sync = std::move(hook);
+}
+#endif
 
 void SetDirectorySyncObserverForTests(std::function<void(const std::filesystem::path&)> observer) {
     std::lock_guard lock(g_directory_sync_observer_mutex);
@@ -367,23 +377,12 @@ std::error_code RenameByHandle(
     const std::filesystem::path& tmp_path,
     const std::filesystem::path& target_path,
     bool replace_if_exists) {
-    const std::wstring tmp_w = tmp_path.wstring();
-    HANDLE tmp_handle = CreateFileW(
-        tmp_w.c_str(),
-        DELETE | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (tmp_handle == INVALID_HANDLE_VALUE) {
-        return std::error_code(static_cast<int>(GetLastError()), std::system_category());
-    }
-
     // Preserve native absolute names: CRT absolute-path normalization can
     // damage UNC roots and extended namespace prefixes before rename.
     const std::wstring target_w = target_path.native().starts_with(L"\\\\") ?
         target_path.native() : std::filesystem::absolute(target_path).wstring();
+    if (kFailpointsCompiled && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_BUFFER_ALLOC_ONCE"))
+        throw std::bad_alloc();
     std::vector<std::uint8_t> rename_bytes(
         sizeof(FILE_RENAME_INFO) + target_w.size() * sizeof(wchar_t));
     auto* rename_info = reinterpret_cast<FILE_RENAME_INFO*>(rename_bytes.data());
@@ -399,9 +398,16 @@ std::error_code RenameByHandle(
     constexpr DWORD replace_with_posix_semantics = 0x00000001U | 0x00000002U;
     if (replace_if_exists)
         std::memcpy(rename_bytes.data(), &replace_with_posix_semantics, sizeof(DWORD));
+    const bool unsupported = replace_if_exists && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_INFO_EX_UNSUPPORTED_ONCE");
+    // Finish all fallible preparation before acquiring the handle. Keep
+    // the checked close below for both rename outcomes.
+    const HANDLE tmp_handle = CreateFileW(tmp_path.c_str(), DELETE | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (tmp_handle == INVALID_HANDLE_VALUE)
+        return std::error_code(static_cast<int>(GetLastError()), std::system_category());
     BOOL rename_ok = FALSE;
     DWORD rename_error = ERROR_SUCCESS;
-    if (replace_if_exists && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RENAME_INFO_EX_UNSUPPORTED_ONCE")) {
+    if (unsupported) {
         rename_error = ERROR_INVALID_PARAMETER;
     } else {
         rename_ok = SetFileInformationByHandle(
@@ -496,7 +502,8 @@ void SyncDirectoryHandle(HANDLE handle, const std::filesystem::path& path, bool 
 }
 
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
-bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
+bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure,
+    const std::function<void()>* rewrite = nullptr) {
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -510,6 +517,7 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
     try {
         {
             const DurabilitySyncState::Active sync(handle, path);
+            if (rewrite) (*rewrite)();
 #ifdef CHUNKDB_FAILPOINTS
             inject_failure = inject_failure || ConsumeFailpointEnv("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE");
 #endif
@@ -524,6 +532,9 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
 }
 
 bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool inject_failure) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (before_directory_sync) before_directory_sync(path);
+#endif
     const std::wstring path_w = path.wstring();
     HANDLE handle = CreateFileW(
         path_w.c_str(),
@@ -811,7 +822,8 @@ std::error_code ExchangeDirectories(
 // drive to flush its cache as well (F_FULLFSYNC); plain fsync does not.
 namespace {
 // Returns false, without syncing, when `missing_ok` and `path` does not exist.
-bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
+bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure,
+    const std::function<void()>* rewrite = nullptr) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         const int open_error = errno;
@@ -823,6 +835,7 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
     try {
         {
             const DurabilitySyncState::Active sync(fd, path);
+            if (rewrite) (*rewrite)();
             SyncFdDurably(fd, path, false, true, inject_failure);
         }
         CloseFdChecked(fd, path, "failed to close synced file");
@@ -836,6 +849,9 @@ bool SyncFileAt(NativeFilePath path, bool missing_ok, bool inject_failure) {
 }
 
 bool SyncDirectoryAt(const std::filesystem::path& path, bool missing_ok, bool inject_failure) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (before_directory_sync) before_directory_sync(path);
+#endif
     int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         const int open_error = errno;
@@ -924,6 +940,10 @@ void SyncFilePath(const std::filesystem::path& path) {
     SyncNativeFilePath(path);
 }
 
+void RewriteAndSyncFile(const std::filesystem::path& path, const std::function<void()>& rewrite) {
+    if (SyncFileAt(path, false, false, &rewrite)) NoteFileSynced(path);
+}
+
 bool SyncFilePathIfPresent(const std::filesystem::path& path) {
     if (!SyncFileAt(path, true, false)) return false;
     NoteFileSynced(path);
@@ -976,9 +996,28 @@ void SyncParentDirectory(const std::filesystem::path& path) {
     SyncDirectoryPath(parent);
 }
 
-bool EnsureDirectoryPathExists(
-    const std::filesystem::path& path,
-    bool durable_sync) {
+namespace {
+enum class DirectorySync { kNone, kCreated, kBootstrap };
+
+// Whoever prepared this directory may have no way to let the writer sync its
+// parent. Report the unconfirmed link instead of refusing the directory. A
+// sync that starts and fails still refuses it.
+void ConfirmExistingDirectory(const std::filesystem::path& path) {
+    try {
+        SyncParentDirectory(path);
+    } catch (const SyncFailedError&) {
+        throw;
+    } catch (const std::system_error& error) {
+        if (error.code() != std::errc::permission_denied && error.code() != std::errc::operation_not_permitted) throw;
+        LogMessage(
+            LogLevel::kWarn,
+            LogComponent::kStore,
+            "no permission to sync the parent of the data directory; its entry may be lost on power loss if it was just created",
+            {{"path", path.string()}, {"error", error.what()}});
+    }
+}
+
+bool EnsureDirectory(const std::filesystem::path& path, DirectorySync sync) {
     if (path.empty()) {
         return false;
     }
@@ -987,6 +1026,9 @@ bool EnsureDirectoryPathExists(
     const auto status = std::filesystem::symlink_status(path, status_ec);
     if (!status_ec) {
         if (std::filesystem::is_directory(status)) {
+            // Each mkdir is synced before creating its child, so only the
+            // deepest existing link can still need confirmation on retry.
+            if (sync == DirectorySync::kBootstrap && path != path.root_path()) ConfirmExistingDirectory(path);
             return false;
         }
         throw std::runtime_error(
@@ -1000,22 +1042,32 @@ bool EnsureDirectoryPathExists(
 
     const auto parent = path.parent_path();
     if (!parent.empty() && parent != path) {
-        (void)EnsureDirectoryPathExists(parent, durable_sync);
+        (void)EnsureDirectory(parent, sync);
     }
 
     const bool created = CreateOwnerOnlyDirectory(path);
 
-    if (!created || !durable_sync) {
+    if (sync == DirectorySync::kNone || (!created && sync != DirectorySync::kBootstrap)) {
         return created;
     }
 
-    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_DIR_CREATE_BEFORE_PARENT_SYNC_ONCE")) {
+    if (created && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_DIR_CREATE_BEFORE_PARENT_SYNC_ONCE")) {
         throw std::runtime_error(
             "injected directory durability failure before parent sync: " + path.string());
     }
 
     SyncParentDirectory(path);
-    return true;
+    return created;
+}
+}  // namespace
+
+bool EnsureDirectoryPathExists(const std::filesystem::path& path, bool durable_sync) {
+    return EnsureDirectory(path, durable_sync ? DirectorySync::kCreated : DirectorySync::kNone);
+}
+
+void EnsureWriterDataDirectory(const std::filesystem::path& manifest) {
+    const auto mode = std::filesystem::exists(manifest) ? DirectorySync::kCreated : DirectorySync::kBootstrap;
+    (void)EnsureDirectory(manifest.parent_path(), mode);
 }
 
 }  // namespace chunkdb

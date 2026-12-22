@@ -10,6 +10,7 @@ A format-5 seal can certify a positive time bound B. The archive advances the ta
 
 Feed retention removes the originals only after the archiver has synced the staging links and their directory's parent, including after a failed sync on a previous pass.
 The publisher checks each new segment's replay descriptor and required pinned image before retention may remove the feed files. A seal inventory cannot certify a staged segment whose replay base is missing or differs from its descriptor.
+Before publishing a seal, the writer checks the staged WAL's epoch, chunk coordinates, complete frames, checksums and revision range. A damaged segment or a mismatch between the checked bytes and the shipment stops the pass and leaves the previous seal in effect. The failure repeats on every pass until the staged bytes are intact again. If no intact copy exists, restart without archiving to end the chain, then start a new chain and take a new backup.
 
 A busy, fenced or otherwise unsealed table carries its last published position if available. A pending catalog recovery decision prevents a new seal until writer restart. Writes beyond the newest certified position and changes a dropped table made after its last seal have no archive durability guarantee.
 

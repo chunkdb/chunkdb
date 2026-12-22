@@ -16,13 +16,21 @@ namespace chunkdb {
 bool EnsureDirectoryPathExists(
     const std::filesystem::path& path,
     bool durable_sync);
+// Create the directory containing the manifest. Before first publication,
+// also confirm a visible link left by a failed or concurrent bootstrap.
+void EnsureWriterDataDirectory(const std::filesystem::path& manifest);
 void SyncFilePath(const std::filesystem::path& path);
+// Open the sync descriptor before the first in-place write so writeback
+// errors during the rewrite cannot predate the descriptor's error cursor.
+void RewriteAndSyncFile(const std::filesystem::path& path, const std::function<void()>& rewrite);
 void SyncNativeFilePath(NativeFilePath path, bool inject_failure = false);
 void SyncDirectoryPath(const std::filesystem::path& path);
 // As above, but return false instead of failing when `path` does not exist.
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path);
 [[nodiscard]] bool SyncDirectoryPathIfPresent(const std::filesystem::path& path);
 #ifdef CHUNKDB_FAILPOINTS
+// Runs on the calling thread before opening a directory for sync.
+void SetBeforeDirectorySyncHookForTests(std::function<void(const std::filesystem::path&)> hook);
 void SyncFilePath(const std::filesystem::path& path, bool inject_failure);
 void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure);
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failure);

@@ -26,6 +26,7 @@
 #include <winioctl.h>
 #else
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -77,6 +78,74 @@ void DecisionAndScopeAdmission() {
     for (unsigned i = 0U; i < 4U; ++i) oversized[60U + i] = static_cast<std::uint8_t>(header_crc >> (8U * i));
     Reject([&] { (void)InspectCommitOwnerBootstrapHeader(std::span(oversized).first(64U)); });
 }
+
+void DurableDataDirectoryCreation() {
+    for (const bool catalog : {false, true}) {
+        for (const auto interrupted : {0U, 1U, 2U, 3U}) {
+            test::ScopedTempDir temporary("chunkdb-bootstrap-directories");
+            const auto base = std::filesystem::canonical(temporary.path());
+            const auto root = base / "first" / "second" / "data";
+            const std::array parents{base, base / "first", root.parent_path()};
+            const auto open = [&] {
+                StoreConfig config;
+                config.data_dir = root;
+                config.durability_mode = DurabilityMode::kFsyncWal;
+                config.background_maintenance = false;
+                if (catalog) {
+                    TableCatalog writer(CatalogConfigFromStoreConfig(config));
+                } else {
+                    ChunkStore writer(config);
+                }
+            };
+            // Interrupt each mkdir before its parent sync. A failed sync
+            // on retry must still block the next mkdir or the manifest.
+            if (interrupted != 0U) {
+                std::filesystem::create_directories(parents[interrupted - 1U]);
+                const auto visible = interrupted == parents.size() ? root : parents[interrupted];
+                for (const auto* point : {"CHUNKDB_FAILPOINT_DIR_CREATE_BEFORE_PARENT_SYNC_ONCE",
+                                          "CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE"}) {
+                    txn_test::ScopedEnv fail(point, "1");
+                    Reject(open);
+                    assert(std::filesystem::is_directory(visible) && std::filesystem::is_empty(visible));
+                }
+            }
+            std::size_t next = interrupted == 0U ? 0U : interrupted - 1U;
+            struct Reset { ~Reset() { SetDirectorySyncObserverForTests({}); } } reset;
+            SetDirectorySyncObserverForTests([&](const auto& path) {
+                if (next < parents.size() && path == parents[next]) {
+                    assert(std::filesystem::is_directory(next + 1U == parents.size() ? root : parents[next + 1U]));
+                    // Another opener wins the final mkdir while we confirm
+                    // the interrupted middle directory. Its link needs a sync too.
+                    if (interrupted == 2U && next == 1U) assert(std::filesystem::create_directory(root));
+                    ++next;
+                }
+                if (path == root) assert(next == parents.size());
+            });
+            open();
+            assert(next == parents.size());
+        }
+    }
+}
+
+#ifndef _WIN32
+// The writer may use a prepared directory whose parent it cannot open, but
+// does not report a directory it creates there as durable.
+void DataDirectoryBelowUnreadableParent() {
+    test::ScopedTempDir temporary("chunkdb-bootstrap-unreadable-parent");
+    const auto parent = temporary.path() / "parent";
+    std::filesystem::create_directories(parent / "prepared");
+    struct Restore {
+        std::filesystem::path path;
+        ~Restore() {
+            std::error_code ignored;
+            std::filesystem::permissions(path, std::filesystem::perms::owner_all, ignored);
+        }
+    } restore{parent};
+    std::filesystem::permissions(parent, std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec);
+    EnsureWriterDataDirectory(parent / "prepared" / "manifest");
+    if (::geteuid() != 0) Reject([&] { EnsureWriterDataDirectory(parent / "created" / "manifest"); });
+}
+#endif
 
 void StandaloneCreationAndMissingOwner() {
     test::ScopedTempDir temporary("chunkdb-owner-store-bootstrap");
@@ -862,7 +931,11 @@ int main(int argc, char** argv) {
         } else return 2;
         return 3;
     }
-    DecisionAndScopeAdmission(); StandaloneCreationAndMissingOwner();
+    DecisionAndScopeAdmission(); DurableDataDirectoryCreation();
+#ifndef _WIN32
+    DataDirectoryBelowUnreadableParent();
+#endif
+    StandaloneCreationAndMissingOwner();
     BorrowedAndShortBootstrapOwnership();
     CatalogContextsAndSingleUse(); PendingCreationKeepsIdentity();
     HistoricalActivationRecoversWithoutOwner(); SparseDecisionAdmission();

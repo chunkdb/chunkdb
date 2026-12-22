@@ -13,6 +13,7 @@
 #include <future>
 #include <latch>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -58,6 +59,7 @@ constexpr const char* kSyncFailure = "CHUNKDB_FAILPOINT_SHARED_LOG_SYNC_FAIL_ONC
 constexpr const char* kRollbackSyncFailure = "CHUNKDB_FAILPOINT_SHARED_LOG_ROLLBACK_SYNC_FAIL_ONCE";
 constexpr const char* kCrashDuringRollback = "CHUNKDB_FAILPOINT_CRASH_SHARED_LOG_ROLLBACK_BEFORE_SYNC_ONCE";
 constexpr const char* kCheckpointFailure = "CHUNKDB_FAILPOINT_CHECKPOINT_BEFORE_IMAGE_REPLACE_ONCE";
+constexpr const char* kAfterWalRemoval = "CHUNKDB_FAILPOINT_EMPTY_GC_AFTER_WAL_REMOVE_ONCE";
 constexpr const char* kNativeBeforeSync = "CHUNKDB_FAILPOINT_CRASH_WAL_BATCH_BEFORE_SYNC_ONCE";
 constexpr const char* kRepairRange = "CHUNKDB_FAILPOINT_CRASH_SHARED_REDO_RANGE_ONCE";
 constexpr std::uint64_t kSegmentHeader = 40U;
@@ -260,6 +262,51 @@ void TestLogSyncFailure() {
     assert(recovered.GetBlockBits(0, 0) == kBefore);
     assert(recovered.GetBlockBits(4, 0) == kAbsent);
     assert(recovered.GetBlockBits(8, 0) == kAbsent);
+}
+
+void TestFailedCheckpointUnlinkSync() {
+    test::ScopedTempDir dir("chunkdb-shared-log-unlink-failure");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, kBefore);
+        txn_test::ScopedEnv failure(kAfterWalRemoval, "1");
+        Refuses([&] { store.CheckpointForTests(0, 0); }, "after WAL removal");
+        assert(!std::filesystem::exists(Wal(config, 0)));
+        Refuses([&] { store.SetBlockBits(0, 0, kAfter); }, "fail-closed");
+    }
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == kBefore);
+    recovered.SetBlockBits(0, 0, kAfter);
+}
+
+void TestActivateAfterCheckpointUnlink() {
+    test::ScopedTempDir dir("chunkdb-shared-log-activate-after-unlink");
+    const auto config = Config(dir.path());
+    auto options = CatalogConfigFromStoreConfig(config);
+    options.shared_durability_log_for_new_tables = false;
+    TableCatalog catalog(options);
+    const auto table = catalog.Create("world", config.geometry, catalog.default_options());
+    std::filesystem::path wal;
+    {
+        const auto lease = table->Acquire();
+        auto& store = lease->store();
+        wal = ChunkWalPath(store.data_dir(), store.geometry(), {0, 0});
+        store.SetBlockBits(0, 0, kBefore);
+        txn_test::ScopedEnv failure(kAfterWalRemoval, "1");
+        Refuses([&] { store.CheckpointForTests(0, 0); }, "after WAL removal");
+        assert(!std::filesystem::exists(wal));
+    }
+    // Activation reuses the open store and its directory cache.
+    std::atomic<bool> synced{false};
+    SetDirectorySyncObserverForTests([&](const auto& path) {
+        if (path == wal.parent_path() && !std::filesystem::exists(wal)) synced = true;
+    });
+    assert(catalog.EnableFeature("shared_durability_log"));
+    table->Acquire()->store().SetBlockBits(0, 0, kAfter);
+    SetDirectorySyncObserverForTests({});
+    assert(synced);
 }
 
 struct FailingGroupGate final : SharedDurabilityLogTestHook {
@@ -976,6 +1023,18 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
         ChunkStore store(Config(table));
         return 3;
     }
+    if (scenario == "reuse-after-unlink") {
+        const auto config = Config(std::filesystem::canonical(table));
+        const auto wal = Wal(config, 0);
+        std::atomic<bool> removal_synced{false};
+        SetDirectorySyncObserverForTests([&](const auto& path) {
+            if (path == wal.parent_path() && !std::filesystem::exists(wal)) removal_synced = true;
+        });
+        ChunkStore recovered(config);
+        assert(recovered.GetBlockBits(0, 0) == kBefore);
+        recovered.SetBlockBits(0, 0, kAfter);
+        ExitAbruptly(removal_synced ? 86 : 87);
+    }
     if (scenario == "recover-and-crash") {
         const auto config = Config(table);
         const auto start = ReadLe64(LoadFile(Settled(config)), 32U);
@@ -994,6 +1053,11 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
         ExitAbruptly(86);
     }
     ChunkStore store(Config(table));
+    if (scenario == "checkpoint-unlink") {
+        txn_test::ScopedEnv failure(kAfterWalRemoval, "1");
+        Refuses([&] { store.CheckpointForTests(0, 0); }, "after WAL removal");
+        ExitAbruptly(86);
+    }
     if (scenario == "rollback-crash") {
         store.SetBlockBits(0, 0, kBefore);
         txn_test::ScopedEnv sync_fault(kSyncFailure, "1");
@@ -1315,6 +1379,77 @@ void TestCheckpointCoverage(const std::string& executable, bool failed_checkpoin
     }
     ChunkStore reopened(config);
     check(reopened);
+}
+
+void TestCheckpointUnlinkCrash(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-shared-log-unlink-crash");
+    const auto config = Config(dir.path());
+    PrepareMarkedStore(config);
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, kBefore);
+    }
+    const auto wal = Wal(config, 0);
+    const auto old_wal = LoadFile(wal);
+    assert(RunCrashChild(executable, dir.path(), "checkpoint-unlink") == 86);
+    assert(!std::filesystem::exists(wal));
+    const auto result = RunCrashChild(executable, dir.path(), "reuse-after-unlink");
+    assert(result == 86 || result == 87);
+    // Lose the new WAL name. The old entry can return only if the writer
+    // never synced the directory between unlink and reuse of offset zero.
+    assert(std::filesystem::remove(wal));
+    if (result == 87) AtomicWrite(wal, old_wal, true, true);
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == kAfter);
+    assert(result == 86);
+}
+
+void TestFailedNativeSyncRedo(const std::string& executable) {
+    test::ScopedTempDir dir("chunkdb-shared-log-writeback");
+    const auto config = Config(std::filesystem::canonical(dir.path()));
+    PrepareMarkedStore(config);
+    {
+        ChunkStore store(config);
+        store.SetBlockBits(0, 0, kBefore);
+    }
+    const auto wal = Wal(config, 0);
+    const auto prefix = std::filesystem::file_size(wal);
+    {
+        SmallSegments small;
+        ChunkStore store(config);
+        txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_BARRIER_FILE_SYNC_FAIL_ONCE", "1");
+        MaintenanceTurn turn;
+        store.SetBlockBits(1, 0, kAfter);
+        turn.Wait();
+        Refuses([&] { store.WalBarrier(); }, "FLUSH WAL sync failed");
+    }
+    const auto cut = LoadFile(Settled(config));
+    const auto sealed = LoadFile(Segment(config));
+    const auto cached = LoadFile(wal);
+    assert(cached.size() > prefix);
+    // Fail the native sync again during recovery, after the active segment
+    // is synced. No part of the recovery cut may be published on failure.
+    {
+        const auto active = Segment(config, kSecondSegment);
+        std::optional<txn_test::ScopedEnv> failure;
+        SetFileSyncObserverForTests([&](const auto& path) {
+            if (path == active) failure.emplace("CHUNKDB_FAILPOINT_FULL_SYNC_FILE_FAIL_ONCE", "1");
+        });
+        Refuses([&] { ChunkStore retry(config); }, wal.filename().string());
+        SetFileSyncObserverForTests({});
+        assert(failure && LoadFile(Settled(config)) == cut && LoadFile(Segment(config)) == sealed);
+        assert(LoadFile(wal) == cached);
+    }
+    // The failed writeback left the expected bytes readable. Stop recovery
+    // after rewriting that identical frame but before syncing it.
+    assert(RunCrashChild(executable, dir.path(), "repair-range") == 86);
+    assert(LoadFile(Settled(config)) == cut && LoadFile(Segment(config)) == sealed);
+    assert(LoadFile(wal) == cached);
+    // A second, cold restart sees only the old durable native prefix.
+    std::filesystem::resize_file(wal, prefix);
+    ChunkStore recovered(config);
+    assert(recovered.GetBlockBits(0, 0) == kBefore && recovered.GetBlockBits(1, 0) == kAfter);
+    assert(LoadFile(wal) == cached && !std::filesystem::exists(Segment(config)));
 }
 
 void TestSettledPrefix(const std::string& executable) {
@@ -1944,6 +2079,8 @@ int main(int argc, char** argv) {
         TestPendingNativeRollback(argv[0]);
         TestRollbackCrash(argv[0]);
         for (const bool failed : {false, true}) TestCheckpointCoverage(argv[0], failed);
+        TestFailedNativeSyncRedo(argv[0]);
+        TestCheckpointUnlinkCrash(argv[0]);
         TestSettledPrefix(argv[0]);
         for (const bool tear_header : {false, true}) TestFullLengthTornGroup(argv[0], tear_header);
         for (const bool linked : {false, true}) TestCoalescedRedo(argv[0], linked);
@@ -1971,6 +2108,8 @@ int main(int argc, char** argv) {
         TestConcurrentWriters();
         TestSingleWriterAndBarrier();
         TestLogSyncFailure();
+        TestFailedCheckpointUnlinkSync();
+        TestActivateAfterCheckpointUnlink();
         for (const bool rollback_failure : {false, true}) TestQueuedLogSyncFailure(rollback_failure);
         TestAdmission();
         TestCatalogBackupAndRestore();
