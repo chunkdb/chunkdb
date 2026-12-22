@@ -24,6 +24,12 @@ struct ReplicationTransfer {
 [[nodiscard]] ReplicationTransfer ReceiveReplicationTransfer(const ReplicationMembership& membership,
     const ReplicationDirectoryLog& log, std::uint64_t term, ReplicationQuery query);
 
+// The leader with synchronous writes is still copying its directory.
+class ReplicationCopyPending final : public std::runtime_error {
+  public:
+    ReplicationCopyPending() : std::runtime_error("the leader is still copying its directory") {}
+};
+
 // Receive the metadata of the source's committed cut at or above `observed`.
 [[nodiscard]] ReceivedSnapshot ReceiveReplicationSnapshot(const ReplicationMembership& membership,
     const ReplicationQuery& query, std::uint64_t term, std::uint64_t& observed);

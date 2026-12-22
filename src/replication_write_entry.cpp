@@ -16,6 +16,7 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'M', 'W'};
+constexpr std::array<std::uint8_t, 4> kMaintenanceMagic{'C', 'K', 'M', 'X'};
 constexpr std::uint16_t kVersion = 1U;
 constexpr std::uint16_t kRequired = 1U;
 constexpr std::size_t kChunkHeaderBytes = 32U;
@@ -235,6 +236,83 @@ WriteEntry DecodeWriteEntry(std::span<const std::uint8_t> payload) {
 bool IsWriteEntry(const DirectoryLogEntry& entry) noexcept {
     return entry.payload.size() >= kMagic.size() &&
         std::ranges::equal(kMagic, std::span(entry.payload).first(kMagic.size()));
+}
+
+namespace {
+void Check(const MaintenanceEntry& entry) {
+    constexpr auto kLast = std::numeric_limits<std::uint64_t>::max();
+    if (entry.name.empty() || entry.name.size() > kMaxTextBytes) Refuse("table name is out of range");
+    if (entry.chunks.size() > kMaxCollectedChunks || entry.chunks.empty() != (entry.before != 0U))
+        Refuse("maintenance is either one compaction or a collection");
+    if (entry.revision == 0U || entry.revision >= kLast - entry.chunks.size() || entry.before > entry.revision ||
+            entry.before == 1U)
+        Refuse("maintenance revision is out of range");
+    for (std::size_t i = 0U; i < entry.chunks.size(); ++i) {
+        const auto& chunk = entry.chunks[i];
+        if (i != 0U && !(entry.chunks[i - 1U].coord < chunk.coord)) Refuse("chunks are out of order");
+        if (chunk.version == 0U || chunk.version >= entry.revision) Refuse("a collected chunk has a later version");
+    }
+}
+}  // namespace
+
+std::vector<std::uint8_t> EncodeMaintenanceEntry(const MaintenanceEntry& entry) {
+    Check(entry);
+    Bytes out(kMaintenanceMagic.begin(), kMaintenanceMagic.end());
+    WriteLe16(out, kVersion);
+    WriteLe16(out, 0U);
+    out.insert(out.end(), entry.epoch.begin(), entry.epoch.end());
+    WriteLe64(out, entry.revision);
+    WriteLe64(out, entry.before);
+    WriteLe32(out, static_cast<std::uint32_t>(entry.chunks.size()));
+    PutText(out, entry.name);
+    for (const auto& chunk : entry.chunks) {
+        WriteLe64(out, static_cast<std::uint64_t>(chunk.coord.x));
+        WriteLe64(out, static_cast<std::uint64_t>(chunk.coord.y));
+        WriteLe64(out, static_cast<std::uint64_t>(chunk.coord.z));
+        WriteLe64(out, chunk.version);
+        WriteLe64(out, chunk.commit_time_ms);
+    }
+    return out;
+}
+
+MaintenanceEntry DecodeMaintenanceEntry(std::span<const std::uint8_t> payload) {
+    Reader input(payload);
+    if (!std::ranges::equal(input.Take(kMaintenanceMagic.size()), kMaintenanceMagic) || input.U16() != kVersion ||
+            input.U16() != 0U)
+        Damaged("invalid maintenance header");
+    MaintenanceEntry entry;
+    std::ranges::copy(input.Take(entry.epoch.size()), entry.epoch.begin());
+    entry.revision = input.U64();
+    entry.before = input.U64();
+    const auto count = input.U32();
+    if (count > kMaxCollectedChunks) Damaged("too many collected chunks");
+    entry.name = input.Text();
+    entry.chunks.reserve(count);
+    for (std::size_t i = 0U; i < count; ++i) {
+        auto& chunk = entry.chunks.emplace_back();
+        chunk.coord.x = static_cast<std::int64_t>(input.U64());
+        chunk.coord.y = static_cast<std::int64_t>(input.U64());
+        chunk.coord.z = static_cast<std::int64_t>(input.U64());
+        chunk.version = input.U64();
+        chunk.commit_time_ms = input.U64();
+    }
+    input.End();
+    try {
+        Check(entry);
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+    return entry;
+}
+
+bool IsMaintenanceEntry(const DirectoryLogEntry& entry) noexcept {
+    return entry.payload.size() >= kMaintenanceMagic.size() &&
+        std::ranges::equal(kMaintenanceMagic, std::span(entry.payload).first(kMaintenanceMagic.size()));
+}
+
+void CheckTableEntry(const DirectoryLogEntry& entry) {
+    if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
+    else (void)DecodeWriteEntry(entry.payload);
 }
 
 }  // namespace chunkdb

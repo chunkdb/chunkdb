@@ -239,7 +239,10 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         if (auto* current = backup_hook_.load(std::memory_order_acquire)) current->Run(point, table, revision);
         CheckCancelled(options.cancelled);
     };
-    if (!stream) {
+    if (options.at_cut) {
+        if (stream) throw std::logic_error("a private copy has no stream");
+        EnsureBackupDirectory(target / "tables");
+    } else if (!stream) {
         PrepareBackupTarget(config_.data_dir, target, backup_hook_.load(std::memory_order_acquire), options.backup_directory);
         EnsureBackupDirectory(target / "tables");
         hook(BackupTestHook::Point::kAfterTargetGuard);
@@ -343,7 +346,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             return tables;
         };
         auto tables = inventory();
-        if (tables.size() > 1U) {
+        // While application is paused no table changes, and statements that
+        // wait for it hold what the common cut would wait for.
+        if (tables.size() > 1U && !options.at_cut) {
             // Drop both holds before taking exclusive feature admission in
             // the normal lock order. Refresh the inventory because metadata
             // or a lease cohort could have been admitted in between.
@@ -375,7 +380,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             hook(BackupTestHook::Point::kBeforeMaintenanceWait, entry.table->name());
             entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
         };
-        const bool common_cut = tables.size() > 1U;
+        const bool common_cut = tables.size() > 1U && !options.at_cut;
         std::uint64_t last_request = 0U;
         std::uint64_t last_txn = 0U;
         const auto sample_requests = [&] {
@@ -401,8 +406,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             CheckCancelled(options.cancelled);
             // Release admission before linking, flushing, replaying or copying files.
         } else {
-            if (!tables.empty()) {
-                auto& entry = tables.front();
+            for (auto& entry : tables) {
                 entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
             }
             sample_requests();
@@ -412,6 +416,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         const auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
         if (cut_admission.owns_lock()) cut_admission.unlock();
         else feature_metadata.unlock();
+        if (options.at_cut) options.at_cut();
         for (auto& entry : tables) {
             const auto& table = entry.table;
             auto pin = std::move(*entry.pin);
@@ -794,6 +799,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             std::move(stream->cancellation), std::move(source));
         return result;
     }
+    if (options.at_cut) return result;
     if (options.before_publish) options.before_publish(result);
     CheckCancelled(options.cancelled);
     CompleteBackup(target, record, options.cancelled);

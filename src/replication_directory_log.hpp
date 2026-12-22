@@ -48,6 +48,10 @@ struct DirectoryLogSnapshot {
     DirectoryLogEntry entry{};
     crypto::Sha256Digest preceding_prefix{};
     DirectoryLogCatalogGenesis genesis{};
+    // Set for a cut through writes: the prefix digest at the position. The
+    // payload is then an election record that states the voter configuration
+    // there, not the entry itself, and there is no preceding prefix.
+    std::optional<crypto::Sha256Digest> covered{};
 };
 
 struct ReplicationLogFetchView {
@@ -92,7 +96,8 @@ class ReplicationDirectoryLog {
 
     // Prepare the receiver's log and applied proof in a private directory.
     // A received snapshot supersedes only history below its boundary. Local
-    // table replay keeps the existing log, including its uncommitted tail.
+    // table replay keeps the existing log, including its uncommitted tail. In
+    // a segmented log a received cut starts a new segment and keeps no entry.
     void StageCut(const std::filesystem::path& stage, const ReplicationMembership& membership,
         const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const;
 

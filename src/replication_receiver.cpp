@@ -112,14 +112,75 @@ void WaitUntil(std::stop_token stop, Clock::time_point deadline) {
     timer.wait_until(lock, stop, deadline, [] { return false; });
 }
 
-void RunPeer(std::stop_token stop, const ReplicationGroup& group, const ReplicationVoter& destination,
-    const ChunkConnectionOptions& options) {
+// How long a peer has for one append: a disk sync, and a slow link for a
+// large entry. Heartbeats go on meanwhile on the second connection.
+std::chrono::milliseconds AppendTime(const ElectionRequest& request) {
+    if (request.entries.empty()) return 4 * kReplicationHeartbeat;
+    std::size_t bytes = 0U;
+    for (const auto& entry : request.entries) bytes += entry.payload.size();
+    return 10 * kReplicationHeartbeat + std::chrono::milliseconds(bytes / 1024U);
+}
+
+// Admits a connection to `destination` and returns its greeting.
+ChunkReplyMap GreetElectionPeer(ChunkConnection& peer, const ReplicationGroup& group, const ReplicationVoter& destination,
+    Clock::time_point deadline, std::stop_token stop) {
     const auto& membership = *group.membership;
-    auto& election = *group.election;
+    const auto& election = *group.election;
     const auto id = StoreIdHex(membership.group);
     const auto genesis = ReplicationDigestHex(membership.genesis);
-    const auto hello = "REPLICATION HELLO '" + id + "' '" + membership.local_member + "' '" +
-        genesis + "' '" + group.roster_digest + "'";
+    auto greeting = peer.QueryMap("REPLICATION HELLO '" + id + "' '" + membership.local_member + "' '" +
+        genesis + "' '" + group.roster_digest + "'", deadline, stop);
+    if (Field(greeting, "state", '$') != "bootstrapped" || Field(greeting, "group_id", '$') != id ||
+            Field(greeting, "member_id", '$') != destination.member || Field(greeting, "genesis", '$') != genesis ||
+            Field(greeting, "roster_digest", '$') != group.roster_digest ||
+            (Field(greeting, "catalog_cut", '$') != election.CatalogCut() &&
+                !election.MayHoldAnotherCatalog(destination.member)) ||
+            Field(greeting, "elections_fenced", '#') != "f" || !ParseEpochHex(Field(greeting, "instance_id", '$')))
+        throw std::runtime_error("election peer identity or admission mismatch");
+    return greeting;
+}
+
+// The second connection of a leader with synchronous writes. The first one
+// carries one statement at a time, so a large append would silence it.
+void RunPulse(std::stop_token stop, const ReplicationGroup& group, const ReplicationVoter& destination,
+    const ChunkConnectionOptions& options) {
+    auto& election = *group.election;
+    while (!stop.stop_requested() && election.Status().enabled) {
+        try {
+#ifdef _WIN32
+            const WinsockSession sockets;
+#endif
+            std::optional<ChunkConnection> peer;
+            while (!stop.stop_requested()) {
+                const auto status = election.Status();
+                if (!status.enabled) return;
+                const auto start = Clock::now();
+                const auto until = start + 5 * kReplicationHeartbeat;
+                if (status.role != "leader") {
+                    peer.reset();
+                } else if (!peer) {
+                    // Open before it is needed: a login takes longer than a beat.
+                    peer.emplace(options, until, stop);
+                    (void)GreetElectionPeer(*peer, group, destination, until, stop);
+                }
+                if (const auto request = peer ? election.Pulse(destination.member) : std::nullopt) {
+                    const auto fields = QueryPeer(*peer, ReplicationRpcStatement(election.instance, *request, nullptr), until, stop);
+                    election.ObservePulse(destination.member, *request, ParseReceipt(fields, false));
+                } else if (peer && peer->Query("PING", until, stop) != "PONG") {
+                    throw std::runtime_error("invalid peer heartbeat");
+                }
+                WaitUntil(stop, start + kReplicationHeartbeat);
+            }
+        } catch (const std::exception&) {
+            // The first connection reports a peer that is away.
+            WaitUntil(stop, Clock::now() + 5 * kReplicationHeartbeat);
+        }
+    }
+}
+
+void RunPeer(std::stop_token stop, const ReplicationGroup& group, const ReplicationVoter& destination,
+    const ChunkConnectionOptions& options) {
+    auto& election = *group.election;
     bool disconnected = false;
     while (!stop.stop_requested() && election.Status().enabled) {
         try {
@@ -128,15 +189,8 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const Replicat
 #endif
             const auto deadline = Clock::now() + 5 * kReplicationHeartbeat;
             ChunkConnection peer(options, deadline, stop);
-            const auto greeting = peer.QueryMap(hello, deadline, stop);
+            const auto greeting = GreetElectionPeer(peer, group, destination, deadline, stop);
             const auto& instance = Field(greeting, "instance_id", '$');
-            if (Field(greeting, "state", '$') != "bootstrapped" || Field(greeting, "group_id", '$') != id ||
-                    Field(greeting, "member_id", '$') != destination.member || Field(greeting, "genesis", '$') != genesis ||
-                    Field(greeting, "roster_digest", '$') != group.roster_digest ||
-                    (Field(greeting, "catalog_cut", '$') != election.CatalogCut() &&
-                        !election.MayHoldAnotherCatalog(destination.member)) ||
-                    Field(greeting, "elections_fenced", '#') != "f" || !ParseEpochHex(instance))
-                throw std::runtime_error("election peer identity or admission mismatch");
             const auto mode = greeting.find("sync_writes");
             const bool synchronous = mode != greeting.end() && mode->second.text == "t";
             election.SetPeerInstance(destination.member, instance, synchronous);
@@ -144,19 +198,20 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const Replicat
             disconnected = false;
             while (!stop.stop_requested() && election.Status().enabled) {
                 const auto start = Clock::now();
-                auto until = start + 4 * kReplicationHeartbeat;
                 if (const auto request = election.Request(destination.member)) {
                     // The peer answers entries after its own log sync.
-                    if (!request->entries.empty()) until = start + 10 * kReplicationHeartbeat;
+                    const auto until = start + AppendTime(*request);
                     std::optional<std::vector<std::uint8_t>> entries;
                     const auto statement = ReplicationRpcStatement(election.instance, *request,
                         election.synchronous() && synchronous ? &entries : nullptr);
                     const auto fields = QueryPeer(peer, statement, until, stop, entries ? &*entries : nullptr);
                     const auto receipt = ParseReceipt(fields, request->vote);
                     election.Observe(destination.member, *request, receipt);
-                    // Stream a retained suffix without a heartbeat delay per entry.
-                    if ((!request->entries.empty() || request->snapshot) && receipt.accepted) continue;
-                } else if (peer.Query("PING", until, stop) != "PONG") {
+                    // Stream a retained suffix without a heartbeat delay per
+                    // entry. A peer that took less has to apply some first.
+                    const auto sent = request->previous.index + request->entries.size();
+                    if ((!request->entries.empty() || request->snapshot) && receipt.accepted && receipt.index == sent) continue;
+                } else if (peer.Query("PING", start + 4 * kReplicationHeartbeat, stop) != "PONG") {
                     throw std::runtime_error("invalid peer heartbeat");
                 }
                 if (election.synchronous())
@@ -319,6 +374,8 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
             reported.clear();
         } catch (const ChunkConnectionStopped&) {
             return;
+        } catch (const ReplicationCopyPending&) {
+            WaitUntil(stop, Clock::now() + 5 * kReplicationHeartbeat);
         } catch (const std::exception& error) {
             const bool fenced = group.RecoveryRequired();
             if (fenced || reported != error.what()) {
@@ -349,6 +406,8 @@ std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
         ChunkConnectionOptions options{.uri = std::move(uri), .password_file = credentials.password_file,
             .tls_ca_file = credentials.ca_file, .channel_binding = true, .max_reply_bytes = 65536U,
             .bound_resolution = true};
+        if (group.election->synchronous())
+            workers.emplace_back(RunPulse, std::cref(group), std::cref(destination), options);
         workers.emplace_back(RunPeer, std::cref(group), std::cref(destination), std::move(options));
     }
     workers.emplace_back([&group](std::stop_token stop) {

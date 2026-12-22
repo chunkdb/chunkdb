@@ -65,7 +65,7 @@ crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix
 }
 
 crypto::Sha256Digest ExtendDirectoryLogPrefix(const crypto::Sha256Digest& prefix, const DirectoryLogEntry& entry) {
-    if (IsWriteEntry(entry))
+    if (IsTableEntry(entry))
         return ExtendDirectoryLogPrefix(prefix, entry.position, entry.payload.size(), crypto::Sha256Of(entry.payload));
     std::vector<std::uint8_t> header;
     header.reserve(kEntryHeaderBytes);
@@ -271,9 +271,24 @@ void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const
     const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const {
     RequireUsable();
     ReplicationDirectoryLog staged(stage / kReplicationDirectoryLogName, directory_, membership);
-    if (segments_ || !confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
+    if ((segments_ != nullptr) != (received && received->covered) || !confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
         InvalidLog("installation requires a confirmed local membership");
     staged.inventory_digest_ = inventory;
+    if (segments_) {
+        // The election compared the cut with this log. An entry above it that
+        // the leader also has arrives again.
+        const auto cut = received->entry.position;
+        if (cut.index <= committed_ || cut.term < applied_position().term)
+            InvalidLog("snapshot would replace committed history");
+        staged.snapshot_ = {.entry = received->entry, .genesis = snapshot_.genesis};
+        staged.base_prefix_ = *received->covered;
+        staged.covers_writes_ = true;
+        const auto number = segments_->next();
+        ReplicationLogSegments(stage, directory_, membership_digest_).Create(cut.index, {}, number);
+        staged.PublishHeader(number);
+        AtomicWrite(stage / kReplicationAppliedName, staged.EncodeApplied(cut, staged.base_prefix_), true, true);
+        return;
+    }
     auto suffix = entries();
     const auto& boundary = received ? *received : snapshot_;
     auto position = boundary.entry.position;

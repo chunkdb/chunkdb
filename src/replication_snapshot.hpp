@@ -53,6 +53,14 @@ void ApplyTableNames(TableNamespace& tables, std::span<const TableNameChange> ch
 [[nodiscard]] std::optional<ManagedTableChange> DecodeManagedTables(const DirectoryLogEntry& entry,
     std::span<const std::uint8_t>& catalog);
 
+// What a directory with synchronous writes knows about commits besides its
+// tables: the last transaction ID and the results of commits with a request ID.
+struct RetainedCommits {
+    std::uint64_t last_txn = 0U;
+    // Oldest first, as in the request ID inventory.
+    std::vector<std::vector<std::uint8_t>> requests{};
+};
+
 struct ReceivedSnapshot {
     DirectoryLogSnapshot boundary{};
     ReplicationTree tree{};
@@ -62,26 +70,36 @@ struct ReceivedSnapshot {
     // files by digest. Other boundary entries carry their after-images.
     std::vector<std::uint8_t> users{};
     std::vector<std::uint8_t> catalog{};
+    // Present only for a boundary that covers writes.
+    std::optional<RetainedCommits> commits{};
 };
 
 // The caller holds publication admission for the cut that `boundary` ends.
 [[nodiscard]] std::vector<std::uint8_t> EncodeReplicationSnapshot(const std::filesystem::path& root,
     const ReplicationMembership& membership, const DirectoryLogSnapshot& boundary,
     const ReplicationInventoryTables& tables);
+// The same for a private copy of the tables, whose names are `names`, of a
+// directory with synchronous writes at a boundary that covers them.
+[[nodiscard]] std::vector<std::uint8_t> EncodeReplicationSnapshot(const std::filesystem::path& root,
+    const ReplicationMembership& membership, const DirectoryLogSnapshot& boundary,
+    const ReplicationInventoryTables& tables, const TableNamespace& names, const RetainedCommits* commits);
 [[nodiscard]] ReceivedSnapshot DecodeReplicationSnapshot(const std::vector<std::uint8_t>& bytes,
     const ReplicationMembership& membership, DirectoryLogPosition expected);
 
 // One receiver stages at a time. Managed stores are read-only, so staging can
 // run while they serve. Checks the staged tree against the names it must
-// hold and against the tables it replaces.
+// hold and against the tables it replaces. With `synchronous` the live tables
+// still change, and the log proves that the cut is newer than they are.
 void CheckStagedTables(const std::filesystem::path& root, const DataDirManifest& manifest,
-    const ReplicationTree& tree, const TableNamespace& expected, std::uint64_t version_floor);
+    const ReplicationTree& tree, const TableNamespace& expected, std::uint64_t version_floor, bool synchronous = false);
 
 struct ReplicationCut {
     ReplicationTree tree{};
     std::uint64_t version_floor = 0U;
     std::span<const std::uint8_t> users{};
     std::span<const std::uint8_t> catalog{};
+    // For a cut that covers writes.
+    const RetainedCommits* commits = nullptr;
 };
 // `recheck` runs just before the guard rename and leaves the caller with
 // exclusive publication admission and closed table stores. An install that has

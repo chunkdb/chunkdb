@@ -1733,6 +1733,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             if (!log) throw std::runtime_error("synchronous writes require the replication directory log");
             log->Confirm();
             log->ConvertToSegments();
+            ReplicationWrites::DiscardCopies(config_.data_dir);
             ReplicationWrites::RepairTables(config_.data_dir, *log);
         } else {
             admitted = AdmitReplicationMembership(
@@ -1767,6 +1768,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             auto hooks = std::make_shared<StoreResources::ManagedHooks>();
             hooks->leading = [writes] { return writes->ServingTerm() != 0U; };
             hooks->commit = [writes](ChunkStore& store, TxnGroupEdit& edit) {
+                const ReplicationWrites::BackgroundScope background;
                 std::vector<TxnGroupTable> tables;
                 tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr,
                     .name = store.data_dir().filename().string(), .reads = {}, .writer = true, .edit = &edit});
@@ -1902,21 +1904,38 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
         std::filesystem::weakly_canonical(users.data_dir()) != config_.data_dir)
         throw std::invalid_argument("an election snapshot requires a participating member and its user registry");
     const std::lock_guard round(group->receiving);
+    auto* const writes = group->writes.get();
     std::unique_lock<BackupMaintenanceGate> publish;
+    ReplicationWrites::Pause paused;
     std::unique_lock<detail::CheckedSharedMutex> tables_lock;
     // Peer messages take shared publication before the election's lock, and so
     // does this install. A superseded snapshot releases both without a change.
+    // A statement that still waits for its write needs the applying thread, so
+    // that one stops only when no statement is left.
     SetReplicatedInventory(group->election->InstallDirectory(source, snapshot, stage,
-        [&] { publish = std::unique_lock(group->publication); },
+        [&] {
+            publish = std::unique_lock(group->publication);
+            if (writes) paused = writes->PauseApplication();
+        },
         [&] {
             group->recovery_required = true;
             tables_lock = std::unique_lock(tables_mutex_);
             CloseReplicatedTables();
         }));
+    if (writes) {
+        // The retained results and the transaction counter came with the cut.
+        version_floor_ = std::max(version_floor_, snapshot.version_floor);
+        last_txn_.store(std::max(last_txn_.load(), snapshot.commits.value().last_txn));
+        requests_ = std::make_shared<TxnRequestLedger>(
+            config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
+        requests_->Load(commit_owner_context_->scope().directory_id);
+    }
     OpenExistingTables();
     if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
     users.SetMigrationHealth(migration_health_);
     group->inventory = resources_->replication_genesis_;
+    if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
+    group->election->FinishInstall();
     group->recovery_required = false;
 }
 

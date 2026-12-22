@@ -5,6 +5,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,11 +24,14 @@
 
 #include "commit_group_format.hpp"
 #include "replication_election.hpp"
+#include "replication_snapshot.hpp"
+#include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
 #include "txn_group.hpp"
 
 namespace chunkdb {
 
+class Table;
 class TableCatalog;
 
 struct ReplicationWriteOptions {
@@ -89,11 +96,16 @@ class WriteClaims {
 // One staged entry and the statement that waits for it. It owns its claims,
 // so they outlive a statement that stopped waiting.
 struct PendingWrite {
-    enum class State { kWaiting, kApplied, kUnknown };
+    // kTurn: the entry is next, and its statement applies it here on the table
+    // that it holds closed. The applying thread waits until `finished`.
+    enum class State { kWaiting, kTurn, kApplied, kUnknown };
     DirectoryLogPosition position{};
     std::shared_ptr<WriteClaims::Request> claims{};
     std::optional<std::pair<std::string, std::string>> request{};
     std::size_t bytes = 0U;
+    bool exclusive = false;
+    bool finished = false;
+    std::exception_ptr failure{};
     State state = State::kWaiting;
     std::string_view reason{};
     std::condition_variable done{};
@@ -111,13 +123,30 @@ struct ManagedCommit {
     CommitGroupDecision decision{};
 };
 
+// A private copy of the leader's tables at one applied entry, for a member
+// that the retained log cannot bring up to date. The files go with the last
+// reader.
+struct DirectoryCopy {
+    explicit DirectoryCopy(std::filesystem::path path) : directory(std::move(path)) {}
+    ~DirectoryCopy();
+    DirectoryCopy(const DirectoryCopy&) = delete;
+    DirectoryCopy& operator=(const DirectoryCopy&) = delete;
+
+    const std::filesystem::path directory;
+    DirectoryLogPosition position{};
+    ReplicationTreeRecords records{};
+    // The encoded snapshot that names them.
+    std::vector<std::uint8_t> snapshot{};
+    crypto::Sha256Digest digest{};
+};
+
 // Synchronous writes of a replication group (docs/design/FAILOVER.md). The
 // leader's statements plan, stage an entry and wait. One thread on every
 // member applies committed entries in log order.
 //
-// Lock order: table leases, claims, chunk locks, the order mutex, this
-// object's mutex, the election's mutex. No disk or network wait holds any of
-// them but claims and leases.
+// Lock order: the exclusive mutex, the durable mutex, the apply mutex, table
+// leases, claims, chunk locks, the order mutex, this object's mutex, the
+// election's mutex. No disk or network wait holds one of the last four.
 class ReplicationWrites {
   public:
     ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
@@ -144,6 +173,44 @@ class ReplicationWrites {
 
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();
+    // COMPACT TOMBSTONES on the leader: collects the empty chunks of the
+    // table, then compacts on every member at one revision. The new floor.
+    [[nodiscard]] std::uint64_t CompactTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
+        std::uint64_t session_term);
+    // Turns chunks that stayed empty since their deletion into tombstones on
+    // every member: what the leader noted, and once in its term every table.
+    // The number of collected chunks. The background thread's work.
+    std::size_t CollectEmptyChunks();
+
+    // The current copy, if it belongs to this term, reaches `index` and the
+    // log still continues from it. Otherwise nothing, and the background
+    // thread makes one.
+    [[nodiscard]] std::shared_ptr<const DirectoryCopy> RequestCopy(std::uint64_t term, std::uint64_t index);
+    [[nodiscard]] std::shared_ptr<const DirectoryCopy> CurrentCopy();
+    // Makes the requested copy. Application only pauses for its cut.
+    void MakeCopy(std::stop_token stop = {});
+    static void DiscardCopies(const std::filesystem::path& root);
+
+    // Around writes of a thread that runs no statement.
+    class BackgroundScope {
+      public:
+        BackgroundScope() noexcept;
+        ~BackgroundScope();
+        BackgroundScope(const BackgroundScope&) = delete;
+        BackgroundScope& operator=(const BackgroundScope&) = delete;
+
+      private:
+        bool previous_;
+    };
+
+    // Holds application and its bookkeeping while the directory is replaced.
+    struct Pause {
+        std::unique_lock<std::mutex> durable;
+        std::unique_lock<std::mutex> apply;
+    };
+    [[nodiscard]] Pause PauseApplication();
+    // The tables are those of an installed directory at `applied`.
+    void Resume(const Pause& pause, DirectoryLogPosition applied);
     // Makes every applied entry durable in the tables and lets the log drop
     // what it no longer needs.
     void MakeAppliedDurable();
@@ -167,12 +234,38 @@ class ReplicationWrites {
     // The identity of the next commit. The order mutex is held from the first
     // of these until Stage, so log order is revision order in each table.
     [[nodiscard]] std::uint64_t NextTxn() noexcept { return next_txn_++; }
-    [[nodiscard]] std::uint64_t NextRevision(const ChunkStore& store);
+    // The first of `count` consecutive revisions.
+    [[nodiscard]] std::uint64_t NextRevision(const ChunkStore& store, std::uint64_t count = 1U);
     void Stage(ManagedCommit& commit, const WriteEntry& entry);
+    // Puts a payload into the log, under the order mutex.
+    [[nodiscard]] std::shared_ptr<PendingWrite> StagePayload(std::vector<std::uint8_t> payload,
+        std::shared_ptr<WriteClaims::Request> claims, const std::optional<CommitRequestBinding>& request,
+        std::uint64_t session_term, bool exclusive = false);
+    // Returns once this member applied the entry. Throws the unknown outcome.
+    void Await(PendingWrite& pending);
+    [[noreturn]] static void ThrowUnknown(bool waiting, std::string_view reason);
+    // Owns claims until an entry takes them over.
+    struct ClaimHold {
+        ReplicationWrites& owner;
+        std::shared_ptr<WriteClaims::Request> request;
+        bool active = false;
+        ~ClaimHold();
+    };
+    void Claim(ClaimHold& hold, std::uint64_t session_term, std::chrono::steady_clock::time_point deadline);
+    [[nodiscard]] std::size_t CollectChunks(const std::shared_ptr<Table>& table, std::vector<ChunkCoord> chunks,
+        std::uint64_t term);
+    [[nodiscard]] std::size_t SweepTable(const std::shared_ptr<Table>& table, std::uint64_t term);
 
     [[noreturn]] void Refuse(std::string_view reason) const;
     void Apply(const DirectoryLogEntry& entry);
-    static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo);
+    static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo,
+        std::vector<WriteClaims::Key>* emptied = nullptr);
+    // Also after a restart: it changes nothing where its effect is there.
+    static void ApplyMaintenance(TableCatalog& catalog, const MaintenanceEntry& entry);
+    // Whether the statement that staged this entry applied it.
+    bool TakeTurn(const DirectoryLogEntry& entry);
+    // So much is applied and not durable that the applying thread waits.
+    [[nodiscard]] bool TablesFallBehind();
     static void MakeTablesDurable(TableCatalog& catalog, const std::set<std::string>& tables);
     void OpenSequence(std::uint64_t term);
     void LoseLeadership(std::string_view reason) noexcept;
@@ -181,10 +274,17 @@ class ReplicationWrites {
     void RunLog(std::stop_token stop);
     void RunApply(std::stop_token stop);
     void RunDurable(std::stop_token stop);
+    void RunBackground(std::stop_token stop);
 
     TableCatalog& catalog_;
     const std::shared_ptr<ReplicationElection> election_;
     const ReplicationWriteOptions options_;
+
+    // A statement that closes a table for its own entry, or a copy until its
+    // cut. Each would wait for the other's part of the applying thread.
+    std::mutex exclusive_mutex_;
+    // Held while an entry is applied.
+    std::mutex apply_mutex_;
 
     // Chooses transaction IDs and revisions; nothing waits under it.
     std::mutex order_mutex_;
@@ -201,8 +301,12 @@ class ReplicationWrites {
     std::size_t pending_bytes_ = 0U;
     // The term this member accepts writes in, 0 while it does not.
     std::uint64_t serving_term_ = 0U;
+    // Chunks that entries of this term emptied, by table epoch.
+    std::set<WriteClaims::Key> emptied_{};
+    // More of them than the set holds, or none seen yet: read every table.
+    bool sweep_ = false;
 
-    // The applying thread's own.
+    // The applying thread's own, under the apply mutex.
     std::uint64_t applied_term_ = 0U;
     std::atomic<std::uint64_t> applied_{0U};
     std::atomic<bool> failed_{false};
@@ -210,10 +314,25 @@ class ReplicationWrites {
     std::mutex durable_mutex_;
     std::mutex dirty_mutex_;
     std::condition_variable_any dirty_changed_{};
+    // The applying thread waits for this one when too much would need a redo.
+    std::condition_variable_any durable_changed_{};
+    std::size_t undurable_bytes_ = 0U;
+    // Statements whose turn the applying thread has to reach.
+    std::atomic<std::size_t> turns_{0U};
     std::set<std::string> dirty_{};
     std::size_t dirty_bytes_ = 0U;
     std::size_t dirty_entries_ = 0U;
     std::chrono::steady_clock::time_point dirty_since_{};
+
+    std::mutex background_mutex_;
+    std::condition_variable_any background_changed_{};
+    bool collect_ = false;
+    bool copy_wanted_ = false;
+    std::shared_ptr<DirectoryCopy> copy_{};
+    std::chrono::steady_clock::time_point copy_used_{};
+    std::stop_source copy_stop_{};
+    // The log keeps what follows a copy for a while.
+    std::atomic<std::uint64_t> hold_{std::numeric_limits<std::uint64_t>::max()};
 
     std::vector<std::jthread> threads_{};
     bool stopped_ = false;

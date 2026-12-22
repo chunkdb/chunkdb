@@ -392,9 +392,9 @@ bool ChunkStore::ApplyReplicatedCommit(
 }
 
 bool ChunkStore::ApplyReplicatedProgress(std::uint64_t revision) {
-    if (!follower_base_) throw std::logic_error("APPLY into a table that is not a follower");
+    if (!RevisionsFromLog()) throw std::logic_error("APPLY into a table that is not a follower");
     if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
-    RequireFeature(features_, *FindFeature("feed_slots"));
+    if (follower_base_) RequireFeature(features_, *FindFeature("feed_slots"));
     ThrowIfDurabilityPoisoned();
     if (revision < version_clock_.load(std::memory_order_acquire)) return false;
     ReserveReplicatedRevision(revision);

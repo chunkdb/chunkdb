@@ -42,6 +42,11 @@ struct Peer {
     // The commit index of the last request.
     std::uint64_t announced = 0;
     bool synchronous = false;
+    // It took only a part of the last append, or none.
+    bool stalled = false;
+    // An append is on its way since `sent`.
+    bool in_flight = false;
+    Time sent{};
 };
 
 // A learner this far behind the commit index counts as caught up when
@@ -99,8 +104,11 @@ struct ReplicationElection::State {
     std::uint64_t writing_through = 0;
     // The last entry that changed the voter configuration, 0 before any.
     std::uint64_t configured = 0;
+    // The last entry that the tables have, durably or not.
+    std::uint64_t consumed = 0;
     // The leader's last offer that appends alone cannot satisfy.
     std::optional<ElectionDirectory> wanted{};
+    bool installing = false;
 
     State(const std::filesystem::path& directory, const DataDirManifest& admitted,
         const ReplicationElectionOptions* options)
@@ -109,7 +117,7 @@ struct ReplicationElection::State {
           peers(membership.voters.size()), committed(log.committed()),
           now(options ? options->now : ElectionClock::now),
           random(options && options->seed ? *options->seed : std::random_device{}()), enabled(options != nullptr),
-          synchronous(manifest.replication_term_vote->synchronous) {
+          synchronous(manifest.replication_term_vote->synchronous), consumed(log.applied()) {
         const auto registry = ReadUsersFileImage(root);
         const auto revision = ReadCatalogRevision(root);
         if (!registry || !revision || revision->in_progress)
@@ -132,7 +140,7 @@ struct ReplicationElection::State {
                 CheckElectionTransition(record, entry.position, configuration, Last());
                 if (record.configuration != configuration) configured = entry.position.index;
                 configuration = record.configuration;
-            } else if (IsWriteEntry(entry)) {
+            } else if (IsTableEntry(entry)) {
                 if (!synchronous) throw std::invalid_argument("a write entry requires synchronous writes");
             } else {
                 if (entry.position.index > committed)
@@ -323,7 +331,7 @@ struct ReplicationElection::State {
         const auto& held = At(committed);
         if (position.index <= committed || commit < position.index || position.term < held.position.term ||
                 position.term > Hard().term || !IsElectionEntry(base.entry) ||
-                (position.index == committed + 1U && base.preceding_prefix != held.prefix))
+                (!synchronous && position.index == committed + 1U && base.preceding_prefix != held.prefix))
             return std::nullopt;
         // A committed member never leaves this record: a voter stays one or
         // retires, and a retired identity cannot return. A committed joint
@@ -346,7 +354,8 @@ struct ReplicationElection::State {
             boundaries.push_back({entry.position, extended, DecodeElectionEntry(entry, membership).configuration});
         }
         committed = log.committed();
-        legacy_end = 0;
+        consumed = log.applied();
+        configured = legacy_end = 0;
         wanted.reset();
     }
 
@@ -373,6 +382,47 @@ struct ReplicationElection::State {
         ResetDeadline();
         changed.notify_all();
         return true;
+    }
+
+    // The first of the leader's records that this log cannot continue from.
+    // Its tables follow the log, so only a copy of the directory helps.
+    void Want(const ElectionRequest& request) {
+        const auto position = request.previous;
+        const DirectoryLogSnapshot base{.entry = {position, request.snapshot->payload}};
+        if (CheckBase(base, request.commit)) wanted = ElectionDirectory{leader, Hard().term, position};
+    }
+
+    // How many of these entries fit into the backlog of the applying thread.
+    // An empty backlog takes one of any size.
+    std::size_t RoomFor(std::span<const DirectoryLogEntry> entries) const {
+        std::size_t count = 0;
+        std::size_t bytes = 0;
+        const auto held = std::max(consumed, boundaries.front().position.index);
+        for (const auto& entry : log.entries().subspan(Offset(held))) {
+            ++count;
+            bytes += entry.payload.size();
+        }
+        std::size_t taken = 0;
+        for (const auto& entry : entries) {
+            if (entry.position.index > Last().index) {
+                if (count >= kReplicationBacklogEntries ||
+                        (count != 0U && entry.payload.size() > kReplicationBacklogBytes - std::min(bytes, kReplicationBacklogBytes)))
+                    break;
+                ++count;
+                bytes += entry.payload.size();
+            }
+            ++taken;
+        }
+        return taken;
+    }
+
+    void Contact(std::size_t id, Time sent) {
+        if (sent < round_start) return;
+        contacts |= Bit(id);
+        if (!Latest().Quorum(contacts)) return;
+        contacts = Bit(local);
+        round_start = now();
+        ResetDeadline();
     }
 
     void Stage(ElectionRecord kind, VoterConfiguration configuration) {
@@ -462,6 +512,7 @@ struct ReplicationElection::State {
         for (auto& peer : peers) {
             peer.probe = Last().index;
             peer.matched = peer.confirmed = peer.announced = 0;
+            peer.stalled = peer.in_flight = false;
         }
         Stage(ElectionRecord::kTermStart, Latest());
         role = Role::kLeader;
@@ -473,7 +524,7 @@ struct ReplicationElection::State {
     }
 
     void Tick() {
-        if (!enabled || now() < deadline) return;
+        if (!enabled || installing || now() < deadline) return;
         if (role == Role::kLeader) {
             if (!Latest().Quorum(Bit(local))) Follow();
             ResetDeadline();
@@ -567,6 +618,25 @@ std::optional<DirectoryLogSnapshot> ReplicationElection::CommittedCut() const {
     return DirectoryLogSnapshot{.entry = s.log.entries()[offset], .preceding_prefix = s.At(s.committed - 1U).prefix};
 }
 
+void ReplicationElection::FinishInstall() {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.installing = false;
+    s.ResetDeadline();
+}
+
+std::optional<DirectoryLogSnapshot> ReplicationElection::CutAt(DirectoryLogPosition position) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    if (!s.enabled || s.role != Role::kLeader || position.term != s.Hard().term || position.index > s.committed ||
+            position.index < s.boundaries.front().position.index || s.At(position.index).position != position)
+        return std::nullopt;
+    const auto& boundary = s.At(position.index);
+    return DirectoryLogSnapshot{.entry = {position,
+        EncodeElectionEntry({ElectionRecord::kTermStart, boundary.configuration, s.users, s.catalog})},
+        .covered = boundary.prefix};
+}
+
 std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
@@ -591,16 +661,19 @@ std::shared_ptr<const ReplicationGenesis> ReplicationElection::InstallDirectory(
     };
     DataDirManifest admitted;
     {
-        std::lock_guard lock(s.mutex);
+        std::unique_lock lock(s.mutex);
+        s.WaitForLog(lock);
         (void)check();
         admitted = s.manifest;
         PruneManagedTables(s.root, s.log, snapshot.tree.digest, /*reuse=*/true);
     }
     StageElectionDirectory(s.root, admitted, snapshot, stage);
     admit();
-    std::lock_guard lock(s.mutex);
+    std::unique_lock lock(s.mutex);
+    s.WaitForLog(lock);
     const auto record = check();
     begin();
+    s.installing = s.synchronous;
     std::shared_ptr<const ReplicationGenesis> inventory;
     s.Publish([&] {
         inventory = chunkdb::InstallElectionDirectory(s.root, s.manifest, s.log, snapshot);
@@ -629,7 +702,7 @@ ElectionStatus ReplicationElection::Status() const {
     for (std::size_t i = 0; i < s.peers.size(); ++i) {
         if (i == s.local) continue;
         status.peers.push_back({.member = s.membership.voters[i].member, .matched = s.peers[i].matched,
-            .needs_snapshot = s.log.base_covers_writes() && s.peers[i].probe < s.boundaries.front().position.index});
+            .needs_snapshot = s.peers[i].probe < std::max(s.boundaries.front().position.index, s.legacy_end)});
     }
     return status;
 }
@@ -650,6 +723,7 @@ void ReplicationElection::SetPeerInstance(std::string_view name, std::string ins
         peer.instance = std::move(instance_id);
         ++peer.sequence;
         peer.matched = peer.confirmed = peer.announced = 0;
+        peer.stalled = peer.in_flight = false;
     }
 }
 
@@ -669,8 +743,14 @@ std::optional<ElectionRequest> ReplicationElection::Request(std::string_view nam
     const auto& boundary = s.At(previous);
     ElectionRequest request{vote, s.Hard().term, boundary.position, boundary.prefix, vote ? 0U : s.committed};
     const auto base = s.boundaries.front().position.index;
-    // The base of a log that covers writes is no record that a peer can install.
-    if (!vote && peer.probe < std::max(base, s.legacy_end) && !s.log.base_covers_writes()) {
+    const bool behind = !vote && peer.probe < std::max(base, s.legacy_end);
+    // A member without the mode takes one entry, and no write.
+    const bool batches = s.synchronous && peer.synchronous;
+    if (behind && batches) {
+        request.snapshot = ElectionSnapshot{boundary.prefix,
+            EncodeElectionEntry({ElectionRecord::kTermStart, boundary.configuration, s.users, s.catalog})};
+    } else if (behind && !s.log.base_covers_writes()) {
+        // The base of a log that covers writes is no record to install.
         // The peer ends below the retained suffix or conflicts at the base.
         // An older after-image at the base cannot be sent, so name the last
         // committed record instead.
@@ -690,9 +770,7 @@ std::optional<ElectionRequest> ReplicationElection::Request(std::string_view nam
         // a durable copy counts, here as on the peer.
         std::size_t bytes = 0;
         for (const auto& entry : s.log.entries().subspan(static_cast<std::size_t>(previous - base))) {
-            // A member without the mode takes one entry, and no write.
-            const bool batches = s.synchronous && peer.synchronous;
-            if (!batches && (!request.entries.empty() || IsWriteEntry(entry))) break;
+            if (!batches && (!request.entries.empty() || IsTableEntry(entry))) break;
             if (!request.entries.empty() && entry.payload.size() > kReplicationAppendBytes - bytes) break;
             request.entries.push_back(entry);
             bytes = std::min(kReplicationAppendBytes, bytes + entry.payload.size());
@@ -700,7 +778,8 @@ std::optional<ElectionRequest> ReplicationElection::Request(std::string_view nam
     }
     peer.announced = request.commit;
     request.sequence = ++peer.sequence;
-    request.sent = s.now();
+    peer.sent = request.sent = s.now();
+    peer.in_flight = !request.entries.empty();
     return request;
 }
 
@@ -740,11 +819,13 @@ ElectionReply ReplicationElection::Receive(std::string_view name, std::string_vi
     const auto previous = request.previous;
     const bool present = previous.index >= s.boundaries.front().position.index && previous.index <= s.Last().index &&
         s.At(previous.index).position == previous;
-    if (!present && request.snapshot && !s.synchronous && s.Install(request))
-        return {s.Hard().term, true, previous.index, request.prefix};
-    if (previous.index < s.boundaries.front().position.index) {
-        // The entry is compacted here. Prove the committed cut instead, so
-        // that the leader can continue above it.
+    if (!present && request.snapshot) {
+        if (s.synchronous) s.Want(request);
+        else if (s.Install(request)) return {s.Hard().term, true, previous.index, request.prefix};
+    }
+    if (previous.index < s.boundaries.front().position.index || (!present && s.synchronous)) {
+        // The entry is compacted here, or another one has its place. Prove
+        // the committed cut instead, so that the leader can continue above it.
         const auto& held = s.At(s.committed);
         return {s.Hard().term, false, held.position.index, held.prefix};
     }
@@ -758,16 +839,18 @@ ElectionReply ReplicationElection::Receive(std::string_view name, std::string_vi
             s.At(joint - 1U).configuration == configuration) --joint;
     auto matched = previous;
     auto prefix = request.prefix;
+    const auto entries = std::span(request.entries).first(
+        s.synchronous ? s.RoomFor(request.entries) : request.entries.size());
     std::vector<Boundary> added;
-    added.reserve(request.entries.size());
-    for (const auto& entry : request.entries) {
+    added.reserve(entries.size());
+    for (const auto& entry : entries) {
         if (matched.index == std::numeric_limits<std::uint64_t>::max() ||
                 entry.position.index != matched.index + 1U || entry.position.term < matched.term ||
                 !entry.position.term || entry.position.term > request.term) return reject();
-        if (IsWriteEntry(entry)) {
+        if (IsTableEntry(entry)) {
             if (!s.synchronous) return reject();
             // An entry this version cannot apply must not count as stored.
-            (void)DecodeWriteEntry(entry.payload);
+            CheckTableEntry(entry);
         } else {
             const auto record = s.Decode(entry);
             CheckElectionTransition(record, entry.position, configuration, matched);
@@ -786,7 +869,7 @@ ElectionReply ReplicationElection::Receive(std::string_view name, std::string_vi
         added.push_back({matched, prefix, configuration});
     }
     if (s.synchronous) {
-        s.AppendSegmented(previous, request.entries, std::move(added), request.commit);
+        s.AppendSegmented(previous, entries, std::move(added), request.commit);
         // A slow local sync must not count as silence of the leader.
         s.ResetDeadline();
     } else s.Append(previous, request.entries.empty() ? nullptr : &request.entries.front(), configuration, request.commit);
@@ -808,6 +891,7 @@ void ReplicationElection::Observe(std::string_view name, const ElectionRequest& 
     if (reply.term != s.Hard().term || request.term != s.Hard().term ||
             request.sequence != peer.sequence || s.now() >= s.deadline) return;
     ++peer.sequence;
+    peer.in_flight = false;
     if (request.vote) {
         if (s.role != Role::kCandidate || !s.Eligible(id) || !reply.accepted ||
                 reply.index != request.previous.index || reply.prefix != request.prefix) return;
@@ -817,34 +901,58 @@ void ReplicationElection::Observe(std::string_view name, const ElectionRequest& 
     }
     if (s.role != Role::kLeader) return;
     if (!reply.accepted) {
-        const bool held = reply.index > request.previous.index &&
-            reply.index >= s.boundaries.front().position.index && reply.index <= s.Last().index &&
+        const bool held = reply.index >= s.boundaries.front().position.index && reply.index <= s.Last().index &&
             reply.prefix == s.At(reply.index).prefix;
         // This is still only a hint. The next append checks the position.
         if (held) peer.probe = reply.index;
         else if (peer.probe) peer.probe = std::min(peer.probe - 1U, reply.index);
         // Probe again at the heartbeat, not at once.
         if (s.synchronous) peer.matched = 0U;
+        peer.stalled = false;
         return;
     }
-    const auto matched = request.entries.empty() ? request.previous : request.entries.back().position;
-    if (reply.index != matched.index || matched.index < s.boundaries.front().position.index ||
-            matched.index > s.Last().index || s.At(matched.index).position != matched ||
-            reply.prefix != s.At(matched.index).prefix) return;
+    // A receiver with a full backlog takes a part of the batch.
+    if (reply.index < request.previous.index || reply.index - request.previous.index > request.entries.size()) return;
+    const auto taken = static_cast<std::size_t>(reply.index - request.previous.index);
+    const auto matched = taken == 0U ? request.previous : request.entries[taken - 1U].position;
+    if (matched.index < s.boundaries.front().position.index || matched.index > s.Last().index ||
+            s.At(matched.index).position != matched || reply.prefix != s.At(matched.index).prefix) return;
+    peer.stalled = taken != request.entries.size();
     peer.probe = peer.matched = matched.index;
     // A receipt for a write and a later confirmation of its committed cut
     // are different messages. Neither can authorize a subsequent write.
     peer.confirmed = std::min(request.commit, matched.index);
-    if (request.sent >= s.round_start) {
-        s.contacts |= Bit(id);
-        if (s.Latest().Quorum(s.contacts)) {
-            s.contacts = Bit(s.local);
-            s.round_start = s.now();
-            s.ResetDeadline();
-        }
-    }
+    s.Contact(id, request.sent);
     s.Advance();
     s.changed.notify_all();
+}
+
+std::optional<ElectionRequest> ReplicationElection::Pulse(std::string_view name) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    const auto id = s.Index(name);
+    const auto& peer = s.peers[id];
+    if (!s.enabled || !s.synchronous || id == s.local || s.role != Role::kLeader || peer.instance.empty() ||
+            !peer.in_flight || s.now() - peer.sent < kReplicationHeartbeat)
+        return std::nullopt;
+    const auto& boundary = s.At(std::max(peer.matched, s.boundaries.front().position.index));
+    ElectionRequest request{false, s.Hard().term, boundary.position, boundary.prefix, s.committed};
+    request.sent = s.now();
+    return request;
+}
+
+void ReplicationElection::ObservePulse(std::string_view name, const ElectionRequest& request, const ElectionReply& reply) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    const auto id = s.Index(name);
+    if (!s.enabled || s.peers[id].instance.empty()) return;
+    if (reply.term > s.Hard().term && !s.Removed(id)) {
+        s.Higher(reply.term);
+        return;
+    }
+    if (reply.accepted && reply.term == s.Hard().term && request.term == s.Hard().term && s.role == Role::kLeader &&
+            s.now() < s.deadline)
+        s.Contact(id, request.sent);
 }
 
 std::string_view ReplicationElection::WriteFence(std::uint64_t session_term) const {
@@ -961,7 +1069,7 @@ void ReplicationElection::WaitForPeerWork(std::string_view name, ElectionClock::
     const auto& peer = s.peers[s.Index(name)];
     (void)s.peer_work.wait_until(lock, stop, deadline, [&] {
         // A peer that rejected the last request is retried by the heartbeat.
-        return s.synchronous && s.enabled && s.role == Role::kLeader && peer.matched != 0U &&
+        return s.synchronous && s.enabled && s.role == Role::kLeader && peer.matched != 0U && !peer.stalled &&
             ((peer.synchronous && s.Last().index > peer.matched) || s.committed > peer.announced);
     });
 }
@@ -990,7 +1098,13 @@ DirectoryLogEntry ReplicationElection::ReadyEntry(std::uint64_t index) const {
     return s.log.entries()[static_cast<std::size_t>(index - base - 1U)];
 }
 
-void ReplicationElection::RecordApplied(std::uint64_t index, std::uint64_t retain_bytes) {
+void ReplicationElection::NoteApplied(std::uint64_t index) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.consumed = std::max(s.consumed, index);
+}
+
+void ReplicationElection::RecordApplied(std::uint64_t index, std::uint64_t retain_bytes, std::uint64_t hold) {
     auto& s = *state_;
     std::unique_lock lock(s.mutex);
     s.WaitForLog(lock);
@@ -1004,6 +1118,9 @@ void ReplicationElection::RecordApplied(std::uint64_t index, std::uint64_t retai
         auto base = s.boundaries.front().position.index;
         for (const auto& entry : s.log.entries()) {
             if (retained <= retain_bytes / 2U || base == index) break;
+            // A member still reads a copy of the directory at `hold` and then
+            // needs what follows. It delays the cut, but does not prevent it.
+            if (base == hold && retained / 2U <= retain_bytes) break;
             retained -= entry.payload.size();
             ++base;
         }

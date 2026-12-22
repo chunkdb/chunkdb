@@ -85,6 +85,7 @@ ReceivedSnapshot ReceiveReplicationSnapshot(const ReplicationMembership& members
     Digest digest{};
     do {
         const auto reply = query(statement + std::to_string(bytes.size()));
+        if (bytes.empty() && Field(reply, "state") == "preparing") throw ReplicationCopyPending();
         observed = CheckEnd(reply, term, observed);
         const DirectoryLogPosition cut{Number(reply, "snapshot_term"), Number(reply, "snapshot_index")};
         const auto length = Number(reply, "snapshot_size");

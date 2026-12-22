@@ -9,12 +9,14 @@
 #include <vector>
 
 #include "checkpoint.hpp"
+#include "chunk_coordinate_index.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "feature_flags.hpp"
+#include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
 #include "txn_block_rows.hpp"
@@ -158,7 +160,8 @@ void ChunkStore::StageManagedCommit(ReplicationWrites& writes, ManagedCommit& co
     writes.Stage(commit, entry);
 }
 
-void ChunkStore::ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo) {
+void ChunkStore::ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo,
+    std::vector<std::pair<StoreId, ChunkCoord>>* emptied) {
     const ScopedWriteUser user(entry.user);
     const auto count = entry.tables.size();
     if (stores.size() != count) throw std::logic_error("a replicated write has another number of tables");
@@ -286,6 +289,12 @@ void ChunkStore::ApplyManagedCommit(std::span<ChunkStore* const> stores, const W
         if (!plans[i] || plans[i]->changes.empty()) continue;
         if (indexes[i]) indexes[i]->Publish();
         stores[i]->PublishTxnStage(*plans[i], nullptr);
+        if (!emptied) continue;
+        for (const auto& change : plans[i]->changes) {
+            const auto& chunk = *change.target->chunk;
+            if (!ChunkPopulated(stores[i]->geometry_, chunk.presence_bitmap, chunk.chunk_columns.get()))
+                emptied->emplace_back(stores[i]->store_id_, change.target->coord);
+        }
     }
     for (const auto& plan : plans)
         if (plan && plan->feed) plan->feed->Commit();
@@ -310,6 +319,43 @@ void ChunkStore::ApplyManagedCommit(std::span<ChunkStore* const> stores, const W
             }
         }
     }
+}
+
+bool ChunkStore::UncollectedDeletion(const ChunkCoord& coord, std::uint64_t* version, std::uint64_t* commit_time_ms) {
+    const auto chunk = GetOrLoadRegularChunk(coord);
+    std::unique_lock lock(chunk->mutex);
+    if (!chunk->written || chunk->version == 0U ||
+            ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
+        return false;
+    const auto retained = coordinate_index_->EmptyBoundary(coord);
+    if (retained && retained->kind == ChunkIndexKind::kDeleted && retained->revision == chunk->version) return false;
+    *version = chunk->version;
+    *commit_time_ms = chunk->commit_time_ms;
+    return true;
+}
+
+std::size_t ChunkStore::ApplyManagedCollection(const MaintenanceEntry& entry, std::size_t next) {
+    if (!managed_ || access_mode_ != AccessMode::kReadWrite || store_id_ != entry.epoch)
+        throw std::logic_error("a replicated collection names a table this member does not manage");
+    ThrowIfDurabilityPoisoned();
+    ReserveReplicatedRevision(entry.last_revision());
+    for (; next < entry.chunks.size(); ++next) {
+        const auto& member = entry.chunks[next];
+        const auto chunk = GetOrLoadRegularChunk(member.coord);
+        std::unique_lock lock(chunk->mutex);
+        AwaitChunkFilesLocked(lock, *chunk);
+        // Two members can remember different deletions of one chunk. The
+        // tombstone is only a hint for scans, so this member keeps its own.
+        if (chunk->written && chunk->version == member.version &&
+            !ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()) &&
+            !CheckpointChunk(member.coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint,
+                &ChunkStore::FlushSecondaryIndexes, entry.revision + next))
+            return next;
+    }
+    // Every member's clock follows the entry, whatever it collected.
+    if (version_clock_.load(std::memory_order_seq_cst) <= entry.last_revision())
+        version_clock_.store(entry.last_revision() + 1U, std::memory_order_seq_cst);
+    return next;
 }
 
 }  // namespace chunkdb

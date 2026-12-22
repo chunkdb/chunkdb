@@ -29,9 +29,9 @@ class ReplicationLogSegments {
     ReplicationLogSegments(const ReplicationLogSegments&) = delete;
     ReplicationLogSegments& operator=(const ReplicationLogSegments&) = delete;
 
-    // Removes what an interrupted conversion left and starts segment 1 with
-    // these entries, which follow `base`.
-    void Create(std::uint64_t base, std::span<const DirectoryLogEntry> entries);
+    // Removes what an interrupted conversion left and starts segment `number`
+    // with these entries, which follow `base`.
+    void Create(std::uint64_t base, std::span<const DirectoryLogEntry> entries, std::uint64_t number = 1U);
 
     struct Contents {
         // Contiguous entries after the base.
@@ -65,6 +65,8 @@ class ReplicationLogSegments {
     // Once the header names `first`, earlier segments have no owner.
     void Retire(std::uint64_t first);
     [[nodiscard]] std::uint64_t first() const { return files_.front().number; }
+    // The number that no segment has used yet.
+    [[nodiscard]] std::uint64_t next() const { return files_.back().number + 1U; }
 
   private:
     struct File {

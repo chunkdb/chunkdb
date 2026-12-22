@@ -1486,6 +1486,11 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::WriteArea>(statement);
 }
 
+// The other statements that a leader with synchronous writes puts in the log.
+[[nodiscard]] bool ReplicatedMaintenance(const cql::Statement& statement) {
+    return std::holds_alternative<cql::CompactTombstones>(statement);
+}
+
 // What every member of a group with synchronous writes runs besides writes:
 // it reads the member's applied cut or changes only the connection. The rest
 // changes state that the replication log does not carry yet, or that a new
@@ -2703,7 +2708,8 @@ std::string CommandEngine::ExecuteStatement(
             if (session.replication_peer && !PeerStatement(parsed.statement))
                 return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
                     {{"reason", "peer_connection"}});
-            if (WritesBlocks(parsed.statement)) writes->RequireLeader(session.replication_term);
+            if (WritesBlocks(parsed.statement) || ReplicatedMaintenance(parsed.statement))
+                writes->RequireLeader(session.replication_term);
             else if (!ManagedMember(parsed.statement))
                 return Protocol::Error("INVALID_ARGUMENT", "this statement has no replicated form yet",
                     {{"reason", "replication_fenced"}});
@@ -4272,7 +4278,7 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     std::uint64_t floor = 0U;
                     change_catalog(compact.table, [&] { RequireRight(session, compact.table, Right::kAdmin); },
-                        [&] { floor = catalog_->CompactTombstones(compact.table, compact.before); });
+                        [&] { floor = catalog_->CompactTombstones(compact.table, compact.before, session.replication_term); });
                     std::string reply;
                     Protocol::AppendInteger(reply, floor);
                     return reply;

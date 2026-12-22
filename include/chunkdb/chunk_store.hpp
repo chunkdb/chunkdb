@@ -61,6 +61,7 @@ struct PreparedTableIndexes;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct WriteEntry;
+struct MaintenanceEntry;
 struct ManagedCommit;
 class ReplicationWrites;
 struct VersionClockWaitTestHook;
@@ -2387,7 +2388,16 @@ class ChunkStore {
     static void StageManagedCommit(ReplicationWrites& writes, ManagedCommit& commit);
     // `redo` skips chunks that already have the entry's revision, after a
     // restart that kept part of it. An error leaves the tables unusable.
-    static void ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo);
+    // `emptied` receives the chunks that the entry left without content.
+    static void ApplyManagedCommit(std::span<ChunkStore* const> stores, const WriteEntry& entry, bool redo,
+        std::vector<std::pair<StoreId, ChunkCoord>>* emptied = nullptr);
+    // Applies the collection from its chunk `next` on and returns the first
+    // one that a backup keeps from being collected, or their number. A chunk
+    // that has other content already, after a restart, stays as it is.
+    [[nodiscard]] std::size_t ApplyManagedCollection(const MaintenanceEntry& entry, std::size_t next);
+    // Whether the chunk is empty and its files still wait for a collection.
+    // Fills in the deletion that a tombstone would keep.
+    [[nodiscard]] bool UncollectedDeletion(const ChunkCoord& coord, std::uint64_t* version, std::uint64_t* commit_time_ms);
     // The lowest revision a leader can give next, above every one this table
     // or an earlier owner of its name ever reported.
     [[nodiscard]] std::uint64_t ManagedRevisionFloor() const noexcept;

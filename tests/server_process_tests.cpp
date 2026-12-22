@@ -1538,7 +1538,8 @@ void TestLiveElections(const std::string& binary) {
 }
 
 // Three servers over real sockets: concurrent writers on the leader, its
-// death, and its return as a follower with everything acknowledged.
+// death, and its return as a follower with everything acknowledged. By then
+// the log lacks what it missed, so it takes a copy of the directory first.
 void TestSynchronousWrites(const std::string& binary) {
     using namespace chunkdb;
     using namespace slot_socket_test;
@@ -1582,11 +1583,13 @@ void TestSynchronousWrites(const std::string& binary) {
         }
         const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
             "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-sync-writes", "on",
+            "--replication-sync-writes", "on", "--replication-log-retain-bytes", "4096",
             "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
             "--replication-peer-ca-file", cert.string()};
         servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
-        for (std::size_t j = 1; j < names.size(); ++j)
+        // Each peer has a control and a heartbeat connection here, and one
+        // more fetches the directory.
+        for (std::size_t j = 0; j < 5U; ++j)
             relays[i].push_back(std::make_unique<RosterRelay>(listeners[i], servers[i]->port()));
     };
     const auto connect = [&](std::size_t i) {
@@ -1607,15 +1610,22 @@ void TestSynchronousWrites(const std::string& binary) {
         }
         throw std::runtime_error("no leader accepted a synchronous write");
     };
-    const auto write = [&](std::size_t server, std::uint64_t base) {
+    // A busy machine can change the leader. Setting a value again is harmless,
+    // so each writer goes on with the next one.
+    const auto write = [&](std::uint64_t base) {
         std::vector<std::thread> writers;
         std::atomic<unsigned int> failed{0U};
         for (std::uint64_t w = 0U; w < 4U; ++w)
             writers.emplace_back([&, w] {
-                const auto client = connect(server);
-                for (std::uint64_t n = 0U; n < 16U; ++n) {
-                    const auto x = std::to_string(4U * (w * 16U + n));
-                    if (client->Command("SET BLOCK " + x + " 0 IN t n = " + std::to_string(base + n)).type != ':') ++failed;
+                try {
+                    auto client = connect(leader());
+                    for (std::uint64_t n = 0U; n < 16U; ++n) {
+                        const auto x = std::to_string(4U * (w * 16U + n));
+                        const auto line = "SET BLOCK " + x + " 0 IN t n = " + std::to_string(base + n);
+                        while (client->Command(line).type != ':') client = connect(leader());
+                    }
+                } catch (const std::exception&) {
+                    ++failed;
                 }
             });
         for (auto& writer : writers) writer.join();
@@ -1633,17 +1643,29 @@ void TestSynchronousWrites(const std::string& binary) {
         };
         while (!complete()) assert(std::chrono::steady_clock::now() < until);
     };
+    write(100U);
     const auto first = leader();
-    write(first, 100U);
     servers[first]->Kill();
     servers[first].reset();
     relays[first].clear();
+    check(leader(), 100U);
+    write(200U);
+    // A barrier makes the tables durable, and then the log can drop entries.
     const auto second = leader();
-    assert(second != first);
-    check(second, 100U);
-    write(second, 200U);
+    assert(second != first && connect(second)->Command("FLUSH WAL").value == "OK");
     start(first, false);
     for (std::size_t i = 0; i < names.size(); ++i) check(i, 200U);
+    write(300U);
+    for (std::size_t i = 0; i < names.size(); ++i) check(i, 300U);
+
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        relays[i].clear();
+        servers[i]->Kill();
+        servers[i].reset();
+    }
+    const auto returned = temp.path() / names[first];
+    const auto log = ReplicationDirectoryLog::Read(returned, ReadDataDirManifest(returned).value(), std::nullopt).value();
+    assert(log.segmented() && log.base_covers_writes());
 }
 
 // Members built up to a compacted election log without sockets. The clock

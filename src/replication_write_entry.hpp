@@ -59,4 +59,42 @@ struct WriteEntry {
 [[nodiscard]] WriteEntry DecodeWriteEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsWriteEntry(const DirectoryLogEntry& entry) noexcept;
 
+// A change of what a table remembers about its deleted chunks. No write
+// carries one, because it changes no content.
+inline constexpr std::size_t kMaxCollectedChunks = 1024U;
+
+struct CollectedChunk {
+    ChunkCoord coord{};
+    // The deletion that the tombstone keeps.
+    std::uint64_t version = 0U;
+    std::uint64_t commit_time_ms = 0U;
+    friend bool operator==(const CollectedChunk&, const CollectedChunk&) = default;
+};
+
+struct MaintenanceEntry {
+    StoreId epoch{};
+    std::string name{};
+    // Of the compaction, or of the first collected chunk. Every further chunk
+    // takes the next revision.
+    std::uint64_t revision = 0U;
+    // COMPACT TOMBSTONES drops the tombstones below this revision. 0 for a
+    // collection, which has chunks in ascending coordinate order.
+    std::uint64_t before = 0U;
+    std::vector<CollectedChunk> chunks{};
+    [[nodiscard]] std::uint64_t last_revision() const noexcept {
+        return revision + (chunks.empty() ? 0U : chunks.size() - 1U);
+    }
+    friend bool operator==(const MaintenanceEntry&, const MaintenanceEntry&) = default;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> EncodeMaintenanceEntry(const MaintenanceEntry& entry);
+[[nodiscard]] MaintenanceEntry DecodeMaintenanceEntry(std::span<const std::uint8_t> payload);
+[[nodiscard]] bool IsMaintenanceEntry(const DirectoryLogEntry& entry) noexcept;
+// Either kind. Only members with synchronous writes have them.
+[[nodiscard]] inline bool IsTableEntry(const DirectoryLogEntry& entry) noexcept {
+    return IsWriteEntry(entry) || IsMaintenanceEntry(entry);
+}
+// Throws for a table entry that this version cannot apply.
+void CheckTableEntry(const DirectoryLogEntry& entry);
+
 }  // namespace chunkdb

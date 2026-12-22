@@ -688,8 +688,12 @@ class TableCatalog {
     [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
         std::uint64_t revision);
     // With `replicated`, std::nullopt when the follower is not below it.
+    // `decide` runs on the closed table of a replication group's leader and
+    // returns the bound and the revision that the log committed.
+    using CompactionDecision = std::function<std::pair<std::uint64_t, std::uint64_t>(ChunkStore& store,
+        std::uint64_t completed)>;
     std::optional<std::uint64_t> CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
-        std::optional<std::uint64_t> replicated);
+        std::optional<std::uint64_t> replicated, const CompactionDecision& decide = {});
     std::mutex txn_group_mutex_;
     std::condition_variable_any txn_group_changed_;
     bool txn_group_busy_ = false;
@@ -785,7 +789,9 @@ class TableCatalog {
     // `cancelled` ends the wait for a running feature activation or backup.
     void RecoverTable(std::string_view name, std::stop_token cancelled = {});
     // Drops collected deletion identities older than before and reopens the table.
-    [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before);
+    // `leader_term` is the caller's term in a group with synchronous writes.
+    [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before,
+        std::uint64_t leader_term = 0U);
 
     // Each is crash-atomic: after a crash the table exists completely, with
     // the old or the new options, or not at all. Throws TableExistsError,

@@ -80,7 +80,8 @@ void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirMani
 // The two steps of a complete directory from the elected leader. Staging
 // reads only the metadata files, so appends can continue. The install needs
 // exclusive publication admission, closed table stores and the election's
-// lock. The election compares the leader, the term and the voters itself.
+// lock. The election compares the leader, the term and the voters itself. A
+// cut through writes returns no inventory.
 void StageElectionDirectory(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage);
 [[nodiscard]] std::shared_ptr<const ReplicationGenesis> InstallElectionDirectory(const std::filesystem::path& root,

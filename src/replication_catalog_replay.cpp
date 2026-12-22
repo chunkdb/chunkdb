@@ -479,18 +479,33 @@ void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirMani
 void StageElectionDirectory(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage) {
     if (!IsElectionEntry(snapshot.boundary.entry)) BadReplay("election snapshot requires an election record");
+    // The tables of the two kinds of members follow different logs.
+    const bool synchronous = manifest.replication_term_vote && manifest.replication_term_vote->synchronous;
+    if (synchronous != snapshot.boundary.covered.has_value())
+        BadReplay("the leader and this member differ in --replication-sync-writes");
     (void)CheckSnapshot(root, manifest, snapshot);
     if (stage) stage(snapshot.tree, snapshot.tables);
-    CheckStagedTables(root, manifest, snapshot.tree, snapshot.tables, snapshot.version_floor);
+    CheckStagedTables(root, manifest, snapshot.tree, snapshot.tables, snapshot.version_floor, synchronous);
 }
 
 std::shared_ptr<const ReplicationGenesis> InstallElectionDirectory(const std::filesystem::path& root,
     const DataDirManifest& manifest, ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot) {
-    const auto plan = Plan(root, manifest, log);
     const auto position = snapshot.boundary.entry.position;
     if (!manifest.replication_term_vote || !manifest.replication_term_vote->participating ||
             manifest.replication_term_vote->term < position.term)
         BadReplay("election snapshot requires durable election admission in its term");
+    if (snapshot.boundary.covered) {
+        const auto files = CheckSnapshot(root, manifest, snapshot);
+        const auto held = ReplicationGenesis::ReadTables(root / kReplicationInventoryName, log.inventory_digest());
+        PublishReplicationCut(root, manifest, log, &snapshot.boundary, {.tree = snapshot.tree,
+            .version_floor = std::max(snapshot.version_floor, held.version_floor), .users = files.users,
+            .catalog = files.catalog, .commits = &snapshot.commits.value()}, {});
+        PruneManagedTables(root, log);
+        DiscardUnfinishedReplicationTree(root);
+        // The tables change with the next write, so no inventory seals them.
+        return nullptr;
+    }
+    const auto plan = Plan(root, manifest, log);
     if (plan.pending || log.applied() != log.committed() || position.index <= log.committed() ||
             position.term < log.applied_position().term)
         BadReplay("election snapshot requires a newer cut");

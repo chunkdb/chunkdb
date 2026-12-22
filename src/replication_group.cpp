@@ -728,20 +728,50 @@ struct ReplicationSnapshotStream {
     DirectoryLogPosition position{};
     std::vector<std::uint8_t> bytes{};
     crypto::Sha256Digest digest{};
+    // Holds the bytes instead, for a directory with synchronous writes.
+    std::shared_ptr<const DirectoryCopy> copy{};
+    [[nodiscard]] std::span<const std::uint8_t> view() const { return copy ? copy->snapshot : bytes; }
 };
 
 std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
     std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const {
     // A log view serves pinned receivers of a compacted log. During an
     // election only the serving leader supplies its last committed record.
-    const auto elected = election ? election->CommittedCut() : std::nullopt;
+    const auto elected = election && !writes ? election->CommittedCut() : std::nullopt;
     DirectoryLogPosition committed;
-    if (elected) committed = elected->entry.position;
+    if (writes) {
+        // The live tables change with every write, so the leader serves a
+        // private copy. It takes a while to make the first one.
+        if (offset == 0U) {
+            stream.reset();
+            auto copy = writes->RequestCopy(log_term, index);
+            if (!copy && writes->ServingTerm() == log_term && log_term != 0U) {
+                const auto end = election->Status().committed;
+                std::string reply;
+                Protocol::AppendMapHeader(reply, 3U);
+                Protocol::AppendBulk(reply, "state");
+                Protocol::AppendBulk(reply, "preparing");
+                Protocol::AppendBulk(reply, "commit_term");
+                Protocol::AppendInteger(reply, end.term);
+                Protocol::AppendBulk(reply, "commit_index");
+                Protocol::AppendInteger(reply, end.index);
+                return reply;
+            }
+            if (copy) {
+                auto cut = std::make_shared<ReplicationSnapshotStream>();
+                cut->position = copy->position;
+                cut->digest = copy->digest;
+                cut->copy = std::move(copy);
+                stream = std::move(cut);
+            }
+        }
+        if (stream) committed = stream->position;
+    } else if (elected) committed = elected->entry.position;
     else if (!election && fetch_view && fetch_view->base.index != 0U) committed = fetch_view->committed();
-    if (!membership || !inventory || !committed.index || log_term != committed.term || index > committed.index)
+    if (!membership || (!inventory && !writes) || !committed.index || log_term != committed.term || index > committed.index)
         return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
             {{"reason", "replication_fenced"}});
-    if (offset == 0U) {
+    if (offset == 0U && !writes) {
         stream.reset();
         std::lock_guard lock(mutex_);
         // Peers that ask for one cut share its bytes.
@@ -761,10 +791,11 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
             snapshot_ = stream;
         }
     }
-    if (!stream || stream->position.term != log_term || index > stream->position.index || offset >= stream->bytes.size())
+    if (!stream || stream->position.term != log_term || index > stream->position.index || offset >= stream->view().size())
         return Protocol::Error("INVALID_ARGUMENT", "invalid snapshot offset", {{"reason", "replication_offset"}});
     const auto start = static_cast<std::size_t>(offset);
-    const auto size = std::min(stream->bytes.size() - start, kReplicationFetchBytes);
+    const auto bytes = stream->view();
+    const auto size = std::min(bytes.size() - start, kReplicationFetchBytes);
     std::string reply;
     reply.reserve(512U + size);
     const auto number = [&](std::string_view key, std::uint64_t value) {
@@ -778,27 +809,30 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
     number("commit_index", committed.index);
     number("snapshot_term", stream->position.term);
     number("snapshot_index", stream->position.index);
-    number("snapshot_size", stream->bytes.size());
+    number("snapshot_size", bytes.size());
     number("offset", offset);
     Protocol::AppendBulk(reply, "sha256");
     Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->digest.data()), stream->digest.size()});
     Protocol::AppendBulk(reply, "data");
-    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->bytes.data() + start), size});
-    if (start + size == stream->bytes.size()) stream.reset();
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(bytes.data() + start), size});
+    if (start + size == bytes.size()) stream.reset();
     return reply;
 }
 
 std::string ReplicationGroup::FetchTree(const std::filesystem::path& root, std::string_view digest,
     std::optional<std::uint64_t> record, std::uint64_t offset, std::uint64_t limit) const {
-    if (!inventory || (!fetch_view && !election))
+    if ((!inventory && !writes) || (!fetch_view && !election))
         return Protocol::Error("INVALID_ARGUMENT", "table fetch is fenced", {{"reason", "replication_fenced"}});
     const auto committed = election ? election->Status().committed : fetch_view->committed();
-    const auto& records = inventory->tables().records;
-    const bool served = digest == ReplicationDigestHex(records.tree.digest);
+    // The copy stays complete while this reads it, even if it is replaced.
+    const auto copy = writes ? writes->CurrentCopy() : nullptr;
+    const auto records = copy ? copy->records : inventory ? inventory->tables().records : ReplicationTreeRecords{};
+    const auto tables = copy ? copy->directory / "tables" : root / "tables";
+    const bool served = (copy || inventory) && digest == ReplicationDigestHex(records.tree.digest);
     std::vector<std::uint8_t> data;
     if (served) {
         const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(limit, kReplicationPieceBytes));
-        data = record ? ReadTreeContent(records, root / "tables", *record, offset, size)
+        data = record ? ReadTreeContent(records, tables, *record, offset, size)
             : ReadTreeRecords(records, offset, size);
     }
     std::string reply;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -20,6 +21,10 @@ using ElectionClock = std::chrono::steady_clock;
 inline constexpr std::chrono::milliseconds kReplicationHeartbeat{200};
 // One request carries entries up to this many bytes, or a single larger one.
 inline constexpr std::size_t kReplicationAppendBytes = 1024U * 1024U;
+// Entries that a member holds and has not applied. Beyond this it takes no
+// more, so a slow member holds up the quorum instead of filling its memory.
+inline constexpr std::size_t kReplicationBacklogBytes = 64U * 1024U * 1024U;
+inline constexpr std::size_t kReplicationBacklogEntries = 4096U;
 
 struct ReplicationElectionOptions {
     std::function<ElectionClock::time_point()> now = ElectionClock::now;
@@ -28,7 +33,9 @@ struct ReplicationElectionOptions {
 
 // A committed election record of the leader at the request's preceding
 // position. It carries the voter configuration and the digests of the applied
-// catalog. A receiver with another catalog needs the leader's directory.
+// catalog. A receiver with another catalog needs the leader's directory. With
+// synchronous writes every receiver does: the record then only states the
+// configuration at that position, and the entry there can be a write.
 struct ElectionSnapshot {
     crypto::Sha256Digest preceding{};
     std::vector<std::uint8_t> payload{};
@@ -136,10 +143,17 @@ class ReplicationElection {
     [[nodiscard]] ElectionReply Receive(std::string_view peer, std::string_view instance_id,
         const ElectionRequest& request);
     void Observe(std::string_view peer, const ElectionRequest& request, const ElectionReply& reply);
+    // A heartbeat on a second connection while an append is still on its way
+    // to the peer, so that a large entry does not look like silence.
+    [[nodiscard]] std::optional<ElectionRequest> Pulse(std::string_view peer);
+    void ObservePulse(std::string_view peer, const ElectionRequest& request, const ElectionReply& reply);
 
     // The last committed record while this member leads and serves its term.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CommittedCut() const;
     [[nodiscard]] std::optional<ElectionDirectory> WantedDirectory() const;
+    // The same for a leader with synchronous writes, at an entry of its term
+    // that its tables have.
+    [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;
     // Replace the whole directory with a snapshot from `source`. Staging runs
     // without the lock. `admit` then takes exclusive publication admission,
     // and `begin` closes the table stores once the snapshot is still valid. An
@@ -147,6 +161,9 @@ class ReplicationElection {
     [[nodiscard]] std::shared_ptr<const ReplicationGenesis> InstallDirectory(const ElectionDirectory& source,
         ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage, const std::function<void()>& admit,
         const std::function<void()>& begin);
+    // The stores of an installed directory are open. Until then this member
+    // starts no election, whatever time their recovery takes.
+    void FinishInstall();
 
     [[nodiscard]] std::string_view WriteFence(std::uint64_t session_term) const;
     [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, bool add, std::string_view member);
@@ -175,7 +192,10 @@ class ReplicationElection {
     [[nodiscard]] DirectoryLogEntry ReadyEntry(std::uint64_t index) const;
     // The tables are durable through `index`. Drops the oldest entries it
     // covers once the log holds more than `retain_bytes` of payload.
-    void RecordApplied(std::uint64_t index, std::uint64_t retain_bytes);
+    void RecordApplied(std::uint64_t index, std::uint64_t retain_bytes,
+        std::uint64_t hold = std::numeric_limits<std::uint64_t>::max());
+    // The tables have this entry, durably or not.
+    void NoteApplied(std::uint64_t index);
     // A member that cannot apply a committed entry leaves the group.
     void Fence() noexcept;
 
