@@ -99,6 +99,7 @@ struct Server {
                 .users = users,
                 .max_auth_failures = 5,
                 .require_channel_binding = require_channel_binding,
+                .txn_max_duration = chunkdb::txn_test::kTxnDuration,
             },
             catalog);
     }
