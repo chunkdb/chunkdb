@@ -623,6 +623,12 @@ ChunkStore::ChunkStore(StoreConfig config)
         }
         RecoverConditionalRollbackIntents();
         RecoverTransactionIntents();
+        if (access_mode_ == AccessMode::kReadWrite) {
+            // A process may have unlinked a rollback intent and stopped
+            // before syncing the directory. Even an empty scan must settle
+            // that unlink before a later append can reuse the WAL boundary.
+            (void)SyncDirectoryPathIfPresent(ConditionalIntentDirectory(data_dir_));
+        }
         InitializeCoordinateIndex();
         // Recover the primary's exact position on a follower. Ordinary tables
         // raise their clocks to the local floors after recovering all revisions.
