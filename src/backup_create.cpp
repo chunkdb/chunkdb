@@ -446,6 +446,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                     const auto source = store.data_dir_ / relative;
                     link(open_shard(entry.coord), source, table_root / relative, entry.committed_bytes);
                 });
+            inventory.close();
             if (index_header.compaction_pending || index_header.retained_deletion_floor > cut)
                 throw std::runtime_error("backup coordinate inventory is not admitted at its revision cut");
             for (const auto& lc : names) {

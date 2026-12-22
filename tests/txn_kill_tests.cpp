@@ -1,182 +1,199 @@
-// Transactions under SIGKILL (docs/design/TRANSACTIONS_DESIGN.md): a child process
-// moves amounts between counters in random chunks inside transactions from
-// several threads and is killed; after a restart the total is unchanged and
-// every commit the child acknowledged is present. POSIX only.
-
-#include <atomic>
+// Each transaction moves money between two shared counters and mirrors
+// the transfer on a pair private to the worker. After abrupt termination
+// the private versions identify which final transfers reached the store.
+#include <algorithm>
+#include <array>
+#include <barrier>
 #include <cassert>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
+#include <latch>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "chunkdb/chunk_store.hpp"
+#include "child_process.hpp"
 #include "txn_test_utils.hpp"
 
-#ifndef _WIN32
-#include <csignal>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
-#ifndef _WIN32
 namespace {
 
-using chunkdb::ChunkCoord;
-using chunkdb::ChunkStore;
-using chunkdb::DurabilityMode;
-using chunkdb::txn_test::Config;
-using chunkdb::txn_test::HasTxnIntent;
-using chunkdb::txn_test::ReadCounter;
-using chunkdb::txn_test::Transfer;
-using chunkdb::txn_test::WriteCounter;
+using namespace chunkdb;
+using namespace chunkdb::txn_test;
 
-constexpr std::int64_t kSide = 4;  // 16 counters in a 4x4 square of chunks
-constexpr std::uint32_t kStart = 1000;
-constexpr int kThreads = 4;
+constexpr std::size_t kShared = 16U;
+constexpr std::size_t kThreads = 4U;
+constexpr std::uint32_t kStart = 1000U;
 
-std::vector<ChunkCoord> Counters() {
-    std::vector<ChunkCoord> coords;
-    for (std::int64_t x = 0; x < kSide; ++x) {
-        for (std::int64_t y = 0; y < kSide; ++y) {
-            coords.push_back(ChunkCoord{x, y});
+ChunkCoord Coord(std::size_t index) {
+    return {static_cast<std::int64_t>(index / 4U), static_cast<std::int64_t>(index % 4U)};
+}
+
+struct Balance {
+    std::uint32_t value;
+    std::uint64_t version;
+    bool operator==(const Balance&) const = default;
+};
+using Balances = std::array<Balance, kShared + 2U * kThreads>;
+
+Balances Read(ChunkStore& store) {
+    Balances balances{};
+    for (std::size_t i = 0; i < balances.size(); ++i) {
+        const auto coord = Coord(i);
+        const auto state = store.ReadChunkState(coord.x, coord.y);
+        balances[i] = {CounterOf(state), state.version};
+    }
+    return balances;
+}
+
+struct Move {
+    std::array<std::size_t, 4> accounts;
+    std::uint32_t amount;
+};
+
+// Repeatable even for the unacknowledged round. At most 65 rounds of
+// 1+2+3+4 units each, so no debit can exhaust the starting balance.
+Move NextMove(std::size_t worker, std::mt19937& random) {
+    const auto from = random() % kShared;
+    const auto to = (from + 1U + random() % (kShared - 1U)) % kShared;
+    const auto own = kShared + 2U * worker;
+    return {{from, to, own, own + 1U}, static_cast<std::uint32_t>(worker + 1U)};
+}
+
+std::uint64_t Commit(ChunkStore& store, const Move& move) {
+    for (;;) {
+        auto snapshot = store.BeginTxnSnapshot(kTxnDuration);
+        std::vector<ChunkCoord> reads;
+        std::vector<TxnChunkWrite> writes;
+        for (std::size_t i = 0; i < move.accounts.size(); ++i) {
+            const auto coord = Coord(move.accounts[i]);
+            auto state = store.ReadChunkStateAt(*snapshot, coord.x, coord.y);
+            const auto value = CounterOf(state);
+            assert(value >= move.amount);
+            SetCounter(&state, i % 2U == 0U ? value - move.amount : value + move.amount);
+            reads.push_back(coord);
+            writes.push_back({.coord = coord, .state = std::move(state)});
+        }
+        try {
+            return store.CommitTransaction(*snapshot, reads, std::move(writes));
+        } catch (const TransactionConflictError&) {
+            // Another worker changed a shared counter. Retry this same move.
         }
     }
-    return coords;
 }
 
-const char* ModeArg(DurabilityMode mode) {
-    return chunkdb::DurabilityModeName(mode);
+std::filesystem::path Log(const std::filesystem::path& dir, std::size_t worker) {
+    return dir.parent_path() / ("ack-" + std::to_string(worker));
 }
 
-DurabilityMode ParseMode(const std::string& text) {
-    return chunkdb::ParseDurabilityMode(text);
-}
-
-// Transfers until killed. After each commit returns, its version and chunks
-// go to the log: what the child acknowledged.
-[[noreturn]] void ChildLoop(const std::filesystem::path& dir, DurabilityMode mode, const std::filesystem::path& log) {
+void Child(const std::filesystem::path& dir, DurabilityMode mode, unsigned rounds) {
     ChunkStore store(Config(dir, mode));
-    const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-    assert(fd >= 0);
-    std::mutex log_mutex;
-    const auto coords = Counters();
+    std::barrier acknowledged(kThreads, []() noexcept {
+        std::puts("transfers acknowledged");
+        std::fflush(stdout);
+    });
     std::vector<std::thread> threads;
-    for (int t = 0; t < kThreads; ++t) {
-        threads.emplace_back([&, t] {
-            std::mt19937 random(static_cast<unsigned>(1234 + t));
-            std::uniform_int_distribution<std::size_t> pick(0, coords.size() - 1U);
-            std::uniform_int_distribution<std::uint32_t> amount(1, 50);
-            while (true) {
-                const auto from = coords[pick(random)];
-                auto to = coords[pick(random)];
-                if (to == from) {
-                    continue;
-                }
-                const auto version = Transfer(store, from, to, amount(random));
-                if (version == 0U) {
-                    continue;
-                }
-                const std::string line = std::to_string(version) + " " + std::to_string(from.x) + " " +
-                                         std::to_string(from.y) + " " + std::to_string(to.x) + " " +
-                                         std::to_string(to.y) + "\n";
-                std::lock_guard lock(log_mutex);
-                const auto written = ::write(fd, line.data(), line.size());
-                assert(written == static_cast<ssize_t>(line.size()));
+    for (std::size_t worker = 0; worker < kThreads; ++worker) {
+        threads.emplace_back([&, worker] {
+            std::mt19937 random(static_cast<unsigned>(1234U + worker));
+            std::ofstream log(Log(dir, worker));
+            for (unsigned i = 0; i < rounds; ++i) {
+                const auto move = NextMove(worker, random);
+                const auto version = Commit(store, move);
+                assert(version != 0U);
+                log << version << ' ' << move.amount << '\n';
             }
+            log.close();
+            assert(log);
+            acknowledged.arrive_and_wait();
+            // At most one unacknowledged transaction per worker.
+            assert(Commit(store, NextMove(worker, random)) != 0U);
         });
     }
-    for (auto& thread : threads) {
-        thread.join();
-    }
-    std::_Exit(0);
+    for (auto& thread : threads) thread.join();
+    std::latch killed(1);
+    killed.wait();
 }
 
-void Validate(const std::filesystem::path& dir, DurabilityMode mode, const std::filesystem::path& log) {
-    ChunkStore store(Config(dir, mode));
-    assert(!HasTxnIntent(dir));
-    std::uint64_t total = 0;
-    for (const auto& coord : Counters()) {
-        total += ReadCounter(store, coord);
-    }
-    if (total != kStart * Counters().size()) {
-        std::fprintf(stderr, "total %llu after the kill\n", static_cast<unsigned long long>(total));
-        assert(false);
-    }
-    // Every acknowledged commit is there: its chunks are at its version or
-    // past it.
-    std::ifstream in(log);
-    std::uint64_t version = 0;
-    ChunkCoord from;
-    ChunkCoord to;
-    std::size_t acknowledged = 0;
-    while (in >> version >> from.x >> from.y >> to.x >> to.y) {
-        assert(store.GetChunkVersion(from.x, from.y) >= version);
-        assert(store.GetChunkVersion(to.x, to.y) >= version);
-        ++acknowledged;
-    }
-    assert(acknowledged > 0U);
-    // The store goes on.
-    (void)Transfer(store, ChunkCoord{0, 0}, ChunkCoord{1, 1}, 5);
+bool Matches(const Balances& expected, const Balances& recovered) {
+    return expected == recovered;
 }
 
-void RunKill(const char* executable, DurabilityMode mode, int run_ms) {
-    chunkdb::test::ScopedTempDir dir("chunkdb-txn-kill");
-    const auto data_dir = dir.path() / "data";
-    const auto log = dir.path() / "acknowledged.log";
-    {
-        ChunkStore store(Config(data_dir, mode));
-        for (const auto& coord : Counters()) {
-            WriteCounter(store, coord, kStart);
+void Validate(const std::filesystem::path& dir, unsigned rounds, Balances expected, const Balances& recovered) {
+    std::set<std::uint64_t> versions;
+    for (std::size_t worker = 0; worker < kThreads; ++worker) {
+        std::mt19937 random(static_cast<unsigned>(1234U + worker));
+        std::ifstream log(Log(dir, worker));
+        for (unsigned i = 0; i <= rounds; ++i) {
+            const auto move = NextMove(worker, random);
+            const auto own = move.accounts[2];
+            std::uint64_t version = 0;
+            if (i < rounds) {
+                std::uint32_t amount = 0;
+                assert(log >> version >> amount);
+                assert(amount == move.amount);
+            } else {
+                assert((log >> std::ws).eof());
+                version = recovered[own].version;
+                if (version == expected[own].version) break;
+            }
+            assert(version > expected[own].version && versions.insert(version).second);
+            // Debits commute. The greatest touching version wins on each
+            // shared counter regardless of the order we read the logs.
+            for (std::size_t j = 0; j < move.accounts.size(); ++j) {
+                auto& account = expected[move.accounts[j]];
+                account.value = j % 2U == 0U ? account.value - move.amount : account.value + move.amount;
+                account.version = std::max(account.version, version);
+            }
         }
+    }
+    assert(Matches(expected, recovered));
+    auto lost = recovered;
+    ++lost[kShared].value;
+    --lost[kShared + 1U].value;
+    assert(!Matches(expected, lost));  // Same total and versions, missing one transfer.
+}
+
+void RunKill(const char* executable, DurabilityMode mode, unsigned rounds) {
+    test::ScopedTempDir dir("chunkdb-txn-kill");
+    const auto data = dir.path() / "data";
+    Balances initial;
+    {
+        ChunkStore store(Config(data, mode));
+        for (std::size_t i = 0; i < initial.size(); ++i) WriteCounter(store, Coord(i), kStart);
         store.WalBarrier();
+        initial = Read(store);
     }
-    const pid_t child = fork();
-    assert(child >= 0);
-    if (child == 0) {
-        execl(executable, executable, "--child", data_dir.c_str(), ModeArg(mode), log.c_str(), nullptr);
-        _exit(127);
+    test::ChildProcess child(executable, {"--child", data.string(), DurabilityModeName(mode), std::to_string(rounds)});
+    child.WaitForLine("transfers acknowledged");
+    child.Kill();
+    Balances recovered;
+    for (unsigned open = 0; open < 2U; ++open) {
+        ChunkStore store(Config(data, mode));
+        assert(!HasTxnIntent(data));
+        const auto current = Read(store);
+        Validate(data, rounds, initial, current);
+        if (open == 0U) recovered = current;
+        else {
+            assert(current == recovered);
+            assert(Transfer(store, Coord(0), Coord(1), 5U) != 0U);
+        }
     }
-    // Wait until it acknowledged something, then let it run a while.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (!std::filesystem::exists(log) || std::filesystem::file_size(log) == 0U) {
-        assert(std::chrono::steady_clock::now() < deadline);
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(run_ms));
-    kill(child, SIGKILL);
-    int status = 0;
-    waitpid(child, &status, 0);
-    assert(WIFSIGNALED(status));
-    Validate(data_dir, mode, log);
-    Validate(data_dir, mode, log);
 }
 
 }  // namespace
-#endif  // !_WIN32
 
 int main(int argc, char** argv) {
-#ifdef _WIN32
-    (void)argc;
-    (void)argv;
-    return 0;
-#else
     if (argc == 5 && std::string(argv[1]) == "--child") {
-        ChildLoop(argv[2], ParseMode(argv[3]), argv[4]);
+        Child(argv[2], ParseDurabilityMode(argv[3]), static_cast<unsigned>(std::stoul(argv[4])));
+        return 1;
     }
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) {
-        for (const int run_ms : {100, 400}) {
-            RunKill(argv[0], mode, run_ms);
-        }
+        for (const auto rounds : {8U, 64U}) RunKill(argv[0], mode, rounds);
     }
-    RunKill(argv[0], DurabilityMode::kFsyncCheckpoint, 250);
+    RunKill(argv[0], DurabilityMode::kFsyncCheckpoint, 24U);
     return 0;
-#endif
 }
