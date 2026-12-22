@@ -88,6 +88,7 @@ struct IdleTransportTestAccess {
     static void FinishReply(ChunkServer& server, ServerConnection& connection, std::chrono::steady_clock::time_point now) {
         IdleIo io(server);
         connection.phase = ServerConnection::Phase::kReply;
+        connection.output_deadline = now + std::chrono::seconds(1);
         assert(io.Write(connection, false, now));
     }
 };
