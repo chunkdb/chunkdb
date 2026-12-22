@@ -17,6 +17,7 @@
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "directory_alias_test_utils.hpp"
+#include "feature_flags.hpp"
 #include "feed_test_utils.hpp"
 #include "slot_watch.hpp"
 #include "chunkdb/file_layout.hpp"
@@ -483,7 +484,7 @@ void FrontierRunsBeforeAckCheck(bool explicit_interval) {
     assert(replay && replay->position == change->position && !reader.Next());
 }
 
-void FrontierDeadlineSurvivesRestart() {
+void FrontierDeadlineSurvivesRestart(bool shared_log) {
     class FrontierSchedule final : public FeedTestHook, public FeedSlotTestHook {
       public:
         using Clock = std::chrono::steady_clock;
@@ -497,11 +498,19 @@ void FrontierDeadlineSurvivesRestart() {
         }
         void Run(FeedSlotTestHook::Point point, std::uint64_t captured) override {
             if (point == FeedSlotTestHook::Point::kBeforeFlush) swept_ = true;
-            if (point == FeedSlotTestHook::Point::kBeforePersist) captured_ = captured;
+            if (point == FeedSlotTestHook::Point::kBeforePersist) {
+                if (resumed_.load()) {
+                    assert(synced.Contains(wal));
+                    assert(synced.Contains(wal.parent_path()));
+                }
+                captured_ = captured;
+            }
             if (point == FeedSlotTestHook::Point::kBeforeAckWorkerWait && resumed_.load())
                 std::call_once(first_wait_, [&] { before_wait.set_value(std::pair{captured_, swept_}); });
         }
         std::promise<std::pair<std::uint64_t, bool>> before_wait;
+        SyncLog synced;
+        std::filesystem::path wal;
       private:
         const Clock::time_point frozen_ = Clock::now() - 1h;
         std::atomic<bool> resumed_{false};
@@ -519,19 +528,24 @@ void FrontierDeadlineSurvivesRestart() {
         // values remain valid for callers that only assign the duration.
         store_config.slot_sync_interval_explicit = interval == 100ms;
         auto config = CatalogConfigFromStoreConfig(store_config);
-        config.shared_durability_log_for_new_tables = false;
+        config.shared_durability_log_for_new_tables = shared_log;
         assert(config.slot_sync_interval.count() == store_config.slot_sync_interval.count());
         TableCatalog catalog(config);
         auto table = feed_test::CreateDefault(catalog);
         const auto start = table->CreateFeedSlot("consumer").position;
+        schedule.wal = WalOf(*table, directory.path(), 0, 0);
         FeedSlotTestAccess::SetHook(*table, &schedule);
         auto before_wait = schedule.before_wait.get_future();
         std::uint64_t revision;
         {
             auto lease = table->Acquire();
+            assert(((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U) == shared_log);
             lease->store().SetBlockBits(0, 0, Bits(1U));
             revision = lease->store().GetChunkVersion(0, 0);
         }
+        // A shared group made the change durable. The slot pass still
+        // owes the native archive file and its directory a sync.
+        assert(schedule.synced.Contains(schedule.wal) == !shared_log);
         assert(FeedSlotTestAccess::GetStatus(*table, "consumer").durable_watermark == start.revision);
         FeedTestAccess::SetHook(*table, &schedule);
         auto ordinary = table->SubscribeFeed();
@@ -1265,7 +1279,7 @@ int main() {
     AckDeadlineSurvivesRestart();
     FrontierRunsBeforeAckCheck(false);
     FrontierRunsBeforeAckCheck(true);
-    FrontierDeadlineSurvivesRestart();
+    for (const bool shared_log : {false, true}) FrontierDeadlineSurvivesRestart(shared_log);
     FastFrontierPublicationDoesNotHoldWriterLocks();
     BackgroundAckFailure(false);
     BackgroundAckFailure(true);

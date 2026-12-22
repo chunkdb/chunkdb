@@ -1480,6 +1480,15 @@ void DropWaitsForSnapshotPins() {
     TableCatalog restored(Config(root / "restored")); assert(restored.Find("a") && restored.Find("default"));
 }
 
+void PopulateRetainedIndex(Table& table) {
+    auto lease = table.Acquire();
+    auto& store = lease->store();
+    WriteCounter(store, {0, 0}, 7U);
+    store.CheckpointForTests(0, 0);
+    store.UnsetBlock(0, 0);
+    store.CheckpointForTests(0, 0);
+}
+
 #ifdef _WIN32
 void DirectoryMoveWithOpenIndexLinks() {
     ScopedTempDir temp("chunkdb-open-index-links");
@@ -1487,6 +1496,7 @@ void DirectoryMoveWithOpenIndexLinks() {
     const auto source = root / "source";
     TableCatalog catalog(Config(source));
     const auto table = catalog.Create("a", txn_test::Config({}).geometry, catalog.default_options());
+    PopulateRetainedIndex(*table);
     const auto table_dir = source / "tables" / "a";
     const auto live = table_dir / kChunkIndexFileName;
     const auto parked = source / ".chunkdb.dropped" / "a";
@@ -1530,33 +1540,49 @@ void DirectoryMoveWithOpenIndexLinks() {
 }
 #endif
 
-void DropDuringStagedIndexRead() {
+void DropDuringStagedIndexRead(bool populated) {
     ScopedTempDir temp("chunkdb-backup-open-staged-index");
     const auto root = std::filesystem::canonical(temp.path());
     const auto source = root / "source";
     TableCatalog catalog(Config(source));
-    (void)catalog.Create("a", txn_test::Config({}).geometry, catalog.default_options());
+    const auto table = catalog.Create("a", txn_test::Config({}).geometry, catalog.default_options());
+    if (populated) PopulateRetainedIndex(*table);
     const auto index = std::filesystem::path("tables/a") / kChunkIndexFileName;
+    const auto live = source / index;
     const auto relative = index.generic_string();
     Pause pause(BackupTestHook::Point::kAfterCopySourceOpen, relative);
     catalog.SetBackupHookForTests(&pause);
     auto backup = std::async(std::launch::async, [&] { return catalog.BackupTo(root / "backup", {}); });
     pause.Wait();
-    // Backup opened the actual coordinate index through its staging link.
+    // Backup opened the coordinate index through its staging link. Hold that
+    // reader open across DROP.
     {
         const auto staging = std::filesystem::directory_iterator(source / kBackupStagingName);
         assert(staging != std::filesystem::directory_iterator{});
-        assert(std::filesystem::equivalent(staging->path() / index, source / index));
+        assert(std::filesystem::equivalent(staging->path() / index, live));
     }
+#ifdef _WIN32
+    {
+        // A reader through either name would prevent this exclusive open.
+        const auto handle = CreateFileW(live.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        assert(handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    }
+#endif
     auto drop = std::async(std::launch::async, [&] { catalog.Drop("a"); });
     assert(drop.wait_for(10s) == std::future_status::ready);
     drop.get();
-    assert(!catalog.Find("a") && !std::filesystem::exists((source / index).parent_path()));
+    assert(!catalog.Find("a") && !std::filesystem::exists(live.parent_path()));
     pause.Release();
     assert(backup.get().tables.size() == 1U);
     catalog.SetBackupHookForTests(nullptr);
     ValidateBackupInventory(root / "backup", ReadBackupRecord(root / "backup"));
     assert(std::filesystem::exists(root / "backup" / index));
+}
+
+void DropDuringStagedIndexRead() {
+    DropDuringStagedIndexRead(/*populated=*/false);
+    DropDuringStagedIndexRead(/*populated=*/true);
 }
 
 void DropMoveFailureReturnsError() {
@@ -1576,15 +1602,35 @@ void DropMoveFailureReturnsError() {
             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         assert(handle != INVALID_HANDLE_VALUE);
         const std::unique_ptr<void, decltype(&CloseHandle)> pinned(handle, &CloseHandle);
+        std::atomic<bool> named{false};
+        SetLogSinkForTests([&, own = "process=" + std::to_string(GetCurrentProcessId())](const std::string& line) {
+            if (line.find("holds a file of a directory that cannot move") != std::string::npos && line.find(own) != std::string::npos)
+                named = true;
+        });
 #else
         const ScopedEnv fail("CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE", "1");
 #endif
         assert(run("DROP TABLE a") == "-ERR INTERNAL reason=internal internal error\r\n");
+#ifdef _WIN32
+        SetLogSinkForTests({});
+        assert(named);
+#endif
         assert(catalog->Find("a") && run("GET BLOCK 0 0 FROM a") == "_\r\n");
         assert(run("PING") == "+PONG\r\n");
     }
     assert(run("DROP TABLE a") == "+OK\r\n");
     assert(!catalog->Find("a"));
+#ifdef _WIN32
+    // A holder that lets go during the retries does not fail the statement.
+    assert(run("CREATE TABLE a (n u8) CHUNK 2 x 2") == "+OK\r\n");
+    const auto handle = CreateFileW((source / "tables" / "a").c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    assert(handle != INVALID_HANDLE_VALUE);
+    auto drop = std::async(std::launch::async, [&] { return run("DROP TABLE a"); });
+    std::this_thread::sleep_for(20ms);
+    assert(CloseHandle(handle));
+    assert(drop.get() == "+OK\r\n");
+#endif
 }
 
 void CancelCatalogWaitAndRestrictions() {

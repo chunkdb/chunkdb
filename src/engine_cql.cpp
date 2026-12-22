@@ -3300,12 +3300,8 @@ std::string CommandEngine::ExecuteStatement(
                     if (auto* txn = session.transaction.get()) {
                         TxnEditBlock(*txn, TxnTable(*txn, get.table), store, BlockKey(store.geometry(), get.x, get.y, get.z),
                             TxnBlockAction::kObserve, nullptr, /*count_read=*/true, encode);
-                    } else if (get.with_version) {
-                        encode(get.dims == 3U ? store.GetBlockWithVersion3D(get.x, get.y, get.z)
-                                              : store.GetBlockWithVersion(get.x, get.y));
                     } else {
-                        encode({.version = std::nullopt, .values = get.dims == 3U
-                            ? store.GetBlock3D(get.x, get.y, get.z) : store.GetBlock(get.x, get.y)});
+                        encode(store.ReadBlockForReply(get.x, get.y, get.z, get.with_version));
                     }
                     return reply;
                 },
@@ -3322,7 +3318,6 @@ std::string CommandEngine::ExecuteStatement(
                     const auto& geometry = store.geometry();
                     const auto& layout = geometry.layout();
                     RequireDimensions(geometry, get.dims);
-                    const bool three_axes = get.dims == 3U;
                     const auto columns = ColumnsOf(layout, get.columns);
                     const auto count = columns.empty() ? layout.schema().columns.size() : columns.size();
                     const auto column_at = [&](std::size_t slot) { return columns.empty() ? slot : columns[slot]; };
@@ -3352,10 +3347,8 @@ std::string CommandEngine::ExecuteStatement(
                             const auto key = BlockKey(geometry, x, y, z);
                             if (!txn->read_only) covered.push_back(key.chunk);
                             read = TxnGetBlock(*table, store, key);
-                        } else if (get.with_version) {
-                            read = three_axes ? store.GetBlockWithVersion3D(x, y, z) : store.GetBlockWithVersion(x, y);
                         } else {
-                            read.values = three_axes ? store.GetBlock3D(x, y, z) : store.GetBlock(x, y);
+                            read = store.ReadBlockForReply(x, y, z, get.with_version);
                         }
                         prefix.clear();
                         if (get.with_version) {

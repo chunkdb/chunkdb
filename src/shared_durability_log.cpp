@@ -1176,7 +1176,7 @@ bool SharedDurabilityLog::BeginReclamation(bool under_pressure, std::unique_lock
     bool rotated = false;
     std::exception_ptr rotation_failure;
     try {
-        completed_.wait(lock, [this] { return !leader_active_; });
+        rotation_.wait(lock, [this] { return !leader_active_; });
         if (failure_) std::rethrow_exception(failure_);
         // The table quota stops user writes. A small successor and cut can
         // still be published to retire existing redo.
@@ -1189,7 +1189,7 @@ bool SharedDurabilityLog::BeginReclamation(bool under_pressure, std::unique_lock
             // The maintenance task or exclusive close owns rotation while
             // writers, explicit barriers and slot passes use the old segment.
             rotation_waiting_ = false;
-            completed_.notify_all();
+            WakePending();
             lock.unlock();
             barrier_lock.unlock();
             bool preparing_padding = false;
@@ -1228,7 +1228,10 @@ bool SharedDurabilityLog::BeginReclamation(bool under_pressure, std::unique_lock
                         barrier_lock.lock();
                         lock.lock();
                         rotation_waiting_ = true;
-                        completed_.wait(lock, [this] { return !leader_active_; });
+#ifdef CHUNKDB_FAILPOINTS
+                        if (auto* hook = log_test_hook.load(std::memory_order_acquire)) hook->RotationWaiting();
+#endif
+                        rotation_.wait(lock, [this] { return !leader_active_; });
                         if (failure_) std::rethrow_exception(failure_);
                         if (fenced_.load(std::memory_order_acquire)) BadLog(path_, "table is fail-closed during rotation");
                         if (segment_ != active || first_required_ != active)
@@ -1294,7 +1297,7 @@ bool SharedDurabilityLog::BeginReclamation(bool under_pressure, std::unique_lock
         }
     }
     rotation_waiting_ = false;
-    completed_.notify_all();
+    WakePending();
     if (rotation_failure) std::rethrow_exception(rotation_failure);
     return rotated;
 }
@@ -1401,8 +1404,16 @@ bool SharedDurabilityLog::WriteGroup(Request* first, std::chrono::steady_clock::
     return true;
 }
 
+void SharedDurabilityLog::WakePending() noexcept {
+    // Under mutex_. Only one waiter can detach the next list. A failure
+    // clears that list and every writer on it must observe the failure.
+    if (failure_) groups_[pending_group_].notify_all();
+    else if (pending_ && !leader_active_ && !rotation_waiting_) groups_[pending_group_].notify_one();
+}
+
 void SharedDurabilityLog::Submit(Request& request) {
     std::unique_lock lock(mutex_);
+    auto& group = groups_[pending_group_];
     bool notify_reclamation = false;
     if (!failure_) {
         if (timing_ && !request.frame.empty()) request.enqueued_at = WalDurabilityTiming::Clock::now();
@@ -1414,7 +1425,7 @@ void SharedDurabilityLog::Submit(Request& request) {
     }
     while (!request.committed && !failure_) {
         if (leader_active_ || rotation_waiting_) {
-            completed_.wait(lock, [&] { return request.committed || failure_ || (!leader_active_ && !rotation_waiting_); });
+            group.wait(lock, [&] { return request.committed || failure_ || (!leader_active_ && !rotation_waiting_); });
             continue;
         }
 
@@ -1422,6 +1433,7 @@ void SharedDurabilityLog::Submit(Request& request) {
         auto* first = pending_;
         pending_ = nullptr;
         pending_end_ = &pending_;
+        pending_group_ ^= 1U;
         const auto detached_at = timing_ ? WalDurabilityTiming::Clock::now() : WalDurabilityTiming::Clock::time_point{};
         lock.unlock();
         std::exception_ptr failure;
@@ -1455,7 +1467,9 @@ void SharedDurabilityLog::Submit(Request& request) {
             for (auto* done = first; done != nullptr; done = done->next) done->committed = true;
         }
         leader_active_ = false;
-        completed_.notify_all();
+        if (rotation_waiting_) rotation_.notify_one();
+        WakePending();
+        if (first->next) group.notify_all();
     }
     if (request.committed) {
         lock.unlock();

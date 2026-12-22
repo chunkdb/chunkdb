@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "chunk_connection.hpp"
 #include "metrics_http.hpp"
 
@@ -24,12 +26,14 @@ struct ExporterOptions : ChunkConnectionOptions {
 // for 1 second, doubled after each failure up to 30 seconds.
 class Exporter {
   public:
-    explicit Exporter(ExporterOptions options);
+    using RetryClock = std::function<std::chrono::steady_clock::time_point()>;
+    explicit Exporter(ExporterOptions options, RetryClock retry_clock = std::chrono::steady_clock::now);
     ~Exporter();
     [[nodiscard]] server_detail::MetricsScrape Scrape(std::stop_token stop);
 
   private:
     ExporterOptions options_;
+    RetryClock retry_clock_;
     std::unique_ptr<ChunkConnection> connection_;
     // Whether the last scrape worked, so that a change is logged once.
     bool up_ = true;

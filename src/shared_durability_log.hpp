@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -139,6 +141,7 @@ class SharedDurabilityLog {
     };
 
     void Submit(Request& request);
+    void WakePending() noexcept;
     [[nodiscard]] bool WriteGroup(Request* first, std::chrono::steady_clock::time_point detached_at);
     void PublishSettled(std::uint64_t end, std::uint64_t revision, std::uint64_t snapshot);
     void RemoveRetiredSegments(bool sync_cut);
@@ -171,7 +174,12 @@ class SharedDurabilityLog {
     bool recovery_needs_publication_ = true;
 
     std::mutex mutex_;
-    std::condition_variable completed_;
+    // The detached group and the pending list have separate waiters. Flip
+    // on detach. A completed request never waits again, even if the next
+    // group finishes before it reacquires mutex_.
+    std::array<std::condition_variable, 2> groups_;
+    std::size_t pending_group_ = 0U;
+    std::condition_variable rotation_;
     Request* pending_ = nullptr;
     Request** pending_end_ = &pending_;
     bool leader_active_ = false;
@@ -191,6 +199,8 @@ struct SharedDurabilityLogTestHook {
     virtual void BeforeReadOnlyCertificate() {}
     virtual void RecoveryWal(const ChunkCoord&) {}
     virtual void BeforeSuccessorPadding() {}
+    // RotationWaiting runs with the queue lock held.
+    virtual void RotationWaiting() noexcept {}
     virtual std::uint64_t SegmentTargetBytes(std::uint64_t target) const noexcept { return target; }
 };
 void SetSharedDurabilityLogTestHook(SharedDurabilityLogTestHook* hook) noexcept;

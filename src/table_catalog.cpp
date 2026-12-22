@@ -15,6 +15,7 @@
 
 #include "checkpoint.hpp"
 #include "statement_control.hpp"
+#include "wait_test_hook.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "file_permissions.hpp"
 #include "change_feed.hpp"
@@ -1229,6 +1230,9 @@ std::optional<Table::Lease> Table::Acquire() {
         if (state == State::kFailed || feed_cleanup_failed_.load(std::memory_order_acquire))
             throw FeedRecoveryRequiredError();
         std::unique_lock lock(mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+        if (state_.load(std::memory_order_seq_cst) == State::kBusy) WaitTestHook::Notify(WaitTestHook::Point::kTableBusy);
+#endif
         const bool ready = cv_.wait(lock, StatementStopToken(), [this]() {
             return state_.load(std::memory_order_seq_cst) != State::kBusy || feed_cleanup_failed_.load(std::memory_order_acquire);
         });
@@ -1344,6 +1348,9 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
     if (cancelled.stop_possible()) cv_.notify_all();
     bool drained;
     try {
+#ifdef CHUNKDB_FAILPOINTS
+        if (active_leases_.load(std::memory_order_seq_cst) != 0) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
+#endif
         drained = cv_.wait(lock, cancelled, [this]() { return active_leases_.load(std::memory_order_seq_cst) == 0; });
     } catch (const std::exception&) {
         state_.store(feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen, std::memory_order_seq_cst);

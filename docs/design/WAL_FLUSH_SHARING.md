@@ -19,8 +19,8 @@ Every chunk still has its own WAL. Without the shared log, each changed write sy
 
 1. The writer appends its frame to the chunk's WAL, without a sync. The frame carries flag `0x2`.
 2. It hands the frame and its place in the chunk's WAL to the log.
-3. The first writer in the queue takes the whole waiting list. It writes the list as one checked group and syncs the segment once.
-4. Every writer of the group then publishes its change and replies.
+3. One waiting writer takes the whole waiting list. It writes the list as one checked group and syncs the segment once.
+4. A successful sync wakes this group and one writer that leads the next group. Every writer of the group then publishes its change and replies. A failed sync wakes every affected writer.
 
 Writers that arrive during the sync form the next group. There is no timer, and a single writer starts at once.
 
