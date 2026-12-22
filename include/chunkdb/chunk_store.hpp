@@ -1590,7 +1590,7 @@ class ChunkStore {
         [[noreturn]] void Raise() const;
 
       private:
-        enum class Kind {
+        enum class Kind : std::uint8_t {
             kNone, kUnknown, kBadAlloc, kBadArrayNewLength, kRuntime, kLogic, kInvalidArgument,
             kLength, kOutOfRange, kOverflow, kSystem, kFilesystem, kSync, kStream, kIndexRunRead,
             kIndexRecoveryRequired, kWriteOutcomeUnknown
@@ -1598,15 +1598,16 @@ class ChunkStore {
 
         struct Details {
             std::string message{};
-            std::error_code code{};
             std::filesystem::path path1{};
             std::filesystem::path path2{};
-            bool fenced_table = false;
-            WriteOutcomeUnknownError::Stage outcome_stage = WriteOutcomeUnknownError::Stage::kPublication;
             std::string table{};
         };
 
+        // Preserve the error classification even if copying the diagnostic fails.
         Kind kind = Kind::kNone;
+        bool fenced_table = false;
+        WriteOutcomeUnknownError::Stage outcome_stage = WriteOutcomeUnknownError::Stage::kPublication;
+        std::error_code code{};
         std::unique_ptr<const Details> details{};
     };
 

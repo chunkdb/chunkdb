@@ -1,1 +1,1 @@
-- Fix a race when a write reports a relaxed checkpoint error while a background retry replaces it. (#437)
+- Fix a race when a write reports a relaxed checkpoint error while a background retry replaces it. Preserve the `DISK_FULL` reply if the worker runs out of memory while logging the failure or saving its diagnostic. (#437)

@@ -15,6 +15,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
@@ -56,8 +57,8 @@ template <typename Error>
 class CheckpointIoError final : public Error {
   public:
     template <typename... Args>
-    CheckpointIoError(const std::string& message, Args&&... args)
-        : Error(std::forward<Args>(args)...), message_(message.c_str()) {}
+    CheckpointIoError(const char* message, Args&&... args)
+        : Error(std::forward<Args>(args)...), message_(message) {}
 
     const char* what() const noexcept override { return message_.c_str(); }
 
@@ -68,89 +69,92 @@ class CheckpointIoError final : public Error {
 }  // namespace
 
 void ChunkStore::CheckpointError::Capture(const std::exception* error) noexcept {
+    *this = {};
     if (!error) {
-        details.reset();
         kind = Kind::kUnknown;
         return;
     }
     if (dynamic_cast<const std::bad_alloc*>(error)) {
-        details.reset();
         kind = dynamic_cast<const std::bad_array_new_length*>(error) ? Kind::kBadArrayNewLength : Kind::kBadAlloc;
         return;
     }
 
+    const auto* file = dynamic_cast<const std::filesystem::filesystem_error*>(error);
+    std::string_view table;
+    if (const auto* io = dynamic_cast<const std::system_error*>(error)) {
+        code = io->code();
+        if (const auto* sync = dynamic_cast<const SyncFailedError*>(io)) {
+            kind = Kind::kSync;
+            fenced_table = sync->fenced_table();
+        } else if (file) {
+            kind = Kind::kFilesystem;
+        } else if (dynamic_cast<const std::ios_base::failure*>(io)) {
+            kind = Kind::kStream;
+        } else {
+            kind = Kind::kSystem;
+        }
+    } else if (const auto* unknown = dynamic_cast<const WriteOutcomeUnknownError*>(error)) {
+        kind = Kind::kWriteOutcomeUnknown;
+        outcome_stage = unknown->stage_;
+        table = unknown->table();
+    } else if (dynamic_cast<const IndexRunReadError*>(error)) {
+        kind = Kind::kIndexRunRead;
+    } else if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(error)) {
+        kind = Kind::kIndexRecoveryRequired;
+    } else if (dynamic_cast<const std::invalid_argument*>(error)) {
+        kind = Kind::kInvalidArgument;
+    } else if (dynamic_cast<const std::out_of_range*>(error)) {
+        kind = Kind::kOutOfRange;
+    } else if (dynamic_cast<const std::length_error*>(error)) {
+        kind = Kind::kLength;
+    } else if (dynamic_cast<const std::logic_error*>(error)) {
+        kind = Kind::kLogic;
+    } else if (dynamic_cast<const std::overflow_error*>(error)) {
+        kind = Kind::kOverflow;
+    } else {
+        kind = Kind::kRuntime;
+    }
+
     try {
+        if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_CHECKPOINT_ERROR_ALLOC_FAIL_ONCE")) throw std::bad_alloc();
         auto captured = std::make_unique<Details>();
         captured->message = error->what();
-        Kind captured_kind = Kind::kRuntime;
-        if (const auto* sync = dynamic_cast<const SyncFailedError*>(error)) {
-            captured_kind = Kind::kSync;
-            captured->code = sync->code();
-            captured->fenced_table = sync->fenced_table();
-        } else if (const auto* file = dynamic_cast<const std::filesystem::filesystem_error*>(error)) {
-            captured_kind = Kind::kFilesystem;
-            captured->code = file->code();
+        if (file) {
             captured->path1 = file->path1();
             captured->path2 = file->path2();
-        } else if (const auto* stream = dynamic_cast<const std::ios_base::failure*>(error)) {
-            captured_kind = Kind::kStream;
-            captured->code = stream->code();
-        } else if (const auto* io = dynamic_cast<const std::system_error*>(error)) {
-            captured_kind = Kind::kSystem;
-            captured->code = io->code();
-        } else if (const auto* unknown = dynamic_cast<const WriteOutcomeUnknownError*>(error)) {
-            captured_kind = Kind::kWriteOutcomeUnknown;
-            captured->outcome_stage = unknown->stage_;
-            captured->table = unknown->table();
-        } else if (dynamic_cast<const IndexRunReadError*>(error)) {
-            captured_kind = Kind::kIndexRunRead;
-        } else if (dynamic_cast<const SecondaryIndexRecoveryRequiredError*>(error)) {
-            captured_kind = Kind::kIndexRecoveryRequired;
-        } else if (dynamic_cast<const std::invalid_argument*>(error)) {
-            captured_kind = Kind::kInvalidArgument;
-        } else if (dynamic_cast<const std::out_of_range*>(error)) {
-            captured_kind = Kind::kOutOfRange;
-        } else if (dynamic_cast<const std::length_error*>(error)) {
-            captured_kind = Kind::kLength;
-        } else if (dynamic_cast<const std::logic_error*>(error)) {
-            captured_kind = Kind::kLogic;
-        } else if (dynamic_cast<const std::overflow_error*>(error)) {
-            captured_kind = Kind::kOverflow;
         }
+        if (!table.empty()) captured->table = table;
         details = std::move(captured);
-        kind = captured_kind;
     } catch (const std::bad_alloc&) {
-        // Recording can run on a noexcept worker. Keep backpressure even
-        // when there is no memory in which to save the failure's details.
-        details.reset();
-        kind = Kind::kBadAlloc;
+        // Raise can still report the original failure with a generic message.
     }
 }
 
 [[noreturn]] void ChunkStore::CheckpointError::Raise() const {
+    const char* message = details ? details->message.c_str() : "checkpoint failed";
     switch (kind) {
-        case Kind::kRuntime: throw std::runtime_error(details->message.c_str());
-        case Kind::kLogic: throw std::logic_error(details->message.c_str());
-        case Kind::kInvalidArgument: throw std::invalid_argument(details->message.c_str());
-        case Kind::kLength: throw std::length_error(details->message.c_str());
-        case Kind::kOutOfRange: throw std::out_of_range(details->message.c_str());
-        case Kind::kOverflow: throw std::overflow_error(details->message.c_str());
+        case Kind::kRuntime: throw std::runtime_error(message);
+        case Kind::kLogic: throw std::logic_error(message);
+        case Kind::kInvalidArgument: throw std::invalid_argument(message);
+        case Kind::kLength: throw std::length_error(message);
+        case Kind::kOutOfRange: throw std::out_of_range(message);
+        case Kind::kOverflow: throw std::overflow_error(message);
         case Kind::kSystem:
-            throw CheckpointIoError<std::system_error>(details->message, details->code);
+            throw CheckpointIoError<std::system_error>(message, code);
         case Kind::kFilesystem:
-            throw CheckpointIoError<std::filesystem::filesystem_error>(details->message, "",
+            if (!details) throw CheckpointIoError<std::filesystem::filesystem_error>(message, "", code);
+            throw CheckpointIoError<std::filesystem::filesystem_error>(message, "",
                 std::filesystem::path(details->path1.native().c_str()),
-                std::filesystem::path(details->path2.native().c_str()), details->code);
+                std::filesystem::path(details->path2.native().c_str()), code);
         case Kind::kSync:
-            throw CheckpointIoError<SyncFailedError>(details->message,
-                std::system_error(details->code), details->fenced_table);
+            throw CheckpointIoError<SyncFailedError>(message, std::system_error(code), fenced_table);
         case Kind::kStream:
-            throw CheckpointIoError<std::ios_base::failure>(details->message, "", details->code);
-        case Kind::kIndexRunRead: throw IndexRunReadError(details->message.c_str());
+            throw CheckpointIoError<std::ios_base::failure>(message, "", code);
+        case Kind::kIndexRunRead: throw IndexRunReadError(message);
         case Kind::kIndexRecoveryRequired: throw SecondaryIndexRecoveryRequiredError();
         case Kind::kWriteOutcomeUnknown: {
-            WriteOutcomeUnknownError outcome(details->message.c_str(), details->outcome_stage);
-            if (details->table.empty()) throw outcome;
+            WriteOutcomeUnknownError outcome(message, outcome_stage);
+            if (!details || details->table.empty()) throw outcome;
             throw WriteOutcomeUnknownError(outcome, std::make_shared<const std::string>(details->table.c_str()));
         }
         case Kind::kBadArrayNewLength: throw std::bad_array_new_length();
@@ -776,16 +780,20 @@ bool ChunkStore::CheckpointChunk(
         // while a failed sync of a live artifact has already fenced the store.
         snapshot_write.Finish();
         if (failure_log == CheckpointFailureLog::kCheckpoint) {
-            LogMessage(
-                LogLevel::kError,
-                LogComponent::kRecovery,
-                "checkpoint failed",
-                {
-                    {"chunk_x", std::to_string(chunk_coord.x)},
-                    {"chunk_y", std::to_string(chunk_coord.y)},
-                    {"image_committed", image_committed ? "true" : "false"},
-                    {"error", e.what()},
-                });
+            try {
+                LogMessage(
+                    LogLevel::kError,
+                    LogComponent::kRecovery,
+                    "checkpoint failed",
+                    {
+                        {"chunk_x", std::to_string(chunk_coord.x)},
+                        {"chunk_y", std::to_string(chunk_coord.y)},
+                        {"image_committed", image_committed ? "true" : "false"},
+                        {"error", e.what()},
+                    });
+            } catch (const std::bad_alloc&) {
+                // Losing the log line must not replace the checkpoint failure.
+            }
         }
         throw;
     }
