@@ -327,6 +327,11 @@ inline constexpr std::size_t kRollbackIntentRecordSize = 16U;
 [[nodiscard]] bool TryParseVersionClockRecord(
     const std::vector<std::uint8_t>& bytes,
     std::uint64_t* out_ceiling);
+// `chunkdb.feed-recovery` holds the same record: the exclusive ceiling of the
+// live revisions a crash may have lost. Absent unless a table needed one.
+inline constexpr std::string_view kFeedRecoveryFileName = "chunkdb.feed-recovery";
+// The recorded ceiling, or nullopt without the file. Damage throws.
+[[nodiscard]] std::optional<std::uint64_t> ReadFeedRecoveryCeiling(const std::filesystem::path& data_dir);
 // `chunkdb.snapshot`: magic "CKSG", little-endian u64 generation,
 // then CRC32 over the preceding 12 bytes (16 bytes total).
 [[nodiscard]] std::vector<std::uint8_t> SerializeSnapshotGenerationRecord(

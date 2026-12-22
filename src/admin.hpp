@@ -46,7 +46,8 @@ struct RebuiltVersionClock {
 // a file changes. A readable clock above every revision on disk is kept; any
 // other gets the highest revision on disk or the directory's version floor,
 // whichever is larger, plus kRebuiltVersionClockMargin, so a clock is never
-// lowered.
+// lowered. Without room for the margin it fails, unless the live watch recovery
+// record certifies a clock at its end: that one gets the last ceiling.
 [[nodiscard]] std::vector<RebuiltVersionClock> RebuildVersionClock(
     const std::filesystem::path& data_dir, std::ostream& findings);
 

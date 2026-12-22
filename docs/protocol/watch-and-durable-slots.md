@@ -33,6 +33,8 @@ A matching commit carries its message and the same data the watch would otherwis
 Schema, progress, resync and terminal output follow the usual rules. WATCH AREA keeps the channel filter.
 Revisions have gaps and define order; timestamps do not.
 AFTER can resume at a progress revision within the retained prefix, including a gap without a change frame.
+One read can return several complete pushes or part of one. If an ordinary watch falls behind the live history or its output share, the server can discard unsent pushes. It finishes a started push, keeps pending control replies, then sends `resync`, and later changes follow on the same stream.
+On a `relaxed` table an ordinary `change`, `chunks` or `progress` push describes a live position that a crash can lose. After an unclean shutdown, ordinary and replication AFTER positions that could include lost changes receive `resync`, which can name the same epoch and revision. Changing the durability mode does not clear them. `WATCH table REPLICATION AFTER` at revision 0 still works on a table that recovered empty.
 
 Only UNWATCH, WATCH AREA, and ACK on a slot watch are accepted while streaming; another statement receives `PROTOCOL reason=watch_protocol` and closes.
 These lines count toward the user's statement limit. A refused one, including an ACK, receives `RATE_LIMITED reason=statements_per_sec` with `retry_after_ms` between pushes, has no effect and leaves the stream open.
@@ -44,9 +46,7 @@ Lines sent after WATCH before its reply are read by the stream the same way.
 UNWATCH replies OK after the last push, then ordinary statements resume. An ordinary subscription is removed and its configured linger policy takes effect before OK.
 On a plain TCP connection, a client can end its write side after sending UNWATCH and keep reading the queued pushes and OK.
 
-ACK has no success reply. The accepted start position is eligible immediately. A fully sent `change`, `chunks` or `progress` push can raise the bound.
-
-Schema and resync pushes never advance its bound.
+ACK has no success reply. The accepted start position is eligible immediately. A fully sent `change`, `chunks` or `progress` push can raise the bound. Schema and resync pushes never advance it.
 Slot progress cannot pass the durable frontier or changes not yet queued ahead of it.
 
 A decreasing ACK or one beyond the last fully sent eligible position receives INVALID_ARGUMENT and leaves the watch open.

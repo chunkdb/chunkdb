@@ -7,6 +7,7 @@
 #include <stop_token>
 #include <thread>
 
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "durability_io.hpp"
 #include "directory_alias_test_utils.hpp"
@@ -888,6 +889,92 @@ void FeedAfterSwap(bool raised_floor, bool missed_write = false) {
     assert(change->position == (FeedPosition{restored, written}));
 }
 
+void ReopenedLiveWatchAtCeiling(DurabilityMode mode, bool exhausted) {
+    test::ScopedTempDir dir("chunkdb-reopened-watch-ceiling");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.default_options.durability_mode = mode;
+    {
+        TableCatalog catalog(config);
+        const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
+        table->Acquire()->store().SetBlockBits(0, 0, "00000011");
+    }
+    const auto table_dir = dir.path() / "tables/t";
+    const auto clock_path = table_dir / "chunkdb.version";
+    if (exhausted) {
+        AtomicWrite(clock_path, SerializeVersionClockRecord(std::numeric_limits<std::uint64_t>::max()), true, true);
+        // Model an unclosed fsync-wal writer at the end of its range.
+        AtomicWrite(table_dir / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(3U), true, true);
+    }
+    const auto clock = LoadFile(clock_path);
+    std::uint64_t ceiling = 0U;
+    assert(TryParseVersionClockRecord(clock, &ceiling));
+    TableCatalog catalog(config);
+    const auto table = catalog.Require("t");
+    const FeedPosition after{table->store_id(), ceiling - 1U};
+    {
+        const auto lease = table->Acquire();
+        assert(lease->store().CompletedRevision() == after.revision);
+        assert(lease->store().GetBlockBits(0, 0) == "00000011");
+    }
+    const auto resumed = table->SubscribeFeed({.after = after});
+    assert(!resumed->Next());
+    assert(LoadFile(clock_path) == clock);
+    assert(!std::filesystem::exists(table_dir / "chunkdb.feed-recovery"));
+}
+
+void PrimedOpenKeepsTheCrashedCeiling() {
+    test::ScopedTempDir dir("chunkdb-watch-cut-primed-open");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.default_options.durability_mode = DurabilityMode::kRelaxed;
+    config.prime_relaxed_clock = true;
+    {
+        TableCatalog catalog(config);
+        const auto table = catalog.Create("t", SourceGeometry(), catalog.default_options());
+        table->Acquire()->store().SetBlockBits(0, 0, "00000011");
+    }
+    const auto table_dir = dir.path() / "tables/t";
+    const auto clock_path = table_dir / "chunkdb.version";
+    const auto crashed = LoadFile(clock_path);
+    AtomicWrite(table_dir / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(3U), true, true);
+    TableCatalog recovered(config);
+    // Opening reserves a new range. The cut covers only the crashed session.
+    assert(LoadFile(clock_path) != crashed);
+    assert(LoadFile(table_dir / "chunkdb.feed-recovery") == crashed);
+}
+
+void FailedCloseSyncRequiresLiveWatchResync() {
+    test::ScopedTempDir dir("chunkdb-watch-cut-failed-close");
+    CatalogConfig config;
+    config.data_dir = dir.path();
+    config.default_options.durability_mode = DurabilityMode::kRelaxed;
+    auto catalog = std::make_unique<TableCatalog>(config);
+    auto table = catalog->Create("t", SourceGeometry(), catalog->default_options());
+    const auto epoch = table->store_id();
+    table->Acquire()->store().SetBlockBits(0, 0, "00000011");
+    table.reset();
+    const auto table_dir = dir.path() / "tables/t";
+    const auto clock = LoadFile(table_dir / "chunkdb.version");
+    std::uint64_t ceiling = 0U;
+    assert(TryParseVersionClockRecord(clock, &ceiling));
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_BARRIER_SYNC_FAIL_ONCE", "1");
+        catalog.reset();
+    }
+    std::uint64_t snapshot = 0U;
+    assert(TryParseSnapshotGenerationRecord(LoadFile(table_dir / "chunkdb.snapshot"), &snapshot));
+    assert((snapshot & 1U) == 0U); // Coherence alone does not certify durability.
+    assert(LoadFile(table_dir / "chunkdb.feed-recovery") == clock);
+
+    TableCatalog reopened(config);
+    const FeedPosition after{epoch, ceiling - 1U};
+    auto watch = reopened.Require("t")->SubscribeFeed({.after = after});
+    const auto resync = watch->Next(std::chrono::seconds(5));
+    assert(resync && resync->kind == FeedEntry::Kind::kResync && resync->position == after);
+    assert(LoadFile(table_dir / "chunkdb.version") == clock);
+}
+
 void ExhaustedNameFloor() {
     Source source;
     constexpr auto max = std::numeric_limits<std::uint64_t>::max();
@@ -898,6 +985,12 @@ void ExhaustedNameFloor() {
     AtomicWrite(source.data / "tables/exhausted/chunkdb.version", SerializeVersionClockRecord(max), true, true);
     {
         TableCatalog catalog(source.Config());
+        const auto table = catalog.Require("exhausted");
+        {
+            const auto watch = table->SubscribeFeed();
+            const auto resumed = table->SubscribeFeed({.after = watch->position()});
+            assert(!resumed->Next());
+        }
         assert(Throws<std::overflow_error>([&] { catalog.RenameTable("exhausted", "other", nullptr); })
                    .find("version clock exhausted") != std::string::npos);
         assert(Throws<std::overflow_error>([&] { catalog.SwapTables("exhausted", "t"); })
@@ -935,6 +1028,7 @@ void RefusesNameMoveAfterEarlyExtension() {
     const auto table = catalog.Require("t");
     auto lease = table->Acquire();
     auto& store = lease->store();
+    assert(store.CompletedRevision() == first - 1U);
     for (std::uint64_t token = first; token < extension_trigger; ++token) {
         assert(store.ReserveChunkVersionForTests() == token);
     }
@@ -1495,6 +1589,10 @@ int main() {
     FailedRestoreNameFloor();
     RenameRefusesStaleVersions();
     ExhaustedNameFloor();
+    ReopenedLiveWatchAtCeiling(DurabilityMode::kRelaxed, false);
+    ReopenedLiveWatchAtCeiling(DurabilityMode::kFsyncWal, true);
+    PrimedOpenKeepsTheCrashedCeiling();
+    FailedCloseSyncRequiresLiveWatchResync();
     RefusesNameMoveAfterEarlyExtension();
     SwapRefusesStaleVersions();
     FeedAfterSwap(true);

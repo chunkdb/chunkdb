@@ -39,7 +39,7 @@ An open snapshot can require a copy of the earlier chunk state between steps 5 a
 An append uses the open stream of the chunk, or opens one from the shared pool. It records the coordinate in the snapshot change ring for read-only processes.
 A due checkpoint of a relaxed table goes to the [maintenance pool](MAINTENANCE_POOL.md#checkpoint-file-work). `--foreground-relaxed-checkpoints` runs it on the writer.
 
-The version clock reserves revisions in durable ranges: 1048576 for a relaxed table and 65536 for a synced one. A background write extends the range when half of it is left. A writer waits only when the range is used up.
+The version clock reserves revisions in durable ranges: 1048576 for a relaxed table and 65536 for a synced one. A background write extends the range when half of it is left. A writer waits only when the range is used up. While it waits, it raises its revision bound to the earliest token it can still take and wakes the feed sender and completion waiters, so it does not hold back finished revisions.
 
 ## Reply
 

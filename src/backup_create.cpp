@@ -381,6 +381,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         const auto hold_files = [&](CaptureTable& entry) {
             hook(BackupTestHook::Point::kBeforeMaintenanceWait, entry.table->name());
             entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
+            entry.pin->store().PassFeedRecoveryCut();
         };
         const bool common_cut = tables.size() > 1U && !options.at_cut;
         std::uint64_t last_request = 0U;

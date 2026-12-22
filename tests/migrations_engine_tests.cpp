@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
+#include <functional>
 #include <future>
 #include <fstream>
 #include <mutex>
@@ -1351,6 +1352,38 @@ void CrossTableUnits() {
     assert(recovered.catalog->Migrations() == records && !ReadMigrationJournal(dir.path()));
 }
 
+// Each table that a unit takes out of relaxed mode saves its uncertain watch
+// position before the one decision for all of them.
+void CrossTableModeChangeKeepsWatchCuts() {
+    test::ScopedTempDir dir("chunkdb-migrations-cross-table-mode");
+    Engine e(dir.path(), false, false);
+    const auto ceiling = [&](const std::string& name) { return ReadFeedRecoveryCeiling(dir.path() / "tables" / name); };
+    for (const std::string name : {"one", "two", "kept"}) {
+        Reply(e.Run("CREATE TABLE " + name + " (v u8) CHUNK 2 x 2 WITH durability_mode = 'relaxed'"), "+OK\r\n");
+        assert(e.Run("SET BLOCK 0 0 IN " + name + " v = 1").starts_with(':') && !ceiling(name));
+    }
+    struct Prepared final : MigrationTestHook {
+        std::function<void()> check;
+        bool reached = false;
+        void Run(Point point, std::string_view) override {
+            if (point != Point::kPrepared) return;
+            check();
+            reached = true;
+        }
+    } prepared;
+    prepared.check = [&] { assert(ceiling("one") && ceiling("two") && !ceiling("kept")); };
+    e.catalog->SetMigrationTestHook(&prepared);
+    Reply(e.Run("MIGRATE 'sync' ALTER TABLE one SET durability_mode = 'fsync-wal'; "
+                "ALTER TABLE two SET durability_mode = 'fsync-wal'; ALTER TABLE kept ADD COLUMN extra u8 NULL"), "+applied\r\n");
+    e.catalog->SetMigrationTestHook(nullptr);
+    assert(prepared.reached);
+    for (const std::string name : {"one", "two"}) {
+        const auto table = e.catalog->Require(name);
+        assert(table->Info().options.durability_mode == DurabilityMode::kFsyncWal);
+        assert(*ceiling(name) > table->Acquire()->store().GetChunkVersion(0, 0));
+    }
+}
+
 void CrossTableReadOnlyAdmission() {
     test::ScopedTempDir dir("chunkdb-migrations-cross-table-reader");
     Engine e(dir.path(), false, false);
@@ -1455,7 +1488,7 @@ int main(int argc, char** argv) {
     IncompatibleStoredOptionsFenceOnlyTheirTable();
     RightCheckDuringUserMigration(); PingDuringUserMigration(); RebindRecoveredUsers(); PreparationRestoreFailure(); DropUnderNoAuthAndExplicitReplacement(); UnboundMetadataRefused(); FailedDecisionAndRecovery(); UnitsAllOrNothing(); UnitRecordsFollowRights();
     ListingUsesRightsAtLedgerAdmission(); UnitRejectsMissingJournalParticipants(); UnitSlotBaselineOnlyForNewSlot(); GrantOnlyUnitsUseOneTarget();
-    ConditionalUnitUsesConcurrentCreate(false); ConditionalUnitUsesConcurrentCreate(true); CrossTableUnits(); CrossTableReadOnlyAdmission(); DuplicateSlotColumnsRefused();
+    ConditionalUnitUsesConcurrentCreate(false); ConditionalUnitUsesConcurrentCreate(true); CrossTableUnits(); CrossTableModeChangeKeepsWatchCuts(); CrossTableReadOnlyAdmission(); DuplicateSlotColumnsRefused();
     LedgerLimit(false); LedgerLimit(true);
     OrdinaryMoveGrantFencing(false, false); OrdinaryMoveGrantFencing(false, true); OrdinaryMoveGrantFencing(true, true);
 }

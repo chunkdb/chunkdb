@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <bit>
 #include <span>
 #include <type_traits>
@@ -31,7 +32,26 @@ std::shared_ptr<const FeedEntry> ChunkFeedEntry(const std::shared_ptr<const Feed
 std::shared_ptr<const FeedEntry> FilterFeedEntry(const std::shared_ptr<const FeedEntry>& entry,
     std::span<const FeedArea> areas, const std::optional<std::vector<std::uint32_t>>& ids,
     bool no_before, const std::vector<Column>& columns);
-std::string EncodeFeedEntry(const FeedEntry& entry);
+// A single byte-aligned fixed column fits in one inline value per side.
+// Only the sender and the first typed reader need the packed rows.
+struct PackedFeedRows {
+    using Value = std::optional<std::array<std::uint8_t, 8>>;
+    struct Block {
+        std::size_t index;
+        Value before, after;
+    };
+    GeometryConfig geometry;
+    ChunkCoord chunk;
+    ColumnType type;
+    Block point{};
+    std::vector<Block> blocks;
+    std::span<const Block> Changes() const noexcept {
+        if (point.before || point.after) return {&point, 1U};
+        return blocks;
+    }
+};
+FeedBlockChange FeedBlockAt(const GeometryConfig& geometry, ChunkCoord chunk, std::size_t index);
+std::string EncodeFeedEntry(const FeedEntry& entry, const PackedFeedRows* packed = nullptr);
 std::string BeginReplicationCommit(const FeedEntry& entry, std::size_t chunks);
 void AppendReplicationForm(std::string& out, const FeedEntry& entry, ChunkCoord coord,
     std::optional<std::string_view> form);

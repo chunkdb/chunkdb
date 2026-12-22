@@ -454,6 +454,46 @@ struct AckDeadlineIoTestAccess {
         const auto own = feed_test::Next(*reference);
         assert(own->position.revision == next && watch.output.size() == 1U && *watch.output.front().bytes == *own->protocol_frame);
     }
+    static void OrdinaryBatchBackpressure(ChunkServer& server, Table& table) {
+        FeedIo io(server);
+        FeedIo::Watch watch;
+        watch.connection = std::make_shared<ServerConnection>();
+        watch.connection->session.watch = table.SubscribeFeed();
+        auto reference = table.SubscribeFeed();
+        const auto write = [&](std::uint64_t value) {
+            {
+                auto lease = table.Acquire();
+                lease->store().SetBlock(0, 0, {{"n", value}});
+            }
+            return feed_test::Next(*reference);
+        };
+        const auto first = write(1U), second = write(2U), third = write(3U);
+        const auto share = first->protocol_frame->size() + second->protocol_frame->size() + third->protocol_frame->size();
+        FeedIo::WireBatch frames;
+        io.Pull(watch, share, &frames);
+        assert(frames.size() == 3U && watch.output.empty() && watch.bytes == 0U);
+        assert(frames[0].bytes == first->protocol_frame && frames[1].bytes == second->protocol_frame &&
+            frames[2].bytes == third->protocol_frame);
+        io.AdvanceOrdinary(watch, frames, first->protocol_frame->size() + 1U);
+        assert(watch.output.size() == 2U && watch.offset == 1U && watch.output.front().bytes == second->protocol_frame);
+        assert(watch.bytes == share - first->protocol_frame->size() - 1U);
+        // A full share cannot accept the fourth push. Finish the partial
+        // second push, discard the unsent third push and signal the gap once.
+        const auto fourth = write(4U);
+        io.Pull(watch, watch.bytes);
+        assert(watch.output.size() == 2U && watch.offset == 1U && watch.output.front().bytes == second->protocol_frame);
+        const auto& resync = *watch.output.back().bytes;
+        assert(resync == EncodeFeedResync(fourth->position, std::nullopt));
+        assert(watch.bytes == second->protocol_frame->size() - 1U + resync.size());
+        assert(watch.connection->session.watch->position() == fourth->position);
+        io.Advance(watch, watch.bytes);
+        const auto last = write(5U);
+        frames = {};
+        io.Pull(watch, share, &frames);
+        assert(frames.size() == 1U && frames.front().bytes == last->protocol_frame);
+        io.AdvanceOrdinary(watch, frames, last->protocol_frame->size());
+        assert(watch.output.empty() && watch.bytes == 0U && !watch.connection->session.watch->Next());
+    }
     static void ChannelScanYields(ChunkServer& server, Table& table) {
         constexpr std::size_t share = 1024U * 1024U;
         FeedIo io(server);
@@ -5689,6 +5729,13 @@ void LaggingChunksWatch(bool tls) {
         [&](unsigned value, int x) { return Set(*writer, value, x); });
 }
 
+void OrdinaryBatchBackpressure(bool tls) {
+    Harness harness(tls);
+    auto writer = harness.Connect();
+    writer->Ok("CREATE TABLE t (n u16) CHUNK 4 x 4");
+    AckDeadlineIoTestAccess::OrdinaryBatchBackpressure(harness.server(), *harness.catalog->Find("t"));
+}
+
 void ChannelScanYields(bool tls) {
     Harness harness(tls);
     auto writer = harness.Connect();
@@ -6473,6 +6520,7 @@ int main(int argc, char** argv) {
         run("channel-slot", ChannelSlotDelivery);
         run("channel-progress-before-undurable", ChannelProgressBeforeUndurableEntry);
         run("channel-catch-up-backlog", ChannelCatchUpBacklog);
+        run("ordinary-batch-backpressure", OrdinaryBatchBackpressure);
         run("channel-scan-yields", ChannelScanYields);
         run("takeover-before-feed-activation", TakeoverBeforeFeedActivation);
         run("takeover-idle-adoption-failure", TakeoverIdleAdoptionFailure);

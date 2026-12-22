@@ -3887,6 +3887,7 @@ void TableCatalog::RewriteManifest(
     // the table for durable.
     if (managed_writes_) store->WalBarrier();
     std::optional<std::uint64_t> replicated;
+    store->PreserveFeedRecoveryCutBeforeModeChange(options.durability_mode);
     // Made now, while a failure still serves the old store: once the manifest
     // is replaced, nothing may fail before the table is fenced or served.
     auto fence = PrepareFence(table.shared_from_this(), table.name_, kFenceReopen);
