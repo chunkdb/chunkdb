@@ -1288,9 +1288,18 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (Present(data_dir / chunkdb::kTxnGroupFile) || Present(data_dir / chunkdb::kTxnGroupOwner) ||
                 Present(data_dir / chunkdb::kTxnRequestsFile)) {
             ++counters->checked;
+            // A member with synchronous writes settles commits in its log.
+            const bool synchronous = owner_scope && manifest->replication_term_vote &&
+                manifest->replication_term_vote->synchronous;
             try {
-                (void)chunkdb::TxnGroupJournal::Open(data_dir, owner_scope,
-                    chunkdb::TxnGroupOpen::kSettled, &pending_group);
+                if (synchronous) {
+                    if (!chunkdb::CheckManagedTxnFiles(data_dir, *owner_scope))
+                        Report(counters, false, "transaction_requests_pending", data_dir / chunkdb::kTxnGroupFile,
+                            "the next start finishes the publication of the retained request IDs");
+                } else {
+                    (void)chunkdb::TxnGroupJournal::Open(data_dir, owner_scope,
+                        chunkdb::TxnGroupOpen::kSettled, &pending_group);
+                }
                 if (!pending_group.empty())
                     Report(counters, false, "transaction_group_pending", data_dir / chunkdb::kTxnGroupFile,
                         "checked all members, exclusive writer recovery required");

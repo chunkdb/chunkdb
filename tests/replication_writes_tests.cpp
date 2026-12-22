@@ -1356,6 +1356,18 @@ void InstallCrashBoundaries(const std::string& executable) {
         assert(std::filesystem::exists(root / kReplicationInstallName) == (!before && !point.ends_with("RETIRED_ONCE")));
         std::ostringstream report;
         if (VerifyDataDirectory(root, report).errors != 0U) Expect(report.str(), "a clean directory at " + point);
+        if (point.ends_with("REQUESTS_AFTER_PUBLISH_ONCE")) {
+            // Half of the pair is pending. A damaged half is still an error.
+            ExpectPart(report.str(), "transaction_requests_pending");
+            const auto damaged = group.temp.path() / "damaged";
+            std::filesystem::remove_all(damaged);
+            std::filesystem::copy(root, damaged, std::filesystem::copy_options::recursive);
+            std::filesystem::resize_file(damaged / kTxnRequestsFile,
+                std::filesystem::file_size(damaged / kTxnRequestsFile) - 1U);
+            std::ostringstream findings;
+            assert(VerifyDataDirectory(damaged, findings).errors != 0U);
+            ExpectPart(findings.str(), "transaction_group_invalid");
+        }
         const auto member = std::make_shared<TableCatalog>(SingleConfig(root));
         const auto status = member->replication_group()->election->Status();
         assert(before ? status.committed.index == 1U : status.committed == cut);
@@ -1384,6 +1396,11 @@ void CrashBoundaries(const std::string& executable) {
         std::filesystem::copy(group.Path(0U), root, std::filesystem::copy_options::recursive);
         const auto code = Child(quoted(executable) + " --write-child " + quoted(root.string()) + ' ' + point);
         if (code != 86) Expect(std::string(point) + " exited " + std::to_string(code), "86");
+        {
+            std::ostringstream report;
+            if (VerifyDataDirectory(root, report).errors != 0U)
+                Expect(report.str(), "a clean directory at " + std::string(point));
+        }
         auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
         // Whatever the tables show before the election is committed, and a
         // half-applied transaction was completed.

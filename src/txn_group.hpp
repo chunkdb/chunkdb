@@ -121,6 +121,10 @@ struct TxnGroupFiles {
 void PublishManagedTxnFiles(const std::filesystem::path& root, const CommitOwnerScope& scope, std::uint64_t last_txn,
     const std::vector<std::vector<std::uint8_t>>& records);
 void SettleManagedTxnFiles(const std::filesystem::path& root, const CommitOwnerScope& scope);
+// For verification: false for the state that an interrupted publication leaves
+// and SettleManagedTxnFiles finishes. Every file is complete and checked in it.
+// Throws for damage.
+[[nodiscard]] bool CheckManagedTxnFiles(const std::filesystem::path& root, const CommitOwnerScope& scope);
 // Whether `name` is one of these files in a data directory.
 [[nodiscard]] bool IsTxnGroupFile(std::string_view name) noexcept;
 // Checks the settled files of a backup or restored copy; false when it has none.

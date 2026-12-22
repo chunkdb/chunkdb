@@ -587,6 +587,19 @@ void SettleManagedTxnFiles(const fs::path& root, const CommitOwnerScope& scope) 
     PublishIdleSlot(root, scope, std::max(slot ? slot->previous : 0U, requests->last_txn), requests->last_txn);
 }
 
+bool CheckManagedTxnFiles(const fs::path& root, const CommitOwnerScope& scope) {
+    const auto requests = ReadTxnRequests(root / kTxnRequestsFile, scope.directory_id);
+    const auto slot = ReadSlot(root / kTxnGroupFile, scope);
+    if (requests && requests->file_bytes != requests->bytes) Damage("retained IDs have an invalid last record");
+    if (slot && slot->phase != Phase::kIdle) Damage("a replication group has an unsettled local decision");
+    // The results are published before the slot that names their end.
+    if (!requests) {
+        if (slot && slot->last_request != 0U) Damage("retained IDs are missing");
+        return true;
+    }
+    return slot && slot->last_request == requests->last_txn;
+}
+
 bool IsTxnGroupFile(std::string_view name) noexcept {
     return name == kTxnGroupFile || name == kTxnGroupOwner || name == kTxnRequestsFile;
 }
