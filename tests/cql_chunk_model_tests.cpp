@@ -256,7 +256,7 @@ void GroupWritesInTransactions() {
 // leaves: block 0 grows before block 1 shrinks by as much.
 void SelectionVariableValues() {
     Fixture f;
-    Reply(f.Run("CREATE TABLE t (a text(8), b text(8)) CHUNK 2 x 2"), "+OK\r\n");
+    Reply(f.Run("CREATE TABLE t (n u8 DEFAULT 0, a text(8), b text(8)) CHUNK 2 x 2"), "+OK\r\n");
     Revision(f.Run("SET BLOCK 0 0 IN t a='x',b='12345678'"));
     Revision(f.Run("SET BLOCK 1 0 IN t a='12345678',b='y'"));
     // Four entries of 12 bytes and 18 bytes of values.
@@ -264,8 +264,8 @@ void SelectionVariableValues() {
     Error(f.Run("SET AREA 0 0 TO 0 0 IN t a='12345678'"), "INVALID_ARGUMENT");
     Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS a"), "*1\r\n$1\r\nx\r\n");
     assert(f.Run("SET AREA 0 0 TO 0 0 IN t a=b").starts_with("%3\r\n$6\r\nchunks\r\n:1\r\n$6\r\nblocks\r\n:2\r\n"));
-    Reply(f.Run("GET BLOCK 0 0 FROM t"), "*2\r\n$8\r\n12345678\r\n$8\r\n12345678\r\n");
-    Reply(f.Run("GET BLOCK 1 0 FROM t"), "*2\r\n$1\r\ny\r\n$1\r\ny\r\n");
+    Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS a, b"), "*2\r\n$8\r\n12345678\r\n$8\r\n12345678\r\n");
+    Reply(f.Run("GET BLOCK 1 0 FROM t COLUMNS a, b"), "*2\r\n$1\r\ny\r\n$1\r\ny\r\n");
     assert(f.Run("DELETE AREA 0 0 TO 0 0 FROM t WHERE b='y'").starts_with("%3\r\n$6\r\nchunks\r\n:1\r\n$6\r\nblocks\r\n:1\r\n"));
     Reply(f.Run("GET BLOCK 1 0 FROM t"), "_\r\n");
     Reply(f.Run("GET BLOCK 0 0 FROM t COLUMNS a"), "*1\r\n$8\r\n12345678\r\n");
