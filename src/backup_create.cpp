@@ -163,11 +163,20 @@ class StagedBackupStream final : public BackupStreamSource {
         std::unique_ptr<BackupStreamCancellation> cancellation, std::unique_ptr<BackupStreamSource> source)
         : admission_(std::move(admission)), staging_(std::move(staging)), cancellation_(std::move(cancellation)),
           source_(std::move(source)) {}
-    BackupStreamFragment Next() override { return source_->Next(); }
+    BackupStreamFragment Next() override {
+        const auto fragment = source_->Next();
+        if (fragment.last) {
+            // The last fragment needs no staged file. A client that has the
+            // whole archive can start another backup at once.
+            staging_.reset();
+            admission_.reset();
+        }
+        return fragment;
+    }
   private:
     // Close the current file before removing staging, and release admission last.
-    BackupAdmission admission_;
-    StagingCleanup staging_;
+    std::optional<BackupAdmission> admission_;
+    std::optional<StagingCleanup> staging_;
     std::unique_ptr<BackupStreamCancellation> cancellation_;
     std::unique_ptr<BackupStreamSource> source_;
 };
