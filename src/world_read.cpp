@@ -456,7 +456,7 @@ bool ChunkStore::AreaChunkMayBePopulated(
     // the shared lock of a cached chunk makes that kept state visible,
     // and a cache miss means it already was.
     if (const auto loaded = TryGetLoadedChunk(coord); loaded != nullptr) {
-        std::shared_lock lock(loaded->mutex);
+        auto lock = LockStatementChunkShared(loaded->mutex);
     }
     bool populated = false;
     (void)txn_history_->VisitAt(*snapshot, coord, [&](const TxnKeptState& kept) {

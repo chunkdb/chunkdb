@@ -28,6 +28,11 @@ struct ChunkConnectionOptions {
     bool bound_resolution = false;
 };
 
+class ChunkConnectionStopped final : public std::runtime_error {
+  public:
+    ChunkConnectionStopped() : std::runtime_error("stopped") {}
+};
+
 class ServerReplyError : public std::runtime_error {
   public:
     ServerReplyError(std::string_view operation, std::string reply)

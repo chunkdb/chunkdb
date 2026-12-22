@@ -177,6 +177,11 @@ inline constexpr std::uint16_t kDataDirManifestVersion = 2;
 inline constexpr std::size_t kDataDirManifestMinSize = 44;
 inline constexpr std::size_t kDataDirManifestMaxSize = 64U * 1024U;
 
+class DataDirManifestOptionsTooLarge : public std::invalid_argument {
+  public:
+    DataDirManifestOptionsTooLarge() : std::invalid_argument("data directory manifest options are too large") {}
+};
+
 struct DataDirManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
     StoreId data_dir_id{};
@@ -184,6 +189,7 @@ struct DataDirManifest {
     std::optional<CommitOwnerScope> commit_owner{};
     std::optional<ReplicationMembership> replication_membership{};
     bool replication_log_required = false;
+    std::optional<ReplicationTermVote> replication_term_vote{};
 };
 
 // Every version token a table that gave up its name issued is below the

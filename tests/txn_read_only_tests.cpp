@@ -477,6 +477,10 @@ void TestScanWaitEnds() {
     {
         ExpectReply(f.Run(f.a, "BEGIN READ ONLY"), "+OK\r\n");
         ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(1));
+        SessionState late;
+        f.Hello(late);
+        ExpectReply(f.Run(late, "BEGIN READ ONLY"), "+OK\r\n");
+        ExpectReply(f.Run(late, "GET BLOCK 0 0 FROM t"), Value(1));
         PausedWrite paused(f);
         auto& store = paused.Store();
         bool expired = false;
@@ -494,8 +498,14 @@ void TestScanWaitEnds() {
         ExpectError(f.Run(reader, "SCAN CHUNKS FROM t"), "CONFLICT reason=snapshot_busy");
         ExpectReply(f.Run(reader, "ROLLBACK"), "+OK\r\n");
 
-        // Inject a store deadline after catalog capture to exercise SCAN's error reply.
-        f.a.transaction->tables.at("t").snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
+        // Inject store deadlines after catalog capture to exercise SCAN's error
+        // replies. An expired snapshot is refused before the wait for the held write.
+        late.transaction->tables.at("t").snapshot = chunkdb::TxnSnapshotTestAccess::RegisterExpired(store);
+        ExpectReply(f.Run(late, "SCAN CHUNKS FROM t"),
+            "-ERR CONFLICT reason=duration the transaction was open longer than its duration limit\r\n");
+        ExpectReply(f.Run(late, "ROLLBACK"), "+OK\r\n");
+        // This one is still open when the statement starts and expires during the wait.
+        f.a.transaction->tables.at("t").snapshot = store.BeginTxnSnapshot(std::chrono::seconds(1));
         ExpectReply(f.Run(f.a, "SCAN CHUNKS FROM t"),
             "-ERR CONFLICT reason=duration the transaction's duration limit passed while its snapshot waited for writes\r\n");
         ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");

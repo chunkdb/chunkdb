@@ -141,7 +141,7 @@ struct ChunkConnection::State {
     }
 
     Clock::time_point CheckDeadline() const {
-        if (stop.stop_requested()) throw std::runtime_error("stopped");
+        if (stop.stop_requested()) throw ChunkConnectionStopped();
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("the server did not answer in time");
         return now;

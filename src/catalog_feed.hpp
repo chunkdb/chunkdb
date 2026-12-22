@@ -104,6 +104,7 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
 
   private:
     friend class CatalogSubscription;
+    friend struct CatalogFeedTestAccess;
     struct Entry {
         std::uint64_t revision = 0U;
         std::shared_ptr<const std::string> full;
@@ -148,6 +149,11 @@ class CatalogFeed : public std::enable_shared_from_this<CatalogFeed> {
     // survives the last unsubscribe and a failure rebuilding watch state.
     std::set<std::string, std::less<>> unresolved_index_tables_;
     mutable std::mutex mutex_;
+#ifdef CHUNKDB_FAILPOINTS
+    // Runs in Subscribe between finding the records built or building them
+    // and registering the watch.
+    std::function<void()> before_registration_;
+#endif
     std::set<CatalogSubscription*> subscriptions_;
     // The published records; valid while built_.
     bool built_ = false;
@@ -202,6 +208,9 @@ class CatalogSubscription {
     std::uint64_t told_ = 0U;
     bool failed_ = false;
     bool ended_ = false;
+    // Set once the feed holds this watch. Until then the destructor leaves
+    // the feed alone: Subscribe may be destroying it under the feed's mutex_.
+    bool registered_ = false;
 };
 
 }  // namespace chunkdb

@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstdlib>
 #include <limits>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -21,17 +24,21 @@
 #include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
 #include "chunk_store_internal.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "cql.hpp"
 #include "feature_activation_records.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_election.hpp"
 #include "replication_genesis.hpp"
+#include "replication_transfer.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
@@ -44,6 +51,13 @@ namespace {
 constexpr std::size_t kMaxMembershipBytes = 32768U;
 constexpr std::size_t kMaxVoters = 64U;
 constexpr std::array<std::uint8_t, 4> kDecisionMagic{'C', 'K', 'R', 'G'};
+
+#ifdef CHUNKDB_FAILPOINTS
+bool FetchFailpointEnabled(const char* name) {
+    const auto* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0';
+}
+#endif
 
 [[noreturn]] void Bad(std::string_view reason) {
     throw std::invalid_argument("replication group: " + std::string(reason));
@@ -67,6 +81,9 @@ bool CheckMembership(const ReplicationMembership& membership) {
         Bad("zero group ID or genesis digest");
     if (membership.voters.empty() || membership.voters.size() > kMaxVoters)
         Bad("expected 1 to 64 voters");
+    const auto all = ~std::uint64_t{0} >> (kMaxVoters - membership.voters.size());
+    if ((membership.initial_learners & ~all) || membership.initial_learners == all)
+        Bad("invalid initial learners or no voters");
     std::set<std::pair<std::string, std::uint16_t>> endpoints;
     std::set<std::pair<std::string, std::uint16_t>> normalized;
     std::set<std::string_view> users;
@@ -122,13 +139,15 @@ void PutText(std::vector<std::uint8_t>& bytes, std::string_view text) {
     bytes.insert(bytes.end(), text.begin(), text.end());
 }
 
-void PutVoters(std::vector<std::uint8_t>& bytes, const std::vector<ReplicationVoter>& voters) {
+void PutVoters(std::vector<std::uint8_t>& bytes, const ReplicationMembership& membership) {
+    const auto& voters = membership.voters;
     bytes.push_back(static_cast<std::uint8_t>(voters.size()));
     for (const auto& voter : voters) {
         PutText(bytes, voter.member);
         PutText(bytes, voter.endpoint);
         PutText(bytes, voter.user);
     }
+    if (membership.initial_learners) WriteLe64(bytes, membership.initial_learners);
 }
 
 class MembershipReader {
@@ -145,6 +164,13 @@ class MembershipReader {
         const auto bytes = Take(length);
         return {bytes.begin(), bytes.end()};
     }
+    std::uint64_t Term() {
+        std::uint64_t term = 0U;
+        const auto bytes = Take(8U);
+        for (std::size_t i = 0; i < bytes.size(); ++i)
+            term |= static_cast<std::uint64_t>(bytes[i]) << (8U * i);
+        return term;
+    }
     template <typename Array>
     void Copy(Array& value) {
         std::ranges::copy(Take(value.size()), value.begin());
@@ -153,6 +179,13 @@ class MembershipReader {
   private:
     std::span<const std::uint8_t> remaining_;
 };
+
+void CheckTermVote(const ReplicationMembership& membership, bool distinct, const ReplicationTermVote& state) {
+    if (state.voted_for.empty()) return;
+    if (state.term == 0U || !distinct ||
+            std::ranges::find(membership.voters, state.voted_for, &ReplicationVoter::member) == membership.voters.end())
+        Bad("invalid persisted replication vote");
+}
 
 void RequireSettledCut(const std::filesystem::path& root) {
     RequireNoPendingTableSwap(root);
@@ -163,7 +196,7 @@ void RequireSettledCut(const std::filesystem::path& root) {
 
 void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
     for (const auto name : {kReplicationDirectoryLogName, kReplicationInventoryName, kReplicationApplyName,
-            kReplicationAppliedName}) {
+            kReplicationAppliedName, kReplicationInstallName}) {
         if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
             Bad("replication artifact has no bootstrap or membership owner");
     }
@@ -186,21 +219,37 @@ bool HasDistinctReplicationEndpoints(const ReplicationMembership& membership) {
     return CheckMembership(membership);
 }
 
-std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership, bool requires_log) {
-    (void)CheckMembership(membership);
-    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(requires_log ? 2U : 1U)};
+std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembership& membership, bool requires_log,
+    const std::optional<ReplicationTermVote>& term_vote) {
+    const bool distinct = CheckMembership(membership);
+    auto version = requires_log ? std::uint8_t{2U} : std::uint8_t{1U};
+    if (term_vote) {
+        if (!requires_log) Bad("term and vote require a directory log");
+        CheckTermVote(membership, distinct, *term_vote);
+        version = term_vote->participating ? 4U : 3U;
+    }
+    if (membership.initial_learners) version |= 0x10U;
+    std::vector<std::uint8_t> bytes{version};
     bytes.insert(bytes.end(), membership.group.begin(), membership.group.end());
     bytes.insert(bytes.end(), membership.genesis.begin(), membership.genesis.end());
     PutText(bytes, membership.local_member);
-    PutVoters(bytes, membership.voters);
+    PutVoters(bytes, membership);
+    if (term_vote) {
+        WriteLe64(bytes, term_vote->term);
+        PutText(bytes, term_vote->voted_for);
+    }
     return bytes;
 }
 
-ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes, bool* requires_log) {
+ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> bytes, bool* requires_log,
+    std::optional<ReplicationTermVote>* term_vote) {
     if (bytes.size() > kMaxMembershipBytes) Bad("membership is too large");
     MembershipReader reader(bytes);
-    const auto version = reader.Take(1U).front();
-    if (version != 1U && (version != 2U || requires_log == nullptr)) Bad("unknown membership version");
+    const auto tag = reader.Take(1U).front();
+    const auto version = tag & 0xefU;
+    const bool supported = version == 1U || (version == 2U && requires_log) ||
+        ((version == 3U || version == 4U) && requires_log && term_vote);
+    if (!supported) Bad("unknown membership version");
     ReplicationMembership membership;
     reader.Copy(membership.group);
     reader.Copy(membership.genesis);
@@ -210,9 +259,19 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     membership.voters.reserve(count);
     for (std::size_t i = 0; i < count; ++i)
         membership.voters.push_back({reader.Text(), reader.Text(), reader.Text()});
+    if (tag & 0x10U) {
+        membership.initial_learners = reader.Term();
+        if (!membership.initial_learners) Bad("empty learner mask");
+    }
+    const bool distinct = CheckMembership(membership);
+    std::optional<ReplicationTermVote> state;
+    if (version >= 3U) {
+        state = ReplicationTermVote{reader.Term(), reader.Text(), version == 4U};
+        CheckTermVote(membership, distinct, *state);
+    }
     if (!reader.End()) Bad("trailing membership bytes");
-    (void)CheckMembership(membership);
-    if (requires_log) *requires_log = version == 2U;
+    if (requires_log) *requires_log = version != 1U;
+    if (term_vote) *term_vote = std::move(state);
     return membership;
 }
 
@@ -242,15 +301,20 @@ ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path
     std::istringstream genesis(line);
     if (!(genesis >> key >> value) || key != "genesis" || genesis >> extra) Bad("expected genesis digest line");
     membership.genesis = ParseHex<crypto::Sha256Digest{}.size()>(value);
+    std::set<std::string> learners;
     while (next_record()) {
         std::istringstream voter_line(line);
         ReplicationVoter voter;
-        if (!(voter_line >> key >> voter.member >> voter.endpoint >> voter.user) || key != "voter" || voter_line >> extra)
+        if (!(voter_line >> key >> voter.member >> voter.endpoint >> voter.user) ||
+                (key != "voter" && key != "learner") || voter_line >> extra)
             Bad("expected voter MEMBER ENDPOINT USER line");
+        if (key == "learner") learners.insert(voter.member);
         membership.voters.push_back(std::move(voter));
         if (membership.voters.size() > kMaxVoters) Bad("too many voters");
     }
     std::ranges::sort(membership.voters, {}, &ReplicationVoter::member);
+    for (std::size_t i = 0; i < membership.voters.size(); ++i)
+        if (learners.contains(membership.voters[i].member)) membership.initial_learners |= std::uint64_t{1} << i;
     if (!CheckMembership(membership)) Bad("invalid or duplicate peer endpoint");
     return membership;
 }
@@ -315,6 +379,12 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
 
 std::optional<ReplicationMembership> ReadReplicationDecision(
     const std::filesystem::path& root, const DataDirManifest& directory) {
+    if (std::filesystem::symlink_status(root / kReplicationInstallName).type() !=
+            std::filesystem::file_type::not_found) {
+        if (!directory.replication_log_required || !directory.replication_membership)
+            Bad("install decision requires completed membership");
+        RequireSettledCut(root);
+    }
     const auto bytes = ReadOptionalRegularFile(root / kReplicationGenesisFileName, kMaxMembershipBytes + 28U,
         "replication bootstrap decision");
     if (!bytes) {
@@ -333,6 +403,7 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
     auto membership = DecodeReplicationMembership(std::span(*bytes).subspan(24U, end - 24U));
     if (directory.replication_membership && *directory.replication_membership != membership)
         Bad("bootstrap decision differs from published membership");
+    if (directory.replication_term_vote) Bad("term and vote require a retired bootstrap decision");
     return membership;
 }
 
@@ -365,10 +436,44 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
     CompleteFeatureActivationJournal(root, journal, &lock);
 }
 
+void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManifest& expected,
+    ReplicationTermVote next) {
+    RequireSettledCut(root);
+    auto live = ReadDataDirManifest(root);
+    if (!live || live->data_dir_id != expected.data_dir_id || !live->replication_log_required ||
+            live->replication_membership != expected.replication_membership ||
+            ReadReplicationDecision(root, *live))
+        Bad("term and vote require the admitted membership and retired bootstrap decision");
+    const auto& current = live->replication_term_vote;
+    if (current != expected.replication_term_vote)
+        Bad("replication term and vote changed since admission; restart required");
+    if (current) {
+        if (current->participating && !next.participating) Bad("cannot disable election participation");
+        if (next.term < current->term) Bad("replication term cannot regress");
+        if (next.term == current->term && !current->voted_for.empty() && next.voted_for != current->voted_for)
+            Bad("replication vote already recorded for this term");
+        if (next == *current) return;
+    }
+    live->replication_term_vote = std::move(next);
+    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(*live), true, true, nullptr, nullptr, false, [] {
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_BEFORE_RENAME_ONCE");
+        }, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_RENAME_ONCE", true, {},
+        "CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_TERM_AFTER_SYNC_ONCE");
+    expected = std::move(*live);
+}
+
+void RequirePinnedCatchUp(const DataDirManifest& manifest, const ReplicationDirectoryLog& log) {
+    // The committed-end term describes the suffix. Election authority belongs to the sender.
+    const auto& state = manifest.replication_term_vote;
+    if (state && (state->participating || !state->voted_for.empty() || state->term > log.last().term))
+        Bad("catch-up now requires an authenticated current leader");
+}
+
 AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending,
-    const std::function<std::vector<DirectoryLogEntry>(
+    const std::function<ReplicationTransfer(
         const ReplicationMembership&, const ReplicationDirectoryLog&)>& startup_fetch) {
     RequireSettledCut(root);
     const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
@@ -377,6 +482,7 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     if (requested && ((published && published != requested) || (pending && pending != requested)))
         Bad("startup membership differs from the recorded bootstrap");
     auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
+    if (startup_fetch && log) RequirePinnedCatchUp(manifest, *log);
     if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
         Bad("apply decision requires a committed directory log");
     const auto selected = published ? published : pending ? pending : requested;
@@ -385,9 +491,11 @@ AdmittedReplicationMembership AdmitReplicationMembership(
         return {};
     }
 
-    // Both exclusive locks are held. Reclaim an interrupted log replacement
-    // before replay or compaction needs space for a new temporary.
+    // Both exclusive locks are held. Reclaim interrupted log and manifest
+    // replacements before publication needs space for a new temporary, even
+    // when their process ID belongs to another live process now.
     CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
+    CleanupAtomicTmpArtifacts(DataDirManifestPath(root), /*exclusively_owned=*/true);
     const bool publish = !published;
     const bool upgrade = !manifest.replication_log_required;
     if (publish) {
@@ -449,13 +557,30 @@ AdmittedReplicationMembership AdmitReplicationMembership(
             log->Confirm();
         }
         auto batch = startup_fetch(*selected, *log);
-        if (!batch.empty()) {
-            ValidateManagedCatalogAppend(root, manifest, batch);
-            if (log->Append(log->applied_position(), batch, batch.back().position.index) != batch.back().position)
-                Bad("catch-up no longer matches the local applied cut");
-            batch.clear();
-            inventory = ReplayManagedCatalog(root, manifest, *log);
+        if (batch.snapshot || !batch.entries.empty())
+            inventory = ApplyReplicationTransfer(root, manifest, *log, batch);
+    }
+    // Legacy logs and pinned imports can carry terms written before a local
+    // term record existed. Adopt that floor and preserve a vote in the same
+    // or a higher term across restart.
+    const auto log_term = log->last().term;
+    if (manifest.replication_term_vote && manifest.replication_term_vote->participating &&
+            manifest.replication_term_vote->term < log_term)
+        Bad("election term is behind the durable log");
+    if (!manifest.replication_term_vote || manifest.replication_term_vote->term < log_term) {
+        try {
+            PersistReplicationTermVote(root, manifest, {.term = log_term});
+        } catch (const DataDirManifestOptionsTooLarge&) {
+            if (manifest.replication_term_vote) throw;
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery,
+                "replication term and vote upgrade deferred because the manifest is full",
+                {{"path", DataDirManifestPath(root).string()}});
+            SyncFilePath(DataDirManifestPath(root));
+            SyncDirectoryPath(root);
         }
+    } else {
+        SyncFilePath(DataDirManifestPath(root));
+        SyncDirectoryPath(root);
     }
     return {.inventory = std::move(inventory), .fetch_view = distinct
         ? std::make_shared<const ReplicationLogFetchView>(std::move(*log).TakeFetchView()) : nullptr};
@@ -463,14 +588,29 @@ AdmittedReplicationMembership AdmitReplicationMembership(
 
 std::string ReplicationRosterDigest(const ReplicationMembership& membership) {
     std::vector<std::uint8_t> bytes;
-    PutVoters(bytes, membership.voters);
+    PutVoters(bytes, membership);
     return ReplicationDigestHex(crypto::Sha256Of(bytes));
 }
 
 ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
-    std::shared_ptr<const ReplicationLogFetchView> view)
+    std::shared_ptr<const ReplicationLogFetchView> view, std::optional<std::uint64_t> current_term)
     : membership(std::move(value)), roster_digest(membership ? ReplicationRosterDigest(*membership) : std::string{}),
-      fetch_view(std::move(view)), live_(membership ? membership->voters.size() : 0U) {}
+      fetch_view(std::move(view)), term(current_term), live_(membership ? membership->voters.size() : 0U) {
+#ifdef CHUNKDB_FAILPOINTS
+    if (fetch_view) {
+        // Capture the switches before the group can serve concurrent fetches.
+        fail_fetch_entry_bound_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE"),
+            std::memory_order_relaxed);
+        fail_fetch_first_entry_byte_bound_.store(
+            FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE"),
+            std::memory_order_relaxed);
+        fail_fetch_byte_bound_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE"),
+            std::memory_order_relaxed);
+        fail_fetch_final_prefix_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE"),
+            std::memory_order_relaxed);
+    }
+#endif
+}
 
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
     std::string_view member, std::string_view genesis, std::string_view roster,
@@ -483,7 +623,10 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     auto prepared = std::make_shared<const ReplicationVoter>(*found);
     std::lock_guard lock(mutex_);
     auto& current = live_[static_cast<std::size_t>(found - membership->voters.begin())];
-    if (ticket || !current.expired()) return Admission::kDuplicate;
+    // A partition can leave a dead session holding its ticket until the idle
+    // deadline. Election messages carry an instance checked at the registered
+    // endpoint, so a member can reconnect without waiting for that deadline.
+    if (ticket || (!election && !current.expired())) return Admission::kDuplicate;
     // No fallible work follows the decision before the session owns the ticket.
     EnterStatementDecision();
     ticket = std::move(prepared);
@@ -491,14 +634,16 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     return Admission::kAccepted;
 }
 
-std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64_t term,
-    std::uint64_t index, std::uint64_t offset) {
+std::string ReplicationGroup::FetchLog(std::uint64_t log_term, std::uint64_t index, std::uint64_t offset) const {
+    if (!fetch_view)
+        return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced", {{"reason", "replication_fenced"}});
+    const auto& view = *fetch_view;
     const auto base = view.base;
     const auto committed = view.committed();
     const DirectoryLogEntry* next = nullptr;
     std::string_view state;
     if (index < base.index) state = "snapshot_required";
-    else if (index > committed.index || term != (index == base.index ? base.term
+    else if (index > committed.index || log_term != (index == base.index ? base.term
             : view.entries[static_cast<std::size_t>(index - base.index - 1U)].position.term)) state = "no_match";
     else if (index == committed.index) state = "caught_up";
     else {
@@ -527,12 +672,17 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     Protocol::AppendBulk(reply, state);
     number("base_term", base.term);
     number("base_index", base.index);
-    number("commit_index", committed.index);
+    auto commit_index = committed.index;
+#ifdef CHUNKDB_FAILPOINTS
+    if (next && index == 0U && offset == 0U && fail_fetch_entry_bound_.exchange(false, std::memory_order_relaxed))
+        commit_index = kReplicationLogMaxEntries + 1U;
+#endif
+    number("commit_index", commit_index);
     number("commit_term", committed.term);
     if (matched) {
         auto prefix = view.prefixes[static_cast<std::size_t>(index - base.index)];
 #ifdef CHUNKDB_FAILPOINTS
-        if (state == "caught_up" && ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE"))
+        if (state == "caught_up" && fail_fetch_final_prefix_.exchange(false, std::memory_order_relaxed))
             prefix.front() ^= 1U;
 #endif
         Protocol::AppendBulk(reply, "preceding_prefix");
@@ -541,7 +691,17 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     if (next) {
         number("entry_term", next->position.term);
         number("entry_index", next->position.index);
-        number("entry_size", next->payload.size());
+        auto entry_size = next->payload.size();
+#ifdef CHUNKDB_FAILPOINTS
+        if (offset == 0U) {
+            if (index == 0U && fail_fetch_first_entry_byte_bound_.exchange(false, std::memory_order_relaxed))
+                entry_size = kReplicationLogMaxBytes + 1U;
+            // This entry fits by itself but exceeds the remaining byte budget.
+            if (index == 1U && fail_fetch_byte_bound_.exchange(false, std::memory_order_relaxed))
+                entry_size = kReplicationLogMaxBytes;
+        }
+#endif
+        number("entry_size", entry_size);
         number("offset", offset);
         Protocol::AppendBulk(reply, "data");
         Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(fragment.data()), fragment.size()});
@@ -549,7 +709,108 @@ std::string FetchReplicationLog(const ReplicationLogFetchView& view, std::uint64
     return reply;
 }
 
-void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind) {
+bool ReplicationGroup::RecoveryRequired() const {
+    const std::shared_lock lock(publication);
+    return recovery_required;
+}
+
+struct ReplicationSnapshotStream {
+    DirectoryLogPosition position{};
+    std::vector<std::uint8_t> bytes{};
+    crypto::Sha256Digest digest{};
+};
+
+std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
+    std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const {
+    if (!fetch_view || !membership || fetch_view->base.index == 0U || log_term != fetch_view->committed().term ||
+        index > fetch_view->committed().index)
+        return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
+            {{"reason", "replication_fenced"}});
+    const auto committed = fetch_view->committed();
+    if (offset == 0U) {
+        stream.reset();
+        auto cut = std::make_shared<ReplicationSnapshotStream>();
+        cut->position = committed;
+        cut->bytes = EncodeReplicationSnapshot(root, *membership, *fetch_view);
+        cut->digest = crypto::Sha256Of(cut->bytes);
+        stream = std::move(cut);
+    }
+    if (!stream || stream->position.term != log_term || index > stream->position.index || offset >= stream->bytes.size())
+        return Protocol::Error("INVALID_ARGUMENT", "invalid snapshot offset", {{"reason", "replication_offset"}});
+    const auto start = static_cast<std::size_t>(offset);
+    const auto size = std::min(stream->bytes.size() - start, kReplicationFetchBytes);
+    std::string reply;
+    reply.reserve(512U + size);
+    const auto number = [&](std::string_view key, std::uint64_t value) {
+        Protocol::AppendBulk(reply, key);
+        Protocol::AppendInteger(reply, value);
+    };
+    Protocol::AppendMapHeader(reply, 9U);
+    Protocol::AppendBulk(reply, "state");
+    Protocol::AppendBulk(reply, "snapshot");
+    number("commit_term", committed.term);
+    number("commit_index", committed.index);
+    number("snapshot_term", stream->position.term);
+    number("snapshot_index", stream->position.index);
+    number("snapshot_size", stream->bytes.size());
+    number("offset", offset);
+    Protocol::AppendBulk(reply, "sha256");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->digest.data()), stream->digest.size()});
+    Protocol::AppendBulk(reply, "data");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(stream->bytes.data() + start), size});
+    if (start + size == stream->bytes.size()) stream.reset();
+    return reply;
+}
+
+std::string ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request) {
+    std::string line = request.vote ? "REPLICATION VOTE '" : "REPLICATION APPEND '";
+    line += instance + "' " + std::to_string(request.term) + " " + std::to_string(request.previous.term) +
+        " " + std::to_string(request.previous.index) + " '" + ReplicationDigestHex(request.prefix) + "'";
+    if (!request.vote) line += " " + std::to_string(request.commit);
+    const auto payload = [&](const std::vector<std::uint8_t>& bytes) {
+        constexpr std::string_view digits = "0123456789abcdef";
+        line += " '";
+        for (const auto byte : bytes) {
+            line += digits[byte >> 4U];
+            line += digits[byte & 15U];
+        }
+        line += "'";
+    };
+    if (request.snapshot) {
+        line += " SNAPSHOT '" + ReplicationDigestHex(request.snapshot->preceding) + "'";
+        payload(request.snapshot->payload);
+    } else if (request.entry) {
+        line += " ENTRY " + std::to_string(request.entry->position.term);
+        payload(request.entry->payload);
+    }
+    return line;
+}
+
+std::string HandleReplicationRpc(ReplicationElection& election, std::string_view member, const cql::ReplicationRpc& rpc) {
+    ElectionRequest request{rpc.vote, rpc.term, {rpc.previous_term, rpc.previous_index},
+        ParseHex<32U>(rpc.prefix), rpc.commit};
+    if (rpc.entry_term) {
+        const auto payload = ParseHex<96U>(rpc.payload);
+        request.entry = DirectoryLogEntry{{rpc.entry_term, rpc.previous_index + 1U}, {payload.begin(), payload.end()}};
+    } else if (!rpc.snapshot.empty()) {
+        const auto payload = ParseHex<96U>(rpc.payload);
+        request.snapshot = ElectionSnapshot{ParseHex<32U>(rpc.snapshot), {payload.begin(), payload.end()}};
+    }
+    const auto result = election.Receive(member, rpc.instance, request);
+    std::string reply;
+    Protocol::AppendMapHeader(reply, 4U);
+    Protocol::AppendBulk(reply, "term");
+    Protocol::AppendInteger(reply, result.term);
+    Protocol::AppendBulk(reply, rpc.vote ? "granted" : "matched");
+    Protocol::AppendBoolean(reply, result.accepted);
+    Protocol::AppendBulk(reply, "index");
+    Protocol::AppendInteger(reply, result.index);
+    Protocol::AppendBulk(reply, "prefix");
+    Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(result.prefix.data()), result.prefix.size()});
+    return reply;
+}
+
+std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind) {
     const auto text = [&](std::string_view key, std::string_view value) {
         Protocol::AppendBulk(reply, key);
         Protocol::AppendBulk(reply, value);
@@ -557,19 +818,25 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, R
     if (!group) {
         Protocol::AppendMapHeader(reply, 1U);
         text("state", "standalone");
-        return;
+        return 0U;
     }
     const auto& membership = group->membership;
     const bool include_voters = kind == ReplicationGroupReply::kShow;
     const bool offer_fetch = kind == ReplicationGroupReply::kPeerHello && group->fetch_view;
-    const bool show_cut = include_voters && group->fetch_view;
+    const auto status = group->election ? std::optional{group->election->Status()} : std::nullopt;
+    const bool show_cut = include_voters && (group->fetch_view || status);
+    const bool show_term = status || (include_voters && group->term.has_value());
+    const bool peer = kind == ReplicationGroupReply::kPeerHello;
+    const bool sets = include_voters && membership && (status || membership->initial_learners);
+    const auto term = status ? status->state.term : group->term.value_or(0U);
     Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U) +
-        (offer_fetch ? 1U : 0U) + (show_cut ? 2U : 0U));
+        (offer_fetch ? 1U : 0U) + (show_cut ? 2U : 0U) + (show_term ? 1U : 0U) +
+        (status ? 3U + (peer ? 2U : 0U) + (include_voters ? 4U : 0U) : 0U) + (sets ? 2U : 0U));
     text("state", membership ? "bootstrapped" : "bootstrap_required");
     Protocol::AppendBulk(reply, "writes_fenced");
-    Protocol::AppendBoolean(reply, true);
+    Protocol::AppendBoolean(reply, !status || !status->serving);
     Protocol::AppendBulk(reply, "elections_fenced");
-    Protocol::AppendBoolean(reply, true);
+    Protocol::AppendBoolean(reply, !status || !status->enabled);
     if (membership) {
         text("group_id", StoreIdHex(membership->group));
         text("member_id", membership->local_member);
@@ -580,23 +847,59 @@ void AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, R
         Protocol::AppendBulk(reply, "log_fetch");
         Protocol::AppendBoolean(reply, true);
     }
+    if (show_term) {
+        Protocol::AppendBulk(reply, "term");
+        Protocol::AppendInteger(reply, term);
+    }
+    if (status) {
+        text("role", status->role);
+        text("leader_id", status->leader);
+        const auto leader = std::ranges::find(membership->voters, status->leader, &ReplicationVoter::member);
+        text("leader_endpoint", leader == membership->voters.end() ? std::string_view{} : leader->endpoint);
+        if (peer) {
+            text("instance_id", group->election->instance);
+            text("catalog_cut", group->election->CatalogCut());
+        }
+        if (include_voters) {
+            text("voted_for", status->state.voted_for);
+            Protocol::AppendBulk(reply, "last_term");
+            Protocol::AppendInteger(reply, status->last.term);
+            Protocol::AppendBulk(reply, "last_index");
+            Protocol::AppendInteger(reply, status->last.index);
+            Protocol::AppendBulk(reply, "applied_index");
+            Protocol::AppendInteger(reply, status->committed.index);
+        }
+    }
     if (show_cut) {
-        const auto committed = group->fetch_view->committed();
+        const auto committed = status ? status->committed : group->fetch_view->committed();
         Protocol::AppendBulk(reply, "commit_term");
         Protocol::AppendInteger(reply, committed.term);
         Protocol::AppendBulk(reply, "commit_index");
         Protocol::AppendInteger(reply, committed.index);
     }
-    if (!include_voters) return;
-    Protocol::AppendBulk(reply, "voters");
-    Protocol::AppendArrayHeader(reply, membership ? membership->voters.size() : 0U);
-    if (!membership) return;
-    for (const auto& voter : membership->voters) {
-        Protocol::AppendMapHeader(reply, 3U);
-        text("member_id", voter.member);
-        text("endpoint", voter.endpoint);
-        text("peer_user", voter.user);
+    if (!include_voters) return term;
+    const auto configuration = status ? status->configuration :
+        membership ? BootstrapConfiguration(*membership) : VoterConfiguration{};
+    const auto members = [&](std::string_view key, std::uint64_t mask) {
+        Protocol::AppendBulk(reply, key);
+        Protocol::AppendArrayHeader(reply, static_cast<std::size_t>(std::popcount(mask)));
+        if (!membership) return;
+        for (std::size_t i = 0; i < membership->voters.size(); ++i) {
+            if (!(mask & (std::uint64_t{1} << i))) continue;
+            const auto& voter = membership->voters[i];
+            Protocol::AppendMapHeader(reply, 3U);
+            text("member_id", voter.member);
+            text("endpoint", voter.endpoint);
+            text("peer_user", voter.user);
+        }
+    };
+    members("voters", configuration.voters);
+    if (sets) {
+        members("incoming_voters", configuration.incoming);
+        members("learners", membership->initial_learners &
+            ~(configuration.voters | configuration.incoming | configuration.retired));
     }
+    return term;
 }
 
 }  // namespace chunkdb

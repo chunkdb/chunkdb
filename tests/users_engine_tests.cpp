@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include <filesystem>
 
@@ -369,6 +370,116 @@ void TestRights() {
     assert(bot.close_after_reply);
     SessionState gone;
     ExpectError(server.Login(gone, "bot", "new"), "AUTH_FAILED");
+}
+
+// Another table takes the name between a statement's right check and its
+// lookup: the grant went with the dropped table, so the statement neither
+// reads nor changes the new one.
+void TestRightsFollowTheTableUsed() {
+    Server server;
+    SessionState admin = server.LoggedIn("admin", "secret");
+    ExpectReply(server.Run(admin, "CREATE USER bot VERIFIER $1", Parameters{VerifierText("pw")}), "+OK\r\n");
+    ExpectReply(server.Run(admin, "CREATE TABLE u (n u8) CHUNK 4 x 4"), "+OK\r\n");
+    // ADMIN on the other table of SWAP TABLES and the new name of RENAME TO.
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON u TO bot"), "+OK\r\n");
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON u2 TO bot"), "+OK\r\n");
+    SessionState bot = server.LoggedIn("bot", "pw");
+    struct Replace final : chunkdb::CommandEngineTestHook {
+        std::function<void()> replace;
+        void Run(Point point, std::string_view table) override {
+            if (point != Point::kAfterTableRightCheck || table != "t" || !replace) return;
+            // On another connection's thread, and once: its statements pass here too.
+            const auto run = std::exchange(replace, nullptr);
+            std::async(std::launch::async, run).get();
+        }
+    } hook;
+    server.engine->SetHookForTests(&hook);
+    const std::string seven = "*1\r\n:7\r\n";
+    bool grant_again = false;
+    const auto replace = [&] {
+        ExpectReply(server.Run(admin, "DROP TABLE IF EXISTS t"), "+OK\r\n");
+        ExpectReply(server.Run(admin, "CREATE TABLE t (n u8) CHUNK 4 x 4"), "+OK\r\n");
+        assert(server.Run(admin, "SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+        ExpectReply(server.Run(admin, "CREATE SLOT 'kept' ON t"), "+OK\r\n");
+        if (grant_again) ExpectReply(server.Run(admin, "GRANT READ ON t TO bot"), "+OK\r\n");
+    };
+    replace();
+    // Runs `statement` as bot while the table is replaced; `cached`: the
+    // session already holds the table of its last statement.
+    const auto run = [&](const std::string& statement, bool cached) {
+        ExpectReply(server.Run(admin, "GRANT ADMIN ON t TO bot"), "+OK\r\n");
+        bot.table.reset();
+        if (cached) ExpectReply(server.Run(bot, "GET BLOCK 0 0 FROM t"), seven);
+        hook.replace = replace;
+        auto reply = server.Run(bot, statement);
+        assert(!hook.replace);
+        return reply;
+    };
+    const auto refused = [&](const std::string& statement, bool cached) {
+        ExpectError(run(statement, cached), "NO_TABLE table 't' does not exist");
+        assert(!bot.Watching());
+        const auto table = server.catalog->Find("t");
+        assert(table && table->Info().schema.version == 1U && table->ListFeedSlots().size() == 1U);
+        ExpectReply(server.Run(admin, "GET BLOCK 0 0 FROM t"), seven);
+    };
+    for (const std::string statement : {
+             "GET BLOCK 0 0 FROM t", "GET BLOCKS (0 0) FROM t", "GET BLOCKS FROM t COLUMNS n WHERE n = 7",
+             "GET CHUNK 0 0 FROM t", "GET AREA 0 0 TO 0 0 FROM t", "AGGREGATE AREA 0 0 TO 0 0 FROM t COUNT(*)",
+             "SCAN CHUNKS FROM t", "SET BLOCK 0 0 IN t n = 9", "SET BLOCK 0 0 IN t n = 9 RETURNING NEW n",
+             "DELETE BLOCK 0 0 FROM t"}) {
+        refused(statement, /*cached=*/false);
+        refused(statement, /*cached=*/true);
+    }
+    // Statements that look the name up themselves or through the catalog.
+    for (const std::string statement : {
+             "DESCRIBE t", "SHOW TABLE STATS t", "CHECK TABLE t", "SHOW SLOTS ON t", "WATCH t",
+             "CREATE SLOT 'mine' ON t", "DROP SLOT 'kept' ON t", "ALTER TABLE t ADD COLUMN extra u8 NULL",
+             "ALTER TABLE t DROP COLUMN absent", "ALTER TABLE t DROP COLUMN IF EXISTS absent",
+             "ALTER TABLE t RENAME TO u2", "SWAP TABLES t, u", "COMPACT TOMBSTONES t BEFORE 0", "RECOVER TABLE t",
+             "DROP TABLE t", "MIGRATE 'step' ALTER TABLE t ADD COLUMN extra u8 NULL"}) refused(statement, false);
+    ExpectReply(server.Run(admin, "SHOW MIGRATIONS"), "*0\r\n");
+    // A right granted on the new table serves the same statement.
+    grant_again = true;
+    for (const bool cached : {false, true}) {
+        ExpectReply(run("GET BLOCK 0 0 FROM t", cached), seven);
+        ExpectError(run("DROP TABLE t", cached), "PERMISSION_DENIED ADMIN on t");
+    }
+    // Dropping the table takes the grant the statement ran with.
+    ExpectReply(server.Run(admin, "GRANT ADMIN ON t TO bot"), "+OK\r\n");
+    ExpectReply(server.Run(bot, "DROP TABLE t"), "+OK\r\n");
+    server.engine->SetHookForTests(nullptr);
+}
+
+// The rights a catalog watch starts with and the generation its feed checks
+// from are one: a user change while the watch is admitted is not missed.
+void TestCatalogWatchRightsDuringAdmission() {
+    using chunkdb::ReadRightCheck;
+    using chunkdb::ServerRight;
+    Server server;
+    SessionState admin = server.LoggedIn("admin", "secret");
+    enum class Change { kRevoke, kDrop, kUsers, kUnrelated };
+    for (const auto change : {Change::kRevoke, Change::kDrop, Change::kUsers, Change::kUnrelated}) {
+        ExpectReply(server.Run(admin, "CREATE USER mon VERIFIER $1", Parameters{VerifierText("pw")}), "+OK\r\n");
+        ExpectReply(server.Run(admin, "GRANT MONITOR ON * TO mon"), "+OK\r\n");
+        ExpectReply(server.Run(admin, "ALTER USER mon MANAGES USERS"), "+OK\r\n");
+        SessionState mon = server.LoggedIn("mon", "pw");
+        mon.reserve_watch = [&] {
+            switch (change) {
+                case Change::kRevoke:
+                    server.users->Revoke("mon", "*", std::nullopt, static_cast<std::uint8_t>(ServerRight::kMonitor));
+                    break;
+                case Change::kDrop: server.users->Drop("mon"); break;
+                case Change::kUsers: server.users->SetManagesUsers("mon", false); break;
+                case Change::kUnrelated: server.users->Grant("mon", "default", chunkdb::Right::kRead); break;
+            }
+            return true;
+        };
+        assert(server.Run(mon, "WATCH CATALOG").starts_with("%2\r\n") && mon.catalog_watch && mon.watch_right);
+        const auto state = mon.watch_right->Check();
+        assert(state == (change == Change::kDrop ? ReadRightCheck::State::kNoUser
+                         : change == Change::kUnrelated ? ReadRightCheck::State::kHeld : ReadRightCheck::State::kNoRight));
+        if (change != Change::kDrop) server.users->Drop("mon");
+    }
 }
 
 // MONITOR, BACKUP and REPLICATION: server rights granted ON *, apart from
@@ -1535,6 +1646,8 @@ int main(int argc, char** argv) {
     TestStaleAuthenticationProofs();
     TestUserLimitStatementsAndAdmissionHook();
     TestRights();
+    TestRightsFollowTheTableUsed();
+    TestCatalogWatchRightsDuringAdmission();
     TestServerRights();
     TestPrefixGrants();
     TestRenameTableGrants();

@@ -61,14 +61,16 @@ A successful login from a source address clears the failures of its own user nam
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
-| `--replication-catch-up-from` | unset | Fetch retained committed catalog entries from this roster member before serving reads. Supply with the catch-up term and peer password file. |
+| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer password file. Excludes pinned catch-up. |
+| `--replication-catch-up-from` | unset | Fetch committed catalog and table changes or a snapshot from this roster member before serving reads. Supply with the catch-up term and peer password file. |
 | `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |
-| `--replication-catch-up-timeout-ms` | 30000 | One peer transfer deadline in milliseconds, from 1 to 3600000. It covers name resolution, connection setup, login, and committed log fetch. |
-| `--replication-peer-password-file` | unset | First line supplies the receiving roster user's SCRAM password for startup catch-up. POSIX requires an owner-only file. |
-| `--replication-peer-ca-file` | system trust store | File with CA certificates for the source's TLS certificate. Used by startup catch-up. |
+| `--replication-catch-up-timeout-ms` | 30000 | Deadline per transfer in milliseconds, from 1 to 3600000. Covers connection setup, login, fragments and final snapshot confirmation. |
+| `--replication-catch-up-interval-ms` | unset | Repeat [catch-up while serving reads](reference/server/replication-group.md#keep-a-running-member-caught-up) after each interval of 1 to 3600000 milliseconds. Requires the source, term and password file. A failed round keeps the current cut in service and retries after a longer pause. |
+| `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password for catch-up or elections. POSIX requires an owner-only file. |
+| `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. |
 | `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
 
-Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. The server validates TLS before publishing or recovering membership. Managed members serve reads with writes and elections fenced even when the bootstrap flags are omitted. [Bootstrap a group](reference/server/replication-group.md)
+Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only`, multiple-process access, or WAL archiving. The server validates TLS before publishing or recovering membership. Without `--replication-elections on`, managed members serve reads with writes and elections fenced. [Bootstrap a group](reference/server/replication-group.md)
 
 ## TLS
 
@@ -272,12 +274,12 @@ With `--auth scram` the directory must already have users, because `--read-only`
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Transaction lifetime from BEGIN, also for BEGIN READ ONLY. Expiry ends it with CONFLICT and releases its private bytes and the earlier chunk states kept for it. |
+| `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Lifetime from BEGIN or BEGIN READ ONLY. Expiry releases private state and retained history. COMMIT after expiry returns `CONFLICT reason=duration` even before the first snapshot. |
 | `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS or AGGREGATE, including empty cells and cells visited by a page. |
 | `--max-area-response-bytes` | `67108864` | Byte limit for GET AREA, every GET BLOCKS form, AGGREGATE and RETURNING rows, including framing. GET BLOCK and SCAN CHUNKS have separate fixed limits. |
 | `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction. |
 | `--txn-max-read-chunks` | `8192` | Distinct table and chunk-coordinate pairs read by one transaction. BEGIN READ ONLY keeps no read set and has no such limit. |
-| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state, block observations and edits, and block commit staging for one transaction. |
+| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state (including retained value buffers and offsets), block observations and edits, and block commit staging for one transaction. |
 | `--txn-total-bytes` | `268435456` | The same memory across transactions. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
 | `--txn-history-bytes` | `67108864` | Earlier chunk states retained per table for open snapshots, also of BEGIN READ ONLY; overflow cancels oldest transactions. `chunkdb_txn_history_bytes` reports the retained bytes. |
 | `--txn-history-total-bytes` | `0` | Earlier chunk states retained across all tables; `0` sets no limit beyond `--txn-history-bytes`. |

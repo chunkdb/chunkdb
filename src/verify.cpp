@@ -39,6 +39,7 @@
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
+#include "replication_snapshot.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -1343,6 +1344,19 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     const auto replication_inventory_path = data_dir / chunkdb::kReplicationInventoryName;
     const auto replication_apply_path = data_dir / chunkdb::kReplicationApplyName;
     const auto replication_applied_path = data_dir / chunkdb::kReplicationAppliedName;
+    const auto install = data_dir / chunkdb::kReplicationInstallName;
+    if (Present(install)) {
+        ++counters->checked;
+        try {
+            if (!manifest) throw std::runtime_error("snapshot install has no valid data-directory manifest");
+            chunkdb::VerifyReplicationInstall(data_dir, *manifest);
+            Report(counters, false, "replication_install_pending", install,
+                "managed server startup must finish the guarded snapshot installation");
+        } catch (const std::exception& error) {
+            Report(counters, true, "replication_install_invalid", install, error.what());
+        }
+        return;
+    }
     if ((manifest && manifest->replication_log_required) || Present(replication_log_path) ||
             Present(replication_inventory_path) || Present(replication_apply_path) || Present(replication_applied_path)) {
         ++counters->checked;
@@ -1743,10 +1757,11 @@ chunkdb::RevisionSurvey chunkdb::SurveyRevisions(const std::filesystem::path& da
 
 chunkdb::VerifyCounters chunkdb::VerifyTableDirectory(
     const std::filesystem::path& table_dir,
-    std::ostream& out) {
+    std::ostream& out, std::uint64_t* highest_revision) {
     ::VerifyCounters counters;
     counters.out = &out;
     VerifyTable(table_dir, &counters, {}, TableVerifyContext::kDetached);
+    if (highest_revision) *highest_revision = counters.highest_revision;
     return counters;
 }
 
