@@ -96,7 +96,9 @@ struct Args {
     // Report-only: process, machine and engine counters of each measured
     // window (except takeover) and the spawned server's close time.
     bool system_stats = false;
-    bool shared_durability_log_for_new_tables = false;
+    // An explicit spawn-mode override of the catalog's WAL path default.
+    std::optional<bool> shared_durability_log_for_new_tables{};
+    std::optional<std::uint64_t> shared_durability_segment_bytes{};
     bool wal_durability_timing = false;
     // Report-only: process, client and watch CPU time of each timed run.
     bool report_cpu = false;

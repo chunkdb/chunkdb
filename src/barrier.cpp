@@ -885,7 +885,7 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
     if (hook && !barrier_lock.try_lock()) (*hook)(BarrierTestPoint::kLockContended);
     if (!barrier_lock.owns_lock()) barrier_lock.lock();
 #else
-    std::lock_guard barrier_lock(wal_barrier_mutex_);
+    std::unique_lock barrier_lock(wal_barrier_mutex_);
 #endif
     ThrowIfDurabilityPoisoned();
 
@@ -908,7 +908,7 @@ std::optional<std::uint64_t> ChunkStore::RunWalBarrier(WalBarrierMode mode, bool
             // Rotation fences itself once the successor can be visible.
             // Leave preparation outside the live WAL's durability domain.
             const ScopedDurabilitySync rotation_sync(nullptr);
-            if (shared_durability_log_->BeginReclamation(under_pressure)) {
+            if (shared_durability_log_->BeginReclamation(under_pressure, barrier_lock)) {
                 // The sealed segment can contain no newer revision. Wait for
                 // every lower producer before draining: a writer can have
                 // staged a native frame, but submitted to the successor or

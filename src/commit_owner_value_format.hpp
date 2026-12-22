@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -176,6 +177,70 @@ struct CommitOwnerEdge {
     CommitOwnerEdgeSource source;
     friend bool operator==(const CommitOwnerEdge&, const CommitOwnerEdge&) = default;
 };
+
+struct CommitOwnerHistoryEpoch {
+    CommitGroupId epoch{};
+    std::uint64_t manifest_bytes = 0U;
+    crypto::Sha256Digest manifest_sha256{};
+};
+struct CommitOwnerRecoveryInventory {
+    CommitOwnerScope scope{};
+    std::uint64_t generation = 1U;
+    std::vector<CommitOwnerHistoryEpoch> history{};
+    std::vector<CommitOwnerObjectRef> transitions{};
+};
+struct CommitOwnerReplacementParticipant {
+    CommitGroupId group{};
+    crypto::Sha256Digest decision_sha256{};
+    std::uint64_t ordinal = 0U;
+    CommitOwnerCoverageKey coverage{};
+    CommitOwnerObjectRef before{}, after{};
+};
+struct CommitOwnerReplacementPlan {
+    CommitOwnerScope scope{};
+    std::uint64_t generation = 1U;  // the intervening PENDING generation
+    CommitOwnerObjectRef previous{}, final{};
+    std::vector<CommitOwnerReplacementParticipant> participants{};
+};
+struct CommitOwnerRestoreProvenance {
+    CommitOwnerScope scope{};
+    std::uint64_t generation = 1U;
+    std::uint64_t backup_bytes = 0U;
+    crypto::Sha256Digest backup_sha256{};
+    CommitGroupId source_directory{}, source_group{}, destination_group{};
+    CommitOwnerSealSource source_seal{};
+    crypto::Sha256Digest destination_decision_sha256{};
+    std::uint64_t source_txn = 0U, destination_txn = 0U;
+    CommitOwnerObjectRef witnesses{};
+};
+
+inline constexpr auto kOmittedRestoreOrdinal = std::numeric_limits<std::uint64_t>::max();
+struct CommitOwnerRestoreWitness {
+    std::uint64_t destination_ordinal = kOmittedRestoreOrdinal;
+    std::uint64_t manifest_bytes = 0U;
+    crypto::Sha256Digest manifest_sha256{};
+    CommitOwnerObjectRef coverage{};
+};
+struct CommitOwnerRestoreWitnessPage {
+    CommitOwnerScope scope{};
+    std::uint64_t generation = 1U;
+    std::uint64_t first_source_ordinal = 0U;
+    CommitOwnerObjectRef next{};
+    std::vector<CommitOwnerRestoreWitness> witnesses{};
+};
+
+[[nodiscard]] std::vector<std::uint8_t> SerializeCommitOwnerRecoveryInventory(const CommitOwnerRecoveryInventory& value);
+[[nodiscard]] CommitOwnerRecoveryInventory ParseCommitOwnerRecoveryInventory(std::span<const std::uint8_t> bytes,
+    const CommitOwnerScope& scope, std::uint64_t selecting_generation);
+[[nodiscard]] std::vector<std::uint8_t> SerializeCommitOwnerReplacementPlan(const CommitOwnerReplacementPlan& value);
+[[nodiscard]] CommitOwnerReplacementPlan ParseCommitOwnerReplacementPlan(std::span<const std::uint8_t> bytes,
+    const CommitOwnerScope& scope, std::uint64_t selecting_generation);
+[[nodiscard]] std::vector<std::uint8_t> SerializeCommitOwnerRestoreProvenance(const CommitOwnerRestoreProvenance& value);
+[[nodiscard]] CommitOwnerRestoreProvenance ParseCommitOwnerRestoreProvenance(std::span<const std::uint8_t> bytes,
+    const CommitOwnerScope& scope, std::uint64_t selecting_generation);
+[[nodiscard]] std::vector<std::uint8_t> SerializeCommitOwnerRestoreWitnessPage(const CommitOwnerRestoreWitnessPage& value);
+[[nodiscard]] CommitOwnerRestoreWitnessPage ParseCommitOwnerRestoreWitnessPage(std::span<const std::uint8_t> bytes,
+    const CommitOwnerScope& scope, std::uint64_t selecting_generation);
 
 struct CommitCounterRecord {
     CommitOwnerScope scope;

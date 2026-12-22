@@ -24,10 +24,13 @@ struct Engine {
     std::shared_ptr<UserRegistry> users;
     std::unique_ptr<CommandEngine> engine;
     SessionState session;
-    Engine(const std::filesystem::path& root, bool auth = false) {
-        catalog = std::make_shared<TableCatalog>(Config(root));
+    Engine(const std::filesystem::path& root, bool auth = false, bool shared_log = true) {
+        auto catalog_config = Config(root);
+        catalog_config.shared_durability_log_for_new_tables = shared_log;
+        catalog = std::make_shared<TableCatalog>(catalog_config);
         EngineConfig config;
         config.require_auth = auth;
+        config.txn_max_duration = txn_test::kTxnDuration;
         if (auth) config.users = users = test::MakeUsers(root, "admin", "admin-password");
         engine = std::make_unique<CommandEngine>(config, catalog);
         const auto hello = auth ? test::LoginOnEngine(*engine, session, "admin", "admin-password") : Run("HELLO 3");

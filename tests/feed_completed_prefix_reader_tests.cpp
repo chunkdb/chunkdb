@@ -11,6 +11,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/crc32.hpp"
 #include "archive_base_format.hpp"
+#include "feature_flags.hpp"
 #include "feed_archive.hpp"
 #include "feed_prefix.hpp"
 #include "feed_protocol.hpp"
@@ -850,9 +851,10 @@ void RecoveryTrimKeepsCapturedPrefix(const std::string& executable) {
         assert(!after_write.Next());
     }
 }
-void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, bool header) {
+void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, bool header, bool shared_log = false) {
     test::ScopedTempDir directory("chunkdb-completed-feed-crash-tail");
-    const auto config = CrashConfig(directory.path(), mode);
+    auto config = CrashConfig(directory.path(), mode);
+    config.shared_durability_log_for_new_tables = shared_log;
     FeedPosition start;
     {
         TableCatalog catalog(config);
@@ -868,13 +870,17 @@ void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, 
     const auto status = std::system(command.c_str());
     assert(WIFEXITED(status) && WEXITSTATUS(status) == kCrashExit);
 #endif
+    const Geometry geometry{{2U, 2U, 4U, 4U, 32U}};
+    const auto wal_path = ChunkWalPath(directory.path() / "tables" / "default", geometry, {});
+    const auto damaged = LoadFile(wal_path);
     TableCatalog catalog(config);
     auto table = catalog.Find("default");
     assert(table->ListFeedSlots().size() == 1U && table->ListFeedSlots()[0].position == start);
-    const auto wal_path = ChunkWalPath(directory.path() / "tables" / "default", Geometry{{2U, 2U, 4U, 4U, 32U}}, {});
-    const auto torn = LoadFile(wal_path);
+    const auto reopened_wal = LoadFile(wal_path);
     const auto catch_up = [&](const std::vector<std::pair<std::uint64_t, std::uint8_t>>& revisions) {
-        auto watch = SlotWatch::Create(table, "consumer", {}); watch->Activate();
+        FeedOptions options;
+        options.progress_interval = std::chrono::hours(1);
+        auto watch = SlotWatch::Create(table, "consumer", options); watch->Activate();
         for (const auto& [revision, value] : revisions) {
             watch->WorkStep();
             auto output = watch->Take(SIZE_MAX);
@@ -892,22 +898,38 @@ void RestartWriteAndCatchUp(const std::string& executable, DurabilityMode mode, 
             watch->Sent(revision); watch->Consumed(output->bytes->size());
         }
         watch->WorkStep();
-        assert(!watch->Take(SIZE_MAX)); // Torn mutation is never delivered.
+        assert(!watch->Take(SIZE_MAX)); // Every recoverable change was delivered exactly once.
         watch->Cancel(); watch->WorkStep();
     };
-    // Catch-up before any chunk load/write must ignore the crash tail on a cold chunk.
-    const auto recovered = ReadLe64(torn, kWalHeaderSize + 4U);
-    catch_up({{recovered, 11U}});
-    assert(LoadFile(wal_path) == torn);
+    std::vector<std::pair<std::uint64_t, std::uint8_t>> revisions{{ReadLe64(reopened_wal, kWalHeaderSize + 4U), 11U}};
+    {
+        auto lease = table->Acquire();
+        const auto features = lease->store().features();
+        assert(((features.incompat & kFeatureSharedDurabilityLog) != 0U) == shared_log);
+        if (shared_log) {
+            // The child damaged the native WAL after acknowledging both writes.
+            // Shared redo restores the second frame before cold catch-up opens it.
+            assert(reopened_wal.size() == damaged.size() && reopened_wal != damaged);
+            std::ifstream wal(wal_path, std::ios::binary);
+            const auto info = InspectWalStream(wal, reopened_wal.size(), geometry, {}, start.epoch, features);
+            assert(info.first == revisions.front().first && info.last > info.first);
+            revisions.emplace_back(info.last, 22U);
+        }
+    }
+    // Native recovery has no second copy of the damaged tail. Catch-up
+    // checks the recoverable prefix even before the first chunk load/write.
+    catch_up(revisions);
+    assert(LoadFile(wal_path) == reopened_wal);
     std::uint64_t next;
     {
         auto lease = table->Acquire();
-        assert(txn_test::CounterOf(lease->store().ReadChunkState(0, 0)) == 11U);
+        assert(txn_test::CounterOf(lease->store().ReadChunkState(0, 0)) == revisions.back().second);
         lease->store().SetBlockBits(0, 0, feed_test::Bits(33U));
         next = lease->store().GetChunkVersion(0, 0);
     }
     FeedSlotTestAccess::Sync(*table);
-    catch_up({{recovered, 11U}, {next, 33U}});
+    revisions.emplace_back(next, 33U);
+    catch_up(revisions);
     assert(table->ListFeedSlots().size() == 1U && !table->ListFeedSlots()[0].lost);
 }
 } // namespace
@@ -940,11 +962,14 @@ int main(int argc, char** argv) {
     IndexPublicationAndWatermark(); IndexTransactionRollback(); IndexRetireAndNewSegment();
     ColdSeedStreamsMeasuredWal(); IndexSeedAndVariableHeaders();
     IndexSeedCrashTails(); IndexSeedDamageFailsClosed(); IndexSeedUsesImageState();
-    for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal}) for (const bool header : {false, true})
-        RestartWriteAndCatchUp(std::filesystem::absolute(argv[0]).string(), mode, header);
     const auto executable = std::filesystem::absolute(argv[0]).string();
+    for (const bool header : {false, true}) {
+        RestartWriteAndCatchUp(executable, DurabilityMode::kRelaxed, header);
+        RestartWriteAndCatchUp(executable, DurabilityMode::kFsyncWal, header);
+        RestartWriteAndCatchUp(executable, DurabilityMode::kFsyncWal, header, /*shared_log=*/true);
+    }
     OpenAndColdCatchUp(executable, false); OpenAndColdCatchUp(executable, true);
     LoadWinsCatchUp(executable, false); LoadWinsCatchUp(executable, true);
     SeedRetirementAndDirectoryRace(); RecoveryTrimKeepsCapturedPrefix(executable);
-    std::cout << "13 completed-prefix reader + 8 index groups + 4 crash recovery scenarios + 6 lazy index groups passed\n";
+    std::cout << "13 completed-prefix reader + 8 index groups + 6 crash recovery scenarios + 6 lazy index groups passed\n";
 }
