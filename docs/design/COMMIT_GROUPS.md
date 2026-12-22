@@ -1,7 +1,7 @@
 # Commit groups
 
 This planned contract covers [#136](https://github.com/chunkdb/chunkdb/issues/136) and builds on the [chunk model](CHUNK_MODEL.md).
-Grouped writes are not active in this build: the `commit_groups` feature is registered and new directories and tables carry it, but every owner stays INACTIVE and no write path creates a group; the current guarantees are in [Durability](../DURABILITY_CONTRACT.md).
+Cross-table COMMIT uses the [synced transaction slot](../storage-format/transaction-intents.md#cross-table-decisions) with a checked counter, group decision and GROUP WAL frames. The remaining design below describes a retained journal, including relaxed groups and standalone stores. Its owner stays INACTIVE. See [Durability](../DURABILITY_CONTRACT.md) for current guarantees.
 The pure checked encodings are specified in [Commit group records](COMMIT_GROUP_FORMAT.md).
 Recovery, checkpoint and restore ownership are specified in [Group recovery](COMMIT_GROUP_RECOVERY.md).
 The inactive owner bootstrap and handover check of this build are described in [Group coordinator](COMMIT_GROUP_COORDINATOR.md).

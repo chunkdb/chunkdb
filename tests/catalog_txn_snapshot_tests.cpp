@@ -466,7 +466,7 @@ void CohortsDuringBackgroundCheckpointFiles() {
     assert(engine.Execute(session, "GET BLOCK 0 0 FROM t\r\n").find(replaced) != std::string::npos);
 }
 
-void DdlWaitsForCrossTableCommit(std::string_view ddl) {
+void DdlWaitsForCrossTableCommit(std::string_view ddl, bool writes_both) {
     test::ScopedTempDir directory("chunkdb-catalog-cross-table-commit");
     auto catalog = std::make_shared<TableCatalog>(Config(directory.path()));
     CommandEngine engine(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog);
@@ -481,6 +481,7 @@ void DdlWaitsForCrossTableCommit(std::string_view ddl) {
     assert(run(transaction, "BEGIN") == "+OK\r\n");
     assert(run(transaction, "GET BLOCK 0 0 FROM dependency") == "_\r\n");
     assert(run(transaction, "SET BLOCK 0 0 IN writer n = 1") == "_\r\n");
+    if (writes_both) assert(run(transaction, "SET BLOCK 0 0 IN dependency n = 2") == "_\r\n");
     const auto dependency = catalog->Require("dependency");
     const auto writer_table = catalog->Require("writer");
     const auto writer_lease = writer_table->Acquire();
@@ -499,7 +500,7 @@ void DdlWaitsForCrossTableCommit(std::string_view ddl) {
     assert(CatalogTxnTestAccess::ActiveLeases(*dependency) == 1U);
     assert(change.wait_for(0s) == std::future_status::timeout);
     writer.ResumeTxnForTests(point);
-    assert(commit.get().starts_with(":"));
+    assert(commit.get().starts_with(writes_both ? "%2\r\n" : ":"));
     assert(change.get() == "+OK\r\n");
     assert(run(admin, "GET BLOCK 0 0 FROM writer") == "*1\r\n:1\r\n");
 }
@@ -562,7 +563,9 @@ int main() {
     CohortCancellationAfterAdmission(true);
     CohortCancellationAfterAdmission(false);
     CohortsDuringBackgroundCheckpointFiles();
-    DdlWaitsForCrossTableCommit("DROP TABLE dependency");
-    DdlWaitsForCrossTableCommit("SWAP TABLES dependency, spare");
-    DdlWaitsForCrossTableCommit("ALTER TABLE dependency RENAME TO moved");
+    for (const bool writes_both : {false, true}) {
+        DdlWaitsForCrossTableCommit("DROP TABLE dependency", writes_both);
+        DdlWaitsForCrossTableCommit("SWAP TABLES dependency, spare", writes_both);
+        DdlWaitsForCrossTableCommit("ALTER TABLE dependency RENAME TO moved", writes_both);
+    }
 }

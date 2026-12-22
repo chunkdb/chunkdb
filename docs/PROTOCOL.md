@@ -12,14 +12,14 @@ In relaxed mode, a successful write reply can arrive before the server's backgro
 
 For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, PING and bounded fetches of retained committed directory log entries. The startup receiver uses those fetches to check the source's committed term and prove continuity from its local applied position. The [directory log and its snapshot base](storage-format/replication-membership.md#managed-directory-log), sealed genesis inventory and catalog replay belong to local storage.
 
-Commit-group owners remain INACTIVE. [RECOVER TABLE](reference/tables/recovery.md) continues to refuse unresolved GROUP WAL frames. Checked observation and restore witnesses belong to internal recovery and add no protocol capabilities or replies.
+Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-table revisions. SHOW STATUS includes the latest committed group ID. A pending group requires writer restart for [recovery](reference/tables/recovery.md).
 
 ## Contents
 
 - <a name="transport-and-greeting"></a>[Transport and greeting](protocol/transport-and-greeting.md)
 - [HELLO capabilities](protocol/hello-features.md)
 - [Statement and reply deadlines](protocol/deadlines.md)
-- [Transaction protocol and write-table limit](protocol/transactions.md) · [RECOVER TABLE](reference/tables/recovery.md)
+- [Transaction protocol and commit results](protocol/transactions.md) · [RECOVER TABLE](reference/tables/recovery.md)
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)

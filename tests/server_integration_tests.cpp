@@ -7493,6 +7493,21 @@ void TestReadRelatedChunksAtOneCut() {
     assert(run(reader, "COMMIT") == "_\r\n");
     assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:20\r\n");
     assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:2\r\n");
+
+    assert(run(reader, "BEGIN READ ONLY") == "+OK\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:20\r\n");
+    assert(run(terrain_writer, "BEGIN") == "+OK\r\n");
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN terrain height = 30") == "_\r\n");
+    assert(run(terrain_writer, "SET BLOCK 4 -4 IN entities units = 3") == "_\r\n");
+    const auto committed = run(terrain_writer, "COMMIT");
+    assert(committed.starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n$8\r\nversions\r\n%2\r\n"));
+    assert(committed.find("$7\r\nterrain\r\n:") != std::string::npos);
+    assert(committed.find("$8\r\nentities\r\n:") != std::string::npos);
+    assert(run(entities_writer, "SHOW STATUS").find("$3\r\ntxn\r\n:1\r\n") != std::string::npos);
+    assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:2\r\n");
+    assert(run(reader, "COMMIT") == "_\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM terrain") == "*1\r\n:30\r\n");
+    assert(run(reader, "GET BLOCK 4 -4 FROM entities") == "*1\r\n:3\r\n");
 }
 
 // A transaction past --txn-max-duration-ms whose client sends nothing does

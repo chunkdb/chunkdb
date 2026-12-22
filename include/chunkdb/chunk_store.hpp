@@ -53,6 +53,9 @@ class ChangeFeed;
 class SnapshotGenerationMapping;
 class ChunkCoordinateIndex;
 struct WriteMetadata;
+struct TxnGroupTable;
+class TxnGroupJournal;
+struct PreparedTableIndexes;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
 struct VersionClockWaitTestHook;
@@ -2157,6 +2160,8 @@ class ChunkStore {
     decltype(auto) WithSecondaryIndexMutation(Mutation&& mutation, bool writes = true);
     [[nodiscard]] bool SecondaryIndexRecoveryRequired() const noexcept;
     void RequireSecondaryIndexWrite(TableSecondaryIndexes& owner, std::size_t reserved_bytes);
+    template <typename Visit>
+    void PrepareSecondaryIndexes(std::uint64_t revision, Visit&& visit, PreparedTableIndexes& result);
     template <bool Indexed, typename Visit, typename Commit>
     IndexCheckpoint CommitWithSecondaryIndexes(std::uint64_t revision, Visit&& visit, Commit&& commit);
     // Catalog health is read without a lease, while index DDL can install
@@ -2291,6 +2296,13 @@ class ChunkStore {
         std::uint64_t commit_time_ms = 0U;
     };
     friend class CommandEngine;
+    struct TxnStage;
+    void ValidateTxnWrites(std::vector<TxnChunkWrite>& writes) const;
+    void PrepareTxnStage(TxnStage& plan, std::vector<TxnChunkWrite>& writes,
+        const ReplicatedIdentity* replicated, const TxnBlockDeltas* deltas,
+        TxnBlockMemoryResource* block_memory, const WriteMetadata* metadata_for_wal);
+    void PublishTxnStage(TxnStage& plan, TxnBlockMemoryResource* block_memory) noexcept;
+    static std::string CommitTransactionGroup(TxnGroupJournal& journal, std::vector<TxnGroupTable> tables);
     void RequireRegisteredTxnSnapshot(const TxnSnapshot& snapshot) const;
     [[nodiscard]] ChunkState ReadChunkStateAt(const TxnSnapshot& snapshot, const ChunkCoord& chunk_coord,
         const detail::ChunkStoragePolicyPtr& policy);

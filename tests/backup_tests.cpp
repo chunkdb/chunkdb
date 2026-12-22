@@ -809,7 +809,7 @@ void CancelMultiTableCapture() {
     assert(catalog.BackupTo(root / "next", {}).tables.size() == 2U);
 }
 
-void CommitDuringBackup(BackupTestHook::Point point) {
+void CommitDuringBackup(BackupTestHook::Point point, bool writes_both = false) {
     ScopedTempDir temp("chunkdb-backup-commit");
     const auto root = std::filesystem::canonical(temp.path());
     auto catalog = std::make_shared<TableCatalog>(Config(root / "source"));
@@ -822,6 +822,7 @@ void CommitDuringBackup(BackupTestHook::Point point) {
     assert(run("BEGIN") == "+OK\r\n");
     assert(run("GET BLOCK 0 0 FROM src") == "_\r\n");
     assert(run("SET BLOCK 0 0 IN dst n = 1") == "_\r\n");
+    if (writes_both) assert(run("SET BLOCK 0 0 IN src n = 2") == "_\r\n");
     Pause paused(point);
     catalog->SetBackupHookForTests(&paused);
     auto backup = std::async(std::launch::async, [&] { return catalog->BackupTo(root / "backup", {}); });
@@ -831,13 +832,26 @@ void CommitDuringBackup(BackupTestHook::Point point) {
     paused.Release();
     assert(committed_while_paused);
     const auto reply = commit.get();
-    assert(reply.starts_with(':'));
-    const auto committed = std::stoull(reply.substr(1U));
     const auto result = backup.get();
     assert(result.tables.size() == 2U && result.tables[0].name == "dst");
-    if (point == BackupTestHook::Point::kBeforeStagingCreate) assert(result.tables[0].revision == committed);
-    else assert(result.tables[0].revision < committed);
     catalog->SetBackupHookForTests(nullptr);
+    const bool included = point == BackupTestHook::Point::kBeforeStagingCreate;
+    if (writes_both) {
+        assert(reply.starts_with("%2\r\n"));
+        assert(run("GET BLOCK 0 0 FROM src") == "*1\r\n:2\r\n");
+        RestoreBackup(root / "backup", root / "restored");
+        TableCatalog restored(Config(root / "restored"));
+        for (const auto& name : {"src", "dst"}) {
+            const auto row = restored.Require(name)->Acquire()->store().GetBlock(0, 0);
+            assert(row.has_value() == included);
+            if (row) assert(std::get<std::uint64_t>((*row)[0]) == (std::string_view(name) == "src" ? 2U : 1U));
+        }
+    } else {
+        assert(reply.starts_with(':'));
+        const auto committed = std::stoull(reply.substr(1U));
+        if (included) assert(result.tables[0].revision == committed);
+        else assert(result.tables[0].revision < committed);
+    }
     assert(run("GET BLOCK 0 0 FROM dst") == "*1\r\n:1\r\n");
 }
 
@@ -1822,6 +1836,8 @@ int main(int argc, char** argv) {
     CommitDuringBackup(BackupTestHook::Point::kBeforeStagingCreate);
     CommitDuringBackup(BackupTestHook::Point::kAfterCut);
     CommitDuringBackup(BackupTestHook::Point::kBeforeCopy);
+    CommitDuringBackup(BackupTestHook::Point::kBeforeStagingCreate, true);
+    CommitDuringBackup(BackupTestHook::Point::kAfterCut, true);
     CommitWhileDdlWaitsForBackup(false);
     CommitWhileDdlWaitsForBackup(true);
     for (const auto mode : {DurabilityMode::kRelaxed, DurabilityMode::kFsyncWal, DurabilityMode::kFsyncCheckpoint})

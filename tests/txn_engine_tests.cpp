@@ -22,6 +22,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "login_helpers.hpp"
 #include "txn_test_utils.hpp"
+#include "../src/feed_slots.hpp"
 #include "../src/sectioned_chunk_form.hpp"
 #include "../src/statement_control.hpp"
 
@@ -933,20 +934,166 @@ void TestCrossTableCommit() {
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(2));
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
     ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 9"), "_\r\n");
-    for (const char* statement : {"SET BLOCK 0 0 IN other n = 3", "DELETE BLOCK 0 0 FROM other",
-            "SET BLOCK 0 0 IN other n = n + 1 RETURNING n", "SET CHUNK 0 0 IN other META m = 1"}) {
-        ExpectError(f.Run(f.a, statement), "INVALID_ARGUMENT a transaction can write to at most one table");
-    }
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN other n = n + 1"), "_\r\n");
     ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM t"), Value(9));
-    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(7));
-    assert(Contains(f.Run(f.a, "AGGREGATE CHUNK 0 0 FROM other SUM(n)"), "$6\r\nsum(n)\r\n:7\r\n"));
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM other"), Value(8));
+    assert(Contains(f.Run(f.a, "AGGREGATE CHUNK 0 0 FROM other SUM(n)"), "$6\r\nsum(n)\r\n:8\r\n"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(7));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(2));
     (void)VersionOf(f.Run(f.b, "SET BLOCK 4 0 IN other n = 8"));
     ExpectReply(f.Run(f.b, "DROP TABLE spare"), "+OK\r\n");
-    const auto version = VersionOf(f.Run(f.a, "COMMIT"));
-    assert(ChunkVersionOf(f.Run(f.b, "GET CHUNK 0 0 FROM t")) == version);
+    const auto result = f.Run(f.a, "COMMIT");
+    assert(result.starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n$8\r\nversions\r\n%2\r\n"));
+    assert(Contains(result, "$1\r\nt\r\n:" + std::to_string(ChunkVersionOf(f.Run(f.b, "GET CHUNK 0 0 FROM t"))) + "\r\n"));
+    assert(Contains(result, "$5\r\nother\r\n:" + std::to_string(ChunkVersionOf(f.Run(f.b, "GET CHUNK 0 0 FROM other"))) + "\r\n"));
+    assert(Contains(f.Run(f.b, "SHOW STATUS"), "$3\r\ntxn\r\n:1\r\n"));
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(9));
-    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(7));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(8));
     assert(f.RegisteredSnapshots() == 0 && f.RegisteredSnapshots("other") == 0);
+}
+
+void TestGroupReadDependency() {
+    Fixture f;
+    ExpectReply(f.Run(f.b, "CREATE TABLE source (n u8) CHUNK 1 x 1"), "+OK\r\n");
+    const auto stage = [&] {
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "PING"), "+PONG\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 4 0 IN t n = 2"), "_\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN other n = 3"), "_\r\n");
+        ExpectReply(f.Run(f.a, "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n=1)"), "_\r\n");
+    };
+    stage();
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN source n = 7"));
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM source"), "_\r\n");
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 4 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), "_\r\n");
+
+    stage();
+    ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM source"), Value(7));
+    const auto result = f.Run(f.a, "COMMIT");
+    assert(result.starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n$8\r\nversions\r\n%2\r\n"));
+    assert(!Contains(result, "source"));
+    const auto first = ChunkVersionOf(f.Run(f.b, "GET CHUNK 0 0 FROM t"));
+    assert(first == ChunkVersionOf(f.Run(f.b, "GET CHUNK 1 0 FROM t")));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(3));
+}
+
+void TestGroupConflictsAndRollback() {
+    Fixture f;
+    ExpectReply(f.Run(f.b, "CREATE INDEX by_n ON t (n)"), "+OK\r\n");
+    ExpectReply(f.Run(f.b, "CREATE INDEX by_n ON other (n)"), "+OK\r\n");
+    const auto stage = [&] {
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN other n = 2"), "_\r\n");
+    };
+    stage();
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 0 0 IN other n = 3"));
+    ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=chunk_changed");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(3));
+    stage();
+    {
+        chunkdb::txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_TXN_APPEND_FAIL_AT", "1");
+        ExpectError(f.Run(f.a, "COMMIT"), "INTERNAL");
+    }
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), "_\r\n");
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(3));
+    stage();
+    (void)VersionOf(f.Run(f.b, "SET BLOCK 1 0 IN other n = 4"));
+    assert(Contains(f.Run(f.a, "COMMIT"), "$3\r\ntxn\r\n:2\r\n"));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(1));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(2));
+    ExpectReply(f.Run(f.b, "GET BLOCK 1 0 FROM other"), Value(4));
+    assert(f.Run(f.b, "GET BLOCKS FROM t WHERE n = 1").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    assert(f.Run(f.b, "GET BLOCKS FROM other WHERE n = 2").starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+
+    stage();
+    ExpectReply(f.Run(f.a, "COMMIT"), "_\r\n");
+    ExpectReply(f.Run(f.a, "BEGIN TAG $1", {std::string("audit")}), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1 PUBLISH 'audit' 'update'"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN other n = 2"), "_\r\n");
+    const auto published = f.Run(f.a, "COMMIT");
+    assert(Contains(published, "$3\r\ntxn\r\n:3\r\n"));
+    assert(Contains(published, "$1\r\nt\r\n:"));
+    assert(Contains(published, "$5\r\nother\r\n_\r\n"));
+}
+
+// Staged writes hold nothing against DDL: a catalog change on any used table
+// goes first, and COMMIT applies no part of the group.
+void TestStagedGroupDdl() {
+    struct Case { const char* statement; const char* survivor; };
+    for (const auto& item : {Case{"DROP TABLE other", "t"}, Case{"SWAP TABLES spare, other", "t"},
+             Case{"ALTER TABLE t RENAME TO moved", "other"}, Case{"DROP TABLE dependency", "t"}}) {
+        Fixture f;
+        ExpectReply(f.Run(f.b, "CREATE TABLE spare (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        ExpectReply(f.Run(f.b, "CREATE TABLE dependency (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+        ExpectReply(f.Run(f.a, "GET BLOCK 0 0 FROM dependency"), "_\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+        ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN other n = 2"), "_\r\n");
+        ExpectReply(f.Run(f.b, item.statement), "+OK\r\n");
+        ExpectError(f.Run(f.a, "COMMIT"), "CONFLICT reason=table_changed");
+        ExpectReply(f.Run(f.b, std::string("GET BLOCK 0 0 FROM ") + item.survivor), "_\r\n");
+        assert(!Contains(f.Run(f.b, "SHOW STATUS"), "$3\r\ntxn\r\n"));
+    }
+    Fixture f({}, chunkdb::QueryLimits{.txn_max_written_chunks = 1U});
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    ExpectError(f.Run(f.a, "SET BLOCK 0 0 IN other n = 2"), "INVALID_ARGUMENT a transaction writes at most 1 chunks");
+    (void)VersionOf(f.Run(f.a, "COMMIT"));
+}
+
+// The hook runs after every GROUP frame is in its WAL and before the decision
+// is published. A feed reader that has not seen the new chunk and a read-only
+// catalog must both start beside this commit.
+void TestReadersInGroupWindow() {
+    Fixture f;
+    ExpectReply(f.Run(f.b, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    const auto table = f.catalog->Require("t");
+    const auto position = chunkdb::FeedSlotTestAccess::GetStatus(*table, "s").position;
+    ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN t n = 1"), "_\r\n");
+    ExpectReply(f.Run(f.a, "SET BLOCK 0 0 IN other n = 2"), "_\r\n");
+    bool observed = false;
+    bool entered = false;
+    {
+        chunkdb::ScopedDecisionHook window([&] {
+            (void)chunkdb::FeedSlotTestAccess::CompletedPrefix(*table, "s", position);
+            chunkdb::CatalogConfig config;
+            config.data_dir = f.catalog->data_dir();
+            config.access_mode = chunkdb::AccessMode::kReadOnly;
+            const chunkdb::TableCatalog reader(config);
+            observed = reader.TableCount() == 2U;
+        }, entered);
+        assert(f.Run(f.a, "COMMIT").starts_with("%2\r\n"));
+    }
+    assert(observed && entered);
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(1));
+    ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM other"), Value(2));
+}
+
+void TestGroupArchiveRefusal() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-txn-group-archive");
+    chunkdb::CatalogConfig config;
+    config.data_dir = dir.path() / "data";
+    config.wal_archive.directory = dir.path() / "archive";
+    config.wal_archive.interval = std::chrono::hours(24);
+    const auto catalog = std::make_shared<chunkdb::TableCatalog>(config);
+    CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    const auto run = [&](const std::string& line) { return engine.Execute(session, line + "\r\n"); };
+    assert(run("HELLO 3").starts_with("%"));
+    ExpectReply(run("CREATE TABLE a (n u8) CHUNK 1 x 1"), "+OK\r\n");
+    ExpectReply(run("CREATE TABLE b (n u8) CHUNK 1 x 1"), "+OK\r\n");
+    ExpectReply(run("BEGIN"), "+OK\r\n");
+    ExpectReply(run("SET BLOCK 0 0 IN a n = 1"), "_\r\n");
+    ExpectReply(run("SET BLOCK 0 0 IN b n = 2"), "_\r\n");
+    ExpectError(run("COMMIT"), "INVALID_ARGUMENT reason=archive_enabled");
+    ExpectReply(run("GET BLOCK 0 0 FROM a"), "_\r\n");
+    ExpectReply(run("GET BLOCK 0 0 FROM b"), "_\r\n");
 }
 
 void TestCrossTableBlockDependencies() {
@@ -1272,6 +1419,11 @@ int main() {
     TestByteAndChunkLimits();
     TestTableChanged();
     TestCrossTableCommit();
+    TestGroupReadDependency();
+    TestGroupConflictsAndRollback();
+    TestStagedGroupDdl();
+    TestReadersInGroupWindow();
+    TestGroupArchiveRefusal();
     TestCrossTableBlockDependencies();
     TestLateReadConflicts();
     TestCrossTableReadLimit();

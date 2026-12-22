@@ -51,6 +51,8 @@ class UserRegistry;
 struct Users;
 
 class ProcessLock;
+class TxnGroupJournal;
+struct TxnGroupTable;
 class CommitOwnerDirectoryContext;
 class CommitOwnerContext;
 class SlotWatch;
@@ -634,6 +636,14 @@ struct CatalogTxnLease {
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
 // all of them.
 class TableCatalog {
+    friend class CommandEngine;
+    friend class TxnGroupJournal;
+    std::string CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining);
+    std::mutex txn_group_mutex_;
+    std::condition_variable_any txn_group_changed_;
+    bool txn_group_busy_ = false;
+    std::atomic<bool> txn_group_failed_{false};
+    std::atomic<std::uint64_t> last_txn_{0U};
     friend struct CatalogTxnTestAccess;
     friend struct ExpiryTestAccess;
   public:

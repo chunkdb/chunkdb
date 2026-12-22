@@ -170,6 +170,7 @@ add_library(chunkdb_core STATIC
     src/migrations_apply.cpp
     src/uri.cpp
     src/txn_commit.cpp
+    src/txn_group.cpp
     src/txn_block_rows.cpp
     src/txn_block_memory.cpp
     src/txn_block_deltas.cpp

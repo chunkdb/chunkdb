@@ -14,6 +14,8 @@ The server runs due relaxed checkpoints on maintenance workers by default. Use [
 
 To save a [backup stream](durability/backup-and-name-changes.md), the receiver needs the complete terminator and a validated container, then must sync the saved file and its parent directory for local durability.
 
+Cross-table COMMIT syncs all member WALs before one directory decision. Before that decision recovery discards every member. After it, recovery verifies the complete group and finishes installing it before opening tables. Missing committed data stops startup. [Transaction inputs and writes](durability/transaction-inputs.md)
+
 The internal commit-group planner distinguishes an incomplete relaxed observation from damage or loss required by certified durability. [Whole-group recovery plans](durability/transaction-inputs.md#whole-group-recovery-plans)
 
 ## Contents

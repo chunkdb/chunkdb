@@ -1,13 +1,13 @@
 # Related data
 
 chunkdb does not join tables.
-Each data query addresses one table. A transaction can read several tables at one snapshot and write one table. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
+Each data query addresses one table. A transaction can read and write several tables at one snapshot. Run these examples in order in the [CLI shell](QUICK_START.md#2-connect-the-shell).
 
 For lookups within one table, index a block column and use GET BLOCKS WHERE. Text and bytes indexes use a declared PREFIX length.
 
 ## Keep data read together in one table
 
-Put values that must change together in one table. One SET BLOCK changes `kind` and `height` together. Put values shared by the whole chunk, such as `biome`, in [chunk columns](reference/chunks/chunk-statements.md#arguments). GET CHUNK returns both kinds of columns from one chunk state.
+One SET BLOCK changes `kind` and `height` together. Put values shared by the whole chunk, such as `biome`, in [chunk columns](reference/chunks/chunk-statements.md#arguments). GET CHUNK returns both kinds of columns from one chunk state.
 
 ```cql docs-check session=main
 CREATE TABLE terrain (kind u8, height i16) CHUNK 2 x 2 CHUNK COLUMNS (biome u8 DEFAULT 0)
@@ -72,7 +72,7 @@ Each table has its own revision. If two independent writes happen on either side
 For larger regions, use [GET AREA or GET BLOCKS](reference/chunks/chunk-statements.md) on each table in the same transaction. Match rows by coordinate, since either table can omit empty chunks. AGGREGATE and read-only SCAN CHUNKS pages also use the cut.
 READ ONLY skips the transaction's chunk-count limit. Per-statement limits and the transaction's duration and history budgets still apply. [Transaction limits](TRANSACTIONS.md#limits)
 Use the pair after COMMIT succeeds. On `CONFLICT reason=snapshot_busy`, `history_limit`, `duration` or `table_changed`, discard the reads and start a new transaction. See [transaction limits and errors](reference/transactions/errors.md#errors).
-To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing writes to one table. CQL cannot atomically write both tables in one transaction.
+To write a result based on these GET CHUNK reads, use ordinary BEGIN. COMMIT checks both chunks' revisions before publishing changes. With `commit_groups`, you can [write both tables together](TRANSACTIONS.md#write-several-tables).
 
 ## Keep a derived table up to date
 

@@ -223,8 +223,13 @@ struct SessionTransaction {
     bool captured = false;
     Tables tables{};
     std::size_t read_chunks = 0;
-    // Points into tables after the first successfully staged write.
+    std::size_t written_chunks = 0;
+    // Most recent writer. A PUBLISH belongs to its own table.
     SessionTxnTable* writer = nullptr;
+    SessionTxnTable* message_table = nullptr;
+    bool multiple_writers = false;
+    void Touch(SessionTxnTable& table, bool writing = false) noexcept;
+    void SetMessage(std::optional<FeedMessage> value) noexcept;
     // Snapshot entries, private writes and sparse block state, also counted in budget->bytes.
     std::size_t bytes = 0;
     // The message a write's PUBLISH gave, which COMMIT publishes; at most

@@ -1,5 +1,17 @@
 # Conditional and transaction intents
 
+## Cross-table decisions
+
+An exclusive catalog writer serializes cross-table commits through `chunkdb.transactions` at the data directory root. On first use the writer syncs a generation-one idle slot and its marker `chunkdb.transactions.owner` (the initial CKTC record) before reserving an ID. A missing slot with a marker or a missing marker after a reservation stops startup. The slot contains a 96-byte [CKTC counter](commit-group-owner.md), the last published transaction ID as a little-endian `u64` (initially zero), a phase byte, seven zero bytes, an optional [CKGR decision](../design/COMMIT_GROUP_FORMAT.md), and a little-endian CRC32 over all preceding bytes. The directory and counter owner must match the catalog scope. Counter generation and exclusive ceiling advance together. A reservation can survive an abort.
+
+1. Phase 1 reserves the ID immediately below the new ceiling. Its synced rollback plan names each write table by name and epoch, with its revision or zero for no change. Each changed chunk has a certified base and WAL prefix, an append boundary and the exact grouped frame digest. WAL frames carry the same random group ID, total member count and a zero-based ordinal in table epoch and coordinate order.
+2. Phase 2 atomically replaces phase 1 after syncing all member appends. This commits the same CKGR. While holding the participant locks the writer replaces each WAL with its original prefix and the native frame, removing the final GROUP TLV and updating the header length and checksum. The frame body stays byte-identical.
+3. Phase 0 contains only the counter, last committed ID, phase, padding and checksum. It replaces the decision after every installation or rollback is durable. A one-table write uses the table intent below and never reserves a directory ID.
+
+Writer startup validates all names, epochs, revisions, bases, prefix certificates and surviving member frames before repair. Phase 1 restores every pre-append boundary, including an absent WAL at length zero. Phase 2 installs every remaining grouped frame. An already installed frame must reproduce the expected grouped digest when the reference is reattached. An invalid decision or missing committed member stops recovery. Both repairs can resume after interruption. A read-only opener can start beside the live writer that owns a pending decision: the snapshot generation of every changed table stays odd from before the first append until its native WALs are installed. If that writer stopped, the tables refuse read-only opening until a writer recovers them.
+
+## Table intents
+
 Intents live under `.chunkdb.intents/`; their publication and removal are file/directory synced in every durability mode.
 A conditional intent is named from its canonical WAL path relative to the table, with `/` replaced by `__`, plus `.rollback`. For example, `L_0_0__C_0_0.wal.rollback` names the WAL at `L_0_0/C_0_0.wal`.
 Recovery, offline verification and feed archive scans require the table's coordinate dimensions, canonical signed decimal coordinates, and the large-chunk directory that owns those coordinates.
