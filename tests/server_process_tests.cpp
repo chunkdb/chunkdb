@@ -444,6 +444,9 @@ void TestListenWarnings(const std::string& binary) {
     const auto plain = warning("0.0.0.0", false);
     assert(plain.find("authentication disabled on non-loopback bind address") != std::string::npos);
     assert(plain.find("listening beyond localhost without TLS") != std::string::npos);
+    const auto named = warning("127.db.example", false);
+    assert(named.find("authentication disabled on non-loopback bind address") != std::string::npos);
+    assert(named.find("listening beyond localhost without TLS") != std::string::npos);
     const auto loopback = warning("127.0.0.1", false);
     assert(loopback.find("authentication disabled on non-loopback") == std::string::npos);
     assert(loopback.find("listening beyond localhost without TLS") == std::string::npos);
