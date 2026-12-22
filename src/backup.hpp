@@ -37,6 +37,12 @@ inline constexpr std::string_view kRestoreIncompleteName = ".chunkdb.restore.inc
 inline constexpr std::string_view kBackupStagingName = ".chunkdb.backups";
 inline constexpr std::string_view kBackupStagingOwnerName = ".chunkdb.backup.owner";
 
+inline std::vector<std::uint8_t> BackupGuardBytes(std::string_view guard) {
+    if (guard == kBackupIncompleteName) return {'C', 'K', 'B', 'I'};
+    if (guard == kRestoreIncompleteName) return {'C', 'K', 'R', 'I'};
+    throw std::invalid_argument("unknown backup publication guard");
+}
+
 struct BackupTableCut {
     std::string name;
     StoreId epoch{};
@@ -66,6 +72,7 @@ struct BackupRecord {
     std::vector<BackupFileRecord> files;
     // Version 2 and later record the chunks omitted by SKIP DAMAGED.
     std::vector<BackupSkippedChunk> skipped{};
+    [[nodiscard]] bool HasSkippedChunks(std::string_view table) const;
     // The published seal observed before any table cut, if archiving is active.
     struct ArchiveAnchor {
         StoreId chain{};
@@ -174,7 +181,8 @@ void RemoveBackupSourceFiles(const std::filesystem::path& directory, const std::
 [[nodiscard]] std::filesystem::path ResolveBackupTarget(const std::filesystem::path& backup_directory,
     const std::filesystem::path& requested, BackupTestHook* hook = nullptr);
 void RequireDisjointBackupPaths(const std::filesystem::path& source, const std::filesystem::path& target);
-void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target);
+// Returns true for an empty directory, false for an absent destination.
+bool RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target);
 // With `backup_directory`, resolved as ResolveBackupTarget resolves it, the
 // target must lie under it. On Linux and macOS, it and every existing directory
 // from it down to the target must be owned by the server user or root and not
@@ -225,9 +233,9 @@ enum class BackupGuardSyncFailure { kReinstate, kPreserve };
 void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase,
     BackupGuardSyncFailure failure_policy = BackupGuardSyncFailure::kReinstate, BackupTestHook* hook = nullptr);
 // A directory is a BACKUP TO result; a regular file is a BACKUP STREAM container.
-void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target);
-// Offline extraction helper; the caller already checked the destination.
-void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& target);
+void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target, BackupTestHook* hook = nullptr);
+// Extract into an empty private directory owned by the offline restore.
+void ExtractBackupStream(const std::filesystem::path& stream, const std::filesystem::path& unpacked);
 // The source is a private, validated copy with exactly this inventory.
 std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root, BackupRecord record,
     BackupCancel cancelled, BackupCopyProgress progress);
@@ -258,6 +266,7 @@ struct BackupTableCopy {
     // Relative to the copied table directory.
     std::vector<std::filesystem::path> files;
     std::uint64_t bytes = 0;
+    bool skipped_chunks = false;
 };
 // Copies table `table` of the completed backup `backup` into the existing
 // empty `directory`. The source manifest and any claimed INACTIVE owner

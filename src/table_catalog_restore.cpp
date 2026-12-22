@@ -202,13 +202,13 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         result.parent_epoch = copy.cut.epoch;
         result.fork_revision = copy.cut.revision;
         auto files = copy.files;
-        bool discarded_chunks = false;
+        bool discarded_chunks = copy.skipped_chunks;
         if (request.area) {
             auto selected = SelectRestoredArea(staging, copy.cut, copy.files, *request.area, request.allow_split, request.cancelled);
             files = std::move(selected.files);
             result.chunks = selected.chunks;
             result.split_revisions = std::move(selected.split_revisions);
-            discarded_chunks = selected.discarded_chunks;
+            discarded_chunks = discarded_chunks || selected.discarded_chunks;
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_AREA_ONCE");
         }
         result.files = files.size();

@@ -1489,7 +1489,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::invalid_argument("replication bootstrap needs an initialized data directory");
     }
     if (writable) {
-        EnsureDirectoryPathExists(config_.data_dir, false);
+        EnsureWriterDataDirectory(DataDirManifestPath(config_.data_dir));
     } else if (!IsDirectory(config_.data_dir)) {
         throw std::runtime_error(
             "read-only data directory is unavailable: " + config_.data_dir.string());
@@ -2850,25 +2850,21 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         RetireTable(*table, options, FeedEndCause::kMigrationRecovery);
         migration_health_->Check();
     }
-    // Until the version floor is raised, any failure serves the table again.
-    // If the drop fails below, the table is reopened as a new store, so its
-    // acknowledged batched writes go to the WAL first. A failure here does
-    // not stop the drop (a full disk is a reason to drop a table); it only
-    // matters if the drop then fails too, so it is logged.
     store->StopMaintenanceThread();
     ScopeExit maintenance([&] {
         try { store->StartMaintenanceThread(); }
         catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
     });
-    try {
-        store->FlushWalBatchesForReopen();
-    } catch (const std::exception& e) {
-        LogMessage(
-            LogLevel::kWarn,
-            LogComponent::kStore,
-            "batched writes could not be written before the drop; if the drop fails, the reopened "
-            "table lacks them",
-            {{"table", table->name_}, {"error", e.what()}});
+    // A failed move can reopen a new store. Abort a failed drain while
+    // the original store still owns the acknowledged batches. A previously
+    // fenced store can be dropped but will stay fenced if the move fails.
+    if (!Table::StoreFenceReason(*store)) {
+        try {
+            store->FlushWalBatchesForReopen();
+        } catch (const WriteOutcomeUnknownError& error) {
+            // The uncertainty concerns earlier writes. The drop has not begun.
+            throw std::runtime_error("table '" + table->name_ + "' was not dropped: " + error.what());
+        }
     }
     // Whatever goes wrong after the floor, the table must not stay busy:
     // commands on it would wait forever. Unless it is served again or gone,
@@ -3869,6 +3865,12 @@ bool TableCatalog::EnableFeature(std::string_view name) {
                             [store_ptr = &store] { store_ptr->RequestSharedLogReclamation(); },
                             store.wal_durability_timing_.get(), !participant.options.max_disk_bytes,
                             config_.shared_durability_segment_bytes);
+                        // Native appends can cache a directory without syncing a
+                        // previous WAL unlink. Require shared preparation on reuse.
+                        {
+                            std::lock_guard lock(store.wal_parent_cache_mutex_);
+                            store.wal_parent_dir_cache_.clear();
+                        }
                         store.feed_slots_->UseSharedDurability();
                     }
                     store.features_ = features;

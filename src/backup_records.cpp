@@ -780,7 +780,7 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
         }
         ValidateTableCut(root / prefix, cut, files, cancelled, directory_manifest->commit_owner, max_wal_time_ms);
         // A skipped chunk has the table's dimensions and no file in the inventory.
-        if (std::any_of(record.skipped.begin(), record.skipped.end(), [&](const auto& chunk) { return chunk.table == cut.name; })) {
+        if (record.HasSkippedChunks(cut.name)) {
             const auto manifest = *ReadStoreManifest(root / prefix);
             const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
             for (const auto& chunk : record.skipped) {
@@ -1057,15 +1057,17 @@ void RequireDisjointBackupPaths(const std::filesystem::path& source, const std::
     const auto source_path = CanonicalBackupPath(source), target_path = CanonicalBackupPath(target);
     if (Within(source_path, target_path) || Within(target_path, source_path)) throw std::invalid_argument("backup and source directories overlap");
 }
-void RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
+bool RequireBackupTarget(const std::filesystem::path& source, const std::filesystem::path& target) {
     RequireDisjointBackupPaths(source, target);
-    if (Present(target) && (!std::filesystem::is_directory(target) ||
+    if (!Present(target)) return false;
+    if (!std::filesystem::is_directory(target) ||
 #ifdef _WIN32
-            !WindowsBackupDirectoryEmpty(AbsoluteWindowsBackupPath(target))))
+            !WindowsBackupDirectoryEmpty(AbsoluteWindowsBackupPath(target)))
 #else
-            !std::filesystem::is_empty(target)))
+            !std::filesystem::is_empty(target))
 #endif
         throw std::invalid_argument("backup destination must be absent or empty");
+    return true;
 }
 
 std::unique_ptr<SharedFileInput> OpenBackupSourceFile(const std::filesystem::path& path) {
@@ -1135,7 +1137,7 @@ void PrepareBackupTarget(const std::filesystem::path& source, const std::filesys
         backup_directory.empty() ? backup_directory : CanonicalBackupPath(backup_directory));
     directory.RequireUnshared();
     if (!directory.Empty()) throw std::invalid_argument("backup destination must be absent or empty");
-    PublishSafeFile(directory, kBackupIncompleteName, {'C', 'K', 'B', 'I'});
+    PublishSafeFile(directory, kBackupIncompleteName, BackupGuardBytes(kBackupIncompleteName));
 }
 void EnsureBackupDirectory(const std::filesystem::path& path) {
     RequirePath(path); SafeDirectory directory; directory.Open(path, true); directory.Sync();
@@ -1325,6 +1327,9 @@ BackupRecord ReadBackupRecord(const std::filesystem::path& root) {
     if (!bytes) throw std::runtime_error("backup marker is missing: " + root.string());
     return ParseBackupRecord(*bytes);
 }
+bool BackupRecord::HasSkippedChunks(std::string_view table) const {
+    return std::any_of(skipped.begin(), skipped.end(), [&](const auto& chunk) { return chunk.table == table; });
+}
 BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string_view table,
     const std::filesystem::path& directory, const BackupCancel& cancelled, const BackupCopyProgress& progress) {
     RequirePath(backup); RequirePath(directory);
@@ -1364,6 +1369,7 @@ BackupTableCopy CopyBackupTable(const std::filesystem::path& backup, std::string
     }
     BackupTableCopy copy;
     copy.cut = *found;
+    copy.skipped_chunks = record.HasSkippedChunks(table);
     const auto prefix = std::filesystem::path("tables") / copy.cut.name;
     const auto spelling = "tables/" + copy.cut.name + "/";
     // Inventory files of the table by their spelling relative to it, and the
@@ -1460,7 +1466,7 @@ void CompleteBackupGuard(const std::filesystem::path& root, std::string_view gua
             throw BackupPublicationUnknownError(std::string("publication outcome is unknown; installed restore was preserved: ") + completion.what());
         try {
             if (ConsumeFailpointEnv(reinstate_fail.c_str())) throw std::runtime_error("injected guard reinstatement failure");
-            PublishSafeFile(directory, guard, {'C', 'K', 'I', 'N'});
+            PublishSafeFile(directory, guard, BackupGuardBytes(guard));
         } catch (const std::exception& reinstatement) {
             throw BackupPublicationUnknownError(std::string("publication outcome is unknown: ") + completion.what() + "; guard reinstatement failed: " + reinstatement.what());
         }
@@ -1718,22 +1724,10 @@ std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root,
     return std::make_unique<BackupStreamEncoder>(std::move(root), std::move(record), cancelled, std::move(progress));
 }
 
-void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination) {
-    const auto source = CanonicalBackupPath(stream);
-    RequireRegular(source);
-    const auto target = CanonicalBackupPath(destination);
-    EnsureDirectoryPathExists(target.parent_path(), true);
-    const auto unpacked = target.parent_path() / (".chunkdb.backup-input." + StoreIdHex(NewStoreId()));
-    if (!CreateOwnerOnlyDirectory(unpacked)) throw std::runtime_error("backup stream temporary directory already exists");
-    struct Cleanup {
-        const std::filesystem::path& path;
-        ~Cleanup() { RemoveBackupStaging(path); }
-    } cleanup{unpacked};
-    PrepareBackupTarget(source, unpacked);
-    {
-        SharedFileInput input(source);
-        UnpackBackupStream(input, unpacked);
-    }
-    RestoreBackup(unpacked, target);
+void ExtractBackupStream(const std::filesystem::path& stream, const std::filesystem::path& unpacked) {
+    RequireRegular(stream);
+    PrepareBackupTarget(stream, unpacked);
+    SharedFileInput input(stream);
+    UnpackBackupStream(input, unpacked);
 }
 } // namespace chunkdb
