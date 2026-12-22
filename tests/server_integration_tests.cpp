@@ -5099,7 +5099,6 @@ class PeerQueueHook final : public WorkerHandoffHook {
             }
             if (value == blocker) blocked.Hold();
         }
-        if (point == Point::kAfterStatementQueued && value == peer && blocking.load()) peer_queued.set_value();
     }
     std::vector<std::uint64_t> Order() {
         std::lock_guard lock(order_mutex_);
@@ -5108,8 +5107,6 @@ class PeerQueueHook final : public WorkerHandoffHook {
 
     chunkdb::ChunkServer* server = nullptr;
     std::uint64_t peer = 0U, blocker = 0U;
-    std::atomic<bool> blocking{false};
-    std::promise<void> peer_queued;
     PipelinePause blocked{"the only statement worker"};
 
   private:
@@ -5117,7 +5114,7 @@ class PeerQueueHook final : public WorkerHandoffHook {
     std::vector<std::uint64_t> order_;
 };
 
-void TestReplicationPeerPassesTheQueue() {
+void TestReplicationPeerHasItsOwnWorkers() {
     PeerQueueHook hook;
     auto config = OneWorkerConfig();
     config.max_pending_clients = 1U;
@@ -5137,17 +5134,16 @@ void TestReplicationPeerPassesTheQueue() {
 
     blocker.SendLine("PING");
     hook.blocked.Wait();
-    hook.blocking = true;
     // The writer takes the only place in the queue.
     writer.SendLine("SET BLOCK 0 0 IN default bits = b'1000'");
     hook.WaitQueued(queued);
+    // The only ordinary worker stays held.
     peer.SendLine("PING");
-    assert(hook.peer_queued.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    assert(peer.ReadLine() == "+PONG\r\n");
     hook.blocked.Release();
     assert(blocker.ReadLine() == "+PONG\r\n");
-    assert(peer.ReadLine() == "+PONG\r\n");
     assert(writer.ReadLine().starts_with(':'));
-    assert((hook.Order() == std::vector<std::uint64_t>{hook.peer, hook.blocker, hook.peer, queued}));
+    assert((hook.Order() == std::vector<std::uint64_t>{hook.peer, hook.blocker, queued}));
 }
 
 void TestKillWakesPlainWorkerPoll() {
@@ -11933,7 +11929,7 @@ int main(int argc, char** argv) {
         run("TestPlainWorkerReadsFollowOn", [] { TestPlainWorkerWait(false); });
         run("TestPlainWorkerWaitExpires", [] { TestPlainWorkerWait(true); });
         run("TestQueuedWorkWakesPlainWorker", TestQueuedWorkWakesPlainWorker);
-        run("TestReplicationPeerPassesTheQueue", TestReplicationPeerPassesTheQueue);
+        run("TestReplicationPeerHasItsOwnWorkers", TestReplicationPeerHasItsOwnWorkers);
         run("TestKillWakesPlainWorkerPoll", TestKillWakesPlainWorkerPoll);
         run("TestStopWakesPlainWorkerPoll", TestStopWakesPlainWorkerPoll);
         run("TestLargePartialBodyReleasesWorker", [] { TestLargePartialBodyReleasesWorker<RawClient>(false); });

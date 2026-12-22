@@ -420,6 +420,31 @@ std::string CommandEngine::Execute(
     return ExecutePlanned(session, line, parameters, continuation, reserve_reply, backup_stream, nullptr);
 }
 
+namespace {
+// What keeps a leader and its members in contact. It uses only the election,
+// which has its own lock.
+bool PeerContact(const SessionState& session, std::string_view line) {
+    if (!session.replication_peer) return false;
+    const auto verb = TakeRequestWord(line);
+    if (Protocol::CommandEquals(verb, "PING")) return true;
+    if (!Protocol::CommandEquals(verb, "REPLICATION")) return false;
+    const auto request = TakeRequestWord(line);
+    return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE");
+}
+}  // namespace
+
+bool CommandEngine::HasReplicationPeers() const {
+    const auto* group = catalog_->replication_group();
+    return group && group->election && group->membership;
+}
+
+bool CommandEngine::PeerConnection(const SessionState& session) const {
+    if (session.replication_peer) return true;
+    return HasReplicationPeers() && session.greeted && !session.user.empty() &&
+        std::ranges::any_of(catalog_->replication_group()->membership->voters,
+            [&](const auto& voter) { return voter.user == session.user; });
+}
+
 std::string CommandEngine::ExecutePlanned(
     SessionState& session,
     std::string_view line,
@@ -430,7 +455,10 @@ std::string CommandEngine::ExecutePlanned(
     const cql::Parsed* planned) {
     if (continuation) continuation->reset();
     std::shared_lock<BackupMaintenanceGate> publication;
-    if (const auto* group = catalog_->replication_group()) {
+    // An install that waits for a long statement holds new ones back. Behind
+    // it, this member would hear no heartbeat and depose a healthy leader.
+    if (const auto* group = catalog_->replication_group();
+            group && !(group->election && PeerContact(session, line))) {
         publication = std::shared_lock(group->publication);
         if (group->recovery_required)
             return Protocol::Error("INVALID_ARGUMENT", "restart required after incomplete replication publication",

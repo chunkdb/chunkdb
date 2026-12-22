@@ -560,12 +560,16 @@ void ChunkServer::DispatchClient(std::shared_ptr<ServerConnection>& connection) 
     {
         std::lock_guard lock(pending_clients_mutex_);
         if (running_.load()) {
-            // Writers can hold every worker until a quorum answers. Behind a
-            // queue of them, the other members of a replication group would
-            // take this one for dead. Each has few connections with one
-            // request at a time, so they go first and the bound is not theirs.
-            const bool peer = connection->session.replication_peer != nullptr;
-            if (!peer && pending_clients_.size() >= config_.max_pending_clients) {
+            // Writers can hold every worker until a quorum answers. The other
+            // members of a replication group would then take this one for
+            // dead, so they have their own workers from their login on. Each
+            // has few connections with one request at a time, and the bound is
+            // not theirs.
+            if (engine_->PeerConnection(connection->session) && DispatchPeerLocked(connection)) {
+                connection.reset();
+                return;
+            }
+            if (pending_clients_.size() >= config_.max_pending_clients) {
                 dispatch_refused_ = true;
                 if (auto* hook = delivery_test_hook_.load(std::memory_order_acquire))
                     hook->Run(FeedDeliveryTestHook::Point::kIdleQueueBackpressure, pending_clients_.size());
@@ -581,8 +585,7 @@ void ChunkServer::DispatchClient(std::shared_ptr<ServerConnection>& connection) 
                 parked_workers_.pop_back();
                 wake.worker->assigned = std::move(client);
                 if (--free_workers_ == 0U) PublishWorkerAvailabilityLocked();
-            } else if (peer) pending_clients_.push_front(std::move(client));
-            else pending_clients_.push_back(std::move(client));
+            } else pending_clients_.push_back(std::move(client));
             const auto dispatched = std::move(connection);
             dispatched->worker_queued = true;
             if constexpr (Measure) {

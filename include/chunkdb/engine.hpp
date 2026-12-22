@@ -411,6 +411,11 @@ class CommandEngine {
     CommandEngine(const CommandEngine&) = delete;
     CommandEngine& operator=(const CommandEngine&) = delete;
 
+    // Whether the session belongs to a member of this server's replication
+    // group with elections: an admitted peer, or a login of its user.
+    [[nodiscard]] bool PeerConnection(const SessionState& session) const;
+    [[nodiscard]] bool HasReplicationPeers() const;
+
     // One admission for a complete post-HELLO request, including a drained rejection.
     [[nodiscard]] std::optional<std::string> AdmitUserStatement(SessionState& session, std::string_view line) const;
 

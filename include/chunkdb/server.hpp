@@ -160,6 +160,13 @@ class ChunkServer {
     std::condition_variable index_build_cv_;
     std::optional<PendingClient> pending_index_build_{};
     std::thread index_build_worker_;
+    // Requests of the other members of a replication group. Writers that wait
+    // for a quorum can hold every ordinary worker, and those requests are what
+    // the quorum needs. They start with the first such request, and
+    // admission shares the pending client mutex.
+    std::condition_variable peers_cv_;
+    std::deque<PendingClient> pending_peers_{};
+    std::vector<std::thread> peer_workers_;
     // Under pending_clients_mutex_: workers holding no connection, and
     // whether a dispatch was refused since the last pop.
     std::size_t free_workers_ = 0U;
@@ -192,6 +199,9 @@ class ChunkServer {
     void WorkerLoop(std::size_t worker_index);
     template <bool Measure, bool Spin> void RunWorker(std::size_t worker_index);
     void IndexBuildWorkerLoop(WorkerState& worker);
+    void PeerWorkerLoop(WorkerState& worker);
+    // Hands the request to a peer worker; under pending_clients_mutex_.
+    [[nodiscard]] bool DispatchPeerLocked(const std::shared_ptr<ServerConnection>& connection);
 
     template <bool Measure = false, bool Spin = false>
     bool HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,
