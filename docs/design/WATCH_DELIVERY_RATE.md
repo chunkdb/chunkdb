@@ -26,7 +26,7 @@ A slot watch sends a change only after the table's durable frontier covers it.
 | Other | 100 ms |
 
 `--slot-sync-ms` sets one interval for every table. Positions from ACK are saved every 100 ms on the same worker, and retention runs there too.
-A pass without new changes writes nothing. An active slot adds one sync of the slot record for each pass that advances.
+A pass without new changes writes nothing. An active slot replaces and syncs its record in each pass that advances, before the push. On the SATA SSD of the measurements below, a slot watch of a native table received changes after 16 ms at p50 and 25 ms at p99.
 
 ## Measure delivery
 
@@ -83,5 +83,19 @@ At `517b304b`, before rows were packed, the relaxed command above on AMD Ryzen 5
 | 107,496 | 243.0 | 312.0 |
 | 35,701, with a write stall | 80.0 | 171.6 |
 
-The jump between the first two rows fits a queue that forms near the delivery capacity. The budget of 5 ms p50 and 20 ms p99 is not yet verified at full rate.
+The jump between the first two rows fits a queue that forms near the delivery capacity. Those runs have no rate limit: 16 clients, the server and the reader share 12 hardware threads, and the reader gets too little processor time.
+
+At `03ba87a9`, with 16 clients that send at a set rate (`--request-rate`), median of five runs. No run had a resync or a backlog after the last write.
+
+| Requests/s | Send to receipt p50 ms | Send to receipt p99 ms | Highest p99 ms |
+| ---: | ---: | ---: | ---: |
+| 42,000 | 0.15 | 1.23 | 2.52 |
+| 60,000 | 0.21 | 2.70 | 3.23 |
+| 75,000 | 0.39 | 4.95 | 9.61 |
+
+The budget is 5 ms p50, 20 ms p99 and a drain under 1 s. Check it at a rate that the machine sustains beside the clients, and give a fifth argument to set that rate:
+
+```bash
+scripts/bench/check_watch_lag.sh build/chunkdb_server_bench relaxed 41411 watch-lag 42700
+``` Without a limit the clients reach about 100,000 requests/s, and p50 varied from 3 to 60 ms.
 One sender per table decodes and encodes all its changes, so a table with a very high write rate can build a backlog there.
