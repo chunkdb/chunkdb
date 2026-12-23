@@ -1,7 +1,7 @@
 # Commit time
 
 A DEFAULT COMMIT_TIME column holds the time of the last commit that created the block or changed another of its values, in Unix milliseconds.
-That time is the commit's `commit_time_ms` in the feed protocol and is shared by every block stamped in that commit.
+That time is the commit's `commit_time_ms` in the feed protocol and is shared by every block stamped in that commit, also when a transaction writes several tables.
 A write that gives the column a value different from the stored one keeps that value and stamps other DEFAULT COMMIT_TIME columns it leaves unchanged.
 A write that changes another value and gives this column its stored value, or omits it, stamps it with the commit time.
 A write that leaves a block unchanged leaves its stored time as it is, even when the write commits to [publish a message](../blocks/publish.md#publish).

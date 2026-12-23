@@ -1266,6 +1266,70 @@ void ExpiryRunsOnTheLeader() {
     SetUnixMillisClockForTests(nullptr);
 }
 
+// The entry gives every member one commit time for all tables of a
+// transaction, also when the leader's clock of one table is ahead.
+void ATransactionHasOneCommitTime() {
+    constexpr std::uint64_t kNow = 1'800'000'000'000U;
+    clock_ms.store(kNow);
+    SetUnixMillisClockForTests(&TestClock);
+    {
+        Cluster group;
+        group.Elect(0U, 1U);
+        Session s(group.catalogs[0]);
+        // In the order of a commit.
+        std::array<std::string, 2> names{"t", "other"};
+        if (group.catalogs[0]->Require("other")->store_id() < group.catalogs[0]->Require("t")->store_id())
+            std::swap(names[0], names[1]);
+        auto time = kNow;
+        // The wall clock steps back after a write of this table.
+        const auto run_ahead = [&](const std::string& table) {
+            clock_ms.store(time += 1000U);
+            (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN " + table + " n = " + std::to_string(time - kNow)));
+            clock_ms.store(kNow);
+        };
+        const auto expect_time = [&](std::size_t member) {
+            for (const auto& name : names) {
+                const auto lease = group.catalogs[member]->Require(name)->Acquire();
+                assert(lease->store().ChunkCommitTimeForTests(0, 0) == time);
+            }
+        };
+        for (const auto& ahead : names) {
+            run_ahead(ahead);
+            Expect(s.Run("BEGIN"), "+OK\r\n");
+            for (const auto& name : names)
+                Expect(s.Run("SET BLOCK 0 0 IN " + name + " n = " + std::to_string(time - kNow + 1U)), "_\r\n");
+            ExpectPart(group.Write(0U, 1U, s, "COMMIT"), "versions");
+            expect_time(0U);
+        }
+        // An edit gets the shared time before it changes its chunk.
+        for (const auto& ahead : names) {
+            run_ahead(ahead);
+            const auto first = group.catalogs[0]->Require(names[0])->Acquire();
+            const auto second = group.catalogs[0]->Require(names[1])->Acquire();
+            std::vector<std::uint64_t> seen;
+            TxnGroupEdit edit{.coord = {0, 0, 0}, .apply = [&](ChunkState& state, std::uint64_t commit_time_ms) {
+                seen.push_back(commit_time_ms);
+                ++state.payload[0];
+                return true;
+            }};
+            auto other = edit;
+            std::vector<TxnGroupTable> tables;
+            tables.push_back(TxnGroupTable{.store = &first->store(), .snapshot = nullptr, .name = names[0], .reads = {},
+                .writer = true, .edit = &edit});
+            tables.push_back(TxnGroupTable{.store = &second->store(), .snapshot = nullptr, .name = names[1], .reads = {},
+                .writer = true, .edit = &other});
+            const auto term = group.Writes(0U).ServingTerm();
+            const auto decision = group.Pump(0U, 1U,
+                [&] { return group.Writes(0U).Commit(std::move(tables), 60s, nullptr, term); });
+            assert(decision && edit.applied && other.applied && (seen == std::vector<std::uint64_t>{time, time}));
+            expect_time(0U);
+        }
+        group.CatchUp(0U, 1U);
+        expect_time(1U);
+    }
+    SetUnixMillisClockForTests(nullptr);
+}
+
 void TheNextLeaderKeepsASharedEntry() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -2177,6 +2241,7 @@ int main(int argc, char** argv) {
     TheNextLeaderCutsAnUnsharedEntry();
     APeerQuorumCommitsBeforeTheLeadersOwnSync();
     ExpiryRunsOnTheLeader();
+    ATransactionHasOneCommitTime();
     TheNextLeaderKeepsASharedEntry();
     ATimedOutWriteIsDecidedLater();
     ARepeatedCommitRunsNoEdit();
