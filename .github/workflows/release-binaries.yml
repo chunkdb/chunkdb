@@ -238,11 +238,11 @@ jobs:
       - name: Tag amd64 and arm64
         env:
           IMAGE: ghcr.io/chunkdb/chunkdb
-          VERSION: ${{ steps.image.outputs.version }}
+          VERSION_TAG: ghcr.io/chunkdb/chunkdb:${{ steps.image.outputs.version }}
         run: |
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" \
+          docker buildx imagetools create --tag "$VERSION_TAG" \
             "$IMAGE@$(cat digests/amd64)" "$IMAGE@$(cat digests/arm64)"
-          docker buildx imagetools inspect "$IMAGE:$VERSION"
+          docker buildx imagetools inspect "$VERSION_TAG"
 
   # Runs QUICK_START.md as written on a fresh runner against the version tag:
   # the page's image is replaced by it, and chunk-cli comes from the page's own

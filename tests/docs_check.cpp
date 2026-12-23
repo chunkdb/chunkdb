@@ -2209,20 +2209,12 @@ int RunImageTags(const fs::path& workflow, std::ostream& out, std::ostream& err)
     }
     const std::string script = Join(script_lines, "\n");
 
-    // Lines ^            (ghcr.io/chunkdb/chunkdb:[^\n]+)$, where the unescaped
-    // '.' matches any character but a newline.
+    // Lines ^          VERSION_TAG: (ghcr.io/chunkdb/chunkdb:[^\n]+)$ in the
+    // docker-image job, which tags the images of both platforms.
     std::vector<std::string> published;
-    for (std::size_t line = 0; line < source.size();) {
-        std::size_t end = source.find('\n', line);
-        if (end == std::string::npos) end = source.size();
-        const std::string_view text(source.data() + line, end - line);
-        constexpr std::string_view kIndent = "            ";
-        if (StartsWith(text, kIndent) && text.size() > kIndent.size() + 24 &&
-            text.compare(kIndent.size(), 4, "ghcr") == 0 &&
-            text.compare(kIndent.size() + 5, 19, "io/chunkdb/chunkdb:") == 0) {
-            published.emplace_back(text.substr(kIndent.size()));
-        }
-        line = end + 1;
+    for (const std::string& line : SplitLines(source)) {
+        constexpr std::string_view kPrefix = "          VERSION_TAG: ";
+        if (StartsWith(line, std::string(kPrefix) + "ghcr.io/chunkdb/chunkdb:")) published.push_back(line.substr(kPrefix.size()));
     }
 
     // Lines ^          (SOURCE|MAJOR_TAG|LATEST_TAG): (ghcr.io/chunkdb/chunkdb:[^\n]+)$ in
