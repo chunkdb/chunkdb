@@ -161,8 +161,6 @@ FeatureFlags StoreOpenFeatures(const StoreConfig& config, const StoreManifest& m
     if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
         if (manifest.follower)
             throw std::invalid_argument("follower tables cannot use shared_durability_log; APPLY requires native WAL durability");
-        if (config.wal_archive)
-            throw std::invalid_argument("WAL archiving cannot open tables with shared_durability_log; archive seals require native WAL ranges");
         RequireCompatibleTableOptions(manifest.features, DecodeTableOptions(manifest.options));
         if (config.access_mode == AccessMode::kReadOnly ||
             (!config.allow_multiple_processes && (config.acquire_process_lock || config.bootstrap_process_lock) &&

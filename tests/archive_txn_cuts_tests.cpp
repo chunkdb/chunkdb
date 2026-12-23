@@ -2,6 +2,7 @@
 // in all of its tables or in none, at every seal and at every time.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -11,8 +12,10 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <latch>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
@@ -38,11 +41,17 @@
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
+#include "wait_test_hook.hpp"
 #include "wal_archive.hpp"
 
 namespace chunkdb {
 struct WalArchiveTestAccess {
     static void Stop(TableCatalog& catalog) { catalog.archiver_->Stop(false); }
+    static void SetTimePause(TableCatalog& catalog, std::chrono::milliseconds limit) {
+        auto& archiver = *catalog.archiver_;
+        std::lock_guard lock(archiver.pass_mutex_);
+        archiver.time_pause_limit_ = limit;
+    }
 };
 }  // namespace chunkdb
 
@@ -275,6 +284,8 @@ void CutsMatchASearch() {
 
 // Through a server.
 
+bool HasSharedLog(const FeatureFlags& features) { return (features.incompat & kFeatureSharedDurabilityLog) != 0U; }
+
 CatalogConfig PlainConfig(const std::filesystem::path& data) {
     CatalogConfig config;
     config.data_dir = data;
@@ -324,9 +335,13 @@ struct Server {
     std::string Run(const std::string& statement, const Parameters& parameters = {}) {
         return engine.Execute(session, statement + "\r\n", parameters);
     }
-    void Create(const Names& names) {
-        for (const auto& name : names)
-            feed_test::ExpectReply(Run("CREATE TABLE " + name + " (n u32) CHUNK 1 x 1"), "+OK\r\n");
+    // A synced table has a shared durability log.
+    void Create(const Names& names, bool synced = false) {
+        for (const auto& name : names) {
+            feed_test::ExpectReply(Run("CREATE TABLE " + name + " (n u32) CHUNK 1 x 1" +
+                (synced ? " WITH durability_mode = 'fsync-wal'" : "")), "+OK\r\n");
+            assert(HasSharedLog(Named(name).Acquire()->store().features()) == synced);
+        }
     }
     Change Write(const Names& names, std::int64_t x, std::uint32_t value) {
         Change change;
@@ -381,8 +396,10 @@ void ExpectHealthyArchive(const std::filesystem::path& root) {
 using TableCuts = std::map<std::string, std::uint64_t>;
 
 // Compares each restored table with the history through its cut, and each
-// commit with the rule that it is whole or absent. Returns the cuts.
-TableCuts CheckRestored(const std::filesystem::path& target, const Names& names, const std::vector<Change>& history) {
+// commit with the rule that it is whole or absent. The tables have a shared
+// durability log if they were `synced`. Returns the cuts.
+TableCuts CheckRestored(const std::filesystem::path& target, const Names& names, const std::vector<Change>& history,
+    bool synced = false) {
     std::ostringstream findings;
     const auto errors = VerifyDataDirectory(target, findings).errors;
     if (errors != 0U) std::fprintf(stderr, "%s\n", findings.str().c_str());
@@ -390,11 +407,12 @@ TableCuts CheckRestored(const std::filesystem::path& target, const Names& names,
     TableCuts cuts;
     for (const auto& name : names) {
         const auto manifest = ReadStoreManifest(target / "tables" / name);
-        assert(manifest && manifest->lineage);
+        assert(manifest && manifest->lineage && HasSharedLog(manifest->features) == synced);
         cuts.emplace(name, manifest->lineage->fork_revision);
     }
     Server restored(PlainConfig(target));
     assert(restored.catalog->List().size() == names.size());
+    for (const auto& name : names) assert(HasSharedLog(restored.Named(name).Acquire()->store().features()) == synced);
     for (const auto& cut : cuts) {
         for (std::int64_t x = 0; x < 3; ++x) {
             std::uint64_t latest = 0U;
@@ -522,7 +540,8 @@ void EverySealMatchesTheHistory() {
         std::mt19937 random(seed);
         Server server(ArchiveConfig(root));
         server.with_ids = true;
-        server.Create(names);
+        const bool synced = seed == 2U;
+        server.Create(names, synced);
         std::vector<Change> history;
         std::uint32_t value = 0U;
         const auto write = [&](std::uint32_t count) {
@@ -550,7 +569,7 @@ void EverySealMatchesTheHistory() {
             const auto target = root / ("seal-" + std::to_string(seal));
             ArchiveTxnReport report;
             assert(RestoreArchiveSeal(root / "backup", target, root / "archive", seal, false, &report).empty());
-            const auto cuts = CheckRestored(target, names, history);
+            const auto cuts = CheckRestored(target, names, history, synced);
             for (std::size_t i = 0U; i < complete; ++i) assert(Holds(cuts, history[i]));
             assert(report.split.empty());
             moved += report.moved.size();
@@ -782,7 +801,66 @@ CatalogConfig TimeArchiveConfig(const std::filesystem::path& root) {
     return ArchiveConfig(root);
 }
 
-void EveryTimeMatchesTheHistory() {
+// A table that never rests gets its time bound from a pause, which ends in
+// time also when a lease outlives it.
+void APauseCertifiesABusyTable() {
+    test::ScopedTempDir temporary("chunkdb-archive-txn-pause");
+    const auto root = std::filesystem::canonical(temporary.path());
+    Server server(TimeArchiveConfig(root));
+    server.Create({"a"});
+    std::vector<Change> history{server.Write({"a"}, 0, 1U)};
+    auto& table = server.Named("a");
+    const auto bound = [&] {
+        (void)server.Pass();
+        const auto status = server.catalog->ArchiveStatus();
+        assert(status->tables.size() == 1U);
+        return status->tables.front().time_bound_ms;
+    };
+    assert(bound() != 0U);
+    (void)server.catalog->BackupTo(root / "backup", {});
+    auto lease = table.Acquire();
+    assert(lease);
+    {
+        const WaitTestHook pauses(WaitTestHook::Point::kLeases);
+        for (int pass = 0; pass < 3; ++pass) assert(bound() == 0U);
+        assert(pauses.count() == 0U);
+        assert(bound() == 0U && pauses.count() == 1U);
+        // The table serves again, and the next passes leave it alone.
+        history.push_back(server.Write({"a"}, 0, 2U));
+        for (int pass = 0; pass < 3; ++pass) assert(bound() == 0U);
+        assert(pauses.count() == 1U);
+    }
+
+    WalArchiveTestAccess::SetTimePause(*server.catalog, std::chrono::minutes(1));
+    std::promise<void> paused;
+    auto release = std::async(std::launch::async, [&, pause = paused.get_future()] {
+        pause.wait();
+        std::promise<void> blocked;
+        const auto refused = blocked.get_future();
+        auto late = std::async(std::launch::async, [&] {
+            const WaitTestHook wait(WaitTestHook::Point::kTableBusy, &blocked);
+            assert(table.Acquire());
+        });
+        // No lease starts in the pause. It ends with the last one before it.
+        refused.wait();
+        lease.reset();
+        late.get();
+    });
+    std::uint64_t certified = 0U;
+    {
+        const WaitTestHook wait(WaitTestHook::Point::kLeases, &paused);
+        certified = bound();
+    }
+    assert(certified != 0U);
+    release.get();
+    history.push_back(server.Write({"a"}, 0, 3U));
+    (void)server.Pass();
+    assert(RestoreArchiveTime(root / "backup", root / "restored", root / "archive", certified - 1U).size() == 1U);
+    const auto cuts = CheckRestored(root / "restored", {"a"}, history);
+    assert(Holds(cuts, history[1]) && !Holds(cuts, history[2]));
+}
+
+void EveryTimeMatchesTheHistory(bool synced) {
     const TestClock clock;
     test::ScopedTempDir temporary("chunkdb-archive-txn-times");
     const auto root = std::filesystem::canonical(temporary.path());
@@ -791,7 +869,7 @@ void EveryTimeMatchesTheHistory() {
     std::mt19937 random(4U);
     Server server(TimeArchiveConfig(root));
     server.with_ids = true;
-    server.Create(names);
+    server.Create(names, synced);
     std::vector<Change> history;
     std::uint32_t value = 0U;
     const auto write = [&](const Names& changed, std::int64_t x) {
@@ -820,7 +898,7 @@ void EveryTimeMatchesTheHistory() {
     const auto restore = [&](std::uint64_t time, const Names& expected, ArchiveTxnReport& report) {
         const auto target = root / ("time-" + std::to_string(time));
         assert(RestoreArchiveTime(backup, target, archive, time, {}, false, &report).size() == expected.size());
-        return CheckRestored(target, expected, history);
+        return CheckRestored(target, expected, history, synced);
     };
     for (int i = 0; i < 12; ++i) {
         const auto time = oldest + random() % (newest - oldest);
@@ -834,7 +912,7 @@ void EveryTimeMatchesTheHistory() {
 
     // The catalog of the last seal does not have the table d yet. So a commit
     // with d leaves, and the later commits of its other table with it.
-    server.Create({"d"});
+    server.Create({"d"}, synced);
     const auto newer = write({"a", "d"}, 0);
     const auto chained = write({"a", "b"}, 0);
     const auto kept = write({"c"}, 0);
@@ -954,6 +1032,8 @@ int RunLoad(const std::filesystem::path& root, std::uint32_t first) {
     config.wal_archive.interval = std::chrono::milliseconds(100);
     const auto catalog = std::make_shared<TableCatalog>(config);
     CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+    std::latch committed(static_cast<std::ptrdiff_t>(kSessions));
+    std::array<std::atomic<std::int64_t>, kSessions> longest_ms{};
     std::vector<std::thread> writers;
     for (std::size_t i = 0U; i < kSessions; ++i) {
         writers.emplace_back([&, i] {
@@ -963,27 +1043,66 @@ int RunLoad(const std::filesystem::path& root, std::uint32_t first) {
             std::ofstream log(LogPath(root, i), std::ios::app);
             for (auto value = first;; ++value) {
                 const Parameters id{LoadId(i, value)};
+                const auto started = std::chrono::steady_clock::now();
                 std::vector<std::string> writes;
                 for (const auto* name : {"a", "b"})
                     writes.push_back("SET BLOCK " + std::to_string(i) + " 0 IN " + name + " n = " + std::to_string(value));
                 txn_test::BeginWithWrites([&] { return engine.Execute(session, "BEGIN ID $1\r\n", id); }, run, writes);
                 log << Field(run("COMMIT"), "txn") << ' ' << value << '\n' << std::flush;
                 assert(log);
+                const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+                longest_ms[i] = std::max<std::int64_t>(longest_ms[i], spent.count());
+                if (value == first) committed.count_down();
             }
         });
     }
+    committed.wait();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(50);
+    std::map<std::string, std::set<std::uint64_t>> bounds;
+    const auto certified = [&] {
+        return bounds.size() == 2U && std::all_of(bounds.begin(), bounds.end(), [](const auto& table) { return table.second.size() >= 3U; });
+    };
     std::uint64_t seen = 0U;
-    for (int seals = 0; seals < 6;) {
+    for (int seals = 0; seals < 6 || !certified();) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "the tables got too few time certificates in %d seals under load\n", seals);
+            ExitAbruptly(3);
+        }
         const auto status = catalog->ArchiveStatus();
         assert(status && !status->error);
-        if (status->last_seal_ms != seen) ++seals;
+        if (status->last_seal_ms != seen) {
+            // The passes of the first two can have begun before the load.
+            if (++seals > 2)
+                for (const auto& table : status->tables)
+                    if (table.time_bound_ms != 0U) bounds[table.name].insert(table.time_bound_ms);
+        }
         seen = status->last_seal_ms;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+    std::printf("longest commit under load: %lld ms\n",
+        static_cast<long long>(std::max(longest_ms[0].load(), longest_ms[1].load())));
     std::puts("sealed under load");
     std::fflush(stdout);
     for (auto& writer : writers) writer.join();
     return 1;
+}
+
+// The newest seal whose capture time every table can be restored to, because
+// each of them got a later time bound.
+std::optional<std::uint64_t> RestorableTime(const std::vector<WalArchiveRecord>& seals) {
+    std::map<StoreId, std::uint64_t> bounds;
+    for (auto seal = seals.rbegin(); seal != seals.rend(); ++seal) {
+        bool restorable = true;
+        for (const auto& table : seal->tables) {
+            if (table.state == WalArchiveTableState::kDetached) continue;
+            const bool sealed = table.state == WalArchiveTableState::kSealed;
+            auto& bound = bounds[table.epoch];
+            if (sealed) bound = std::max(bound, table.time_bound_ms);
+            restorable = restorable && sealed && bound > seal->captured_ms;
+        }
+        if (restorable) return seal->captured_ms;
+    }
+    return std::nullopt;
 }
 
 void KilledUnderLoad(const std::string& executable) {
@@ -995,7 +1114,8 @@ void KilledUnderLoad(const std::string& executable) {
     }
     {
         Server server(ArchiveConfig(root));
-        server.Create({"a", "b"});
+        server.Create({"a"});
+        server.Create({"b"}, /*synced=*/true);
         (void)server.Pass();
         (void)server.catalog->BackupTo(root / "backup", {});
     }
@@ -1003,6 +1123,7 @@ void KilledUnderLoad(const std::string& executable) {
         test::ChildProcess child(executable, {"--load", root.string(), std::to_string(first)});
         child.WaitForLine("sealed under load");
         child.Kill();
+        std::fputs(child.Output().c_str(), stdout);
         const auto seals = Seals(root);
         const auto& last = seals.back();
         const auto target = root / ("restored-" + std::to_string(first));
@@ -1026,6 +1147,16 @@ void KilledUnderLoad(const std::string& executable) {
             assert(covered != 0U && value >= covered);
         }
         ExpectHealthyArchive(root);
+        // The load did not keep the archive from points in time.
+        const auto time = RestorableTime(seals);
+        assert(time);
+        const auto timed = root / ("timed-" + std::to_string(first));
+        assert(RestoreArchiveTime(root / "backup", timed, root / "archive", *time).size() == 2U);
+        Server at_time(PlainConfig(timed));
+        for (std::size_t i = 0U; i < kSessions; ++i) {
+            const auto block = "GET BLOCK " + std::to_string(i) + " 0 FROM ";
+            feed_test::ExpectReply(at_time.Run(block + "b"), at_time.Run(block + "a"));
+        }
         // How often a table under this load gets a time certificate.
         std::size_t sealed = 0U, certified = 0U;
         for (const auto& seal : seals) {
@@ -1059,7 +1190,8 @@ int main(int argc, char** argv) {
     MissingFrameIsDamage();
     FollowersKeepWholeCommits();
 #ifdef CHUNKDB_FAILPOINTS
-    EveryTimeMatchesTheHistory();
+    APauseCertifiesABusyTable();
+    for (const bool synced : {false, true}) EveryTimeMatchesTheHistory(synced);
     OneTableAndANewerTable();
     FeatureEnabledAfterTheSeal();
 #endif

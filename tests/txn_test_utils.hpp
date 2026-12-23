@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -183,19 +184,21 @@ bool ThrowsAs(F&& f) {
 // starts again, as a client does.
 template <class Begin, class Run>
 void BeginWithWrites(Begin&& begin, Run&& run, const std::vector<std::string>& writes) {
-    for (int attempt = 0;; ++attempt) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;) {
         const auto begun = begin();
         test::RequireReply(begun == "+OK\r\n", begun, "+OK\r\n");
         bool busy = false;
         for (const auto& write : writes) {
             const auto reply = run(write);
-            busy = attempt < 1000 && reply.starts_with("-ERR CONFLICT reason=snapshot_busy");
+            busy = reply.starts_with("-ERR CONFLICT reason=snapshot_busy") && std::chrono::steady_clock::now() < deadline;
             if (busy) break;
             test::RequireReply(reply == "_\r\n", reply, "_\r\n");
         }
         if (!busy) return;
         const auto closed = run(std::string("ROLLBACK"));
         test::RequireReply(closed == "+OK\r\n", closed, "+OK\r\n");
+        std::this_thread::yield();
     }
 }
 

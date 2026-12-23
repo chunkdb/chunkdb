@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -204,7 +205,10 @@ class WalArchiver {
     // Ships a seal record staged before a crash and makes it the chain's last.
     void FinishStagedRecords();
     [[nodiscard]] CatalogCapture CaptureCatalog(std::stop_token cancel);
+    // The caller holds a lease of `table`. After some passes without a time
+    // bound this pauses the admission of a table that never rests.
     [[nodiscard]] std::optional<ChunkStore::ArchiveSeal> TrySampleTimeCut(Table& table, ChunkStore& store);
+    [[nodiscard]] std::optional<ChunkStore::ArchiveSeal> SampleTimeCut(Table& table, ChunkStore& store, bool paused);
     // Stages `bytes` as `<directory>/<name>` unless that file is already staged.
     void StageBytes(const std::filesystem::path& directory, const std::string& name, const std::vector<std::uint8_t>& bytes);
     void UseLastCapture(WalArchiveTableEntry& entry) const;
@@ -252,6 +256,11 @@ class WalArchiver {
     std::uint64_t last_attempt_ms_ = 0U;
     std::uint64_t persisted_time_floor_ms_ = 0U;
     const bool time_enabled_;
+    // The passes since the last time bound of each table and the time that
+    // this pass may still keep tables from writing. Under pass_mutex_.
+    std::map<StoreId, std::uint32_t> passes_without_time_;
+    std::chrono::steady_clock::duration time_pause_limit_;
+    std::chrono::steady_clock::duration time_pause_left_{};
     // Names already shipped by this process, so unchanged manifests, users
     // and ledger files are not shipped again each pass. Under pass_mutex_.
     std::map<StoreId, std::string> shipped_manifests_;

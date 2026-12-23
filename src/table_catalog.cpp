@@ -1283,7 +1283,8 @@ std::optional<Table::Lease> Table::TryAcquireForArchive(const char** fence_reaso
 }
 
 void Table::ReleaseLease() noexcept {
-    if (active_leases_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+    // The archiver waits with a lease of its own, so its wait ends at one.
+    if (active_leases_.fetch_sub(1, std::memory_order_seq_cst) <= 2 &&
         state_.load(std::memory_order_seq_cst) == State::kBusy) {
         // The waiter checks the count under the mutex before it sleeps, so
         // taking the mutex here cannot miss it.
@@ -1617,8 +1618,6 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto activation = ReadFeatureActivationJournal(config_.data_dir);
     if (activation && config_.allow_multiple_processes)
         throw std::runtime_error("pending feature activation requires the exclusive writer lock");
-    if (activation && activation->feature == kFeatureSharedDurabilityLog && config_.wal_archive.enabled())
-        throw std::runtime_error("finish shared_durability_log activation with WAL archiving off");
     const auto read_directory = [&] {
         auto manifest = ReadDataDirManifest(config_.data_dir);
         if (!manifest) throw std::runtime_error("data directory manifest disappeared during startup");
@@ -1661,13 +1660,11 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         // read-only under the exclusive process lock.
         config_.access_mode = AccessMode::kReadOnly;
     }
-    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, config_.wal_archive.enabled());
+    CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode);
     const auto migrations_at_open = RecoverMigrations(config_.data_dir, config_.access_mode);
     if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
     else RequireNoPendingTableSwap(config_.data_dir);
     if (config_.wal_archive.enabled()) {
-        // Migration recovery can have just published a staged table.
-        CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode, true);
         auto manifest = read_directory();
         if ((manifest.features.incompat & kFeatureWalArchiveTime) != 0U)
             archive_time_floor_ms_.store(PrepareWalArchiveTimeFloor(config_.data_dir, manifest.data_dir_id, true),
@@ -2705,7 +2702,7 @@ StoreManifest TableCatalog::ReadOpenableManifest(const std::filesystem::path& di
 FeatureFlags TableCatalog::NewTableFeatures(FeatureFlags directory_features, const TableOptions& options,
     bool follower) const {
     auto features = TableScopedFeatures(directory_features);
-    if (config_.shared_durability_log_for_new_tables && !follower && !managed_writes_ && !config_.wal_archive.enabled() &&
+    if (config_.shared_durability_log_for_new_tables && !follower && !managed_writes_ &&
         !config_.allow_multiple_processes && options.durability_mode == DurabilityMode::kFsyncWal)
         features.incompat |= kFeatureSharedDurabilityLog;
     return features;
@@ -4221,8 +4218,6 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
     const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
-    if (shared_log && config_.wal_archive.enabled())
-        throw FeatureAdmissionError("feature_unavailable", std::string(name), "shared durability log requires WAL archiving off");
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();
     auto directory = ReadDataDirManifest(config_.data_dir);

@@ -774,9 +774,6 @@ void BackupKeepsTheIdsOfItsCut() {
     Expect(Transaction(s, {"group"}, body), group);
 }
 
-// Shared durability logs and archiving exclude each other.
-void Unmarked(chunkdb::CatalogConfig& config) { config.shared_durability_log_for_new_tables = false; }
-
 Configure Archived(const std::filesystem::path& archive, std::chrono::milliseconds window = 600s) {
     return [archive, window](chunkdb::CatalogConfig& config) {
         config.wal_archive.directory = archive;
@@ -821,7 +818,7 @@ void ArchiveHoldsIds() {
     std::string first, second, group, late;
     std::uint64_t seal = 0U;
     {
-        Server s(data, Unmarked);
+        Server s(data);
         s.Tables();
         first = Set(s, 1, "first");
     }

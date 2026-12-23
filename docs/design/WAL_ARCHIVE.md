@@ -27,11 +27,15 @@ A table needs the `feed_slots` feature, which new tables have; a writer refuses 
 One archiver thread serves the server and runs a pass at start, every `--archive-interval-ms` (60000) and at clean shutdown. Per table, under a shared catalog lease:
 
 1. If time certification is active and only the archiver's lease is present, raise the table clock to the maximum of the wall clock, the directory floor and the current table clock. A read-modify-write on the existing lease counter orders that advance before later acquisitions. If the count still shows one lease, all older writers have completed and S can be sampled as next revision minus one. Advance the directory floor to the resulting bound B. An overlapping lease leaves B at zero and the pass samples an ordinary revision cut. Followers always use zero because APPLY carries the primary's timestamps.
-2. Wait until producers bounded at or below S finish, then seal the sampled revision. Time sampling leaves table admission open. It can contend on the shared lease counter and clock atomics and adds no locks or clock reads to requests.
+2. Wait until producers bounded at or below S finish, then seal the sampled revision. Outside a pause, time sampling leaves table admission open. It can contend on the shared lease counter and clock atomics and adds no locks or clock reads to requests.
 3. Flush and sync the staged WAL batches up to S, as a slot synchronization does.
 4. Checkpoint every chunk whose live WAL holds a frame at or below S; each such frame is now in a sealed segment.
 5. Hard-link every sealed segment, its descriptor and any pinned base image not staged yet into `.chunkdb.archive/table.<epoch>/`. Sync that directory and its parent before feed retention can remove the `.chunkdb.feed/` names, including on retry.
 6. Stage the table manifest when it changes. A new segment is linked only after its manifest is durable in the same directory, so a retry can check pending segments even after DROP TABLE.
+
+Under constant load the archiver almost never has the only lease, so a restore to a time would have no points. After three passes of a table without a time bound, the next pass closes its admission until the archiver has the only lease, samples B and S, and opens it before step 2. The pause has a strict limit of 50 ms for all tables of a pass together, because one commit can need several of them. The tables that wait longest come first. A table that used the whole limit without success gets its next pause after three more passes. A cross-table commit or a write with a request ID takes its leases before it waits for the commit slot of the directory. So the pause drains the whole queue of that slot, and a long queue can use up the limit in every try. Writes and reads wait for the end of the pause. A transaction that takes its snapshot during it gets `CONFLICT reason=snapshot_busy`, as during a backup cut.
+
+A table with a [shared durability log](WAL_FLUSH_SHARING.md) takes the same steps. Its frames keep their flag in the segment. A chunk stays locked until the shared log is synced or the frame is cut off, so a segment has no unacknowledged frame. The checkpoint writes the coverage of the chunk to the shared log before it publishes the image, so recovery never writes into a sealed segment.
 
 A checkpoint deferred by a running backup leaves the table without a seal point in this pass; its staged files still ship.
 Capture samples names, epochs, manifests, users, the migrations ledger and the catalog timestamp under the backup metadata gate and catalog operations mutex. This keeps table DDL and grant changes on one side of the same decision. Capture releases both locks before staging the bytes. The seal's capture timestamp advances past its predecessor and any assigned attempt even when the wall clock moves backwards.
@@ -110,7 +114,7 @@ For each selected table, choose the first such certifying seal, then stop immedi
 
 Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark.
 
-A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it.
+A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it. A marked frame of a shared durability log enables that feature in the table manifest in the same way. It also sets a `relaxed` table to `fsync-wal`, because only a synced table can have the log.
 
 ### Commits over several tables
 

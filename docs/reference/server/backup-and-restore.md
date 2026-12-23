@@ -26,7 +26,7 @@ A multi-table backup captures each table's revision at one common cut. Ordinary 
 
 DROP TABLE, ALTER TABLE ... RENAME TO, SWAP TABLES, MIGRATE, RECOVER TABLE, PROMOTE TABLE and WAL archive passes can wait while a backup captures the source. Copying and stream delivery run outside that wait.
 
-For a table with `shared_durability_log`, a backup copies the native WAL of the cut. Restoring a directory backup preserves the feature, and restoring a stream produces a table that uses native WAL. RESTORE TABLE of a marked table requires WAL archiving off. No [WAL archive restore](archive-restore.md) accepts a backup that contains one.
+For a table with `shared_durability_log`, a backup copies the native WAL of the cut. Restoring a directory backup preserves the feature, and restoring a stream produces a table that uses native WAL. A [WAL archive restore](archive-restore.md) preserves it too.
 
 RESTORE TABLE never replaces a table. Use SWAP TABLES from [Table names](../tables/table-names.md) to put the restored table under the live name.
 
