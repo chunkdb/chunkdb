@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <set>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
@@ -19,6 +18,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "cql.hpp"
 #include "feature_activation_records.hpp"
+#include "feature_flags.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
@@ -27,12 +27,13 @@
 #include "replication_genesis.hpp"
 #include "replication_log_segments.hpp"
 #include "replication_tree.hpp"
+#include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
-#include "user_registry.hpp"
+#include "users.hpp"
 
 namespace chunkdb {
 namespace {
@@ -78,12 +79,10 @@ void CheckMembership(const ReplicationMembership& membership) {
     (void)EncodeMemberRecord(own);  // checks them
     if (membership.founders.empty()) return;
     if (membership.joined) Bad("a joined member has no bootstrap roster");
-    std::set<std::string_view> users;
     std::string_view previous;
     bool local = false;
-    for (const auto& [record, user] : membership.founders) {
+    for (const auto& record : membership.founders) {
         if (!previous.empty() && previous >= record.name) Bad("unordered or duplicate member ID");
-        if (!IsValidUserName(user) || !users.insert(user).second) Bad("invalid or duplicate peer user");
         if (record.incoming || record.wants_vote) Bad("a bootstrap roster has no change in progress");
         previous = record.name;
         local = local || (record.identity == membership.identity && record.name == membership.local_member &&
@@ -176,8 +175,7 @@ std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembershi
             (state.synchronous ? kSynchronous : 0U)));
         roster.push_back(static_cast<std::uint8_t>(membership.founders.size()));
         for (const auto& founder : membership.founders) {
-            PutText(roster, founder.user);
-            const auto record = EncodeMemberRecord(founder.record);
+            const auto record = EncodeMemberRecord(founder);
             roster.insert(roster.end(), record.begin(), record.end());
         }
         WriteLe16(sections, kBootstrapSection);
@@ -245,11 +243,7 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
         const auto count = roster.Byte();
         if (count == 0U || count > kMaxGroupMembers) Bad("expected 1 to 64 voters");
         membership.founders.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            auto& founder = membership.founders.emplace_back();
-            founder.user = roster.Text();
-            founder.record = roster.Record();
-        }
+        for (std::size_t i = 0; i < count; ++i) membership.founders.push_back(roster.Record());
         if (!roster.End()) Bad("trailing membership bytes");
     }
     CheckMembership(membership);
@@ -286,22 +280,21 @@ ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path
     membership.genesis = ParseHex<crypto::Sha256Digest{}.size()>(value);
     while (next_record()) {
         std::istringstream voter_line(line);
-        ReplicationFounder founder;
-        if (!(voter_line >> key >> founder.record.name >> founder.record.endpoint >> founder.user) ||
-                (key != "voter" && key != "learner") || voter_line >> extra)
-            Bad("expected voter MEMBER ENDPOINT USER line");
-        founder.record.identity = BootstrapIdentity(membership.group, founder.record.name);
-        founder.record.voter = key == "voter";
-        founder.record.admitted = 1U;
+        MemberRecord founder;
+        if (!(voter_line >> key >> founder.name >> founder.endpoint) || (key != "voter" && key != "learner") ||
+                voter_line >> extra)
+            Bad("expected voter MEMBER ENDPOINT line");
+        founder.identity = BootstrapIdentity(membership.group, founder.name);
+        founder.voter = key == "voter";
+        founder.admitted = 1U;
         membership.founders.push_back(std::move(founder));
         if (membership.founders.size() > kMaxGroupMembers) Bad("too many voters");
     }
-    std::ranges::sort(membership.founders, {}, [](const auto& founder) { return std::string_view(founder.record.name); });
-    const auto local = std::ranges::find(membership.founders, membership.local_member,
-        [](const auto& founder) -> const std::string& { return founder.record.name; });
+    std::ranges::sort(membership.founders, {}, &MemberRecord::name);
+    const auto local = std::ranges::find(membership.founders, membership.local_member, &MemberRecord::name);
     if (local == membership.founders.end()) Bad("local member is missing from the voter roster");
-    membership.identity = local->record.identity;
-    membership.endpoint = local->record.endpoint;
+    membership.identity = local->identity;
+    membership.endpoint = local->endpoint;
     CheckMembership(membership);
     return membership;
 }
@@ -331,7 +324,7 @@ GroupMembers FoundingMembers(const ReplicationMembership& membership) {
         result.members.push_back(std::move(founder));
         return result;
     }
-    for (const auto& founder : membership.founders) result.members.push_back(founder.record);
+    result.members = membership.founders;
     std::ranges::sort(result.members, {}, &MemberRecord::identity);
     return result;
 }
@@ -395,11 +388,7 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
     if ((manifest.features.incompat & kFeatureCatalogRevision) == 0U || !catalog || catalog->in_progress ||
             catalog->revision == std::numeric_limits<std::uint64_t>::max())
         Bad("settle the catalog baseline with --print-replication-genesis before bootstrapping");
-    const auto users = ReadUsersFile(root);
-    if (!users || std::ranges::any_of(requested.founders, [&](const auto& founder) {
-            return !users->users.contains(founder.user);
-        }))
-        Bad("the genesis users file must contain every peer user");
+    if (!ReadUsersFile(root)) Bad("the genesis needs a users file");
     if (ReplicationGenesis::Digest(root, manifest, false) != requested.genesis)
         Bad("directory differs from the requested genesis cut");
 }
@@ -586,11 +575,9 @@ ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
     std::optional<DirectoryLogPosition> cut, std::optional<std::uint64_t> current_term)
     : membership(std::move(value)), committed(cut), term(current_term) {}
 
-ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
-    std::string_view identity, std::string_view genesis, std::span<const std::uint8_t> member,
-    std::shared_ptr<const MemberRecord>& ticket) const {
-    if (!bound || !membership || group != StoreIdHex(membership->group) ||
-        genesis != ReplicationDigestHex(membership->genesis))
+ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view group, std::string_view identity,
+    std::string_view genesis, std::span<const std::uint8_t> member, std::shared_ptr<const MemberRecord>& ticket) const {
+    if (!membership || group != StoreIdHex(membership->group) || genesis != ReplicationDigestHex(membership->genesis))
         return Admission::kMismatch;
     MemberRecord sender;
     try {
@@ -598,14 +585,22 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     } catch (const std::runtime_error&) {
         return Admission::kMismatch;
     }
-    if (sender.identity == membership->identity || identity != StoreIdHex(sender.identity)) return Admission::kMismatch;
-    const auto founder = std::ranges::find(membership->founders, sender.identity,
-        [](const auto& value) -> const MemberIdentity& { return value.record.identity; });
-    if (founder == membership->founders.end() || founder->user != user) return Admission::kMismatch;
-    if (election && election->Removed(sender)) return Admission::kRemoved;
-    const auto known = election ? election->Member(sender.identity) : std::optional(founder->record);
-    // The rights of a member change, but not what others dial.
-    if (!known || known->name != sender.name || known->endpoint != sender.endpoint) return Admission::kMismatch;
+    // Only a request to join has no admitted index.
+    if (sender.identity == membership->identity || identity != StoreIdHex(sender.identity) || sender.admitted == 0U)
+        return Admission::kMismatch;
+    if (election) {
+        switch (election->Introduce(sender)) {
+            case ReplicationElection::Introduction::kMember: break;
+            case ReplicationElection::Introduction::kMismatch: return Admission::kMismatch;
+            case ReplicationElection::Introduction::kRemoved: return Admission::kRemoved;
+            case ReplicationElection::Introduction::kFull: return Admission::kFull;
+        }
+    } else {
+        const auto founding = FoundingMembers(*membership);
+        const auto* const known = founding.Find(sender.identity);
+        if (known == nullptr || known->name != sender.name || known->endpoint != sender.endpoint)
+            return Admission::kMismatch;
+    }
     auto prepared = std::make_shared<const MemberRecord>(std::move(sender));
     std::lock_guard lock(mutex_);
     auto& current = live_[prepared->identity];
@@ -779,12 +774,16 @@ ReplicationStatement ReplicationRpcStatement(const std::string& instance, const 
     return statement;
 }
 
+std::optional<std::string> RefuseRemovedPeer(ReplicationElection& election, const MemberRecord& sender) {
+    if (election.Introduce(sender) != ReplicationElection::Introduction::kRemoved) return std::nullopt;
+    return Protocol::Error("AUTH_FAILED", "this member was removed from the group", {{"reason", "member_removed"}});
+}
+
 std::string HandleReplicationRpc(ReplicationElection& election, const MemberRecord& sender, const cql::ReplicationRpc& rpc,
     std::span<const std::optional<std::string>> parameters) {
     // Before its term is read, or a member that is gone could still force an
-    // election.
-    if (election.Removed(sender))
-        return Protocol::Error("AUTH_FAILED", "this member was removed from the group", {{"reason", "member_removed"}});
+    // election. Entries can also change the list since the greeting.
+    if (auto refused = RefuseRemovedPeer(election, sender)) return std::move(*refused);
     ElectionRequest request{rpc.vote, rpc.term, {rpc.previous_term, rpc.previous_index},
         ParseHex<32U>(rpc.prefix), rpc.commit};
     if (rpc.payload.index != 0U) {
@@ -894,6 +893,10 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         map.Text("identity", StoreIdHex(membership->identity));
         map.Text("genesis", ReplicationDigestHex(membership->genesis));
         map.Number("configuration_index", members.index);
+    }
+    if (kind == ReplicationGroupReply::kPeerHello) {
+        map.Number("entry_version", kReplicationEntryVersion);
+        map.Number("known_features", kKnownFeatures.incompat);
     }
     if (status || (show && group->term)) map.Number("term", term);
     if (status) {

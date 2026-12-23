@@ -287,6 +287,7 @@ void ConnectionsFollowTheLog() {
     Endpoint first;
     Endpoint second;
     Endpoint third;
+    Endpoint fourth;
     Cluster group(3U, 0U, {}, {founders[0].Uri(), founders[1].Uri(), founders[2].Uri()});
     group.Elect(0U, 1U);
     auto& member = group[1];
@@ -297,9 +298,17 @@ void ConnectionsFollowTheLog() {
     assert(request.previous.index == 1U && request.previous.term == 1U && members.index == 1U);
     const auto start = request;
 
+    const auto secret = group.temp.path() / "secret";
+    {
+        std::ofstream out(secret);
+        out << "a-secret-of-this-group\n";
+        out.close();
+        assert(out);
+    }
+    std::filesystem::permissions(secret, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
     // A missing file of certificates ends each connection before its login.
     const ReplicationPeerCredentials credentials{
-        (group.temp.path() / "no-password").string(), (group.temp.path() / "no-certificates").string()};
+        std::make_shared<const PeerSecret>(secret.string()), (group.temp.path() / "no-certificates").string()};
     const auto workers = StartElectionWorkers(group.Group(1U), credentials, root,
         [](const ElectionDirectory&, ReceivedSnapshot&, const ReplicationTreeStager&) {});
     founders[0].Await();
@@ -364,6 +373,16 @@ void ConnectionsFollowTheLog() {
     while (second.Take()) {}
     third.Await(5U);
     assert(!second.Take() && !first.Take());
+    // A member that introduced itself gets a connection too, before the log of
+    // B has its admission.
+    MemberRecord candidate;
+    candidate.identity.fill(0xeeU);
+    candidate.voter = true;
+    candidate.admitted = 100U;
+    candidate.name = "f";
+    candidate.endpoint = fourth.Uri();
+    assert(member.Introduce(candidate) == ReplicationElection::Introduction::kMember);
+    fourth.Await();
     // The connections to the others went on.
     while (founders[0].Take()) {}
     founders[0].Await();

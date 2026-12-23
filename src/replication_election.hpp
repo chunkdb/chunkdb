@@ -120,6 +120,14 @@ struct ElectionPeer {
     std::uint64_t since = 0;
 };
 
+// What the program of a member can store, as its greeting says.
+struct MemberVersions {
+    // kReplicationEntryVersion of that program, 0 while unknown.
+    std::uint64_t entry_version = 0;
+    // The incompatible feature bits that it can open.
+    std::uint64_t known_features = 0;
+};
+
 // The other members that this one has to reach.
 struct ElectionPeers {
     std::uint64_t version = 0;
@@ -156,18 +164,27 @@ class ReplicationElection {
     ReplicationElection& operator=(const ReplicationElection&) = delete;
 
     const std::string instance;
-    // The record of a member in the latest or in the committed configuration.
+    // The record of a member in the latest or in the committed configuration,
+    // or the one it introduced itself with.
     [[nodiscard]] std::optional<MemberRecord> Member(const MemberIdentity& identity) const;
     // The record that this member shows to the others.
     [[nodiscard]] MemberRecord Self() const;
-    // Whether the group took this member out: both configurations lack it,
-    // although its admission is committed here.
-    [[nodiscard]] bool Removed(const MemberRecord& member) const;
+    // A member that proved the peer secret names itself. The log here can lag
+    // behind the one that admitted it, although that member may already lead or
+    // need a vote. It is then a peer until its admission commits here: this
+    // member connects to it, may vote for it and takes its entries. It counts in
+    // no quorum, and this member asks it for nothing. The answer is kRemoved if
+    // both configurations lack it although its admission is committed here: the
+    // group took it out. One that claims to be a founder and is none gets
+    // kMismatch while nothing is committed.
+    enum class Introduction { kMember, kMismatch, kRemoved, kFull };
+    [[nodiscard]] Introduction Introduce(const MemberRecord& member);
     // Another member said so of this one, which then starts no election any
     // more. Whether that is news.
     bool NoteRemoved();
-    // Every member of both configurations but this one. The second call waits
-    // until they differ from a version that the caller has seen.
+    // Every member of both configurations but this one, and those that
+    // introduced themselves. The second call waits until they differ from a
+    // version that the caller has seen.
     [[nodiscard]] ElectionPeers Peers() const;
     [[nodiscard]] ElectionPeers WaitForPeers(std::uint64_t seen, std::stop_token stop);
     [[nodiscard]] ElectionStatus Status() const;
@@ -180,7 +197,13 @@ class ReplicationElection {
     // Register the incarnation observed at the peer's configured TLS
     // endpoint. Clear it when the outbound control connection closes. A peer
     // that left the group has no part in any of these calls.
-    void SetPeerInstance(const MemberIdentity& peer, std::string instance_id, bool synchronous = false);
+    void SetPeerInstance(const MemberIdentity& peer, std::string instance_id, bool synchronous = false,
+        MemberVersions versions = {});
+    // Whether every other voter has said in this term that it can store such
+    // entries. A majority is not enough: a voter that refuses one stays out
+    // until its upgrade, and the next failure then stops the writes. The caller
+    // knows its own version.
+    [[nodiscard]] bool EveryVoterKnows(const MemberVersions& needed) const;
     [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
     [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);

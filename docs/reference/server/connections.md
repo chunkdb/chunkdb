@@ -14,7 +14,7 @@ Use `id` from SHOW CONNECTIONS or `connection_id` from HELLO as the unsigned 64-
 - CANCEL: `{cancelled: bool}`, whether cancellation was accepted before the target statement's decision.
 - KILL CONNECTION: `{killed: bool}`, whether closure was requested for the target connection. An accepted self-kill includes `reason: "self_kill"`.
 
-`state` is `handshake`, `idle`, `queued`, `running`, `writing`, `watch` or `closing`. `statement` contains only the statement verb. An empty user or statement is null.
+`state` is `handshake`, `idle`, `queued`, `running`, `writing`, `watch` or `closing`. `statement` contains only the statement verb. An empty user or statement is null. The user `chunkdb.peer` is another member of the [replication group](replication-group.md).
 
 `progress` is null except while one of these statements works:
 

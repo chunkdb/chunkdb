@@ -54,6 +54,7 @@ struct Peer {
     // The last entry that its tables have, as it reported.
     std::uint64_t applied = 0;
     bool synchronous = false;
+    MemberVersions versions{};
     // It granted its vote in the running election.
     bool voted = false;
     // It answered in this round of heartbeats.
@@ -96,8 +97,13 @@ struct ReplicationElection::State {
     const ReplicationMembership membership;
     const MemberIdentity local;
     // Every member of the latest and of the committed configuration but this
-    // one. A caller that waits keeps its peer, which can leave meanwhile.
+    // one, and the introduced ones. A caller that waits keeps its peer, which
+    // can leave meanwhile.
     std::map<MemberIdentity, std::shared_ptr<Peer>> peers{};
+    // Members whose admission is not committed here, as they named themselves.
+    // One stays even while the log names it, because a later entry that is not
+    // committed either can take it out again.
+    std::map<MemberIdentity, MemberRecord> introduced{};
     // Both configurations as SyncPeers last saw them, and how often the set of
     // peers has changed.
     std::array<Members, 2U> dialed{};
@@ -209,6 +215,12 @@ struct ReplicationElection::State {
         const auto* const member = Latest().Find(identity);
         return member ? member : Settled().Find(identity);
     }
+    // The same, or a member that only introduced itself.
+    const MemberRecord* Reachable(const MemberIdentity& identity) const {
+        if (const auto* const member = Known(identity)) return member;
+        const auto found = introduced.find(identity);
+        return found == introduced.end() ? nullptr : &found->second;
+    }
     std::shared_ptr<Peer> FindPeer(const MemberIdentity& identity) const {
         const auto found = peers.find(identity);
         return found == peers.end() ? nullptr : found->second;
@@ -259,26 +271,33 @@ struct ReplicationElection::State {
     void SyncPeers() {
         const auto& latest = boundaries.back().members;
         const auto& settled = At(committed).members;
-        if (dialed[0] == latest && dialed[1] == settled) return;
+        // The committed log now says itself whether that member is in the group.
+        const bool decided = std::erase_if(introduced,
+            [this](const auto& entry) { return entry.second.admitted <= committed; }) != 0U;
+        if (dialed[0] == latest && dialed[1] == settled && !decided) return;
         dialed = {latest, settled};
+        Dial();
+    }
+    void Dial() {
         // One batch of entries can remove a member and add it at another
         // endpoint. What the old one confirmed says nothing about the new one.
         bool changes = std::erase_if(peers, [this](const auto& peer) {
-            const auto* const member = Known(peer.first);
+            const auto* const member = Reachable(peer.first);
             return member == nullptr || member->endpoint != peer.second->endpoint;
         }) != 0U;
-        // The latest configuration first, as in Known.
-        for (const auto& group : dialed) {
-            for (const auto& member : group->members) {
-                if (member.identity == local || peers.contains(member.identity)) continue;
-                auto peer = std::make_shared<Peer>();
-                peer->endpoint = member.endpoint;
-                peer->since = peers_version + 1U;
-                peer->probe = Last().index;
-                peers.emplace(member.identity, std::move(peer));
-                changes = true;
-            }
-        }
+        const auto add = [&](const MemberRecord& member) {
+            if (member.identity == local || peers.contains(member.identity)) return;
+            auto peer = std::make_shared<Peer>();
+            peer->endpoint = member.endpoint;
+            peer->since = peers_version + 1U;
+            peer->probe = Last().index;
+            peers.emplace(member.identity, std::move(peer));
+            changes = true;
+        };
+        // The latest configuration first, as in Reachable.
+        for (const auto& group : dialed)
+            for (const auto& member : group->members) add(member);
+        for (const auto& member : introduced) add(member.second);
         if (!changes) return;
         ++peers_version;
         peer_work.notify_all();
@@ -657,6 +676,8 @@ struct ReplicationElection::State {
             peer->probe = Last().index;
             peer->matched = peer->confirmed = peer->announced = 0;
             peer->stalled = peer->in_flight = false;
+            // One that is away can return with another program.
+            if (peer->instance.empty()) peer->versions = {};
         }
         Stage(Kind::kTermStart, boundaries.back().members);
         role = Role::kLeader;
@@ -733,7 +754,7 @@ ReplicationElection::~ReplicationElection() = default;
 std::optional<MemberRecord> ReplicationElection::Member(const MemberIdentity& identity) const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    const auto* const member = s.Known(identity);
+    const auto* const member = s.Reachable(identity);
     return member ? std::optional(*member) : std::nullopt;
 }
 
@@ -751,10 +772,24 @@ MemberRecord ReplicationElection::Self() const {
     return own;
 }
 
-bool ReplicationElection::Removed(const MemberRecord& member) const {
-    const auto& s = *state_;
+ReplicationElection::Introduction ReplicationElection::Introduce(const MemberRecord& member) {
+    auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    return s.Known(member.identity) == nullptr && member.admitted <= s.committed;
+    const auto* const reachable = s.Reachable(member.identity);
+    // The rights of a member change, but not what others dial.
+    if (reachable && (reachable->name != member.name || reachable->endpoint != member.endpoint))
+        return Introduction::kMismatch;
+    // The founders count as known from the start, before anything commits. A
+    // stranger that claims to be one comes from another bootstrap file.
+    if (member.admitted <= std::max(s.committed, s.Settled().index)) {
+        if (reachable) return Introduction::kMember;
+        return member.admitted <= s.committed ? Introduction::kRemoved : Introduction::kMismatch;
+    }
+    if (s.introduced.contains(member.identity)) return Introduction::kMember;
+    if (s.introduced.size() >= kMaxGroupMembers) return reachable ? Introduction::kMember : Introduction::kFull;
+    s.introduced.emplace(member.identity, member);
+    s.Dial();
+    return Introduction::kMember;
 }
 
 bool ReplicationElection::NoteRemoved() {
@@ -770,7 +805,7 @@ ElectionPeers ReplicationElection::Peers() const {
     std::lock_guard lock(s.mutex);
     ElectionPeers peers{.version = s.peers_version, .members = {}};
     for (const auto& peer : s.peers) {
-        const auto* const member = s.Known(peer.first);
+        const auto* const member = s.Reachable(peer.first);
         if (member == nullptr) continue;
         auto& entry = peers.members.emplace_back();
         entry.record = *member;
@@ -903,10 +938,10 @@ ElectionStatus ReplicationElection::Status() const {
     status.role = !s.enabled ? "fenced" : s.role == Role::kLeader ? "leader" :
         s.role == Role::kCandidate ? "candidate" : left ? "removed" : s.Eligible(s.local) ? "follower" : "learner";
     if (const auto& vote = s.Hard().voted_for; vote != MemberIdentity{}) {
-        const auto* const member = s.Known(vote);
+        const auto* const member = s.Reachable(vote);
         status.voted_for = member ? member->name : StoreIdHex(vote);
     }
-    if (const auto* const leader = s.Known(s.leader)) {
+    if (const auto* const leader = s.Reachable(s.leader)) {
         status.leader = leader->name;
         status.leader_endpoint = leader->endpoint;
     }
@@ -922,8 +957,10 @@ ElectionStatus ReplicationElection::Status() const {
     status.applied_durable = s.log.applied();
     if (!s.synchronous || s.role != Role::kLeader) return status;
     for (const auto& [identity, peer] : s.peers) {
+        const auto* const member = s.Known(identity);
+        if (member == nullptr) continue;
         auto& entry = status.peers.emplace_back();
-        entry.member = s.Known(identity)->name;
+        entry.member = member->name;
         entry.identity = identity;
         entry.connected = !peer->instance.empty();
         entry.matched = peer->matched;
@@ -959,14 +996,18 @@ void ReplicationElection::RaiseVersionFloor(std::uint64_t floor) {
     s.manifest = std::move(*live);
 }
 
-void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::string instance_id, bool synchronous) {
+void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::string instance_id, bool synchronous,
+    MemberVersions versions) {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     const auto found = s.FindPeer(identity);
     if (!found) return;
     auto& peer = *found;
     // A closed connection says nothing about the member's directory.
-    if (!instance_id.empty()) peer.synchronous = synchronous;
+    if (!instance_id.empty()) {
+        peer.synchronous = synchronous;
+        peer.versions = versions;
+    }
     if (peer.instance != instance_id) {
         peer.instance = std::move(instance_id);
         ++peer.sequence;
@@ -975,13 +1016,24 @@ void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::s
     }
 }
 
+bool ReplicationElection::EveryVoterKnows(const MemberVersions& needed) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    return std::ranges::all_of(s.Latest().members, [&](const MemberRecord& member) {
+        if (member.identity == s.local || !State::Votes(&member)) return true;
+        const auto peer = s.FindPeer(member.identity);
+        return peer && peer->versions.entry_version >= needed.entry_version &&
+            (needed.known_features & ~peer->versions.known_features) == 0U;
+    });
+}
+
 std::optional<ElectionRequest> ReplicationElection::Request(const MemberIdentity& identity) {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     const auto found = s.FindPeer(identity);
     if (!found) return std::nullopt;
     auto& peer = *found;
-    if (!s.enabled || peer.instance.empty() || s.role == Role::kFollower ||
+    if (!s.enabled || peer.instance.empty() || s.role == Role::kFollower || !s.Known(identity) ||
             (s.role == Role::kCandidate && (!s.Eligible(identity) || peer.voted)))
         return std::nullopt;
     const bool vote = s.role == Role::kCandidate;
@@ -1132,6 +1184,9 @@ void ReplicationElection::Observe(const MemberIdentity& identity, const Election
     std::lock_guard lock(s.mutex);
     const auto found = s.FindPeer(identity);
     if (!s.enabled || !found || found->instance.empty()) return;
+    // One that only introduced itself can have left the group in entries that
+    // are not here yet. Its greeting then has no say about the term.
+    if (!s.Known(identity)) return;
     auto& peer = *found;
     // A learner can hold a higher term from an abandoned joint change. The
     // leader must pass that term before the learner accepts its appends.

@@ -16,6 +16,7 @@
 
 #include "chunk_connection.hpp"
 #include "chunkdb/logging.hpp"
+#include "cql.hpp"
 #include "decimal.hpp"
 #include "replication_election.hpp"
 #include "replication_push.hpp"
@@ -50,44 +51,10 @@ std::uint64_t Number(const ChunkReplyMap& reply, std::string_view name) {
     Refuse("invalid peer reply number " + std::string(name));
 }
 
-std::optional<std::chrono::milliseconds> StatementRetryDelay(std::string_view reply) {
-    constexpr std::string_view code = "ERR RATE_LIMITED ";
-    if (!reply.starts_with(code)) return std::nullopt;
-    reply.remove_prefix(code.size());
-    std::string_view reason;
-    std::optional<std::uint64_t> delay;
-    while (!reply.empty()) {
-        const auto end = reply.find(' ');
-        const auto field = reply.substr(0U, end);
-        const auto equals = field.find('=');
-        if (equals == std::string_view::npos) break;
-        const auto value = field.substr(equals + 1U);
-        const auto key = field.substr(0U, equals);
-        if (key == "reason") reason = value;
-        else if (key == "retry_after_ms") delay = ParseDecimal<std::uint64_t>(value);
-        if (end == std::string_view::npos) break;
-        reply.remove_prefix(end + 1U);
-    }
-    if (reason != "statements_per_sec" || !delay || *delay == 0U || *delay > 1000U) return std::nullopt;
-    return std::chrono::milliseconds(*delay);
-}
-
 ChunkReplyMap QueryPeer(ChunkConnection& peer, const ReplicationStatement& statement, Clock::time_point deadline,
     std::stop_token stop) {
-    for (;;) {
-        try {
-            return peer.QueryMap(statement.line, deadline, stop, statement.parameter ? &*statement.parameter : nullptr);
-        } catch (const ServerReplyError& error) {
-            const auto delay = StatementRetryDelay(error.reply());
-            if (!delay) throw;
-            const auto retry = Clock::now() + *delay;
-            if (retry >= deadline) Refuse("statement rate limit exceeds the peer transfer deadline");
-            std::mutex mutex;
-            std::condition_variable_any wake;
-            std::unique_lock lock(mutex);
-            wake.wait_until(lock, stop, retry, [] { return false; });
-        }
-    }
+    return peer.QueryMap(statement.line, deadline, std::move(stop),
+        statement.parameter ? &*statement.parameter : nullptr);
 }
 
 #ifdef _WIN32
@@ -196,17 +163,21 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const MemberRe
     auto& election = *group.election;
     bool disconnected = false;
     while (!stop.stop_requested() && election.Status().enabled) {
+        // Whether the other side has proved that it knows the peer secret.
+        bool proven = false;
         try {
 #ifdef _WIN32
             const WinsockSession sockets;
 #endif
             const auto deadline = Clock::now() + 5 * kReplicationHeartbeat;
             ChunkConnection peer(options, deadline, stop);
+            proven = true;
             const auto greeting = GreetElectionPeer(peer, group, destination, deadline, stop);
             const auto& instance = Field(greeting, "instance_id", '$');
             const auto mode = greeting.find("sync_writes");
             const bool synchronous = mode != greeting.end() && mode->second.text == "t";
-            election.SetPeerInstance(destination.identity, instance, synchronous);
+            const MemberVersions versions{Number(greeting, "entry_version"), Number(greeting, "known_features")};
+            election.SetPeerInstance(destination.identity, instance, synchronous, versions);
             election.Observe(destination.identity, {}, {.term = Number(greeting, "term")});
             disconnected = false;
             while (!stop.stop_requested() && election.Status().enabled) {
@@ -231,7 +202,9 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const MemberRe
             }
         } catch (const std::exception& error) {
             election.SetPeerInstance(destination.identity, {});
-            const bool removed = SaysRemoved(error);
+            // Whoever holds that endpoint can refuse the login. Only a member
+            // can say that the group took this one out.
+            const bool removed = proven && SaysRemoved(error);
             if (removed && election.NoteRemoved())
                 LogMessage(LogLevel::kWarn, LogComponent::kServer, "this member was removed from the replication group",
                     {{"answered_by", destination.name}});
@@ -311,27 +284,19 @@ class PeerSource {
     bool answered_ = false;
 };
 
-// The login of this member at every other one.
-const std::string& PeerUser(const ReplicationMembership& membership) {
-    const auto own = std::ranges::find(membership.founders, membership.identity,
-        [](const auto& founder) -> const MemberIdentity& { return founder.record.identity; });
-    if (own == membership.founders.end()) Refuse("this member has no peer user");
-    return own->user;
-}
-
-ChunkConnectionOptions PeerOptions(const MemberRecord& peer, const std::string& user,
-    const ReplicationPeerCredentials& credentials, std::size_t max_reply_bytes) {
+ChunkConnectionOptions PeerOptions(const MemberRecord& peer, const ReplicationPeerCredentials& credentials,
+    std::size_t max_reply_bytes) {
     auto uri = ParseConnectionUri(peer.endpoint);
-    uri.user = user;
-    return {.uri = std::move(uri), .password_file = credentials.password_file, .tls_ca_file = credentials.ca_file,
-        .channel_binding = true, .max_reply_bytes = max_reply_bytes, .bound_resolution = true};
+    uri.user = cql::kPeerLogin;
+    return {.uri = std::move(uri), .password = [secret = credentials.secret] { return secret->Sent(); },
+        .tls_ca_file = credentials.ca_file, .channel_binding = true, .max_reply_bytes = max_reply_bytes,
+        .bound_resolution = true};
 }
 
 // Keeps the connections to every other member. Runs until the stop, because a
 // change of the members can end and start some at any time.
 void RunPeers(std::stop_token stop, const ReplicationGroup& group, const ReplicationPeerCredentials& credentials) {
     auto& election = *group.election;
-    const auto& user = PeerUser(*group.membership);
     struct Worker {
         std::uint64_t since = 0U;
         std::vector<std::jthread> threads{};
@@ -349,7 +314,7 @@ void RunPeers(std::stop_token stop, const ReplicationGroup& group, const Replica
         try {
             for (const auto& [peer, since] : peers.members) {
                 if (workers.contains(peer.identity)) continue;
-                const auto options = PeerOptions(peer, user, credentials, 65536U);
+                const auto options = PeerOptions(peer, credentials, 65536U);
                 std::vector<std::jthread> threads;
                 if (election.synchronous())
                     threads.emplace_back([&group, peer = peer, options](std::stop_token token) {
@@ -384,7 +349,6 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
     constexpr std::chrono::milliseconds kFirstRetry{1000};
     constexpr std::chrono::milliseconds kLongestRetry{60000};
     const auto& membership = *group.membership;
-    const auto& user = PeerUser(membership);
     auto& election = *group.election;
     auto pause = kFirstRetry;
     std::string reported;
@@ -401,7 +365,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
             const WinsockSession sockets;
 #endif
             if (!leader) Refuse("the leader is no member of the group any more");
-            PeerSource source(PeerOptions(*leader, user, credentials, kReplicationPieceBytes + 65536U),
+            PeerSource source(PeerOptions(*leader, credentials, kReplicationPieceBytes + 65536U),
                 PeerHelloStatement(membership, election.Self()),
                 [&](const ChunkReplyMap& greeting) {
                     if (!SamePeer(greeting, membership, *leader))
@@ -442,7 +406,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
 std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
     const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install) {
     // Before any thread, which could not report it.
-    (void)PeerUser(*group.membership);
+    if (!credentials.secret) throw std::invalid_argument("the members of a group need a peer secret");
     std::vector<std::jthread> workers;
     workers.emplace_back([&group, credentials](std::stop_token stop) { RunPeers(std::move(stop), group, credentials); });
     workers.emplace_back([&group](std::stop_token stop) {

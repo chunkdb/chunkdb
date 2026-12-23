@@ -217,6 +217,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
     src/replication_members.cpp
+    src/replication_peer_secret.cpp
     src/replication_snapshot.cpp
     src/replication_tree.cpp
     src/replication_transfer.cpp
@@ -929,6 +930,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_member_list_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_member_list COMMAND chunkdb_replication_member_list_test)
     set_tests_properties(replication_member_list PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_replication_peers_test tests/replication_peers_tests.cpp)
+    target_link_libraries(chunkdb_replication_peers_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_peers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_peers COMMAND chunkdb_replication_peers_test)
+    set_tests_properties(replication_peers PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
@@ -1703,6 +1710,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_election_test
         chunkdb_replication_members_test
         chunkdb_replication_member_list_test
+        chunkdb_replication_peers_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
@@ -1866,6 +1874,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_election
         replication_members
         replication_member_list
+        replication_peers
         replication_writes
         replication_changes
         replication_backup

@@ -712,6 +712,9 @@ struct Parsed {
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
 // `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);
+// The USER field of a member of the server's replication group. The dot keeps it
+// apart from every user, whose name is one word.
+inline constexpr std::string_view kPeerLogin = "chunkdb.peer";
 // If supplied, parsed_user receives the complete USER field for audit
 // validation, even if that field or a later part of HELLO fails to parse.
 [[nodiscard]] HelloRequest ParseHello(std::string_view line, std::string* parsed_user = nullptr);

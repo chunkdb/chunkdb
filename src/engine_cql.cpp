@@ -1481,6 +1481,11 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationFetch>(statement);
 }
 
+[[nodiscard]] std::string ReservedForPeers() {
+    return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
+        {{"reason", "peer_connection"}});
+}
+
 [[nodiscard]] bool WritesBlocks(const cql::Statement& statement) {
     return std::holds_alternative<cql::SetBlock>(statement) || std::holds_alternative<cql::DeleteBlock>(statement) ||
            std::holds_alternative<cql::SetChunk>(statement) || std::holds_alternative<cql::SetChunks>(statement) ||
@@ -2428,6 +2433,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     if (parsed.parameters == 0) {
         return request;
     }
+    if (PeerConnection(session) && !PeerStatement(parsed.statement)) return reject(ReservedForPeers());
     // The table as it is now: the one the session last used may have been
     // dropped and created again with other columns or chunk sizes.
     // A table the user has no right on reads as one that does not exist. The
@@ -2707,11 +2713,8 @@ std::string CommandEngine::ExecuteStatement(
                 "the statement takes " + std::to_string(parsed.parameters) + " parameters, got " +
                     std::to_string(parameters.size()));
         }
+        if (PeerConnection(session) && !PeerStatement(parsed.statement)) return ReservedForPeers();
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
-            if (session.replication_peer && !PeerStatement(parsed.statement)) {
-                return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
-                    {{"reason", "peer_connection"}});
-            }
             if (!AvailableReadOnly(parsed.statement)) {
                 if (const auto* group = catalog_->replication_group()) {
                     // BACKUP needs no leader, so leadership is not its reason.
@@ -2728,9 +2731,6 @@ std::string CommandEngine::ExecuteStatement(
             }
         }
         if (const auto* writes = ManagedWrites()) {
-            if (session.replication_peer && !PeerStatement(parsed.statement))
-                return Protocol::Error("INVALID_ARGUMENT", "this connection is reserved for replication control",
-                    {{"reason", "peer_connection"}});
             if (WritesBlocks(parsed.statement) || ReplicatedMaintenance(parsed.statement) ||
                 ReplicatedDefinitionChange(parsed.statement))
                 writes->RequireLeader(session.replication_term);
@@ -5053,19 +5053,23 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group || !group->membership)
                         return Protocol::Error("INVALID_ARGUMENT", "replication peer admission is fenced",
                             {{"reason", "replication_fenced"}});
+                    if (!session.peer_login)
+                        return Protocol::Error("AUTH_FAILED", "replication control requires a login with the peer secret",
+                            {{"reason", "peer_required"}});
                     std::string reply;
                     AppendReplicationGroup(reply, group, ReplicationGroupReply::kPeerHello);
                     const auto& record = parameters[hello.member.index - 1U];
-                    const auto admitted = group->AdmitPeer(session.user,
-                        config_.require_auth && session.channel_bound_login, hello.group, hello.identity,
-                        hello.genesis, record ? crypto::Bytes(*record) : std::span<const std::uint8_t>{},
-                        session.replication_peer);
+                    const auto admitted = group->AdmitPeer(hello.group, hello.identity, hello.genesis,
+                        record ? crypto::Bytes(*record) : std::span<const std::uint8_t>{}, session.replication_peer);
                     if (admitted == ReplicationGroup::Admission::kRemoved)
                         return Protocol::Error("AUTH_FAILED", "this member was removed from the group",
                             {{"reason", "member_removed"}});
                     if (admitted == ReplicationGroup::Admission::kMismatch)
                         return Protocol::Error("AUTH_FAILED", "peer identity or bootstrap does not match",
                             {{"reason", "peer_mismatch"}});
+                    if (admitted == ReplicationGroup::Admission::kFull)
+                        return Protocol::Error("BUSY", "too many members that this log does not name yet",
+                            {{"reason", "peer_introductions"}});
                     if (admitted == ReplicationGroup::Admission::kDuplicate)
                         return Protocol::Error("INVALID_ARGUMENT", "a peer connection already holds this member",
                             {{"reason", "duplicate_peer"}});
@@ -5080,6 +5084,11 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "a directory copy is fenced",
                             {{"reason", "replication_fenced"}});
+                    // An open connection outlives the removal of its member and
+                    // a change of the peer secret.
+                    if (group->election)
+                        if (auto refused = RefuseRemovedPeer(*group->election, *session.replication_peer))
+                            return std::move(*refused);
                     if (!fetch.tree.empty()) {
                         const auto limit = std::min<std::uint64_t>(fetch.limit, kReplicationPieceBytes);
                         // Admit the piece before reading it.

@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -18,6 +20,8 @@ namespace chunkdb {
 struct ChunkConnectionOptions {
     ConnectionUri uri{};
     std::string password_file{};
+    // Gives the password of each login instead of the file, when set.
+    std::function<std::string()> password{};
     // Certificates that verify a chunks:// server; the system's when empty.
     std::string tls_ca_file{};
     bool channel_binding = true;

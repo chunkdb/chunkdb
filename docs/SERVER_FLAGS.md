@@ -66,11 +66,11 @@ A successful login from a source address clears the failures of its own user nam
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
-| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer password file. |
+| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer secret file. |
 | `--replication-sync-writes` | `off` | Set to `on` to take writes on the elected leader and acknowledge them once a majority has them durable. Requires elections. The first start with it changes the directory for good, and later starts need only elections. |
 | `--replication-quorum-timeout-ms` | 5000 | The longest wait of a synchronous write for its chunks, and then for the majority, and of a table change for another one, from 100 to 60000 milliseconds. |
 | `--replication-log-retain-bytes` | 268435456 | Payload of applied log entries kept in memory and on disk for members that are away, at least 1048576. A member that missed more takes a copy of the leader's directory. The leader keeps up to twice this while another member reads one. |
-| `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password. Requires elections. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. |
+| `--replication-peer-secret-file` | unset | The secret that all members of the group share, of at least 16 bytes. The first line is sent and accepted, an optional second line is also accepted, and the rest is ignored. The server reads the file again at each login. Requires elections. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. [Change the secret](reference/server/replication-group.md#change-the-peer-secret) |
 | `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. Requires elections. |
 | `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
 

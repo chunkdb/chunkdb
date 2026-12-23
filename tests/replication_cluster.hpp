@@ -142,7 +142,6 @@ struct Cluster {
             }
             const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
             UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
-            for (const auto& name : names) users.Create("peer_" + name, verifier, false);
             users.Create("reader", verifier, false);
             users.Grant("reader", "words", Right::kRead);
         }
@@ -150,8 +149,7 @@ struct Cluster {
         roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
         for (std::size_t i = 0U; i < members; ++i)
             roster << (i + learners < members ? "voter " : "learner ") << names[i] << ' '
-                   << (endpoints.empty() ? "chunks://" + names[i] + ".example:4242/" : endpoints.at(i)) << " peer_"
-                   << names[i] << '\n';
+                   << (endpoints.empty() ? "chunks://" + names[i] + ".example:4242/" : endpoints.at(i)) << '\n';
         roster.close();
         assert(roster);
         for (std::size_t i = 0U; i < members; ++i) {
@@ -307,7 +305,7 @@ struct PeerSession {
         : engine(EngineConfig{.require_auth = false}, group.catalogs[source]) {
         (void)engine.Execute(session, "HELLO 3\r\n");
         session.replication_peer = std::make_shared<const MemberRecord>(
-            group.Group(source).membership->founders.at(member).record);
+            group.Group(source).membership->founders.at(member));
     }
     ChunkReplyMap Query(std::string_view statement) {
         const auto wire = engine.Execute(session, std::string(statement) + "\r\n");

@@ -21,6 +21,11 @@ struct DirectoryLogEntry;
 // log (docs/storage-format/replication-log.md). Every member, the leader
 // included, applies the same bytes. A new kind of change adds a section or
 // its own magic.
+//
+// The set of kinds and sections that this version can store and apply. A new
+// one raises the number, and a leader writes it only once every voter has
+// reported that number (ReplicationElection::EveryVoterKnows).
+inline constexpr std::uint64_t kReplicationEntryVersion = 1U;
 inline constexpr std::size_t kMaxWriteEntryBytes = 20U * 1024U * 1024U;
 inline constexpr std::size_t kMaxWriteEntryTables = 512U;
 
