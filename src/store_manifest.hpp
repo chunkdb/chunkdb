@@ -15,7 +15,9 @@
 #include "chunkdb/schema.hpp"
 #include "feature_flags.hpp"
 #include "commit_group_owner_format.hpp"
+#include "crypto.hpp"
 #include "replication_group.hpp"
+#include "replication_log_entry.hpp"
 
 namespace chunkdb {
 
@@ -171,6 +173,7 @@ void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 //                            1 version_floor (u64, see below)
 //                            2 commit owner scope
 //                            3 replication membership
+//                            4 replication origin
 //   then      u32 CRC32 over every preceding byte
 inline constexpr std::string_view kDataDirManifestFileName = "chunkdb.manifest";
 inline constexpr std::uint16_t kDataDirManifestVersion = 2;
@@ -202,6 +205,28 @@ inline constexpr std::uint16_t kDataDirOptionCommitOwnerScope = 2;
 inline constexpr std::uint16_t kDataDirOptionReplicationMembership = 3;
 [[nodiscard]] std::uint64_t DataDirVersionFloor(const DataDirManifest& manifest);
 void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor);
+
+// The replication group and the applied log position a directory was copied
+// from. It only records where the data came from and never makes the directory
+// a member. The option stays in the raw options, so every rewrite of the
+// manifest keeps it.
+struct ReplicationOrigin {
+    StoreId group{};
+    crypto::Sha256Digest genesis{};
+    // Zero for a copy from before the first entry.
+    DirectoryLogPosition position{};
+    // Digest of the log prefix through that entry.
+    crypto::Sha256Digest prefix{};
+    friend bool operator==(const ReplicationOrigin&, const ReplicationOrigin&) = default;
+};
+inline constexpr std::uint16_t kDataDirOptionReplicationOrigin = 4;
+[[nodiscard]] std::optional<ReplicationOrigin> DataDirReplicationOrigin(const DataDirManifest& manifest);
+// Replaces an earlier origin.
+void SetDataDirReplicationOrigin(DataDirManifest* manifest, const ReplicationOrigin& origin);
+
+// `manifest` without its group: no quorum_failover, membership, log, term or
+// vote. The genesis digest covers this form.
+[[nodiscard]] DataDirManifest StandaloneManifest(DataDirManifest manifest);
 
 [[nodiscard]] std::filesystem::path DataDirManifestPath(const std::filesystem::path& data_dir);
 [[nodiscard]] std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manifest);

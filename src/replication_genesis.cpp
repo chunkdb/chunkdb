@@ -119,12 +119,7 @@ bool IntentArtifact(const std::filesystem::path& relative) {
 }
 
 std::vector<std::uint8_t> GenesisManifest(const DataDirManifest& manifest) {
-    auto baseline = manifest;
-    baseline.features.incompat &= ~kFeatureQuorumFailover;
-    baseline.replication_membership.reset();
-    baseline.replication_log_required = false;
-    baseline.replication_term_vote.reset();
-    return SerializeDataDirManifest(baseline);
+    return SerializeDataDirManifest(StandaloneManifest(manifest));
 }
 
 void HashNumber(crypto::Sha256& hash, std::uint64_t value) {

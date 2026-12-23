@@ -5,6 +5,7 @@
 #include <atomic>
 #include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <system_error>
 
@@ -32,6 +33,9 @@ constexpr std::array<std::uint8_t, 4> kDataDirManifestMagic = {'C', 'K', 'D', 'M
 constexpr std::size_t kDataDirIdOffset = 20U;
 constexpr std::size_t kDataDirOptionsSizeOffset = 36U;
 constexpr std::size_t kDataDirOptionsOffset = 40U;
+
+constexpr std::uint16_t kReplicationOriginFormat = 1U;
+constexpr std::size_t kReplicationOriginBytes = 100U;
 
 [[nodiscard]] bool IsKnownTableOptionType(std::uint16_t type) noexcept {
     return (type >= kOptionDurabilityMode && type <= kOptionVarMaxChunkBytes) ||
@@ -292,6 +296,30 @@ void ValidateOptions(
         }
         at += kOptionEntryHeaderSize + length;
     }
+}
+
+// The options area without the entries of one type.
+std::vector<std::uint8_t> WithoutOption(const std::vector<std::uint8_t>& options, std::uint16_t dropped) {
+    std::vector<std::uint8_t> kept;
+    for (std::size_t at = 0; at + kOptionEntryHeaderSize <= options.size();) {
+        const std::uint16_t type = ReadLe16(options, at);
+        const std::size_t end = at + kOptionEntryHeaderSize + ReadLe16(options, at + 2U);
+        if (end > options.size()) {
+            throw std::runtime_error("manifest rewrite found a truncated option entry");
+        }
+        if (type != dropped) {
+            kept.insert(kept.end(), options.begin() + static_cast<std::ptrdiff_t>(at),
+                        options.begin() + static_cast<std::ptrdiff_t>(end));
+        }
+        at = end;
+    }
+    return kept;
+}
+
+void RequireValidOrigin(const ReplicationOrigin& origin) {
+    if (origin.group == StoreId{}) throw std::invalid_argument("replication origin has a zero group ID");
+    if ((origin.position.term == 0U) != (origin.position.index == 0U))
+        throw std::invalid_argument("replication origin has only one of term and index");
 }
 
 void AppendOption(std::vector<std::uint8_t>& out, std::uint16_t type, std::uint8_t value) {
@@ -874,7 +902,7 @@ DataDirManifest ParseDataDirManifest(const std::vector<std::uint8_t>& bytes) {
         bytes.begin() + static_cast<std::ptrdiff_t>(crc_offset));
     ValidateOptions(manifest.options, manifest.features, [](std::uint16_t type) {
         return type == kDataDirOptionVersionFloor || type == kDataDirOptionCommitOwnerScope ||
-            type == kDataDirOptionReplicationMembership;
+            type == kDataDirOptionReplicationMembership || type == kDataDirOptionReplicationOrigin;
     });
     manifest.commit_owner = ExtractOwnerScope(manifest.options, kDataDirOptionCommitOwnerScope);
     for (std::size_t at = 0; at < manifest.options.size();) {
@@ -895,6 +923,7 @@ DataDirManifest ParseDataDirManifest(const std::vector<std::uint8_t>& bytes) {
     }
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
     (void)DataDirVersionFloor(manifest);  // checks its length and that it appears once
+    (void)DataDirReplicationOrigin(manifest);  // likewise, and its fields
     return manifest;
 }
 
@@ -921,22 +950,64 @@ std::uint64_t DataDirVersionFloor(const DataDirManifest& manifest) {
 }
 
 void SetDataDirVersionFloor(DataDirManifest* manifest, std::uint64_t floor) {
-    std::vector<std::uint8_t> kept;
-    const auto& options = manifest->options;
+    auto options = WithoutOption(manifest->options, kDataDirOptionVersionFloor);
+    AppendOption(options, kDataDirOptionVersionFloor, floor);
+    manifest->options = std::move(options);
+}
+
+std::optional<ReplicationOrigin> DataDirReplicationOrigin(const DataDirManifest& manifest) {
+    const auto& options = manifest.options;
+    std::optional<ReplicationOrigin> origin;
     for (std::size_t at = 0; at + kOptionEntryHeaderSize <= options.size();) {
         const std::uint16_t type = ReadLe16(options, at);
-        const std::size_t end = at + kOptionEntryHeaderSize + ReadLe16(options, at + 2U);
-        if (end > options.size()) {
-            throw std::runtime_error("version_floor rewrite found a truncated option entry");
-        }
-        if (type != kDataDirOptionVersionFloor) {
-            kept.insert(kept.end(), options.begin() + static_cast<std::ptrdiff_t>(at),
-                        options.begin() + static_cast<std::ptrdiff_t>(end));
-        }
-        at = end;
+        const std::uint16_t length = ReadLe16(options, at + 2U);
+        const std::size_t value_at = at + kOptionEntryHeaderSize;
+        at = value_at + length;
+        if (type != kDataDirOptionReplicationOrigin) continue;
+        if (origin) throw std::runtime_error("replication origin appears twice");
+        if (at > options.size() || length < 4U)
+            throw std::runtime_error("replication origin has length " + std::to_string(length));
+        // The format comes first: another one can have any length.
+        const auto format = ReadLe16(options, value_at);
+        if (format != kReplicationOriginFormat)
+            throw std::runtime_error("unsupported replication origin format " + std::to_string(format));
+        // A later build may add fields at the end of format 1.
+        if (length < kReplicationOriginBytes)
+            throw std::runtime_error("replication origin has length " + std::to_string(length));
+        if (ReadLe16(options, value_at + 2U) != 0U)
+            throw std::runtime_error("replication origin reserved field is not zero");
+        const auto value = std::span(options).subspan(value_at, kReplicationOriginBytes);
+        origin.emplace();
+        std::ranges::copy(value.subspan(4U, origin->group.size()), origin->group.begin());
+        std::ranges::copy(value.subspan(20U, origin->genesis.size()), origin->genesis.begin());
+        origin->position = {ReadLe64(options, value_at + 52U), ReadLe64(options, value_at + 60U)};
+        std::ranges::copy(value.subspan(68U, origin->prefix.size()), origin->prefix.begin());
+        RequireValidOrigin(*origin);
     }
-    AppendOption(kept, kDataDirOptionVersionFloor, floor);
-    manifest->options = std::move(kept);
+    return origin;
+}
+
+void SetDataDirReplicationOrigin(DataDirManifest* manifest, const ReplicationOrigin& origin) {
+    RequireValidOrigin(origin);
+    auto options = WithoutOption(manifest->options, kDataDirOptionReplicationOrigin);
+    WriteLe16(options, kDataDirOptionReplicationOrigin);
+    WriteLe16(options, static_cast<std::uint16_t>(kReplicationOriginBytes));
+    WriteLe16(options, kReplicationOriginFormat);
+    WriteLe16(options, 0U);
+    options.insert(options.end(), origin.group.begin(), origin.group.end());
+    options.insert(options.end(), origin.genesis.begin(), origin.genesis.end());
+    WriteLe64(options, origin.position.term);
+    WriteLe64(options, origin.position.index);
+    options.insert(options.end(), origin.prefix.begin(), origin.prefix.end());
+    manifest->options = std::move(options);
+}
+
+DataDirManifest StandaloneManifest(DataDirManifest manifest) {
+    manifest.features.incompat &= ~kFeatureQuorumFailover;
+    manifest.replication_membership.reset();
+    manifest.replication_log_required = false;
+    manifest.replication_term_vote.reset();
+    return manifest;
 }
 
 std::optional<DataDirManifest> ReadDataDirManifest(const std::filesystem::path& data_dir) {
