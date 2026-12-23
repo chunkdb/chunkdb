@@ -1340,10 +1340,12 @@ void DecisionsOnRecords() {
     assert(records.slots[2].written == 10U && records.slots[2].lost && records.slots[3].written == 30U);
     assert(!ApplyFeedSlotDecisions(records, decided));
     // One without a partition moves every partition.
-    assert(ApplyFeedSlotDecisions(records, {{"parts", std::nullopt, 45U}}));
+    const Decisions whole{{"parts", std::nullopt, 45U}};
+    assert(ApplyFeedSlotDecisions(records, whole));
     assert(records.slots[1].written == 45U && records.slots[1].partitions[1].written == 45U);
-    assert(ApplyFeedSlotDecisions(records, {{"first", std::nullopt, 0U, true}}) && records.slots[0].lost);
-    assert(!ApplyFeedSlotDecisions(records, {{"first", std::nullopt, 0U, true}}));
+    const Decisions lost{{"first", std::nullopt, 0U, true}};
+    assert(ApplyFeedSlotDecisions(records, lost) && records.slots[0].lost);
+    assert(!ApplyFeedSlotDecisions(records, lost));
     const std::vector<Decisions> refused{{{"last", std::nullopt, 51U}}, {{"last", std::uint16_t{0U}, 40U}},
         {{"parts", std::uint16_t{2U}, 50U}}, {{"parts", std::uint16_t{0U}, 0U, true}}};
     for (const auto& decisions : refused) {

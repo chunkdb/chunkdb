@@ -418,11 +418,16 @@ FileBytes UsersBytes(const chunkdb::test::ScopedTempDir& dir) {
 // A log entry holds these bytes and digests cover them, so they never change.
 void TestUserRecordBytes() {
     using namespace chunkdb;
-    User user{.verifier = {.iterations = 4096U, .salt = FileBytes(16U, 0x5a), .stored_key = {}, .server_key = {}},
-        .manages_users = true, .requires_channel_binding = true,
-        .grants = {{"world", Right::kWrite}, {"*", Right::kAdmin}},
-        .max_connections = 5U, .statements_per_sec = 6U,
-        .prefix_grants = {{"w", Right::kRead}}, .server_rights = kKnownServerRights};
+    User user;
+    user.verifier.iterations = 4096U;
+    user.verifier.salt.assign(16U, 0x5aU);
+    user.manages_users = true;
+    user.requires_channel_binding = true;
+    user.grants = {{"world", Right::kWrite}, {"*", Right::kAdmin}};
+    user.max_connections = 5U;
+    user.statements_per_sec = 6U;
+    user.prefix_grants = {{"w", Right::kRead}};
+    user.server_rights = kKnownServerRights;
     user.verifier.stored_key.fill(0x11U);
     user.verifier.server_key.fill(0x22U);
     user.added_verifier = user.verifier;
