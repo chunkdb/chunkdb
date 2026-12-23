@@ -52,13 +52,20 @@ void ApplyTableNames(TableNamespace& tables, std::span<const TableNameChange> ch
 [[nodiscard]] std::optional<ManagedTableChange> DecodeManagedTables(const DirectoryLogEntry& entry,
     std::span<const std::uint8_t>& catalog);
 
-// What a directory with synchronous writes knows about commits besides its
-// tables: the last transaction ID and the results of commits with a request ID.
+// What a directory with synchronous writes keeps besides its tables, users and
+// catalog: the last transaction ID, the results of commits with a request ID,
+// the applied migrations and its feature bits.
 struct RetainedCommits {
     std::uint64_t last_txn = 0U;
     // Oldest first, as in the request ID inventory.
     std::vector<std::vector<std::uint8_t>> requests{};
+    // The bytes of chunkdb.migrations, or none without that file.
+    std::vector<std::uint8_t> ledger{};
+    // Incompatible bits of the directory manifest.
+    std::uint32_t features = 0U;
 };
+// Reads the last two of them from the directory at `root`.
+void ReadDirectoryRecords(const std::filesystem::path& root, RetainedCommits* commits);
 
 struct ReceivedSnapshot {
     DirectoryLogSnapshot boundary{};

@@ -12,7 +12,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 
 | Code | Meaning | Specific `reason` values and fields |
 | --- | --- | --- |
-| AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `auth_failure_limit`, `peer_mismatch`, `peer_required` |
+| AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `auth_failure_limit`, `peer_mismatch`, `peer_required`, `member_removed` |
 | AUTH_REQUIRED | The connection has no valid login. | `channel_binding`, `user_dropped`, `auth_failure_limit` |
 | BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `slot_worker_limit` with `table`, `user_admission_memory` |
 | CANCELLED | The statement was stopped before it applied. | `connection_killed`; always `applied=false` |

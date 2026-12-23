@@ -965,7 +965,6 @@ void TestReplicationTransport(const std::string& binary) {
     auto baseline = *ReadDataDirManifest(data);
     baseline.features.incompat &= ~kFeatureQuorumFailover;
     baseline.replication_membership.reset();
-    baseline.replication_log_required = false;
     baseline.replication_term_vote.reset();
     const auto normalized = SerializeDataDirManifest(baseline);
     assert(std::string(normalized.begin(), normalized.end()) == seed_manifest);
@@ -1042,10 +1041,8 @@ void TestReplicationPeerAdmission(const std::string& binary) {
         "\nvoter a chunks://localhost:4242/ peer_a\nvoter b chunks://localhost:4243/ peer_b\n");
     config.replication_bootstrap = roster;
     config.replication_member = "a";
-    const auto roster_digest = [&] {
-        TableCatalog catalog(config);
-        return catalog.replication_group()->roster_digest;
-    }();
+    { TableCatalog catalog(config); }
+    const auto membership = ReadReplicationBootstrap(roster, "b");
     test::WriteTestTlsFiles(cert, key);
     WriteFile(password, "secret\n");
     std::filesystem::permissions(password, std::filesystem::perms::owner_read);
@@ -1060,10 +1057,17 @@ void TestReplicationPeerAdmission(const std::string& binary) {
         const auto refused = RunToExit(binary, dir.path() / "refused.log", std::move(arguments));
         assert(refused.find("require --replication-elections on") != std::string::npos);
     }
-    const auto admit = [&](Client& peer, std::string_view group, std::string_view peer_genesis) {
-        return peer.Command("REPLICATION HELLO '" + std::string(group) + "' 'b' '" + std::string(peer_genesis) +
-            "' '" + roster_digest + "'");
+    const auto admit = [&](Client& peer, const ReplicationMembership& sender) {
+        const auto hello = PeerHelloStatement(sender, membership.founders.back().record);
+        const auto& record = hello.parameter.value();
+        peer.Send(hello.line + "\r\n$" + std::to_string(record.size()) + "\r\n" +
+            std::string(record.begin(), record.end()) + "\r\n");
+        return peer.Read();
     };
+    auto other_genesis = membership;
+    other_genesis.genesis.fill(0x11U);
+    auto other_group = membership;
+    other_group.group.fill(0x11U);
     const auto login = [&](Client& client, std::string_view who) {
         ExpectType(client.LoginReply(who, "secret", scram::kTlsServerEndPoint,
             client.ChannelBinding(scram::kTlsServerEndPoint)), '%');
@@ -1079,11 +1083,13 @@ void TestReplicationPeerAdmission(const std::string& binary) {
             {'-', "ERR AUTH_FAILED reason=peer_required a directory copy requires an admitted peer", {}});
         Client peer(source.port(), true);
         login(peer, "peer_b");
-        assert(refuses(admit(peer, group_id, std::string(64U, '1')), "reason=peer_mismatch"));
-        assert(refuses(admit(peer, std::string(32U, '1'), genesis), "reason=peer_mismatch"));
+        assert(refuses(admit(peer, other_genesis), "reason=peer_mismatch"));
+        assert(refuses(admit(peer, other_group), "reason=peer_mismatch"));
         assert(refuses(peer.Command("REPLICATION FETCH SNAPSHOT 0 0"), "reason=peer_required"));
-        const auto greeting = admit(peer, group_id, genesis);
-        assert(Field(greeting, "member_id").value == "a" && greeting.items.size() == 14U);
+        const auto greeting = admit(peer, membership);
+        assert(Field(greeting, "member_id").value == "a" && greeting.items.size() == 16U);
+        assert(Field(greeting, "identity").value == StoreIdHex(membership.founders.front().record.identity));
+        assert(Number(Field(greeting, "configuration_index")) == 1U);
         assert(refuses(peer.Command("SHOW TABLES"), "reason=peer_connection"));
         assert(refuses(peer.Command("REPLICATION FETCH 0 0"), "ERR SYNTAX"));
         assert(refuses(peer.Command("REPLICATION FETCH SNAPSHOT 0 0"), "reason=replication_fenced"));
@@ -1268,6 +1274,14 @@ void TestLiveElections(const std::string& binary) {
     const auto result = admin.Command("SHOW REPLICATION GROUP");
     assert(Field(result, "voters").items.size() == 2 && Field(result, "incoming_voters").items.empty());
     assert(Number(Field(result, "applied_index")) == Number(Field(result, "commit_index")));
+    // The removed server returns with a log that still gives it a vote. The
+    // others no longer contact it, so it learns the change from their answer.
+    start(first, false);
+    const auto told = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (Field(clients[first]->Command("SHOW REPLICATION GROUP"), "role").value != "removed")
+        if (std::chrono::steady_clock::now() >= told) throw std::runtime_error("the removed member was not told");
+    clients[first].reset();
+    servers[first]->Kill();
     relays.clear();
     clients[second].reset();
     servers[second]->Kill();
@@ -1431,18 +1445,19 @@ class OfflineElections {
         options->seed = seed;
         config.replication_elections = std::move(options);
         members_.push_back(std::make_unique<TableCatalog>(config));
-        names_.push_back(members_.back()->replication_group()->membership->local_member);
+        identities_.push_back(members_.back()->replication_group()->membership->identity);
         for (std::size_t i = 0; i + 1U < members_.size(); ++i) {
-            Election(i).SetPeerInstance(names_.back(), Election(members_.size() - 1U).instance);
-            Election(members_.size() - 1U).SetPeerInstance(names_[i], Election(i).instance);
+            Election(i).SetPeerInstance(identities_.back(), Election(members_.size() - 1U).instance);
+            Election(members_.size() - 1U).SetPeerInstance(identities_[i], Election(i).instance);
         }
     }
     [[nodiscard]] chunkdb::ReplicationElection& Election(std::size_t i) const {
         return *members_[i]->replication_group()->election;
     }
     void Deliver(std::size_t from, std::size_t to) const {
-        const auto request = Election(from).Request(names_[to]).value();
-        Election(from).Observe(names_[to], request, Election(to).Receive(names_[from], Election(from).instance, request));
+        const auto request = Election(from).Request(identities_[to]).value();
+        const auto reply = Election(to).Receive(identities_[from], Election(from).instance, request);
+        Election(from).Observe(identities_[to], request, reply);
     }
     // The first member wins every term with the vote of the second one.
     void Lead() {
@@ -1459,7 +1474,7 @@ class OfflineElections {
   private:
     chunkdb::ElectionClock::time_point now_{};
     std::vector<std::unique_ptr<chunkdb::TableCatalog>> members_{};
-    std::vector<std::string> names_{};
+    std::vector<chunkdb::MemberIdentity> identities_{};
 };
 
 // Over real sockets, C returns behind the compacted log of the group and gets
@@ -1584,7 +1599,7 @@ void TestElectionDirectoryTransfer(const std::string& binary) {
             if (Field(status, "voters").items.size() == names.size()) return true;
             if (Boolean(Field(status, "writes_fenced"))) continue;
             // The leader can still wait for the last receipt from D, or lose
-            // its term. The committed roster alone ends the loop.
+            // its term. The committed members alone end the loop.
             Client admin(servers[i]->port(), true);
             admin.Login();
             (void)admin.Command("ALTER REPLICATION GROUP ADD MEMBER 'd'");
