@@ -328,14 +328,15 @@ struct Server {
         change.x = x;
         change.value = value;
         const auto set = [&](const std::string& name) {
-            return Run("SET BLOCK " + std::to_string(x) + " 0 IN " + name + " n = " + std::to_string(value));
+            return "SET BLOCK " + std::to_string(x) + " 0 IN " + name + " n = " + std::to_string(value);
         };
         if (names.size() == 1U) {
-            change.revisions.emplace(names.front(), feed_test::VersionReply(set(names.front())));
+            change.revisions.emplace(names.front(), feed_test::VersionReply(Run(set(names.front()))));
             return change;
         }
-        feed_test::ExpectReply(Run("BEGIN"), "+OK\r\n");
-        for (const auto& name : names) feed_test::ExpectReply(set(name), "_\r\n");
+        std::vector<std::string> writes;
+        for (const auto& name : names) writes.push_back(set(name));
+        txn_test::BeginWithWrites([this](const std::string& line) { return Run(line); }, writes);
         const auto reply = Run("COMMIT");
         change.txn = Field(reply, "txn");
         for (const auto& name : names) change.revisions.emplace(name, Field(reply, name));
@@ -936,23 +937,13 @@ int RunLoad(const std::filesystem::path& root, std::uint32_t first) {
             const auto run = [&](const std::string& statement) { return engine.Execute(session, statement + "\r\n"); };
             assert(run("HELLO 3").starts_with('%'));
             std::ofstream log(LogPath(root, i), std::ios::app);
-            for (auto value = first;;) {
-                feed_test::ExpectReply(run("BEGIN"), "+OK\r\n");
-                bool busy = false;
-                for (const auto* name : {"a", "b"}) {
-                    const auto reply = run("SET BLOCK " + std::to_string(i) + " 0 IN " + name + " n = " + std::to_string(value));
-                    busy = reply.starts_with("-ERR CONFLICT reason=snapshot_busy");
-                    if (busy) break;
-                    feed_test::ExpectReply(reply, "_\r\n");
-                }
-                if (busy) {
-                    // The tables had no common snapshot in time. A client repeats.
-                    feed_test::ExpectReply(run("ROLLBACK"), "+OK\r\n");
-                    continue;
-                }
+            for (auto value = first;; ++value) {
+                std::vector<std::string> writes;
+                for (const auto* name : {"a", "b"})
+                    writes.push_back("SET BLOCK " + std::to_string(i) + " 0 IN " + name + " n = " + std::to_string(value));
+                txn_test::BeginWithWrites(run, writes);
                 log << Field(run("COMMIT"), "txn") << ' ' << value << '\n' << std::flush;
                 assert(log);
-                ++value;
             }
         });
     }

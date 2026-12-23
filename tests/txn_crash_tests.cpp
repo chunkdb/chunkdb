@@ -260,9 +260,8 @@ std::shared_ptr<chunkdb::TableCatalog> OpenArchivedCatalog(const std::filesystem
 
 std::string CommitBoth(chunkdb::CommandEngine& engine, chunkdb::SessionState& session, int value) {
     const auto run = [&](const std::string& line) { return engine.Execute(session, line + "\r\n"); };
-    assert(run("BEGIN") == "+OK\r\n");
-    assert(run("SET BLOCK 0 0 IN a n = " + std::to_string(value)) == "_\r\n");
-    assert(run("SET BLOCK 0 0 -1 IN b n = " + std::to_string(value)) == "_\r\n");
+    chunkdb::txn_test::BeginWithWrites(run, {"SET BLOCK 0 0 IN a n = " + std::to_string(value),
+        "SET BLOCK 0 0 -1 IN b n = " + std::to_string(value)});
     return run("COMMIT");
 }
 
