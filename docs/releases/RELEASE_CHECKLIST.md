@@ -34,7 +34,7 @@ ctest --test-dir build-crash -L '^crash$' --output-on-failure
 
 1. The version gate checks the tag.
 2. Four builds package the archives and their SHA256 sidecars.
-3. The workflow publishes `ghcr.io/chunkdb/chunkdb:<version>` for `linux/amd64` and `linux/arm64`.
+3. The workflow builds the image for `linux/amd64` and `linux/arm64` on machines of each kind and publishes both as `ghcr.io/chunkdb/chunkdb:<version>`.
 4. A fresh runner runs `docs/QUICK_START.md` against that image, pulled without a login.
 5. `:<major>` and `:latest` move to the image, and then the GitHub release is created with generated notes and receives the archives.
 
