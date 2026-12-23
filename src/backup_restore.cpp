@@ -618,7 +618,6 @@ struct ArchiveRestorePoint {
 struct ArchiveRestorePlan {
     WalArchiveRecord seal{};
     std::map<StoreId, std::map<std::string, WalArchiveFile>> files{};
-    std::map<StoreId, std::set<std::string>> legacy_segments{};
     std::map<StoreId, WalArchiveTableEntry> scan_tables{};
     std::map<std::string, std::string> source_names{};
     std::vector<std::string> skipped{};
@@ -692,8 +691,6 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
         for (const auto stamp : chain) {
             const auto record = ReadAnchoredSeal(root, directory, anchor, stamp, predecessor);
             predecessor = stamp;
-            if (!record.coverage)
-                throw std::runtime_error("WAL archive seal has no restore coverage; take a new backup: " + WalArchiveRecordName(stamp));
             const auto entry = std::find_if(record.tables.begin(), record.tables.end(), [&](const auto& table) {
                 return table.epoch == base.epoch && table.state == WalArchiveTableState::kSealed;
             });
@@ -720,25 +717,16 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
     }
     std::set<StoreId> boundary_epochs;
     std::uint64_t predecessor = 0U;
-    bool covered = false;
     for (const auto stamp : chain) {
         if (stamp > plan.seal.captured_ms) break;
         const auto record = ReadAnchoredSeal(root, directory, anchor, stamp, predecessor);
         predecessor = stamp;
-        if (!record.coverage) {
-            if (point.revision || covered)
-                throw std::runtime_error("WAL archive seal has no restore coverage; take a new backup: " + WalArchiveRecordName(stamp));
-        }
-        covered = record.coverage.has_value();
         for (const auto& table : record.tables) {
             if (!selected_epochs.contains(table.epoch)) continue;
             for (const auto& file : table.files) {
                 const auto [it, inserted] = plan.files[table.epoch].try_emplace(file.name, file);
-                if (inserted && !record.coverage && file.name.ends_with(".wal"))
-                    plan.legacy_segments[table.epoch].insert(file.name);
-                if (!inserted && !SameWalArchiveFile(it->second, file))
+                if (!inserted && it->second != file)
                     throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
-                if (!it->second.digest && file.digest) it->second = file;
             }
         }
         if (stamp == anchor.seal) {
@@ -1095,8 +1083,7 @@ enum class ArchiveReplayPhase { kVerifyAndAppend, kVerify, kAppend };
 
 FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::filesystem::path& archive,
     const WalArchiveTableEntry& table, const std::map<std::string, WalArchiveFile>& inventory, std::uint64_t base_cut,
-    bool revision_restore, bool covered_floor, const std::set<std::string>& legacy_segments,
-    const WalArchiveTableEntry* scan_table, ArchiveReplayPhase phase) {
+    bool revision_restore, const WalArchiveTableEntry* scan_table, ArchiveReplayPhase phase) {
     auto [manifest, bytes] = ReadArchiveTableManifest(archive, table);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
@@ -1129,7 +1116,7 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
         AtomicWrite(copy / "chunkdb.version", SerializeVersionClockRecord(1U), true, true);
     }
     const ChunkCoordinateIndex retained(copy, geometry, table.epoch, true);
-    if (covered_floor && table.deletion_floor != retained.retained_deletion_floor())
+    if (table.deletion_floor != retained.retained_deletion_floor())
         throw std::runtime_error("WAL archive tombstone compaction boundary differs from the backup of '" + table.name + "'; take a new backup");
     std::map<ChunkCoord, std::vector<ArchivedSegment>> chunks;
     for (const auto& [name, file] : inventory) {
@@ -1163,12 +1150,6 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
     for (auto& [_, segments] : chunks)
         std::sort(segments.begin(), segments.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
 
-    const auto geometry_at = [&](std::uint64_t version) {
-        auto config = manifest.geometry;
-        auto schema = SchemaAtVersion(manifest.schema, version);
-        config.block_bits = FixedBitsPerBlock(schema);
-        return Geometry(config, std::move(schema), SchemaAtVersion(*manifest.chunk_schema, version));
-    };
     const auto walk_segments = [&](const ChunkCoord& coord, const std::vector<ArchivedSegment>& segments,
                                    const RecoveredWal& base, ChunkStateImage* join, const AtomicFileSink* sink) {
         auto latest = base.latest;
@@ -1185,11 +1166,9 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
                     ": base revision " + std::to_string(descriptor.base_revision) + ", expected " +
                     std::to_string(previous_last.value_or(latest)));
             auto archived_base = descriptor.base_revision;
-            auto last_schema = std::uint64_t{0U};
             std::uint64_t overlap_end = ChunkWalHeaderBytes(geometry.dims());
             const auto input = VisitArchivedSegment(archive, segment, scan_geometry, coord, scan_manifest,
                 [&](const FeedFrameInfo& frame, std::span<const std::uint8_t> raw) {
-                    last_schema = std::max(last_schema, frame.schema_version);
                     if (frame.revision <= base_cut) {
                         if (frame.revision > latest)
                             throw std::runtime_error("backup is missing a frame at its cut");
@@ -1207,13 +1186,7 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
                     }
                     latest = frame.revision;
                 });
-            if (join && legacy_segments.contains(segment.file->name)) {
-                // Legacy seals did not ship the pinned base. The checked
-                // backup and this segment still establish state for a later
-                // covered segment's independent join check.
-                const auto historical = geometry_at(std::max(join->schema_version, last_schema));
-                *join = ReplayArchiveJoin(*input, segment.file->size, descriptor, historical, std::move(*join));
-            } else if (join) {
+            if (join) {
                 NormalizeArchiveState(*join, geometry);
                 const auto origin = ReadArchiveJoinBase(archive, descriptor, inventory, geometry, join_features);
                 const auto overlap = ReplayArchiveJoin(*input, overlap_end, descriptor, geometry, origin);
@@ -1226,25 +1199,12 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
         }
     };
 
-    std::optional<Geometry> legacy_backup_geometry;
     std::map<ChunkCoord, RecoveredWal> bases;
     for (const auto& [coord, segments] : chunks) {
         const auto wal = ChunkWalPath(copy, geometry, coord);
         ChunkStateImage join;
-        const bool check_join = verify && std::any_of(segments.begin(), segments.end(), [&](const auto& segment) {
-            return !legacy_segments.contains(segment.file->name);
-        });
-        auto* join_state = check_join ? &join : nullptr;
-        const auto* backup_geometry = &geometry;
-        if (check_join && legacy_segments.contains(segments.front().file->name)) {
-            if (!legacy_backup_geometry) {
-                const auto backup_manifest = ReadStoreManifest(copy);
-                if (!new_table && !backup_manifest) throw std::runtime_error("restore copy has no backup table manifest");
-                legacy_backup_geometry.emplace(geometry_at(backup_manifest ? backup_manifest->schema.version : 1U));
-            }
-            backup_geometry = &*legacy_backup_geometry;
-        }
-        const auto base = RecoverWal(wal, *backup_geometry, coord, table.epoch, manifest.features, retained, {}, /*allow_missing=*/true,
+        auto* join_state = verify ? &join : nullptr;
+        const auto base = RecoverWal(wal, geometry, coord, table.epoch, manifest.features, retained, {}, /*allow_missing=*/true,
             join_state);
         bases.emplace(coord, base);
         // A later time certificate can validate tagged frames beyond the
@@ -1786,8 +1746,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
                 const auto scan = archive_plan->scan_tables.find(entry.epoch);
                 return RollForwardTable(temporary / "tables" / entry.name, archived_table, entry,
                     archive_plan->files[entry.epoch], base == source_record.tables.end() ? 0U : base->revision,
-                    revision_restore, seal.coverage.has_value(), archive_plan->legacy_segments[entry.epoch],
-                    scan != archive_plan->scan_tables.end() ? &scan->second : nullptr, phase);
+                    revision_restore, scan != archive_plan->scan_tables.end() ? &scan->second : nullptr, phase);
             };
             if (point.until_ms) {
                 // Validate every selected table's joins before appending any

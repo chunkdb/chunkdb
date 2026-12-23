@@ -14,11 +14,10 @@ void Parse(const Bytes& bytes) {
         (void)chunkdb::ParseWalArchiveChain(bytes, chunkdb::fuzz::kId, &floor);
     });
 }
-// A record of format 4 or later ends with the SHA-256 of the bytes before
-// it, then the CRC.
+// A record ends with the SHA-256 of the bytes before it, then the CRC.
 void RepairCoverage(Bytes& bytes) {
     constexpr std::size_t kDigest = 32U, kCrc = 4U;
-    if (!chunkdb::fuzz::HasMagic(bytes, "CKAS") || bytes.size() < 8U + kDigest + kCrc || bytes[4] < 4U) return;
+    if (!chunkdb::fuzz::HasMagic(bytes, "CKAS") || bytes.size() < 8U + kDigest + kCrc) return;
     const auto covered = bytes.size() - kDigest - kCrc;
     const auto digest = chunkdb::crypto::Sha256Of(std::span(bytes).first(covered));
     std::copy(digest.begin(), digest.end(), bytes.begin() + static_cast<std::ptrdiff_t>(covered));
@@ -30,7 +29,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     Bytes bytes(data, data + size);
     Parse(bytes);
     chunkdb::fuzz::RepairTrailingCrc(bytes);
-    Parse(bytes); // Table and file entries behind the CRC.
+    Parse(bytes); // Table and file entries and sections behind the CRC.
     RepairCoverage(bytes);
     chunkdb::fuzz::RepairTrailingCrc(bytes);
     Parse(bytes); // The same behind the coverage digest.

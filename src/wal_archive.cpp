@@ -53,13 +53,24 @@ namespace chunkdb {
 namespace {
 
 constexpr std::array<std::uint8_t, 4> kRecordMagic{'C', 'K', 'A', 'S'};
-constexpr std::uint16_t kRecordFormat = 3U;
-constexpr std::uint16_t kCoveredRecordFormat = 4U;
-constexpr std::uint16_t kTimedRecordFormat = 5U;
+constexpr std::uint16_t kRecordFormat = 6U;
+constexpr std::uint16_t kRecordTimeCertified = 0x1U;
+// A reader refuses an unknown section that carries this flag and skips another.
+constexpr std::uint16_t kSectionRequired = 0x1U;
+constexpr std::uint16_t kCommitsSection = 1U;
+constexpr std::size_t kSectionHeaderBytes = 8U;
+constexpr std::size_t kDigestBytes = std::tuple_size_v<crypto::Sha256Digest>;
 constexpr std::uint8_t kEntryHasPosition = 0x1U;
 constexpr std::string_view kLastRecordName = "last";
 constexpr std::string_view kSessionName = "session";
-constexpr std::array<std::uint8_t, 4> kCoveredSessionTag{'C', 'K', 'A', '4'};
+constexpr std::array<std::uint8_t, 4> kSessionTag{'C', 'K', 'A', '6'};
+// Sessions of older seal formats end with this tag or with none.
+constexpr std::array<std::uint8_t, 4> kOldSessionTag{'C', 'K', 'A', '4'};
+constexpr std::string_view kRequestsPrefix = "requests";
+constexpr std::string_view kDestinationPrefix = "destination";
+constexpr std::size_t kSessionFingerprintBytes = kDestinationPrefix.size() + 1U + 2U * kDigestBytes;
+constexpr std::size_t kUntaggedSessionBytes = StoreId{}.size() + kSessionFingerprintBytes + 8U;
+constexpr std::size_t kSessionBytes = kUntaggedSessionBytes + kSessionTag.size();
 constexpr std::string_view kRetentionName = "retention";
 constexpr std::uint64_t kTimeFloorRecordBytes = 16U;
 constexpr std::uint64_t kMaxSealBytes = std::uint64_t{1} << 30U;
@@ -67,8 +78,8 @@ constexpr std::uint64_t kMaxSealBytes = std::uint64_t{1} << 30U;
 constexpr std::uint32_t kMaxRecordTables = 1U << 20U;
 constexpr std::uint32_t kMaxRecordFiles = 1U << 24U;
 // A table entry can omit its strings; a file entry needs at least one name byte.
-constexpr std::size_t kMinTableEntryBytes = 49U;
-constexpr std::size_t kMinFileEntryBytes = 15U;
+constexpr std::size_t kMinTableEntryBytes = 57U;
+constexpr std::size_t kMinFileEntryBytes = 15U + kDigestBytes;
 constexpr std::size_t kMaxFileNameBytes = 255U;
 constexpr std::size_t kMaxFenceReasonBytes = 255U;
 constexpr auto kMaxInventoryFileBytes = static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
@@ -86,12 +97,15 @@ class RecordReader {
         at_ += width;
         return value;
     }
-    std::string Text(std::size_t count) {
+    std::span<const std::uint8_t> Take(std::size_t count) {
         Need(count);
-        std::string text(bytes_.begin() + static_cast<std::ptrdiff_t>(at_),
-            bytes_.begin() + static_cast<std::ptrdiff_t>(at_ + count));
+        const auto taken = bytes_.subspan(at_, count);
         at_ += count;
-        return text;
+        return taken;
+    }
+    std::string Text(std::size_t count) {
+        const auto text = Take(count);
+        return {text.begin(), text.end()};
     }
     std::string Field(std::size_t width, std::size_t maximum, std::string_view field) {
         const auto count = static_cast<std::size_t>(Le(width));
@@ -99,13 +113,10 @@ class RecordReader {
         return Text(count);
     }
     StoreId Id() {
-        Need(16U);
         StoreId id{};
-        std::copy_n(bytes_.begin() + static_cast<std::ptrdiff_t>(at_), id.size(), id.begin());
-        at_ += id.size();
+        std::ranges::copy(Take(id.size()), id.begin());
         return id;
     }
-    [[nodiscard]] std::size_t at() const noexcept { return at_; }
     [[nodiscard]] std::size_t remaining() const noexcept { return bytes_.size() - at_; }
 
   private:
@@ -181,6 +192,18 @@ void RequireInventoryName(const std::string& name) {
     throw std::runtime_error("unknown or noncanonical WAL archive inventory name: " + name);
 }
 
+std::string ContentName(std::string_view prefix, const crypto::Sha256Digest& digest) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string name(prefix);
+    name.reserve(prefix.size() + 1U + 2U * digest.size());
+    name.push_back('.');
+    for (const auto byte : digest) {
+        name.push_back(digits[byte >> 4U]);
+        name.push_back(digits[byte & 15U]);
+    }
+    return name;
+}
+
 class ArchiveConflictError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
@@ -195,7 +218,7 @@ WalArchiveFile Inspect(const std::filesystem::path& path, const std::filesystem:
         throw std::runtime_error("cannot open WAL archive file: " + copy->string());
     std::array<char, 65536> buffer{};
     std::array<char, 65536> compared{};
-    WalArchiveFile file{path.filename().string(), 0U, 0U};
+    WalArchiveFile file{path.filename().string()};
     crypto::Sha256 digest;
     for (;;) {
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
@@ -221,7 +244,7 @@ WalArchiveFile Inspect(const std::filesystem::path& path, const std::filesystem:
 WalArchiveFile CopySynced(const std::filesystem::path& source, const std::filesystem::path& target) {
     SharedFileInput input(source);
     if (!input) throw std::runtime_error("cannot open WAL archive file: " + source.string());
-    WalArchiveFile file{source.filename().string(), 0U, 0U};
+    WalArchiveFile file{source.filename().string()};
     crypto::Sha256 digest;
     WriteAtomicTempFile(target, [&](const AtomicFileSink& sink) {
         std::array<char, 65536> buffer{};
@@ -431,6 +454,91 @@ void RequireUniqueTable(const WalArchiveTableEntry& table, std::set<std::string>
         throw std::runtime_error("WAL archive seal record repeats a table epoch");
 }
 
+void AppendFileEntry(std::vector<std::uint8_t>& bytes, const WalArchiveFile& file) {
+    if (file.size > kMaxInventoryFileBytes) throw std::length_error("WAL archive inventory file size exceeds the stream limit");
+    WriteLe16(bytes, static_cast<std::uint16_t>(file.name.size()));
+    bytes.insert(bytes.end(), file.name.begin(), file.name.end());
+    WriteLe64(bytes, file.size);
+    WriteLe32(bytes, file.crc32);
+    bytes.insert(bytes.end(), file.digest.begin(), file.digest.end());
+}
+
+// The caller checks the name, whose form depends on the list.
+WalArchiveFile ReadFileEntry(RecordReader& reader) {
+    WalArchiveFile file{reader.Field(2U, kMaxFileNameBytes, "inventory name")};
+    file.size = reader.Le(8U);
+    if (file.size > kMaxInventoryFileBytes) throw std::length_error("WAL archive inventory file size exceeds the stream limit");
+    file.crc32 = static_cast<std::uint32_t>(reader.Le(4U));
+    std::ranges::copy(reader.Take(file.digest.size()), file.digest.begin());
+    return file;
+}
+
+void RequireCommits(const WalArchiveCommits& commits) {
+    if (commits.request_files.size() > kMaxRecordFiles)
+        throw std::length_error("too many ID files in a WAL archive seal record");
+    if (!commits.request_files.empty() && commits.request_txn == 0U)
+        throw std::runtime_error("WAL archive seal record lists ID files without their transaction");
+    std::set<std::string_view> names;
+    for (const auto& file : commits.request_files) {
+        if (file.name != ContentName(kRequestsPrefix, file.digest))
+            throw std::runtime_error("invalid WAL archive ID file name: " + file.name);
+        if (!names.insert(file.name).second) throw std::runtime_error("WAL archive seal record repeats a file");
+    }
+}
+
+void AppendCommitsSection(std::vector<std::uint8_t>& bytes, const WalArchiveCommits& commits) {
+    RequireCommits(commits);
+    std::vector<std::uint8_t> section;
+    WriteLe64(section, commits.last_txn);
+    WriteLe64(section, commits.request_txn);
+    WriteLe64(section, commits.request_window_ms);
+    WriteLe64(section, commits.request_max_bytes);
+    WriteLe32(section, static_cast<std::uint32_t>(commits.request_files.size()));
+    for (const auto& file : commits.request_files) AppendFileEntry(section, file);
+    if (section.size() > kMaxSealBytes) throw std::length_error("WAL archive seal record is too large");
+    WriteLe16(bytes, kCommitsSection);
+    WriteLe16(bytes, kSectionRequired);
+    WriteLe32(bytes, static_cast<std::uint32_t>(section.size()));
+    bytes.insert(bytes.end(), section.begin(), section.end());
+}
+
+WalArchiveCommits ReadCommitsSection(RecordReader section) {
+    WalArchiveCommits commits;
+    commits.last_txn = section.Le(8U);
+    commits.request_txn = section.Le(8U);
+    commits.request_window_ms = section.Le(8U);
+    commits.request_max_bytes = section.Le(8U);
+    const auto files = section.Le(4U);
+    if (files > section.remaining() / kMinFileEntryBytes)
+        throw std::runtime_error("WAL archive ID file count exceeds remaining section bytes");
+    for (std::uint64_t i = 0U; i < files; ++i) commits.request_files.push_back(ReadFileEntry(section));
+    if (section.remaining() != 0U) throw std::runtime_error("WAL archive commits section has trailing bytes");
+    RequireCommits(commits);
+    return commits;
+}
+
+WalArchiveCommits ReadSections(RecordReader& reader) {
+    std::optional<WalArchiveCommits> commits;
+    const auto sections = reader.Le(4U);
+    if (sections > reader.remaining() / kSectionHeaderBytes)
+        throw std::runtime_error("WAL archive section count exceeds remaining record bytes");
+    for (std::uint64_t i = 0U; i < sections; ++i) {
+        const auto type = reader.Le(2U);
+        const auto flags = reader.Le(2U);
+        const RecordReader section(reader.Take(static_cast<std::size_t>(reader.Le(4U))));
+        if (flags > kSectionRequired) throw std::runtime_error("unknown WAL archive section flags");
+        if (type == kCommitsSection) {
+            if (commits || flags != kSectionRequired)
+                throw std::runtime_error("WAL archive seal record repeats or weakens its commits section");
+            commits = ReadCommitsSection(section);
+        } else if (flags == kSectionRequired) {
+            throw std::runtime_error("unknown required WAL archive section " + std::to_string(type));
+        }
+    }
+    if (!commits) throw std::runtime_error("WAL archive seal record has no commits section");
+    return std::move(*commits);
+}
+
 std::uint64_t ArchiveInputSize(SharedFileInput& input, const std::filesystem::path& path) {
     input.seekg(0, std::ios::end);
     const auto end = input.tellg();
@@ -472,10 +580,8 @@ std::vector<std::uint8_t> EncodeWalArchiveBody(const WalArchiveRecord& record) {
     if (record.predecessor_ms >= record.captured_ms)
         throw std::invalid_argument("a WAL archive seal record follows its predecessor");
     std::vector<std::uint8_t> bytes(kRecordMagic.begin(), kRecordMagic.end());
-    if (record.certified_time_bounds && !record.coverage)
-        throw std::invalid_argument("certified WAL archive time requires seal coverage");
-    WriteLe16(bytes, record.certified_time_bounds ? kTimedRecordFormat : (record.coverage ? kCoveredRecordFormat : kRecordFormat));
-    WriteLe16(bytes, 0U);
+    WriteLe16(bytes, kRecordFormat);
+    WriteLe16(bytes, record.certified_time_bounds ? kRecordTimeCertified : std::uint16_t{0U});
     AppendId(bytes, record.directory);
     WriteLe64(bytes, record.captured_ms);
     WriteLe64(bytes, record.predecessor_ms);
@@ -507,35 +613,24 @@ std::vector<std::uint8_t> EncodeWalArchiveBody(const WalArchiveRecord& record) {
         for (const auto& file : table.files) {
             RequireInventoryName(file.name);
             if (!file_names.insert(file.name).second) throw std::runtime_error("WAL archive seal record repeats a file");
-            if (file.size > kMaxInventoryFileBytes) throw std::length_error("WAL archive inventory file size exceeds the stream limit");
-            WriteLe16(bytes, static_cast<std::uint16_t>(file.name.size()));
-            bytes.insert(bytes.end(), file.name.begin(), file.name.end());
-            WriteLe64(bytes, file.size);
-            WriteLe32(bytes, file.crc32);
-            if (record.coverage) {
-                if (!file.digest) throw std::runtime_error("WAL archive coverage requires a file digest: " + file.name);
-                bytes.insert(bytes.end(), file.digest->begin(), file.digest->end());
-            }
+            AppendFileEntry(bytes, file);
         }
-        if (record.coverage) WriteLe64(bytes, table.deletion_floor);
+        WriteLe64(bytes, table.deletion_floor);
     }
+    WriteLe32(bytes, 1U);
+    AppendCommitsSection(bytes, record.commits);
     return bytes;
 }
 } // namespace
 
 void SetWalArchiveCoverage(WalArchiveRecord& record) {
-    record.coverage.emplace();
     record.coverage = crypto::Sha256Of(EncodeWalArchiveBody(record));
 }
 
-bool SameWalArchiveFile(const WalArchiveFile& left, const WalArchiveFile& right) noexcept {
-    return left.name == right.name && left.size == right.size && left.crc32 == right.crc32 &&
-        (!left.digest || !right.digest || left.digest == right.digest);
-}
-
 std::vector<std::uint8_t> SerializeWalArchiveRecord(const WalArchiveRecord& record) {
+    if (!record.coverage) throw std::invalid_argument("WAL archive seal record has no coverage digest");
     auto bytes = EncodeWalArchiveBody(record);
-    if (record.coverage) bytes.insert(bytes.end(), record.coverage->begin(), record.coverage->end());
+    bytes.insert(bytes.end(), record.coverage->begin(), record.coverage->end());
     if (bytes.size() > kMaxSealBytes - 4U) throw std::length_error("WAL archive seal record is too large");
     WriteLe32(bytes, Crc32(bytes));
     return bytes;
@@ -543,21 +638,21 @@ std::vector<std::uint8_t> SerializeWalArchiveRecord(const WalArchiveRecord& reco
 
 WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes) {
     if (bytes.size() > kMaxSealBytes) throw std::length_error("WAL archive seal record is too large");
-    if (bytes.size() < 4U + 4U || !std::equal(kRecordMagic.begin(), kRecordMagic.end(), bytes.begin()))
+    if (bytes.size() < kRecordMagic.size() + 4U + kDigestBytes + 4U ||
+        !std::equal(kRecordMagic.begin(), kRecordMagic.end(), bytes.begin()))
         throw std::runtime_error("not a WAL archive seal record");
     const auto body = std::span(bytes).first(bytes.size() - 4U);
     if (ReadLe32(bytes, body.size()) != Crc32(body.data(), body.size()))
         throw std::runtime_error("WAL archive seal record checksum mismatch");
-    RecordReader reader(body);
-    (void)reader.Text(kRecordMagic.size());
-    const auto format = reader.Le(2U);
-    if ((format < kRecordFormat || format > kTimedRecordFormat) || reader.Le(2U) != 0U)
-        throw std::runtime_error("unknown WAL archive seal record format");
-    const bool covered = format >= kCoveredRecordFormat;
-    const auto min_table = kMinTableEntryBytes + (covered ? 8U : 0U);
-    const auto min_file = kMinFileEntryBytes + (covered ? crypto::Sha256Digest{}.size() : 0U);
+    const auto covered = body.first(body.size() - kDigestBytes);
+    RecordReader reader(covered);
+    (void)reader.Take(kRecordMagic.size());
+    if (const auto format = reader.Le(2U); format != kRecordFormat)
+        throw std::runtime_error("unknown WAL archive seal record format " + std::to_string(format));
+    const auto record_flags = reader.Le(2U);
+    if (record_flags > kRecordTimeCertified) throw std::runtime_error("unknown WAL archive seal record flags");
     WalArchiveRecord record;
-    record.certified_time_bounds = format == kTimedRecordFormat;
+    record.certified_time_bounds = record_flags == kRecordTimeCertified;
     record.directory = reader.Id();
     record.captured_ms = reader.Le(8U);
     record.predecessor_ms = reader.Le(8U);
@@ -571,7 +666,7 @@ WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes) {
     if (!record.ledger.empty()) RequireMetadataName(record.ledger, "migrations", "");
     const auto tables = reader.Le(4U);
     if (tables > kMaxRecordTables) throw std::runtime_error("too many tables in a WAL archive seal record");
-    if (tables > reader.remaining() / min_table)
+    if (tables > reader.remaining() / kMinTableEntryBytes)
         throw std::runtime_error("WAL archive table count exceeds remaining record bytes");
     std::set<std::string> names;
     std::set<StoreId> epochs;
@@ -599,40 +694,29 @@ WalArchiveRecord ParseWalArchiveRecord(const std::vector<std::uint8_t>& bytes) {
         table.reason = reader.Field(1U, kMaxFenceReasonBytes, "fence reason");
         const auto files = reader.Le(4U);
         if (files > kMaxRecordFiles) throw std::runtime_error("too many files in a WAL archive seal record");
-        const auto remaining_tables = static_cast<std::size_t>(tables - t - 1U) * min_table;
-        if (remaining_tables > reader.remaining() || files > (reader.remaining() - remaining_tables) / min_file)
+        const auto remaining_tables = static_cast<std::size_t>(tables - t - 1U) * kMinTableEntryBytes;
+        if (remaining_tables > reader.remaining() || files > (reader.remaining() - remaining_tables) / kMinFileEntryBytes)
             throw std::runtime_error("WAL archive file count exceeds remaining record bytes");
         RequireTableState(table);
         RequireUniqueTable(table, names, epochs);
         if (files != 0U && table.epoch == StoreId{}) throw std::runtime_error("WAL archive file list has no table epoch");
         std::set<std::string> file_names;
         for (std::uint64_t f = 0U; f < files; ++f) {
-            WalArchiveFile file;
-            file.name = reader.Field(2U, kMaxFileNameBytes, "inventory name");
+            auto file = ReadFileEntry(reader);
             RequireInventoryName(file.name);
             if (!file_names.insert(file.name).second) throw std::runtime_error("WAL archive seal record repeats a file");
-            file.size = reader.Le(8U);
-            if (file.size > kMaxInventoryFileBytes) throw std::length_error("WAL archive inventory file size exceeds the stream limit");
-            file.crc32 = static_cast<std::uint32_t>(reader.Le(4U));
-            if (covered) {
-                for (auto& byte : file.digest.emplace()) byte = static_cast<std::uint8_t>(reader.Le(1U));
-            }
             table.files.push_back(std::move(file));
         }
-        if (covered) {
-            table.deletion_floor = reader.Le(8U);
-            if (table.deletion_floor != 0U && (!table.revision || table.deletion_floor > *table.revision))
-                throw std::runtime_error("WAL archive deletion floor exceeds its sealed position");
-        }
+        table.deletion_floor = reader.Le(8U);
+        if (table.deletion_floor != 0U && (!table.revision || table.deletion_floor > *table.revision))
+            throw std::runtime_error("WAL archive deletion floor exceeds its sealed position");
         record.tables.push_back(std::move(table));
     }
-    if (covered) {
-        const auto expected = crypto::Sha256Of(body.first(reader.at()));
-        auto& coverage = record.coverage.emplace();
-        for (auto& byte : coverage) byte = static_cast<std::uint8_t>(reader.Le(1U));
-        if (coverage != expected) throw std::runtime_error("WAL archive seal coverage digest mismatch");
-    }
-    if (reader.at() != body.size()) throw std::runtime_error("WAL archive seal record has trailing bytes");
+    record.commits = ReadSections(reader);
+    if (reader.remaining() != 0U) throw std::runtime_error("WAL archive seal record has trailing bytes");
+    record.coverage = crypto::Sha256Of(covered);
+    if (!std::ranges::equal(*record.coverage, body.last(kDigestBytes)))
+        throw std::runtime_error("WAL archive seal coverage digest mismatch");
     return record;
 }
 
@@ -642,21 +726,20 @@ WalArchiveRecord ReadWalArchiveRecord(const std::filesystem::path& path) {
 }
 
 std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
-    const WalArchiveFile& expected, crypto::Sha256Digest* observed_digest) {
+    const WalArchiveFile& expected) {
     RequireInventoryName(expected.name);
     const auto path = directory / expected.name;
     auto input = OpenBackupSourceFile(path);
     auto remaining = ArchiveInputSize(*input, path);
     if (remaining != expected.size) throw std::runtime_error("WAL archive file length does not match its inventory: " + path.string());
     std::uint32_t crc = 0U;
-    const bool hash = expected.digest.has_value() || observed_digest != nullptr;
     crypto::Sha256 digest;
     if (const auto version = ArchiveManifestVersion(expected.name)) {
         const auto bytes = ReadArchiveBytes(*input, path, kStoreManifestMaxSize);
         if (WalArchiveContentName("table." + std::to_string(*version), bytes) + ".manifest" != expected.name)
             throw std::runtime_error("WAL archive metadata digest does not match " + path.string());
         crc = Crc32(bytes);
-        if (hash) digest.Update(bytes);
+        digest.Update(bytes);
     } else {
         std::array<std::uint8_t, 65536> buffer{};
         while (remaining != 0U) {
@@ -664,19 +747,15 @@ std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesyst
             input->read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(count));
             if (!*input) throw std::runtime_error("WAL archive file changed while reading: " + path.string());
             crc = Crc32Extend(crc, buffer.data(), count);
-            if (hash) digest.Update(std::span(buffer).first(count));
+            digest.Update(std::span(buffer).first(count));
             remaining -= count;
         }
         if (input->peek() != std::char_traits<char>::eof() || input->bad())
             throw std::runtime_error("WAL archive file changed while reading: " + path.string());
     }
     if (crc != expected.crc32) throw std::runtime_error("WAL archive file checksum does not match its inventory: " + path.string());
-    if (hash) {
-        const auto actual = digest.Finish();
-        if (expected.digest && actual != *expected.digest)
-            throw std::runtime_error("WAL archive file digest does not match its inventory: " + path.string());
-        if (observed_digest) *observed_digest = actual;
-    }
+    if (digest.Finish() != expected.digest)
+        throw std::runtime_error("WAL archive file digest does not match its inventory: " + path.string());
     input->clear();
     input->seekg(0, std::ios::beg);
     if (!*input) throw std::runtime_error("cannot rewind WAL archive file: " + path.string());
@@ -760,16 +839,7 @@ std::optional<std::uint64_t> WalArchiveSegmentLast(std::string_view name) {
 }
 
 std::string WalArchiveContentName(std::string_view prefix, const std::vector<std::uint8_t>& bytes) {
-    constexpr char digits[] = "0123456789abcdef";
-    const auto digest = crypto::Sha256Of(bytes);
-    std::string name(prefix);
-    name.reserve(prefix.size() + 1U + 2U * digest.size());
-    name.push_back('.');
-    for (const auto byte : digest) {
-        name.push_back(digits[byte >> 4U]);
-        name.push_back(digits[byte & 15U]);
-    }
-    return name;
+    return ContentName(prefix, crypto::Sha256Of(bytes));
 }
 
 void RemoveWalArchiveStaging(const std::filesystem::path& data_dir, bool sync_if_missing) {
@@ -787,10 +857,55 @@ void RemoveWalArchiveStaging(const std::filesystem::path& data_dir, bool sync_if
         {{"data_dir", data_dir.string()}});
 }
 
+namespace {
+// The bytes of the local session, if the chain continues. Seals of the
+// formats before 6 are not read, so a chain that wrote them ends here.
+std::optional<std::vector<std::uint8_t>> OpenSession(const std::filesystem::path& staging) {
+    const auto session = staging / kSessionName;
+    if (!std::filesystem::exists(session)) return std::nullopt;
+    auto bytes = LoadFile(session, kSessionBytes);
+    const auto tagged = [&](const auto& tag) {
+        return bytes.size() == kSessionBytes && std::equal(tag.begin(), tag.end(), bytes.end() - 8);
+    };
+    const bool current = tagged(kSessionTag);
+    if ((!current && !tagged(kOldSessionTag) && bytes.size() != kUntaggedSessionBytes) ||
+        ReadLe32(bytes, bytes.size() - 4U) != Crc32(bytes.data(), bytes.size() - 4U))
+        throw std::runtime_error("invalid WAL archive session");
+    if (current) return bytes;
+    // The session goes last, so the next start repeats an interrupted removal.
+    for (const auto& entry : SortedEntries(staging))
+        if (entry.filename() != kSessionName) std::filesystem::remove_all(entry);
+    SyncDirectoryPath(staging);
+    RemoveWalArchiveStaging(staging.parent_path());
+    LogMessage(LogLevel::kWarn, LogComponent::kStore,
+        "WAL archive chain used an older seal format; a new chain starts and needs a new backup",
+        {{"data_dir", staging.parent_path().string()}});
+    return std::nullopt;
+}
+
+// Restore reads every seal of a directory to find its chain. A new chain
+// next to seals of another format could never be restored.
+void RequireCurrentSeals(const std::filesystem::path& directory) {
+    if (std::filesystem::symlink_status(directory).type() == std::filesystem::file_type::not_found) return;
+    for (const auto& name : ListBackupSourceDirectory(directory)) {
+        if (!ParseWalArchiveRecordName(name.string())) continue;
+        const auto input = OpenBackupSourceFile(directory / name);
+        std::array<std::uint8_t, 6> header{};
+        input->read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        const auto format = static_cast<std::uint32_t>(header[4]) | (static_cast<std::uint32_t>(header[5]) << 8U);
+        if (*input && std::equal(kRecordMagic.begin(), kRecordMagic.end(), header.begin()) && format != kRecordFormat)
+            throw std::runtime_error("the WAL archive holds a seal of format " + std::to_string(format) +
+                "; start once without archiving, then archive into a new directory: " + (directory / name).string());
+    }
+}
+}  // namespace
+
 std::uint64_t PrepareWalArchiveTimeFloor(const std::filesystem::path& data_dir, const StoreId& directory,
     bool continuing_time_archive) {
     const auto staging = CanonicalBackupPath(data_dir) / kWalArchiveStagingName;
     const auto floor = staging / kWalArchiveTimeFloorName;
+    // Before the floor and the staged seals of that chain are read.
+    (void)OpenSession(staging);
     if (std::filesystem::symlink_status(floor).type() != std::filesystem::file_type::not_found) {
         auto input = OpenBackupSourceFile(floor);
         std::uint64_t value = 0U;
@@ -837,31 +952,22 @@ WalArchiver::WalArchiver(TableCatalog& catalog, WalArchiveConfig config)
 WalArchiver::~WalArchiver() { Stop(/*final_pass=*/false); }
 
 void WalArchiver::Start() {
+    const auto continued = OpenSession(staging_);
     if (!EnsureDirectoryPathExists(staging_, true)) SyncParentDirectory(staging_);
     if (!config_.directory.empty()) destination_ = CanonicalBackupPath(config_.directory);
     const auto endpoint = destination_.empty() ? "command:" + config_.command : "dir:" + destination_.generic_string();
-    const auto fingerprint = WalArchiveContentName("destination", {endpoint.begin(), endpoint.end()});
+    const auto fingerprint = WalArchiveContentName(kDestinationPrefix, {endpoint.begin(), endpoint.end()});
     const auto session = staging_ / kSessionName;
-    bool upgrade_session = true;
-    if (std::filesystem::exists(session)) {
-        const auto legacy_size = chain_id_.size() + fingerprint.size() + 8U;
-        const auto bytes = LoadFile(session, legacy_size + kCoveredSessionTag.size());
-        const bool marked = bytes.size() == legacy_size + kCoveredSessionTag.size() &&
-            std::equal(kCoveredSessionTag.begin(), kCoveredSessionTag.end(), bytes.end() - 8);
-        if ((!marked && bytes.size() != legacy_size) ||
-            ReadLe32(bytes, bytes.size() - 4U) != Crc32(bytes.data(), bytes.size() - 4U))
-            throw std::runtime_error("invalid WAL archive session");
+    if (continued) {
+        const auto& bytes = *continued;
         if (!std::equal(fingerprint.begin(), fingerprint.end(), bytes.begin() + static_cast<std::ptrdiff_t>(chain_id_.size())))
             throw std::runtime_error("WAL archive destination changed; restore the original destination or explicitly end the chain");
         std::copy_n(bytes.begin(), chain_id_.size(), chain_id_.begin());
         destination_parent_syncs_ = ReadLe32(bytes, chain_id_.size() + fingerprint.size());
         if (chain_id_ == StoreId{} || (destination_parent_syncs_ == 0U) != destination_.empty())
             throw std::runtime_error("invalid WAL archive session identity or destination");
-        upgrade_session = !marked;
-        if (marked) {
-            SyncFilePath(session);
-            SyncDirectoryPath(staging_);
-        }
+        SyncFilePath(session);
+        SyncDirectoryPath(staging_);
     } else {
         chain_id_ = NewStoreId();
         if (!destination_.empty()) {
@@ -872,14 +978,12 @@ void WalArchiver::Start() {
                 ancestor = ancestor.parent_path();
             }
         }
-    }
-    if (upgrade_session) {
-        // A format-3 writer rejects this length before starting its worker,
+        // A writer of older seals rejects this tag before starting its worker,
         // including when its destination is a command it cannot read back.
         std::vector<std::uint8_t> bytes(chain_id_.begin(), chain_id_.end());
         bytes.insert(bytes.end(), fingerprint.begin(), fingerprint.end());
         WriteLe32(bytes, destination_parent_syncs_);
-        bytes.insert(bytes.end(), kCoveredSessionTag.begin(), kCoveredSessionTag.end());
+        bytes.insert(bytes.end(), kSessionTag.begin(), kSessionTag.end());
         WriteLe32(bytes, Crc32(bytes));
         AtomicWrite(session, bytes, true, true);
     }
@@ -1005,6 +1109,8 @@ void WalArchiver::Pass(std::stop_token cancel) {
     // A destination failure still lets this pass seal and stage its WALs.
     std::exception_ptr pending_failure;
     try {
+        if (predecessor_ms_ == 0U && !destination_.empty())
+            RequireCurrentSeals(destination_ / WalArchiveDirectoryDirName(directory_id_));
         if (predecessor_ms_ != 0U && !destination_.empty()) {
             const auto previous = ReadWalArchiveRecord(destination_ / WalArchiveDirectoryDirName(directory_id_) /
                 WalArchiveRecordName(predecessor_ms_));
@@ -1037,6 +1143,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
     WalArchiveRecord record{directory_id_, captured, predecessor_ms_, capture.users, capture.ledger, {}};
     record.chain = chain_id_;
     record.certified_time_bounds = time_enabled_;
+    record.commits = capture.commits;
     for (auto& item : capture.tables) {
         if (auto shipped = entries.extract(item.entry.epoch); !shipped.empty())
             item.entry.files = std::move(shipped.mapped().files);
@@ -1045,15 +1152,6 @@ void WalArchiver::Pass(std::stop_token cancel) {
     for (auto& [_, entry] : entries)
         if (!entry.files.empty()) record.tables.push_back(std::move(entry));
     const auto retention = PlanRetention(record);
-    // Retention can re-list files first shipped by a previous seal format.
-    for (auto& table : record.tables) {
-        for (auto& file : table.files) {
-            if (file.digest) continue;
-            crypto::Sha256Digest digest{};
-            (void)OpenWalArchiveInventoryFile(destination_ / WalArchiveTableDirName(table.epoch), file, &digest);
-            file.digest = digest;
-        }
-    }
     SetWalArchiveCoverage(record);
     catalog_.migration_health_->Check();
     const auto floor = catalog_.archive_time_floor_ms_.load(std::memory_order_acquire);
@@ -1181,6 +1279,12 @@ WalArchiver::CatalogCapture WalArchiver::CaptureCatalog(std::stop_token cancel) 
             entry.reason = fence.reason;
         }
     }
+    // A commit holds its tables until it has stored its transaction, and a
+    // table joins or leaves the catalog under operations_mutex_. So a table
+    // that a commit through last_txn names and this list lacks was dropped.
+    capture.commits.last_txn = catalog_.last_txn_.load();
+    capture.commits.request_window_ms = static_cast<std::uint64_t>(catalog_.config_.request_id_window.count());
+    capture.commits.request_max_bytes = catalog_.config_.request_id_max_bytes;
     if (auto* hook = catalog_.backup_hook_.load(std::memory_order_acquire))
         hook->Run(BackupTestHook::Point::kAfterArchiveTableList, {}, 0U);
     std::vector<std::tuple<std::filesystem::path, std::string, std::vector<std::uint8_t>>> staged;
@@ -1443,7 +1547,7 @@ WalArchiveFile WalArchiver::Ship(const std::filesystem::path& source, const std:
     const std::string& name, const WalArchiveFile* expected) {
     RequireFileName(name);
     const auto check = [&](const WalArchiveFile& shipped) {
-        if (expected && !SameWalArchiveFile(*expected, shipped))
+        if (expected && *expected != shipped)
             throw std::runtime_error("WAL archive file changed after validation: " + source.string());
     };
     if (!config_.command.empty()) {
@@ -1530,11 +1634,15 @@ void WalArchiver::PublishRecord(const WalArchiveRecord& record) {
 void WalArchiver::RememberRecord(const WalArchiveRecord& record) {
     WalArchiveRecord snapshot{record.directory, record.captured_ms, record.predecessor_ms, record.users, record.ledger, {}};
     snapshot.chain = record.chain;
+    snapshot.certified_time_bounds = record.certified_time_bounds;
+    snapshot.commits = record.commits;
+    snapshot.commits.request_files.clear();
     for (const auto& table : record.tables) {
         if (table.state == WalArchiveTableState::kDetached) continue;
         snapshot.tables.push_back({table.name, table.epoch, table.revision, table.time_bound_ms, table.schema_version,
             table.manifest, {}, table.state, table.reason});
     }
+    SetWalArchiveCoverage(snapshot);
     AtomicWrite(staging_ / kLastRecordName, SerializeWalArchiveRecord(snapshot), true, true);
     last_captured_.clear();
     shipped_manifests_.clear();
@@ -1635,13 +1743,6 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
         const auto old = ReadWalArchiveRecord(records[first_kept].second);
         bool removable = true;
         for (const auto& table : old.tables) {
-            // Format 3 did not ship pinned images. Keep provenance when
-            // an old inventory must survive the retention boundary.
-            if (!old.coverage && must_carry(table.epoch) && std::any_of(table.files.begin(), table.files.end(),
-                    [](const auto& file) { return file.name.ends_with(".wal") || file.name.ends_with(".base"); })) {
-                removable = false;
-                break;
-            }
             const auto at_boundary = boundary_positions.find(table.epoch);
             const auto now = newest_positions.find(table.epoch);
             const auto covers = at_boundary != boundary_positions.end() && at_boundary->second->state == WalArchiveTableState::kSealed;
@@ -1662,9 +1763,8 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
                 if (file.name.ends_with(".manifest")) continue;
                 if (preserve) {
                     const auto [it, inserted] = carried[table.epoch].try_emplace(file.name, file);
-                    if (!inserted && !SameWalArchiveFile(it->second, file))
+                    if (!inserted && it->second != file)
                         throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
-                    if (!it->second.digest && file.digest) it->second = file;
                 } else {
                     plan.files.insert(directory / file.name);
                 }
@@ -1680,7 +1780,7 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
                 if (const auto by_epoch = carried.find(table.epoch); by_epoch != carried.end()) {
                     const auto previous = by_epoch->second.find(file.name);
                     if (previous == by_epoch->second.end()) continue;
-                    if (!SameWalArchiveFile(previous->second, file))
+                    if (previous->second != file)
                         throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
                     by_epoch->second.erase(previous);
                     if (by_epoch->second.empty()) carried.erase(by_epoch);
