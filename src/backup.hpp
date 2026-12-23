@@ -28,6 +28,7 @@ class UserRegistry;
 struct StatementLogInfo;
 struct ChunkFileContext;
 struct WalFrameBoundary;
+struct ArchiveTxnReport;
 
 // Copies a checked WAL prefix with the shared durability flags removed.
 void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
@@ -293,18 +294,26 @@ struct TableRestoreRequest;
 struct TableRestoreResult;
 [[nodiscard]] TableRestoreResult RestoreTableOffline(const std::filesystem::path& data_dir,
     const TableRestoreRequest& request);
+// The archive restores refuse to leave out a table of a commit that they keep,
+// with TableArgumentError "split_transactions", unless `allow_split` is set.
+// `report`, when set, receives the moved cuts and the split commits. It stays
+// empty for a retry that only finishes an installed restore.
 // Restores the sealed tables and returns diagnostics for the unavailable ones.
+// The cut of a table can be below its seal, so that each commit over several
+// tables is in all of its restored tables or in none.
 [[nodiscard]] std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup,
-    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms);
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms,
+    bool allow_split = false, ArchiveTxnReport* report = nullptr);
 // Restores one backed-up table through this inclusive revision into a new catalog.
 // An empty table name selects the sole table in the backup.
 [[nodiscard]] BackupTableCut RestoreArchiveRevision(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t revision,
-    std::string_view table = {}, BackupTestHook* hook = nullptr);
-// Restores the archived catalog and each selected table's inclusive WAL-time prefix.
+    std::string_view table = {}, BackupTestHook* hook = nullptr, bool allow_split = false, ArchiveTxnReport* report = nullptr);
+// Restores the archived catalog and each selected table's inclusive WAL-time
+// prefix, or less of it, as for a seal. With `table`, the cut never moves.
 [[nodiscard]] std::vector<BackupTableCut> RestoreArchiveTime(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t until_ms,
-    std::string_view table = {});
+    std::string_view table = {}, bool allow_split = false, ArchiveTxnReport* report = nullptr);
 
 // The completed backup a RESTORE TABLE statement names, resolved under the
 // configured --backup-dir with the BACKUP TO path rules.

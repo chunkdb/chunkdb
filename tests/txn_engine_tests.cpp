@@ -1413,7 +1413,7 @@ void TestGroupFeedIdentityWithId() {
     assert(!reader.Next());
 }
 
-void TestGroupArchiveRefusal() {
+void TestGroupCommitWhileArchiving() {
     chunkdb::test::ScopedTempDir dir("chunkdb-txn-group-archive");
     chunkdb::CatalogConfig config;
     config.data_dir = dir.path() / "data";
@@ -1429,9 +1429,21 @@ void TestGroupArchiveRefusal() {
     ExpectReply(run("BEGIN"), "+OK\r\n");
     ExpectReply(run("SET BLOCK 0 0 IN a n = 1"), "_\r\n");
     ExpectReply(run("SET BLOCK 0 0 IN b n = 2"), "_\r\n");
+    assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:1\r\n"));
+    ExpectReply(run("GET BLOCK 0 0 FROM a"), Value(1));
+    ExpectReply(run("GET BLOCK 0 0 FROM b"), Value(2));
+    catalog->RunArchivePass();
+    assert(!catalog->ArchiveStatus()->error);
+    ExpectReply(run("GET BLOCK 0 0 FROM b"), Value(2));
+
+    // The archive has no results of request IDs yet.
+    const Parameters id{"first"};
+    ExpectReply(engine.Execute(session, "BEGIN ID $1\r\n", id), "+OK\r\n");
+    ExpectReply(run("SET BLOCK 0 0 IN a n = 3"), "_\r\n");
+    ExpectReply(run("SET BLOCK 0 0 IN b n = 4"), "_\r\n");
     ExpectError(run("COMMIT"), "INVALID_ARGUMENT reason=archive_enabled");
-    ExpectReply(run("GET BLOCK 0 0 FROM a"), "_\r\n");
-    ExpectReply(run("GET BLOCK 0 0 FROM b"), "_\r\n");
+    ExpectReply(run("GET BLOCK 0 0 FROM a"), Value(1));
+    ExpectReply(run("GET BLOCK 0 0 FROM b"), Value(2));
 }
 
 void TestCrossTableBlockDependencies() {
@@ -1835,7 +1847,7 @@ int main() {
     TestGroupFeedIdentity();
     TestPackedGroupFeed();
     TestGroupFeedIdentityWithId();
-    TestGroupArchiveRefusal();
+    TestGroupCommitWhileArchiving();
     TestCrossTableBlockDependencies();
     TestLateReadConflicts();
     TestCrossTableReadLimit();

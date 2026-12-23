@@ -44,7 +44,7 @@ A successful write COMMIT is durable in every mode. A relaxed write that supplie
 
 ## Write several tables
 
-A transaction can update several tables even when their revisions and chunk sizes differ. This needs the `commit_groups` feature, which new data directories enable, and WAL archiving off. For example, record the transfer count along with a move between players.
+A transaction can update several tables even when their revisions and chunk sizes differ. This needs the `commit_groups` feature, which new data directories enable. For example, record the transfer count along with a move between players.
 
 ```cql
 CREATE TABLE transfers (count u32) CHUNK 1 x 1

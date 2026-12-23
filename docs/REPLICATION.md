@@ -51,7 +51,7 @@ CREATE TABLE world (kind u8) CHUNK 2 x 2 WITH durability_mode = 'fsync-wal'
 OK
 ```
 
-Create a follower with the same schema, geometry and primary epoch before the primary's first commit or schema change. Keep WAL archiving off on the follower server if it applies cross-table transactions. The follower's `var_max_chunk_bytes` must cover the primary's limit. Creating it requires ADMIN on the destination name, REPLICATION on `*` and the `feed_slots` feature. If that feature is disabled on the destination, enable it with `ENABLE FEATURE 'feed_slots'` as a server administrator.
+Create a follower with the same schema, geometry and primary epoch before the primary's first commit or schema change. The follower's `var_max_chunk_bytes` must cover the primary's limit. Creating it requires ADMIN on the destination name, REPLICATION on `*` and the `feed_slots` feature. If that feature is disabled on the destination, enable it with `ENABLE FEATURE 'feed_slots'` as a server administrator.
 
 ```sh
 epoch=$(chunk-cli --uri "$PRIMARY_URI" 'DESCRIBE world' | sed -n 's/^epoch = //p')

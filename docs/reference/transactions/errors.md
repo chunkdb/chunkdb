@@ -15,7 +15,7 @@ A conflicting COMMIT closes the transaction. If an earlier statement conflicts, 
 | INVALID_ARGUMENT | The statement does not run in this kind of transaction, uses IF VERSION, IF ABSENT or NOW() in a write, returns NEW of a DEFAULT COMMIT_TIME column, or publishes a second message. | Correct the statement. |
 | INVALID_ARGUMENT | The transaction exceeds a chunk-count or memory limit. | Reduce the transaction, or try again when there is memory. |
 | INVALID_ARGUMENT | BEGIN while a transaction is open, COMMIT without one, or BEGIN on a server started with `--read-only`. | End the open transaction, or use a writable server. |
-| INVALID_ARGUMENT reason=archive_enabled | WAL archiving is on, and COMMIT writes several tables or a write or COMMIT has a new ID. | Write one table per transaction and use no ID while archiving is on. |
+| INVALID_ARGUMENT reason=archive_enabled | WAL archiving is on, and a write or COMMIT has a new ID. | Use no ID while archiving is on. |
 | INVALID_ARGUMENT reason=feature_disabled feature=commit_groups | COMMIT writes several tables, or a write or COMMIT has a new ID, and the directory lacks the feature. | Run `ENABLE FEATURE 'commit_groups'`. |
 | INVALID_ARGUMENT reason=follower | A write names a follower table. | Write to the primary table. |
 | INVALID_ARGUMENT reason=id_reused | The ID names an earlier commit with other statements, parameters or tag. | Use a new ID for a new request, and repeat a request exactly. |

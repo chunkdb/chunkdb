@@ -49,6 +49,6 @@ A transaction, an area write or a multi-chunk follower APPLY commits all its chu
 
 A backup holds every cross-table transaction whole or not at all, so restoring the whole backup never splits one. Restoring one table leaves out the other tables' parts. Restore refuses it and names the transaction IDs when the table's backed-up WAL still names a transaction that also changed another table of the backup.
 
-`--allow-split`, or `ALLOW SPLIT` in the statement, restores the table anyway and prints or returns those IDs. A transaction that a checkpoint has absorbed into chunk images is no longer named and is not found. A table that was dropped before the backup does not count. Archive restore of one table with `--until-revision` or `--until-time` does not check for split transactions.
+`--allow-split`, or `ALLOW SPLIT` in the statement, restores the table anyway and prints or returns those IDs. A transaction that a checkpoint has absorbed into chunk images is no longer named and is not found. A table that was dropped before the backup does not count. Archive restore of one table has the same rule, see [Transactions over several tables](point-in-time.md#transactions-over-several-tables).
 
 [Back up and restore data](../BACKUP.md)
