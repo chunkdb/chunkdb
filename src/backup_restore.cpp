@@ -44,6 +44,7 @@
 #include "area_cursor.hpp"
 #include "populated_index_format.hpp"
 #include "txn_group.hpp"
+#include "txn_requests.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -629,6 +630,14 @@ struct ArchiveRestorePlan {
     std::vector<std::uint8_t> ledger{};
     ArchiveTxnCatalog txn_catalog{};
     ArchiveTxnReport txns{};
+    // From the seals between the anchor and the last one that bounds a table:
+    // their ID files, and the greatest transaction that they name.
+    std::vector<WalArchiveFile> request_files{};
+    std::uint64_t last_txn = 0U;
+    void AddCommits(const WalArchiveCommits& commits) {
+        request_files.insert(request_files.end(), commits.request_files.begin(), commits.request_files.end());
+        last_txn = std::max({last_txn, commits.last_txn, commits.request_txn});
+    }
 };
 
 WalArchiveRecord ReadArchiveSeal(const std::filesystem::path& path, const StoreId& directory, std::uint64_t stamp) {
@@ -767,6 +776,7 @@ ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const S
         if (stamp > plan.seal.captured_ms) break;
         const auto record = ReadAnchoredSeal(root, directory, anchor, stamp, predecessor);
         predecessor = stamp;
+        plan.AddCommits(record.commits);
         for (const auto& table : record.tables) {
             if (!selected_epochs.contains(table.epoch)) continue;
             for (const auto& file : table.files) {
@@ -1116,8 +1126,9 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
     std::map<StoreId, std::map<std::uint64_t, std::string>> manifests;
     std::map<StoreId, std::uint64_t> certified_txns;
     std::size_t remaining = plan.seal.tables.size();
-    for (std::size_t i = 0; i < chain.size() && remaining != 0U; ++i) {
+    for (std::size_t i = 0; i < chain.size() && (remaining != 0U || i <= selected_index); ++i) {
         auto record = load_checked(i);
+        plan.AddCommits(record.commits);
         for (auto& entry : record.tables) {
             if (!selected_epochs.contains(entry.epoch) || plan.scan_tables.contains(entry.epoch)) continue;
             for (const auto& file : entry.files) {
@@ -1187,23 +1198,88 @@ ArchiveRestorePlan ReadTimeArchivePlan(const std::filesystem::path& archive, con
     return plan;
 }
 
+// Whether the restored tables hold the commit of an ID result. Otherwise a
+// repeat would be told that a write was applied that the data does not have.
+bool HoldsRequest(const ArchiveTxnCatalog& catalog, const std::map<StoreId, std::uint64_t>& cuts,
+    const CommitGroupDecision& result) {
+    bool changed = false;
+    for (const auto& version : result.versions) {
+        if (version.revision == 0U) continue;
+        changed = true;
+        if (const auto cut = cuts.find(version.table_epoch); cut != cuts.end()) {
+            if (version.revision > cut->second) return false;
+        } else if (catalog.one_table || ClassifyArchiveTxnAbsence(catalog, /*follower=*/false, result.txn,
+                version.table_epoch) != ArchiveTxnAbsence::kWhole) {
+            return false;
+        }
+    }
+    return changed || (!catalog.one_table && result.txn <= catalog.last_txn);
+}
+
+// Replaces the transaction files of the private copy, still in the scope of
+// the backup: the results of request IDs whose commits the final cuts hold, and
+// a counter above every transaction that the backup and the seals name.
+std::size_t RestoreTxnRequests(const std::filesystem::path& copy, const std::filesystem::path& archive,
+    const DataDirManifest& directory, const ArchiveRestorePlan& plan, const std::vector<BackupTableCut>& tables,
+    std::uint64_t point_ms) {
+    std::map<StoreId, std::uint64_t> cuts;
+    for (const auto& table : tables) cuts.emplace(table.epoch, table.revision);
+    const auto& limits = plan.seal.commits;
+    TxnRequestSelection selection(limits.request_window_ms, limits.request_max_bytes, point_ms);
+    const auto select = [&](std::vector<std::uint8_t>&& record, CommitGroupDecision&& result) {
+        if (HoldsRequest(plan.txn_catalog, cuts, result)) selection.Add(std::move(record), result);
+    };
+    const auto backed_up = TxnGroupJournal::Open(copy, directory.commit_owner, TxnGroupOpen::kSettled);
+    (void)ReadTxnRequests(copy / kTxnRequestsFile, directory.data_dir_id, select);
+    for (const auto& file : plan.request_files)
+        (void)ReadWalArchiveRequests(archive / WalArchiveDirectoryDirName(directory.data_dir_id), file, directory.data_dir_id, select);
+    const auto records = selection.Take();
+    if (!directory.commit_owner) {
+        if (!records.empty())
+            throw std::runtime_error("the backup is older than the feature commit_groups and cannot take the results of "
+                "request IDs in the archive; take a new backup");
+        return 0U;
+    }
+    const auto last_txn = std::max(plan.last_txn, backed_up);
+    if (last_txn == 0U) return 0U;
+    const auto last_request = records.empty() ? std::uint64_t{0U}
+        : ParseCommitGroupDecision(records.back(), directory.data_dir_id).txn;
+    const auto files = BuildTxnGroupFiles(*directory.commit_owner, last_txn, last_request, records);
+    if (files.requests.empty()) std::filesystem::remove(copy / kTxnRequestsFile);
+    else AtomicWrite(copy / kTxnRequestsFile, files.requests, true, true);
+    AtomicWrite(copy / kTxnGroupOwner, files.owner, true, true);
+    AtomicWrite(copy / kTxnGroupFile, files.slot, true, true);
+    return records.size();
+}
+
 enum class ArchiveReplayPhase { kVerifyAndAppend, kVerify, kAppend };
+
+// The options of a catalog seal can be older than the shared durability log.
+// Only a synced table gets that log and keeps it, so its mode was synced by then.
+void RequireSyncedWrites(StoreManifest& manifest) {
+    auto options = DecodeTableOptions(manifest.options);
+    if (options.durability_mode != DurabilityMode::kRelaxed) return;
+    options.durability_mode = DurabilityMode::kFsyncWal;
+    manifest.options = EncodeTableOptions(options);
+}
 
 FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::filesystem::path& archive,
     const WalArchiveTableEntry& table, const std::map<std::string, WalArchiveFile>& inventory, std::uint64_t base_cut,
     bool revision_restore, const WalArchiveTableEntry* scan_table, ArchiveReplayPhase phase) {
     auto [manifest, bytes] = ReadArchiveTableManifest(archive, table);
-    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite, kKnownFeatures);
     if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
         throw std::runtime_error("archive restore requires table_lineage for '" + table.name + "'");
     // The catalog seal can be older than the backup. A feature enabled between
     // them admits the frames of the backup's WALs. A table without a backup has
     // no manifest here yet.
     if (const auto backed_up = ReadStoreManifest(copy)) {
-        const auto added = backed_up->features.incompat & ~manifest.features.incompat & (kFeatureWriteTags | kFeatureCommitGroups);
+        const auto added = backed_up->features.incompat & ~manifest.features.incompat &
+            (kFeatureWriteTags | kFeatureCommitGroups | kFeatureSharedDurabilityLog);
         if (added != 0U) {
             manifest.features.incompat |= added;
             if ((added & kFeatureCommitGroups) != 0U) manifest.commit_owner = backed_up->commit_owner;
+            if ((added & kFeatureSharedDurabilityLog) != 0U) RequireSyncedWrites(manifest);
             bytes = SerializeStoreManifest(manifest);
         }
     }
@@ -1215,12 +1291,13 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
         ? std::optional{ReadArchiveTableManifest(archive, *scan_table).first} : std::nullopt;
     const auto& scan_manifest = validation ? *validation : manifest;
     const Geometry scan_geometry(scan_manifest.geometry, scan_manifest.schema, *scan_manifest.chunk_schema);
-    const auto scan_frame_features = scan_manifest.features.incompat & (kFeatureWriteTags | kFeatureCommitGroups);
+    const auto scan_frame_features = scan_manifest.features.incompat &
+        (kFeatureWriteTags | kFeatureCommitGroups | kFeatureSharedDurabilityLog);
     auto join_features = manifest.features;
     join_features.incompat |= scan_frame_features;
     // The catalog seal can be older than the feature that the frames need.
     const bool takes_txns = (manifest.features.incompat & kFeatureCommitGroups) != 0U;
-    bool copied_write_tag = false;
+    bool copied_write_tag = false, copied_marked_frame = false;
     const bool verify = phase != ArchiveReplayPhase::kAppend;
     const bool verify_inventory = verify && (revision_restore || scan_table != nullptr);
     const bool new_table = !std::filesystem::exists(copy);
@@ -1306,6 +1383,7 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
                         if (frame.txn && !takes_txns) (*sink)(FrameWithoutCommitTxn(raw));
                         else (*sink)(raw);
                         if (frame.tag) copied_write_tag = true;
+                        if ((raw[20U] & kWalFrameSharedDurability) != 0U) copied_marked_frame = true;
                     }
                     latest = frame.revision;
                 });
@@ -1355,6 +1433,22 @@ FeatureFlags RollForwardTable(const std::filesystem::path& copy, const std::file
     if (copied_write_tag && (manifest.features.incompat & kFeatureWriteTags) == 0U) {
         manifest.features.incompat |= kFeatureWriteTags;
         bytes = SerializeStoreManifest(manifest);
+    }
+    if (copied_marked_frame && (manifest.features.incompat & kFeatureSharedDurabilityLog) == 0U) {
+        manifest.features.incompat |= kFeatureSharedDurabilityLog;
+        RequireSyncedWrites(manifest);
+        bytes = SerializeStoreManifest(manifest);
+    }
+    if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
+        // The log of the backup certifies the marked frames through its own cut.
+        // The next open would drop all later ones as an unmatched tail.
+        const auto log_dir = copy / kSharedDurabilityDirectory;
+        std::filesystem::remove_all(log_dir);
+        const auto log = BuildMaterializedDurabilityCut(table.epoch, geometry.dims(), cut, 2U);
+        EnsureDirectoryPathExists(log_dir, true);
+        AtomicWrite(log_dir / log.segment_name, log.segment, true, true);
+        AtomicWrite(log_dir / kSharedDurabilitySettled, log.settled, true, true);
+        AtomicWrite(copy / "chunkdb.snapshot", SerializeSnapshotGenerationRecord(2U), true, true);
     }
     AtomicWrite(StoreManifestPath(copy), bytes, true, true);
     // Owner restore validates this staged inventory before rebinding epochs.
@@ -1768,15 +1862,6 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
 #endif
     const auto target = CanonicalBackupPath(destination);
     const auto source_record = ReadBackupRecord(backup);
-    if (!archive.empty()) {
-        for (const auto& cut : source_record.tables) {
-            const auto relative = std::filesystem::path("tables") / cut.name;
-            RequireNoPathLinks(backup, relative / "table.manifest");
-            const auto table = ReadStoreManifest(backup / relative);
-            if (table && (table->features.incompat & kFeatureSharedDurabilityLog) != 0U)
-                throw std::invalid_argument("WAL archive restore requires a backup without shared_durability_log");
-        }
-    }
     RevisionRestoreDestination revision_destination;
     if (guarded_restore) {
         RequireDisjointBackupPaths(archive, target);
@@ -1890,6 +1975,8 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
             else AtomicWrite(temporary / kUsersFileName, archive_plan->users, true, true);
             if (seal.ledger.empty()) std::filesystem::remove(temporary / kMigrationsFileName);
             else AtomicWrite(temporary / kMigrationsFileName, archive_plan->ledger, true, true);
+            archive_plan->txns.request_ids = RestoreTxnRequests(temporary, archive, *copied_manifest, *archive_plan,
+                record.tables, point.until_ms.value_or(seal.captured_ms));
             record.files.clear();
             backup_detail::WalkDirectory(temporary, [&](const auto& entry) {
                 if (!entry.is_regular_file() || entry.path().filename() == kRestoreIncompleteName) return;
@@ -1907,12 +1994,11 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         directory_manifest.features.incompat |= archived_directory_features;
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
-        if (copied_manifest->commit_owner && directory_manifest.commit_owner)
-            RebindTxnGroupFiles(temporary, *copied_manifest->commit_owner, *directory_manifest.commit_owner);
         if (std::filesystem::exists(temporary / kMigrationsFileName))
             AtomicWrite(temporary / kMigrationsFileName, EncodeMigrationRecords(directory_manifest.data_dir_id, migrations), true, true);
         std::set<StoreId> restored;
         for (const auto& cut : record.tables) restored.insert(cut.epoch);
+        std::map<StoreId, StoreId> epochs;
         for (auto& cut : record.tables) {
             const auto prefix = std::filesystem::path("tables") / cut.name;
             std::vector<std::filesystem::path> files;
@@ -1934,9 +2020,13 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
                         })) archive_plan->txns.split.insert(txn.id);
                 };
             }
+            const auto old_epoch = cut.epoch;
             cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner, {},
                 (archived_directory_features & kFeatureWriteTags) != 0U, record.HasSkippedChunks(cut.name), on_transaction);
+            epochs.emplace(old_epoch, cut.epoch);
         }
+        if (copied_manifest->commit_owner && directory_manifest.commit_owner)
+            RebindTxnGroupFiles(temporary, *copied_manifest->commit_owner, *directory_manifest.commit_owner, epochs);
         if (archive_plan) {
             RequireWholeTransactions(archive_plan->txns.split, point.allow_split);
             if (point.report) *point.report = archive_plan->txns;

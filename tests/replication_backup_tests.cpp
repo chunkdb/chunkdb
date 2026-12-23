@@ -189,7 +189,7 @@ void ExpectStandalone(const Cluster& group, std::size_t member, const std::files
     assert(cut.group == StoreIdHex(group.Group(member).membership->group) && cut.member == group.names[member]);
     const auto manifest = ReadDataDirManifest(backup).value();
     assert((manifest.features.incompat & kFeatureQuorumFailover) == 0U && !manifest.replication_membership);
-    assert(!manifest.replication_log_required && !manifest.replication_term_vote);
+    assert(!manifest.replication_term_vote);
     const auto origin = DataDirReplicationOrigin(manifest).value();
     assert(origin.group == group.Group(member).membership->group);
     assert(origin.genesis == group.Group(member).membership->genesis);

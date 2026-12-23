@@ -35,6 +35,7 @@
 #include "table_indexes.hpp"
 #include "returning.hpp"
 #include "replication_group.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_writes.hpp"
 #include "txn_requests.hpp"
 
@@ -89,6 +90,11 @@ std::string_view ErrorFieldOf(std::string_view response, std::string_view key) {
         response.remove_prefix(end + 1U);
     }
     return {};
+}
+
+// Whether a login of this name can succeed somewhere.
+bool NamesALogin(std::string_view name) noexcept {
+    return IsValidUserName(name) || name == cql::kPeerLogin;
 }
 
 void CloseAtAuthFailureLimit(SessionState& session, std::string& response) {
@@ -365,6 +371,9 @@ struct PendingLogin {
     // The user takes only bound logins and this one is not: it fails like a
     // wrong password, so the reply does not tell that the user exists.
     bool unbound_refused = false;
+    // A member of the replication group, against the peer secret. It has no
+    // `identity`.
+    bool peer = false;
 };
 
 // The data a bound login is checked against on this connection; empty for a
@@ -433,16 +442,8 @@ bool PeerContact(const SessionState& session, std::string_view line) {
 }
 }  // namespace
 
-bool CommandEngine::HasReplicationPeers() const {
-    const auto* group = catalog_->replication_group();
-    return group && group->election && group->membership;
-}
-
-bool CommandEngine::PeerConnection(const SessionState& session) const {
-    if (session.replication_peer) return true;
-    return HasReplicationPeers() && session.greeted && !session.user.empty() &&
-        std::ranges::any_of(catalog_->replication_group()->membership->voters,
-            [&](const auto& voter) { return voter.user == session.user; });
+bool CommandEngine::PeerConnection(const SessionState& session) noexcept {
+    return session.peer_login || session.replication_peer != nullptr;
 }
 
 std::string CommandEngine::ExecutePlanned(
@@ -653,7 +654,7 @@ std::string CommandEngine::LostReplicationWatchReply(bool user_dropped) {
 }
 
 std::string CommandEngine::LostUserReply(SessionState& session) const {
-    if (!config_.require_auth || !session.greeted) return {};
+    if (!config_.require_auth || !session.greeted || session.peer_login) return {};
     // One atomic load while the users are unchanged; after a change, the
     // published view, never the registry lock a change holds while it syncs.
     const std::uint64_t generation = config_.users->Generation();
@@ -751,8 +752,8 @@ void CommandEngine::AuditLogin(
             reason = "invalid_login";
         }
         // The name a failed login gives is the client's input: only a name a
-        // user could have is written, so the log stays bounded and readable.
-        if (!user.empty() && !IsValidUserName(user)) {
+        // login could have is written, so the log stays bounded and readable.
+        if (!user.empty() && !NamesALogin(user)) {
             user = {};
             if (reason != "banned") reason = "invalid_user_name";
         }
@@ -898,7 +899,7 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
         ++ip_state.failures;
         // A name that cannot log in, or one past the per-source bound, is
         // counted but never cleared by a login.
-        if (IsValidUserName(user)) {
+        if (NamesALogin(user)) {
             auto& by_user = ip_state.failures_by_user;
             const auto own = std::find_if(by_user.begin(), by_user.end(), [&](const auto& entry) { return entry.first == user; });
             if (own != by_user.end()) ++own->second;
@@ -922,6 +923,9 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
             "the login is bound to another TLS connection than the one this server sees: something between the "
             "client and the server ends TLS",
             {{"reason", "channel_binding"}})
+        : user == cql::kPeerLogin
+        ? Protocol::Error("AUTH_FAILED", "this server does not accept the peer secret; compare the files that "
+            "--replication-peer-secret-file names on both servers")
         : Protocol::Error("AUTH_FAILED", "invalid user or password; check the user name and password your client sends, or reset the password with chunkdb_admin reset-password");
     if (at_failure_limit) CloseAtAuthFailureLimit(session, response);
     return response;
@@ -1217,18 +1221,43 @@ std::string CommandEngine::HandleHello(
             "this server takes only logins bound to their TLS connection; use a client that supports channel binding",
             {{"reason", "channel_binding"}});
     }
-    const auto found = config_.users->AuthenticationSnapshot(user);
-    // A user with two verifiers logs in with either.
-    std::vector<scram::Verifier> verifiers{found.has_value() ? found->verifier : config_.users->DecoyVerifier(user)};
-    if (found.has_value() && found->added_verifier.has_value()) verifiers.push_back(*found->added_verifier);
+    const bool peer = user == cql::kPeerLogin;
+    // Members with elections dial one that runs without them again and again.
+    // That is no failed login, or their address would be banned here.
+    if (peer && config_.peer_secret == nullptr) {
+        return Protocol::Error("INVALID_ARGUMENT",
+            "this server takes no login of a group member, because it runs without --replication-elections on",
+            {{"reason", "replication_fenced"}});
+    }
+    if (peer && !bound) {
+        return Protocol::Error(
+            "AUTH_REQUIRED",
+            "a member of a replication group binds its login to the TLS connection; nothing between the members may "
+            "end TLS",
+            {{"reason", "channel_binding"}});
+    }
+    std::optional<UserAuthenticationSnapshot> found;
+    std::vector<scram::Verifier> verifiers;
+    if (peer) {
+        verifiers = config_.peer_secret->Accepted();
+        if (verifiers.empty())
+            return Protocol::Error("INTERNAL", "this server cannot read its peer secret; its log has the cause",
+                {{"reason", "peer_secret"}});
+    } else {
+        found = config_.users->AuthenticationSnapshot(user);
+        // A user with two verifiers logs in with either.
+        verifiers.push_back(found.has_value() ? found->verifier : config_.users->DecoyVerifier(user));
+        if (found.has_value() && found->added_verifier.has_value()) verifiers.push_back(*found->added_verifier);
+    }
     session.pending_login = std::make_shared<PendingLogin>(PendingLogin{
         .user = user,
-        .known = found.has_value(),
+        .known = peer || found.has_value(),
         .identity = found,
         .bound = bound,
         .exchange = scram::ServerExchange(std::move(first), std::move(verifiers), scram::NewNonce(), binding_data),
         .options = std::move(options),
         .unbound_refused = !bound && found.has_value() && found->requires_channel_binding,
+        .peer = peer,
     });
     return Protocol::SimpleString("SCRAM " + session.pending_login->exchange.ServerFirst());
 }
@@ -1266,6 +1295,15 @@ std::string CommandEngine::HandleAuth(
     if (!server_final.has_value() || !pending->known || pending->unbound_refused) {
         return RecordAuthFailure(session, pending->user);
     }
+    if (pending->peer) {
+        session.hello_options = std::move(pending->options);
+        auto reply = HelloReply(session, *server_final);
+        RecordAuthSuccess(session, pending->user);
+        session.user = pending->user;
+        session.peer_login = true;
+        session.greeted = true;
+        return reply;
+    }
     // The user's credentials as of now, not as of HELLO: the verifier the
     // proof matches replaced or dropped, a user dropped or created again, or
     // a binding requirement added in between fails the login like a wrong
@@ -1291,7 +1329,6 @@ std::string CommandEngine::HandleAuth(
     auto reply = HelloReply(session, *server_final);
     RecordAuthSuccess(session, authenticated_user);
     session.user = std::move(authenticated_user);
-    session.channel_bound_login = pending->bound;
     session.user_ticket = std::move(admission.ticket);
     session.user_incarnation = session.user_ticket->incarnation();
     session.greeted = true;
@@ -1299,7 +1336,8 @@ std::string CommandEngine::HandleAuth(
 }
 
 std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& session, std::string_view line) const {
-    if (!session.greeted || !config_.require_auth) return std::nullopt;
+    // A member of the group is no user and has no limits.
+    if (!session.greeted || !config_.require_auth || session.peer_login) return std::nullopt;
     const auto verb = TakeRequestWord(line);
     if (Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
         Protocol::CommandEquals(verb, "ROLLBACK")) return std::nullopt;

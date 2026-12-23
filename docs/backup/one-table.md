@@ -17,7 +17,7 @@ The backed-up table must have `table_lineage`, options that the server's option 
 - `commit_groups` follows the destination directory.
 - A backup taken before `write_tags` was enabled can be restored into a directory that enables it. The reverse is refused.
 - An indexed table needs `secondary_indexes` enabled at the destination. The writer rebuilds the index files.
-- A table with `shared_durability_log` keeps that feature and needs WAL archiving off.
+- A table with `shared_durability_log` keeps that feature.
 
 SWAP TABLES then exchanges the names as one durable operation, and DROP TABLE removes the replaced data now under the other name. A consumer of `world` sees the restored epoch and resumes by its [lineage](../CHANGE_FEED.md) or receives resync.
 

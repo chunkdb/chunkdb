@@ -1,6 +1,6 @@
 # Incremental backup and point-in-time restore
 
-An incremental backup is a full `BACKUP TO` directory and the sealed WAL the server archives after it. Keep the backup and every seal that follows it in the same archive chain. The server must publish at least one seal before you take the full backup, and a new chain needs a new backup. Archive restore refuses a backup that contains a `shared_durability_log` table or that skipped damaged chunks of a table it would restore.
+An incremental backup is a full `BACKUP TO` directory and the sealed WAL the server archives after it. Keep the backup and every seal that follows it in the same archive chain. The server must publish at least one seal before you take the full backup, and a new chain needs a new backup. Archive restore refuses a backup that skipped damaged chunks of a table it would restore.
 
 ## Archive and back up
 
@@ -50,7 +50,7 @@ Enable time certification as an administrator on `*`, then restart the writer wi
 chunk-cli --uri "$CHUNKDB_URI" "ENABLE FEATURE 'wal_archive_time'"
 ```
 
-Take a fresh `BACKUP TO` snapshot after the restarted writer publishes a seal. Choose a UTC Unix timestamp in **milliseconds** at or after the backup cut. Wait until SHOW STATUS reports `archive.last_seal_ms` at or after it and a `time_bound_ms` strictly greater than it for each table you want to restore. A pass can leave a table without a time bound while requests are active.
+Take a fresh `BACKUP TO` snapshot after the restarted writer publishes a seal. Choose a UTC Unix timestamp in **milliseconds** at or after the backup cut. Wait until SHOW STATUS reports `archive.last_seal_ms` at or after it and a `time_bound_ms` strictly greater than it for each table you want to restore. A pass can leave a table without a time bound while requests are active. After three such passes the next one pauses the table for up to 50 ms to get one, so a busy table is usually a few passes behind. Under a constant load of many sessions that commit over several tables or write with request IDs, 50 ms can be too short in every try. The table then gets no time bound until the load drops. Its seals are still published, so `--seal-ms` and `--until-revision` work.
 
 ```sh
 chunk-cli --uri "$CHUNKDB_URI" 'SHOW STATUS'
@@ -79,6 +79,12 @@ Restore prints a diagnostic for every busy, fenced or otherwise unsealed table i
 Restore keeps each transaction that changed several tables in all of its restored tables or in none. A seal can cover such a transaction in one table and not yet in another. `--seal-ms` and `--until-time` then end the first table before that transaction, and restore prints the table, both revisions and the transaction. The later changes of this table are left out too. Choose a later restore point to include them.
 
 A restore that leaves out a table of a transaction is refused and names the transactions. This happens with `--table`, with `--until-revision`, and with `--seal-ms` when the seal omits a table. Restore the whole catalog with `--until-time` instead, or add `--allow-split` to restore the part anyway. Restore then prints the transactions that it split. A transaction that a checkpoint has absorbed into the chunk images of the backup is not found. A table that was dropped before the restore point does not count.
+
+## Request IDs
+
+The restored server answers a repeat of a [request ID](../protocol/request-ids.md) whose commit it holds. A commit after the restore point is not there, so its repeat is applied as a new request. Restore prints the number of kept results.
+
+The server applies `--request-id-window-ms` when it starts, 10 minutes by default, so most results have expired by then. If clients still repeat requests from before the restore, raise the flag for the first start above the time that has passed since the restore point.
 
 ## If restore stops
 

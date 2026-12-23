@@ -34,6 +34,7 @@
 #include "replication_group.hpp"
 #include "replication_push.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_test_members.hpp"
 #include "replication_transfer.hpp"
 #include "replication_tree.hpp"
 #include "replication_writes.hpp"
@@ -118,8 +119,12 @@ struct Cluster {
     ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
     std::vector<std::shared_ptr<TableCatalog>> catalogs{};
 
-    // The last `learners` members start without a vote.
-    explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U) : members(count), catalogs(count) {
+    // The last `learners` members start without a vote. `seeding` runs in the
+    // directory that every member starts from. Without `endpoints` no member has
+    // one that a connection could reach.
+    explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U, const std::vector<std::string>& seeding = {},
+        const std::vector<std::string>& endpoints = {})
+        : members(count), catalogs(count) {
         for (std::size_t i = 0U; i < members; ++i) names.push_back(std::string(1U, static_cast<char>('a' + i)));
         const auto seed = temp.path() / "seed";
         {
@@ -133,18 +138,18 @@ struct Cluster {
                 Expect(session.Run("CREATE TABLE words (n u16 DEFAULT 0, w text(64) NULL) CHUNK 4 x 4"), "+OK\r\n");
                 Expect(session.Run("CREATE TABLE mortal (n u16, until u64 NULL) CHUNK 4 x 4 WITH expire_column = until"), "+OK\r\n");
                 (void)Revision(session.Run("SET BLOCK 0 0 IN t n = 1"));
+                for (const auto& statement : seeding) Expect(session.Run(statement), "+OK\r\n");
             }
             const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
             UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
-            for (const auto& name : names) users.Create("peer_" + name, verifier, false);
             users.Create("reader", verifier, false);
             users.Grant("reader", "words", Right::kRead);
         }
         std::ofstream roster(temp.path() / "roster");
         roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
         for (std::size_t i = 0U; i < members; ++i)
-            roster << (i + learners < members ? "voter " : "learner ") << names[i] << " chunks://" << names[i]
-                   << ".example:4242/ peer_" << names[i] << '\n';
+            roster << (i + learners < members ? "voter " : "learner ") << names[i] << ' '
+                   << (endpoints.empty() ? "chunks://" + names[i] + ".example:4242/" : endpoints.at(i)) << '\n';
         roster.close();
         assert(roster);
         for (std::size_t i = 0U; i < members; ++i) {
@@ -181,8 +186,8 @@ struct Cluster {
         catalogs[i] = std::make_shared<TableCatalog>(Config(i, bootstrap));
         for (std::size_t j = 0U; j < members; ++j) {
             if (j == i || !catalogs[j]) continue;
-            (*this)[j].SetPeerInstance(names[i], (*this)[i].instance, true);
-            (*this)[i].SetPeerInstance(names[j], (*this)[j].instance, true);
+            (*this)[j].SetPeerInstance(Id(names[i]), (*this)[i].instance, true);
+            (*this)[i].SetPeerInstance(Id(names[j]), (*this)[j].instance, true);
         }
     }
 
@@ -204,10 +209,10 @@ struct Cluster {
     // One request and its receipt. The receiver syncs before it answers.
     bool Deliver(std::size_t from, std::size_t to) const {
         auto& sender = (*this)[from];
-        const auto request = sender.Request(names[to]);
+        const auto request = sender.Request(Id(names[to]));
         if (!request) return false;
-        const auto reply = (*this)[to].Receive(names[from], sender.instance, *request);
-        sender.Observe(names[to], *request, reply);
+        const auto reply = (*this)[to].Receive(Id(names[from]), sender.instance, *request);
+        sender.Observe(Id(names[to]), *request, reply);
         return reply.accepted;
     }
 
@@ -299,7 +304,8 @@ struct PeerSession {
     PeerSession(const Cluster& group, std::size_t source, std::size_t member = 2U)
         : engine(EngineConfig{.require_auth = false}, group.catalogs[source]) {
         (void)engine.Execute(session, "HELLO 3\r\n");
-        session.replication_peer = std::make_shared<const ReplicationVoter>(group.Group(source).membership->voters.at(member));
+        session.replication_peer = std::make_shared<const MemberRecord>(
+            group.Group(source).membership->founders.at(member));
     }
     ChunkReplyMap Query(std::string_view statement) {
         const auto wire = engine.Execute(session, std::string(statement) + "\r\n");

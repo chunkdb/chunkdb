@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include "chunkdb/wal_archive.hpp"
 #include "crypto.hpp"
 #include "feed_slot_records.hpp"
+#include "txn_requests.hpp"
 
 namespace chunkdb {
 
@@ -110,6 +112,10 @@ void SetWalArchiveCoverage(WalArchiveRecord& record);
 // Returns a verified, rewound file opened without following descendant links.
 [[nodiscard]] std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
     const WalArchiveFile& expected);
+// Checks an ID file of a seal, visits its results and returns the transaction
+// of the last one. `directory` is the archive's `directory.<id>/` of `data_dir`.
+[[nodiscard]] std::uint64_t ReadWalArchiveRequests(const std::filesystem::path& directory,
+    const WalArchiveFile& expected, const StoreId& data_dir, const TxnRequestVisitor& visit = {});
 [[nodiscard]] std::vector<std::uint8_t> ReadWalArchiveMetadata(const std::filesystem::path& directory,
     const std::string& name, std::string_view prefix, std::string_view suffix, std::uint64_t limit);
 // The chain file: the data-directory id and the capture time of the last
@@ -199,12 +205,19 @@ class WalArchiver {
     // Ships a seal record staged before a crash and makes it the chain's last.
     void FinishStagedRecords();
     [[nodiscard]] CatalogCapture CaptureCatalog(std::stop_token cancel);
+    // The caller holds a lease of `table`. After some passes without a time
+    // bound this pauses the admission of a table that never rests.
     [[nodiscard]] std::optional<ChunkStore::ArchiveSeal> TrySampleTimeCut(Table& table, ChunkStore& store);
+    [[nodiscard]] std::optional<ChunkStore::ArchiveSeal> SampleTimeCut(Table& table, ChunkStore& store, bool paused);
     // Stages `bytes` as `<directory>/<name>` unless that file is already staged.
     void StageBytes(const std::filesystem::path& directory, const std::string& name, const std::vector<std::uint8_t>& bytes);
     void UseLastCapture(WalArchiveTableEntry& entry) const;
     void StageTable(CatalogCapture::TableCapture& capture);
+    // Stages the results of request IDs that no published seal has. After all
+    // tables: a commit through a sealed revision has added its result before.
+    void StageRequests(WalArchiveCommits& commits);
     // Also ships the current users and ledger files; superseded ones are dropped.
+    // The ID file of `capture` stays staged for PublishRecord.
     void ShipStaged(std::map<StoreId, WalArchiveTableEntry>& entries, const CatalogCapture& capture);
     void PublishRecord(const WalArchiveRecord& record);
     void RememberRecord(const WalArchiveRecord& record);
@@ -243,12 +256,19 @@ class WalArchiver {
     std::uint64_t last_attempt_ms_ = 0U;
     std::uint64_t persisted_time_floor_ms_ = 0U;
     const bool time_enabled_;
+    // The passes since the last time bound of each table and the time that
+    // this pass may still keep tables from writing. Under pass_mutex_.
+    std::map<StoreId, std::uint32_t> passes_without_time_;
+    std::chrono::steady_clock::duration time_pause_limit_;
+    std::chrono::steady_clock::duration time_pause_left_{};
     // Names already shipped by this process, so unchanged manifests, users
     // and ledger files are not shipped again each pass. Under pass_mutex_.
     std::map<StoreId, std::string> shipped_manifests_;
     std::map<StoreId, WalArchiveTableEntry> last_captured_;
     std::string shipped_users_;
     std::string shipped_ledger_;
+    // `request_txn` of the last published record.
+    std::uint64_t request_txn_ = 0U;
     mutable std::mutex status_mutex_;
     WalArchiveStatus status_;
     // The worker advances these cursors under pass_mutex_, between archive

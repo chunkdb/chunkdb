@@ -174,6 +174,9 @@ struct BackupOptions {
     // of a member makes its own. Without either the tables pause their own
     // admission.
     BackupCut* cut = nullptr;
+    // For a private copy with `cut`: also the archived changes that its slots
+    // still need. A backup has none, because a restored slot starts again.
+    bool feed_archive = false;
     // Called once every file is linked. From then on the copy reads only its
     // own staging and the record of the commit owner.
     std::function<void()> linked{};

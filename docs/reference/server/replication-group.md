@@ -4,7 +4,7 @@ Managed members serve reads from a durable directory cut. With elections they ch
 
 ## Bootstrap a group
 
-1. Start a standalone directory and create a dedicated SCRAM user for each voter. Use a different credential for each member. Peer users need no CQL grants. Enable `feature_activation` if the directory lacks it. If the directory contains tables, run `ENABLE FEATURE 'commit_groups'` to establish checked catalog ownership. Enable `catalog_revision` if the directory lacks it. Finish any pending recovery, run `FLUSH WAL`, and stop the writer and all independent read-only servers on the seed. Managed replication requires native WAL tables. Use `--no-shared-durability-log` when creating new `fsync-wal` tables for a seed, or convert existing shared-log tables on the stopped seed with `chunkdb_server --data-dir ./seed --print-replication-genesis --convert-shared-durability-log`. The conversion checkpoints the tables and preserves their durability modes and retained feed history. Rerun the same command if it is interrupted.
+1. Start a standalone directory with at least one user who manages users. Enable `feature_activation` if the directory lacks it. If the directory contains tables, run `ENABLE FEATURE 'commit_groups'` to establish checked catalog ownership. Enable `catalog_revision` if the directory lacks it. Finish any pending recovery, run `FLUSH WAL`, and stop the writer and all independent read-only servers on the seed. Managed replication requires native WAL tables. Use `--no-shared-durability-log` when creating new `fsync-wal` tables for a seed, or convert existing shared-log tables on the stopped seed with `chunkdb_server --data-dir ./seed --print-replication-genesis --convert-shared-durability-log`. The conversion checkpoints the tables and preserves their durability modes and retained feed history. Rerun the same command if it is interrupted.
 2. Use the genesis digest printed by the conversion, or compute it on the stopped directory with the following command. Genesis printing creates a settled `chunkdb.catalog` baseline if the record is absent, interrupted or out of revisions. Copy the seed after the command succeeds.
 
    ```sh
@@ -22,9 +22,9 @@ Managed members serve reads from a durable directory cut. With elections they ch
    ```text
    group 3a78d434c7124ad8a8baa1b094e8b041
    genesis <genesis-sha256>
-   voter a chunks://a.example:4242/ peer_a
-   voter b chunks://b.example:4242/ peer_b
-   voter c chunks://c.example:4242/ peer_c
+   voter a chunks://a.example:4242/
+   voter b chunks://b.example:4242/
+   voter c chunks://c.example:4242/
    ```
 
 4. Start each copy with its own member ID, TLS certificate and private key. Keep the bootstrap file, TLS files, and logs outside the data directories.
@@ -34,7 +34,7 @@ Managed members serve reads from a durable directory cut. With elections they ch
      --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key
    ```
 
-The bootstrap file accepts 1 to 64 identities with at least one voter. To reserve a nonvoting member, provision its SCRAM user on the seed and include a line such as `learner d chunks://d.example:4242/ peer_d` on every member before bootstrap. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID, endpoint and SCRAM user for each member. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Member lines can appear in any order. Each server stores them in member-ID order.
+The bootstrap file accepts 1 to 64 identities with at least one voter. To reserve a nonvoting member, include a line such as `learner d chunks://d.example:4242/` on every member before bootstrap. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID and endpoint for each member. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Member lines can appear in any order. Each server stores them in member-ID order.
 
 After membership is published, restart with the data directory, SCRAM authentication, and a `chunks://` listener with a valid certificate and key. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. If bootstrap is interrupted, start the member again with the same flags. An independent read-only server on the same live directory blocks a managed member, so stop it first. [Replication group bootstrap durability](../../durability/replication-group.md)
 
@@ -42,20 +42,24 @@ Keep every `chunkdb.replication.*` file with the member's data directory, also a
 
 ## Elect a leader and change voters
 
-Start every voter and learner at its registered endpoint. Use the same settled catalog cut on each voter. A learner can start from an older cut, down to the sealed genesis. Supply each member's own peer password and the CA that verifies the roster endpoints.
+Start every voter and learner at its registered endpoint. Use the same settled catalog cut on each voter. A learner can start from an older cut, down to the sealed genesis. Give every member the same file with the peer secret, and the CA that verifies the endpoints of the members. The secret admits a server to the group and to all its data, so make it from random bytes and keep the file as safe as the data.
+
+```sh
+(umask 077 && openssl rand -base64 32 > ./peer-secret)
+```
 
 ```sh
 chunkdb_server --data-dir /srv/chunkdb/member-a \
   --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key \
-  --replication-elections on --replication-peer-password-file ./a-password \
+  --replication-elections on --replication-peer-secret-file ./peer-secret \
   --replication-peer-ca-file ./group-ca.pem
 ```
 
-Election admission persists membership version 4 for that directory. Keep the election flags on restart. Omitting them opens a fenced reader. Never restore an older copy of a voting directory or start two processes with the same identity. Keep each endpoint routed to one member. Members need bidirectional peer connectivity. The leader restores a member that has fallen behind its compacted log without operator action. A voter whose catalog cut differs from the group cannot take part. Start every voter from a copy of the same seed.
+Election admission is recorded in that directory for good. Keep the election flags on restart. Omitting them opens a fenced reader. Never restore an older copy of a voting directory or start two processes with the same identity. Keep each endpoint routed to one member. Members need bidirectional peer connectivity. Nothing between them may end TLS, because each login is bound to its connection. The leader restores a member that has fallen behind its compacted log without operator action. A voter whose catalog cut differs from the group cannot store its entries. Start every voter from a copy of the same seed.
 
 A learner with an older cut gets the leader's users, catalog and tables while elections run. It serves its old cut during the transfer. Allow space for a second copy of the tables on the same filesystem. A transfer that does not fit is refused. The tables arrive in pieces of at most 1 MiB, each within 30 seconds. If the transfer fails, the server logs the error, keeps the pieces that arrived and tries again after a pause of one second, which doubles up to one minute. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
 
-To replace a voter whose disk is lost, keep its identity out of service. Provision spare learner identities at bootstrap, because the roster cannot grow later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
+To replace a voter whose disk is lost, keep its identity out of service. Provision spare learners at bootstrap, because no statement adds a member later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
 
 Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, add a caught-up bootstrap learner or remove a voter. For example, with learner `d` provisioned and running, issue each change separately and wait for `OK` before the next.
 
@@ -64,7 +68,17 @@ ALTER REPLICATION GROUP ADD MEMBER 'd'
 ALTER REPLICATION GROUP REMOVE MEMBER 'c'
 ```
 
-Keep majorities of both rosters reachable during the transition. Removing a leader causes it to step down and can leave the result unknown to that session. Check the committed roster on the new leader. Retire a removed identity permanently. Editing the bootstrap file cannot grant voting rights or introduce an unprovisioned identity.
+Keep majorities of the old and the new voters reachable during the transition. Removing a leader causes it to step down and can leave the result unknown to that session. Check the committed members on the new leader. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. Editing the bootstrap file cannot grant voting rights or introduce a member.
+
+## Change the peer secret
+
+A member logs in to the others with the first line of the file and accepts the first two lines. It reads the file again at each login, so no server needs a restart. Replace the file as a whole, with a rename on the same filesystem. Finish each step on all members before the next one.
+
+1. Add the new secret as the second line.
+2. Swap the two lines.
+3. Remove the old secret, which is now the second line.
+
+An open connection between two members stays open when the secret changes. To end every session that began with the old secret, restart the members one after another after step 3. If a member cannot read its file, its log says why, and the others cannot connect to it until the file is back. Users can still log in.
 
 ## Recover an interrupted transfer
 
@@ -75,7 +89,7 @@ Keep the data directory intact, including `chunkdb.replication.install`, `.chunk
 Create the indexes, users and grants before bootstrapping the group, and drop feed slots. Later changes to them are refused, and so are renames. Grant rights on `*` or a [prefix](../users/rights.md) for tables that you create later. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
 
 ```sh
-chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-password-file ./peer-password --replication-sync-writes on
+chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-secret-file ./peer-secret --replication-sync-writes on
 ```
 
 The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. The way back to standalone tables is a [backup of a member](backup-and-restore.md#back-up-a-replication-group) and its restore. Take a backup of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
@@ -92,4 +106,4 @@ A member whose disk is slower than the writes holds up the group if the majority
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voter roster, which is empty before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)

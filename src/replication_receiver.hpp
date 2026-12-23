@@ -2,18 +2,20 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "replication_election.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_transfer.hpp"
 
 namespace chunkdb {
 
 // How this member logs in to the others and checks their certificates.
 struct ReplicationPeerCredentials {
-    std::string password_file{};
+    std::shared_ptr<const PeerSecret> secret{};
     std::string ca_file{};
 };
 

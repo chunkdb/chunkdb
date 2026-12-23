@@ -14,4 +14,6 @@ Retention preserves segments needed by persisted active-slot positions and pinne
 Active readers keep live rollover archival even if the last slot is dropped.
 Multiple slot watches can share a reader's captured range. The decoded window is in memory, and a completed pass releases its file pin while that window is still available.
 
+The [copy of a directory](../design/SYNCHRONOUS_WRITES.md#copying-the-directory) for another member of a replication group has the segments above the lowest copied position of a slot that is not lost, with their bases and the base of each live WAL. A backup has no feed archive.
+
 Live-history readers capture completed byte boundaries and read only the prefix at or below the persisted frontier; a shortened accepted prefix is damage.

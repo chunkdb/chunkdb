@@ -1,5 +1,6 @@
 #include "txn_requests.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <system_error>
 
@@ -41,6 +42,58 @@ TxnRequestHold::Key KeyOf(const CommitRequestBinding& request) {
     return {request.user, std::string(request.id.begin(), request.id.end())};
 }
 
+std::size_t ChargedBytes(const TxnRequestHold::Key& key, const Bytes& record) {
+    return record.size() + key.first.size() + key.second.size() + kTxnRequestOverheadBytes;
+}
+
+bool PastWindow(std::uint64_t created_ms, std::uint64_t now_ms, std::uint64_t window_ms) noexcept {
+    return now_ms > created_ms && now_ms - created_ms >= window_ms;
+}
+
+void CopyRange(SharedFileHandle& input, std::uint64_t offset, std::uint64_t bytes,
+    const std::function<void(std::span<const std::uint8_t>)>& sink) {
+    std::array<std::uint8_t, 65536U> buffer{};
+    while (bytes != 0U) {
+        const auto piece = std::span(buffer).first(static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), bytes)));
+        if (input.ReadAt(offset, piece) != piece.size()) Damage("the file ends before its last record");
+        sink(piece);
+        offset += piece.size();
+        bytes -= piece.size();
+    }
+}
+
+using RecordSource = std::function<Bytes(std::uint64_t offset, std::size_t count)>;
+
+TxnRequestsExtent ScanTxnRequests(std::uint64_t file_bytes, const RecordSource& read, const CommitGroupId& directory_id,
+    const TxnRequestVisitor& visit) {
+    TxnRequestsExtent extent{.bytes = kTxnRequestsHeaderBytes, .file_bytes = file_bytes, .last_txn = 0U,
+        .last_offset = kTxnRequestsHeaderBytes};
+    if (extent.file_bytes < kTxnRequestsHeaderBytes || read(0U, kTxnRequestsHeaderBytes) != Header(directory_id))
+        Damage("invalid header");
+    while (extent.file_bytes - extent.bytes >= kCommitRecordHeaderBytes) {
+        Bytes record;
+        CommitGroupDecision result;
+        try {
+            const auto header = read(extent.bytes, kCommitRecordHeaderBytes);
+            const auto size = InspectCommitGroupRecordHeader(header, directory_id).record_bytes;
+            if (size > extent.file_bytes - extent.bytes) break;
+            record = read(extent.bytes, static_cast<std::size_t>(size));
+            result = ParseCommitGroupDecision(record, directory_id);
+        } catch (const std::invalid_argument&) {
+            break;
+        }
+        // A complete record of another shape is never an interrupted append.
+        if (!result.request || !result.members.empty() || result.tag || result.versions.empty() ||
+            result.durability != CommitGroupDurability::kSynced || result.txn <= extent.last_txn)
+            Damage("invalid record");
+        extent.last_txn = result.txn;
+        extent.last_offset = extent.bytes;
+        extent.bytes += record.size();
+        if (visit) visit(std::move(record), std::move(result));
+    }
+    return extent;
+}
+
 }  // namespace
 
 CommitGroupDecision RetainedTxnRequest(const CommitGroupDecision& decision) {
@@ -56,33 +109,18 @@ std::optional<TxnRequestsExtent> ReadTxnRequests(const std::filesystem::path& pa
     if (std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found) return {};
     RequirePlainPath(path);
     SharedFileHandle input(path);
-    TxnRequestsExtent extent{.bytes = kTxnRequestsHeaderBytes, .file_bytes = input.Size(), .last_txn = 0U,
-        .last_offset = kTxnRequestsHeaderBytes};
-    if (extent.file_bytes < kTxnRequestsHeaderBytes ||
-        input.ReadAt(0U, kTxnRequestsHeaderBytes) != Header(directory_id))
-        Damage("invalid header");
-    while (extent.file_bytes - extent.bytes >= kCommitRecordHeaderBytes) {
-        Bytes record;
-        CommitGroupDecision result;
-        try {
-            const auto header = input.ReadAt(extent.bytes, kCommitRecordHeaderBytes);
-            const auto size = InspectCommitGroupRecordHeader(header, directory_id).record_bytes;
-            if (size > extent.file_bytes - extent.bytes) break;
-            record = input.ReadAt(extent.bytes, static_cast<std::size_t>(size));
-            result = ParseCommitGroupDecision(record, directory_id);
-        } catch (const std::invalid_argument&) {
-            break;
-        }
-        // A complete record of another shape is never an interrupted append.
-        if (!result.request || !result.members.empty() || result.tag || result.versions.empty() ||
-            result.durability != CommitGroupDurability::kSynced || result.txn <= extent.last_txn)
-            Damage("invalid record");
-        extent.last_txn = result.txn;
-        extent.last_offset = extent.bytes;
-        extent.bytes += record.size();
-        if (visit) visit(std::move(record), std::move(result));
-    }
-    return extent;
+    return ScanTxnRequests(input.Size(),
+        [&](std::uint64_t offset, std::size_t count) { return input.ReadAt(offset, count); }, directory_id, visit);
+}
+
+TxnRequestsExtent ReadTxnRequests(SharedFileInput& input, const CommitGroupId& directory_id,
+    const TxnRequestVisitor& visit) {
+    return ScanTxnRequests(input.Size(), [&](std::uint64_t offset, std::size_t count) {
+        Bytes bytes(count);
+        input.Reposition(offset);
+        if (input.ReadSome(bytes) != count) Damage("the file changed while it was read");
+        return bytes;
+    }, directory_id, visit);
 }
 
 std::vector<std::uint8_t> EncodeTxnRequests(const CommitGroupId& directory_id,
@@ -106,6 +144,48 @@ void AppendTxnRequest(const std::filesystem::path& path, const CommitGroupId& di
     if (!output.good())
         throw std::system_error(output.error(), std::generic_category(), "failed to append " + path.string());
     SyncFilePath(path);
+}
+
+void TxnRequestSuffix::Write(const std::function<void(std::span<const std::uint8_t>)>& sink) const {
+    sink(Header(directory_id));
+    CopyRange(*file, offset, bytes, sink);
+}
+
+void TxnRequestSelection::Add(std::vector<std::uint8_t>&& record, const CommitGroupDecision& result) {
+    if (PastWindow(result.created_ms, now_ms_, window_ms_) || result.txn <= dropped_through_) return;
+    if (const auto known = kept_.find(result.txn); known != kept_.end()) {
+        if (known->second.record != record) Damage("two different results of one transaction");
+        return;
+    }
+    auto key = KeyOf(result.request.value());
+    const auto [newest, added] = newest_.try_emplace(key, result.txn);
+    if (!added) {
+        // A later commit with the same ID replaces the earlier result.
+        if (newest->second > result.txn) return;
+        const auto replaced = kept_.find(newest->second);
+        charged_ -= ChargedBytes(replaced->second.key, replaced->second.record);
+        kept_.erase(replaced);
+        newest->second = result.txn;
+    }
+    charged_ += ChargedBytes(key, record);
+    kept_.emplace(result.txn, Kept{std::move(key), std::move(record)});
+    while (charged_ > max_bytes_) {
+        const auto oldest = kept_.begin();
+        dropped_through_ = oldest->first;
+        charged_ -= ChargedBytes(oldest->second.key, oldest->second.record);
+        newest_.erase(oldest->second.key);
+        kept_.erase(oldest);
+    }
+}
+
+std::vector<std::vector<std::uint8_t>> TxnRequestSelection::Take() {
+    std::vector<Bytes> records;
+    records.reserve(kept_.size());
+    for (auto& [_, entry] : kept_) records.push_back(std::move(entry.record));
+    kept_.clear();
+    newest_.clear();
+    charged_ = 0U;
+    return records;
 }
 
 TxnRequestHold::TxnRequestHold(TxnRequestHold&& other) noexcept
@@ -139,7 +219,7 @@ void TxnRequestLedger::Load(const CommitGroupId& directory_id) {
 }
 
 void TxnRequestLedger::Stage(Entry entry) {
-    entry.charged = entry.record.size() + entry.key.first.size() + entry.key.second.size() + kTxnRequestOverheadBytes;
+    entry.charged = ChargedBytes(entry.key, entry.record);
     pending_index_.clear();
     pending_.clear();
     pending_.push_back(std::move(entry));
@@ -152,7 +232,7 @@ void TxnRequestLedger::AdoptLocked() noexcept {
     const auto entry = pending_.begin();
     if (const auto old = index_.find(entry->key); old != index_.end()) DropLocked(old->second);
     charged_ += entry->charged;
-    live_bytes_ += entry->record.size();
+    if (entry->txn <= archive_floor_) live_bytes_ += entry->record.size();
     // Splicing keeps the iterator the staged index node holds.
     entries_.splice(entries_.end(), pending_);
     index_.insert(pending_index_.extract(pending_index_.begin()));
@@ -161,13 +241,13 @@ void TxnRequestLedger::AdoptLocked() noexcept {
 
 void TxnRequestLedger::DropLocked(Entries::iterator entry) noexcept {
     charged_ -= entry->charged;
-    live_bytes_ -= entry->record.size();
+    if (entry->txn <= archive_floor_) live_bytes_ -= entry->record.size();
     index_.erase(entry->key);
     entries_.erase(entry);
 }
 
 bool TxnRequestLedger::Expired(const Entry& entry, std::uint64_t now_ms) const noexcept {
-    return now_ms > entry.created_ms && now_ms - entry.created_ms >= window_ms_;
+    return PastWindow(entry.created_ms, now_ms, window_ms_);
 }
 
 void TxnRequestLedger::ExpireLocked(std::uint64_t now_ms) noexcept {
@@ -248,15 +328,25 @@ void TxnRequestLedger::Append() {
     std::unique_lock lock(mutex_);
     ExpireLocked(UnixMillisNow());
     auto extent = extent_;
-    if (extent && extent->bytes + record.size() > kTxnRequestsHeaderBytes + 2U * (live_bytes_ + record.size()) + kRewriteSlackBytes) {
+    const auto kept = live_bytes_ + unarchived_bytes_;
+    if (extent && extent->bytes + record.size() > kTxnRequestsHeaderBytes + 2U * (kept + record.size()) + kRewriteSlackBytes) {
         // Lookups wait for this rare copy, which reads the live records.
         const auto header = Header(directory_id_);
+        std::optional<SharedFileHandle> old;
+        if (unarchived_bytes_ != 0U) old.emplace(file_);
         AtomicWriteStream(file_, [&](const AtomicFileSink& sink) {
             sink(header);
-            for (const auto& entry : entries_) sink(entry.record);
+            for (const auto& entry : entries_)
+                if (entry.txn <= archive_floor_) sink(entry.record);
+            // The archive needs these from this file, also those that expired.
+            if (old) CopyRange(*old, extent->bytes - unarchived_bytes_, unarchived_bytes_, sink);
             sink(record);
-        }, true, true);
-        extent->bytes = header.size() + live_bytes_;
+        }, true, true, &extent_stale_, nullptr, true, [&] {
+            if (old) old->Close();
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_REWRITE_BEFORE_REPLACE_ONCE");
+        }, "CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_REWRITE_AFTER_REPLACE_ONCE");
+        extent_stale_ = false;
+        extent->bytes = header.size() + kept;
     } else {
         lock.unlock();
         AppendTxnRequest(file_, directory_id_, extent, record);
@@ -268,6 +358,7 @@ void TxnRequestLedger::Append() {
     extent->file_bytes = extent->bytes;
     extent->last_txn = pending_.front().txn;
     extent_ = extent;
+    if (extent->last_txn > archive_floor_) unarchived_bytes_ += record.size();
     AdoptLocked();
 }
 
@@ -305,6 +396,49 @@ void TxnRequestLedger::Fail() noexcept {
 std::uint64_t TxnRequestLedger::LastTxn() const {
     std::lock_guard lock(mutex_);
     return extent_ ? extent_->last_txn : 0U;
+}
+
+void TxnRequestLedger::SetArchiveFloor(std::uint64_t txn) {
+    std::lock_guard lock(mutex_);
+    if (archive_floor_ != kNoArchive && txn <= archive_floor_) return;
+    if (archive_floor_ != kNoArchive && txn == taken_txn_) {
+        unarchived_bytes_ -= taken_bytes_;
+    } else {
+        // At the start, and for a seal that the last run staged. A running
+        // append can already be in the file, but Append counts it.
+        std::uint64_t above = 0U;
+        if (extent_)
+            (void)ReadTxnRequests(file_, directory_id_, [&](Bytes&& record, CommitGroupDecision&& result) {
+                if (result.txn > txn && result.txn <= extent_->last_txn) above += record.size();
+            });
+        unarchived_bytes_ = above;
+    }
+    taken_txn_ = taken_bytes_ = 0U;
+    archive_floor_ = txn;
+    live_bytes_ = 0U;
+    for (const auto& entry : entries_)
+        if (entry.txn <= txn) live_bytes_ += entry.record.size();
+}
+
+std::optional<TxnRequestSuffix> TxnRequestLedger::ArchiveSuffix() {
+    std::lock_guard lock(mutex_);
+    if (extent_stale_)
+        throw std::runtime_error("a failed rewrite of " + file_.string() + " needs a writer restart");
+    if (unarchived_bytes_ == 0U) return std::nullopt;
+    TxnRequestSuffix suffix;
+    suffix.last_txn = extent_->last_txn;
+    suffix.directory_id = directory_id_;
+    suffix.file = std::make_unique<SharedFileHandle>(file_);
+    suffix.offset = extent_->bytes - unarchived_bytes_;
+    suffix.bytes = unarchived_bytes_;
+    taken_txn_ = suffix.last_txn;
+    taken_bytes_ = suffix.bytes;
+    return suffix;
+}
+
+std::uint64_t TxnRequestLedger::UnarchivedBytes() const {
+    std::lock_guard lock(mutex_);
+    return unarchived_bytes_;
 }
 
 std::vector<std::vector<std::uint8_t>> TxnRequestLedger::Records() {

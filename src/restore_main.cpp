@@ -166,6 +166,7 @@ void PrintArchiveTransactions(const chunkdb::ArchiveTxnReport& report) {
         std::cout << "table " << move.table << " ends at revision " << move.to << " instead of " << move.from
                   << ": transaction " << move.txn << " is not whole at the restore point\n";
     PrintSplitTransactions(report.split);
+    if (report.request_ids != 0U) std::cout << "kept results of request IDs: " << report.request_ids << "\n";
 }
 
 }  // namespace

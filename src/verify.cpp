@@ -43,7 +43,6 @@
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_snapshot.hpp"
-#include "replication_write_entry.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -1388,7 +1387,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         }
         return;
     }
-    if ((manifest && manifest->replication_log_required) || Present(replication_log_path) ||
+    if ((manifest && manifest->replication_membership) || Present(replication_log_path) ||
             Present(replication_inventory_path) || Present(replication_apply_path) || Present(replication_applied_path)) {
         ++counters->checked;
         try {
@@ -1405,8 +1404,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
             } else if (written) {
-                for (const auto& entry : log->entries())
-                    if (chunkdb::IsTableEntry(entry)) chunkdb::CheckTableEntry(entry);
+                chunkdb::CheckReplicatedHistory(*manifest->replication_membership, *log);
                 // The marker stays in place, so only one above the applied
                 // position means unfinished work.
                 if (chunkdb::ReadChangeMarker(data_dir, manifest->data_dir_id, *log))

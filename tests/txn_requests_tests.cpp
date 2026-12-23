@@ -1,6 +1,7 @@
 // Commits with an ID (docs/protocol/request-ids.md): repeats, reused IDs,
 // waiting for the running commit, SHOW COMMIT, the window and byte bound,
-// restarts, table lifecycle, backups and damage to the retained results.
+// restarts, table lifecycle, backups, WAL archives and damage to the retained
+// results.
 
 #include <array>
 #include <atomic>
@@ -12,7 +13,9 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -20,14 +23,27 @@
 #include <utility>
 #include <vector>
 
+#include "archive_txn_cuts.hpp"
 #include "backup.hpp"
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "feature_flags.hpp"
 #include "request_framing.hpp"
+#include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_requests.hpp"
+#include "txn_test_utils.hpp"
 #include "verify.hpp"
+#include "wal_archive.hpp"
+#include "wal_archive_test_utils.hpp"
+
+namespace chunkdb {
+struct WalArchiveTestAccess {
+    static void Stop(TableCatalog& catalog) { catalog.archiver_->Stop(false); }
+};
+}  // namespace chunkdb
 
 namespace {
 
@@ -501,16 +517,7 @@ void LedgerOrdersDuplicates() {
     chunkdb::TxnRequestLedger tight(dead, 600s, kBound);
     std::uint64_t appended = 0U;
     for (std::uint64_t txn = 1U; txn <= kCommits; ++txn) {
-        auto next = request;
-        next.id = {static_cast<std::uint8_t>(txn)};
-        auto decision = Decision(next, txn);
-        decision.versions.clear();
-        for (std::uint16_t table = 1U; table <= 500U; ++table) {
-            chunkdb::CommitGroupId epoch{};
-            epoch[0] = static_cast<std::uint8_t>(table >> 8U);
-            epoch[1] = static_cast<std::uint8_t>(table);
-            decision.versions.push_back({epoch, txn, std::string(64U, 't')});
-        }
+        const auto decision = chunkdb::archive_test::LargeResult(txn);
         appended += chunkdb::SerializeCommitGroupDecision(decision).size();
         tight.Begin(decision);
         tight.Append();
@@ -525,6 +532,140 @@ void LedgerOrdersDuplicates() {
         return reopened.Find({"ann", std::string(1U, static_cast<char>(txn))}, later(), {}).has_value();
     };
     assert(reopened.LastTxn() == kCommits && known(kCommits) && known(kCommits - 1U) && !known(1U));
+}
+
+std::vector<std::uint64_t> Range(std::uint64_t first, std::uint64_t last) {
+    std::vector<std::uint64_t> txns(static_cast<std::size_t>(last - first + 1U));
+    std::iota(txns.begin(), txns.end(), first);
+    return txns;
+}
+
+// The transactions of a complete inventory file of the test directory.
+std::vector<std::uint64_t> TxnsIn(const std::filesystem::path& file) {
+    chunkdb::CommitGroupId directory{};
+    directory.fill(1U);
+    std::vector<std::uint64_t> txns;
+    const auto extent = chunkdb::ReadTxnRequests(file, directory,
+        [&](std::vector<std::uint8_t>&&, chunkdb::CommitGroupDecision&& result) { txns.push_back(result.txn); });
+    assert(extent && extent->bytes == extent->file_bytes);
+    return txns;
+}
+
+// The memory keeps two of these results. The file keeps all that the archive
+// does not have.
+void ArchivedLedgerKeepsUnshippedResults() {
+    ScopedTempDir dir("chunkdb-id-archived-ledger");
+    const auto file = dir.path() / "live";
+    constexpr std::size_t kBound = 100U * 1024U;
+    chunkdb::CommitGroupId directory{};
+    directory.fill(1U);
+    const auto commit = [](chunkdb::TxnRequestLedger& ledger, std::uint64_t first, std::uint64_t last) {
+        for (auto txn = first; txn <= last; ++txn) {
+            ledger.Begin(chunkdb::archive_test::LargeResult(txn));
+            ledger.Append();
+        }
+    };
+    const auto shipped = [&](const chunkdb::TxnRequestSuffix& suffix) {
+        const auto path = dir.path() / "shipped";
+        chunkdb::AtomicWriteStream(path, [&](const chunkdb::AtomicFileSink& sink) { suffix.Write(sink); }, false, false);
+        return TxnsIn(path);
+    };
+    chunkdb::TxnRequestLedger ledger(file, 600s, kBound);
+    ledger.SetArchiveFloor(0U);
+    assert(!ledger.ArchiveSuffix() && ledger.UnarchivedBytes() == 0U);
+    commit(ledger, 1U, 60U);
+    assert(TxnsIn(file) == Range(1U, 60U));
+    const auto suffix = ledger.ArchiveSuffix();
+    assert(suffix && suffix->last_txn == 60U && suffix->bytes == ledger.UnarchivedBytes());
+    assert(suffix->bytes == std::filesystem::file_size(file) - chunkdb::kTxnRequestsHeaderBytes);
+    commit(ledger, 61U, 70U);
+    assert(TxnsIn(file) == Range(1U, 70U));
+    ledger.SetArchiveFloor(60U);
+    const auto unarchived = ledger.UnarchivedBytes();
+    assert(unarchived == std::filesystem::file_size(file) - chunkdb::kTxnRequestsHeaderBytes - suffix->bytes);
+    for (const auto* copy : {"unreplaced", "replaced"}) std::filesystem::copy_file(file, dir.path() / copy);
+
+    // The next append writes the file again, without the archived results.
+    commit(ledger, 71U, 71U);
+    assert(TxnsIn(file) == Range(61U, 71U));
+    // The archiver can still read what it took before.
+    assert(shipped(*suffix) == Range(1U, 60U));
+    // The floor never falls.
+    ledger.SetArchiveFloor(3U);
+    assert(shipped(ledger.ArchiveSuffix().value()) == Range(61U, 71U));
+
+    // A restart finds the same suffix, and a seal of the last run can raise it.
+    chunkdb::TxnRequestLedger again(file, 600s, kBound);
+    again.Load(directory);
+    again.SetArchiveFloor(60U);
+    assert(again.UnarchivedBytes() == ledger.UnarchivedBytes());
+    again.SetArchiveFloor(65U);
+    const auto rest = again.ArchiveSuffix();
+    assert(rest && rest->last_txn == 71U && shipped(*rest) == Range(66U, 71U));
+    again.SetArchiveFloor(71U);
+    assert(!again.ArchiveSuffix() && again.UnarchivedBytes() == 0U);
+
+    if (!chunkdb::kFailpointsCompiled) return;
+    // A rewrite that failed before it replaced the file changes nothing. After
+    // that, the known extent is of the old file.
+    const auto failed = [&](const char* copy, const char* failpoint) {
+        auto broken = std::make_unique<chunkdb::TxnRequestLedger>(dir.path() / copy, 600s, kBound);
+        broken->Load(directory);
+        broken->SetArchiveFloor(60U);
+        assert(broken->UnarchivedBytes() == unarchived);
+        const chunkdb::txn_test::ScopedEnv failure(failpoint, "1");
+        assert(Throws([&] { commit(*broken, 71U, 71U); }));
+        broken->Fail();
+        return broken;
+    };
+    const auto unreplaced = failed("unreplaced", "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE");
+    assert(shipped(unreplaced->ArchiveSuffix().value()) == Range(61U, 70U));
+    const auto replaced = failed("replaced", "CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
+    assert(Throws([&] { (void)replaced->ArchiveSuffix(); }));
+    assert(TxnsIn(dir.path() / "replaced") == Range(61U, 71U));
+}
+
+void SelectionKeepsWhatAServerWouldKnow() {
+    chunkdb::CommitGroupId directory{};
+    directory.fill(1U);
+    const auto result = [](std::uint64_t txn, char id, std::uint64_t created_ms) {
+        chunkdb::CommitRequestBinding request{.user = "ann", .id = {static_cast<std::uint8_t>(id)}, .fingerprint = {}};
+        request.fingerprint.fill(9U);
+        auto decision = Decision(request, txn);
+        decision.created_ms = created_ms;
+        return decision;
+    };
+    const auto add = [](chunkdb::TxnRequestSelection& selection, const chunkdb::CommitGroupDecision& decision) {
+        selection.Add(chunkdb::SerializeCommitGroupDecision(decision), decision);
+    };
+    const auto kept = [&](chunkdb::TxnRequestSelection& selection) {
+        std::vector<std::uint64_t> txns;
+        for (const auto& record : selection.Take()) txns.push_back(chunkdb::ParseCommitGroupDecision(record, directory).txn);
+        return txns;
+    };
+    const auto one = chunkdb::SerializeCommitGroupDecision(result(1U, 'a', 1U)).size() + 4U + chunkdb::kTxnRequestOverheadBytes;
+    {
+        // The window ends at the restore point. A clock can also run ahead.
+        chunkdb::TxnRequestSelection selection(100U, 100U * one, 1000U);
+        add(selection, result(1U, 'a', 900U));
+        add(selection, result(2U, 'b', 901U));
+        add(selection, result(3U, 'c', 1500U));
+        assert(kept(selection) == Range(2U, 3U));
+    }
+    {
+        // The last commit with an ID counts, in any order of the files.
+        chunkdb::TxnRequestSelection selection(100U, 100U * one, 1000U);
+        add(selection, result(1U, 'a', 1000U));
+        add(selection, result(4U, 'a', 1000U));
+        add(selection, result(3U, 'a', 1000U));
+        add(selection, result(4U, 'a', 1000U));
+        assert(Throws([&] { add(selection, result(4U, 'b', 1000U)); }));
+        assert(kept(selection) == Range(4U, 4U));
+    }
+    // The oldest leave first, and a second copy does not bring them back.
+    chunkdb::TxnRequestSelection selection(100U, 2U * one, 1000U);
+    for (const auto txn : {3U, 1U, 2U, 1U}) add(selection, result(txn, static_cast<char>('a' + txn), 1000U));
+    assert(kept(selection) == Range(2U, 3U));
 }
 
 void ConcurrentDuplicates() {
@@ -633,23 +774,364 @@ void BackupKeepsTheIdsOfItsCut() {
     Expect(Transaction(s, {"group"}, body), group);
 }
 
-void ArchivingAnswersButTakesNoIds() {
+Configure Archived(const std::filesystem::path& archive, std::chrono::milliseconds window = 600s) {
+    return [archive, window](chunkdb::CatalogConfig& config) {
+        config.wal_archive.directory = archive;
+        config.wal_archive.interval = 24h;
+        config.request_id_window = window;
+    };
+}
+
+// The tests choose each pass. The worker can have finished its first one.
+void StopWorker(Server& s) {
+    chunkdb::WalArchiveTestAccess::Stop(*s.catalog);
+    s.catalog->RunArchivePass();
+}
+
+std::uint64_t Pass(Server& s) {
+    s.catalog->RunArchivePass();
+    const auto status = s.catalog->ArchiveStatus();
+    assert(status && !status->error && status->staged_bytes == 0U);
+    return status->last_seal_ms;
+}
+
+std::vector<std::filesystem::path> IdFiles(const std::filesystem::path& archive, const std::filesystem::path& data) {
+    std::vector<std::filesystem::path> files;
+    const auto directory = chunkdb::WalArchiveDirectoryDirName(chunkdb::ReadDataDirManifest(data)->data_dir_id);
+    for (const auto& entry : std::filesystem::directory_iterator(archive / directory))
+        if (entry.path().filename().string().starts_with("requests.")) files.push_back(entry.path());
+    return files;
+}
+
+bool Known(Server& s, const std::string& id) { return s.Run("SHOW COMMIT $1", {id}) != "_\r\n"; }
+
+std::string Set(Server& s, int value, const std::string& id) {
+    return ExpectRevision(s.Run("SET BLOCK 0 0 IN t n = " + std::to_string(value) + " ID $1", {id}));
+}
+
+const std::vector<std::string> kGroup{"SET BLOCK 1 1 IN t n = 7", "SET BLOCK 1 1 IN other n = 8"};
+
+void ArchiveHoldsIds() {
     ScopedTempDir temp("chunkdb-id-archive");
     const auto root = std::filesystem::canonical(temp.path());
-    std::string first;
+    const auto data = root / "data", backup = root / "backup", archive = root / "archive";
+    std::string first, second, group, late;
+    std::uint64_t seal = 0U;
     {
-        // Shared durability logs and archiving exclude each other.
-        Server s(root / "data", [](auto& config) { config.shared_durability_log_for_new_tables = false; });
+        Server s(data);
         s.Tables();
-        first = ExpectRevision(s.Run("SET BLOCK 0 0 IN t n = 1 ID $1", {"first"}));
+        first = Set(s, 1, "first");
     }
-    std::filesystem::create_directory(root / "archive");
-    const auto archived = [&](auto& config) { config.wal_archive.directory = root / "archive"; };
-    Server s(root / "data", archived);
-    Expect(s.Run("SET BLOCK 0 0 IN t n = 1 ID $1", {"first"}), first);
-    ExpectError(s.Run("SET BLOCK 0 0 IN t n = 2 ID $1", {"second"}), "INVALID_ARGUMENT reason=archive_enabled ");
-    Expect(s.Value(), Row(1U));
+    {
+        Server s(data, Archived(archive));
+        StopWorker(s);
+        assert(IdFiles(archive, data).size() == 1U);
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 1 ID $1", {"first"}), first);
+        second = Set(s, 2, "second");
+        (void)Pass(s);
+        (void)s.catalog->BackupTo(backup, {});
+        group = Transaction(s, {"group"}, kGroup);
+        late = Set(s, 3, "late");
+        seal = Pass(s);
+        assert(s.catalog->ArchiveStatus()->last_txn == 4U);
+        (void)Set(s, 4, "after");
+        (void)Pass(s);
+        // A pass without a new result adds no file.
+        (void)Pass(s);
+        assert(IdFiles(archive, data).size() == 4U);
+    }
+    {
+        // A restart goes on after the results that the archive has.
+        Server s(data, Archived(archive));
+        StopWorker(s);
+        assert(IdFiles(archive, data).size() == 4U);
+        Expect(Transaction(s, {"group"}, kGroup), group);
+        (void)Set(s, 5, "again");
+        (void)Pass(s);
+    }
+    const auto files = IdFiles(archive, data);
+    assert(files.size() == 5U);
+    std::ostringstream healthy;
+    if (chunkdb::VerifyWalArchive(archive, healthy).errors != 0U) Fail("a healthy archive", healthy.str());
+
+    chunkdb::ArchiveTxnReport report;
+    assert(chunkdb::RestoreArchiveSeal(backup, root / "sealed", archive, seal, false, &report).empty());
+    assert(report.request_ids == 4U && report.moved.empty());
+    ExpectClean(root / "sealed");
+    {
+        Server s(root / "sealed");
+        Expect(s.Value(), Row(3U));
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 1 ID $1", {"first"}), first);
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 2 ID $1", {"second"}), second);
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 3 ID $1", {"late"}), late);
+        Expect(Transaction(s, {"group"}, kGroup), group);
+        Expect(s.Value(), Row(3U));
+        // This commit is later than the seal, so its repeat is applied.
+        assert(!Known(s, "after"));
+        (void)Set(s, 4, "after");
+        Expect(s.Value(), Row(4U));
+        assert(s.Run("SHOW COMMIT $1", {"after"}).starts_with("%3\r\n$3\r\ntxn\r\n:5\r\n"));
+    }
+
+    // One table takes only the results of commits that changed nothing else.
+    report = {};
+    (void)chunkdb::RestoreArchiveRevision(backup, root / "one", archive, std::stoull(late.substr(1U)), "t", nullptr, true, &report);
+    assert(report.request_ids == 3U && report.split == std::set<std::uint64_t>{3U});
+    {
+        Server s(root / "one");
+        assert(Known(s, "first") && Known(s, "second") && Known(s, "late") && !Known(s, "group"));
+    }
+
+    for (const auto& file : files) {
+        auto bytes = chunkdb::LoadFile(file);
+        const auto intact = bytes;
+        bytes.back() ^= 1U;
+        chunkdb::AtomicWrite(file, bytes, true, true);
+        std::ostringstream findings;
+        assert(chunkdb::VerifyWalArchive(archive, findings).errors == 1U);
+        assert(findings.str().find("wal_archive_file_invalid") != std::string::npos);
+        chunkdb::AtomicWrite(file, intact, true, true);
+    }
+    // The archive must have every ID file of the range.
+    for (const auto& file : files) std::filesystem::remove(file);
+    assert(Throws([&] { (void)chunkdb::RestoreArchiveSeal(backup, root / "missing", archive, seal); }));
+    assert(!std::filesystem::exists(root / "missing"));
 }
+
+// The name of an ID file changes with each new result, so a pass that fails
+// before its seal must not ship one.
+void FailedPassShipsNoIdFile() {
+    ScopedTempDir temp("chunkdb-id-archive-retry");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto data = root / "data", archive = root / "archive";
+    Server s(data, [&](auto& config) {
+        Archived(archive)(config);
+        config.wal_archive.retention = 1h;
+    });
+    StopWorker(s);
+    s.Tables();
+    (void)Set(s, 1, "one");
+    const auto old = Pass(s);
+    (void)Set(s, 2, "two");
+    (void)Pass(s);
+    const auto shipped = IdFiles(archive, data);
+    assert(shipped.size() == 2U);
+
+    // Retention reads every seal.
+    const auto seal = archive / chunkdb::WalArchiveDirectoryDirName(chunkdb::ReadDataDirManifest(data)->data_dir_id) /
+        chunkdb::WalArchiveRecordName(old);
+    const auto intact = chunkdb::LoadFile(seal);
+    auto damaged = intact;
+    damaged.back() ^= 1U;
+    chunkdb::AtomicWrite(seal, damaged, true, true);
+    for (const int value : {3, 4}) {
+        (void)Set(s, value, std::to_string(value));
+        assert(Throws([&] { s.catalog->RunArchivePass(); }));
+        assert(IdFiles(archive, data).size() == shipped.size());
+        assert(IdFiles(data / chunkdb::kWalArchiveStagingName, data).size() == 1U);
+    }
+    chunkdb::AtomicWrite(seal, intact, true, true);
+    // One file has the results of both failed passes.
+    (void)Pass(s);
+    assert(IdFiles(archive, data).size() == shipped.size() + 1U);
+    assert(IdFiles(data / chunkdb::kWalArchiveStagingName, data).empty());
+    std::ostringstream findings;
+    if (chunkdb::VerifyWalArchive(archive, findings).errors != 0U) Fail("a healthy archive", findings.str());
+}
+
+// The restored tables have new epochs, and the results name them. Otherwise
+// the next restore of one table takes them for commits of another table.
+void RestoredIdsNameTheRestoredTables() {
+    ScopedTempDir temp("chunkdb-id-restore-twice");
+    const auto root = std::filesystem::canonical(temp.path());
+    std::string first, group;
+    std::uint64_t seal = 0U;
+    {
+        Server s(root / "data", Archived(root / "archive"));
+        StopWorker(s);
+        s.Tables();
+        first = Set(s, 1, "first");
+        group = Transaction(s, {"group"}, kGroup);
+        (void)Pass(s);
+        (void)s.catalog->BackupTo(root / "backup", {});
+        seal = Pass(s);
+    }
+    for (const bool from_archive : {false, true}) {
+        const auto round = root / (from_archive ? "archived" : "full");
+        std::filesystem::create_directory(round);
+        const auto data = round / "data", backup = round / "backup", archive = round / "archive", one = round / "one";
+        if (from_archive) assert(chunkdb::RestoreArchiveSeal(root / "backup", data, root / "archive", seal).empty());
+        else chunkdb::RestoreBackup(root / "backup", data);
+        ExpectClean(data);
+        std::string late;
+        {
+            Server s(data, Archived(archive));
+            StopWorker(s);
+            Expect(Transaction(s, {"group"}, kGroup), group);
+            (void)Pass(s);
+            (void)s.catalog->BackupTo(backup, {});
+            late = Set(s, 2, "late");
+            (void)Pass(s);
+        }
+        chunkdb::ArchiveTxnReport report;
+        (void)chunkdb::RestoreArchiveRevision(backup, one, archive, std::stoull(late.substr(1U)), "t", nullptr, true, &report);
+        assert(report.request_ids == 2U);
+        ExpectClean(one);
+        Server s(one);
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 1 ID $1", {"first"}), first);
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 2 ID $1", {"late"}), late);
+        assert(!Known(s, "group"));
+        Expect(s.Value(), Row(2U));
+    }
+}
+
+// A restore without results still gives no transaction ID twice.
+void RestoreKeepsTheTransactionCounter() {
+    ScopedTempDir temp("chunkdb-id-counter");
+    const auto root = std::filesystem::canonical(temp.path());
+    std::uint64_t seal = 0U;
+    chunkdb::archive_test::CommitAcrossTables(root / "data", 2U);
+    {
+        Server s(root / "data", Archived(root / "archive"));
+        StopWorker(s);
+        (void)s.catalog->BackupTo(root / "backup", {});
+        seal = Pass(s);
+    }
+    chunkdb::ArchiveTxnReport report;
+    assert(chunkdb::RestoreArchiveSeal(root / "backup", root / "restored", root / "archive", seal, false, &report).empty());
+    assert(report.request_ids == 0U && !std::filesystem::exists(root / "restored" / chunkdb::kTxnRequestsFile));
+    ExpectClean(root / "restored");
+    for (const auto txn : {3U, 4U}) {
+        Server s(root / "restored");
+        Expect(s.Run("BEGIN ID $1", {std::to_string(txn)}), "+OK\r\n");
+        (void)s.Run("SET BLOCK 0 0 IN a n = 9");
+        assert(s.Run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:" + std::to_string(txn) + "\r\n"));
+    }
+}
+
+void EnableArchiveTimes(const std::filesystem::path& data) {
+    chunkdb::CatalogConfig config;
+    config.data_dir = data;
+    TableCatalog catalog(config);
+    assert(catalog.EnableFeature("wal_archive_time"));
+}
+
+void TimeRestoreKeepsTheIdsOfItsCut() {
+    chunkdb::SetUnixMillisClockForTests(&TestClock);
+    {
+        ScopedTempDir temp("chunkdb-id-archive-time");
+        const auto root = std::filesystem::canonical(temp.path());
+        const auto archive = root / "archive";
+        EnableArchiveTimes(root / "data");
+        std::string old, kept, group;
+        std::uint64_t point = 0U;
+        {
+            Server s(root / "data", Archived(archive, 1000ms));
+            StopWorker(s);
+            s.Tables();
+            (void)Set(s, 1, "expired");
+            clock_ms += 900U;
+            old = Set(s, 2, "old");
+            clock_ms += 10U;
+            (void)Pass(s);
+            clock_ms += 10U;
+            (void)s.catalog->BackupTo(root / "backup", {});
+            clock_ms += 200U;
+            kept = Set(s, 3, "kept");
+            group = Transaction(s, {"group"}, kGroup);
+            clock_ms += 10U;
+            point = clock_ms;
+            // The server forgets these results before the next pass.
+            clock_ms += 5000U;
+            (void)Set(s, 4, "cut");
+            (void)Transaction(s, {"cut group"}, {"SET BLOCK 1 1 IN t n = 5", "SET BLOCK 1 1 IN other n = 5"});
+            assert(!Known(s, "kept") && !Known(s, "group"));
+            clock_ms += 10U;
+            (void)Pass(s);
+        }
+        chunkdb::ArchiveTxnReport report;
+        assert(chunkdb::RestoreArchiveTime(root / "backup", root / "restored", archive, point, {}, false, &report).size() == 2U);
+        assert(report.request_ids == 3U && report.moved.empty());
+        ExpectClean(root / "restored");
+        Server s(root / "restored", [](auto& config) { config.request_id_window = 24h; });
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 2 ID $1", {"old"}), old);
+        Expect(s.Run("SET BLOCK 0 0 IN t n = 3 ID $1", {"kept"}), kept);
+        Expect(Transaction(s, {"group"}, kGroup), group);
+        assert(!Known(s, "expired") && !Known(s, "cut") && !Known(s, "cut group"));
+        Expect(s.Value(), Row(3U));
+    }
+    {
+        // A backup without a commit owner has no place for the results.
+        ScopedTempDir temp("chunkdb-id-archive-feature");
+        const auto root = std::filesystem::canonical(temp.path());
+        const auto data = root / "data", backup = root / "backup", archive = root / "archive";
+        EnableArchiveTimes(data);
+        auto legacy = *chunkdb::ReadDataDirManifest(data);
+        legacy.features.incompat &= ~chunkdb::kFeatureCommitGroups;
+        legacy.commit_owner.reset();
+        chunkdb::AtomicWrite(chunkdb::DataDirManifestPath(data), chunkdb::SerializeDataDirManifest(legacy), true, true);
+        assert(std::filesystem::remove(data / "chunkdb.groups.owner"));
+        Server s(data, Archived(archive));
+        StopWorker(s);
+        s.Tables();
+        ExpectRevision(s.Run("SET BLOCK 0 0 IN t n = 1"));
+        clock_ms += 100U;
+        (void)Pass(s);
+        clock_ms += 100U;
+        (void)s.catalog->BackupTo(backup, {});
+        assert(s.catalog->EnableFeature("commit_groups"));
+        clock_ms += 100U;
+        const auto before = clock_ms.load();
+        clock_ms += 100U;
+        (void)Set(s, 2, "new");
+        clock_ms += 100U;
+        const auto after = clock_ms.load();
+        clock_ms += 100U;
+        (void)Pass(s);
+        // Only a point that holds the commit needs its result.
+        assert(chunkdb::RestoreArchiveTime(backup, root / "before", archive, before).size() == 2U);
+        std::string message;
+        try { (void)chunkdb::RestoreArchiveTime(backup, root / "after", archive, after); }
+        catch (const std::runtime_error& error) { message = error.what(); }
+        if (message.find("commit_groups") == std::string::npos) Fail("a request for a new backup", message);
+    }
+    chunkdb::SetUnixMillisClockForTests(nullptr);
+}
+
+#ifndef _WIN32
+// A command cannot be asked whether it has the file, so an outstanding seal
+// needs its staged ID file.
+void CommandSealNeedsItsStagedIds() {
+    ScopedTempDir temp("chunkdb-id-archive-command");
+    const auto root = std::filesystem::canonical(temp.path());
+    const auto data = root / "data", copies = root / "copies", stop = root / "stop";
+    Server s(data, [&](auto& config) {
+        config.wal_archive.interval = 24h;
+        config.wal_archive.command = "case '%f' in */seal.*) if test -f '" + stop.string() + "'; then exit 1; fi;; esac; mkdir -p \"" +
+            copies.string() + "/$(dirname '%f')\" && cp \"%p\" \"" + copies.string() + "/%f\"";
+    });
+    StopWorker(s);
+    s.Tables();
+    (void)Pass(s);
+    (void)Set(s, 1, "one");
+    chunkdb::AtomicWrite(stop, {1U}, true, true);
+    assert(Throws([&] { s.catalog->RunArchivePass(); }));
+    assert(s.catalog->ArchiveStatus()->staged_bytes >
+        std::filesystem::file_size(data / chunkdb::kTxnRequestsFile) - chunkdb::kTxnRequestsHeaderBytes);
+    const auto staged = IdFiles(data / chunkdb::kWalArchiveStagingName, data);
+    assert(staged.size() == 1U);
+    std::filesystem::rename(staged.front(), root / "withheld");
+    std::filesystem::remove(stop);
+    assert(Throws([&] { s.catalog->RunArchivePass(); }));
+    const auto error = s.catalog->ArchiveStatus()->error.value();
+    if (error.find("missing staged") == std::string::npos) Fail("a missing staged file", error);
+    std::filesystem::rename(root / "withheld", staged.front());
+    (void)Pass(s);
+    assert(IdFiles(data / chunkdb::kWalArchiveStagingName, data).empty() && IdFiles(copies, data).size() == 1U);
+    std::ostringstream findings;
+    if (chunkdb::VerifyWalArchive(copies, findings).errors != 0U) Fail("a healthy archive", findings.str());
+}
+#endif
 
 }  // namespace
 
@@ -663,9 +1145,18 @@ int main() {
     UnrunStatements();
     WindowAndByteBound();
     LedgerOrdersDuplicates();
+    ArchivedLedgerKeepsUnshippedResults();
+    SelectionKeepsWhatAServerWouldKnow();
     ConcurrentDuplicates();
     DamagedResultsStopTheStart();
     BackupKeepsTheIdsOfItsCut();
-    ArchivingAnswersButTakesNoIds();
+    ArchiveHoldsIds();
+    FailedPassShipsNoIdFile();
+    RestoredIdsNameTheRestoredTables();
+    RestoreKeepsTheTransactionCounter();
+    TimeRestoreKeepsTheIdsOfItsCut();
+#ifndef _WIN32
+    CommandSealNeedsItsStagedIds();
+#endif
     return 0;
 }

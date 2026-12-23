@@ -649,6 +649,27 @@ void RunIndexBuildHookForTests(IndexBuildTestPoint point, std::stop_token stoppe
 }
 #endif
 
+TableIndexBuild::State TableIndexBuild::state() const {
+    const std::lock_guard lock(mutex);
+    if (failure || stop.stop_requested() || store_owner.expired()) return State::kFailed;
+    return scanned ? State::kReady : State::kScanning;
+}
+
+void TableIndexBuild::EndScan(SecondaryIndex::BuildBase scanned_base, std::exception_ptr scan_failure) {
+    {
+        const std::lock_guard lock(mutex);
+        base = std::move(scanned_base);
+        failure = std::move(scan_failure);
+        scanned = true;
+    }
+    completed.notify_all();
+}
+
+bool TableIndexBuild::AwaitScan(std::stop_token stopped) {
+    std::unique_lock lock(mutex);
+    return completed.wait(lock, std::move(stopped), [&] { return scanned; });
+}
+
 SecondaryIndex::BuildBase TableIndexBuild::Scan(ChunkStore& store, const std::optional<ChunkCoord>& last,
     const std::filesystem::path& directory, std::uint64_t generation) {
     const auto cancelled = [&] {

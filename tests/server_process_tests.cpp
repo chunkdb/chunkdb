@@ -50,7 +50,9 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "cql.hpp"
 #include "feature_activation_records.hpp"
+#include "feature_flags.hpp"
 #include "login_helpers.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
@@ -58,8 +60,10 @@
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_tree.hpp"
+#include "replication_write_entry.hpp"
 #include "server_socket.hpp"
 #include "server_slots_test_utils.hpp"
 #include "store_manifest.hpp"
@@ -833,7 +837,7 @@ void TestReplicationTransport(const std::string& binary) {
     config.default_options.wal_group_commit_updates = kProcessWalGroupCommitUpdates;
     {
         auto seed = std::make_shared<TableCatalog>(config);
-        const auto users = test::MakeUsers(data, "peer_a", "secret");
+        const auto users = test::MakeUsers(data, "admin", "secret");
         users->Create("reader", test::PrepareLoginVerifier(kReaderPassword, crypto::RandomBytes(16U),
             scram::kMinIterations), false);
         users->Grant("reader", "blocks", Right::kRead, 0U);
@@ -846,7 +850,7 @@ void TestReplicationTransport(const std::string& binary) {
     }
     const auto genesis = PrintReplicationGenesis(data);
     WriteFile(roster, "group a0123456789abcdef0123456789abcde\ngenesis " + genesis +
-        "\nvoter a chunks://localhost:4242/ peer_a\n");
+        "\nvoter a chunks://localhost:4242/\n");
     const auto refuse_plaintext = [&] {
         // If the transport check regresses, this audit path still makes the
         // process exit before listening.
@@ -923,7 +927,7 @@ void TestReplicationTransport(const std::string& binary) {
         Client client(port, true);
         const auto binding = client.ChannelBinding(scram::kTlsServerEndPoint);
         assert(!binding.empty());
-        ExpectType(client.LoginReply("peer_a", "secret", scram::kTlsServerEndPoint, binding), '%');
+        ExpectType(client.LoginReply("admin", "secret", scram::kTlsServerEndPoint, binding), '%');
         const auto group = client.Command("SHOW REPLICATION GROUP");
         assert(Field(group, "state").value == "bootstrapped" && Field(group, "member_id").value == "a");
         assert(Field(group, "genesis").value == genesis && Boolean(Field(group, "writes_fenced")));
@@ -965,7 +969,6 @@ void TestReplicationTransport(const std::string& binary) {
     auto baseline = *ReadDataDirManifest(data);
     baseline.features.incompat &= ~kFeatureQuorumFailover;
     baseline.replication_membership.reset();
-    baseline.replication_log_required = false;
     baseline.replication_term_vote.reset();
     const auto normalized = SerializeDataDirManifest(baseline);
     assert(std::string(normalized.begin(), normalized.end()) == seed_manifest);
@@ -1017,8 +1020,46 @@ void TestReplicationTransport(const std::string& binary) {
 }
 
 #ifdef CHUNKDB_WITH_OPENSSL
-// A member without elections admits a peer over TLS, but it serves neither its
-// log nor its directory, and the flags that fetched them are gone.
+constexpr std::string_view kPeerSecret = "a-secret-of-this-group";
+
+// Replaces the file as a whole, because a running server reads it at any time.
+std::filesystem::path WritePeerSecret(const std::filesystem::path& directory,
+    const std::string& content = std::string(kPeerSecret) + "\n") {
+    const auto path = directory / "peer-secret";
+    const auto next = directory / "peer-secret.next";
+    WriteFile(next, content);
+    std::filesystem::permissions(next, std::filesystem::perms::owner_read);
+    std::filesystem::rename(next, path);
+    return path;
+}
+
+// Takes one connection of a member and refuses its login with an answer that
+// only another member may give. Whether the caller got as far as its login.
+bool RefuseAsRemoved(int listener, SSL_CTX* context) {
+    const int socket = accept(listener, nullptr, nullptr);
+    assert(socket >= 0);
+    bool answered = false;
+    {
+        const std::unique_ptr<SSL, decltype(&SSL_free)> session(SSL_new(context), &SSL_free);
+        assert(session && SSL_set_fd(session.get(), socket) == 1);
+        std::array<char, 4096U> buffer{};
+        const auto read = [&] { return SSL_read(session.get(), buffer.data(), static_cast<int>(buffer.size())); };
+        const int size = SSL_accept(session.get()) == 1 ? read() : 0;
+        if (size > 0) {
+            const std::string_view line(buffer.data(), static_cast<std::size_t>(size));
+            assert(line.starts_with("HELLO 3 USER chunkdb.peer "));
+            constexpr std::string_view refusal = "-ERR AUTH_FAILED reason=member_removed no member said this\r\n";
+            answered = SSL_write(session.get(), refusal.data(), static_cast<int>(refusal.size())) > 0;
+            // A close with unread bytes could take the answer with it.
+            while (read() > 0) {}
+        }
+    }
+    close(socket);
+    return answered;
+}
+
+// Over TLS, whoever proves the peer secret is a member. Neither a user nor
+// another secret is one, and the secret changes under a running server.
 void TestReplicationPeerAdmission(const std::string& binary) {
     using namespace chunkdb;
     using namespace slot_socket_test;
@@ -1027,68 +1068,148 @@ void TestReplicationPeerAdmission(const std::string& binary) {
     const auto roster = dir.path() / "roster";
     const auto cert = dir.path() / "cert.pem";
     const auto key = dir.path() / "key.pem";
-    const auto password = dir.path() / "peer-password";
     constexpr std::string_view group_id = "a0123456789abcdef0123456789abcde";
     CatalogConfig config;
     config.data_dir = data;
     {
         TableCatalog catalog(config);
-        const auto users = test::MakeUsers(data, "peer_a", "secret");
-        users->Create("peer_b", test::PrepareLoginVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations),
-            false);
+        (void)test::MakeUsers(data, "admin", "secret");
     }
     const auto genesis = PrintReplicationGenesis(data);
     WriteFile(roster, "group " + std::string(group_id) + "\ngenesis " + genesis +
-        "\nvoter a chunks://localhost:4242/ peer_a\nvoter b chunks://localhost:4243/ peer_b\n");
+        "\nvoter a chunks://127.0.0.1:1/\nvoter b chunks://127.0.0.1:2/\n");
     config.replication_bootstrap = roster;
     config.replication_member = "a";
-    const auto roster_digest = [&] {
-        TableCatalog catalog(config);
-        return catalog.replication_group()->roster_digest;
-    }();
+    { TableCatalog catalog(config); }
+    const auto membership = ReadReplicationBootstrap(roster, "b");
     test::WriteTestTlsFiles(cert, key);
-    WriteFile(password, "secret\n");
-    std::filesystem::permissions(password, std::filesystem::perms::owner_read);
-    const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
+    const auto secret = WritePeerSecret(dir.path());
+    std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
         "--tls-cert", cert.string(), "--tls-key", key.string()};
-    for (const auto& credentials : {std::pair{"--replication-peer-password-file", password.string()},
-             std::pair{"--replication-peer-ca-file", cert.string()}}) {
+    const auto refuse_start = [&](const std::vector<std::string>& more, std::string_view detail) {
         auto arguments = options;
+        arguments.insert(arguments.end(), more.begin(), more.end());
         // Without the check the server would reach the missing audit log.
-        arguments.insert(arguments.end(), {"--data-dir", data.string(), credentials.first, credentials.second,
-            "--audit-log", (dir.path() / "missing" / "audit.log").string()});
+        arguments.insert(arguments.end(), {"--data-dir", data.string(), "--audit-log",
+            (dir.path() / "missing" / "audit.log").string()});
         const auto refused = RunToExit(binary, dir.path() / "refused.log", std::move(arguments));
-        assert(refused.find("require --replication-elections on") != std::string::npos);
-    }
-    const auto admit = [&](Client& peer, std::string_view group, std::string_view peer_genesis) {
-        return peer.Command("REPLICATION HELLO '" + std::string(group) + "' 'b' '" + std::string(peer_genesis) +
-            "' '" + roster_digest + "'");
+        assert(refused.find(detail) != std::string::npos);
     };
-    const auto login = [&](Client& client, std::string_view who) {
-        ExpectType(client.LoginReply(who, "secret", scram::kTlsServerEndPoint,
-            client.ChannelBinding(scram::kTlsServerEndPoint)), '%');
+    refuse_start({"--replication-peer-secret-file", secret.string()}, "require --replication-elections on");
+    refuse_start({"--replication-peer-ca-file", cert.string()}, "require --replication-elections on");
+    options.insert(options.end(), {"--replication-elections", "on"});
+    refuse_start({}, "elections require --replication-peer-secret-file");
+    options.insert(options.end(), {"--replication-peer-secret-file", secret.string(),
+        "--replication-peer-ca-file", cert.string()});
+    (void)WritePeerSecret(dir.path(), "too-short\n");
+    refuse_start({}, "has a line of fewer than 16 bytes");
+    (void)WritePeerSecret(dir.path());
+    const auto admit_as = [&](Client& peer, const ReplicationMembership& sender, const MemberRecord& self) {
+        const auto hello = PeerHelloStatement(sender, self);
+        const auto& record = hello.parameter.value();
+        peer.Send(hello.line + "\r\n$" + std::to_string(record.size()) + "\r\n" +
+            std::string(record.begin(), record.end()) + "\r\n");
+        return peer.Read();
+    };
+    const auto admit = [&](Client& peer, const ReplicationMembership& sender) {
+        return admit_as(peer, sender, membership.founders.back());
+    };
+    auto other_genesis = membership;
+    other_genesis.genesis.fill(0x11U);
+    auto other_group = membership;
+    other_group.group.fill(0x11U);
+    const auto login = [&](Client& client, std::string_view who, std::string_view password) {
+        return client.LoginReply(who, password, scram::kTlsServerEndPoint,
+            client.ChannelBinding(scram::kTlsServerEndPoint));
     };
     const auto refuses = [](const Reply& reply, std::string_view reason) {
         return reply.type == '-' && reply.value.find(reason) != std::string::npos;
     };
+    constexpr std::string_view kNextSecret = "the-next-secret-of-it";
+    const auto salt = PeerSecret(secret.string()).Accepted().front().salt;
+    for (const auto password : {kPeerSecret, kNextSecret})
+        (void)test::PrepareLoginVerifier(password, salt, scram::kMinIterations);
     for (unsigned start = 0U; start < 2U; ++start) {
+        (void)WritePeerSecret(dir.path());
         ServerProcess source(binary, data, options);
         Client ordinary(source.port(), true);
-        login(ordinary, "peer_a");
+        ExpectType(login(ordinary, "admin", "secret"), '%');
+        assert(refuses(admit(ordinary, membership), "reason=peer_required"));
         ExpectSameReply(ordinary.Command("REPLICATION FETCH SNAPSHOT 0 0"),
             {'-', "ERR AUTH_FAILED reason=peer_required a directory copy requires an admitted peer", {}});
+        {
+            // A proxy that ends TLS cannot stand between two members.
+            Client unbound(source.port(), true);
+            assert(refuses(unbound.LoginReply(cql::kPeerLogin, kPeerSecret), "reason=channel_binding"));
+            Client stranger(source.port(), true);
+            assert(refuses(login(stranger, cql::kPeerLogin, kNextSecret), "does not accept the peer secret"));
+        }
         Client peer(source.port(), true);
-        login(peer, "peer_b");
-        assert(refuses(admit(peer, group_id, std::string(64U, '1')), "reason=peer_mismatch"));
-        assert(refuses(admit(peer, std::string(32U, '1'), genesis), "reason=peer_mismatch"));
+        ExpectType(login(peer, cql::kPeerLogin, kPeerSecret), '%');
+        assert(refuses(admit(peer, other_genesis), "reason=peer_mismatch"));
+        assert(refuses(admit(peer, other_group), "reason=peer_mismatch"));
         assert(refuses(peer.Command("REPLICATION FETCH SNAPSHOT 0 0"), "reason=peer_required"));
-        const auto greeting = admit(peer, group_id, genesis);
-        assert(Field(greeting, "member_id").value == "a" && greeting.items.size() == 14U);
+        const auto greeting = admit(peer, membership);
+        assert(Field(greeting, "member_id").value == "a" && greeting.items.size() == 34U);
+        assert(Field(greeting, "identity").value == StoreIdHex(membership.founders.front().identity));
+        assert(Number(Field(greeting, "configuration_index")) == 1U);
+        assert(Number(Field(greeting, "entry_version")) == kReplicationEntryVersion);
+        assert(Number(Field(greeting, "known_features")) == kKnownFeatures.incompat);
         assert(refuses(peer.Command("SHOW TABLES"), "reason=peer_connection"));
         assert(refuses(peer.Command("REPLICATION FETCH 0 0"), "ERR SYNTAX"));
         assert(refuses(peer.Command("REPLICATION FETCH SNAPSHOT 0 0"), "reason=replication_fenced"));
-        assert(refuses(peer.Command("REPLICATION FETCH TREE '" + std::string(64U, '0') + "'"),
-            "reason=replication_fenced"));
+        assert(Field(peer.Command("REPLICATION FETCH TREE '" + std::string(64U, '0') + "'"), "state").value == "no_tree");
+
+        // The log of this server does not name this member yet. It is admitted,
+        // and the server connects to its endpoint in turn.
+        {
+            const int listener = server_detail::CreateListenSocket("127.0.0.1", 0);
+            MemberRecord newcomer;
+            newcomer.identity.fill(0xeeU);
+            newcomer.voter = true;
+            newcomer.admitted = 100U;
+            newcomer.name = "c";
+            newcomer.endpoint = "chunks://127.0.0.1:" + std::to_string(server_detail::ListenSocketPort(listener)) + "/";
+            Client introduced(source.port(), true);
+            ExpectType(login(introduced, cql::kPeerLogin, kPeerSecret), '%');
+            ExpectType(admit_as(introduced, membership, newcomer), '%');
+            const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_server_method()),
+                &SSL_CTX_free);
+            assert(context && SSL_CTX_use_certificate_file(context.get(), cert.c_str(), SSL_FILETYPE_PEM) == 1 &&
+                SSL_CTX_use_PrivateKey_file(context.get(), key.c_str(), SSL_FILETYPE_PEM) == 1);
+            // That endpoint has a valid certificate and not the secret, so the
+            // server does not believe that it is no member any more. It dials
+            // again only after it has read the last answer.
+            const auto previous = signal(SIGPIPE, SIG_IGN);
+            unsigned int answers = 0U;
+            for (unsigned int i = 0U; answers < 3U; ++i) {
+                pollfd waiting{listener, POLLIN, 0};
+                assert(i < 100U && poll(&waiting, 1, 60000) == 1);
+                if (RefuseAsRemoved(listener, context.get())) ++answers;
+            }
+            assert(Field(ordinary.Command("SHOW REPLICATION GROUP"), "role").value != "removed");
+            (void)signal(SIGPIPE, previous);
+            close(listener);
+        }
+
+        // The secret changes in steps, and an open connection stays.
+        (void)WritePeerSecret(dir.path(), std::string(kPeerSecret) + "\n" + std::string(kNextSecret) + "\n");
+        for (const auto accepted : {kPeerSecret, kNextSecret}) {
+            Client member(source.port(), true);
+            ExpectType(login(member, cql::kPeerLogin, accepted), '%');
+        }
+        (void)WritePeerSecret(dir.path(), std::string(kNextSecret) + "\n");
+        Client late(source.port(), true);
+        assert(refuses(login(late, cql::kPeerLogin, kPeerSecret), "does not accept the peer secret"));
+        Client renewed(source.port(), true);
+        ExpectType(login(renewed, cql::kPeerLogin, kNextSecret), '%');
+        assert(peer.Command("PING").value == "PONG");
+        // Without its secret the server admits no member, and users still log in.
+        std::filesystem::remove(secret);
+        Client locked(source.port(), true);
+        assert(refuses(login(locked, cql::kPeerLogin, kNextSecret), "reason=peer_secret"));
+        Client again(source.port(), true);
+        ExpectType(login(again, "admin", "secret"), '%');
         source.Kill();
     }
 }
@@ -1201,24 +1322,18 @@ void TestLiveElections(const std::string& binary) {
     const auto roster = temp.path() / "roster";
     const auto cert = temp.path() / "cert.pem";
     const auto key = temp.path() / "key.pem";
+    const auto secret = WritePeerSecret(temp.path());
     test::WriteTestTlsFiles(cert, key);
     constexpr std::array names{"a", "b", "c"};
     std::array<RosterListener, 3> listeners;
     {
         TableCatalog tables(MemberConfig(seed));
-        const auto users = test::MakeUsers(seed, "admin", "secret");
-        for (const auto* id : names) {
-            const auto user = "peer_" + std::string(id);
-            users->Create(user, test::PrepareLoginVerifier(user, crypto::RandomBytes(16U),
-                scram::kMinIterations), false);
-            WriteFile(temp.path() / user, user + "\n");
-            std::filesystem::permissions(temp.path() / user, std::filesystem::perms::owner_read);
-        }
+        (void)test::MakeUsers(seed, "admin", "secret");
     }
     std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
     for (std::size_t i = 0; i < names.size(); ++i)
         contents += "voter " + std::string(names[i]) + " chunks://127.0.0.1:" +
-            std::to_string(listeners[i].port()) + "/ peer_" + names[i] + "\n";
+            std::to_string(listeners[i].port()) + "/\n";
     WriteFile(roster, contents);
     std::array<std::unique_ptr<ServerProcess>, 3> servers;
     std::array<std::unique_ptr<Client>, 3> clients;
@@ -1231,7 +1346,7 @@ void TestLiveElections(const std::string& binary) {
         }
         const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
             "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
+            "--replication-peer-secret-file", secret.string(),
             "--replication-peer-ca-file", cert.string()};
         servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
         clients[i] = std::make_unique<Client>(servers[i]->port(), true);
@@ -1268,6 +1383,14 @@ void TestLiveElections(const std::string& binary) {
     const auto result = admin.Command("SHOW REPLICATION GROUP");
     assert(Field(result, "voters").items.size() == 2 && Field(result, "incoming_voters").items.empty());
     assert(Number(Field(result, "applied_index")) == Number(Field(result, "commit_index")));
+    // The removed server returns with a log that still gives it a vote. The
+    // others no longer contact it, so it learns the change from their answer.
+    start(first, false);
+    const auto told = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (Field(clients[first]->Command("SHOW REPLICATION GROUP"), "role").value != "removed")
+        if (std::chrono::steady_clock::now() >= told) throw std::runtime_error("the removed member was not told");
+    clients[first].reset();
+    servers[first]->Kill();
     relays.clear();
     clients[second].reset();
     servers[second]->Kill();
@@ -1288,6 +1411,7 @@ void TestSynchronousWrites(const std::string& binary) {
     const auto roster = temp.path() / "roster";
     const auto cert = temp.path() / "cert.pem";
     const auto key = temp.path() / "key.pem";
+    const auto secret = WritePeerSecret(temp.path());
     test::WriteTestTlsFiles(cert, key);
     constexpr std::array names{"a", "b", "c"};
     std::array<RosterListener, 3> listeners;
@@ -1300,19 +1424,12 @@ void TestSynchronousWrites(const std::string& binary) {
             assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
             assert(engine.Execute(session, "CREATE TABLE large (n u32) CHUNK 128 x 128\r\n") == "+OK\r\n");
         }
-        const auto users = test::MakeUsers(seed, "admin", "secret");
-        for (const auto* id : names) {
-            const auto user = "peer_" + std::string(id);
-            users->Create(user, test::PrepareLoginVerifier(user, crypto::RandomBytes(16U),
-                scram::kMinIterations), false);
-            WriteFile(temp.path() / user, user + "\n");
-            std::filesystem::permissions(temp.path() / user, std::filesystem::perms::owner_read);
-        }
+        (void)test::MakeUsers(seed, "admin", "secret");
     }
     std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
     for (std::size_t i = 0; i < names.size(); ++i)
         contents += "voter " + std::string(names[i]) + " chunks://127.0.0.1:" +
-            std::to_string(listeners[i].port()) + "/ peer_" + names[i] + "\n";
+            std::to_string(listeners[i].port()) + "/\n";
     WriteFile(roster, contents);
     std::array<std::unique_ptr<ServerProcess>, 3> servers;
     std::array<std::vector<std::unique_ptr<RosterRelay>>, 3> relays;
@@ -1325,7 +1442,7 @@ void TestSynchronousWrites(const std::string& binary) {
         const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
             "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
             "--replication-sync-writes", "on", "--replication-log-retain-bytes", "1048576",
-            "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
+            "--replication-peer-secret-file", secret.string(),
             "--replication-peer-ca-file", cert.string()};
         servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
         // Each peer has a control and a heartbeat connection here, and one
@@ -1431,18 +1548,19 @@ class OfflineElections {
         options->seed = seed;
         config.replication_elections = std::move(options);
         members_.push_back(std::make_unique<TableCatalog>(config));
-        names_.push_back(members_.back()->replication_group()->membership->local_member);
+        identities_.push_back(members_.back()->replication_group()->membership->identity);
         for (std::size_t i = 0; i + 1U < members_.size(); ++i) {
-            Election(i).SetPeerInstance(names_.back(), Election(members_.size() - 1U).instance);
-            Election(members_.size() - 1U).SetPeerInstance(names_[i], Election(i).instance);
+            Election(i).SetPeerInstance(identities_.back(), Election(members_.size() - 1U).instance);
+            Election(members_.size() - 1U).SetPeerInstance(identities_[i], Election(i).instance);
         }
     }
     [[nodiscard]] chunkdb::ReplicationElection& Election(std::size_t i) const {
         return *members_[i]->replication_group()->election;
     }
     void Deliver(std::size_t from, std::size_t to) const {
-        const auto request = Election(from).Request(names_[to]).value();
-        Election(from).Observe(names_[to], request, Election(to).Receive(names_[from], Election(from).instance, request));
+        const auto request = Election(from).Request(identities_[to]).value();
+        const auto reply = Election(to).Receive(identities_[from], Election(from).instance, request);
+        Election(from).Observe(identities_[to], request, reply);
     }
     // The first member wins every term with the vote of the second one.
     void Lead() {
@@ -1459,7 +1577,7 @@ class OfflineElections {
   private:
     chunkdb::ElectionClock::time_point now_{};
     std::vector<std::unique_ptr<chunkdb::TableCatalog>> members_{};
-    std::vector<std::string> names_{};
+    std::vector<chunkdb::MemberIdentity> identities_{};
 };
 
 // Over real sockets, C returns behind the compacted log of the group and gets
@@ -1472,6 +1590,7 @@ void TestElectionDirectoryTransfer(const std::string& binary) {
     const auto roster = temp.path() / "roster";
     const auto cert = temp.path() / "cert.pem";
     const auto key = temp.path() / "key.pem";
+    const auto secret = WritePeerSecret(temp.path());
     test::WriteTestTlsFiles(cert, key);
     constexpr std::array names{"a", "b", "c", "d"};
     std::array<RosterListener, 4> listeners;
@@ -1485,20 +1604,13 @@ void TestElectionDirectoryTransfer(const std::string& binary) {
     };
     {
         TableCatalog tables(MemberConfig(seed));
-        const auto users = test::MakeUsers(seed, "admin", "secret");
-        for (const auto* id : names) {
-            const auto user = "peer_" + std::string(id);
-            users->Create(user, test::PrepareLoginVerifier(user, crypto::RandomBytes(16U),
-                scram::kMinIterations), false);
-            WriteFile(temp.path() / user, user + "\n");
-            std::filesystem::permissions(temp.path() / user, std::filesystem::perms::owner_read);
-        }
+        (void)test::MakeUsers(seed, "admin", "secret");
     }
     execute(seed, {"CREATE TABLE blocks (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN blocks n = 42"});
     std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
     for (std::size_t i = 0; i < names.size(); ++i)
         contents += std::string(i == 3U ? "learner " : "voter ") + names[i] + " chunks://127.0.0.1:" +
-            std::to_string(listeners[i].port()) + "/ peer_" + names[i] + "\n";
+            std::to_string(listeners[i].port()) + "/\n";
     WriteFile(roster, contents);
     const auto prepared = temp.path() / "prepared";
     std::filesystem::copy(seed, prepared, std::filesystem::copy_options::recursive);
@@ -1552,7 +1664,7 @@ void TestElectionDirectoryTransfer(const std::string& binary) {
     for (std::size_t i = 0; i < names.size(); ++i) {
         const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
             "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-peer-password-file", (temp.path() / ("peer_" + std::string(names[i]))).string(),
+            "--replication-peer-secret-file", secret.string(),
             "--replication-peer-ca-file", cert.string()};
         servers[i] = std::make_unique<ServerProcess>(binary, temp.path() / names[i], options,
             i == 3U ? learner_log_path : std::filesystem::path{});
@@ -1584,7 +1696,7 @@ void TestElectionDirectoryTransfer(const std::string& binary) {
             if (Field(status, "voters").items.size() == names.size()) return true;
             if (Boolean(Field(status, "writes_fenced"))) continue;
             // The leader can still wait for the last receipt from D, or lose
-            // its term. The committed roster alone ends the loop.
+            // its term. The committed members alone end the loop.
             Client admin(servers[i]->port(), true);
             admin.Login();
             (void)admin.Command("ALTER REPLICATION GROUP ADD MEMBER 'd'");

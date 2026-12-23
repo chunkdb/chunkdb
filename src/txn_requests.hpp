@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -20,6 +22,7 @@
 
 #include "commit_group_format.hpp"
 #include "commit_request_fingerprint.hpp"
+#include "shared_file_input.hpp"
 
 namespace chunkdb {
 
@@ -47,11 +50,55 @@ using TxnRequestVisitor = std::function<void(std::vector<std::uint8_t>&& record,
 // which the caller admits only as an interrupted append.
 [[nodiscard]] std::optional<TxnRequestsExtent> ReadTxnRequests(const std::filesystem::path& path,
     const CommitGroupId& directory_id, const TxnRequestVisitor& visit = {});
+// The same for a file that the caller opened.
+[[nodiscard]] TxnRequestsExtent ReadTxnRequests(SharedFileInput& input, const CommitGroupId& directory_id,
+    const TxnRequestVisitor& visit = {});
 [[nodiscard]] std::vector<std::uint8_t> EncodeTxnRequests(const CommitGroupId& directory_id,
     std::span<const std::vector<std::uint8_t>> records);
 // Durably adds one record after `extent`, cutting an interrupted append.
 void AppendTxnRequest(const std::filesystem::path& path, const CommitGroupId& directory_id,
     const std::optional<TxnRequestsExtent>& extent, const std::vector<std::uint8_t>& record);
+
+// The results that no archived file has yet, as an inventory file of their own.
+// The handle keeps them readable: an append only adds bytes behind them, and a
+// rewrite replaces the name of the file.
+struct TxnRequestSuffix {
+    std::uint64_t last_txn = 0U;
+    CommitGroupId directory_id{};
+    std::unique_ptr<SharedFileHandle> file{};
+    std::uint64_t offset = 0U;
+    std::uint64_t bytes = 0U;
+    void Write(const std::function<void(std::span<const std::uint8_t>)>& sink) const;
+};
+
+// Collects results in any order and keeps those that a server with these
+// limits would still know at `now_ms`.
+class TxnRequestSelection {
+  public:
+    TxnRequestSelection(std::uint64_t window_ms, std::uint64_t max_bytes, std::uint64_t now_ms)
+        : window_ms_(window_ms), max_bytes_(max_bytes), now_ms_(now_ms) {}
+    // Throws if two different results have one transaction.
+    void Add(std::vector<std::uint8_t>&& record, const CommitGroupDecision& result);
+    // The kept records in transaction order.
+    [[nodiscard]] std::vector<std::vector<std::uint8_t>> Take();
+
+  private:
+    using Key = std::pair<std::string, std::string>;
+    struct Kept {
+        Key key;
+        std::vector<std::uint8_t> record;
+    };
+    void Drop(std::map<std::uint64_t, Kept>::iterator entry);
+
+    const std::uint64_t window_ms_;
+    const std::uint64_t max_bytes_;
+    const std::uint64_t now_ms_;
+    std::map<std::uint64_t, Kept> kept_;
+    std::map<Key, std::uint64_t> newest_;
+    std::uint64_t charged_ = 0U;
+    // The byte bound has dropped every result through this transaction.
+    std::uint64_t dropped_through_ = 0U;
+};
 
 // The statements of an open BEGIN ID.
 struct SessionTxnRequest {
@@ -130,6 +177,15 @@ class TxnRequestLedger {
     [[nodiscard]] std::uint64_t LastTxn() const;
     [[nodiscard]] std::vector<std::vector<std::uint8_t>> Records();
 
+    // The archiver names the newest transaction whose result an archived file
+    // has, first before the directory serves. From then on a rewrite keeps
+    // every later result in the file, also one that is no longer known. The
+    // floor never falls.
+    void SetArchiveFloor(std::uint64_t txn);
+    // The results above the floor, or nothing.
+    [[nodiscard]] std::optional<TxnRequestSuffix> ArchiveSuffix();
+    [[nodiscard]] std::uint64_t UnarchivedBytes() const;
+
   private:
     friend class TxnRequestHold;
     struct Entry {
@@ -165,7 +221,17 @@ class TxnRequestLedger {
     Index pending_index_;
     bool uncertain_ = false;
     std::size_t charged_ = 0U;
+    // Without an archive every result counts as archived.
+    static constexpr auto kNoArchive = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t archive_floor_ = kNoArchive;
+    // The live records through the floor, and all records of the file above it.
     std::uint64_t live_bytes_ = 0U;
+    std::uint64_t unarchived_bytes_ = 0U;
+    // The last suffix that the archiver took, counted from the same floor.
+    std::uint64_t taken_txn_ = 0U;
+    std::uint64_t taken_bytes_ = 0U;
+    // A rewrite replaced the file and then failed, so extent_ is of the old one.
+    bool extent_stale_ = false;
     std::optional<TxnRequestsExtent> extent_;
 };
 

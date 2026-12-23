@@ -1,6 +1,6 @@
 # WAL archive and point-in-time restore
 
-The server and `chunkdb_restore` implement this design. While archiving is on, the server refuses commits with a request ID, with `INVALID_ARGUMENT reason=archive_enabled`, because the archive does not hold their results.
+The server and `chunkdb_restore` implement this design.
 
 A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound.
 `chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision. `--until-time` restores a catalog or one table through a chosen WAL commit time.
@@ -27,11 +27,15 @@ A table needs the `feed_slots` feature, which new tables have; a writer refuses 
 One archiver thread serves the server and runs a pass at start, every `--archive-interval-ms` (60000) and at clean shutdown. Per table, under a shared catalog lease:
 
 1. If time certification is active and only the archiver's lease is present, raise the table clock to the maximum of the wall clock, the directory floor and the current table clock. A read-modify-write on the existing lease counter orders that advance before later acquisitions. If the count still shows one lease, all older writers have completed and S can be sampled as next revision minus one. Advance the directory floor to the resulting bound B. An overlapping lease leaves B at zero and the pass samples an ordinary revision cut. Followers always use zero because APPLY carries the primary's timestamps.
-2. Wait until producers bounded at or below S finish, then seal the sampled revision. Time sampling leaves table admission open. It can contend on the shared lease counter and clock atomics and adds no locks or clock reads to requests.
+2. Wait until producers bounded at or below S finish, then seal the sampled revision. Outside a pause, time sampling leaves table admission open. It can contend on the shared lease counter and clock atomics and adds no locks or clock reads to requests.
 3. Flush and sync the staged WAL batches up to S, as a slot synchronization does.
 4. Checkpoint every chunk whose live WAL holds a frame at or below S; each such frame is now in a sealed segment.
 5. Hard-link every sealed segment, its descriptor and any pinned base image not staged yet into `.chunkdb.archive/table.<epoch>/`. Sync that directory and its parent before feed retention can remove the `.chunkdb.feed/` names, including on retry.
 6. Stage the table manifest when it changes. A new segment is linked only after its manifest is durable in the same directory, so a retry can check pending segments even after DROP TABLE.
+
+Under constant load the archiver almost never has the only lease, so a restore to a time would have no points. After three passes of a table without a time bound, the next pass closes its admission until the archiver has the only lease, samples B and S, and opens it before step 2. The pause has a strict limit of 50 ms for all tables of a pass together, because one commit can need several of them. The tables that wait longest come first. A table that used the whole limit without success gets its next pause after three more passes. A cross-table commit or a write with a request ID takes its leases before it waits for the commit slot of the directory. So the pause drains the whole queue of that slot, and a long queue can use up the limit in every try. Writes and reads wait for the end of the pause. A transaction that takes its snapshot during it gets `CONFLICT reason=snapshot_busy`, as during a backup cut.
+
+A table with a [shared durability log](WAL_FLUSH_SHARING.md) takes the same steps. Its frames keep their flag in the segment. A chunk stays locked until the shared log is synced or the frame is cut off, so a segment has no unacknowledged frame. The checkpoint writes the coverage of the chunk to the shared log before it publishes the image, so recovery never writes into a sealed segment.
 
 A checkpoint deferred by a running backup leaves the table without a seal point in this pass; its staged files still ship.
 Capture samples names, epochs, manifests, users, the migrations ledger and the catalog timestamp under the backup metadata gate and catalog operations mutex. This keeps table DDL and grant changes on one side of the same decision. Capture releases both locks before staging the bytes. The seal's capture timestamp advances past its predecessor and any assigned attempt even when the wall clock moves backwards.
@@ -45,8 +49,8 @@ The lease is released before shipping, so a slow archive never delays DDL; stage
 ## Shipping and seal records
 
 The pass verifies each staged WAL against the table manifest and segment name. It computes the inventory checksums over the validated header and complete frames. Shipment must match those bytes, including when reusing a destination file or retrying a staged seal. For `--archive-command` the writer checks the local segment before and after the command.
-The pass ships the required files, then publishes its seal record, then removes the staged files the record lists. A listed manifest stays while segments staged after the record are pending.
-The writer syncs the record in `.chunkdb.archive/directory.<id>/`, ships it, then atomically replaces and syncs `.chunkdb.archive/chain`. Cleanup removes the listed dependencies, syncs surviving epoch directories and the catalog staging directory, and syncs the staging parent after removing empty directories. Only then does it unlink the staged record and sync its directory.
+The pass ships the required files except the ID file, then publishes its seal record, then removes the staged files the record lists. A listed manifest stays while segments staged after the record are pending.
+The writer syncs the record in `.chunkdb.archive/directory.<id>/`, ships the ID file that it lists, ships the record, then atomically replaces and syncs `.chunkdb.archive/chain`. Cleanup removes the listed dependencies, syncs surviving epoch directories and the catalog staging directory, and syncs the staging parent after removing empty directories. Only then does it unlink the staged record and sync its directory.
 The staged record is the intent: a writer start that finds one ships the same bytes again (equal bytes count as shipped), points `chain` at it and removes it before its first pass, so a record published before a crash stays the predecessor of the next one.
 Recovery validates the bound destination and the intent's dependencies before shipping the seal.
 For `--archive-command` the exact command and its success acknowledgements bind the destination; the operator must keep that command pointed at the same archive for the lifetime of the chain.
@@ -54,12 +58,12 @@ For `--archive-command` the exact command and its success acknowledgements bind 
 `--archive-command` runs through the system shell with `%p` the local path, `%f` the archive-relative name and `%%` a `%`; exit status 0 means shipped, and the command must accept a file it already shipped with equal bytes.
 A failed pass is retried every interval; staged files stay in the data directory meanwhile, and SHOW STATUS shows `archive` with the error and the staged bytes.
 
-`table.<epoch>/` holds segments, descriptors, pinned base images and manifests `table.<schema version>.<SHA-256>.manifest`. `directory.<data-directory id>/` holds `seal.<capture Unix ms, 20 digits>`, `users.<SHA-256>` and `migrations.<SHA-256>`.
+`table.<epoch>/` holds segments, descriptors, pinned base images and manifests `table.<schema version>.<SHA-256>.manifest`. `directory.<data-directory id>/` holds `seal.<capture Unix ms, 20 digits>`, `users.<SHA-256>`, `migrations.<SHA-256>` and `requests.<SHA-256>`.
 A seal record holds the data-directory id, its capture time, its predecessor's capture time (zero at a chain start), the users and ledger file names, and each table's name, epoch, state, manifest, position when known and file inventory.
 Every table of the catalog appears in every record, including idle, busy and fenced tables.
 A record is published only after every file it names is durable in the archive.
 The publisher freezes the coverage digest of each seal, including the shipped inventory and the SHA-256 of each file. Serialization writes the recorded coverage and computes the transport CRC separately. A removed or moved member therefore fails coverage even if the record's CRC is valid.
-A record also has typed sections, so that a later version can add a field without a new layout. The section `commits` holds the last cross-table transaction at the catalog capture, which tells a later restore whether a table that a commit names was dropped or is not covered yet.
+A record also has typed sections, so that a later version can add a field without a new layout. The section `commits` holds the last cross-table transaction at the catalog capture, which tells a later restore whether a table that a commit names was dropped or is not covered yet. It also lists the results of request IDs since the previous record.
 Starting without archiving ends the local session.
 Before staging an intent for a time-certified seal, the publisher syncs any advance of `.chunkdb.archive/time-floor`. The new chain pointer also records the floor, even if a later seal omits a table that helped establish it. Startup checks the floor against that published value and every staged certificate before opening tables. Every table opened or reopened in the chain starts at that floor.
 `.chunkdb.archive/chain` holds the last published record's name; a writer start with archiving reads it as the predecessor after finishing a staged record, and a writer start without archiving, or an offline tool that changes table files, removes `.chunkdb.archive/` before any table opens, so the next record starts a new chain.
@@ -73,7 +77,7 @@ A segment or descriptor listed again by a kept record stays in the archive.
 A busy, fenced or otherwise unsealed table keeps the history carried by its last published position; before pruning old records the newest seal re-lists its segments and descriptors that no remaining record would name.
 Retention of other tables continues at their own seal positions.
 A segment listed only by removed records has its last revision at or below k's seal point of its table, so no state at or after k needs it.
-Files of tables absent from k go with the last record listing them; manifests, users and ledger files are small and stay, since a later record can name one again.
+Files of tables absent from k go with the last record listing them; manifests, users and ledger files are small and stay, since a later record can name one again. An ID file goes with the last record listing it.
 Restore requires the backup's recorded anchor to be present in its chain.
 The archiver persists a deletion intent before pruning a seal, so a later pass can resume removal after a crash.
 
@@ -110,7 +114,7 @@ For each selected table, choose the first such certifying seal, then stop immedi
 
 Transactions within a table have one revision and commit timestamp across their WAL frames and therefore stay whole. Followers lack a certified time bound because the archive does not receive a primary clock watermark.
 
-A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it.
+A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it. A marked frame of a shared durability log enables that feature in the table manifest in the same way. It also sets a `relaxed` table to `fsync-wal`, because only a synced table can have the log.
 
 ### Commits over several tables
 
@@ -141,6 +145,18 @@ A time cut can end before `commit_groups` was enabled in the selected catalog. R
 
 `chunkdb_verify --archive` reports `wal_archive_transaction_split` for a commit above the `last_txn` of the oldest kept seal if a table has no frame of it through the first seal that covers the commit and seals the table. It does not check follower tables.
 
+### Results of request IDs
+
+A commit with a [request ID](../protocol/request-ids.md) also takes no other path while archiving is on. Its frames do not name the ID. The result is in the decision and then in `chunkdb.requests`, before the revision of the commit is complete.
+
+After the last table of a pass is sealed, the pass copies the results after the last published seal into an ID file. So the chain has the result of every commit that a sealed table holds. The pass takes the lock of the results only to sample the range, and it reads through an open handle. Appends extend the file behind the range, and a rewrite replaces the name. A slow archive therefore does not delay a commit.
+
+The name of an ID file is the digest of its results, so a pass with a new result makes another file. The pass therefore ships the ID file only after the record that lists it is staged. A failed pass before that ships none, and each retry after that ships the same file.
+
+`chunkdb.requests` drops results that expired or did not fit the byte bound when it is written again. The archive can still lack such a result. The last published seal sets a floor, and a rewrite copies every record above it. The floor is set before the server serves and rises only after a seal is published.
+
+Restore keeps a result only if the restored tables hold its commit. Otherwise a repeat would report a write that the data does not have, and the cut that removed the commit has removed its result too. A repeat of a commit after the restore point is applied as a new request. Restore measures the window from the restore point. A backup without a commit owner is older than `commit_groups` and has no place for results, so restore asks for a new backup if it would have to keep one.
+
 ## Backup scope
 
 BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. It cannot select tables.
@@ -158,4 +174,7 @@ Archive roll-forward takes a BACKUP TO directory.
 - During retention: the record is gone first; its remaining files are listed by no record and never read.
 - During a commit over several tables: the start settles its decision before any table opens and before the archiver starts, so no segment has a frame of an undecided commit.
 - After some tables of a commit are sealed and before the record: the staged links stay, and the next record lists them. Until a seal covers the other tables, restore leaves the commit out.
+- After staging the ID file, before the record: the next pass copies the results after the same floor again and drops a staged file with another name. None was shipped.
+- After the record is staged and before the floor rises: the floor is lower than it could be, so the server keeps more results. Finishing the record ships its ID file again as equal and raises the floor.
+- During a rewrite of `chunkdb.requests`: the old or the new file stays, and both hold every result above the floor.
 - During revision restore, the claimed destination stays guarded through staging, rebinding and installation. A rerun replaces owned incomplete contents or finishes publication of the matching installed generation. Exact-seal restore uses guarded temporary-directory publication.

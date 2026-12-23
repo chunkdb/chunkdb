@@ -151,8 +151,24 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
         std::map<StoreId, ChainPosition> previous;
         std::map<std::filesystem::path, WalArchiveFile> files;
         std::set<std::filesystem::path> metadata;
+        // With the last transaction of each ID file, zero for a damaged one.
+        std::map<std::filesystem::path, std::pair<WalArchiveFile, std::uint64_t>> requests;
         std::map<std::filesystem::path, std::pair<StoreId, std::uint64_t>> manifests;
         std::map<StoreId, StoreManifest> definitions;
+        // A feature can change without a new schema version, and the segments keep
+        // what they were written with. So a table has the features of all its manifests.
+        // With equal versions the manifest of the later seal wins over any other one.
+        const auto define = [&definitions](StoreManifest decoded, bool sealed) {
+            const auto [known, added] = definitions.try_emplace(decoded.store_id, decoded);
+            if (added) return;
+            const auto features = UnionFeatures(known->second.features, decoded.features);
+            const auto version = known->second.schema.version;
+            if (version < decoded.schema.version || (sealed && version == decoded.schema.version))
+                known->second = std::move(decoded);
+            known->second.features = features;
+        };
+        // The tables whose definition has every manifest that the archive holds.
+        std::set<StoreId> defined;
         std::map<StoreId, ChainTransactions> chains;
         ArchiveTxnLists lists;
         std::vector<SegmentCommit> commits;
@@ -170,6 +186,22 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                 if (prior != previous.end() && (seal.commits.last_txn < prior->second.last_txn ||
                         seal.commits.request_txn < prior->second.request_txn))
                     throw std::runtime_error("seal transactions fall below the previous seal of the chain");
+                // A result reaches the chain only in an ID file.
+                if (seal.commits.request_files.empty() && (prior != previous.end() || seal.predecessor_ms == 0U) &&
+                        seal.commits.request_txn != (prior == previous.end() ? 0U : prior->second.request_txn))
+                    throw std::runtime_error("seal has request ID results without their file");
+                for (const auto& file : seal.commits.request_files) {
+                    const auto [listed, added] = requests.try_emplace(directory / file.name, file, 0U);
+                    if (added) ++counters.checked;
+                    else if (listed->second.first != file) throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
+                    try {
+                        if (added) listed->second.second = ReadWalArchiveRequests(directory, file, seal.directory);
+                        if (listed->second.second != 0U && listed->second.second != seal.commits.request_txn)
+                            throw std::runtime_error("the ID file ends at another transaction than its seal");
+                    } catch (const std::exception& error) {
+                        report("wal_archive_file_invalid", listed->first, error.what());
+                    }
+                }
                 previous[seal.chain] = {capture, seal.commits.last_txn, seal.commits.request_txn};
                 chains[seal.chain].Add(seal, archive);
                 if (!seal.users.empty()) {
@@ -199,10 +231,7 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                             auto decoded = ParseStoreManifest(ReadWalArchiveMetadata(parent, table.manifest,
                                 "table." + std::to_string(table.schema_version), ".manifest", kStoreManifestMaxSize));
                             known = manifests.emplace(manifest, std::pair{decoded.store_id, decoded.schema.version}).first;
-                            const auto definition = definitions.find(table.epoch);
-                            if (decoded.store_id == table.epoch &&
-                                (definition == definitions.end() || definition->second.schema.version <= decoded.schema.version))
-                                definitions.insert_or_assign(table.epoch, std::move(decoded));
+                            if (decoded.store_id == table.epoch) define(std::move(decoded), /*sealed=*/true);
                             ++counters.checked;
                         }
                         if (known->second != std::pair{table.epoch, table.schema_version})
@@ -245,9 +274,10 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                         break;
                     }
                 } else if (entry.name.ends_with(".wal")) {
-                    auto definition = definitions.find(epoch);
-                    if (definition == definitions.end()) {
-                        // Detached epochs can outlive the last seal naming their manifest.
+                    if (!defined.contains(epoch)) {
+                        // The seals name only the manifest of a table's position. A
+                        // table that was busy or dropped since can have segments of a
+                        // newer one, and a detached epoch can outlive its last name.
                         for (const auto& name : ListBackupSourceDirectory(path.parent_path())) {
                             const auto spelling = name.string();
                             if (!spelling.starts_with("table.") || !spelling.ends_with(".manifest")) continue;
@@ -256,10 +286,11 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                             auto decoded = ParseStoreManifest(ReadWalArchiveMetadata(path.parent_path(), spelling,
                                 spelling.substr(0U, dot), ".manifest", kStoreManifestMaxSize));
                             if (decoded.store_id != epoch) throw std::runtime_error("archive table manifest has the wrong epoch");
-                            if (definition == definitions.end() || definition->second.schema.version <= decoded.schema.version)
-                                definition = definitions.insert_or_assign(epoch, std::move(decoded)).first;
+                            define(std::move(decoded), /*sealed=*/false);
                         }
+                        defined.insert(epoch);
                     }
+                    const auto definition = definitions.find(epoch);
                     if (definition == definitions.end()) throw std::runtime_error("archive WAL has no table manifest");
                     const auto& manifest = definition->second;
                     const Geometry geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);

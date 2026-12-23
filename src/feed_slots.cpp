@@ -894,6 +894,15 @@ std::size_t FeedSlots::size() const {
     std::lock_guard lock(mutex_);
     return records_.slots.size();
 }
+FeedSlots::Capture FeedSlots::CaptureRecords(bool keep_archive) const {
+    // Retain holds this mutex for its whole pass, so none is under way when
+    // the pin appears.
+    std::lock_guard lock(mutex_);
+    Capture result{.records = records_, .archive = {}};
+    if (keep_archive && LowestLivePosition(records_) != std::numeric_limits<std::uint64_t>::max())
+        result.archive = std::make_shared<ReaderPin>(readers_);
+    return result;
+}
 const FeedSlotRecord* FeedSlots::LookupSlot(std::string_view name) const {
     std::size_t probes = 0U;
     const auto it = std::lower_bound(slot_index_.begin(), slot_index_.end(), name,

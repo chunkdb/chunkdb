@@ -45,7 +45,7 @@ Go, JS and the CLI support ordered endpoint lists, authenticated HELLO and table
 
 All members start from byte-identical copies of one stopped directory. The genesis digest covers that copy.
 The first start stores the digest, the group ID, the local member ID and the roster in a synced decision before it publishes the membership. The directory then has the feature `quorum_failover` and never serves standalone writes again.
-A roster entry binds a member ID to an endpoint and a SCRAM user. The set of identities is fixed at bootstrap. A learner that joins later must already be in the roster.
+A roster entry binds a member ID to an endpoint. The roster is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. No statement adds a member yet, so a learner that joins later must already be in the roster.
 An interrupted bootstrap keeps the directory fenced and resumes from its decision.
 
 ### Directory log
@@ -74,12 +74,12 @@ A snapshot names the tables by a digest. The files travel separately in pieces o
 
 Terms and majorities protect the log. Clocks only decide when an election starts.
 
-A peer session checks the login, the roster, the genesis digest and the identity of the live process at the registered endpoint. Never run two processes with one identity, and never restore an older copy of a member that has voted.
+A peer session checks the login, the group, the genesis digest, the member's own record and the identity of the live process at the registered endpoint. Never run two processes with one identity, and never restore an older copy of a member that has voted.
 
 ### Membership changes
 
 `ALTER REPLICATION GROUP ADD MEMBER` and `REMOVE MEMBER` first commit a joint configuration of old and new voters, then the final one. Each member uses the newest configuration in its own log, committed or not.
-A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. A removed member cannot return under the same identity. If the leader is removed, it steps down when the change commits.
+A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. The final configuration no longer lists a removed member, and its identity cannot return. If the leader is removed, it steps down when the change commits.
 
 ### What a failure does
 

@@ -67,7 +67,7 @@ A member's tables change through its log, and a writer keeps its lease until its
 
 1. Prepare the destination and the staging directory. Wait until no other capture runs on this member, then until no change of a table runs.
 2. Take the feature and metadata gates, read the table inventory and pin every table. Pause application. If a table changes, or the set of tables is another one by then, release everything and wait for that change.
-3. Take the maintenance hold of each table. Sample its revision, and read the request IDs, the transaction counter, the users, the migration ledger and the root manifest. All of them belong to the same entry.
+3. Take the maintenance hold of each table. Sample its revision and its slots, and read the request IDs, the transaction counter, the users, the migration ledger and the root manifest. All of them belong to the same entry.
 4. Resume application, then link and copy as on a standalone server.
 
 | Event | Effect |
@@ -80,7 +80,7 @@ A member's tables change through its log, and a writer keeps its lease until its
 
 The statement holds the member's directory, which an installation needs alone, only until every file is linked. After that the backup reads its own staging and the record of the commit owner, which is the same on every member. It must not use a served table then.
 
-Users come from the published registry, so a change that waits for its disk does not hold the cut. Every request ID that the member knows at the cut is in the backup, also one whose table was dropped: the log applied each ID with its write.
+Users come from the published registry, so a change that waits for its disk does not hold the cut. The slots come from memory too, because their file can have older positions. Every request ID that the member knows at the cut is in the backup, also one whose table was dropped: the log applied each ID with its write.
 
 A copy with a membership could start as a second member of its group. The copied root manifest loses the membership, term and vote and names the group, the log position and the prefix digest as [origin](../storage-format/data-directory-manifest.md). Completion, verification and restore refuse a manifest that still has `quorum_failover`. A restored directory gets a new directory ID, so its genesis differs from that of the old group, and no old member accepts it as a peer.
 
@@ -93,7 +93,7 @@ The copy for a member that is behind does not count as a running backup, and it 
 Rollback intents <=S must finish repair before their write bounds clear; failed repair poisons the store.
 A retained committed intent has the same replay outcome as no intent; every transaction frame is included or excluded together.
 Intents of later operations govern only excluded frames, so the derived cut needs no intent files.
-Never copy feed archives, writer locks, temporary table artifacts or foreign entries.
+Never copy writer locks, temporary table artifacts or foreign entries. A backup has no feed archives either. Only the [copy for a member that is behind](SYNCHRONOUS_WRITES.md#copying-the-directory) has them.
 Copy in bounded blocks with stop checks, sync copied files and directories, then write the CRC-protected marker and inventory last.
 The incomplete guard is durable before contents become visible, and its removal is the completion point.
 Prepare reply allocations and final stop checks before that point.

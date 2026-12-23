@@ -66,13 +66,13 @@ A successful login from a source address clears the failures of its own user nam
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
 | `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
-| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer password file. |
+| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer secret file. |
 | `--replication-sync-writes` | `off` | Set to `on` to take writes on the elected leader and acknowledge them once a majority has them durable. Requires elections. The first start with it changes the directory for good, and later starts need only elections. |
 | `--replication-quorum-timeout-ms` | 5000 | The longest wait of a synchronous write for its chunks, and then for the majority, and of a table change for another one, from 100 to 60000 milliseconds. |
 | `--replication-log-retain-bytes` | 268435456 | Payload of applied log entries kept in memory and on disk for members that are away, at least 1048576. A member that missed more takes a copy of the leader's directory. The leader keeps up to twice this while another member reads one. |
-| `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password. Requires elections. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. |
+| `--replication-peer-secret-file` | unset | The secret that all members of the group share, of at least 16 bytes. The first line is sent and accepted, an optional second line is also accepted, and the rest is ignored. The server reads the file again at each login. Requires elections. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. [Change the secret](reference/server/replication-group.md#change-the-peer-secret) |
 | `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. Requires elections. |
-| `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
+| `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. A later WAL archive needs a [new destination](storage-format/shared-durability-log.md#native-wal-conversion). |
 
 Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only` or WAL archiving. The server validates TLS before publishing or recovering membership. Without `--replication-elections on`, managed members serve reads with writes and elections fenced. With `--replication-sync-writes on`, set `--workers` above the number of concurrent writers, since each waiting write occupies a worker. [Bootstrap a group](reference/server/replication-group.md)
 
@@ -95,7 +95,7 @@ The server log goes to standard output. `--audit-log` records logins and adminis
 | `--data-dir` | `data` | Directory containing manifests, users and `tables/`; a fresh directory starts with no tables. |
 | `--backup-dir` | unset | Enables BACKUP TO and RESTORE TABLE. Supply a directory path with safe relative destinations and sources below its resolved root. |
 | `--read-only` | off | Boolean switch serving a live data directory or a completed backup without accepting changes; see [Read-only server](server/read-only.md). |
-| `--shared-durability-log` | on | Use shared durability for new `fsync-wal` primary tables when WAL archiving is off. Existing tables retain their recorded durability path. |
+| `--shared-durability-log` | on | Use shared durability for new `fsync-wal` primary tables. Existing tables retain their recorded durability path. |
 | `--no-shared-durability-log` | off | Use native WAL for new `fsync-wal` tables. Tables that already carry the bit keep using the log. ENABLE FEATURE can still mark eligible tables. |
 | `--max-loaded-chunks` | `65536` | Shared cache limit counted in chunks across all tables, rather than bytes; chunks in use are not evicted, so it can be exceeded briefly, and `chunkdb_eviction_no_progress_cycles_total` counts eviction passes that freed nothing. |
 | `--max-open-wal-streams` | `1024` | Shared append-stream limit; POSIX descriptor reserves may clamp it. |
@@ -122,22 +122,21 @@ See [Cache and memory](server/cache-and-memory.md) for sizing `--max-loaded-chun
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file and migrations ledger to this directory, which must not contain or lie in `--data-dir`. |
+| `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file, migrations ledger and request ID results to this directory, which must not contain or lie in `--data-dir`. |
 | `--archive-command` | unset | Instead of `--archive-dir`, runs this command through the system shell for each file: `%p` is its local path, `%f` its name in the archive, `%%` a `%`; exit status 0 means archived. The command must contain `%p`; any other `%` sequence is refused. |
 | `--archive-interval-ms` | `60000` | 100 to 86400000; how often the server attempts a seal and ships its files. |
 | `--archive-retention-ms` | `0` | 0–9223372036854775807 ms. With `--archive-dir`, the newest seal in the current chain older than this age is the pruning boundary. Earlier seals are eligible for pruning, and a segment stays while any retained seal lists it. Zero disables pruning. A positive value is refused with `--archive-command`. |
 
 The two archive flags exclude each other, and `--read-only` refuses them.
-A server with either archive flag creates tables without `shared_durability_log` and refuses to open or restore a marked table. WAL archive seals require native WAL ranges and do not carry shared-log redo.
 A pass also runs when the server starts and at clean shutdown; see [WAL archive](durability/wal-archive.md#wal-archive) for what a seal record guarantees.
 Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
 `--archive-command` must leave the source file unchanged and succeed again for a file it already archived with the same bytes.
 Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
-If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
+If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory. The results of request IDs stay in `chunkdb.requests`, also past their window, until a seal has them.
 A table needs the `feed_slots` feature. It is enabled by default in a fresh directory. If it is disabled, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
 Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
 See [WAL archive compatibility](compatibility/wal-archive.md) for the requirements for resuming a chain.
-Starting with either archive flag enables the persistent directory feature `wal_archive`. To certify commit times, run `ENABLE FEATURE 'wal_archive_time'` and restart with the same archive configuration. A binary that lacks a recorded feature refuses that directory even after archiving stops.
+Starting with either archive flag enables the persistent directory feature `wal_archive`. To certify commit times, run `ENABLE FEATURE 'wal_archive_time'` and restart with the same archive configuration. A pass can then hold back new statements on a busy table for up to 50 ms, see [WAL archive](durability/wal-archive.md#wal-archive). A binary that lacks a recorded feature refuses that directory even after archiving stops.
 To change the archive destination or command, first start the writer without archiving to end the existing chain.
 An archive command gets up to 30 seconds per invocation, and a clean shutdown gives all commands in the final pass up to 30 seconds in total.
 

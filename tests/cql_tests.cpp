@@ -1185,6 +1185,27 @@ void TestRequestIds() {
     ExpectError("SHOW COMMIT", "SHOW COMMIT takes a parameter");
 }
 
+// Statements between the members of a replication group.
+void TestPeerStatements() {
+    const auto hello = Get<cql::ReplicationHello>("REPLICATION HELLO 'g' 'i' 's' $1", 1U);
+    assert(hello.group == "g" && hello.identity == "i" && hello.genesis == "s" && hello.member.index == 1U);
+    ExpectError("REPLICATION HELLO 'g' 'i' 's' 'r'", "takes a parameter");
+    const std::string digest(64U, '0');
+    const auto append = "REPLICATION APPEND 'i' 3 2 7 '" + digest + "' 6";
+    const auto beat = Get<cql::ReplicationRpc>(append);
+    assert(!beat.vote && beat.term == 3U && beat.previous_term == 2U && beat.previous_index == 7U && beat.commit == 6U);
+    assert(beat.payload.index == 0U && !beat.snapshot);
+    const auto entries = Get<cql::ReplicationRpc>(append + " ENTRIES $1", 1U);
+    assert(entries.payload.index == 1U && !entries.snapshot);
+    const auto snapshot = Get<cql::ReplicationRpc>(append + " SNAPSHOT $1", 1U);
+    assert(snapshot.payload.index == 1U && snapshot.snapshot && snapshot.preceding.empty());
+    assert(Get<cql::ReplicationRpc>(append + " SNAPSHOT '" + digest + "' $1", 1U).preceding == digest);
+    ExpectError(append + " SNAPSHOT 'ab' $1", "expected a 32-byte digest in hex");
+    ExpectError(append + " SNAPSHOT '" + digest + "'", "SNAPSHOT takes a parameter");
+    // An election record is no longer part of the line.
+    ExpectError(append + " ENTRY 3 '" + std::string(192U, '0') + "'", "expected the end of the statement");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -1194,7 +1215,10 @@ void TestHelloOptions() {
     assert(hello.options.size() == 4U && hello.options[0].name == "client_name");
     assert(std::get<Text>(hello.options[0].value).value == "a b");
     assert(std::get<Integer>(hello.options[1].value).magnitude == 0U);
-    for (const auto line : {"HELLO 3 WITH x=$2", "HELLO 3 WITH x=$1,y=$1", "HELLO 3 USER admin $2", "HELLO 3 WITH x="}) {
+    // A member of a replication group has the only name with a dot.
+    assert(ParseHello("HELLO 3 USER chunkdb.peer $1").user == kPeerLogin);
+    for (const auto line : {"HELLO 3 WITH x=$2", "HELLO 3 WITH x=$1,y=$1", "HELLO 3 USER admin $2", "HELLO 3 WITH x=",
+             "HELLO 3 USER chunkdb.peers $1", "HELLO 3 USER chunkdb.peer$1", "HELLO 3 USER a.b $1"}) {
         bool rejected = false;
         try { (void)ParseHello(line); } catch (const ParseError&) { rejected = true; }
         assert(rejected);
@@ -1255,6 +1279,7 @@ int main() {
         try { (void)cql::Parse(line); } catch (const cql::ParseError&) { refused = true; }
         assert(refused);
     }
+    TestPeerStatements();
     TestChunkModelCoordinates();
     TestGroupWrites();
     TestChunkModelSchemaAndWrites();
