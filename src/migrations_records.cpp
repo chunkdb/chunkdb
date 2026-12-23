@@ -618,6 +618,46 @@ std::vector<MigrationRecord> ReadMigrationRecords(const std::filesystem::path& r
     return DecodeMigrationRecords(*bytes, manifest->data_dir_id);
 }
 
+MigrationJournal MakeMigrationJournal(
+    const std::filesystem::path& root, const StoreId& data_dir_id, const MigrationImages& images) {
+    MigrationJournal journal;
+    journal.data_dir_id = data_dir_id;
+    journal.record = images.ledger.back();
+    if (!images.staged.empty()) {
+        journal.directory_action = MigrationDirectoryAction::kCreate;
+        journal.operation_name = images.staged;
+    }
+    const auto replace = [&](std::string path, Bytes after) {
+        auto before = ReadOptionalRegularFile(root / path, MigrationParticipantLimit(path), "migration participant");
+        journal.files.push_back({std::move(path), std::move(before), std::move(after)});
+    };
+    const auto prefix = [](const std::string& table) { return "tables/" + table + "/"; };
+    for (const auto& [name, table] : images.tables) {
+        if (name == images.first_table) {
+            journal.table = name;
+            journal.table_id = table.epoch;
+        } else {
+            journal.additional_tables.emplace(name, table.epoch);
+        }
+        if (!table.created_index) continue;
+        // The files of the created table precede those of the other tables.
+        journal.files.push_back({prefix(name) + std::string(kStoreManifestFileName), std::nullopt,
+            SerializeStoreManifest(*table.manifest)});
+        journal.files.push_back({prefix(name) + std::string(kChunkIndexFileName), std::nullopt, *table.created_index});
+    }
+    for (const auto& [name, table] : images.tables) {
+        if (table.slots && (table.created_index || !table.manifest))
+            throw std::logic_error("migration slots without the manifest of an existing table");
+        if (table.created_index || !table.manifest) continue;
+        replace(prefix(name) + std::string(kStoreManifestFileName), SerializeStoreManifest(*table.manifest));
+        if (table.slots) replace(prefix(name) + std::string(kFeedSlotsFileName), SerializeFeedSlotRecords(*table.slots));
+    }
+    if (images.users) replace(std::string(kUsersFileName), EncodeUsers(*images.users));
+    // The ledger is last: a unit of several tables is decided by its append.
+    replace(std::string(kMigrationsFileName), EncodeMigrationRecords(data_dir_id, images.ledger));
+    return journal;
+}
+
 namespace {
 
 // Emit the same encoding to memory or to the atomic temporary file.

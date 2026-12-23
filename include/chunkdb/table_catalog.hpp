@@ -1042,6 +1042,11 @@ class TableCatalog {
     // Migrate for a request with steps after it: every step of one table is
     // applied under one migration decision, or none is.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
+    struct PreparedUnit;
+    // Publishes a prepared unit and returns its tables to service together.
+    // `decide` makes the unit durable, runs its argument once after that and
+    // only then replaces the files of the unit. Needs operations_mutex_.
+    void PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
     // reopens it with `options`. Before the manifest is replaced a failure
