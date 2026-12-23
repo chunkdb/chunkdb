@@ -44,7 +44,7 @@ scrape_configs:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--uri` | required | `chunk://user@host:port/`, or `chunks://` for TLS. A password in the URI is refused. Omit the user and password file when the server uses `--auth none`. |
-| `--password-file` | required with a user | The first line is the user's password. On Linux and macOS this must be a regular file with no group or other permissions, such as mode 0600. The exporter reads it again at each login. |
+| `--password-file` | required with a user | The first line is the user's password. On Linux and macOS this must be a regular file with no group or other permissions, such as mode 0600. If root owns the file, its group may also read it, as with mode 0440. The exporter reads it again at each login. |
 | `--listen` | `127.0.0.1:14242` | `host:port` of the HTTP listener, with an IPv6 host in brackets such as `[::1]:14242`; port 0 picks a free port, which the `port` field of the INFO line `serving metrics` names. |
 | `--allow-remote` | off | Allow `--listen` on an address that is not loopback. |
 | `--tls-ca-file` | system certificates | Certificates that verify a `chunks://` server; the certificate must name the URI's host. |
@@ -90,7 +90,7 @@ Metric names, types and label names are fixed for 2.x: a 2.x release may add a m
 
 The HTTP endpoint has no authentication and no TLS: anyone who reaches it reads the metrics, table names included.
 It listens on loopback by default; with `--allow-remote`, bind it to a private address or put a TLS proxy in front of it.
-On Linux and macOS the exporter refuses a password file that its group or others can access.
+On Linux and macOS the exporter refuses a password file that its group or others can access. The one exception is a file of root that its group can read but not write.
 
 ## Docker
 
@@ -102,3 +102,6 @@ docker run -d --name chunkdb-exporter --network host \
   --entrypoint chunkdb_exporter ghcr.io/chunkdb/chunkdb:2 \
   --uri chunk://monitor@127.0.0.1:4242/ --password-file /run/monitor.password
 ```
+
+A file of root with mode 0440 works too if the container runs with its group.
+In Kubernetes, mount the secret with `defaultMode: 0440` and set the pod's `fsGroup`; the default mode 0644 is refused.
