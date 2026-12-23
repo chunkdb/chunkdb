@@ -638,11 +638,10 @@ std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std:
     if (replication_group_ && replication_group_->writes)
         throw std::logic_error("a managed directory commits through its replication log");
     const auto deadline = std::chrono::steady_clock::now() + remaining;
-    // Archive seals and time restore choose per-table frontiers. They cannot
-    // retain the directory decision once the slot has been retired, and a
-    // time restore can start from an archived image, which holds no ID.
-    if (config_.wal_archive.enabled())
-        throw TableArgumentError("archive_enabled", "cross-table writes and IDs require WAL archiving to be off");
+    // The archived frames of a commit over several tables name all of them, so
+    // a restore finds its parts. No archived file has the result of an ID yet.
+    if (request && config_.wal_archive.enabled())
+        throw TableArgumentError("archive_enabled", "request IDs require WAL archiving to be off");
     if (!commit_owner_context_)
         throw FeatureAdmissionError("feature_disabled", "commit_groups",
             "feature 'commit_groups' is disabled; use ENABLE FEATURE 'commit_groups'");

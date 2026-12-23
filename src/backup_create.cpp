@@ -28,13 +28,18 @@
 #include "chunkdb/table_catalog.hpp"
 #include "feed_slot_partitions.hpp"
 #include "feed_slots.hpp"
+#include "feature_flags.hpp"
 #include "migrations_records.hpp"
+#include "replication_group.hpp"
+#include "replication_writes.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
 #include "shared_durability_log.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "txn_group.hpp"
 #include "txn_requests.hpp"
+#include "user_registry.hpp"
+#include "users.hpp"
 #include "wal_replay.hpp"
 #include "shared_file_input.hpp"
 
@@ -236,6 +241,22 @@ std::optional<TxnGroupFiles> BackupTxnRequests(TxnRequestLedger& ledger, const C
     if (kept.empty()) return std::nullopt;
     return BuildTxnGroupFiles(scope, std::max(last, last_txn_at_cut), last, kept);
 }
+// The IDs that a member retained at its cut. The log applied each of them with
+// its write, so none is newer than the cut, also where its table is gone.
+std::optional<TxnGroupFiles> MemberTxnRequests(const CommitOwnerScope& scope,
+    const std::vector<std::vector<std::uint8_t>>& records, std::uint64_t last_txn) {
+    if (records.empty()) return std::nullopt;
+    const auto last = ParseCommitGroupDecision(records.back(), scope.directory_id).txn;
+    return BuildTxnGroupFiles(scope, std::max(last, last_txn), last, records);
+}
+// The root manifest of a member's copy: a standalone directory that names the
+// log entry it was taken at.
+std::vector<std::uint8_t> MemberBackupManifest(const std::vector<std::uint8_t>& bytes, const BackupReplicationCut& cut) {
+    auto manifest = StandaloneManifest(ParseDataDirManifest(bytes));
+    SetDataDirReplicationOrigin(&manifest, {.group = cut.group, .genesis = cut.genesis,
+        .position = {cut.term, cut.index}, .prefix = cut.prefix});
+    return SerializeDataDirManifest(manifest);
+}
 
 struct RetainedBackupIndex {
     Geometry geometry;
@@ -258,7 +279,8 @@ struct TableCatalog::StreamPreparation {
 
 std::unique_ptr<BackupStreamSource> TableCatalog::BackupStream(const BackupStreamRequest& request) {
     StreamPreparation stream{.progress = request.progress, .cancellation = std::make_unique<BackupStreamCancellation>(request)};
-    (void)CreateBackup({}, BackupOptions{.cancelled = stream.cancellation->token(), .linked = request.linked}, &stream);
+    (void)CreateBackup({}, BackupOptions{.cancelled = stream.cancellation->token(),
+        .linked = request.linked, .users = request.users}, &stream);
     return std::move(stream.source);
 }
 
@@ -358,13 +380,23 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     std::optional<CommitOwnerScope> commit_owner;
     std::vector<std::uint8_t> owner_bytes;
     std::optional<BackupReplicationCut> replication;
+    // The tables of a member change through its log, so only a pause of the
+    // log gives them one cut. It needs no leader and no quorum.
+    std::unique_ptr<BackupCut> member_cut;
+    if (!options.cut && managed_writes_) member_cut = replication_group_->writes->CutForCopy();
+    auto* const log_cut = member_cut ? member_cut.get() : options.cut;
     {
+        // One capture on a member runs until its files are linked, and the
+        // next one waits here. Behind the metadata gate it would keep the log
+        // closed to table changes for as long.
+        std::unique_lock<BackupMaintenanceGate> capture_turn;
+        if (log_cut) capture_turn = CancellableLock(member_capture_gate_, options.cancelled);
         std::shared_lock<BackupMaintenanceGate> feature_metadata;
         // Releases after metadata on failures during the common-cut phase.
         std::unique_lock<BackupMaintenanceGate> cut_admission;
         std::unique_lock<BackupMaintenanceGate> metadata;
         const auto enter_catalog = [&] {
-            if (options.cut) options.cut->Await(options.cancelled);
+            if (log_cut) log_cut->Await(options.cancelled);
             if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
             feature_metadata = std::shared_lock(feature_metadata_gate_, std::adopt_lock);
             metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
@@ -394,7 +426,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         auto tables = inventory();
         // While application is paused no table changes, and statements that
         // wait for it hold what the common cut would wait for.
-        const bool common_cut = tables.size() > 1U && !options.cut;
+        const bool common_cut = tables.size() > 1U && !log_cut;
         if (common_cut) {
             // Drop both holds before taking exclusive feature admission in
             // the normal lock order. Refresh the inventory because metadata
@@ -432,10 +464,20 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         };
         std::uint64_t last_request = 0U;
         std::uint64_t last_txn = 0U;
+        std::vector<std::vector<std::uint8_t>> member_requests;
         const auto sample_requests = [&] {
             last_request = requests_ ? requests_->LastTxn() : 0U;
             last_txn = last_txn_.load();
+            // Who asks for a private copy samples these itself.
+            if (member_cut) member_requests = Requests().Records();
         };
+        const auto read_migrations = [&]() -> std::optional<std::vector<std::uint8_t>> {
+            (void)ReadMigrationRecords(config_.data_dir);
+            if (!std::filesystem::exists(config_.data_dir / kMigrationsFileName)) return std::nullopt;
+            return LoadFile(config_.data_dir / kMigrationsFileName, kMaxMigrationRecordsBytes);
+        };
+        std::optional<std::vector<std::uint8_t>> migrations;
+        std::optional<Users> users;
         // Whether these tables are pinned and nothing is applied.
         const auto pause_application = [&] {
             try {
@@ -446,13 +488,13 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             }
             // A table that was created, dropped or renamed since is another
             // object. The pins keep these ones, so no address comes back.
-            return options.cut->Pause([&] {
+            return log_cut->Pause([&] {
                 std::shared_lock lock(tables_mutex_);
                 return std::equal(tables.begin(), tables.end(), tables_.begin(), tables_.end(),
                     [](const CaptureTable& pinned, const auto& served) { return pinned.table == served.second; });
             }, options.cancelled);
         };
-        if (options.cut) {
+        if (log_cut) {
             // An exclusive statement that waits for the leases of writers
             // needs application to go on, and so does a pin behind it. The
             // files come last: application can wait for them.
@@ -462,6 +504,12 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 feature_metadata.unlock();
                 enter_catalog();
                 tables = inventory();
+            }
+            if (member_cut) {
+                for (const auto& entry : tables)
+                    if ((entry.pin->store().features().incompat & kFeatureTableLineage) == 0U)
+                        throw FeatureAdmissionError("feature_disabled", "table_lineage", "table '" + entry.table->name() +
+                            "' has no table_lineage, so its backup could not be restored; no backup was made");
             }
             for (auto& entry : tables) hold_files(entry);
         } else {
@@ -495,10 +543,19 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         }
         // Freeze the root manifest while feature admission is still held.
         // The table pins preserve the stores while their own files are linked.
-        const auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
+        auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
+        if (log_cut) {
+            // The log changes these too, so they belong to the same entry.
+            migrations = read_migrations();
+            if (options.users) users = options.users->Snapshot();
+            else users = ReadUsersFile(config_.data_dir);
+        }
         if (cut_admission.owns_lock()) cut_admission.unlock();
         else feature_metadata.unlock();
-        if (options.cut) replication = options.cut->Resume();
+        if (log_cut) {
+            replication = log_cut->Resume();
+            catalog_manifest = MemberBackupManifest(catalog_manifest, *replication);
+        }
         for (auto& entry : tables) {
             const auto& table = entry.table;
             auto pin = std::move(*entry.pin);
@@ -698,22 +755,28 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             save("chunkdb.groups.owner", owner_bytes);
             // The commits up to every cut have finished, so their IDs are in.
             if (requests_) {
-                if (const auto kept = BackupTxnRequests(*requests_, *commit_owner, record.tables, last_request, last_txn)) {
+                const auto kept = member_cut ? MemberTxnRequests(*commit_owner, member_requests, last_txn)
+                    : BackupTxnRequests(*requests_, *commit_owner, record.tables, last_request, last_txn);
+                if (kept) {
                     save(kTxnGroupFile, kept->slot);
                     save(kTxnGroupOwner, kept->owner);
                     save(kTxnRequestsFile, kept->requests);
                 }
             }
         }
-        (void)ReadMigrationRecords(config_.data_dir);
-        if (std::filesystem::exists(config_.data_dir / kMigrationsFileName))
-            save(std::string(kMigrationsFileName), LoadFile(config_.data_dir / kMigrationsFileName, kMaxMigrationRecordsBytes));
-        if (const auto users = ReadUsersFile(config_.data_dir)) save(kUsersFileName, EncodeUsers(*users));
+        if (!log_cut) {
+            migrations = read_migrations();
+            users = ReadUsersFile(config_.data_dir);
+        }
+        if (migrations) save(std::string(kMigrationsFileName), *migrations);
+        if (users) save(kUsersFileName, EncodeUsers(*users));
         if (time_certified_anchor)
             record.archive_anchor->captured_through_ms = std::max({record.archive_anchor->captured_through_ms,
                 record.archive_anchor->seal, record.created_at_ms, UnixMillisNow(),
                 archive_time_floor_ms_.load(std::memory_order_acquire)});
     }
+    // From here on nothing may use the served tables: an installation can
+    // replace them.
     if (options.linked) options.linked();
     hook(BackupTestHook::Point::kBeforeCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_COPY_ONCE");

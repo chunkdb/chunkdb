@@ -752,6 +752,9 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
     const auto directory_manifest = ReadDataDirManifest(root);
     if (!directory_manifest) throw std::runtime_error("backup data-directory manifest is missing");
     RequireOpenableFeatures(directory_manifest->features, AccessMode::kReadOnly);
+    // A copy never joins its group again: only the origin names it.
+    if ((directory_manifest->features.incompat & kFeatureQuorumFailover) != 0U)
+        throw std::runtime_error("backup data-directory manifest names a replication group membership");
     if (directory_manifest->commit_owner) {
         (void)CommitOwnerBootstrap::ReadInactiveRoot(root, *directory_manifest->commit_owner);
         allowed.insert("chunkdb.groups.owner");

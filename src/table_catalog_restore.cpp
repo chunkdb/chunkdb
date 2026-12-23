@@ -274,7 +274,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         // name floor, recorded in the copy under the catalog's table
         // operations, which keep the version floor where it is. The copy is
         // still private, and any store that serves it opens from its manifest.
-        RecordNameFloor(staging);
+        RecordNameFloor(staging, version_floor_);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_TABLE_AFTER_NAME_FLOOR_ONCE");
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RESTORE_TABLE_PUBLISH_FAIL_ONCE"))
             throw std::runtime_error("injected failure before publishing a restored table");
@@ -701,7 +701,7 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
                 throw std::runtime_error("table durability failed during SWAP TABLES; run RECOVER TABLE or restart");
         for (std::size_t i = 0; i < dirs.size(); ++i) {
             const ScopedDurabilitySync sync_scope(&sync_states[i]);
-            RecordNameFloor(dirs[i], &uncertain_floor[i]);
+            RecordNameFloor(dirs[i], floor, &uncertain_floor[i]);
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_NAME_FLOOR_ONCE");
         for (std::size_t i = 0; i < dirs.size(); ++i) {
@@ -977,7 +977,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     try {
         {
             const ScopedDurabilitySync sync_scope(&name_floor_sync_state);
-            RecordNameFloor(old_dir, &uncertain_floor);
+            RecordNameFloor(old_dir, floor, &uncertain_floor);
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_NAME_FLOOR_ONCE");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_BEFORE_RENAME_ONCE");

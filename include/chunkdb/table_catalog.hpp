@@ -37,7 +37,7 @@ namespace chunkdb {
 class WalArchiver;
 
 struct StoreManifest;
-struct DefinitionEntry;
+struct ChangeEntry;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
 struct ReplicationWriteOptions;
@@ -700,12 +700,13 @@ class TableCatalog {
         const TableSchema& chunks, std::uint64_t revision);
     // CREATE, ALTER or DROP TABLE from the log of a replication group. Changes
     // nothing where a restart finds the change done.
-    void ApplyReplicatedDefinition(const DefinitionEntry& entry);
+    void ApplyReplicatedDefinition(const ChangeEntry& entry);
     [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
         std::uint64_t revision);
     // With `replicated`, std::nullopt when the follower is not below it.
-    // `decide` runs on the closed table of a replication group's leader and
-    // returns the bound and the revision that the log committed.
+    // `decide` runs on the closed table of a replication group, whose writes are
+    // durable by then, and returns the bound and the revision that the log
+    // committed. Nothing is compacted before it.
     using CompactionDecision = std::function<std::pair<std::uint64_t, std::uint64_t>(ChunkStore& store,
         std::uint64_t completed)>;
     std::optional<std::uint64_t> CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
@@ -989,11 +990,12 @@ class TableCatalog {
     // Both need exclusive publication and table admission, or startup.
     void CloseReplicatedTables();
     void SetReplicatedInventory(std::shared_ptr<const ReplicationGenesis> inventory);
-    // Records the version floor as the name floor of the ordinary table in `dir`
+    // Records `floor` as the name floor of the ordinary table in `dir`
     // (ChunkStore::ReportedVersion) durably, when it is higher, before the
-    // table takes a name another table may have held. On failure, uncertain
-    // records whether the replacement became visible without a confirmed sync.
-    void RecordNameFloor(const std::filesystem::path& dir, bool* uncertain = nullptr);
+    // table takes a name another table may have held. The directory's version
+    // floor is at least that high. On failure, uncertain records whether the
+    // replacement became visible without a confirmed sync.
+    void RecordNameFloor(const std::filesystem::path& dir, std::uint64_t floor, bool* uncertain = nullptr);
     // Cleans interrupted operations, optionally for one table, and preserves
     // staging directories registered by running restores and migrations.
     void RemoveInterruptedOperations(std::string_view table = {});
@@ -1162,6 +1164,8 @@ class TableCatalog {
     // Named schema operations cannot straddle backup metadata capture.
     // Ordinary table DDL retains its per-table admission. Copying holds no gate.
     BackupMaintenanceGate backup_metadata_gate_;
+    // Captures that take their cut from the replication log, one at a time.
+    BackupMaintenanceGate member_capture_gate_;
     std::atomic<BackupTestHook*> backup_hook_{nullptr};
     std::shared_ptr<MigrationHealth> migration_health_ = std::make_shared<MigrationHealth>();
     // The data directory's version floor (see DataDirVersionFloor); changed

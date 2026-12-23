@@ -28,7 +28,7 @@ A waiting statement keeps its table lease. `WATCH` closes lease admission and wa
 
 ## Lock order
 
-A writer takes its request ID, table leases, claims and chunk mutexes, then the order mutex, the coordinator mutex and the election mutex. It releases everything but claims and leases before it waits. The applier takes table leases, the index staging lock and chunk mutexes, and never waits for a claim or the order mutex. It can wait for a checkpoint of a chunk at its backlog bound, so nothing that waits for a commit may run on the shared maintenance workers: expiry sweeps have one worker of their own here. A statement that waits for its turn and the cut of a directory copy exclude each other, because each would hold what the other needs from the applier. They take one gate in the order of arrival. A statement leaves the queue on `CANCEL`, at its timeout or at the quorum timeout, before it has decided anything.
+A writer takes its request ID, table leases, claims and chunk mutexes, then the order mutex, the coordinator mutex and the election mutex. It releases everything but claims and leases before it waits. The applier takes table leases, the index staging lock and chunk mutexes, and never waits for a claim or the order mutex. It can wait for a checkpoint of a chunk at its backlog bound, so nothing that waits for a commit may run on the shared maintenance workers: expiry sweeps have one worker of their own here. A statement that waits for its turn and the cut of a directory copy exclude each other, because each would hold what the other needs from the applier. They take one gate in the order of arrival. A copy or a backup first waits outside this gate until no other one links files, which can take long. A statement leaves the queue on `CANCEL`, at its timeout or at the quorum timeout, before it has decided anything.
 
 The applying thread holds its own gate for each entry, and it can wait there for a change of a table that runs beside it. That change waits until no copy has the table pinned. A copy therefore never waits for the apply gate with its pins while such a change runs. A change that begins ends the wait. The copy then gives up its pins and catalog gates, waits for the end of the change and starts again. A member that fails to apply an entry fences itself before it leaves the gate, so no copy can hold a part of that entry.
 
@@ -75,8 +75,8 @@ A change of a table, a collection and a compaction take a revision that no chunk
 
 1. Read the segments, drop a torn last batch and replace the last segment with a synced copy of what remains.
 2. For each chunk named by an entry after the applied position, cut its native WAL at the first invalid frame. A power loss can leave a hole there, which ordinary recovery calls damage. A WAL whose header is all zero was never synced and is removed whole. Write the remaining bytes again, because after a failed sync another sync alone can succeed without storing them. Chunks no such entry names keep the ordinary rules. If the first entry that names a chunk turns out not to be committed, the cut bytes were durable data. The chunk must then still have the revision which that entry follows, or the member does not start.
-3. Open the tables. A chunk at or above an entry's revision proves that this entry was committed, since only committed entries are applied. A changed definition and a raised deletion floor prove the same for their entries. The commit index is the highest of the last hint, the applied position and the last such entry.
-4. Apply everything up to the commit index. Skip a chunk that already has the revision, but sync its WAL, which the stopped process may not have done. Otherwise it must have the preceding revision. Make the tables durable and write the applied position.
+3. Open the tables. A chunk at or above an entry's revision proves that this entry was committed, since only committed entries are applied. The [marker](#the-change-marker) proves the same for the last change of a whole table. The commit index is the highest of the last hint, the applied position and the last such entry.
+4. Apply everything up to the commit index, with the changes of whole tables by the rules of the marker. Skip a chunk that already has the revision, but sync its WAL, which the stopped process may not have done. Otherwise it must have the preceding revision. Make the tables durable and write the applied position.
 5. Join the group. Entries after the commit index stay in the log, unapplied and invisible, until the leader commits or replaces them.
 
 Step 3 is what makes reads safe without contacting a peer: a crash in the middle of applying a transaction always ends with the whole transaction applied.
@@ -115,7 +115,7 @@ A write waits for the slower of the local sync and the fastest quorum of round t
 
 A standalone server replaces an empty chunk with a tombstone at its next checkpoint. A member with the mode keeps an empty image instead, and the leader decides the collection for all. It notes the chunks that entries of its term emptied, and it reads the coordinate index of every table once when its term begins. After each durable applied position a background thread claims up to 256 of these chunks, checks that they are still empty and stages one maintenance entry with their deletions. Every member publishes the tombstones with one sync for each coordinate log and one inventory, and then removes the files. The log holds the deletions, so their WALs need no sync. A member that remembers another deletion of a chunk keeps its own.
 
-`COMPACT TOMBSTONES` closes its table, and the applying thread needs the table for earlier entries. The statement therefore collects the empty chunks, closes the table on the leader and only then stages its entry. When the applying thread reaches the entry, it hands the turn to the waiting statement, which already owns the table, and goes on with other tables. A statement that finds an undecided entry of a write that stopped waiting gets `no_quorum`. The other members compact beside their applying thread. A compaction rewrites the coordinate logs and opens the table again. Unlike a standalone server it checkpoints no chunk for that, because the first frame onto a deleted chunk has all its columns. Only WALs from before the group in a table with chunk columns are checked for it. All of them use one bound and one revision. A compaction that would not raise the deletion floor stages nothing, so after a crash the floor of a table tells which compactions it has. A restart skips every entry of the table before the last of them.
+`COMPACT TOMBSTONES` closes its table, and the applying thread needs the table for earlier entries. The statement therefore collects the empty chunks, closes the table on the leader and only then stages its entry. When the applying thread reaches the entry, it hands the turn to the waiting statement, which already owns the table, and goes on with other tables. A statement that finds an undecided entry of a write that stopped waiting gets `no_quorum`. The other members compact beside their applying thread. A compaction rewrites the coordinate logs and opens the table again. Unlike a standalone server it checkpoints no chunk for that, because the first frame onto a deleted chunk has all its columns. Only WALs from before the group in a table with chunk columns are checked for it. All of them use one bound and one revision. A compaction that would not raise the deletion floor stages nothing. The earlier writes of the table are durable before the [marker](#the-change-marker) of the compaction on every member.
 
 ## Table definitions
 
@@ -127,15 +127,36 @@ A standalone server replaces an empty chunk with a tombstone at its next checkpo
 
 An `ALTER` has its own revision, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
 
-A restart can find such a change done, although the applied position is before it. A table of the epoch shows a finished `CREATE`, its absence a finished `DROP`, and the schema version a finished change of columns. The change made the earlier writes of its table durable first, so the redo skips them. It repeats a change of options, which is harmless.
+Entries find their tables by epoch. The name in an entry is the one that the table had when the entry was staged.
 
 `DROP TABLE` raises the version floor in `chunkdb.manifest`. The vote is in the same file, so the election writes both under its lock.
+
+## The change marker
+
+A compaction or a change of a definition is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+
+The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
+
+1. The log must hold the entry of the marker with that term and digest, or the member does not start.
+2. A change before the marker is finished, and the redo skips it together with the earlier writes of its tables. It still keeps the results of request IDs. An `ALTER` and a compaction give their revision to the table again, because no chunk holds it and a new leader must not give it twice.
+3. The marked change can be done, half done or not begun. The redo applies it again and leaves finished steps alone.
+4. A change after the marker never began. The redo applies it if it is committed.
+
+| Crash of a member | State after the restart |
+|---|---|
+| Entry committed, before the marker | Without the change, until the member knows that the entry is committed |
+| After the marker, before the first effect | With the change |
+| Between two steps of the change | With the change |
+| After the last step, before the applied position | With the change, and later writes are applied again |
+| While the restart finishes the change | With the change |
+
+The tables cannot tell all of this. Two changes of an option can leave the same manifest as none, so a table does not show whether an entry was applied.
 
 ## Copying the directory
 
 A leader whose log no longer has what a peer misses offers the voter configuration at its base instead of entries. The peer then asks for a snapshot on a separate connection. The leader does not send its live files, which change with every write. It makes a private copy:
 
-1. Wait until no change of a table runs, pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
+1. Wait until no backup links files on this member and no change of a table runs. Then pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
 2. Resume application. The backup keeps its cut by itself: it links images and WALs, leaves out later frames, and holds back checkpoints of a table until its files are linked.
 3. Describe the copied tables as a tree of files with their digests, and serve it [in pieces](../protocol/replication-group.md#fetch-a-table-tree).
 

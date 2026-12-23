@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <exception>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -418,8 +419,6 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores({.tables = {create}}));
     assert(stores({.tables = {alter}}));
     assert(stores({.version_floor = 50U, .tables = {drop}}));
-    const auto dropped = DecodeDefinitionEntry(EncodeChangeEntry({.version_floor = 50U, .tables = {drop}}));
-    assert(dropped.action == Action::kDrop && dropped.revision == 50U);
 
     assert(!stores(Sample()));
     for (const auto& part : Parts())
@@ -440,7 +439,36 @@ void MembersStoreOnlyWhatTheyApply() {
     auto steps = alter;
     steps.schema_after = 4U;
     assert(!stores({.tables = {steps}}));
-    assert(!stores({.version_floor = 50U, .tables = {create}}));
+    assert(stores({.version_floor = 50U, .tables = {create}}));
+}
+
+// The entries of other tables go on beside a change.
+void ChangesNameTheirTables() {
+    const auto scope = [](const ChangeEntry& entry) {
+        const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
+        return ScopeOfChange(logged).value();
+    };
+    auto entry = Sample();
+    const auto all = scope(entry);
+    assert(all.all && all.tables.empty() && all.Contains(Epoch(99U)));
+    entry.features = 0U;
+    const auto some = scope(entry);
+    std::set<StoreId> epochs;
+    for (std::uint8_t last = 1U; last <= 6U; ++last) epochs.insert(Epoch(last));
+    assert(!some.all && some.tables == epochs && some.Contains(Epoch(6U)) && !some.Contains(Epoch(7U)));
+    ChangeEntry users;
+    users.users = entry.users;
+    const auto none = scope(users);
+    assert(!none.all && none.tables.empty() && !none.Contains(Epoch(1U)));
+
+    MaintenanceEntry maintenance{.epoch = Epoch(3U), .name = "one", .revision = 12U, .before = 12U};
+    DirectoryLogEntry logged{{1U, 1U}, EncodeMaintenanceEntry(maintenance)};
+    const auto compaction = ScopeOfChange(logged);
+    assert(compaction && !compaction->all && compaction->tables == std::set<StoreId>{Epoch(3U)});
+    maintenance.before = 0U;
+    maintenance.chunks.push_back({.coord = {1, 2, 0}, .version = 8U, .commit_time_ms = 5U});
+    logged.payload = EncodeMaintenanceEntry(maintenance);
+    assert(!ScopeOfChange(logged));
 }
 
 SlotProgressEntry Progress() {
@@ -540,6 +568,7 @@ int main() {
         ChangesRefuseInvalidEntries();
         ChangeLimits();
         MembersStoreOnlyWhatTheyApply();
+    ChangesNameTheirTables();
         SlotProgressCodec();
         SlotProgressInTheLog();
     } catch (const std::exception& error) {

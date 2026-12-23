@@ -1,13 +1,23 @@
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <thread>
 
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
 #include "backup.hpp"
+#include "child_process.hpp"
 #include "feed_test_utils.hpp"
+#include "replication_cluster.hpp"
+#include "replication_election.hpp"
+#include "replication_writes.hpp"
+#include "store_manifest.hpp"
 #include "verify.hpp"
 #include "wal_writer.hpp"
 #include "checkpoint.hpp"
@@ -75,6 +85,74 @@ void CrashCase(const char* executable, DurabilityMode mode, const char* step) {
         assert(std::filesystem::exists(root / "backup" / kBackupIncompleteName));
         assert(!std::filesystem::exists(root / "restored"));
     }
+}
+// A replication group of one voter decides alone, so its own threads finish a
+// write.
+std::shared_ptr<TableCatalog> ServeMember(const std::filesystem::path& root) {
+    CatalogConfig config;
+    config.data_dir = root;
+    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
+    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    auto catalog = std::make_shared<TableCatalog>(config);
+    const auto& group = *catalog->replication_group();
+    group.writes->Start();
+    while (group.writes->ServingTerm() == 0U) {
+        group.election->Tick();
+        std::this_thread::yield();
+    }
+    return catalog;
+}
+int MemberChild(const std::filesystem::path& root, const char* point) {
+    const auto catalog = ServeMember(root / "member");
+    replication_test::Session s(catalog);
+    replication_test::Expect(s.Run("BEGIN"), "+OK\r\n");
+    replication_test::Expect(s.Run("SET BLOCK 0 0 IN t n = 7"), "_\r\n");
+    replication_test::Expect(s.Run("SET BLOCK 0 0 IN other n = 7"), "_\r\n");
+    replication_test::ExpectPart(s.Run("COMMIT"), "versions");
+    txn_test::ScopedEnv crash(point, "1");
+    (void)catalog->BackupTo(root / "backup", {});
+    return 2;
+}
+// A member stops at each step of its backup. It goes on from its log, and the
+// target is a complete backup or says that it is none.
+std::size_t MemberCrashes(const std::string& executable) {
+    replication_test::Cluster group(1U);
+    group.catalogs[0].reset();
+    std::size_t exits = 0U;
+    const auto written = [](const std::shared_ptr<TableCatalog>& catalog) {
+        replication_test::Session s(catalog);
+        for (const std::string table : {"t", "other"})
+            replication_test::Expect(s.Run("GET BLOCK 0 0 FROM " + table), replication_test::Row(7U));
+    };
+    for (const std::string step : {"AFTER_TARGET_GUARD", "AFTER_CUT", "AFTER_FLUSH", "AFTER_PIN", "BEFORE_COPY", "AFTER_COPY",
+            "BEFORE_MARKER", "AFTER_MARKER", "AFTER_GUARD_REMOVE", "AFTER_COMPLETE"}) {
+        const auto root = std::filesystem::canonical(group.temp.path()) / step;
+        replication_test::CopyDirectory(group.Path(0U), root / "member");
+        test::ChildProcess child(executable,
+            {"--member-child", root.string(), "CHUNKDB_FAILPOINT_CRASH_BACKUP_" + step + "_ONCE"});
+        const auto code = child.Wait();
+        if (code != 86) replication_test::Expect(step + " exited " + std::to_string(code) + "\n" + child.Output(), "86");
+        ++exits;
+        std::ostringstream report;
+        if (VerifyDataDirectory(root / "member", report).errors != 0U)
+            replication_test::Expect(report.str(), "a clean member after " + step);
+        {
+            const auto member = ServeMember(root / "member");
+            written(member);
+            const auto staging = root / "member" / kBackupStagingName;
+            assert(!std::filesystem::exists(staging) || std::filesystem::is_empty(staging));
+        }
+        const bool complete = step == "AFTER_GUARD_REMOVE" || step == "AFTER_COMPLETE";
+        assert(std::filesystem::exists(root / "backup" / kBackupIncompleteName) != complete);
+        assert(replication_test::Throws([&] { RestoreBackup(root / "backup", root / "restored"); }) != complete);
+        assert(std::filesystem::exists(root / "restored") == complete);
+        if (!complete) continue;
+        CatalogConfig config;
+        config.data_dir = root / "restored";
+        written(std::make_shared<TableCatalog>(config));
+        assert(DataDirReplicationOrigin(ReadDataDirManifest(root / "restored").value()));
+    }
+    return exits;
 }
 void LinkedWalSyncFailurePreservesLivePrefix() {
 #ifdef __APPLE__
@@ -188,6 +266,7 @@ void CompletionFailure(bool reinstate) {
 }
 }
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--member-child") return MemberChild(argv[2], argv[3]);
     if (argc == 5 && std::string_view(argv[1]) == "--child") {
         const std::filesystem::path root(argv[2]);
         const auto mode = static_cast<chunkdb::DurabilityMode>(std::stoi(argv[3]));
@@ -235,5 +314,7 @@ int main(int argc, char** argv) {
         for (const auto* step : {"AFTER_TARGET_GUARD", "AFTER_STAGING_CREATE", "AFTER_STAGING_OWNER", "AFTER_CUT", "AFTER_FLUSH", "AFTER_PIN", "BEFORE_COPY", "AFTER_SKIP_DAMAGED", "AFTER_COPY",
                 "BEFORE_MARKER", "AFTER_MARKER", "AFTER_GUARD_REMOVE", "AFTER_COMPLETE"}) CrashCase(argv[0], mode, step);
     CompletionFailure(false); CompletionFailure(true);
+    const auto member_exits = MemberCrashes(std::filesystem::absolute(argv[0]).string());
+    std::printf("backup crash of a replication group member passed: %zu child exits\n", member_exits);
     std::puts("backup crash passed: 13 stages x3 modes =39 child exits, 3 WAL replacement crash/restore modes, 2 completion failures, linked-WAL sync and cleanup checks");
 }

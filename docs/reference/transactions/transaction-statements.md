@@ -44,7 +44,7 @@ An IF condition, a value computed from the block, RETURNING and [GET BLOCKS by v
 RETURNING and GET BLOCK WITH VERSION return a null version for a chunk the transaction wrote, since its version is known only at COMMIT.
 A write with [PUBLISH](../blocks/publish.md#publish) stages its message, and COMMIT publishes it in that table's change. A transaction publishes at most one message, and it then commits even when it changes nothing.
 A write with an explicit TAG must repeat the tag chosen by BEGIN. A write inside a transaction takes no ID.
-To write several tables, the directory needs the `commit_groups` feature, which new directories enable, and WAL archiving off.
+To write several tables, the directory needs the `commit_groups` feature, which new directories enable.
 
 A statement error leaves the transaction open without applying the failed statement. So does a statement stopped by CANCEL or a timeout. A COMMIT that has started ends the transaction even if it reports an error.
 A conflict on a statement repeats until ROLLBACK or COMMIT closes the transaction. The CLI rolls it back automatically.

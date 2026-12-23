@@ -543,7 +543,7 @@ std::string CommandEngine::ExecutePlanned(
         // A continuation owns copies of what it sends, never the snapshot.
         TxnStatement txn_statement{*this, session, TxnStatementStart(session)};
         response = ExecuteStatement(session, line, parameters, command_class, logged ? &info : nullptr,
-            continuation, reserve_reply, backup_stream, planned);
+            continuation, reserve_reply, backup_stream, planned, /*payload_rejection=*/nullptr, &publication);
     }
     if (response.empty() && backup_stream && backup_stream->DeferCompletion(started, std::move(info))) return response;
     ObserveReply(command_class, started, response, std::exchange(session.refused_write, std::string_view{}));

@@ -178,4 +178,25 @@ bool ThrowsAs(F&& f) {
     return false;
 }
 
+// Opens a transaction and runs its writes, which all answer null. A pass of the
+// archiver can keep the tables from a common snapshot. The transaction then
+// starts again, as a client does.
+template <class Run>
+void BeginWithWrites(Run&& run, const std::vector<std::string>& writes) {
+    for (int attempt = 0;; ++attempt) {
+        const auto begun = run(std::string("BEGIN"));
+        test::RequireReply(begun == "+OK\r\n", begun, "+OK\r\n");
+        bool busy = false;
+        for (const auto& write : writes) {
+            const auto reply = run(write);
+            busy = attempt < 1000 && reply.starts_with("-ERR CONFLICT reason=snapshot_busy");
+            if (busy) break;
+            test::RequireReply(reply == "_\r\n", reply, "_\r\n");
+        }
+        if (!busy) return;
+        const auto closed = run(std::string("ROLLBACK"));
+        test::RequireReply(closed == "+OK\r\n", closed, "+OK\r\n");
+    }
+}
+
 }  // namespace chunkdb::txn_test

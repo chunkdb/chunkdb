@@ -24,9 +24,11 @@ namespace chunkdb {
 
 class SharedFileInput;
 class SharedFileHandle;
+class UserRegistry;
 struct StatementLogInfo;
 struct ChunkFileContext;
 struct WalFrameBoundary;
+struct ArchiveTxnReport;
 
 // Copies a checked WAL prefix with the shared durability flags removed.
 void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
@@ -99,7 +101,7 @@ struct BackupResult {
     std::uint64_t files_count = 0;
     std::uint64_t bytes = 0;
     std::vector<BackupSkippedChunk> skipped{};
-    // Set for a copy with BackupOptions::cut.
+    // Set for a copy of a member of a replication group.
     std::optional<BackupReplicationCut> replication{};
 };
 struct BackupStreamFragment {
@@ -142,8 +144,9 @@ using BackupCancel = std::stop_token;
 class BackupCut {
   public:
     virtual ~BackupCut() = default;
-    // Before the copy takes a catalog gate or a table pin, first and after
-    // each refused Pause: waits until no change of a whole table runs.
+    // Before the copy takes a metadata gate or a table pin, first and after
+    // each refused Pause: waits until no change of a whole table runs. No
+    // other capture has a metadata gate then.
     virtual void Await(const BackupCancel& cancelled) = 0;
     // With every table pinned: pauses application between two entries. False,
     // with application running, where a table changes as a whole or `current`
@@ -167,19 +170,24 @@ struct BackupOptions {
     // A private copy: the caller owns the existing target, no backup marker is
     // published, and it runs beside a backup.
     bool private_copy = false;
-    // How a member of a replication group takes the cut. Without it the tables
-    // pause their own admission.
+    // The cut of a member of a replication group for a private copy. A backup
+    // of a member makes its own. Without either the tables pause their own
+    // admission.
     BackupCut* cut = nullptr;
     // Called once every file is linked. From then on the copy reads only its
     // own staging and the record of the commit owner.
     std::function<void()> linked{};
+    // The served users, which a member reads at its cut without a file. Unset
+    // without a registry; the users file has them too.
+    const UserRegistry* users = nullptr;
 };
 struct BackupStreamRequest {
     BackupCancel cancelled{};
     BackupCopyProgress progress{};
     BackupCancel shutdown{};
-    // As BackupOptions::linked.
+    // As in BackupOptions.
     std::function<void()> linked{};
+    const UserRegistry* users = nullptr;
 };
 class BackupBusyError : public std::runtime_error {
   public:
@@ -286,18 +294,26 @@ struct TableRestoreRequest;
 struct TableRestoreResult;
 [[nodiscard]] TableRestoreResult RestoreTableOffline(const std::filesystem::path& data_dir,
     const TableRestoreRequest& request);
+// The archive restores refuse to leave out a table of a commit that they keep,
+// with TableArgumentError "split_transactions", unless `allow_split` is set.
+// `report`, when set, receives the moved cuts and the split commits. It stays
+// empty for a retry that only finishes an installed restore.
 // Restores the sealed tables and returns diagnostics for the unavailable ones.
+// The cut of a table can be below its seal, so that each commit over several
+// tables is in all of its restored tables or in none.
 [[nodiscard]] std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup,
-    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms);
+    const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t captured_ms,
+    bool allow_split = false, ArchiveTxnReport* report = nullptr);
 // Restores one backed-up table through this inclusive revision into a new catalog.
 // An empty table name selects the sole table in the backup.
 [[nodiscard]] BackupTableCut RestoreArchiveRevision(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t revision,
-    std::string_view table = {}, BackupTestHook* hook = nullptr);
-// Restores the archived catalog and each selected table's inclusive WAL-time prefix.
+    std::string_view table = {}, BackupTestHook* hook = nullptr, bool allow_split = false, ArchiveTxnReport* report = nullptr);
+// Restores the archived catalog and each selected table's inclusive WAL-time
+// prefix, or less of it, as for a seal. With `table`, the cut never moves.
 [[nodiscard]] std::vector<BackupTableCut> RestoreArchiveTime(const std::filesystem::path& backup,
     const std::filesystem::path& target, const std::filesystem::path& archive, std::uint64_t until_ms,
-    std::string_view table = {});
+    std::string_view table = {}, bool allow_split = false, ArchiveTxnReport* report = nullptr);
 
 // The completed backup a RESTORE TABLE statement names, resolved under the
 // configured --backup-dir with the BACKUP TO path rules.

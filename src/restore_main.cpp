@@ -3,9 +3,11 @@
 //   chunkdb_restore <backup> <data-dir>
 //   chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]
 //                   [--allow-split] <backup> <data-dir>
-//   chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>
+//   chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms> [--allow-split]
 //   chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-revision <revision> [--table <table>]
+//                   [--allow-split]
 //   chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-time <unix-ms> [--table <table>]
+//                   [--allow-split]
 
 #include <charconv>
 #include <cstdint>
@@ -14,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "archive_txn_cuts.hpp"
 #include "backup.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "store_manifest.hpp"
@@ -24,16 +27,19 @@ constexpr const char* kUsage =
     "Usage: chunkdb_restore <backup-directory-or-stream> <data-dir>\n"
     "       chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]\n"
     "                       [--allow-split] <backup> <data-dir>\n"
-    "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms>\n"
+    "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms> [--allow-split]\n"
     "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-revision <revision> [--table <table>]\n"
+    "                       [--allow-split]\n"
     "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-time <unix-ms> [--table <table>]\n"
+    "                       [--allow-split]\n"
     "  --until-revision restores one table into a new data directory through the given revision (inclusive).\n"
     "  --until-time restores the catalog as of that time and each table through its inclusive WAL commit-time prefix.\n"
     "  Without --archive or --table, restores the whole backup into an absent or empty <data-dir>.\n"
     "  Without --archive, --table adds a backed-up table to <data-dir>, an existing data directory or a new one,\n"
     "  as a new table named <name> (default <table>); the server must be stopped.\n"
     "  --area restores only the chunks in that range; --allow-split restores an area that splits commits\n"
-    "  which also changed chunks outside it, or a table whose transactions also changed other backed-up tables.\n";
+    "  which also changed chunks outside it, or a table whose transactions also changed other backed-up tables.\n"
+    "  With --archive, --allow-split restores tables whose transactions also changed tables that the restore leaves out.\n";
 
 std::optional<std::int64_t> Coordinate(const std::string& text) {
     std::int64_t value = 0;
@@ -109,12 +115,20 @@ Arguments Parse(const std::vector<std::string>& args) {
     const bool has_archive = !parsed.archive.empty();
     if (has_archive != (parsed.captured_ms.has_value() || parsed.revision.has_value() || parsed.until_ms.has_value()))
         throw std::invalid_argument("--archive requires --seal-ms, --until-revision or --until-time and vice versa");
-    if (has_archive && (!parsed.name.empty() || parsed.area || parsed.allow_split || (parsed.captured_ms && !parsed.table.empty())))
-        throw std::invalid_argument("archive restore accepts --table with --until-revision or --until-time; --as, --area and --allow-split are unavailable");
-    if (parsed.table.empty() && (!parsed.name.empty() || parsed.area || parsed.allow_split))
+    if (has_archive && (!parsed.name.empty() || parsed.area || (parsed.captured_ms && !parsed.table.empty())))
+        throw std::invalid_argument("archive restore accepts --table with --until-revision or --until-time; --as and --area are unavailable");
+    if (!has_archive && parsed.table.empty() && (!parsed.name.empty() || parsed.area || parsed.allow_split))
         throw std::invalid_argument("--as, --area and --allow-split need --table");
     if (parsed.name.empty()) parsed.name = parsed.table;
     return parsed;
+}
+
+template <typename Transactions>
+void PrintSplitTransactions(const Transactions& transactions) {
+    if (transactions.empty()) return;
+    std::cout << "split transactions:";
+    for (const auto txn : transactions) std::cout << ' ' << txn;
+    std::cout << "\n";
 }
 
 int RestoreTable(const Arguments& arguments) {
@@ -143,12 +157,15 @@ int RestoreTable(const Arguments& arguments) {
         for (const auto revision : result.split_revisions) std::cout << ' ' << revision;
         std::cout << "\n";
     }
-    if (!result.split_transactions.empty()) {
-        std::cout << "split transactions:";
-        for (const auto txn : result.split_transactions) std::cout << ' ' << txn;
-        std::cout << "\n";
-    }
+    PrintSplitTransactions(result.split_transactions);
     return 0;
+}
+
+void PrintArchiveTransactions(const chunkdb::ArchiveTxnReport& report) {
+    for (const auto& move : report.moved)
+        std::cout << "table " << move.table << " ends at revision " << move.to << " instead of " << move.from
+                  << ": transaction " << move.txn << " is not whole at the restore point\n";
+    PrintSplitTransactions(report.split);
 }
 
 }  // namespace
@@ -167,27 +184,29 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        chunkdb::ArchiveTxnReport report;
         if (arguments.until_ms) {
             const auto tables = chunkdb::RestoreArchiveTime(arguments.positional[0], arguments.positional[1],
-                arguments.archive, *arguments.until_ms, arguments.table);
+                arguments.archive, *arguments.until_ms, arguments.table, arguments.allow_split, &report);
             for (const auto& table : tables) {
                 std::cout << "restored table " << table.name << ": epoch " << chunkdb::StoreIdHex(table.epoch)
                           << " at revision " << table.revision << '\n';
             }
         } else if (arguments.revision) {
             const auto restored = chunkdb::RestoreArchiveRevision(arguments.positional[0], arguments.positional[1],
-                arguments.archive, *arguments.revision, arguments.table);
+                arguments.archive, *arguments.revision, arguments.table, nullptr, arguments.allow_split, &report);
             std::cout << "restored table " << restored.name << ": epoch " << chunkdb::StoreIdHex(restored.epoch)
                       << " at revision " << restored.revision << '\n';
         } else if (!arguments.table.empty()) {
             return RestoreTable(arguments);
         } else if (arguments.captured_ms) {
             for (const auto& diagnosis : chunkdb::RestoreArchiveSeal(arguments.positional[0], arguments.positional[1],
-                     arguments.archive, *arguments.captured_ms))
+                     arguments.archive, *arguments.captured_ms, arguments.allow_split, &report))
                 std::cerr << "chunkdb_restore: " << diagnosis << '\n';
         } else {
             chunkdb::RestoreBackup(arguments.positional[0], arguments.positional[1]);
         }
+        PrintArchiveTransactions(report);
     } catch (const chunkdb::BackupPublicationUnknownError& error) {
         std::cerr << "chunkdb_restore: " << error.what() << '\n';
         return 3;

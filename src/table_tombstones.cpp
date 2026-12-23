@@ -43,7 +43,8 @@ bool TableCatalog::ApplyReplicatedCompaction(const std::shared_ptr<Table>& table
     return CompactTableTombstones(table, before, revision).has_value();
 }
 
-// `replicated` is the revision of the source's compaction, for a follower.
+// `replicated` is the revision of the compaction, for a follower and for a
+// member of a replication group that did not decide it.
 std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
     std::optional<std::uint64_t> replicated, const CompactionDecision& decide) {
     auto metadata = LockFeatureMetadataShared();
@@ -76,17 +77,25 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
         }
         // Everything below the source's revision is complete on a follower.
         auto frontier = replicated.value_or(*completed);
-        // A replication log only takes a compaction that raises the floor, so
-        // that a restart can tell from the floor whether it is done.
+        // A replication log only takes a compaction that raises the floor. A
+        // restart can find it done, but no chunk holds its revision.
         if (before <= 1U || frontier == 0U ||
             (decide && std::min(before - 1U, frontier) <= store->RetainedDeletionFloor())) {
+            if (replicated && decide) {
+                store->WalBarrier();
+                (void)decide(*store, frontier);
+                (void)store->ApplyReplicatedProgress(*replicated);
+            }
             const auto floor = store->RetainedDeletionFloor();
             table->EndExclusive(store, options);
             retire.Dismiss();
             return floor;
         }
         if (decide) {
-            // Every member compacts with one bound and one revision.
+            // Every member compacts with one bound and one revision. The
+            // decision names this change in the directory, and a restart then
+            // takes every earlier write of the table for durable.
+            store->WalBarrier();
             const auto [bound, revision] = decide(*store, frontier);
             before = bound;
             replicated = frontier = revision;
@@ -102,7 +111,8 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
         // A current WAL may omit the REQUIRED metadata initialized by an old
         // retained base. Publish complete durable current states before that
         // base can disappear, while each checkpoint owns its normal locks.
-        store->WalBarrier();
+        // The table is closed since the barrier before a decision.
+        if (!decide) store->WalBarrier();
         // The first frame that a replication group writes onto a deleted
         // chunk has all its columns, and the leader has collected the empty
         // chunks. Only a table with chunk columns can still have WALs from

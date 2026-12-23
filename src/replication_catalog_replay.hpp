@@ -28,6 +28,17 @@ inline constexpr std::string_view kReplicationApplyName = "chunkdb.replication.a
 inline constexpr std::string_view kReplicationApplyUsersTempStem = "chunkdb.replication.apply.users";
 inline constexpr std::string_view kReplicationApplyCatalogTempStem = "chunkdb.replication.apply.catalog";
 
+// The bytes of chunkdb.replication.apply for one entry of the directory log.
+[[nodiscard]] std::vector<std::uint8_t> EncodeApplyDecision(const StoreId& directory, DirectoryLogPosition position,
+    const crypto::Sha256Digest& payload);
+// On a member with synchronous writes the file stays and names the last change
+// that began here: that entry is committed, every change before it is
+// finished, and the earlier writes of its tables are durable. The index of
+// that entry, or nothing if the applied position covers it. Throws
+// std::runtime_error if the log does not hold the entry.
+[[nodiscard]] std::optional<std::uint64_t> ReadChangeMarker(const std::filesystem::path& root, const StoreId& directory,
+    const ReplicationDirectoryLog& log);
+
 // Prepared registry bytes and catalog positions assigned by the producer.
 struct ManagedCatalogEntry {
     crypto::Sha256Digest before_users{};
