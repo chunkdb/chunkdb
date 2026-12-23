@@ -5146,9 +5146,10 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendBulk(reply, "activation_pending"); Protocol::AppendBoolean(reply, status.activation_pending);
                     if (archive) {
                         Protocol::AppendBulk(reply, "archive");
-                        Protocol::AppendMapHeader(reply, 5U);
+                        Protocol::AppendMapHeader(reply, 6U);
                         Protocol::AppendBulk(reply, "mode"); Protocol::AppendBulk(reply, archive->mode);
                         Protocol::AppendBulk(reply, "last_seal_ms"); Protocol::AppendInteger(reply, archive->last_seal_ms);
+                        Protocol::AppendBulk(reply, "last_txn"); Protocol::AppendInteger(reply, archive->last_txn);
                         Protocol::AppendBulk(reply, "error");
                         if (archive->error) Protocol::AppendBulk(reply, *archive->error); else Protocol::AppendNull(reply);
                         Protocol::AppendBulk(reply, "staged_bytes"); Protocol::AppendInteger(reply, archive->staged_bytes);

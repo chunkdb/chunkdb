@@ -588,6 +588,8 @@ if(CHUNKDB_BUILD_TESTS)
         add_test(NAME ${format} COMMAND chunkdb_${format}_test)
         set_tests_properties(${format} PROPERTIES TIMEOUT 60 LABELS "smoke")
     endforeach()
+    # Several archives and restores beside the format checks.
+    set_tests_properties(txn_requests PROPERTIES TIMEOUT 180)
 
     target_link_libraries(chunkdb_commit_owner_bootstrap_test PRIVATE chunkdb_tools)
     if(MINGW)

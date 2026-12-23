@@ -57,7 +57,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | --- | --- |
 | [Login options](transport-and-greeting.md) | `option_value` and `duplicate_option`, with `option` |
 | [Directory features](../reference/tables/feature-activation.md) | `feature_disabled`, `feature_required`, `feature_unavailable`, `startup_required` and `unknown_feature`, with `feature` |
-| [Transactions](transactions.md) and [request IDs](request-ids.md) | `archive_enabled`, `transaction_recovery`, `id_reused`, `id_transcript`, `id_result_too_large` |
+| [Transactions](transactions.md) and [request IDs](request-ids.md) | `transaction_recovery`, `id_reused`, `id_transcript`, `id_result_too_large` |
 | [Indexes and lookups](secondary-indexes.md) | `index_exists`, `index_not_found`, `index_build_cancelled`, `index_candidate_limit`, `index_unavailable`, and `no_index` with `columns` |
 | [Slots](watch-and-durable-slots.md) | `slot_filters`, `slot_generation` |
 | [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
