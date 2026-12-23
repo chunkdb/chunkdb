@@ -28,7 +28,7 @@ These features start disabled:
 
 ## Shared durability log
 
-New `fsync-wal` primary tables use a shared durability log when WAL archiving is off. Start the server with `--no-shared-durability-log` to create tables without it. The flag leaves existing tables as they are.
+New `fsync-wal` primary tables use a shared durability log. Start the server with `--no-shared-durability-log` to create tables without it. The flag leaves existing tables as they are.
 
 `ENABLE FEATURE 'shared_durability_log'` adds the log to existing `fsync-wal` primary tables. Close independent read-only servers first. A large table can pause while its files are synced. Follower tables keep their own WAL.
 
@@ -41,7 +41,7 @@ A table without `max_disk_bytes` reserves `--shared-durability-segment-bytes` pe
 A fenced table refuses activation with INTERNAL until RECOVER TABLE.
 After an activation that was published but not completed, the server refuses statements until a writer restart completes it.
 
-The server checks the feature name first, then `startup_required`, `feature_unavailable`, `feature_required` and fenced tables, in that order.
+The server checks the feature name first, then `startup_required`, `feature_required` and fenced tables, in that order.
 
 | Error | Meaning |
 |---|---|
@@ -49,7 +49,6 @@ The server checks the feature name first, then `startup_required`, `feature_unav
 | INVALID_ARGUMENT reason=feature_required | Enable the feature named by `feature` first. |
 | INVALID_ARGUMENT reason=unknown_feature | The server has no feature of that name. |
 | INVALID_ARGUMENT reason=startup_required | `quorum_failover` is enabled only by replication bootstrap at startup. |
-| INVALID_ARGUMENT reason=feature_unavailable | `shared_durability_log` cannot be enabled while WAL archiving is on. |
 | OUTCOME_UNKNOWN stage=barrier_sync | Syncing a table before activation failed. The feature is not enabled, and that table is fenced until RECOVER TABLE. |
 | OUTCOME_UNKNOWN stage=feature_activation | The activation may have been published. Restart the server to finish it. |
 

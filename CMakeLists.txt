@@ -1587,7 +1587,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_archive_txn_cuts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_dependencies(chunkdb_archive_txn_cuts_test chunkdb_restore)
     chunkdb_add_crash_test(archive_txn_cuts chunkdb_archive_txn_cuts_test $<TARGET_FILE:chunkdb_restore>)
-    set_tests_properties(archive_txn_cuts PROPERTIES TIMEOUT 300)
+    set_tests_properties(archive_txn_cuts PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_wal_archive_crash_test tests/wal_archive_crash_tests.cpp)
     target_link_libraries(chunkdb_wal_archive_crash_test PRIVATE chunkdb_core)

@@ -18,8 +18,6 @@ namespace chunkdb::archive_test {
 inline void CommitAcrossTables(const std::filesystem::path& data, std::uint32_t count) {
     CatalogConfig config;
     config.data_dir = data;
-    // Archiving refuses tables with the shared durability log.
-    config.shared_durability_log_for_new_tables = false;
     const auto catalog = std::make_shared<TableCatalog>(config);
     CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
     SessionState session;

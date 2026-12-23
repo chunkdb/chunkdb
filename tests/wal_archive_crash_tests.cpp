@@ -24,6 +24,7 @@
 #include "checkpoint.hpp"
 #include "child_process.hpp"
 #include "chunk_store_internal.hpp"
+#include "feature_flags.hpp"
 #include "feed_test_utils.hpp"
 #include "store_manifest.hpp"
 #include "txn_requests.hpp"
@@ -36,8 +37,10 @@ using namespace chunkdb;
 
 std::atomic<std::uint64_t> retention_clock_ms{100U};
 
-CatalogConfig ArchiveConfig(const std::filesystem::path& root, bool retention) {
+// With `synced`, new tables have a shared durability log.
+CatalogConfig ArchiveConfig(const std::filesystem::path& root, bool retention, bool synced) {
     auto config = feed_test::Config(root / "data");
+    if (synced) config.default_options.durability_mode = DurabilityMode::kFsyncWal;
     config.wal_archive.directory = root / "archive";
     config.wal_archive.interval = std::chrono::hours(24);
     if (retention) config.wal_archive.retention = std::chrono::milliseconds(1);
@@ -54,8 +57,8 @@ std::string Quote(const std::string& text) {
 #endif
 }
 
-int Child(const char* executable, const std::filesystem::path& root, const std::string& point) {
-    const auto command = Quote(std::filesystem::absolute(executable).string()) + " --child " + Quote(root.string()) +
+int Child(const char* executable, const std::filesystem::path& root, const std::string& point, bool synced) {
+    const auto command = Quote(std::filesystem::absolute(executable).string()) + (synced ? " --synced-child " : " --child ") + Quote(root.string()) +
         " " + Quote(point);
 #ifdef _WIN32
     return std::system(("\"" + command + "\"").c_str());
@@ -113,14 +116,15 @@ void CommitWithId(const std::shared_ptr<TableCatalog>& catalog, const std::strin
 
 // The child: commits across two tables with archiving off, two writes and a commit with an ID, a first pass, a third write
 // and another commit with an ID, and a pass that stops at `point`.
-int RunChild(const std::filesystem::path& root, const std::string& point) {
+int RunChild(const std::filesystem::path& root, const std::string& point, bool synced) {
     const bool retention = point.find("RETENTION") != std::string::npos;
     if (retention) SetUnixMillisClockForTests(+[] { return retention_clock_ms.load(); });
     archive_test::CommitAcrossTables(root / "data", 3U);
-    const auto shared = std::make_shared<TableCatalog>(ArchiveConfig(root, retention));
+    const auto shared = std::make_shared<TableCatalog>(ArchiveConfig(root, retention, synced));
     auto& catalog = *shared;
     AwaitFirstPass(catalog);
     const auto table = feed_test::CreateDefault(catalog);
+    assert(((table->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) != 0U) == synced);
     Write(*table, 0, 0, 11U);
     Write(*table, 4, 0, 22U);
     // The last pass has to prune the seal with this ID, so with retention the
@@ -146,12 +150,12 @@ int RunChild(const std::filesystem::path& root, const std::string& point) {
     return 2;
 }
 
-void CrashCase(const char* executable, const char* step) {
+void CrashCase(const char* executable, const char* step, bool synced) {
     test::ScopedTempDir temporary("chunkdb-wal-archive-crash");
     const auto root = std::filesystem::canonical(temporary.path());
     const std::string point = "CHUNKDB_FAILPOINT_CRASH_ARCHIVE_" + std::string(step) + "_ONCE";
     const bool retention = point.find("RETENTION") != std::string::npos;
-    assert(Child(executable, root, point) == 86);
+    assert(Child(executable, root, point, synced) == 86);
     const auto directory = ReadDataDirManifest(root / "data")->data_dir_id;
     const auto intent_path = root / "data" / kWalArchiveStagingName / "retention";
     std::vector<std::filesystem::path> expired_images, expired_ids;
@@ -170,7 +174,7 @@ void CrashCase(const char* executable, const char* step) {
     StoreId epoch{};
     std::uint64_t first = 0U, second = 0U;
     if (std::string_view(step) == "AFTER_RECORD_STAGE") {
-        auto wrong = ArchiveConfig(root, false);
+        auto wrong = ArchiveConfig(root, false, synced);
         wrong.wal_archive.directory = root / "other";
         try {
             TableCatalog unexpected(wrong);
@@ -195,7 +199,7 @@ void CrashCase(const char* executable, const char* step) {
         assert(removed);
     }
     {
-        TableCatalog catalog(ArchiveConfig(root, false));
+        TableCatalog catalog(ArchiveConfig(root, false, synced));
         AwaitFirstPass(catalog);
         const auto table = catalog.Find("default");
         assert(table);
@@ -214,6 +218,7 @@ void CrashCase(const char* executable, const char* step) {
         assert(recovered);
         const auto lease = recovered->Acquire();
         assert(lease && lease->store().GetBlockBits(0, 0) == feed_test::Bits(33U));
+        assert(((lease->store().features().incompat & kFeatureSharedDurabilityLog) != 0U) == synced);
     }
     if (!retention) {
         // Both commits and their IDs came back. With retention the clock of
@@ -332,14 +337,16 @@ void RewriteCrashCase(const std::string& executable, const std::string& point, s
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 4 && std::string_view(argv[1]) == "--child") return RunChild(argv[2], argv[3]);
+    if (argc == 4 && std::string_view(argv[1]) == "--child") return RunChild(argv[2], argv[3], false);
+    if (argc == 4 && std::string_view(argv[1]) == "--synced-child") return RunChild(argv[2], argv[3], true);
     if (argc == 4 && std::string_view(argv[1]) == "--rewrite-child") return RunRewriteChild(argv[2], argv[3]);
     const char* steps[] = {"AFTER_STAGE", "AFTER_REQUESTS_STAGE", "AFTER_SHIP", "AFTER_RECORD_STAGE", "AFTER_REQUESTS_SHIP",
         "AFTER_RECORD_SHIP", "AFTER_CHAIN", "RETENTION_AFTER_RECORD"};
-    for (const auto* step : steps) CrashCase(argv[0], step);
+    for (const bool synced : {false, true})
+        for (const auto* step : steps) CrashCase(argv[0], step, synced);
     const auto executable = std::filesystem::absolute(argv[0]).string();
     RewriteCrashCase(executable, "BEFORE_REPLACE", 1U, 70U);
     RewriteCrashCase(executable, "AFTER_REPLACE", 61U, 71U);
-    std::cout << "wal archive crash passed: 8 steps and 2 rewrites\n";
+    std::cout << "wal archive crash passed: 8 steps with and without a shared durability log, and 2 rewrites\n";
     return 0;
 }

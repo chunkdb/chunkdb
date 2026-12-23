@@ -1,8 +1,8 @@
 # Shared durability log
 
-The table manifest incompat bit `0x10000` claims this log for its table epoch. The catalog admits marked primary tables under its exclusive writer lock. An explicitly prepared standalone store holds its own exclusive writer lock. Both the stored and requested writer modes must be synced (`fsync-wal` or `fsync-checkpoint`). New `fsync-wal` primary tables default to shared durability when WAL archiving is off. Existing eligible tables can acquire the bit through feature activation. [Feature activation](../reference/tables/feature-activation.md)
+The table manifest incompat bit `0x10000` claims this log for its table epoch. The catalog admits marked primary tables under its exclusive writer lock. An explicitly prepared standalone store holds its own exclusive writer lock. Both the stored and requested writer modes must be synced (`fsync-wal` or `fsync-checkpoint`). New `fsync-wal` primary tables default to shared durability. Existing eligible tables can acquire the bit through feature activation. [Feature activation](../reference/tables/feature-activation.md)
 
-An independent read-only catalog can read a live writer's stable native WALs. With the writer stopped, read-only open requires the matching clean-close certificate. A crashed writer's native files are reconciled on writer open. Offline `chunkdb_verify` checks the virtual WAL view without modifying the log or native files. Follower tables and WAL-archive writers require native WAL durability.
+An independent read-only catalog can read a live writer's stable native WALs. With the writer stopped, read-only open requires the matching clean-close certificate. A crashed writer's native files are reconciled on writer open. Offline `chunkdb_verify` checks the virtual WAL view without modifying the log or native files. Follower tables require native WAL durability.
 
 The table-local `.chunkdb.durability/` directory contains `segment-` files named by a 16-digit lowercase hexadecimal number starting at `0000000000000001`. The initial segment and its directory are synced before publishing the manifest bit. The directory also admits the optional `settled` record and unpublished regular `settled.tmp.*` and `segment-<number>.tmp.*` files. A missing claimed directory or required segment, a linked segment or settled record, or an unexpected directory entry is damage. Each segment can reach the maximum signed stream offset. All integers are little-endian.
 
@@ -96,7 +96,11 @@ Restore writes the segment header and settled record with the new epoch after re
 
 BACKUP STREAM instead writes the same pinned cut in [native WAL form](backup-stream-file.md).
 
+A WAL archive restore appends archived frames, marked or not, to the native WALs of the copy. It then writes both log files for the final cut, because the settled record of the backup covers only the frames through the backup cut. If the log was activated after the catalog seal of the restore, the first marked frame adds the feature to the restored manifest.
+
 ## Native WAL conversion
+
+A conversion ends the [WAL archive](../durability/wal-archive.md) chain of the directory, because no archive gets the segments that it seals. It also writes the segments that a feed slot retains again under the same names, and the old archive has other bytes for them. So archive into a new directory after a conversion, and with `--archive-command` into a new destination. A pass that finds the old bytes in `--archive-dir` publishes no seal and reports this in `archive.error`. In that case start once without archiving first.
 
 The offline [replication genesis tool](../reference/server/replication-group.md#bootstrap-a-group) holds the exclusive catalog writer lock and serving lease. It opens each marked table as a writer, recovers its log, completes a native WAL barrier, and checkpoints the live chunks with their ordinary durability and archive rules. It completes a second native barrier and clears the shared-log bit from retained WAL headers and frame flags, recomputing each changed header checksum. It syncs the rewritten archives and closes the table with a durable even snapshot generation. Before a decision is published, any partial work leaves the original manifest and a usable shared log. A converted archive is also readable with that manifest.
 

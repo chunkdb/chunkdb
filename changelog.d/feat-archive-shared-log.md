@@ -1,0 +1,2 @@
+- WAL archiving works with `shared_durability_log`: new `fsync-wal` tables have the log also while archiving is on, `ENABLE FEATURE 'shared_durability_log'` and `RESTORE TABLE` accept them, and `chunkdb_restore --archive` keeps the log. (#488)
+- With `wal_archive_time`, a busy table now gets time bounds for `--until-time` in most cases. After three passes without one, the next pass holds back new statements for at most 50 ms. Many sessions that constantly commit over several tables or use request IDs can still keep a table without one. (#488)

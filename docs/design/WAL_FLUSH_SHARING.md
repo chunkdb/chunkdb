@@ -8,9 +8,9 @@ New `fsync-wal` tables use this log by default. One sync can then make the write
 
 Each table has its own log in `.chunkdb.durability/`. The table feature `shared_durability_log` (bit `0x10000`) owns it.
 
-- A new table gets it when its mode is `fsync-wal`, WAL archiving is off and the server is the only writer process. `--no-shared-durability-log` selects native WAL for new tables.
+- A new table gets it when its mode is `fsync-wal` and the server is the only writer process. `--no-shared-durability-log` selects native WAL for new tables.
 - `fsync-wal` and `fsync-checkpoint` use the log in the same way. A marked table cannot be `relaxed`.
-- Followers, WAL archiving, several writer processes and replication groups need native WAL.
+- Followers, several writer processes and replication groups need native WAL.
 - `chunkdb_server --print-replication-genesis --convert-shared-durability-log` turns the marked tables of a stopped directory back into native WAL.
 
 Every chunk still has its own WAL. Without the shared log, each changed write syncs that file on its own.

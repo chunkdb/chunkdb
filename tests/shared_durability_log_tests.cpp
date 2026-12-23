@@ -12,6 +12,8 @@
 #include <functional>
 #include <future>
 #include <latch>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -39,6 +41,7 @@
 #include "txn_test_utils.hpp"
 #include "../src/backup.hpp"
 #include "../src/checkpoint.hpp"
+#include "../src/chunk_store_internal.hpp"
 #include "../src/feature_activation_records.hpp"
 #include "../src/feed_slots.hpp"
 #include "../src/maintenance_pool.hpp"
@@ -47,6 +50,13 @@
 #include "../src/shared_durability_log.hpp"
 #include "../src/store_manifest.hpp"
 #include "../src/verify.hpp"
+#include "../src/wal_archive.hpp"
+
+namespace chunkdb {
+struct WalArchiveTestAccess {
+    static void Stop(TableCatalog& catalog) { catalog.archiver_->Stop(false); }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
@@ -433,7 +443,10 @@ void TestAdmission() {
     Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
     config.allow_multiple_processes = false;
     config.wal_archive = true;
-    Refuses([&] { ChunkStore store(config); }, "archive seals require native WAL ranges");
+    {
+        ChunkStore archived(config);
+        assert(archived.GetBlockBits(0, 0) == kBefore);
+    }
     config.wal_archive = false;
     config.acquire_process_lock = false;
     Refuses([&] { ChunkStore store(config); }, "incompat=0x10000");
@@ -477,20 +490,6 @@ void TestCatalogBackupAndRestore() {
     }
     std::ostringstream findings;
     for (const auto& path : {source, backup}) assert(VerifyDataDirectory(path, findings).errors == 0U);
-    auto archive_config = config;
-    archive_config.wal_archive.directory = root / "archive";
-    Refuses([&] { TableCatalog writer(archive_config); }, "archive seals require native WAL ranges");
-    assert((ReadDataDirManifest(source)->features.incompat & kFeatureWalArchive) == 0U);
-    std::filesystem::create_directory(archive_config.wal_archive.directory);
-    Refuses([&] { (void)RestoreArchiveSeal(backup, target, archive_config.wal_archive.directory, 1U); },
-        "WAL archive restore requires a backup without shared_durability_log");
-    Refuses([&] { (void)RestoreArchiveRevision(backup, target, archive_config.wal_archive.directory, 1U); },
-        "WAL archive restore requires a backup without shared_durability_log");
-    assert(!std::filesystem::exists(target));
-    Refuses([&] { (void)RestoreArchiveTime(backup, target, archive_config.wal_archive.directory, 1U); },
-        "WAL archive restore requires a backup without shared_durability_log");
-    assert(!std::filesystem::exists(target));
-
     {
         auto multi = config;
         multi.data_dir = root / "multi";
@@ -527,6 +526,319 @@ void TestCatalogBackupAndRestore() {
         assert(copy->store().GetBlockBits(0, 0) == kBefore && copy->store().GetBlockBits(4, 0) == kAbsent);
     }
     assert(VerifyDataDirectory(target, findings).errors == 0U);
+}
+
+std::atomic<std::uint64_t> archive_clock_ms{1000U};
+
+// The time of each write and of each pass is part of what these tests restore.
+struct ArchiveClock {
+    ArchiveClock() {
+        archive_clock_ms.store(1000U);
+        SetUnixMillisClockForTests(+[] { return archive_clock_ms.load(); });
+    }
+    ~ArchiveClock() { SetUnixMillisClockForTests(nullptr); }
+    static std::uint64_t Advance() { return archive_clock_ms += 10U; }
+};
+
+CatalogConfig ArchivedCatalogConfig(const std::filesystem::path& root) {
+    auto config = SharedCatalogConfig(Config(root / "source"));
+    config.wal_archive.directory = root / "archive";
+    config.wal_archive.interval = std::chrono::hours(24);
+    return config;
+}
+
+// Without its own worker, so that the test chooses each pass.
+std::unique_ptr<TableCatalog> OpenArchivedCatalog(const CatalogConfig& config) {
+    auto catalog = std::make_unique<TableCatalog>(config);
+    WalArchiveTestAccess::Stop(*catalog);
+    return catalog;
+}
+
+std::uint64_t ArchivePass(TableCatalog& catalog) {
+    catalog.RunArchivePass();
+    const auto status = catalog.ArchiveStatus();
+    assert(status && !status->error && !status->tables.empty());
+    return status->last_seal_ms;
+}
+
+std::uint64_t WriteWorld(TableCatalog& catalog, std::int64_t x, std::string_view bits) {
+    const auto lease = catalog.Require("world")->Acquire();
+    lease->store().SetBlockBits(x, 0, bits);
+    return lease->store().GetChunkVersion(x / 4, 0);
+}
+
+bool Marked(TableCatalog& catalog, std::string_view name = "world") {
+    return (catalog.Require(name)->Acquire()->store().features().incompat & kFeatureSharedDurabilityLog) != 0U;
+}
+
+using WorldBlocks = std::vector<std::pair<std::int64_t, std::string_view>>;
+
+void CheckWorld(TableCatalog& catalog, const WorldBlocks& blocks) {
+    const auto lease = catalog.Require("world")->Acquire();
+    for (const auto& [x, bits] : blocks) assert(lease->store().GetBlockBits(x, 0) == bits);
+}
+
+// A restored table keeps its log. The second start sees what the first one
+// left, so a frame that the log does not certify would be gone by then.
+void CheckRestoredWorld(const std::filesystem::path& target, const WorldBlocks& blocks, bool marked = true) {
+    const auto verify = [&] {
+        std::ostringstream findings;
+        const auto errors = VerifyDataDirectory(target, findings).errors;
+        if (errors != 0U) std::fprintf(stderr, "%s\n", findings.str().c_str());
+        assert(errors == 0U);
+    };
+    verify();
+    for (const std::string_view added : {kBefore, kAfter}) {
+        TableCatalog restored(SharedCatalogConfig(Config(target)));
+        assert(Marked(restored) == marked);
+        CheckWorld(restored, blocks);
+        (void)WriteWorld(restored, 40, added);
+        CheckWorld(restored, {{40, added}});
+    }
+    verify();
+}
+
+void ExpectHealthyArchive(const std::filesystem::path& root) {
+    std::ostringstream findings;
+    const auto errors = VerifyWalArchive(root / "archive", findings).errors;
+    if (errors != 0U) std::fprintf(stderr, "%s\n", findings.str().c_str());
+    assert(errors == 0U);
+}
+
+void TestArchiveOfMarkedTable() {
+    const ArchiveClock clock;
+    test::ScopedTempDir dir("chunkdb-shared-log-archive");
+    const auto root = std::filesystem::canonical(dir.path());
+    const auto backup = root / "backup", archive = root / "archive";
+    const auto config = ArchivedCatalogConfig(root);
+    {
+        TableCatalog plain(SharedCatalogConfig(Config(config.data_dir)));
+        assert(plain.EnableFeature("wal_archive_time"));
+    }
+    std::uint64_t revision = 0U, time = 0U, first = 0U, second = 0U;
+    {
+        const auto catalog = OpenArchivedCatalog(config);
+        const auto table = catalog->Create("world", Config(config.data_dir).geometry, catalog->default_options());
+        assert(Marked(*catalog));
+        const auto write = [&](std::int64_t x, std::string_view bits) {
+            (void)clock.Advance();
+            return WriteWorld(*catalog, x, bits);
+        };
+        const auto pass = [&] {
+            (void)clock.Advance();
+            const auto seal = ArchivePass(*catalog);
+            assert(catalog->ArchiveStatus()->tables.front().time_bound_ms != 0U);
+            return seal;
+        };
+        (void)write(0, kBefore);
+        (void)pass();
+        (void)write(4, kBefore);
+        (void)catalog->BackupTo(backup, {});
+        revision = write(0, kAfter);
+        time = archive_clock_ms.load();
+        (void)write(4, kAfter);
+        first = pass();
+        (void)write(8, kBefore);
+        second = pass();
+
+        // The segments hold the frames as the log marked them.
+        std::size_t marked = 0U;
+        for (const auto& entry : std::filesystem::directory_iterator(archive / WalArchiveTableDirName(table->store_id()))) {
+            if (entry.path().extension() != ".wal") continue;
+            const auto segment = LoadFile(entry.path());
+            if (ReadLe16(segment, ChunkWalHeaderBytes(2U) + 20U) == kWalFrameSharedDurability) ++marked;
+        }
+        assert(marked >= 4U);
+
+        const auto copied = catalog->RestoreTable({.backup = backup, .table = "world", .name = "copy"});
+        assert(copied.epoch != table->store_id() && Marked(*catalog, "copy"));
+        assert(catalog->Require("copy")->Acquire()->store().GetBlockBits(4, 0) == kBefore);
+    }
+    ExpectHealthyArchive(root);
+    {
+        // The chain goes on after a restart.
+        const auto catalog = OpenArchivedCatalog(config);
+        CheckWorld(*catalog, {{0, kAfter}, {4, kAfter}, {8, kBefore}});
+        (void)ArchivePass(*catalog);
+    }
+    assert(RestoreArchiveSeal(backup, root / "first", archive, first).empty());
+    CheckRestoredWorld(root / "first", {{0, kAfter}, {4, kAfter}, {8, kAbsent}});
+    assert(RestoreArchiveSeal(backup, root / "second", archive, second).empty());
+    CheckRestoredWorld(root / "second", {{0, kAfter}, {4, kAfter}, {8, kBefore}});
+    assert(RestoreArchiveRevision(backup, root / "revision", archive, revision).revision == revision);
+    CheckRestoredWorld(root / "revision", {{0, kAfter}, {4, kBefore}, {8, kAbsent}});
+    assert(RestoreArchiveTime(backup, root / "time", archive, time).size() == 1U);
+    CheckRestoredWorld(root / "time", {{0, kAfter}, {4, kBefore}, {8, kAbsent}});
+}
+
+// The log starts between two seals. The catalog of the restore is older than
+// it, and with `relaxed` so are the options of the table.
+void TestArchiveAcrossActivation(bool relaxed) {
+    const ArchiveClock clock;
+    test::ScopedTempDir dir("chunkdb-shared-log-archive-activation");
+    const auto root = std::filesystem::canonical(dir.path());
+    const auto archive = root / "archive";
+    auto config = ArchivedCatalogConfig(root);
+    config.shared_durability_log_for_new_tables = false;
+    {
+        auto plain = SharedCatalogConfig(Config(config.data_dir));
+        TableCatalog catalog(plain);
+        assert(catalog.EnableFeature("wal_archive_time"));
+    }
+    std::uint64_t before = 0U, time = 0U, last = 0U;
+    {
+        const auto catalog = OpenArchivedCatalog(config);
+        auto options = catalog->default_options();
+        if (relaxed) options.durability_mode = DurabilityMode::kRelaxed;
+        (void)catalog->Create("world", Config(config.data_dir).geometry, options);
+        (void)clock.Advance();
+        (void)WriteWorld(*catalog, 0, kBefore);
+        (void)clock.Advance();
+        (void)ArchivePass(*catalog);
+        (void)clock.Advance();
+        (void)catalog->BackupTo(root / "older", {});
+        before = clock.Advance();
+        (void)clock.Advance();
+        if (relaxed) {
+            TableOptionsUpdate update;
+            update.durability_mode = DurabilityMode::kFsyncWal;
+            catalog->SetOptions("world", update);
+        }
+        assert(!Marked(*catalog) && catalog->EnableFeature("shared_durability_log") && Marked(*catalog));
+        (void)WriteWorld(*catalog, 0, kAfter);
+        (void)WriteWorld(*catalog, 4, kBefore);
+        (void)clock.Advance();
+        (void)catalog->BackupTo(root / "newer", {});
+        (void)clock.Advance();
+        (void)WriteWorld(*catalog, 4, kAfter);
+        time = archive_clock_ms.load();
+        (void)clock.Advance();
+        (void)WriteWorld(*catalog, 8, kBefore);
+        (void)clock.Advance();
+        last = ArchivePass(*catalog);
+    }
+    ExpectHealthyArchive(root);
+    assert(RestoreArchiveTime(root / "older", root / "before", archive, before).size() == 1U);
+    CheckRestoredWorld(root / "before", {{0, kBefore}, {4, kAbsent}}, /*marked=*/false);
+    for (const auto* backup : {"older", "newer"}) {
+        const auto target = root / (std::string(backup) + "-time");
+        assert(RestoreArchiveTime(root / backup, target, archive, time).size() == 1U);
+        CheckRestoredWorld(target, {{0, kAfter}, {4, kAfter}, {8, kAbsent}});
+        const auto sealed = root / (std::string(backup) + "-seal");
+        assert(RestoreArchiveSeal(root / backup, sealed, archive, last).empty());
+        CheckRestoredWorld(sealed, {{0, kAfter}, {4, kAfter}, {8, kBefore}});
+    }
+}
+
+void TestConversionEndsArchiveChain() {
+    test::ScopedTempDir dir("chunkdb-shared-log-archive-conversion");
+    const auto root = std::filesystem::canonical(dir.path());
+    const auto config = ArchivedCatalogConfig(root);
+    const auto chain = config.data_dir / kWalArchiveStagingName / kWalArchiveChainName;
+    {
+        const auto catalog = OpenArchivedCatalog(config);
+        (void)catalog->Create("world", Config(config.data_dir).geometry, catalog->default_options());
+        (void)WriteWorld(*catalog, 0, kBefore);
+        (void)ArchivePass(*catalog);
+    }
+    assert(std::filesystem::exists(chain));
+    // No archive gets the segments that the conversion seals.
+    (void)PrintReplicationGenesis(config.data_dir, true);
+    assert(!std::filesystem::exists(chain.parent_path()));
+    const auto catalog = OpenArchivedCatalog(config);
+    assert(!Marked(*catalog));
+    CheckWorld(*catalog, {{0, kBefore}});
+    (void)WriteWorld(*catalog, 0, kAfter);
+    (void)ArchivePass(*catalog);
+    // The archive still has the marked segments of the first chain.
+    ExpectHealthyArchive(root);
+}
+
+// The conversion writes the segments of a slot again under the names that the
+// old archive has with other bytes.
+void TestConversionOfRetainedSegmentsNeedsNewArchive() {
+    test::ScopedTempDir dir("chunkdb-shared-log-archive-conversion-slot");
+    const auto root = std::filesystem::canonical(dir.path());
+    auto config = ArchivedCatalogConfig(root);
+    const auto feed = config.data_dir / "tables/world" / kFeedArchiveDirName;
+    const auto segments = [&feed] {
+        std::map<std::string, std::vector<std::uint8_t>> files;
+        for (const auto& entry : std::filesystem::directory_iterator(feed))
+            if (entry.path().extension() == ".wal") files.emplace(entry.path().filename().string(), LoadFile(entry.path()));
+        return files;
+    };
+    std::map<std::string, std::vector<std::uint8_t>> marked;
+    {
+        const auto catalog = OpenArchivedCatalog(config);
+        const auto table = catalog->Create("world", Config(config.data_dir).geometry, catalog->default_options());
+        (void)table->CreateFeedSlot("behind");
+        for (const auto bits : {kBefore, kAfter}) {
+            (void)WriteWorld(*catalog, 0, bits);
+            (void)ArchivePass(*catalog);
+        }
+        marked = segments();
+        assert(marked.size() == 2U);
+    }
+    (void)PrintReplicationGenesis(config.data_dir, true);
+    const auto native = segments();
+    assert(native.size() == marked.size());
+    for (const auto& [name, bytes] : marked) assert(native.contains(name) && native.at(name) != bytes);
+    {
+        const auto catalog = OpenArchivedCatalog(config);
+        Refuses([&] { catalog->RunArchivePass(); }, "start once without archiving, then archive into a new directory");
+        const auto status = catalog->ArchiveStatus();
+        assert(status && status->error && status->last_seal_ms == 0U);
+    }
+    // The refused chain changed nothing that the old one lists.
+    ExpectHealthyArchive(root);
+    {
+        auto plain = config;
+        plain.wal_archive = {};
+        const TableCatalog ended(plain);
+    }
+    config.wal_archive.directory = root / "next" / "archive";
+    {
+        const auto catalog = OpenArchivedCatalog(config);
+        (void)ArchivePass(*catalog);
+        (void)WriteWorld(*catalog, 4, kBefore);
+        (void)ArchivePass(*catalog);
+        CheckWorld(*catalog, {{0, kAfter}, {4, kBefore}});
+    }
+    ExpectHealthyArchive(root / "next");
+}
+
+// A pass that failed before its seal leaves marked segments with a manifest
+// that no table position names after the table is gone.
+void TestArchiveOfDroppedTableAfterActivation() {
+    test::ScopedTempDir dir("chunkdb-shared-log-archive-dropped");
+    const auto root = std::filesystem::canonical(dir.path());
+    const auto archive = root / "archive", away = root / "away";
+    auto config = ArchivedCatalogConfig(root);
+    config.shared_durability_log_for_new_tables = false;
+    const auto catalog = OpenArchivedCatalog(config);
+    const auto files = archive /
+        WalArchiveTableDirName(catalog->Create("world", Config(config.data_dir).geometry, catalog->default_options())->store_id());
+    const auto count = [&files](std::string_view extension) {
+        std::size_t found = 0U;
+        for (const auto& entry : std::filesystem::directory_iterator(files))
+            if (entry.path().extension() == extension) ++found;
+        return found;
+    };
+    (void)WriteWorld(*catalog, 0, kBefore);
+    (void)ArchivePass(*catalog);
+    assert(!Marked(*catalog) && count(".manifest") == 1U && count(".wal") == 1U);
+    std::filesystem::rename(archive, away);
+    assert(catalog->EnableFeature("shared_durability_log") && Marked(*catalog));
+    (void)WriteWorld(*catalog, 0, kAfter);
+    bool failed = false;
+    try { catalog->RunArchivePass(); }
+    catch (const std::exception&) { failed = true; }
+    assert(failed && !std::filesystem::exists(archive));
+    catalog->Drop("world");
+    std::filesystem::rename(away, archive);
+    catalog->RunArchivePass();
+    assert(!catalog->ArchiveStatus()->error && count(".manifest") == 2U && count(".wal") == 2U);
+    ExpectHealthyArchive(root);
 }
 
 void TestForegroundEviction() {
@@ -1017,7 +1329,28 @@ struct ReclamationProducerWait final : FeedTestHook {
     std::promise<void> entered;
 };
 
+// The child writes on both sides of a seal and stops, or it stops inside the
+// checkpoint of a pass. The archive then gets every acknowledged write.
+int ArchiveCrashChild(const std::filesystem::path& root, std::string_view point) {
+    const auto catalog = OpenArchivedCatalog(ArchivedCatalogConfig(root));
+    (void)catalog->Create("world", Config(root).geometry, catalog->default_options());
+    (void)WriteWorld(*catalog, 0, kBefore);
+    (void)ArchivePass(*catalog);
+    (void)catalog->BackupTo(root / "backup", {});
+    (void)WriteWorld(*catalog, 0, kAfter);
+    (void)ArchivePass(*catalog);
+    (void)WriteWorld(*catalog, 0, kBefore);
+    (void)WriteWorld(*catalog, 4, kAfter);
+    if (point == "acknowledged") ExitAbruptly(86);
+    const auto name = "CHUNKDB_FAILPOINT_CRASH_FEED_" + std::string(point) + "_ONCE";
+    const txn_test::ScopedEnv armed(name.c_str(), "1");
+    catalog->RunArchivePass();
+    return 3;
+}
+
 int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
+    if (constexpr std::string_view archive = "archive-"; scenario.starts_with(archive))
+        return ArchiveCrashChild(table, scenario.substr(archive.size()));
     if (scenario.starts_with("CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_")) {
         SmallSegments small(kPaddedSegmentTarget);
         const std::string point(scenario);
@@ -1915,6 +2248,27 @@ void TestCatalogCrash(const std::string& executable) {
     assert(recovered.Require("world")->Acquire()->store().GetBlockBits(0, 0) == kBefore);
 }
 
+void TestArchiveCrash(const std::string& executable, std::string_view point) {
+    test::ScopedTempDir dir("chunkdb-shared-log-archive-crash");
+    const auto root = std::filesystem::canonical(dir.path());
+    assert(RunCrashChild(executable, root, "archive-" + std::string(point)) == 86);
+    if (point == "acknowledged") {
+        // Only the log was synced since the last seal.
+        const auto world = Config(root / "source" / "tables" / "world");
+        for (const auto x : {0, 4}) assert(std::filesystem::remove(Wal(world, x)));
+    }
+    const WorldBlocks written{{0, kBefore}, {4, kAfter}};
+    std::uint64_t seal = 0U;
+    {
+        const auto catalog = OpenArchivedCatalog(ArchivedCatalogConfig(root));
+        CheckWorld(*catalog, written);
+        seal = ArchivePass(*catalog);
+    }
+    ExpectHealthyArchive(root);
+    assert(RestoreArchiveSeal(root / "backup", root / "restored", root / "archive", seal).empty());
+    CheckRestoredWorld(root / "restored", written);
+}
+
 void TestNativeConversionCrash(const std::string& executable, std::string_view point, bool decided, bool native) {
     test::ScopedTempDir dir("chunkdb-shared-log-native-conversion");
     SmallSegments small(kPaddedSegmentTarget);
@@ -2231,6 +2585,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         for (const auto scenario : {"synced", "torn", "coverage"}) TestCrash(argv[0], scenario);
         TestCatalogCrash(argv[0]);
+        for (const auto* point : {"acknowledged", "AFTER_WAL_FLUSH", "AFTER_IMAGE_PUBLISH", "AFTER_WAL_RENAME"})
+            TestArchiveCrash(argv[0], point);
         TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_CHECKPOINT_ONCE", false, false);
         TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_DECISION_ONCE", true, false);
         TestNativeConversionCrash(argv[0], "CHUNKDB_FAILPOINT_CRASH_NATIVE_CONVERSION_AFTER_MANIFEST_RENAME_ONCE", true, true);
@@ -2279,6 +2635,11 @@ int main(int argc, char** argv) {
             TestQueuedGroups(outcome);
         TestAdmission();
         TestCatalogBackupAndRestore();
+        TestArchiveOfMarkedTable();
+        for (const bool relaxed : {false, true}) TestArchiveAcrossActivation(relaxed);
+        TestConversionEndsArchiveChain();
+        TestConversionOfRetainedSegmentsNeedsNewArchive();
+        TestArchiveOfDroppedTableAfterActivation();
         TestReadOnlyOpenDuringWriterStart();
         TestCatalogRotationRetry();
         TestCatalogDiskPressureRetiresSmallSegment();

@@ -516,6 +516,11 @@ class Table : public std::enable_shared_from_this<Table> {
     // The thread that applies a replication log writes to a paused table too,
     // unless `application` holds it back. A copy stops that thread itself.
     [[nodiscard]] AdmissionPause PauseAdmission(std::stop_token cancelled, bool application = false);
+    // A pause of the archiver, which holds a lease itself. Empty when another
+    // operation has the table or when the other leases last until `deadline`.
+    // An archiving directory has no replication log that could still apply.
+    [[nodiscard]] std::optional<AdmissionPause> TryPauseAdmission(
+        std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);
     [[nodiscard]] std::optional<Lease> TryAcquireForTransaction();
     [[nodiscard]] std::optional<Lease> AcquireUntil(
         std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);

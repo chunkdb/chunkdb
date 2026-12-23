@@ -72,6 +72,10 @@ constexpr std::size_t kSessionFingerprintBytes = kDestinationPrefix.size() + 1U 
 constexpr std::size_t kUntaggedSessionBytes = StoreId{}.size() + kSessionFingerprintBytes + 8U;
 constexpr std::size_t kSessionBytes = kUntaggedSessionBytes + kSessionTag.size();
 constexpr std::string_view kRetentionName = "retention";
+// A table without a time bound for this many passes is paused for its next
+// one. All tables of a pass share the limit, also for a commit over several.
+constexpr std::uint32_t kPassesBeforePause = 3U;
+constexpr std::chrono::milliseconds kTimePauseLimit{50};
 constexpr std::uint64_t kTimeFloorRecordBytes = 16U;
 constexpr std::uint64_t kMaxSealBytes = std::uint64_t{1} << 30U;
 // A record names at most this many tables and files per table.
@@ -960,7 +964,8 @@ WalArchiver::WalArchiver(TableCatalog& catalog, WalArchiveConfig config)
       directory_id_(ReadDataDirManifest(catalog.config_.data_dir).value().data_dir_id),
       staging_(CanonicalBackupPath(catalog.config_.data_dir) / kWalArchiveStagingName),
       persisted_time_floor_ms_(catalog.archive_time_floor_ms_.load(std::memory_order_acquire)),
-      time_enabled_(persisted_time_floor_ms_ != 0U) {
+      time_enabled_(persisted_time_floor_ms_ != 0U),
+      time_pause_limit_(kTimePauseLimit) {
     RequireWalArchiveOutside(config_, catalog.config_.data_dir);
     std::lock_guard lock(status_mutex_);
     status_.mode = config_.directory.empty() ? "command" : "dir";
@@ -1142,8 +1147,22 @@ void WalArchiver::Pass(std::stop_token cancel) {
     }
     catch (const std::exception&) { pending_failure = std::current_exception(); }
     if (cancel.stop_requested()) throw std::runtime_error("WAL archive pass stopped");
-    std::optional<std::string> failure;
+    // The tables of a pass share one pause limit, so the table that waits
+    // longest for a time bound goes first. All others keep their order.
+    std::map<StoreId, std::uint32_t> waiting;
+    std::vector<std::pair<std::uint32_t, CatalogCapture::TableCapture*>> order;
     for (auto& table : capture.tables) {
+        const auto found = passes_without_time_.find(table.entry.epoch);
+        const auto passes = found == passes_without_time_.end() ? 0U : found->second;
+        if (passes != 0U) waiting.emplace(table.entry.epoch, passes);
+        order.emplace_back(passes < kPassesBeforePause ? 0U : passes, &table);
+    }
+    passes_without_time_ = std::move(waiting);
+    std::stable_sort(order.begin(), order.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+    time_pause_left_ = time_pause_limit_;
+    std::optional<std::string> failure;
+    for (const auto& item : order) {
+        auto& table = *item.second;
         if (!table.manifest_error) {
             try { StageTable(table); }
             catch (const std::exception& error) { table.manifest_error = error.what(); }
@@ -1160,7 +1179,15 @@ void WalArchiver::Pass(std::stop_token cancel) {
     last_attempt_ms_ = captured;
     // Everything staged, of these tables and of tables gone since.
     std::map<StoreId, WalArchiveTableEntry> entries;
-    ShipStaged(entries, capture);
+    try {
+        ShipStaged(entries, capture);
+    } catch (const ArchiveConflictError& error) {
+        // A conversion to native WAL writes the segments that a slot retains
+        // again under their old names. The archive of the ended chain keeps
+        // the old bytes, so a new chain can never use the same archive.
+        throw std::runtime_error(std::string(error.what()) +
+            "; start once without archiving, then archive into a new directory");
+    }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_SHIP_ONCE");
     WalArchiveRecord record{directory_id_, captured, predecessor_ms_, capture.users, capture.ledger, {}};
     record.chain = chain_id_;
@@ -1390,8 +1417,40 @@ std::optional<ChunkStore::ArchiveSeal> WalArchiver::TrySampleTimeCut(Table& tabl
     return std::nullopt;
 #else
     // APPLY retains the primary's clock. It cannot promise a local bound.
-    if (!time_enabled_ || store.follower() || table.active_leases_.load(std::memory_order_seq_cst) != 1U)
+    if (!time_enabled_ || store.follower()) return std::nullopt;
+    const auto epoch = table.store_id();
+    if (auto seal = SampleTimeCut(table, store, /*paused=*/false)) {
+        passes_without_time_.erase(epoch);
+        return seal;
+    }
+    auto& passes = passes_without_time_[epoch];
+    if (passes < kPassesBeforePause || time_pause_left_ <= std::chrono::steady_clock::duration::zero()) {
+        ++passes;
         return std::nullopt;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    std::optional<ChunkStore::ArchiveSeal> seal;
+    if (const auto pause = table.TryPauseAdmission(started + time_pause_left_, command_stop_))
+        seal = SampleTimeCut(table, store, /*paused=*/true);
+    const auto spent = std::chrono::steady_clock::now() - started;
+    time_pause_left_ -= std::min(time_pause_left_, spent);
+    if (seal) {
+        passes_without_time_.erase(epoch);
+    } else if (spent >= time_pause_limit_) {
+        // The whole limit was not enough. Another table gets the next one,
+        // and writers get some passes without a pause.
+        passes = 0U;
+    } else {
+        ++passes;
+    }
+    return seal;
+#endif
+}
+
+std::optional<ChunkStore::ArchiveSeal> WalArchiver::SampleTimeCut(Table& table, ChunkStore& store, bool paused) {
+    // During a pause this lease is the only one. The count can still rise for
+    // a moment, because a new caller counts itself before it sees the pause.
+    if (!paused && table.active_leases_.load(std::memory_order_seq_cst) != 1U) return std::nullopt;
     const auto floor = std::max(UnixMillisNow(), catalog_.archive_time_floor_ms_.load(std::memory_order_relaxed));
     auto last = store.last_commit_time_ms_.load(std::memory_order_relaxed);
     while (!store.last_commit_time_ms_.compare_exchange_weak(last, std::max(last, floor), std::memory_order_relaxed)) {}
@@ -1400,10 +1459,10 @@ std::optional<ChunkStore::ArchiveSeal> WalArchiver::TrySampleTimeCut(Table& tabl
     // Later Acquire and TryAcquire calls see it through the release
     // sequence. An earlier write has either released its lease (and taken
     // its revision before the sample below), or prevents certification.
-    if (table.active_leases_.fetch_add(0U, std::memory_order_seq_cst) != 1U) return std::nullopt;
+    // The end of a pause publishes the advance in the same way.
+    if (table.active_leases_.fetch_add(0U, std::memory_order_seq_cst) != 1U && !paused) return std::nullopt;
     catalog_.archive_time_floor_ms_.store(bound, std::memory_order_release);
     return ChunkStore::ArchiveSeal{store.version_clock_.load(std::memory_order_seq_cst) - 1U, bound};
-#endif
 }
 
 void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {

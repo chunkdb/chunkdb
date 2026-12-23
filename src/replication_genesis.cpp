@@ -24,6 +24,7 @@
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
 #include "txn_history.hpp"
+#include "wal_archive.hpp"
 #include "wal_replay.hpp"
 
 namespace chunkdb {
@@ -326,6 +327,9 @@ void ReplicationGenesis::ConvertSharedLogs(const std::filesystem::path& root, co
         if (manifest->schema.pending) BadCut("finish pending table schema recovery before conversion", path);
         (void)CleanupAtomicTmpArtifacts(pending, /*exclusively_owned=*/true);
         if (!decision) {
+            // The checkpoints below seal segments that no archive gets, and
+            // the others are written again. So an archive chain ends here.
+            RemoveWalArchiveStaging(root, /*sync_if_missing=*/true);
             const auto options = DecodeTableOptions(manifest->options);
             {
                 StoreConfig config;
