@@ -215,6 +215,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/managed_commit.cpp
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
+    src/replication_members.cpp
     src/replication_snapshot.cpp
     src/replication_tree.cpp
     src/replication_transfer.cpp
@@ -897,6 +898,11 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_election COMMAND chunkdb_replication_election_test)
     chunkdb_add_crash_test(replication_election_crash chunkdb_replication_election_test --crash)
     set_tests_properties(replication_election replication_election_crash PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_replication_members_test tests/replication_members_tests.cpp)
+    target_link_libraries(chunkdb_replication_members_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_members_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_members COMMAND chunkdb_replication_members_test)
 
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
@@ -1647,6 +1653,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_feature_activation_records_test
         chunkdb_replication_group_test
         chunkdb_replication_election_test
+        chunkdb_replication_members_test
         chunkdb_replication_writes_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
@@ -1804,6 +1811,7 @@ if(CHUNKDB_BUILD_TESTS)
         feature_activation_records
         replication_group
         replication_election
+        replication_members
         replication_writes
         migrations_engine
         feed_slot_records

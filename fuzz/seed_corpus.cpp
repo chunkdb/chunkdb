@@ -9,6 +9,7 @@
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
 #include "populated_index_format.hpp"
+#include "replication_members.hpp"
 #include "secondary_index.hpp"
 #include "store_manifest.hpp"
 #include "txn_intent_format.hpp"
@@ -437,6 +438,38 @@ void ReplicationSeeds() {
     Fixture("replication", "rows-3d", Text(">9\r\n" + head + "_\r\n:1\r\n*1\r\n*6\r\n:0\r\n:0\r\n:0\r\n:5\r\n" + Bulk("rows") +
         "*2\r\n*1\r\n*4\r\n:1\r\n:2\r\n:3\r\n*1\r\n" + Bulk("7") + "_\r\n_\r\n_\r\n"));
     Fixture("replication", "progress", Text(">3\r\n" + Bulk("progress") + epoch + ":9\r\n"));
+
+    using namespace chunkdb;
+    // A member record as JOIN sends it, and election records of a group in
+    // which a new member takes the vote of a lost one.
+    const auto member = [](const StoreId& identity, std::string name, bool voter) {
+        return MemberRecord{.identity = identity, .voter = voter, .admitted = 1U, .name = name,
+            .endpoint = "chunks://" + name + ".example:4242"};
+    };
+    auto joining = member(fuzz::kId, "chunkdb-0", false);
+    joining.admitted = 0U;
+    joining.wants_vote = true;
+    joining.extensions = {{.type = 9U, .bytes = {1U, 2U}}};
+    Fixture("replication", "member", EncodeMemberRecord(joining));
+    using Kind = MembersEntry::Kind;
+    MembersEntry record{.kind = Kind::kTermStart, .users = Digest(1U), .catalog = Digest(2U),
+        .members = {.index = 1U, .members = {member(fuzz::kId, "chunkdb-0", true), member(fuzz::kOtherId, "chunkdb-1", true)}}};
+    Fixture("replication", "members-term-start", EncodeMembersEntry(record));
+    auto replacement = member(StoreId{8U}, "chunkdb-1", false);
+    replacement.admitted = 7U;
+    replacement.wants_vote = true;
+    replacement.replaces = fuzz::kOtherId;
+    record.kind = Kind::kLearners;
+    record.members.index = 7U;
+    record.members.members.insert(record.members.members.begin() + 1, replacement);
+    Fixture("replication", "members-learners", EncodeMembersEntry(record));
+    record.kind = Kind::kJoint;
+    record.members.index = 8U;
+    record.members.members[0].incoming = record.members.members[1].incoming = true;
+    Fixture("replication", "members-joint", EncodeMembersEntry(record));
+    record.kind = Kind::kFinal;
+    record.members = record.members.Final(9U);
+    Fixture("replication", "members-final", EncodeMembersEntry(record));
 }
 
 void MoreSeeds() {
