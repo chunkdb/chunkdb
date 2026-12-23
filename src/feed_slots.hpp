@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <map>
 #include <optional>
@@ -15,6 +16,7 @@
 
 namespace chunkdb {
 class ChangeFeed;
+class FeedSlots;
 struct FeedSlotStatus;
 struct FeedSlotTestHook {
     enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
@@ -44,6 +46,9 @@ struct FeedSlotTestAccess {
     static void Filter(FeedArchiveReader& reader, const FeedSlotFilters& filters);
     static void Retain(Table& table);
     static void SetHook(Table& table, FeedSlotTestHook* hook);
+    // For a store opened without a table. The caller stops the worker first.
+    static void SetHook(ChunkStore& store, FeedSlotTestHook* hook);
+    static FeedSlots& Slots(ChunkStore& store);
     static void StageAck(Table& table, std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
     static bool StageAndFlushAck(Table& table, std::string_view name, FeedPosition position,
         const std::vector<std::uint16_t>& partitions);
@@ -82,6 +87,10 @@ struct FeedSlotStatus {
 // Store-owned state. The table stops its worker before pausing/replacing the
 // feed or the store. Lock order is chunk -> publish -> records; no operation
 // holding records takes a chunk or publish lock.
+//
+// A table that a replication group manages takes slot positions and losses
+// only from the log. Its frontier is its applied revision, because the log
+// keeps every applied frame, and nothing here syncs a WAL for it.
 class FeedSlots {
   public:
     // With `wal_archive`, every checkpoint archives its WAL and retention
@@ -122,6 +131,18 @@ class FeedSlots {
     enum class AckFlush { kIdle, kPublished, kDeferred };
     AckFlush FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
         bool defer_unpublished = false);
+    // What the leader of a group puts into its log: the acknowledged positions
+    // that the frontier covers, then the slots over their size limit once those
+    // positions apply. Acknowledgements stay pending until ApplyProgress brings
+    // their positions, so a caller that asks again before that gets them again.
+    [[nodiscard]] std::vector<FeedSlotDecision> DecideProgress() const;
+    // Applies decisions of the log to the records in memory. `applied` is the
+    // table's revision after every entry before this one. Throws without a
+    // change when a decision does not fit this table.
+    void ApplyProgress(std::uint64_t applied, const std::vector<FeedSlotDecision>& decisions);
+    // Makes the table's WAL durable, and then the positions that were applied
+    // before the call. Removes the archive that they released.
+    void MakeProgressDurable();
     [[nodiscard]] std::vector<FeedSlot> List(bool include_lost = false, std::string_view prefix = {},
         const std::function<void(std::size_t)>& reserve = {}) const;
     [[nodiscard]] FeedSlot Get(std::string_view name) const;
@@ -153,6 +174,18 @@ class FeedSlots {
     [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
     void StageAckLocked(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     bool Persist(FeedSlotRecords next, bool rebuild_index = false, bool defer_unpublished = false);
+    // The file part of Persist. False when the write was deferred.
+    bool WriteRecords(const FeedSlotRecords& next, bool defer_unpublished);
+    // The file holds `written` with the first `progress` applications.
+    void RecordsWritten(const FeedSlotRecords& written, std::uint64_t progress) noexcept;
+    void RequireLocalPositions() const;
+    [[nodiscard]] std::vector<FeedSlotDecision> DecideAcks() const;
+    // Drops acknowledgements that the records cover or cannot take any more.
+    void SettleAcks();
+    // Live slots of `records` that retain more than max_bytes_. Also under the
+    // publish lock.
+    [[nodiscard]] std::vector<std::string> SlotsOverLimit(const FeedSlotRecords& records) const;
+    void AdvanceFrontier(std::uint64_t applied);
     void Run();
     void Sync(std::uint64_t completed, bool periodic);
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing, bool periodic);
@@ -161,6 +194,8 @@ class FeedSlots {
     [[nodiscard]] std::vector<std::uint64_t> RetainedBytes(const std::vector<std::uint64_t>& positions) const;
     ChunkStore& store_;
     const std::size_t max_bytes_;
+    // The replication log decides positions and losses.
+    const bool managed_;
     const bool skip_periodic_flush_;
     bool fast_frontier_;
     std::chrono::milliseconds interval_;
@@ -173,6 +208,13 @@ class FeedSlots {
     // Indices into records_.slots in name order. Record rewrites preserve
     // vector order except for CREATE and DROP, which publish a new index.
     std::vector<std::size_t> slot_index_{};
+    // The lowest live position in the file, or the maximum. Retention goes by
+    // it, because a restart continues from the file. Under mutex_.
+    std::uint64_t durable_floor_ = std::numeric_limits<std::uint64_t>::max();
+    // Applications of decisions that changed records_, and how many of them the
+    // file has. Under mutex_.
+    std::uint64_t progress_applied_ = 0U;
+    std::uint64_t progress_written_ = 0U;
     FeedWalPrefixIndex prefix_index_;
     std::shared_ptr<FeedSlotAckState> acknowledgements_ = std::make_shared<FeedSlotAckState>();
     std::shared_ptr<std::atomic<std::size_t>> readers_;

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/feed_slots.hpp"
@@ -54,6 +56,24 @@ struct FeedSlotRecords {
     // Every slot record carries its partition count; requires slot_partitions.
     bool partition_format = false;
 };
+
+// A new position or the loss of one slot. A server on its own decides both
+// for itself. In a replication group the leader does, and every member applies
+// them from the log.
+struct FeedSlotDecision {
+    std::string name;
+    // Without one: every partition, or a slot without partitions.
+    std::optional<std::uint16_t> partition{};
+    std::uint64_t position = 0U;
+    // The slot kept more than its size limit; `position` has no meaning then.
+    bool lost = false;
+    friend bool operator==(const FeedSlotDecision&, const FeedSlotDecision&) = default;
+};
+// Applies the decisions in order and returns whether a record changed. One for
+// a slot that is gone or lost changes nothing, and a position never goes back.
+// Throws std::runtime_error, possibly after some of them, when a position is
+// above the watermark or names a partition that the slot does not have.
+bool ApplyFeedSlotDecisions(FeedSlotRecords& records, const std::vector<FeedSlotDecision>& decisions);
 
 void RequireValidFeedSlotName(std::string_view name);
 // Throws std::out_of_range when adding `slot` would exceed 1024 slots or
