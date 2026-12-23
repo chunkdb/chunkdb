@@ -249,24 +249,6 @@ const DirectoryLogSnapshot& ReplicationDirectoryLog::snapshot() const {
     return snapshot_;
 }
 
-ReplicationLogFetchView ReplicationDirectoryLog::TakeFetchView() && {
-    RequireUsable();
-    if (segments_) InvalidLog("a segmented log is served by the elected leader");
-    if (!confirmed_ || applied_ != committed_) InvalidLog("fetch requires a confirmed, applied log");
-    const auto base = snapshot_.entry.position;
-    const auto count = static_cast<std::ptrdiff_t>(committed_ - base.index);
-    ReplicationLogFetchView view{.base = base, .entries = std::vector<DirectoryLogEntry>(
-        std::make_move_iterator(entries_.begin()), std::make_move_iterator(entries_.begin() + count))};
-    view.prefixes.reserve(view.entries.size() + 1U);
-    view.prefixes.push_back(base.index == 0U ? crypto::Sha256Digest{}
-        : ExtendDirectoryLogPrefix(snapshot_.preceding_prefix, snapshot_.entry));
-    for (const auto& entry : view.entries)
-        view.prefixes.push_back(ExtendDirectoryLogPrefix(view.prefixes.back(), entry));
-    if (view.prefixes.back() != applied_prefix_) InvalidLog("fetch prefix differs from the applied proof");
-    view.snapshot = std::move(snapshot_);
-    return view;
-}
-
 void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const ReplicationMembership& membership,
     const crypto::Sha256Digest& inventory, const DirectoryLogSnapshot* received) const {
     RequireUsable();

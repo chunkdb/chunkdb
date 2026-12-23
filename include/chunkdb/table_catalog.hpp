@@ -41,15 +41,10 @@ struct DefinitionEntry;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
 struct ReplicationWriteOptions;
-class ReplicationDirectoryLog;
-struct ReplicationMembership;
-struct ReplicationTransfer;
 struct ReplicationTree;
 struct ElectionDirectory;
 struct ReceivedSnapshot;
 class ReplicationGenesis;
-using ReplicationFetch = std::function<ReplicationTransfer(
-    const ReplicationMembership&, const ReplicationDirectoryLog&)>;
 struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
@@ -179,9 +174,7 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
-    // Fetches a checked committed cut under exclusive startup admission.
-    ReplicationFetch replication_transfer{};
-    // Excludes `replication_transfer`. The election owns the directory log.
+    // The election owns the directory log.
     std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
     // Switches a managed directory to synchronous writes for good, and holds
     // their limits afterwards. Requires elections.
@@ -782,12 +775,10 @@ class TableCatalog {
     // Local role summary for HELLO, without inspecting individual stores.
     [[nodiscard]] std::string_view ReplicationRole() const;
     [[nodiscard]] const ReplicationGroup* replication_group() const noexcept { return replication_group_.get(); }
-    // Fetch and stage while statements keep reading the old cut, then publish
-    // under exclusive admission. A failure before that leaves the member
-    // serving. A later one fences statements until a restart recovers the cut.
-    void CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users);
-    // The same two phases for a complete directory from the elected leader,
-    // while this member takes part in the election.
+    // Fetch and stage a complete directory from the elected leader while
+    // statements keep reading the old cut, then publish it under exclusive
+    // admission. A failure before that leaves the member serving. A later one
+    // fences statements until a restart recovers the cut.
     void InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
         const std::function<void(const ReplicationTree&, const std::map<std::string, StoreId, std::less<>>&)>& stage,
         UserRegistry& users);

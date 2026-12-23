@@ -43,19 +43,6 @@ struct DirectoryLogSnapshot {
     std::optional<crypto::Sha256Digest> covered{};
 };
 
-struct ReplicationLogFetchView {
-    DirectoryLogPosition base{};
-    // Contiguous committed entries strictly after the base.
-    std::vector<DirectoryLogEntry> entries{};
-    // Begins with the base (the zero digest for genesis), then one per entry.
-    std::vector<crypto::Sha256Digest> prefixes{};
-    DirectoryLogSnapshot snapshot{};
-
-    [[nodiscard]] DirectoryLogPosition committed() const noexcept {
-        return entries.empty() ? base : entries.back().position;
-    }
-};
-
 // One owner under the exclusive directory lock serializes mutations. The
 // caller authenticates the leader and verifies its term before calling Append.
 // A read-only instance may also be opened by offline verification.
@@ -78,10 +65,6 @@ class ReplicationDirectoryLog {
     // Entries strictly after snapshot().entry.position, starting at its index + 1.
     [[nodiscard]] std::span<const DirectoryLogEntry> entries() const;
     [[nodiscard]] const crypto::Sha256Digest& inventory_digest() const;
-
-    // Consumes the startup log after replay and any compaction. Only the
-    // base position and retained committed payloads belong in the fetch view.
-    [[nodiscard]] ReplicationLogFetchView TakeFetchView() &&;
 
     // Prepare the receiver's log and applied proof in a private directory.
     // A received snapshot supersedes only history below its boundary. Local

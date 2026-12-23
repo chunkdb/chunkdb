@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstdlib>
 #include <limits>
 #include <set>
 #include <shared_mutex>
@@ -39,7 +38,6 @@
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
 #include "replication_log_segments.hpp"
-#include "replication_transfer.hpp"
 #include "replication_tree.hpp"
 #include "replication_writes.hpp"
 #include "shared_file_input.hpp"
@@ -54,13 +52,6 @@ namespace {
 constexpr std::size_t kMaxMembershipBytes = 32768U;
 constexpr std::size_t kMaxVoters = 64U;
 constexpr std::array<std::uint8_t, 4> kDecisionMagic{'C', 'K', 'R', 'G'};
-
-#ifdef CHUNKDB_FAILPOINTS
-bool FetchFailpointEnabled(const char* name) {
-    const auto* value = std::getenv(name);
-    return value != nullptr && value[0] != '\0';
-}
-#endif
 
 [[noreturn]] void Bad(std::string_view reason) {
     throw std::invalid_argument("replication group: " + std::string(reason));
@@ -472,18 +463,9 @@ void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManife
     expected = std::move(*live);
 }
 
-void RequirePinnedCatchUp(const DataDirManifest& manifest, const ReplicationDirectoryLog& log) {
-    // The committed-end term describes the suffix. Election authority belongs to the sender.
-    const auto& state = manifest.replication_term_vote;
-    if (state && (state->participating || !state->voted_for.empty() || state->term > log.last().term))
-        Bad("catch-up now requires an authenticated current leader");
-}
-
 AdmittedReplicationMembership AdmitReplicationMembership(
     const std::filesystem::path& root, DataDirManifest& manifest,
-    const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending,
-    const std::function<ReplicationTransfer(
-        const ReplicationMembership&, const ReplicationDirectoryLog&)>& startup_fetch) {
+    const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending) {
     RequireSettledCut(root);
     const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
     if (!active) Bad("bootstrap requires completed feature activation");
@@ -491,14 +473,10 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     if (requested && ((published && published != requested) || (pending && pending != requested)))
         Bad("startup membership differs from the recorded bootstrap");
     auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
-    if (startup_fetch && log) RequirePinnedCatchUp(manifest, *log);
     if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
         Bad("apply decision requires a committed directory log");
     const auto selected = published ? published : pending ? pending : requested;
-    if (!selected) {
-        if (startup_fetch) Bad("catch-up requires bootstrapped membership");
-        return {};
-    }
+    if (!selected) return {};
 
     // Both exclusive locks are held. Reclaim interrupted log and manifest
     // replacements before publication needs space for a new temporary, even
@@ -556,27 +534,12 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
     CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
     // Only a member that can still receive tables keeps staged files.
-    const bool receives = startup_fetch ||
-        (manifest.replication_term_vote && manifest.replication_term_vote->participating);
+    const bool receives = manifest.replication_term_vote && manifest.replication_term_vote->participating;
     PruneManagedTables(root, *log, std::nullopt, receives);
     if (!receives) DiscardUnfinishedReplicationTree(root);
-    const bool distinct = HasDistinctReplicationEndpoints(*selected);
-    if (startup_fetch) {
-        if (!distinct) Bad("catch-up requires distinct peer endpoints");
-        // The bootstrap path constructs a log with append disabled. Admitting
-        // its persisted state here also checks that the bootstrap guard is gone.
-        if (pending || upgrade) {
-            log = ReplicationDirectoryLog::Read(root, manifest, std::nullopt);
-            if (!log) Bad("catch-up requires the published local log");
-            log->Confirm();
-        }
-        auto batch = startup_fetch(*selected, *log);
-        if (batch.snapshot || !batch.entries.empty())
-            inventory = ApplyReplicationTransfer(root, manifest, *log, batch);
-    }
-    // Legacy logs and pinned imports can carry terms written before a local
-    // term record existed. Adopt that floor and preserve a vote in the same
-    // or a higher term across restart.
+    // Legacy logs can carry terms written before a local term record existed.
+    // Adopt that floor and preserve a vote in the same or a higher term across
+    // restart.
     const auto log_term = log->last().term;
     if (manifest.replication_term_vote && manifest.replication_term_vote->participating &&
             manifest.replication_term_vote->term < log_term)
@@ -596,8 +559,7 @@ AdmittedReplicationMembership AdmitReplicationMembership(
         SyncFilePath(DataDirManifestPath(root));
         SyncDirectoryPath(root);
     }
-    return {.inventory = std::move(inventory), .fetch_view = distinct
-        ? std::make_shared<const ReplicationLogFetchView>(std::move(*log).TakeFetchView()) : nullptr};
+    return {.inventory = std::move(inventory), .committed = log->applied_position()};
 }
 
 std::string ReplicationRosterDigest(const ReplicationMembership& membership) {
@@ -607,24 +569,9 @@ std::string ReplicationRosterDigest(const ReplicationMembership& membership) {
 }
 
 ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
-    std::shared_ptr<const ReplicationLogFetchView> view, std::optional<std::uint64_t> current_term)
+    std::optional<DirectoryLogPosition> cut, std::optional<std::uint64_t> current_term)
     : membership(std::move(value)), roster_digest(membership ? ReplicationRosterDigest(*membership) : std::string{}),
-      fetch_view(std::move(view)), term(current_term), live_(membership ? membership->voters.size() : 0U) {
-#ifdef CHUNKDB_FAILPOINTS
-    if (fetch_view) {
-        // Capture the switches before the group can serve concurrent fetches.
-        fail_fetch_entry_bound_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE"),
-            std::memory_order_relaxed);
-        fail_fetch_first_entry_byte_bound_.store(
-            FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE"),
-            std::memory_order_relaxed);
-        fail_fetch_byte_bound_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE"),
-            std::memory_order_relaxed);
-        fail_fetch_final_prefix_.store(FetchFailpointEnabled("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE"),
-            std::memory_order_relaxed);
-    }
-#endif
-}
+      committed(cut), term(current_term), live_(membership ? membership->voters.size() : 0U) {}
 
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, bool bound, std::string_view group,
     std::string_view member, std::string_view genesis, std::string_view roster,
@@ -648,81 +595,6 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view user, b
     return Admission::kAccepted;
 }
 
-std::string ReplicationGroup::FetchLog(std::uint64_t log_term, std::uint64_t index, std::uint64_t offset) const {
-    if (!fetch_view)
-        return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced", {{"reason", "replication_fenced"}});
-    const auto& view = *fetch_view;
-    const auto base = view.base;
-    const auto committed = view.committed();
-    const DirectoryLogEntry* next = nullptr;
-    std::string_view state;
-    if (index < base.index) state = "snapshot_required";
-    else if (index > committed.index || log_term != (index == base.index ? base.term
-            : view.entries[static_cast<std::size_t>(index - base.index - 1U)].position.term)) state = "no_match";
-    else if (index == committed.index) state = "caught_up";
-    else {
-        next = &view.entries[static_cast<std::size_t>(index - base.index)];
-        state = "entry";
-        if (offset >= next->payload.size())
-            return Protocol::Error("INVALID_ARGUMENT", "offset is outside the entry payload",
-                {{"reason", "replication_offset"}});
-    }
-    auto fragment = std::span<const std::uint8_t>{};
-    if (next) {
-        const auto start = static_cast<std::size_t>(offset);
-        fragment = std::span(next->payload).subspan(start, std::min(next->payload.size() - start, kReplicationFetchBytes));
-    }
-    // The server already admits a 64 KiB reply before dispatch. Keep both the
-    // encoded reply and its capacity within that reservation.
-    std::string reply;
-    reply.reserve(512U + fragment.size());
-    const auto number = [&](std::string_view key, std::uint64_t value) {
-        Protocol::AppendBulk(reply, key);
-        Protocol::AppendInteger(reply, value);
-    };
-    const bool matched = next != nullptr || state == "caught_up";
-    Protocol::AppendMapHeader(reply, 5U + (matched ? 1U : 0U) + (next ? 5U : 0U));
-    Protocol::AppendBulk(reply, "state");
-    Protocol::AppendBulk(reply, state);
-    number("base_term", base.term);
-    number("base_index", base.index);
-    auto commit_index = committed.index;
-#ifdef CHUNKDB_FAILPOINTS
-    if (next && index == 0U && offset == 0U && fail_fetch_entry_bound_.exchange(false, std::memory_order_relaxed))
-        commit_index = kReplicationLogMaxEntries + 1U;
-#endif
-    number("commit_index", commit_index);
-    number("commit_term", committed.term);
-    if (matched) {
-        auto prefix = view.prefixes[static_cast<std::size_t>(index - base.index)];
-#ifdef CHUNKDB_FAILPOINTS
-        if (state == "caught_up" && fail_fetch_final_prefix_.exchange(false, std::memory_order_relaxed))
-            prefix.front() ^= 1U;
-#endif
-        Protocol::AppendBulk(reply, "preceding_prefix");
-        Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(prefix.data()), prefix.size()});
-    }
-    if (next) {
-        number("entry_term", next->position.term);
-        number("entry_index", next->position.index);
-        auto entry_size = next->payload.size();
-#ifdef CHUNKDB_FAILPOINTS
-        if (offset == 0U) {
-            if (index == 0U && fail_fetch_first_entry_byte_bound_.exchange(false, std::memory_order_relaxed))
-                entry_size = kReplicationLogMaxBytes + 1U;
-            // This entry fits by itself but exceeds the remaining byte budget.
-            if (index == 1U && fail_fetch_byte_bound_.exchange(false, std::memory_order_relaxed))
-                entry_size = kReplicationLogMaxBytes;
-        }
-#endif
-        number("entry_size", entry_size);
-        number("offset", offset);
-        Protocol::AppendBulk(reply, "data");
-        Protocol::AppendBulk(reply, {reinterpret_cast<const char*>(fragment.data()), fragment.size()});
-    }
-    return reply;
-}
-
 bool ReplicationGroup::RecoveryRequired() const {
     const std::shared_lock lock(publication);
     return recovery_required;
@@ -739,8 +611,7 @@ struct ReplicationSnapshotStream {
 
 std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
     std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const {
-    // A log view serves pinned receivers of a compacted log. During an
-    // election only the serving leader supplies its last committed record.
+    // Only the serving leader supplies its last committed record.
     const auto elected = election && !writes ? election->CommittedCut() : std::nullopt;
     DirectoryLogPosition committed;
     if (writes) {
@@ -771,7 +642,6 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
         }
         if (stream) committed = stream->position;
     } else if (elected) committed = elected->entry.position;
-    else if (!election && fetch_view && fetch_view->base.index != 0U) committed = fetch_view->committed();
     if (!membership || (!inventory && !writes) || !committed.index || log_term != committed.term || index > committed.index)
         return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
             {{"reason", "replication_fenced"}});
@@ -783,13 +653,7 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
         if (!stream || stream->position != committed) {
             auto cut = std::make_shared<ReplicationSnapshotStream>();
             cut->position = committed;
-            const auto encode = [&](const DirectoryLogSnapshot& boundary) {
-                cut->bytes = EncodeReplicationSnapshot(root, *membership, boundary, inventory->tables());
-            };
-            if (elected) encode(*elected);
-            else if (fetch_view->entries.empty()) encode(fetch_view->snapshot);
-            else encode({.entry = fetch_view->entries.back(),
-                .preceding_prefix = fetch_view->prefixes[fetch_view->entries.size() - 1U]});
+            cut->bytes = EncodeReplicationSnapshot(root, *membership, elected.value(), inventory->tables());
             cut->digest = crypto::Sha256Of(cut->bytes);
             stream = std::move(cut);
             snapshot_ = stream;
@@ -825,9 +689,9 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
 
 std::string ReplicationGroup::FetchTree(const std::filesystem::path& root, std::string_view digest,
     std::optional<std::uint64_t> record, std::uint64_t offset, std::uint64_t limit) const {
-    if ((!inventory && !writes) || (!fetch_view && !election))
+    if ((!inventory && !writes) || !election)
         return Protocol::Error("INVALID_ARGUMENT", "table fetch is fenced", {{"reason", "replication_fenced"}});
-    const auto committed = election ? election->Status().committed : fetch_view->committed();
+    const auto committed = election->Status().committed;
     // The copy stays complete while this reads it, even if it is replaced.
     const auto copy = writes ? writes->CurrentCopy() : nullptr;
     const auto records = copy ? copy->records : inventory ? inventory->tables().records : ReplicationTreeRecords{};
@@ -930,15 +794,14 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     }
     const auto& membership = group->membership;
     const bool include_voters = kind == ReplicationGroupReply::kShow;
-    const bool offer_fetch = kind == ReplicationGroupReply::kPeerHello && group->fetch_view;
     const auto status = group->election ? std::optional{group->election->Status()} : std::nullopt;
-    const bool show_cut = include_voters && (group->fetch_view || status);
+    const bool show_cut = include_voters && (group->committed || status);
     const bool show_term = status || (include_voters && group->term.has_value());
     const bool peer = kind == ReplicationGroupReply::kPeerHello;
     const bool sets = include_voters && membership && (status || membership->initial_learners);
     const auto term = status ? status->state.term : group->term.value_or(0U);
     Protocol::AppendMapHeader(reply, (membership ? 7U : 3U) + (include_voters ? 1U : 0U) +
-        (offer_fetch ? 1U : 0U) + (show_cut ? 2U : 0U) + (show_term ? 1U : 0U) +
+        (show_cut ? 2U : 0U) + (show_term ? 1U : 0U) +
         (status ? 4U + (peer ? 3U : 0U) + (include_voters ? 4U : 0U) : 0U) + (sets ? 2U : 0U) +
         (include_voters && status && status->synchronous ? 3U : 0U));
     text("state", membership ? "bootstrapped" : "bootstrap_required");
@@ -951,10 +814,6 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         text("member_id", membership->local_member);
         text("genesis", ReplicationDigestHex(membership->genesis));
         text("roster_digest", group->roster_digest);
-    }
-    if (offer_fetch) {
-        Protocol::AppendBulk(reply, "log_fetch");
-        Protocol::AppendBoolean(reply, true);
     }
     if (show_term) {
         Protocol::AppendBulk(reply, "term");
@@ -999,7 +858,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         }
     }
     if (show_cut) {
-        const auto committed = status ? status->committed : group->fetch_view->committed();
+        const auto committed = status ? status->committed : group->committed.value();
         Protocol::AppendBulk(reply, "commit_term");
         Protocol::AppendInteger(reply, committed.term);
         Protocol::AppendBulk(reply, "commit_index");

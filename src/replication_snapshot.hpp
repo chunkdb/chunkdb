@@ -1,7 +1,6 @@
 #pragma once
 
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -101,12 +100,10 @@ struct ReplicationCut {
     // For a cut that covers writes.
     const RetainedCommits* commits = nullptr;
 };
-// `recheck` runs just before the guard rename and leaves the caller with
-// exclusive publication admission and closed table stores. An install that has
-// passed that rename must finish before opening stores.
+// The caller has exclusive publication admission and closed table stores. An
+// install that has passed the guard rename must finish before opening stores.
 void PublishReplicationCut(const std::filesystem::path& root, const DataDirManifest& manifest,
-    ReplicationDirectoryLog& log, const DirectoryLogSnapshot* received, const ReplicationCut& cut,
-    const std::function<void()>& recheck);
+    ReplicationDirectoryLog& log, const DirectoryLogSnapshot* received, const ReplicationCut& cut);
 // Switch only the log and its applied proof to a base from the elected
 // leader. The catalog and tables must already match the base entry.
 void PublishElectionBase(const std::filesystem::path& root, const DataDirManifest& manifest,

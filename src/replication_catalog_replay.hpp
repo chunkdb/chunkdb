@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,17 +65,6 @@ struct ElectionCatalogEntry {
 void CheckElectionTransition(const ElectionCatalogEntry& entry, DirectoryLogPosition position,
     VoterConfiguration previous, DirectoryLogPosition preceding);
 
-// Before committing a received suffix, verify the supported payloads and
-// continuity from the already confirmed live cut under startup admission.
-// `stage` supplies the last table tree of the suffix. Without it the member
-// must already hold that tree.
-void ValidateManagedCatalogAppend(const std::filesystem::path& root, const DataDirManifest& manifest,
-    const ReplicationDirectoryLog& log, std::span<const DirectoryLogEntry> entries,
-    const ReplicationTreeStager& stage);
-void InstallManagedSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
-    ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage,
-    const std::function<void()>& recheck);
-
 // The two steps of a complete directory from the elected leader. Staging
 // reads only the metadata files, so appends can continue. The install needs
 // exclusive publication admission, closed table stores and the election's
@@ -97,10 +85,9 @@ void InstallElectionBase(const std::filesystem::path& root, const DataDirManifes
 
 // Startup owns the exclusive member lock and has not opened client or peer
 // service. Verify-only admission performs the same checks without mutation.
-// `tables_checked` skips the full check of a tree that this call's owner has
-// just validated. `contents` also reads the chunk files.
+// `contents` also reads the chunk files.
 [[nodiscard]] std::shared_ptr<const ReplicationGenesis> ReplayManagedCatalog(const std::filesystem::path& root,
-    const DataDirManifest& manifest, ReplicationDirectoryLog& log, bool tables_checked = false);
+    const DataDirManifest& manifest, ReplicationDirectoryLog& log);
 // Remove staged trees that neither an unapplied log entry nor `wanted` names.
 // `reuse` keeps the files of one of them for the next transfer.
 void PruneManagedTables(const std::filesystem::path& root, const ReplicationDirectoryLog& log,

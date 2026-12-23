@@ -1819,10 +1819,10 @@ class Parser {
                     if (Accept("limit")) fetch.limit = Unsigned("a piece length", limit);
                     return fetch;
                 }
-                fetch.snapshot = Accept("snapshot");
-                fetch.term = Unsigned("a preceding log term", limit);
-                fetch.index = Unsigned("a preceding log index", limit);
-                if (Accept("offset")) fetch.offset = Unsigned("a payload byte offset", limit);
+                Expect("snapshot");
+                fetch.term = Unsigned("an election term", limit);
+                fetch.index = Unsigned("a committed index", limit);
+                if (Accept("offset")) fetch.offset = Unsigned("a snapshot byte offset", limit);
                 return fetch;
             }
             const bool vote = Accept("vote");

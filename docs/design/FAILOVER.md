@@ -6,7 +6,7 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | --- | --- |
 | Table replication with [WATCH REPLICATION](REPLICATION_FEED.md) and [APPLY](REPLICATION_APPLY.md) | Works on standalone servers |
 | `PROMOTE TABLE` | Works on standalone servers |
-| [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, catch-up, snapshots, elections, membership | Works |
+| [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works with `--replication-sync-writes on`. Without it every member refuses them. |
 | `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` in such a group | Works |
 | Renames, indexes, slots, users and grants in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
@@ -59,9 +59,9 @@ An interrupted bootstrap keeps the directory fenced and resumes from its decisio
 
 ### Catch-up
 
-A member that does not take part in elections can fetch committed entries from a chosen peer, at startup or while it serves reads. If the peer has compacted its log past the member's position, the peer sends a snapshot.
-The member stages a snapshot beside its tables and rechecks the term and its own position before it installs it. A guard finishes an interrupted installation at the next start. Reads see the old cut or the new one.
-A table entry and a snapshot name the tables by a digest. The files travel separately in pieces of at most 1 MiB, so the size of the tables has no fixed limit, and an interrupted transfer continues. A learner whose catalog is older than the group's takes the leader's directory in the same way while elections run.
+The leader sends a member the entries that it misses. A member whose missing entries are no longer in the leader's log takes a copy of the leader's directory, which starts with a snapshot of its metadata.
+The member stages the snapshot beside its tables and rechecks the term and its own position before it installs it. A guard finishes an interrupted installation at the next start. Reads see the old cut or the new one.
+A snapshot names the tables by a digest. The files travel separately in pieces of at most 1 MiB, so the size of the tables has no fixed limit, and an interrupted transfer continues. A learner whose catalog is older than the group's joins in this way.
 
 ### Elections
 
