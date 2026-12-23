@@ -1,2 +1,0 @@
-- Keep acknowledged writes in `fsync-wal` and `fsync-checkpoint` modes after power loss when an earlier process stopped before syncing the directory entry of the WAL they extend (#154).
-- Sync the whole table on the first FLUSH WAL after a server start or RECOVER TABLE, so writes that an earlier process or a failed reopen left unsynced are durable before OK. This first barrier takes longer on tables with many files (#154).

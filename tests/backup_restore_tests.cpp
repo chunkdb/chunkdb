@@ -294,6 +294,13 @@ void TargetsAndCopies() {
     // The same directory is a valid destination once it exists beforehand.
     RestoreBackup(container, concurrent);
     assert(Verify(concurrent).errors == 0U);
+    // A target given by its name alone is created in the current directory.
+    const auto previous_directory = std::filesystem::current_path();
+    std::filesystem::current_path(fixture.root);
+    RestoreBackup(container, "from-stream");
+    RestoreBackup(fixture.backup, "from-directory");
+    std::filesystem::current_path(previous_directory);
+    assert(Verify(fixture.root / "from-stream").errors == 0U && Verify(fixture.root / "from-directory").errors == 0U);
     const auto occupied = fixture.root / "occupied"; Save(occupied / "keep", {4U});
     Throws([&] { RestoreBackup(fixture.backup, occupied); }); assert(LoadFile(occupied / "keep") == Bytes{4U});
     Throws([&] { RestoreBackup(fixture.backup, fixture.backup / "child"); });

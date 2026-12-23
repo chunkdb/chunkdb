@@ -1,2 +1,0 @@
-- Advertise bounded committed directory log fetch to authenticated replication peers when available and report requested positions below the compacted base. (#155)
-- Defer directory log compaction when filesystem quota is exhausted before the log replacement. (#155)

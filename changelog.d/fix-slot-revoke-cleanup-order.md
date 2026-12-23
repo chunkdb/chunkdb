@@ -1,1 +1,0 @@
-- Stabilize slot reconnect tests when socket close is observed before the worker's finish callback records cleanup (#130)

@@ -1,1 +1,0 @@
-- Document the proposed directory-wide membership, automatic election, and synchronous quorum durability, including activation, publication, and crash recovery rules (#155)

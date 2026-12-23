@@ -9,7 +9,7 @@ Choose a 2.0 archive for your platform from [Releases](https://github.com/chunkd
 | Archive suffix | Runs on |
 | --- | --- |
 | `linux-x86_64.tar.gz`, `linux-arm64.tar.gz` | Ubuntu 22.04 or later |
-| `macos-arm64.tar.gz` | macOS 14 or later on Apple silicon |
+| `macos-arm64.tar.gz` | macOS 15 or later on Apple silicon |
 | `windows-x86_64.zip` | Windows 10 or later |
 
 Follow [Verify a downloaded archive](VERIFY_RELEASE.md) before extracting it.

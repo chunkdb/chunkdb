@@ -1,1 +1,0 @@
-- Windows: DROP TABLE and other directory moves retry for a moment when another process has a file of the table open, and the log names that process if the move stays refused. (#130)

@@ -1379,6 +1379,12 @@ void ChunkStore::WriteBlockColumnsLocked(
     }
 }
 
+// Xcode 26.3 leaves these two out of its release build.
+template void ChunkStore::WriteBlockColumnsLocked<false>(
+    const ChunkCoord&, const std::shared_ptr<RegularChunk>&, std::size_t, BlockWrite&, bool);
+template void ChunkStore::WriteBlockColumnsLocked<true>(
+    const ChunkCoord&, const std::shared_ptr<RegularChunk>&, std::size_t, BlockWrite&, bool);
+
 void ChunkStore::RequirePendingFits(
     const std::vector<std::uint8_t>& payload,
     const std::vector<std::uint8_t>& presence,

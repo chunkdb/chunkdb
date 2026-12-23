@@ -19,7 +19,9 @@ namespace {
 
 thread_local std::filesystem::path::string_type wal_path_overflow;
 
-constexpr std::size_t kCoordinateNameBytes = 1U + 3U * (1U + 20U);
+// The longest is INT64_MIN.
+constexpr std::size_t kCoordinateDigits = 20U;
+constexpr std::size_t kCoordinateNameBytes = 1U + 3U * (1U + kCoordinateDigits);
 
 std::string_view FormatCoordinateName(
     std::array<char, kCoordinateNameBytes>& buffer, char prefix,
@@ -28,7 +30,7 @@ std::string_view FormatCoordinateName(
     *out++ = prefix;
     const auto number = [&](std::int64_t value) {
         *out++ = '_';
-        out = std::to_chars(out, buffer.data() + buffer.size(), value).ptr;
+        out = std::to_chars(out, out + kCoordinateDigits, value).ptr;
     };
     number(x);
     number(y);

@@ -1,1 +1,0 @@
-- Verify Windows table drop error replies and check backup copy and cleanup alongside catalog changes. (#130)

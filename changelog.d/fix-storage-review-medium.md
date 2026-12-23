@@ -1,6 +1,0 @@
-- Avoid allocating chunk lists while closing a table, and leave its snapshot generation open if acknowledged WAL batches are still pending. (#353)
-- Bound the size of WAL archive metadata reads, keep the staged seal until removal of its files is durable, and create owner-only copies in `--archive-dir`. (#149)
-- Remove the unpacked copy an interrupted stream restore left behind when the restore is run again. (#149)
-- Refuse a backup on Linux and macOS if a chunk directory is replaced during capture, and keep the original backup and restore guard bytes after a failed completion sync. (#149)
-- Release and remove temporary files when preparing a Windows rename fails. (#353)
-- Reject dependency cycles in the internal commit group recovery planner. (#136)

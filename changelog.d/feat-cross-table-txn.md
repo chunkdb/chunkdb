@@ -1,2 +1,0 @@
-- Commit writes across tables at one snapshot with all-or-none recovery, a transaction ID in COMMIT and SHOW STATUS, and per-table revisions (#136)
-- Capture one common cut for multi-table directory and streamed backups (#136)

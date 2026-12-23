@@ -1,2 +1,0 @@
-- Report writes per WAL batch flush in server benchmark system statistics and add a gated 16-connection fsync-wal world profile. (#430)
-- Report changed writes per successful WAL batch sync and require the flush counter in fsync-wal world budget samples. (#430)

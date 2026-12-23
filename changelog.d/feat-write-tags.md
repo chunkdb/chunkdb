@@ -1,1 +1,0 @@
-- Accept binary write tags on data writes and BEGIN and deliver them in live pushes and durable slot replay. HELLO applies the default tag when write tags are enabled, and older backups can be restored after activation (#136)

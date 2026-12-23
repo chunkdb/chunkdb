@@ -1,2 +1,0 @@
-- Preserve acknowledged WAL writes across a restart and subsequent power loss if a crash interrupted cleanup of a transaction or conditional rollback intent. (#136)
-- Make the intent directory durable before concurrent writers use it, preventing recovery from replaying only part of a transaction after power loss. (#136)

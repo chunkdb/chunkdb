@@ -43,7 +43,7 @@ If the quick-start job fails, `:<major>`, `:latest` and the GitHub release stay 
 ## Archives
 
 Each archive contains `chunkdb_server`, `chunkdb_verify`, `chunkdb_restore`, `chunkdb_admin`, `chunkdb_exporter`, the license, the server help, and documentation under `share/doc/chunk`. Windows binaries have `.exe` suffixes.
-The targets are Linux x86-64 and arm64 (Ubuntu 22.04 or later), macOS arm64 (macOS 14 or later) and Windows x86-64 (Windows 10 or later).
+The targets are Linux x86-64 and arm64 (Ubuntu 22.04 or later), macOS arm64 (macOS 15 or later) and Windows x86-64 (Windows 10 or later).
 OpenSSL is linked statically, and Windows also links the compiler runtime statically. The workflow checks the architecture on Linux and macOS, OpenSSL discovery and the runtime dependencies.
 
 - [ ] Every archive matches its [SHA256 sidecar](../VERIFY_RELEASE.md).

@@ -1,1 +1,0 @@
-- Keep read-only index lookups from accepting an unconfirmed manifest when a large write merges existing runs. Writer recovery restores access after a failed sync. (#147)

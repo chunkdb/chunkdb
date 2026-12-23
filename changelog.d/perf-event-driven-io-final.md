@@ -1,2 +1,0 @@
-- Make connection admission tolerate stale socket readiness and wake the listener promptly on shutdown (#138)
-- Preserve established sessions during listener poll resource failures and enforce the TLS and PROXY deadlines before processing handshake bytes (#138)

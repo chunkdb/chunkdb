@@ -1,1 +1,0 @@
-- Reduce writer wakeups during shared-log group commit. With the default slot interval on shared-log `fsync-wal` tables, skip locking every resident chunk after the initial sync while still syncing outstanding native files and directories. (#138)
