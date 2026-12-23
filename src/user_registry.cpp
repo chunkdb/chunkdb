@@ -231,35 +231,76 @@ void UserRegistry::ConfirmPublication() {
     publication_unknown_ = nullptr;
 }
 
+void UserRegistry::CheckWritable() const {
+    if (read_only_) {
+        throw std::invalid_argument("users cannot change: the data directory is open read-only");
+    }
+}
+
+std::vector<std::uint8_t> UserRegistry::CurrentImage() const {
+    auto image = ReadUsersFileImage(data_dir_);
+    if (!image) throw std::runtime_error("chunkdb.users disappeared from the data directory");
+    // The digest of a file that something else changed would not stand for
+    // the users that the change was planned on.
+    if (DecodeUsers(*image) != users_) throw std::runtime_error("chunkdb.users was changed outside the server");
+    return std::move(*image);
+}
+
+UserRegistry::Planned UserRegistry::Plan(Users next, std::vector<std::uint8_t> image) const {
+    Planned planned{.next = std::move(next), .image = std::move(image), .publication = {}, .unknown = {}};
+    planned.publication = PreparePublication(std::make_shared<const Users>(planned.next));
+    // Allocate an exact outcome error before replacement can become visible.
+    try { throw UsersOutcomeUnknownError("users record replacement is visible, but its durability could not be confirmed"); }
+    catch (const UsersOutcomeUnknownError&) { planned.unknown = std::current_exception(); }
+    return planned;
+}
+
+void UserRegistry::WriteAndPublish(Planned planned, Wakes& wakes) {
+    bool replaced = false;
+    try { WriteUsersFileImage(data_dir_, planned.image, &replaced); }
+    catch (const std::exception&) {
+        if (!replaced) throw;
+        CommitPublication(std::move(planned.next), std::move(planned.publication), wakes);
+        publication_unknown_ = planned.unknown;
+        std::rethrow_exception(planned.unknown);
+    }
+    if (auto* hook = test_hook_.load(std::memory_order_acquire))
+        hook->Run(MigrationTestHook::Point::kBeforeUserPublication, {});
+    CommitPublication(std::move(planned.next), std::move(planned.publication), wakes);
+}
+
+void UserRegistry::SetDecide(Decide decide) {
+    std::lock_guard lock(mutex_);
+    decide_ = std::move(decide);
+}
+
+void UserRegistry::Apply(const UsersPatch& patch) {
+    CheckWritable();
+    Wakes wakes(this);
+    std::lock_guard lock(mutex_);
+    if (migration_health_) migration_health_->Check();
+    ConfirmPublication();
+    auto patched = ApplyUsersPatch(CurrentImage(), patch);
+    if (!patched) return;
+    WriteAndPublish(Plan(std::move(patched->users), std::move(patched->image)), wakes);
+}
+
 template <typename Change>
 void UserRegistry::UpdateIf(Change&& change) {
     if (auto* hook = test_hook_.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeUserUpdate, {});
-    if (read_only_) {
-        throw std::invalid_argument("users cannot change: the data directory is open read-only");
-    }
+    CheckWritable();
     Wakes wakes(this);
     std::lock_guard lock(mutex_);
     if (migration_health_) migration_health_->Check();
     ConfirmPublication();
     Users next = users_;
     if (!change(next)) return;
-    auto published = PreparePublication(std::make_shared<const Users>(next));
-    // Allocate an exact outcome error before replacement can become visible.
-    std::exception_ptr unknown;
-    try { throw UsersOutcomeUnknownError("users record replacement is visible, but its durability could not be confirmed"); }
-    catch (const UsersOutcomeUnknownError&) { unknown = std::current_exception(); }
-    bool replaced = false;
-    try { WriteUsersFile(data_dir_, next, &replaced); }
-    catch (const std::exception&) {
-        if (!replaced) throw;
-        CommitPublication(std::move(next), std::move(published), wakes);
-        publication_unknown_ = unknown;
-        std::rethrow_exception(unknown);
-    }
-    if (auto* hook = test_hook_.load(std::memory_order_acquire))
-        hook->Run(MigrationTestHook::Point::kBeforeUserPublication, {});
-    CommitPublication(std::move(next), std::move(published), wakes);
+    if (decide_ && next == users_) return;
+    auto image = EncodeUsers(next);
+    auto planned = Plan(std::move(next), std::move(image));
+    if (decide_) decide_(MakeUsersPatch(CurrentImage(), users_, planned.image, planned.next));
+    WriteAndPublish(std::move(planned), wakes);
 }
 
 template <typename Change>

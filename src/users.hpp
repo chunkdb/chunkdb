@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "crypto.hpp"
 #include "scram.hpp"
 
 // Users, their verifiers and rights (docs/design/USERS_DESIGN.md), kept in
@@ -127,6 +128,40 @@ void RequireAddableVerifier(const scram::Verifier& verifier, const scram::Verifi
 // Checks the same format and duplicates without building a users registry.
 void ValidateUsersImage(const std::vector<std::uint8_t>& bytes);
 
+// The record of one user as EncodeUsers writes it after the name. Both refuse
+// what EncodeUsers and DecodeUsers refuse.
+[[nodiscard]] std::vector<std::uint8_t> EncodeUserRecord(const std::string& name, const User& user);
+[[nodiscard]] User DecodeUserRecord(const std::string& name, const std::vector<std::uint8_t>& record);
+
+struct UserChange {
+    std::string name{};
+    // The complete new record of the user, empty when the user is removed.
+    std::vector<std::uint8_t> record{};
+    friend bool operator==(const UserChange&, const UserChange&) = default;
+};
+// One change of the users as every member of a replication group makes it: the
+// changed users in name order, and the digests of the whole file around it.
+struct UsersPatch {
+    crypto::Sha256Digest before{};
+    crypto::Sha256Digest after{};
+    std::vector<UserChange> users{};
+    friend bool operator==(const UsersPatch&, const UsersPatch&) = default;
+};
+// Each image holds the users beside it. The image before is the file as it
+// is, because EncodeUsers can give other bytes for a file of an older version.
+// Throws std::invalid_argument when the change is also one of the secret.
+[[nodiscard]] UsersPatch MakeUsersPatch(const std::vector<std::uint8_t>& before_image, const Users& before,
+    const std::vector<std::uint8_t>& after_image, const Users& after);
+struct PatchedUsers {
+    Users users;
+    std::vector<std::uint8_t> image;
+};
+// The users and the file after `patch`, or std::nullopt when `image` already
+// is that file, so a repeated change does nothing. Throws std::runtime_error
+// when a digest shows that these are not the users the change was made for,
+// and std::invalid_argument for a patch that MakeUsersPatch does not make.
+[[nodiscard]] std::optional<PatchedUsers> ApplyUsersPatch(const std::vector<std::uint8_t>& image, const UsersPatch& patch);
+
 // The exact bytes for journaling, bounded by kMaxUsersFileBytes and not decoded.
 // Both readers return std::nullopt when the file does not exist.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadUsersFileImage(const std::filesystem::path& data_dir);
@@ -134,5 +169,8 @@ void ValidateUsersImage(const std::vector<std::uint8_t>& bytes);
 // Replaces the file atomically, the file and its directory synced: a crash
 // leaves the old or the new file.
 void WriteUsersFile(const std::filesystem::path& data_dir, const Users& users, bool* out_replaced = nullptr);
+// The same for bytes that EncodeUsers made.
+void WriteUsersFileImage(const std::filesystem::path& data_dir, const std::vector<std::uint8_t>& image,
+    bool* out_replaced = nullptr);
 
 }  // namespace chunkdb
