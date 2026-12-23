@@ -936,12 +936,23 @@ int RunLoad(const std::filesystem::path& root, std::uint32_t first) {
             const auto run = [&](const std::string& statement) { return engine.Execute(session, statement + "\r\n"); };
             assert(run("HELLO 3").starts_with('%'));
             std::ofstream log(LogPath(root, i), std::ios::app);
-            for (auto value = first;; ++value) {
+            for (auto value = first;;) {
                 feed_test::ExpectReply(run("BEGIN"), "+OK\r\n");
-                for (const auto* name : {"a", "b"})
-                    feed_test::ExpectReply(run("SET BLOCK " + std::to_string(i) + " 0 IN " + name + " n = " + std::to_string(value)), "_\r\n");
+                bool busy = false;
+                for (const auto* name : {"a", "b"}) {
+                    const auto reply = run("SET BLOCK " + std::to_string(i) + " 0 IN " + name + " n = " + std::to_string(value));
+                    busy = reply.starts_with("-ERR CONFLICT reason=snapshot_busy");
+                    if (busy) break;
+                    feed_test::ExpectReply(reply, "_\r\n");
+                }
+                if (busy) {
+                    // The tables had no common snapshot in time. A client repeats.
+                    feed_test::ExpectReply(run("ROLLBACK"), "+OK\r\n");
+                    continue;
+                }
                 log << Field(run("COMMIT"), "txn") << ' ' << value << '\n' << std::flush;
                 assert(log);
+                ++value;
             }
         });
     }
