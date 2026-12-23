@@ -1,0 +1,1 @@
+- A member of a replication group that loses the leadership just before it copies its directory for another member no longer stops applying the log when a table change or a directory installation follows. A copy never holds a part of an entry that the member failed to apply. (#484)

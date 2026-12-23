@@ -1155,7 +1155,11 @@ class TableCatalog {
     [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
     [[nodiscard]] std::unique_lock<BackupMaintenanceGate> LockFeatureMetadata();
     // The stream's staging lease can finish on a different thread from the cut.
+    // A private copy for another member runs beside it.
     std::atomic_flag backup_active_{};
+    // The staging directories of running backups and copies, by name.
+    std::mutex backup_staging_mutex_;
+    std::set<std::string> live_backup_staging_;
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
     std::atomic<bool> write_tags_enabled_{false};

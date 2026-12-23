@@ -2,14 +2,14 @@
 // write entry and the segmented log, commits with and without a quorum,
 // leader changes, restarts, repeats by ID and crashes.
 //
-// Every message, log sync and application is an explicit step, so a test
-// stops a write at any point. Only a waiting statement has a thread.
+// The group of replication_cluster.hpp runs step by step.
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -17,10 +17,13 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -31,6 +34,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "backup.hpp"
 #include "backup_metadata_test_access.hpp"
 #include "checkpoint.hpp"
 #include "chunk_file_header.hpp"
@@ -38,9 +42,11 @@
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_feed.hpp"
+#include "file_permissions.hpp"
 #include "maintenance_pool.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
+#include "replication_cluster.hpp"
 #include "replication_election.hpp"
 #include "replication_log_segments.hpp"
 #include "replication_push.hpp"
@@ -64,258 +70,8 @@
 
 namespace {
 using namespace chunkdb;
+using namespace chunkdb::replication_test;
 using namespace std::chrono_literals;
-using Parameters = std::vector<std::optional<std::string>>;
-
-void Expect(const std::string& reply, std::string_view want) {
-    if (reply == want) return;
-    std::fprintf(stderr, "expected '%.*s', got '%s'\n", static_cast<int>(want.size()), want.data(), reply.c_str());
-    std::abort();
-}
-
-// Copies the directory of a running member without its lock files, which
-// Windows refuses to read while they are held.
-void CopyDirectory(const std::filesystem::path& from, const std::filesystem::path& to) {
-    std::filesystem::create_directories(to);
-    for (const auto& entry : std::filesystem::directory_iterator(from)) {
-        const auto target = to / entry.path().filename();
-        if (entry.is_directory()) {
-            CopyDirectory(entry.path(), target);
-            continue;
-        }
-        if (from.filename() != kProcessLockDirName) std::filesystem::copy_file(entry.path(), target);
-    }
-}
-
-void ExpectPart(const std::string& reply, std::string_view part) {
-    if (reply.find(part) != std::string::npos) return;
-    std::fprintf(stderr, "expected a part '%.*s', got '%s'\n", static_cast<int>(part.size()), part.data(), reply.c_str());
-    std::abort();
-}
-
-std::uint64_t Revision(const std::string& reply) {
-    if (!reply.starts_with(':')) Expect(reply, "a revision");
-    return std::stoull(reply.substr(1U));
-}
-
-std::string Row(std::uint64_t n) { return "*1\r\n:" + std::to_string(n) + "\r\n"; }
-
-template <class Call>
-bool Throws(Call&& call) {
-    try {
-        call();
-    } catch (const std::exception&) {
-        return true;
-    }
-    return false;
-}
-
-struct Session {
-    std::shared_ptr<TableCatalog> catalog;
-    std::unique_ptr<CommandEngine> engine;
-    SessionState state;
-    explicit Session(std::shared_ptr<TableCatalog> source)
-        : catalog(std::move(source)),
-          engine(std::make_unique<CommandEngine>(EngineConfig{.require_auth = false, .txn_max_duration = 60s}, catalog)) {
-        Login();
-    }
-    void Login() { assert(engine->Execute(state, "HELLO 3\r\n").starts_with('%')); }
-    std::string Run(const std::string& line, const Parameters& parameters = {}) {
-        return engine->Execute(state, line + "\r\n", parameters);
-    }
-    // Lets the test close the directory.
-    void Close() {
-        state = SessionState{};
-        engine.reset();
-        catalog.reset();
-    }
-};
-
-struct Cluster {
-    std::size_t members;
-    std::vector<std::string> names{};
-    test::ScopedTempDir temp{"chunkdb-writes"};
-    ElectionClock::time_point now{};
-    ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
-    std::vector<std::shared_ptr<TableCatalog>> catalogs{};
-
-    // The last `learners` members start without a vote.
-    explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U) : members(count), catalogs(count) {
-        for (std::size_t i = 0U; i < members; ++i) names.push_back(std::string(1U, static_cast<char>('a' + i)));
-        const auto seed = temp.path() / "seed";
-        {
-            CatalogConfig config;
-            config.data_dir = seed;
-            auto initial = std::make_shared<TableCatalog>(config);
-            {
-                Session session(initial);
-                Expect(session.Run("CREATE TABLE t (n u16) CHUNK 4 x 4"), "+OK\r\n");
-                Expect(session.Run("CREATE TABLE other (n u16) CHUNK 4 x 4"), "+OK\r\n");
-                Expect(session.Run("CREATE TABLE words (n u16 DEFAULT 0, w text(64) NULL) CHUNK 4 x 4"), "+OK\r\n");
-                Expect(session.Run("CREATE TABLE mortal (n u16, until u64 NULL) CHUNK 4 x 4 WITH expire_column = until"), "+OK\r\n");
-                (void)Revision(session.Run("SET BLOCK 0 0 IN t n = 1"));
-            }
-            const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
-            UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
-            for (const auto& name : names) users.Create("peer_" + name, verifier, false);
-            users.Create("reader", verifier, false);
-            users.Grant("reader", "words", Right::kRead);
-        }
-        std::ofstream roster(temp.path() / "roster");
-        roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
-        for (std::size_t i = 0U; i < members; ++i)
-            roster << (i + learners < members ? "voter " : "learner ") << names[i] << " chunks://" << names[i]
-                   << ".example:4242/ peer_" << names[i] << '\n';
-        roster.close();
-        assert(roster);
-        for (std::size_t i = 0U; i < members; ++i) {
-            std::filesystem::copy(seed, Path(i), std::filesystem::copy_options::recursive);
-            Open(i, true);
-        }
-    }
-
-    std::filesystem::path Path(std::size_t i) const { return temp.path() / names[i]; }
-    const ReplicationGroup& Group(std::size_t i) const { return *catalogs[i]->replication_group(); }
-    ReplicationElection& operator[](std::size_t i) const { return *Group(i).election; }
-    ReplicationWrites& Writes(std::size_t i) const { return *Group(i).writes; }
-
-    CatalogConfig Config(std::size_t i, bool bootstrap = false) {
-        CatalogConfig config;
-        config.data_dir = Path(i);
-        if (bootstrap) {
-            config.replication_bootstrap = temp.path() / "roster";
-            config.replication_member = names[i];
-        }
-        auto election = std::make_shared<ReplicationElectionOptions>();
-        election->now = [this] { return now; };
-        election->seed = 10U + i;
-        config.replication_elections = std::move(election);
-        // Tests start each expiry sweep.
-        config.expiry_interval = 0ms;
-        config.maintenance_workers = 1U;
-        config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(options);
-        return config;
-    }
-
-    void Open(std::size_t i, bool bootstrap = false) {
-        catalogs[i].reset();
-        catalogs[i] = std::make_shared<TableCatalog>(Config(i, bootstrap));
-        for (std::size_t j = 0U; j < members; ++j) {
-            if (j == i || !catalogs[j]) continue;
-            (*this)[j].SetPeerInstance(names[i], (*this)[i].instance, true);
-            (*this)[i].SetPeerInstance(names[j], (*this)[j].instance, true);
-        }
-    }
-
-    // Leaves the files as they were at this moment, without the clean stop
-    // that would make the tables durable first.
-    void Kill(std::size_t i) {
-        const auto copy = temp.path() / "crashed";
-        std::filesystem::remove_all(copy);
-        CopyDirectory(Path(i), copy);
-        catalogs[i].reset();
-        std::filesystem::remove_all(Path(i));
-        std::filesystem::rename(copy, Path(i));
-    }
-    void Crash(std::size_t i) {
-        Kill(i);
-        Open(i);
-    }
-
-    // One request and its receipt. The receiver syncs before it answers.
-    bool Deliver(std::size_t from, std::size_t to) const {
-        auto& sender = (*this)[from];
-        const auto request = sender.Request(names[to]);
-        if (!request) return false;
-        const auto reply = (*this)[to].Receive(names[from], sender.instance, *request);
-        sender.Observe(names[to], *request, reply);
-        return reply.accepted;
-    }
-
-    // Applies what is ready, and waits for a change of a whole table that
-    // runs beside it.
-    void Drain(std::size_t i) const {
-        while (Writes(i).Step()) {}
-        Writes(i).AwaitTableChange();
-    }
-
-    // The highest revision that this member's table reached.
-    std::uint64_t Position(std::size_t i, const std::string& table) const {
-        const auto lease = catalogs[i]->Require(table)->Acquire();
-        return lease->store().CompletedRevision().value();
-    }
-
-    // Everything `from` has reaches `to` and is applied there.
-    void CatchUp(std::size_t from, std::size_t to) const {
-        for (unsigned int i = 0U; i < 32U; ++i) {
-            (void)Deliver(from, to);
-            Drain(to);
-            const auto source = (*this)[from].Status();
-            const auto target = (*this)[to].Status();
-            if (target.last == source.last && target.committed == source.committed) return;
-        }
-        assert(false && "the member did not catch up");
-    }
-
-    // Votes, then one log round and its application on the leader.
-    void Elect(std::size_t leader, std::size_t voter) {
-        for (unsigned int i = 0U; i < 4U && (*this)[leader].Status().role != "candidate"; ++i) {
-            now = std::max(now, (*this)[leader].Status().deadline);
-            (*this)[leader].Tick();
-        }
-        assert(Deliver(leader, voter));
-        assert((*this)[leader].Status().role == "leader" && Writes(leader).ServingTerm() == 0U);
-        while ((*this)[leader].SyncLog()) {}
-        for (unsigned int i = 0U; i < 8U && Writes(leader).ServingTerm() == 0U; ++i) {
-            (void)Deliver(leader, voter);
-            while (Writes(leader).Step()) {}
-        }
-        assert(Writes(leader).ServingTerm() == (*this)[leader].Status().state.term);
-    }
-
-    void AwaitPending(std::size_t i, std::size_t count) const {
-        while (Writes(i).Pending() != count) std::this_thread::yield();
-    }
-
-    // Commits everything staged on the leader with one voter.
-    void Commit(std::size_t leader, std::size_t voter) const {
-        (void)(*this)[leader].SyncLog();
-        while (Writes(leader).Pending() != 0U) {
-            (void)Deliver(leader, voter);
-            (void)Writes(leader).Step();
-        }
-    }
-
-    // Runs `call` while its entries reach one voter and the leader's tables.
-    template <class Call>
-    auto Pump(std::size_t leader, std::size_t voter, Call&& call) const {
-        auto result = std::async(std::launch::async, std::forward<Call>(call));
-        while (result.wait_for(0s) != std::future_status::ready) {
-            (void)(*this)[leader].SyncLog();
-            if ((*this)[leader].Status().last != (*this)[leader].Status().committed) (void)Deliver(leader, voter);
-            (void)Writes(leader).Step();
-            std::this_thread::yield();
-        }
-        return result.get();
-    }
-
-    // Runs one write to its end.
-    std::string Write(std::size_t leader, std::size_t voter, Session& session, const std::string& line,
-        const Parameters& parameters = {}) const {
-        return Pump(leader, voter, [&] { return session.Run(line, parameters); });
-    }
-
-    void ExpectClean(std::size_t i) {
-        catalogs[i].reset();
-        std::ostringstream report;
-        if (VerifyDataDirectory(Path(i), report).errors != 0U) Expect(report.str(), "a clean directory");
-        Open(i);
-    }
-};
-
-// C fetches the directory that `source` copied and installs it. `staged` runs
-// after the transfer.
-void TakeDirectory(const Cluster& group, std::size_t source, const std::function<void()>& staged = {});
 
 WriteEntry Sample() {
     WriteEntry entry{.txn = 7U, .created_ms = 1234U, .user = "alice"};
@@ -949,6 +705,297 @@ void ACopyBehindAWatchStopsNoWrite() {
     assert(group.Writes(0U).CurrentCopy()->position == group[0].Status().committed);
 }
 
+// Stops a copy when it first reaches a point, until the test lets it go.
+class HeldCopy final : public BackupTestHook {
+  public:
+    HeldCopy(TableCatalog& catalog, Point point, std::string_view table = {})
+        : catalog_(catalog), point_(point), table_(table) {
+        catalog_.SetBackupHookForTests(this);
+    }
+    ~HeldCopy() override { catalog_.SetBackupHookForTests(nullptr); }
+    void Run(Point point, std::string_view table, std::uint64_t) override {
+        if (point != point_ || (!table_.empty() && table != table_)) return;
+        std::unique_lock lock(mutex_);
+        if (std::exchange(reached_, true)) return;
+        changed_.notify_all();
+        changed_.wait(lock, [&] { return released_; });
+    }
+    void Wait() {
+        std::unique_lock lock(mutex_);
+        assert(changed_.wait_for(lock, 60s, [&] { return reached_; }));
+    }
+    void Release() {
+        std::lock_guard lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+  private:
+    TableCatalog& catalog_;
+    const Point point_;
+    const std::string table_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool reached_ = false;
+    bool released_ = false;
+};
+
+std::filesystem::path CopyPath(const Cluster& group) { return std::filesystem::canonical(group.temp.path()) / "copy"; }
+
+// A private copy of one member's tables, on a leader or a follower.
+BackupResult CopyTables(const Cluster& group, std::size_t i, std::stop_token stop = {}) {
+    const auto target = CopyPath(group);
+    std::filesystem::remove_all(target);
+    if (!CreateOwnerOnlyDirectory(target)) Expect("an existing copy", "a new directory");
+    const auto cut = group.Writes(i).CutForCopy();
+    return group.catalogs[i]->BackupTo(target, {.cancelled = stop, .private_copy = true, .cut = cut.get()});
+}
+
+// The committed entries of the leader reach the member, which applies none.
+void DeliverAll(const Cluster& group, std::size_t from, std::size_t to) {
+    while (group[to].Status().committed != group[from].Status().committed) (void)group.Deliver(from, to);
+}
+
+std::uint64_t CopiedRevision(const BackupResult& copy, std::string_view table) {
+    const auto found = std::ranges::find(copy.tables, table, &BackupTableCut::name);
+    assert(found != copy.tables.end());
+    return found->revision;
+}
+
+// The change of a table needs a pin of the copy, the next entry of the table
+// needs the change, and the copy needs the gate which that entry holds. The
+// copy gives its pins up and has the change whole.
+void ACopyOfAFollowerGivesWayToATableChange() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    // Every other table, t among them, is pinned here.
+    HeldCopy held(*group.catalogs[1], BackupTestHook::Point::kBeforeTablePin, "words");
+    auto copying = std::async(std::launch::async, [&] { return CopyTables(group, 1U); });
+    held.Wait();
+    Expect(group.Write(0U, 1U, s, "ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+    std::map<std::uint64_t, std::uint64_t> expected{{group[0].Status().committed.index, group.Position(0U, "t")}};
+    DeliverAll(group, 0U, 1U);
+    while (group.Writes(1U).Step()) {}
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 5, m = 6"));
+    expected.emplace(group[0].Status().committed.index, group.Position(0U, "t"));
+    DeliverAll(group, 0U, 1U);
+    auto applying = std::async(std::launch::async, [&] {
+        while (group.Writes(1U).Step()) {}
+    });
+    held.Release();
+    const auto copy = copying.get();
+    applying.get();
+    group.Drain(1U);
+    const auto cut = copy.replication.value();
+    assert(expected.contains(cut.index) && CopiedRevision(copy, "t") == expected.at(cut.index));
+    assert(ReadStoreManifest(CopyPath(group) / "tables" / "t")->schema.columns.size() == 2U);
+    assert(cut.member == "b" && cut.group == group.Group(1U).membership->group);
+    assert(group[0].CutAt({cut.term, cut.index})->covered == cut.prefix);
+    Session follower(group.catalogs[1]);
+    Expect(follower.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:5\r\n:6\r\n");
+}
+
+// A table can come or go while the copy pins the ones that it found.
+void ACopyOfAFollowerHasTheTablesOfItsCut() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto found = [&](const BackupResult& copy, bool fresh) {
+        assert(copy.tables.size() == (fresh ? 5U : 4U));
+        assert(std::ranges::any_of(copy.tables, [](const auto& table) { return table.name == "fresh"; }) == fresh);
+        assert(std::filesystem::exists(CopyPath(group) / "tables" / "fresh") == fresh);
+        assert(copy.replication->index == group[0].Status().committed.index);
+    };
+    {
+        HeldCopy held(*group.catalogs[1], BackupTestHook::Point::kBeforeTablePin);
+        auto copying = std::async(std::launch::async, [&] { return CopyTables(group, 1U); });
+        held.Wait();
+        Expect(group.Write(0U, 1U, s, "CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN fresh n = 5"));
+        group.CatchUp(0U, 1U);
+        held.Release();
+        found(copying.get(), true);
+    }
+    HeldCopy held(*group.catalogs[1], BackupTestHook::Point::kBeforeTablePin);
+    auto copying = std::async(std::launch::async, [&] { return CopyTables(group, 1U); });
+    held.Wait();
+    Expect(group.Write(0U, 1U, s, "DROP TABLE fresh"), "+OK\r\n");
+    DeliverAll(group, 0U, 1U);
+    // The change runs from here on, and waits for the copy.
+    while (group.Writes(1U).Step()) {}
+    held.Release();
+    found(copying.get(), false);
+}
+
+// Copies follow each other on a member that applies every kind of change.
+void CopiesOfAFollowerAreWholeUnderChanges() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    // The revision of each table by log index, unset for one without a write.
+    std::map<std::uint64_t, std::map<std::string, std::optional<std::uint64_t>>> expected;
+    const auto note = [&](bool empty = false) {
+        auto& tables = expected[group[0].Status().committed.index];
+        for (const std::string name : {"extra", "mortal", "other", "t", "words"}) {
+            if (!group.catalogs[0]->Find(name)) continue;
+            tables[name] = name == "extra" && empty ? std::nullopt : std::optional(group.Position(0U, name));
+        }
+        group.CatchUp(0U, 1U);
+    };
+    note();
+    std::atomic<bool> done{false};
+    auto copying = std::async(std::launch::async, [&] {
+        std::vector<BackupResult> copies;
+        do copies.push_back(CopyTables(group, 1U));
+        while (!done);
+        return copies;
+    });
+    for (unsigned int round = 0U; round < 4U; ++round) {
+        for (const auto* line : {"SET BLOCK 40 0 IN t n = 1", "DELETE BLOCK 40 0 FROM t"}) {
+            (void)Revision(group.Write(0U, 1U, s, line));
+            note();
+        }
+        assert(group.Pump(0U, 1U, [&] { return group.Writes(0U).CollectEmptyChunks(); }) == 1U);
+        note();
+        (void)Revision(group.Write(0U, 1U, s, "COMPACT TOMBSTONES t BEFORE 18446744073709551615"));
+        note();
+        Expect(group.Write(0U, 1U, s, "CREATE TABLE extra (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        note(/*empty=*/true);
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN extra n = 2"));
+        note();
+        Expect(group.Write(0U, 1U, s, "ALTER TABLE t SET checkpoint_updates = " + std::to_string(200U + round)), "+OK\r\n");
+        note();
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 3"));
+        note();
+        Expect(group.Write(0U, 1U, s, "DROP TABLE extra"), "+OK\r\n");
+        note();
+    }
+    done = true;
+    for (const auto& copy : copying.get()) {
+        const auto& tables = expected.at(copy.replication.value().index);
+        assert(copy.tables.size() == tables.size());
+        for (const auto& [name, revision] : tables) {
+            const auto copied = CopiedRevision(copy, name);
+            assert(!revision || copied == *revision);
+        }
+    }
+    s.Close();
+    for (std::size_t i = 0U; i < 2U; ++i) group.ExpectClean(i);
+}
+
+// The entry could have reached one of its tables and not the next one.
+void AFailedMemberMakesNoCopy() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    HeldCopy held(*group.catalogs[1], BackupTestHook::Point::kBeforeTablePin, "words");
+    const auto refused = [&] {
+        try {
+            (void)CopyTables(group, 1U);
+        } catch (const ReplicationWriteRefused& error) {
+            return error.reason() == "replication_fenced";
+        }
+        return false;
+    };
+    auto copying = std::async(std::launch::async, refused);
+    held.Wait();
+    auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 80"); });
+    group.AwaitPending(0U, 1U);
+    auto request = group[0].Request("b").value();
+    auto write = DecodeWriteEntry(request.entries.at(0).payload);
+    write.tables[0].chunks[0].before_revision -= 1U;
+    request.entries[0].payload = EncodeWriteEntry(write);
+    request.commit = request.entries[0].position.index;
+    assert(group[1].Receive("a", group[0].instance, request).accepted);
+    assert(group.Writes(1U).Step() && group.Writes(1U).Failed());
+    held.Release();
+    assert(copying.get());
+    assert(refused());
+    group.Commit(0U, 2U);
+    (void)Revision(reply.get());
+}
+
+// A backup statement holds the only place for one, and its files. The copy for
+// a member needs neither and leaves the staging of the statement alone.
+void ACopyRunsBesideABackup() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    auto& catalog = *group.catalogs[0];
+    const auto root = std::filesystem::canonical(group.temp.path());
+    const auto staged = [&] {
+        const std::filesystem::directory_iterator entries(group.Path(0U) / kBackupStagingName);
+        return std::count_if(begin(entries), end(entries),
+            [](const auto& entry) { return std::filesystem::exists(entry.path() / "tables" / "t" / "table.manifest"); });
+    };
+    HeldCopy held(catalog, BackupTestHook::Point::kBeforeCopy);
+    std::stop_source cancel;
+    auto backup = std::async(std::launch::async, [&] {
+        return Throws([&] { (void)catalog.BackupTo(root / "backup", {.cancelled = cancel.get_token()}); });
+    });
+    held.Wait();
+    assert(staged() == 1);
+    group.Writes(0U).MakeCopy();
+    assert(group.Writes(0U).CurrentCopy()->position == group[0].Status().committed);
+    assert(staged() == 1);
+    cancel.request_stop();
+    held.Release();
+    assert(backup.get() && staged() == 0);
+}
+
+// Each wait of a copy ends with its stop and leaves every gate free.
+void ACancelledCopyLeavesTheGatesFree() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    std::promise<void> release;
+    group.Writes(1U).SetTableChangeHookForTests([&](const std::string&) { release.get_future().wait(); });
+    Expect(group.Write(0U, 1U, s, "ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+    DeliverAll(group, 0U, 1U);
+    while (group.Writes(1U).Step()) {}
+    const auto cancelled = [&](std::stop_token stop) { return Throws([&] { (void)CopyTables(group, 1U, stop); }); };
+    {
+        // It waits for the change that cannot end.
+        std::stop_source stop;
+        auto copy = std::async(std::launch::async, cancelled, stop.get_token());
+        stop.request_stop();
+        assert(copy.get());
+    }
+    release.set_value();
+    group.Drain(1U);
+    group.Writes(1U).SetTableChangeHookForTests({});
+    {
+        // It waits for the apply gate with its pins.
+        const auto pause = group.Writes(1U).PauseApplication();
+        HeldCopy held(*group.catalogs[1], BackupTestHook::Point::kBeforeTablePin, "words");
+        std::stop_source stop;
+        auto copy = std::async(std::launch::async, cancelled, stop.get_token());
+        held.Wait();
+        held.Release();
+        stop.request_stop();
+        assert(copy.get());
+    }
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 5"));
+    group.CatchUp(0U, 1U);
+    const auto copy = CopyTables(group, 1U);
+    assert(copy.replication->index == group[0].Status().committed.index);
+    assert(CopiedRevision(copy, "t") == group.Position(0U, "t"));
+}
+
+// A member that lost the leadership can still have a copy to make. Its pins
+// would stop an installation, which holds the apply gate.
+void AMemberThatFollowsMakesNoCopyForOthers() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    const auto pause = group.Writes(1U).PauseApplication();
+    assert(Throws([&] { group.Writes(1U).MakeCopy(); }));
+}
+
 // Nothing is decided while a change of a definition waits for another one, so
 // it gives up at the wait limit.
 void ADefinitionDoesNotWaitForever() {
@@ -1560,30 +1607,6 @@ void MembershipChangesUnderWrites() {
     assert(group[0].Status().configuration.voters == 3U && group[0].Status().configuration.incoming == 0U);
 }
 
-// The admitted peer session of one member, C by default, at another one.
-struct PeerSession {
-    CommandEngine engine;
-    SessionState session{};
-
-    PeerSession(const Cluster& group, std::size_t source, std::size_t member = 2U)
-        : engine(EngineConfig{.require_auth = false}, group.catalogs[source]) {
-        (void)engine.Execute(session, "HELLO 3\r\n");
-        session.replication_peer = std::make_shared<const ReplicationVoter>(group.Group(source).membership->voters.at(member));
-    }
-    ChunkReplyMap Query(std::string_view statement) {
-        const auto wire = engine.Execute(session, std::string(statement) + "\r\n");
-        const auto reply = DecodeReplicationValue(wire);
-        assert(reply.type == '%');
-        ChunkReplyMap fields;
-        for (std::size_t i = 0U; i < reply.items.size(); i += 2U) {
-            const auto& field = reply.items[i + 1U];
-            fields.emplace(std::string(reply.items[i].text), ChunkReplyField{field.type,
-                field.type == '$' ? std::string(field.text) : std::to_string(field.unsigned_value)});
-        }
-        return fields;
-    }
-};
-
 // A member that waits for a long statement before it installs a directory
 // still hears its leader, so it starts no election.
 void HeartbeatsPassAWaitingInstall() {
@@ -1607,32 +1630,6 @@ void HeartbeatsPassAWaitingInstall() {
     }
     statement.unlock();
     install.get();
-}
-
-void TakeDirectory(const Cluster& group, std::size_t source, const std::function<void()>& staged) {
-    PeerSession peer(group, source);
-    const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
-    const auto wanted = group[2].WantedDirectory().value();
-    const auto receive = [&] {
-        auto observed = wanted.position.index;
-        return ReceiveReplicationSnapshot(*group.Group(2U).membership, query, wanted.term, observed);
-    };
-    // The first request only starts the copy.
-    bool pending = false;
-    try {
-        (void)receive();
-    } catch (const ReplicationCopyPending&) {
-        pending = true;
-    }
-    assert(pending);
-    group.Writes(source).MakeCopy();
-    auto snapshot = receive();
-    UserRegistry users(group.Path(2U), std::nullopt, std::array<std::uint8_t, 32>{}, true);
-    group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
-        [&](const ReplicationTree& tree, const TableNamespace& names) {
-            StageTreeFromPeer(group.Path(2U), query, tree, names);
-            if (staged) staged();
-        }, users);
 }
 
 // C misses entries that the leader's log no longer has. It takes a copy of the
@@ -2168,6 +2165,13 @@ int main(int argc, char** argv) {
     ATableChangeLetsOtherTablesGoOn();
     ACollectionSharesItsSyncs();
     ACopyBehindAWatchStopsNoWrite();
+    ACopyOfAFollowerGivesWayToATableChange();
+    ACopyOfAFollowerHasTheTablesOfItsCut();
+    CopiesOfAFollowerAreWholeUnderChanges();
+    AFailedMemberMakesNoCopy();
+    ACopyRunsBesideABackup();
+    ACancelledCopyLeavesTheGatesFree();
+    AMemberThatFollowsMakesNoCopyForOthers();
     ADefinitionDoesNotWaitForever();
     TableDefinitionsReachEveryMember();
     CatalogWatchesFollowTheLog();

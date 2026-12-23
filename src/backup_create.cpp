@@ -120,12 +120,37 @@ void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileC
 }
 
 namespace {
+// The name of one staging directory, which other copies of this catalog leave
+// alone. Taken before the directory exists and given back after it is gone.
+class StagingClaim {
+  public:
+    StagingClaim(std::mutex& mutex, std::set<std::string>& names, std::string name)
+        : mutex_(mutex), names_(&names), name_(std::move(name)) {
+        std::lock_guard lock(mutex_);
+        names_->insert(name_);
+    }
+    StagingClaim(StagingClaim&& other) noexcept
+        : mutex_(other.mutex_), names_(std::exchange(other.names_, nullptr)), name_(std::move(other.name_)) {}
+    ~StagingClaim() {
+        if (!names_) return;
+        std::lock_guard lock(mutex_);
+        names_->erase(name_);
+    }
+  private:
+    std::mutex& mutex_;
+    std::set<std::string>* names_;
+    std::string name_;
+};
 struct StagingCleanup {
+    // Released after the destructor removed the directory.
+    StagingClaim claim;
     std::filesystem::path path;
     const std::atomic<BackupTestHook*>* stream_hook = nullptr;
-    explicit StagingCleanup(const std::filesystem::path& path, const std::atomic<BackupTestHook*>* stream_hook)
-        : path(path), stream_hook(stream_hook) {}
-    StagingCleanup(StagingCleanup&& other) noexcept : stream_hook(other.stream_hook) { path.swap(other.path); }
+    StagingCleanup(StagingClaim&& claim, const std::filesystem::path& path, const std::atomic<BackupTestHook*>* stream_hook)
+        : claim(std::move(claim)), path(path), stream_hook(stream_hook) {}
+    StagingCleanup(StagingCleanup&& other) noexcept : claim(std::move(other.claim)), stream_hook(other.stream_hook) {
+        path.swap(other.path);
+    }
     ~StagingCleanup() {
         if (path.empty()) return;
         if (stream_hook)
@@ -135,8 +160,9 @@ struct StagingCleanup {
 };
 class BackupAdmission {
   public:
-    explicit BackupAdmission(std::atomic_flag& active) : active_(&active) {
-        if (active_->test_and_set(std::memory_order_acquire)) throw BackupBusyError("another backup is running");
+    // Null admits a private copy, which excludes nothing.
+    explicit BackupAdmission(std::atomic_flag* active) : active_(active) {
+        if (active_ && active_->test_and_set(std::memory_order_acquire)) throw BackupBusyError("another backup is running");
     }
     BackupAdmission(BackupAdmission&& other) noexcept : active_(std::exchange(other.active_, nullptr)) {}
     ~BackupAdmission() { if (active_) active_->clear(std::memory_order_release); }
@@ -232,7 +258,7 @@ struct TableCatalog::StreamPreparation {
 
 std::unique_ptr<BackupStreamSource> TableCatalog::BackupStream(const BackupStreamRequest& request) {
     StreamPreparation stream{.progress = request.progress, .cancellation = std::make_unique<BackupStreamCancellation>(request)};
-    (void)CreateBackup({}, BackupOptions{.cancelled = stream.cancellation->token()}, &stream);
+    (void)CreateBackup({}, BackupOptions{.cancelled = stream.cancellation->token(), .linked = request.linked}, &stream);
     return std::move(stream.source);
 }
 
@@ -242,13 +268,13 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     migration_health_->Check();
     if (config_.allow_multiple_processes)
         throw std::invalid_argument("backup requires a single-process catalog");
-    BackupAdmission admission(backup_active_);
+    BackupAdmission admission(options.private_copy ? nullptr : &backup_active_);
     CheckCancelled(options.cancelled);
     const auto hook = [&](BackupTestHook::Point point, std::string_view table = {}, std::uint64_t revision = 0) {
         if (auto* current = backup_hook_.load(std::memory_order_acquire)) current->Run(point, table, revision);
         CheckCancelled(options.cancelled);
     };
-    if (options.at_cut) {
+    if (options.private_copy) {
         if (stream) throw std::logic_error("a private copy has no stream");
         EnsureBackupDirectory(target / "tables");
     } else if (!stream) {
@@ -265,19 +291,23 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         if (!source) throw std::runtime_error("backup source catalog manifest disappeared");
         return source->data_dir_id;
     }();
-    // The writer lock and backup guard exclude every other backup of this
-    // catalog, so staging left by earlier ones is removed before this one stages.
-    RemoveOrphanedBackupStaging(config_.data_dir, source_id);
+    // Only a private copy can run beside this one. Staging that no running one
+    // claims was left by an earlier one.
+    RemoveOrphanedBackupStaging(config_.data_dir, source_id, [&](const std::string& name) {
+        std::lock_guard lock(backup_staging_mutex_);
+        return live_backup_staging_.contains(name);
+    });
     const auto stage_alias = config_.data_dir / kBackupStagingName;
     // Staging roots intentionally allow a configured directory alias.
     const auto stage_parent = CanonicalBackupPath(stage_alias);
     EnsureDirectoryPathExists(stage_parent, false);
     const auto stage_path = stage_parent / (StoreIdHex(source_id) + "." + StoreIdHex(NewStoreId()));
+    StagingClaim claim(backup_staging_mutex_, live_backup_staging_, stage_path.filename().string());
     hook(BackupTestHook::Point::kBeforeStagingCreate, stage_path.filename().string());
     if (!CreateOwnerOnlyDirectory(stage_path))
         throw std::runtime_error("backup staging directory already exists");
     // Arm cleanup only after this invocation successfully creates the directory.
-    StagingCleanup staging{stage_path, stream ? &backup_hook_ : nullptr};
+    StagingCleanup staging{std::move(claim), stage_path, stream ? &backup_hook_ : nullptr};
     SyncDirectoryPath(stage_parent);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_STAGING_CREATE_ONCE");
     WriteBackupStagingOwner(staging.path, source_id);
@@ -327,12 +357,19 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     };
     std::optional<CommitOwnerScope> commit_owner;
     std::vector<std::uint8_t> owner_bytes;
+    std::optional<BackupReplicationCut> replication;
     {
-        if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
-        std::shared_lock feature_metadata(feature_metadata_gate_, std::adopt_lock);
+        std::shared_lock<BackupMaintenanceGate> feature_metadata;
         // Releases after metadata on failures during the common-cut phase.
         std::unique_lock<BackupMaintenanceGate> cut_admission;
-        auto metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
+        std::unique_lock<BackupMaintenanceGate> metadata;
+        const auto enter_catalog = [&] {
+            if (options.cut) options.cut->Await(options.cancelled);
+            if (!feature_metadata_gate_.lock_shared(options.cancelled)) throw std::runtime_error("backup cancelled");
+            feature_metadata = std::shared_lock(feature_metadata_gate_, std::adopt_lock);
+            metadata = CancellableLock(backup_metadata_gate_, options.cancelled);
+        };
+        enter_catalog();
         struct CaptureTable {
             std::shared_ptr<Table> table{};
             std::optional<Table::BackupPin> pin{};
@@ -357,7 +394,8 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         auto tables = inventory();
         // While application is paused no table changes, and statements that
         // wait for it hold what the common cut would wait for.
-        if (tables.size() > 1U && !options.at_cut) {
+        const bool common_cut = tables.size() > 1U && !options.cut;
+        if (common_cut) {
             // Drop both holds before taking exclusive feature admission in
             // the normal lock order. Refresh the inventory because metadata
             // or a lease cohort could have been admitted in between.
@@ -392,19 +430,39 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             entry.maintenance = CancellableLock(entry.pin->store().backup_maintenance_mutex_, options.cancelled);
             entry.pin->store().PassFeedRecoveryCut();
         };
-        const bool common_cut = tables.size() > 1U && !options.at_cut;
         std::uint64_t last_request = 0U;
         std::uint64_t last_txn = 0U;
         const auto sample_requests = [&] {
             last_request = requests_ ? requests_->LastTxn() : 0U;
             last_txn = last_txn_.load();
         };
-        if (options.before_cut) {
+        // Whether these tables are pinned and nothing is applied.
+        const auto pause_application = [&] {
+            try {
+                for (auto& entry : tables) pin_table(entry);
+            } catch (const TableNotFoundError&) {
+                // The log dropped it after the inventory.
+                return false;
+            }
+            // A table that was created, dropped or renamed since is another
+            // object. The pins keep these ones, so no address comes back.
+            return options.cut->Pause([&] {
+                std::shared_lock lock(tables_mutex_);
+                return std::equal(tables.begin(), tables.end(), tables_.begin(), tables_.end(),
+                    [](const CaptureTable& pinned, const auto& served) { return pinned.table == served.second; });
+            }, options.cancelled);
+        };
+        if (options.cut) {
             // An exclusive statement that waits for the leases of writers
             // needs application to go on, and so does a pin behind it. The
             // files come last: application can wait for them.
-            for (auto& entry : tables) pin_table(entry);
-            options.before_cut();
+            while (!pause_application()) {
+                tables.clear();
+                metadata.unlock();
+                feature_metadata.unlock();
+                enter_catalog();
+                tables = inventory();
+            }
             for (auto& entry : tables) hold_files(entry);
         } else {
             for (auto& entry : tables) {
@@ -440,7 +498,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         const auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
         if (cut_admission.owns_lock()) cut_admission.unlock();
         else feature_metadata.unlock();
-        if (options.at_cut) options.at_cut();
+        if (options.cut) replication = options.cut->Resume();
         for (auto& entry : tables) {
             const auto& table = entry.table;
             auto pin = std::move(*entry.pin);
@@ -656,6 +714,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 record.archive_anchor->seal, record.created_at_ms, UnixMillisNow(),
                 archive_time_floor_ms_.load(std::memory_order_acquire)});
     }
+    if (options.linked) options.linked();
     hook(BackupTestHook::Point::kBeforeCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_BEFORE_COPY_ONCE");
     const auto copy_target = stream ? staging.path / "copy" : target;
@@ -803,7 +862,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         RemoveBackupStaging(staging.path);
         staging.path.clear();
     }
-    BackupResult result{record.tables, record.files.size(), 0U, record.skipped};
+    BackupResult result{record.tables, record.files.size(), 0U, record.skipped, std::move(replication)};
     for (const auto& file : record.files) {
         if (file.size > std::numeric_limits<std::uint64_t>::max() - result.bytes)
             throw std::overflow_error("backup byte count overflows");
@@ -824,7 +883,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             std::move(stream->cancellation), std::move(source));
         return result;
     }
-    if (options.at_cut) return result;
+    if (options.private_copy) return result;
     if (options.before_publish) options.before_publish(result);
     CheckCancelled(options.cancelled);
     CompleteBackup(target, record, options.cancelled);

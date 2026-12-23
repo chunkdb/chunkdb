@@ -912,7 +912,8 @@ void RemoveBackupStaging(const std::filesystem::path& staging) noexcept {
     }
 }
 
-void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const StoreId& data_dir_id) {
+void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const StoreId& data_dir_id,
+    const std::function<bool(const std::string& name)>& live) {
     auto root = data_dir / kBackupStagingName;
     const auto warn = [](std::string_view message, const std::filesystem::path& path, const std::error_code& error) {
         LogMessage(LogLevel::kWarn, LogComponent::kRecovery, message, {{"path", path.string()}, {"error", error.message()}});
@@ -948,6 +949,12 @@ void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const St
     if (error) { warn("cannot list backup staging", root, error); return; }
 #endif
     for (const auto& entry : entries) {
+        if (live) {
+            if (live(entry.filename().string())) continue;
+            // Its copy can have ended since the listing.
+            std::error_code gone;
+            if (std::filesystem::symlink_status(entry, gone).type() == std::filesystem::file_type::not_found) continue;
+        }
         bool owned = false;
         try { owned = IsOwnedBackupStaging(entry, data_dir_id); }
         catch (const std::filesystem::filesystem_error& failure) { warn("cannot inspect backup staging", entry, failure.code()); continue; }

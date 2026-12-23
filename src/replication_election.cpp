@@ -175,6 +175,11 @@ struct ReplicationElection::State {
     const Boundary& At(std::uint64_t index) const {
         return boundaries.at(static_cast<std::size_t>(index - boundaries.front().position.index));
     }
+    // Whether the position is committed and not below the log's base.
+    bool Committed(DirectoryLogPosition position) const {
+        return position.index <= committed && position.index >= boundaries.front().position.index &&
+            At(position.index).position == position;
+    }
     std::size_t Index(std::string_view name) const {
         const auto found = std::ranges::find(membership.voters, name, &ReplicationVoter::member);
         if (found == membership.voters.end()) throw std::invalid_argument("unknown replication member");
@@ -643,13 +648,19 @@ void ReplicationElection::FinishInstall() {
 std::optional<DirectoryLogSnapshot> ReplicationElection::CutAt(DirectoryLogPosition position) const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    if (!s.enabled || s.role != Role::kLeader || position.term != s.Hard().term || position.index > s.committed ||
-            position.index < s.boundaries.front().position.index || s.At(position.index).position != position)
+    if (!s.enabled || s.role != Role::kLeader || position.term != s.Hard().term || !s.Committed(position))
         return std::nullopt;
     const auto& boundary = s.At(position.index);
     return DirectoryLogSnapshot{.entry = {position,
         EncodeElectionEntry({ElectionRecord::kTermStart, boundary.configuration, s.users, s.catalog})},
         .covered = boundary.prefix};
+}
+
+std::optional<crypto::Sha256Digest> ReplicationElection::AppliedCut(DirectoryLogPosition position) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    if (!s.enabled || !s.Committed(position)) return std::nullopt;
+    return s.At(position.index).prefix;
 }
 
 std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {

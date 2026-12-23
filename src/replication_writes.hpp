@@ -32,6 +32,7 @@
 
 namespace chunkdb {
 
+class BackupCut;
 class Table;
 class TableCatalog;
 
@@ -183,9 +184,12 @@ struct DirectoryCopy {
 // member applies committed entries in log order. A change of a whole table
 // runs beside it, one at a time, while entries of other tables go on.
 //
-// Lock order: the exclusive gate, the durable mutex, the apply gate, table
-// leases, claims, chunk locks, the order mutex, this object's mutex, the
-// election's mutex. No disk or network wait holds one of the last four.
+// Lock order: the exclusive gate, the pins of a copy, the durable mutex, the
+// apply gate, the maintenance gates of tables, table leases, claims, chunk
+// locks, the order mutex, this object's mutex, the election's mutex. No disk
+// or network wait holds one of the last four. The applying thread waits under
+// its gate for a change of a table, and that change for the pins, so nobody
+// waits for the apply gate with pins while such a change runs.
 class ReplicationWrites {
   public:
     ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
@@ -231,7 +235,8 @@ class ReplicationWrites {
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();
     // Waits until no change of a whole table runs beside the applying thread.
-    void AwaitTableChange();
+    // False if `stop` ended the wait.
+    bool AwaitTableChange(std::stop_token stop = {});
     // Runs in the thread that makes such a change, before its first step.
     void SetTableChangeHookForTests(std::function<void(const std::string& table)> hook);
     // COMPACT TOMBSTONES on the leader: collects the empty chunks of the
@@ -250,6 +255,11 @@ class ReplicationWrites {
     [[nodiscard]] std::shared_ptr<const DirectoryCopy> CurrentCopy();
     // Makes the requested copy. Application only pauses for its cut.
     void MakeCopy(std::stop_token stop = {});
+    // The cut of one copy of this member's tables, on a leader or a follower,
+    // with or without a quorum: the state after one applied entry, which every
+    // later leader keeps. `sample` runs at the cut, while nothing is applied.
+    // A failed member refuses with ReplicationWriteRefused.
+    [[nodiscard]] std::unique_ptr<BackupCut> CutForCopy(std::function<void(DirectoryLogPosition)> sample = {});
     static void DiscardCopies(const std::filesystem::path& root);
 
     // Around writes of a thread that runs no statement.
@@ -342,6 +352,7 @@ class ReplicationWrites {
         std::shared_ptr<PendingWrite> pending_{};
     };
     class DefinitionScope;
+    class CopyCut;
     // Owns claims until an entry takes them over.
     struct ClaimHold {
         ReplicationWrites& owner;
@@ -422,7 +433,9 @@ class ReplicationWrites {
         std::size_t bytes = 0U;
     };
     std::optional<TableChange> change_{};
-    std::condition_variable change_done_{};
+    std::condition_variable_any change_done_{};
+    // Ends the wait of a copy for the apply gate when a change begins.
+    std::stop_source cut_abort_{std::nostopstate};
     std::uint64_t passed_ = 0U;
     std::function<void(const std::string&)> change_hook_{};
     // The work of an entry that no statement here waits for.

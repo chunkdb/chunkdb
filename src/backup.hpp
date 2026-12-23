@@ -16,6 +16,7 @@
 
 #include "chunkdb/chunk_store.hpp"
 #include "commit_group_owner_format.hpp"
+#include "crypto.hpp"
 #include "durability_io.hpp"
 #include "users.hpp"
 
@@ -83,11 +84,23 @@ struct BackupRecord {
     };
     std::optional<ArchiveAnchor> archive_anchor{};
 };
+// The last entry of a replication group's log that the copy of a member holds.
+struct BackupReplicationCut {
+    StoreId group{};
+    crypto::Sha256Digest genesis{};
+    std::string member{};
+    std::uint64_t term = 0;
+    std::uint64_t index = 0;
+    // The digest of the log through that entry.
+    crypto::Sha256Digest prefix{};
+};
 struct BackupResult {
     std::vector<BackupTableCut> tables;
     std::uint64_t files_count = 0;
     std::uint64_t bytes = 0;
     std::vector<BackupSkippedChunk> skipped{};
+    // Set for a copy with BackupOptions::cut.
+    std::optional<BackupReplicationCut> replication{};
 };
 struct BackupStreamFragment {
     std::span<const std::uint8_t> bytes{};
@@ -124,6 +137,23 @@ void SetCatalogStartupBackupHookForTests(BackupTestHook* hook) noexcept;
 void RunCatalogStartupBackupHookForTests();
 #endif
 using BackupCancel = std::stop_token;
+// Takes the common cut of tables that change only through a replication log.
+// What it still holds goes with it.
+class BackupCut {
+  public:
+    virtual ~BackupCut() = default;
+    // Before the copy takes a catalog gate or a table pin, first and after
+    // each refused Pause: waits until no change of a whole table runs.
+    virtual void Await(const BackupCancel& cancelled) = 0;
+    // With every table pinned: pauses application between two entries. False,
+    // with application running, where a table changes as a whole or `current`
+    // finds other tables than the pinned ones. That change can wait for these
+    // pins, so the copy gives up its pins and gates and awaits it.
+    [[nodiscard]] virtual bool Pause(const std::function<bool()>& current, const BackupCancel& cancelled) = 0;
+    // The revisions are read: application goes on, and the copy keeps its cut
+    // by itself.
+    [[nodiscard]] virtual BackupReplicationCut Resume() = 0;
+};
 struct BackupOptions {
     BackupCancel cancelled{};
     // Prepare the caller's reply and do its last fallible work before the
@@ -134,18 +164,22 @@ struct BackupOptions {
     // SKIP DAMAGED: leave out each chunk whose image or WAL fails the
     // chunkdb_verify checks instead of failing the backup.
     bool skip_damaged = false;
-    // Set together for a private copy of a directory whose tables change only
-    // through the replication log. The caller owns the existing target. It
-    // pauses application in the first call, once every table is pinned, and
-    // resumes it in the second: from then on the copy keeps its cut by
-    // itself. No backup marker is published.
-    std::function<void()> before_cut{};
-    std::function<void()> at_cut{};
+    // A private copy: the caller owns the existing target, no backup marker is
+    // published, and it runs beside a backup.
+    bool private_copy = false;
+    // How a member of a replication group takes the cut. Without it the tables
+    // pause their own admission.
+    BackupCut* cut = nullptr;
+    // Called once every file is linked. From then on the copy reads only its
+    // own staging and the record of the commit owner.
+    std::function<void()> linked{};
 };
 struct BackupStreamRequest {
     BackupCancel cancelled{};
     BackupCopyProgress progress{};
     BackupCancel shutdown{};
+    // As BackupOptions::linked.
+    std::function<void()> linked{};
 };
 class BackupBusyError : public std::runtime_error {
   public:
@@ -170,11 +204,13 @@ void RemoveBackupStaging(const std::filesystem::path& staging) noexcept;
 // Removes a private temporary tree without following descendant aliases.
 [[nodiscard]] std::error_code RemoveBackupTemporaryTree(const std::filesystem::path& root);
 // Removes staging left by failed or interrupted backups of this catalog,
-// following a configured staging root alias. The caller holds the writer lock
-// and either the backup guard or a catalog open that no backup can enter yet,
-// so no backup that could own an entry is running. The root, unowned entries
-// and backup or restore destinations are kept and logged as warnings.
-void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const StoreId& data_dir_id);
+// following a configured staging root alias. The caller holds the writer lock.
+// `live` names the entries of running copies, which are kept. Each is asked
+// after the listing, so a copy that names its entry before it creates it is
+// never missed. Without `live` no copy can be running. The root, unowned
+// entries and backup or restore destinations are kept and logged as warnings.
+void RemoveOrphanedBackupStaging(const std::filesystem::path& data_dir, const StoreId& data_dir_id,
+    const std::function<bool(const std::string& name)>& live = {});
 
 // Validate an absent/empty destination outside the source, then durably
 // establish its incomplete guard before any backup contents are copied.
