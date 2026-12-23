@@ -75,7 +75,7 @@ GroupMembers Group(std::uint64_t index, std::vector<MemberRecord> members) {
 }
 
 void Put(Bytes& out, std::uint64_t value, std::size_t width) {
-    for (std::size_t i = 0U; i < width; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8U * i)));
+    for (std::size_t i = 0U; i < width; ++i) out.push_back(i < 8U ? static_cast<std::uint8_t>(value >> (8U * i)) : std::uint8_t{0U});
 }
 
 void Put(Bytes& out, std::string_view text) { out.insert(out.end(), text.begin(), text.end()); }
