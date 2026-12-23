@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <fstream>
@@ -31,32 +34,38 @@ inline void CheckSecretAccess(const struct stat& status, const std::string& desc
     }
 }
 
-inline std::string ReadOpenedSecret(std::FILE& file, const std::string& description, bool require_private) {
+// The first `count` lines, or fewer when the file ends before.
+inline std::vector<std::string> ReadOpenedSecret(std::FILE& file, const std::string& description, bool require_private,
+    std::size_t count = 1U) {
     if (require_private) {
         struct stat status {};
         if (::fstat(::fileno(&file), &status) != 0)
             throw std::invalid_argument("cannot read the mode of " + description);
         CheckSecretAccess(status, description);
     }
-    std::string secret;
-    for (int byte; (byte = std::fgetc(&file)) != EOF && byte != '\n';)
-        secret.push_back(static_cast<char>(byte));
+    std::vector<std::string> lines(1U);
+    for (int byte; (byte = std::fgetc(&file)) != EOF;) {
+        if (byte != '\n') lines.back().push_back(static_cast<char>(byte));
+        else if (lines.size() == count) break;
+        else lines.emplace_back();
+    }
     if (std::ferror(&file)) throw std::invalid_argument("cannot read " + description);
-    return secret;
+    return lines;
 }
 
 }  // namespace secret_detail
 #endif
 
-// Read a nonempty first line from a secret file with either LF or CRLF endings.
-inline std::string ReadFirstLineSecret(const std::string& path, const char* what,
-                                      [[maybe_unused]] bool require_private = false) {
+// Read up to `count` lines from a secret file with either LF or CRLF endings. The
+// first one is there and not empty.
+inline std::vector<std::string> ReadSecretLines(const std::string& path, const char* what, std::size_t count,
+                                                [[maybe_unused]] bool require_private = false) {
     const std::string description = std::string(what) + " file " + path;
 #ifdef _WIN32
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::invalid_argument("cannot open " + description);
-    std::string secret;
-    std::getline(input, secret);
+    std::vector<std::string> lines(1U);
+    while (std::getline(input, lines.back()) && lines.size() < count) lines.emplace_back();
     if (input.bad()) throw std::invalid_argument("cannot read " + description);
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (require_private ? O_NONBLOCK : 0));
@@ -67,15 +76,20 @@ inline std::string ReadFirstLineSecret(const std::string& path, const char* what
         (void)::close(fd);
         throw std::invalid_argument("cannot read " + description);
     }
-    auto secret = secret_detail::ReadOpenedSecret(*input, description, require_private);
+    auto lines = secret_detail::ReadOpenedSecret(*input, description, require_private, count);
 #endif
-    if (!secret.empty() && secret.back() == '\r') {
-        secret.pop_back();
-    }
-    if (secret.empty()) {
+    for (auto& line : lines)
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (lines.front().empty()) {
         throw std::invalid_argument(description + " has an empty first line");
     }
-    return secret;
+    return lines;
+}
+
+// Read a nonempty first line.
+inline std::string ReadFirstLineSecret(const std::string& path, const char* what, bool require_private = false) {
+    auto lines = ReadSecretLines(path, what, 1U, require_private);
+    return std::move(lines.front());
 }
 
 }  // namespace chunkdb

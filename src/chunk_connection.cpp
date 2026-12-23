@@ -525,7 +525,7 @@ ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::t
         if (hello.type != '%') Refused(hello, "HELLO refused");
         return;
     }
-    const std::string password = ReadPasswordFile(options.password_file);
+    const std::string password = options.password ? options.password() : ReadPasswordFile(options.password_file);
     const auto login = scram::StartClientLogin(options.uri.user, scram::NewNonce(), binding_type);
     state_->Send(Framed("HELLO 3 USER " + options.uri.user + " $1", login.first));
     const auto challenge = state_->Read();

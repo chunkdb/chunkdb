@@ -8,6 +8,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -54,6 +55,22 @@ void TestFirstLine() {
         ExpectInvalid([&] { (void)ReadFirstLineSecret(path.string(), "secret"); }, "has an empty first line");
     }
     ExpectInvalid([&] { (void)ReadFirstLineSecret((dir.path() / "missing").string(), "secret"); }, "cannot open");
+}
+
+void TestSeveralLines() {
+    chunkdb::test::ScopedTempDir dir("chunkdb-secret-file-lines");
+    const auto path = dir.path() / "secret";
+    const auto read = [&](const std::string& content) {
+        WriteFile(path, content);
+        return chunkdb::ReadSecretLines(path.string(), "secret", 2U);
+    };
+    using Lines = std::vector<std::string>;
+    assert((read("one") == Lines{"one"}));
+    assert((read("one\ntwo") == Lines{"one", "two"}));
+    assert((read("one\r\ntwo\r\nthree\r\n") == Lines{"one", "two"}));
+    // The end of the first line begins an empty second one.
+    assert((read("one\n") == Lines{"one", ""}));
+    ExpectInvalid([&] { (void)read("\ntwo\n"); }, "has an empty first line");
 }
 
 #ifndef _WIN32
@@ -111,6 +128,7 @@ void TestFilePermissions() {
 
 int main() {
     TestFirstLine();
+    TestSeveralLines();
 #ifndef _WIN32
     TestAccessRule();
     TestFilePermissions();

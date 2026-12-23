@@ -1215,7 +1215,10 @@ void TestHelloOptions() {
     assert(hello.options.size() == 4U && hello.options[0].name == "client_name");
     assert(std::get<Text>(hello.options[0].value).value == "a b");
     assert(std::get<Integer>(hello.options[1].value).magnitude == 0U);
-    for (const auto line : {"HELLO 3 WITH x=$2", "HELLO 3 WITH x=$1,y=$1", "HELLO 3 USER admin $2", "HELLO 3 WITH x="}) {
+    // A member of a replication group has the only name with a dot.
+    assert(ParseHello("HELLO 3 USER chunkdb.peer $1").user == kPeerLogin);
+    for (const auto line : {"HELLO 3 WITH x=$2", "HELLO 3 WITH x=$1,y=$1", "HELLO 3 USER admin $2", "HELLO 3 WITH x=",
+             "HELLO 3 USER chunkdb.peers $1", "HELLO 3 USER chunkdb.peer$1", "HELLO 3 USER a.b $1"}) {
         bool rejected = false;
         try { (void)ParseHello(line); } catch (const ParseError&) { rejected = true; }
         assert(rejected);

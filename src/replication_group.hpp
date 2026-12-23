@@ -33,12 +33,6 @@ struct ReplicationSnapshotStream;
 inline constexpr std::string_view kReplicationGenesisFileName = "chunkdb.replication.pending";
 inline constexpr std::size_t kReplicationFetchBytes = 32U * 1024U;
 
-// One line of the bootstrap file. The user is the login of its peer sessions.
-struct ReplicationFounder {
-    MemberRecord record{};
-    std::string user{};
-    friend bool operator==(const ReplicationFounder&, const ReplicationFounder&) = default;
-};
 
 // Who this member is, for good. The members of the group are in its log.
 struct ReplicationMembership {
@@ -51,7 +45,7 @@ struct ReplicationMembership {
     bool joined = false;
     // The roster of a bootstrap file in member-ID order: the members before the
     // first election record. Empty without such a file.
-    std::vector<ReplicationFounder> founders{};
+    std::vector<MemberRecord> founders{};
     // Optional sections of a later version, which every rewrite keeps.
     std::vector<std::uint8_t> unknown{};
     friend bool operator==(const ReplicationMembership&, const ReplicationMembership&) = default;
@@ -137,12 +131,13 @@ class ReplicationGroup {
     // Set for a directory with synchronous writes.
     std::shared_ptr<ReplicationWrites> writes{};
 
-    // A session holds the ticket for the lifetime of the peer connection.
-    // `member` is the encoded record that the peer has of itself.
-    enum class Admission { kAccepted, kMismatch, kRemoved, kDuplicate };
-    [[nodiscard]] Admission AdmitPeer(std::string_view user, bool bound, std::string_view group,
-        std::string_view identity, std::string_view genesis, std::span<const std::uint8_t> member,
-        std::shared_ptr<const MemberRecord>& ticket) const;
+    // For a session that proved the peer secret on a bound connection. It holds
+    // the ticket for the lifetime of the connection. `member` is the encoded
+    // record that the peer has of itself. An election also takes a member that
+    // its log does not name yet (ReplicationElection::Introduce).
+    enum class Admission { kAccepted, kMismatch, kRemoved, kDuplicate, kFull };
+    [[nodiscard]] Admission AdmitPeer(std::string_view group, std::string_view identity, std::string_view genesis,
+        std::span<const std::uint8_t> member, std::shared_ptr<const MemberRecord>& ticket) const;
 
     // The leader serves its directory to a connection with a peer ticket.
     [[nodiscard]] std::string FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
@@ -170,6 +165,8 @@ struct ReplicationStatement {
 [[nodiscard]] ReplicationStatement PeerHelloStatement(const ReplicationMembership& membership, const MemberRecord& self);
 // The control statement for one election request, and its execution by the peer.
 [[nodiscard]] ReplicationStatement ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request);
+// The reply to an admitted member that the group has removed since its greeting.
+[[nodiscard]] std::optional<std::string> RefuseRemovedPeer(ReplicationElection& election, const MemberRecord& sender);
 [[nodiscard]] std::string HandleReplicationRpc(ReplicationElection& election, const MemberRecord& sender,
     const cql::ReplicationRpc& rpc, std::span<const std::optional<std::string>> parameters = {});
 
