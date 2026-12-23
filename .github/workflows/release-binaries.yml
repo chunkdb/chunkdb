@@ -33,7 +33,7 @@ jobs:
           - os: ubuntu-22.04-arm
             platform: linux-arm64
             architecture: aarch64
-          - os: macos-14
+          - os: macos-15
             platform: macos-arm64
             architecture: arm64
           - os: windows-latest
@@ -46,7 +46,10 @@ jobs:
         run: scripts/ci/apt-install.sh libssl-dev
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install openssl@3
+        # The default Xcode of this image has no std::stop_token.
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app
+          brew install openssl@3
       - name: Set up Windows compiler
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2

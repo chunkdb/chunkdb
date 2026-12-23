@@ -1013,7 +1013,8 @@ std::filesystem::path CanonicalBackupPath(const std::filesystem::path& path) {
         return std::filesystem::path(BackupWindowsApiName(resolved.Name(), explicit_namespace));
     }
 #else
-    return std::filesystem::weakly_canonical(path);
+    // A relative path whose first name does not exist would stay relative.
+    return std::filesystem::weakly_canonical(std::filesystem::absolute(path));
 #endif
 }
 

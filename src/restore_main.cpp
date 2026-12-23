@@ -119,7 +119,7 @@ Arguments Parse(const std::vector<std::string>& args) {
 
 int RestoreTable(const Arguments& arguments) {
     const auto backup = std::filesystem::canonical(arguments.positional[0]);
-    const auto data_dir = std::filesystem::weakly_canonical(arguments.positional[1]);
+    const auto data_dir = std::filesystem::weakly_canonical(std::filesystem::absolute(arguments.positional[1]));
     const auto inside = [](const std::filesystem::path& path, const std::filesystem::path& root) {
         const auto relative = path.lexically_relative(root);
         return !relative.empty() && *relative.begin() != "..";

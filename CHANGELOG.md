@@ -4,6 +4,7 @@
 
 Chunkdb 2.0 does not open 1.x data directories and speaks protocol 3 only. [Upgrade to chunkdb 2.0](docs/UPGRADING.md) describes the move from 1.x.
 
+- `chunkdb_restore` accepts a relative target whose first directory does not exist yet. On Linux and macOS it was refused.
 - CHANGELOG entries of pull requests are files in `changelog.d/`, gathered into `CHANGELOG.md` at a release by `scripts/release/gather-changelog.sh` (#130).
 - SHOW STATUS reports a table `state` of `frozen` for a fenced table with a slot that is not lost whose store failed closed after a durability failure, so that its slots' durable revision stays until RECOVER TABLE or a restart; its `reason` says so and names the fence reason, and `chunkdb_slot_frontier_frozen` is 1 for it. Such a table was reported `fenced` (#149).
 - SWAP TABLES works on Windows and recovers an interrupted swap when the writer starts again. (#145)
